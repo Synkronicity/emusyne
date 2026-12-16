@@ -543,6 +543,11 @@ void core::reset() {
     };
     xenos_gpu.kept_pages = [](void *m, u32 begin, u32 end, bool on) { static_cast<core *>(m)->mark_kept(begin, end, on); };
     xenos_gpu.kept_page = [](void *m, u32 physical) { return static_cast<core *>(m)->kept_page(physical); };
+    xenos_gpu.keep_pages = [](void *m, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) { static_cast<core *>(m)->mark_kept(begin, end, true, serial, taken); };
+    xenos_gpu.take_back = [](void *m, u32 begin, u32 end) { return static_cast<core *>(m)->take_back(begin, end); };
+    xenos_gpu.cp.port.kept_bits = kept_bits.data();
+    xenos_gpu.cp.port.kept_serials = kept_serials.data();
+    XENOS::set_kept_bits(kept_bits.data());
     xenos_gpu.memory_written = [](void *m) { static_cast<core *>(m)->note_event(); };
     boot_stand_in();
 }
@@ -603,6 +608,7 @@ bool core::threads_may_split() const {
 // cpu_workers.h: vCPUs of their own, asleep in WFI between quanta); elsewhere std::threads.
 int core::worker_loop(unsigned index) {
     if (index == DEVICE) return device_loop();
+    if (index == GPUT) return gpu_thread ? gpu_loop() : 0;
     // The helper, or a host vCPU past what the machine asked for: returns at once.
     if (index >= HELPER) return index == HELPER && helper_thread ? helper_loop() : 0;
     u32 seen = 0;
@@ -703,7 +709,13 @@ bool core::ensure_workers() {
         const char *helper = test_env("XBOX360_HELPER");
         helper_thread = device_thread && !(helper && helper[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= HELPER);
     }
-    const unsigned WORKERS = helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
+    {
+        const char *gpu = test_env("XBOX360_GPU_THREAD");
+        const char *stops = test_env("XBOX360_CLOCK_STOPS");
+        gpu_thread = device_timeline && helper_thread && !(gpu && gpu[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= GPUT);
+        clock_runs_on = gpu_thread && real_time && !(stops && stops[0] == '1');
+    }
+    const unsigned WORKERS = gpu_thread ? GPUT : helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
     if (g_cpu_workers.start) {
         g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
         g_cpu_workers.stop_arg = this;
@@ -987,13 +999,29 @@ void core::hw_watch_hit(void *opaque, unsigned vcpu, u64 pc, u64 address, bool w
     if (!native && c) guest = c->cia;
     const std::lock_guard held(w.lock);
     if (w.off) return;
+    u64 physical = ~0ull;
+    if (u32 at{}; PPC::host_mmu::watched_physical(address, at, w.unplaced)) physical = at;
+    // XBOX360_HW_WATCH_GUARDED=1: only writes to the page while a resolve kept on the GPU holds it (its mappings
+    // revoked: none should get there but the release itself), the rest let by unprinted and outside the budget.
+    static const bool guarded_only = test_env("XBOX360_HW_WATCH_GUARDED") != nullptr;
+    if (guarded_only) {
+        static u64 free_writes = 0;
+        if (!write || physical == ~0ull || !m.kept_page(static_cast<u32>(physical))) {
+            ++free_writes;
+            return;
+        }
+        static u32 lines = 0;
+        if (lines++ < 200)
+            std::fprintf(stderr, "[hw watch] WHILE GUARDED: frame %llu, %.2f ms: vcpu %u thread %d, guest pc %08llx (%s), host pc %#llx, at %08llx by the view %#llx; "
+                                 "%llu writes let by before\n", static_cast<unsigned long long>(m.frames), 1e3 * static_cast<double>(m.host_clock.counter()) / static_cast<double>(m.host_clock.counter_hz), vcpu, c ? static_cast<int>(c->regs.pir) : -1,
+                         static_cast<unsigned long long>(guest), native ? "native code" : c ? "interpreter" : "no guest thread", static_cast<unsigned long long>(pc),
+                         static_cast<unsigned long long>(physical), static_cast<unsigned long long>(address), static_cast<unsigned long long>(free_writes));
+    }
     // No guest thread on this vCPU (the emulator's own work): counted apart, outside the budget.
     if (!native && !c) {
         ++w.own;
         return;
     }
-    u64 physical = ~0ull;
-    if (u32 at{}; PPC::host_mmu::watched_physical(address, at, w.unplaced)) physical = at;
     u8 before[8]{};
     if (physical != ~0ull && m.ram) std::memcpy(before, m.ram + (physical & ~7ull), 8);
     ++w.hits;
@@ -1413,6 +1441,7 @@ void core::free_stop() {
         if (!work_one()) __builtin_arm_yield();
     for (u32 t = 1; t < THREADS; ++t) free_wake(t);
     if (device_thread) free_wake(DEVICE);
+    if (gpu_thread) free_wake(GPUT);
     // The audio's millisecond still queued: done here (its job, when a thread runs it, finds it done).
     audio_work();
     // A guest the VM left mid-run (g_guest_abandoned): its threads inside never come back, and may hold
@@ -1470,6 +1499,33 @@ void core::free_stop() {
                  static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
                  static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
     hw_watch_report();
+    std::fprintf(stderr, "[xbox360] clock interrupts: %llu milliseconds passed, %llu of their interrupts made up after a late step, %llu still owed\n",
+                 static_cast<unsigned long long>(smc.elapsed_ms), static_cast<unsigned long long>(smc.clock_made_up),
+                 static_cast<unsigned long long>(smc.clock_owed));
+    for (const auto &[what, l] : {std::pair{"milliseconds", late_ms}, std::pair{"vertical blanks", late_blank},
+                                  std::pair{"thread, awake for a millisecond", late_rise}, std::pair{"waits for the machine's lock", late_lock}})
+        if (l.count)
+            std::fprintf(stderr, "[xbox360] the clock's %s: %llu, %.3f ms late on average, %llu over 1 ms, %llu over 5 ms, the worst %.2f ms (frame %llu)\n", what,
+                         static_cast<unsigned long long>(l.count), l.total / 3.2e6 / l.count, static_cast<unsigned long long>(l.over_1ms),
+                         static_cast<unsigned long long>(l.over_5ms), l.worst / 3.2e6, static_cast<unsigned long long>(l.worst_frame));
+    std::fprintf(stderr, "[xbox360] vertical blanks raised with the last one not acknowledged yet: %llu; interrupts taken in the middle of a wait for the GPU: %llu\n",
+                 static_cast<unsigned long long>(xenos_gpu.vblanks_unseen), static_cast<unsigned long long>(gave_way.load()));
+    std::fprintf(stderr, "[xbox360] those over 1 ms, by the lock's holder: threads 0-5 %llu %llu %llu %llu %llu %llu, others %llu; waits for the GPU's copies: %.0f ms for their pages, %.0f for the GPU's lock, %.0f in the release\n",
+                 (unsigned long long)late_lock_owner[0], (unsigned long long)late_lock_owner[1], (unsigned long long)late_lock_owner[2], (unsigned long long)late_lock_owner[3],
+                 (unsigned long long)late_lock_owner[4], (unsigned long long)late_lock_owner[5], (unsigned long long)late_lock_owner[6], 1e3 * pause_stages[0] / host_clock.counter_hz,
+                 1e3 * pause_stages[1] / host_clock.counter_hz, 1e3 * pause_stages[2] / host_clock.counter_hz);
+    for (u32 t = 0; t < THREADS; ++t)
+        if (const lateness &l = pauses[t]; l.count)
+            std::fprintf(stderr, "[xbox360] thread %u waited for the GPU's copies %llu times, %.1f ms in all, %llu over 1 ms, %llu over 5 ms, the longest %.1f ms (frame %llu)\n", t,
+                         static_cast<unsigned long long>(l.count), l.total / 3.2e6, static_cast<unsigned long long>(l.over_1ms),
+                         static_cast<unsigned long long>(l.over_5ms), l.worst / 3.2e6, static_cast<unsigned long long>(l.worst_frame));
+    for (const auto &[offset, by] : register_waits)
+        for (u32 t = 0; t < THREADS; ++t)
+            if (const register_wait &w = by[t]; w.over_1ms)
+                std::fprintf(stderr, "[xbox360] thread %u waited for the GPU's lock to %s +0x%x %llu times, %.1f ms in all, %llu over 1 ms, the longest %.1f ms\n", t,
+                             offset & 1 ? "write" : "read", offset & ~1u, static_cast<unsigned long long>(w.count), 1e3 * w.ticks / host_clock.counter_hz,
+                             static_cast<unsigned long long>(w.over_1ms), 1e3 * w.worst / host_clock.counter_hz);
+    if (xenos_gpu.vblanks_merged) std::fprintf(stderr, "[xbox360] vertical blanks that fell together with a later one: %llu\n", static_cast<unsigned long long>(xenos_gpu.vblanks_merged));
     if (xenos_gpu.cp.keep_resolves)
     {
         const auto &k = xenos_gpu.cp.kept_release_causes;
@@ -1479,6 +1535,10 @@ void core::free_stop() {
                      xenos_gpu.cp.kept_release_bytes.load() / 1048576.0, static_cast<unsigned long long>(k[0].load()),
                      static_cast<unsigned long long>(k[1].load()), static_cast<unsigned long long>(k[2].load()), static_cast<unsigned long long>(k[3].load()),
                      static_cast<unsigned long long>(k[4].load()), static_cast<unsigned long long>(k[5].load()), kept_count.load());
+        std::fprintf(stderr, "[xbox360] kept pages taken back alone: %llu; %llu accesses ran on from the last one's, %llu pages taken ahead for them; "
+                             "the most accesses in a frame %u (frame %llu)\n",
+                     static_cast<unsigned long long>(pages_taken_back.load()), static_cast<unsigned long long>(takes_run_on.load()),
+                     static_cast<unsigned long long>(pages_ahead.load()), traps_most.load(), static_cast<unsigned long long>(traps_most_frame.load()));
     }
     {
         char cp_state[400];
@@ -1894,7 +1954,7 @@ void core::run_free(u64 budget) {
     }
     PPC::core &c0 = threads[0];
     tls_cpu = &c0;
-    const u64 end = machine_cycles + budget;
+    const u64 end = run_to ? run_to : machine_cycles + budget;
     static const bool debug = test_env("XBOX360_FREE_DEBUG") != nullptr;
     bool ok = true;
     if (device_timeline) {
@@ -2146,7 +2206,13 @@ void core::setup_ci() {
             std::fprintf(stderr, "[demote] %016llx reaches physical %016llx\n", static_cast<unsigned long long>(ea), static_cast<unsigned long long>(t.physical));
         return t.what == translation::kind::other;
     };
-    m.map = [](void *, u32 linear, u32 physical, bool write) { return PPC::host_mmu::map_page(linear, physical, write); };
+    // Not a page marked kept since data_page looked (mark_kept marks it, then revokes its mappings): mapped after that
+    // revoke, the CPU's stores went past the trap, and the resolve's release put its older bytes over them.
+    m.map = [](void *opaque, u32 linear, u32 physical, bool write) {
+        return PPC::host_mmu::map_page_if(linear, physical, write, [](void *o, u32 at) {
+            return !static_cast<core *>(o)->kept_page(at);
+        }, opaque);
+    };
     m.invalidate_code = [](void *, u32 page) { PPC::host_mmu::invalidate_code(page); };
     m.io_read = [](void *opaque, PPC::core &, u64 ea, u32 size, u64 &value) {
         translation t{};
@@ -2267,6 +2333,15 @@ void core::real_time_start() {
         host_clock.wait_until = &process_wait_until;
         host_clock.arm = &no_timer;
         host_clock.disarm = &no_disarm;
+    }
+    // XBOX360_SLOW_MOTION=n (a test): the machine's clock at 1/n of the host's, all its devices with it, so the emulator has n
+    // times as long for each picture: what a game does at the speed the console gives it, whatever this host's.
+    static const u64 slow = test_env("XBOX360_SLOW_MOTION") ? std::max<u64>(1, std::strtoull(test_env("XBOX360_SLOW_MOTION"), nullptr, 10)) : 1;
+    static u64 slowed = 0; // (the rate it set: a resident board gives its own clock after the first start)
+    if (slow > 1 && host_clock.counter_hz != slowed) {
+        host_clock.counter_hz *= slow;
+        slowed = host_clock.counter_hz;
+        std::fprintf(stderr, "[xbox360] XBOX360_SLOW_MOTION: the machine's clock at 1/%llu of the host's\n", static_cast<unsigned long long>(slow));
     }
     rt_unanchored = true;
     rt_suspended = false;
@@ -2648,7 +2723,8 @@ int core::device_loop() {
         if (pool.quit) return 0;
         if (!bound) {
             // A vCPU record of its own in the host memory layer (the RAM write log's sessions).
-            if (ram_in_layer) PPC::host_mmu::bind_thread(DEVICE);
+            // (The command processor's, where it runs here.)
+            if (ram_in_layer) PPC::host_mmu::bind_thread(gpu_thread ? DEVICE + 1 : DEVICE);
             bound = true;
         }
         free_inside.fetch_add(1, std::memory_order_acq_rel);
@@ -2658,6 +2734,13 @@ int core::device_loop() {
             u64 until = 0;
             if (jitter_permille) jitter(DEVICE);
             if (!failed && device_timeline && !device_timeline_step(until)) failed = true;
+            if (gpu_thread) {
+                // The GPU's part is its own thread's: rung where the timeline owes it a step.
+                if (gpu_tick_owed.load(std::memory_order_acquire)) free_wake(GPUT);
+                free_where[DEVICE].store(3, std::memory_order_relaxed);
+                free_wait(DEVICE, failed ? 0 : until);
+                continue;
+            }
             if (!failed && !device_turn()) failed = true;
             free_where[DEVICE].store(3, std::memory_order_relaxed);
             if (!failed && xenos_gpu.cp.held()) until = until ? std::min(until, device_poll_at) : device_poll_at;
@@ -2680,27 +2763,120 @@ int core::device_loop() {
     }
 }
 
+// The GPU's thread (GPUT): the command processor's work as it comes (device_turn): the ring's posted write pointer, the
+// millisecond's retry of what it holds back, a held ring's polls. It may wait for the renderer; nothing waits for it.
+int core::gpu_loop() {
+    const bool el1 = g_cpu_workers.start != nullptr;
+    bool bound = false;
+    for (;;) {
+        while (!pool.quit && !free_running.load(std::memory_order_acquire)) {
+            const u32 k = pool.kick.load(std::memory_order_acquire);
+            if (pool.quit || free_running.load(std::memory_order_acquire)) break;
+            if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
+            else pool.kick.wait(k, std::memory_order_acquire);
+        }
+        if (pool.quit) return 0;
+        if (!bound) {
+            if (ram_in_layer) PPC::host_mmu::bind_thread(DEVICE); // the command processor's record (the RAM write log's sessions)
+            bound = true;
+        }
+        free_inside.fetch_add(1, std::memory_order_acq_rel);
+        bool failed = false;
+        while (free_running.load(std::memory_order_acquire) && !pool.quit) {
+            u64 until = 0;
+            if (jitter_permille) jitter(GPUT);
+            if (!failed && !device_turn()) failed = true;
+            free_where[GPUT].store(3, std::memory_order_relaxed);
+            if (!failed && xenos_gpu.cp.held()) until = device_poll_at;
+            if (device_retry_soon) {
+                device_retry_soon = false;
+                const u64 soon = host_clock.counter() + std::max<u64>(device_poll_ticks, host_clock.counter_hz / 10000);
+                until = until ? std::min(until, soon) : soon;
+            }
+            free_wait(GPUT, failed ? 0 : until);
+        }
+        if (el1 && timer_at[GPUT]) {
+            host_clock.disarm();
+            timer_at[GPUT] = 0;
+        }
+        if (free_inside.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
+            else free_inside.notify_all();
+        }
+    }
+}
+
+// The display's events due at the timeline's time (gpu_thread: on the clock's thread, as each comes, none behind the GPU).
+bool core::clock_display() {
+    const u64 before = xenos_gpu.vblanks, unseen = xenos_gpu.vblanks_unseen;
+    char why[200];
+    if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
+        cpu().stop("%s", why);
+        return false;
+    }
+    if (xenos_gpu.vblanks != before) {
+        const u64 real = rt_machine_at(host_clock.counter());
+        late_blank.note(real > xenos_gpu.vblank_at ? real - xenos_gpu.vblank_at : 0, frames);
+        // XBOX360_VBLANK_LOG=1: when each was due and went out, in ms of the machine's and the host's clock.
+        static const bool log = test_env("XBOX360_VBLANK_LOG") != nullptr;
+        // One raised with the last not acknowledged: where the thread that takes them (2) stands.
+        if (log && xenos_gpu.vblanks_unseen != unseen) {
+            const PPC::core &c = threads[2];
+            std::fprintf(stderr, "[vblank unseen] %llu: thread 2 pc %08llx lr %08llx EE %d, priority %02llx pending %08x, where %u, parked %d, in a GPU wait %.2f ms, frame %llu\n",
+                         static_cast<unsigned long long>(xenos_gpu.vblanks), static_cast<unsigned long long>(c.regs.pc & 0xffffffff),
+                         static_cast<unsigned long long>(c.regs.lr & 0xffffffff), (c.regs.msr & PPC::MSR_EE) ? 1 : 0,
+                         static_cast<unsigned long long>(IIC::priority(iic.blocks[2])), IIC::pending(iic.blocks[2]),
+                         free_where[2].load(std::memory_order_relaxed), free_parked[2] ? 1 : 0,
+                         pause_from[2].load() ? static_cast<double>(host_clock.counter() - pause_from[2].load()) * 1e3 / host_clock.counter_hz : 0.0,
+                         static_cast<unsigned long long>(frames));
+        }
+        if (log) std::fprintf(stderr, "[vblank] %llu due %.5f out %.5f\n", static_cast<unsigned long long>(xenos_gpu.vblanks), xenos_gpu.vblank_at / 3.2e6, real / 3.2e6);
+    }
+    return true;
+}
+
 // The timeline on the device thread: the machine's events up to the host clock's time, never past
 // the frame's end (free_end: there thread 0's host thread is rung, and run_free returns), the
 // audio's millisecond where no idle thread took it within 2 ms, the dropped blocks freed. `until`:
 // the host counter at its next event (0: the frame's end reached, asleep until run_free's next).
 bool core::device_timeline_step(u64 &until) {
     free_where[DEVICE].store(4, std::memory_order_relaxed);
-    const u64 end = free_end.load(std::memory_order_acquire);
+    const u64 frame_end = free_end.load(std::memory_order_acquire);
+    const u64 end = clock_runs_on && !free_hold.load(std::memory_order_acquire) ? frame_end + CLOCK_PAST : frame_end;
+    const u64 began = machine_cycles;
     bool ok = true;
     u64 event;
     {
+        const u64 rose = host_clock.counter();
+        const int owner = mutex_owner.load(std::memory_order_relaxed);
         const machine_guard guard(*this);
+        {
+            const u64 real = rt_machine_at(rose), got = rt_machine_at(host_clock.counter()), due = (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD;
+            if (real >= due) late_rise.note(real - due, frames);
+            late_lock.note(got > real ? got - real : 0, frames);
+            if (got > real + CLOCK_PERIOD) ++late_lock_owner[owner >= 0 && owner < static_cast<int>(THREADS) ? static_cast<u32>(owner) : THREADS];
+        }
         const u64 target = std::min(std::max(machine_cycles, rt_machine_at(host_clock.counter())), end);
         // Wakes an interrupt raised without the machine's lock deferred (interrupt_wakes).
         if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
         while (ok && machine_cycles < target) {
             const u64 step = std::min(target - machine_cycles, std::max<u64>(next_event() - machine_cycles, 1));
+            const u64 ms = machine_cycles / CLOCK_PERIOD;
             ok = advance_machine(step);
+            if (machine_cycles / CLOCK_PERIOD != ms) {
+                const u64 real = rt_machine_at(host_clock.counter()), at = machine_cycles / CLOCK_PERIOD * CLOCK_PERIOD;
+                late_ms.note(real > at ? real - at : 0, frames);
+            }
+            if (gpu_thread) {
+                xenos_gpu.clock = machine_cycles;
+                if (ok && machine_cycles >= xenos_gpu.display_due) ok = clock_display();
+            }
         }
         event = std::min(next_event(), end);
+        if (machine_cycles < frame_end) event = std::min(event, frame_end);
     }
-    if (!ok || std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end) free_wake(0);
+    const u64 reached = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
+    if (!ok || (reached >= frame_end && (began < frame_end || !clock_runs_on))) free_wake(0);
     if (!ok) return false;
     late_interrupts();
     until = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end ? 0 : std::max<u64>(rt_counter_at(event), 1);
@@ -2763,7 +2939,7 @@ void core::late_interrupts() {
 bool core::device_turn() {
     const u64 now = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
     const bool tick = gpu_tick_owed.exchange(false, std::memory_order_acq_rel);
-    const bool display = now >= xenos_gpu.display_due;
+    const bool display = !gpu_thread && now >= xenos_gpu.display_due;
     const bool poll = xenos_gpu.cp.held() && host_clock.counter() >= device_poll_at;
     if (!tick && !display && !poll && !xenos_gpu.cp.has_posted()) return true;
     char why[200];
@@ -2818,16 +2994,16 @@ bool core::device_turn() {
             device_steps.fetch_add(1, std::memory_order_relaxed);
             // The tick looks at the display's events and tries a held ring again.
             if (tick) {
-                ok = xenos_gpu.tick(now, why, sizeof why);
+                ok = gpu_thread ? xenos_gpu.cp.retry(why, sizeof why) : xenos_gpu.tick(now, why, sizeof why);
                 tried = true;
             }
-            if (ok && now >= xenos_gpu.display_due) ok = xenos_gpu.display_events(now, why, sizeof why);
+            if (ok && !gpu_thread && now >= xenos_gpu.display_due) ok = xenos_gpu.display_events(now, why, sizeof why);
         }
         steps_at = host_clock.counter();
         if (ok && xenos_gpu.cp.has_posted()) {
             free_where[DEVICE].store(12, std::memory_order_relaxed);
             device_runs.fetch_add(1, std::memory_order_relaxed);
-            xenos_gpu.clock = now;
+            if (!gpu_thread) xenos_gpu.clock = now;
             run_at = host_clock.counter();
             ok = xenos_gpu.cp.run_posted(why, sizeof why);
             run_end = host_clock.counter();
@@ -2863,7 +3039,9 @@ bool core::advance_machine(u64 step) {
         }
     // The SMC's clock interrupt, each millisecond of machine time (smc.h).
     if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
-        if (smc.clock_tick()) pci_interrupt(0);
+        // XBOX360_CLOCK_OWED=0: the milliseconds of a late step lost but one, as before 2026-12-15.
+        static const bool owed = !(test_env("XBOX360_CLOCK_OWED") && test_env("XBOX360_CLOCK_OWED")[0] == '0');
+        if (smc.clock_tick(owed ? machine_cycles / CLOCK_PERIOD - before / CLOCK_PERIOD : 1)) pci_interrupt(0);
         // The USB controllers' time-driven state (EHCI's frame list rollover), each millisecond.
         for (u32 i = 0; i < ehci.size(); ++i) {
             ehci[i].advance(machine_cycles);
@@ -4204,7 +4382,10 @@ u32 core::finish_frame() {
         pios.display.display.set_fps(3.2e9 * static_cast<double>(period & 0xffff) / static_cast<double>(period >> 16));
     }
     const u64 at = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
-    run_cpu(xenos_gpu.frame_end_after(at) - at);
+    run_to = xenos_gpu.frame_end_after(clock_runs_on && frame_at && frame_at < at ? frame_at : at);
+    run_cpu(run_to > at ? run_to - at : 0);
+    frame_at = run_to;
+    run_to = 0;
     ++frames;
     xenos_gpu.cp.frame.store(frames, std::memory_order_relaxed);
     if (xenos_gpu.cp.dumper) xenos_gpu.cp.dumper->frame_ended(frames);
@@ -4667,6 +4848,7 @@ void core::scan_out() {
     static const bool cpu_scan = test_env("XBOX360_CPU_SCAN_OUT") != nullptr;
     if (!cpu_scan && xenos_gpu.cp.renderer.present) {
         XENOS::present_request r{};
+        r.frame = frames;
         r.address = static_cast<u32>(base);
         r.pitch = s.pitch;
         r.x = s.x, r.y = s.y, r.width = s.width, r.height = s.height;

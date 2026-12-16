@@ -159,8 +159,12 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
         const u32 mask = display_written[mask_at] ? std::byteswap(display[mask_at]) : 0;
         if (crossed(frame_time(vblank_checked), at, vblank_offset, frame_num)) {
+            vblanks_unseen += vblank_occurred && (mask & 1);
             vblank_occurred = true;
             vblank_raise = mask & 1;
+            const u64 n = (at + frame_num - vblank_offset) / frame_num, was = (frame_time(vblank_checked) + frame_num - vblank_offset) / frame_num;
+            ++vblanks, vblanks_merged += n - was - 1;
+            vblank_at = machine_time(vblank_offset + (n - 1) * frame_num);
         }
         vblank_checked = now;
         u64 due = next_after(at, vblank_offset, frame_num);
@@ -268,6 +272,14 @@ void core::reset() {
     cp.port.kept_page = [](void *c, u32 physical) {
         auto &self = *static_cast<core *>(c);
         return self.kept_page ? self.kept_page(self.machine, physical) : false;
+    };
+    cp.port.keep_pages = [](void *c, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) {
+        auto &self = *static_cast<core *>(c);
+        if (self.keep_pages) self.keep_pages(self.machine, begin, end, serial, taken);
+    };
+    cp.port.take_back = [](void *c, u32 begin, u32 end) {
+        auto &self = *static_cast<core *>(c);
+        return self.take_back && self.take_back(self.machine, begin, end);
     };
     cp.port.memory_written = [](void *c) {
         auto &self = *static_cast<core *>(c);
@@ -557,7 +569,11 @@ bool core::display_write(u32 offset, u32 value, char *why, size_t why_size) {
     display_written[i] = true;
     if (display_trace)
         std::fprintf(stderr, "[xbox360 display] +0x%04x = %08x (clock %llu)\n", offset, std::byteswap(value), static_cast<unsigned long long>(clock));
-    if (offset == VBLANK_STATUS && (std::byteswap(value) & 0x10)) vblank_occurred = false; // the acknowledge
+    if (offset == VBLANK_STATUS && (std::byteswap(value) & 0x10)) {
+        static const bool log = test_env("XBOX360_VBLANK_LOG") != nullptr;
+        if (log && vblank_occurred) std::fprintf(stderr, "[vblank ack] %llu %llu\n", static_cast<unsigned long long>(vblanks), static_cast<unsigned long long>(clock.load()));
+        vblank_occurred = false; // the acknowledge
+    }
     if (offset == VLINE_STATUS && (std::byteswap(value) & 0x10)) vline_occurred = false;
     // The line compare compared from here on; a change of the timing or the line looked at
     // again at once.

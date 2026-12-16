@@ -60,6 +60,11 @@ u8 *aperture();
 u8 *slow_aperture();
 
 bool map_page(u32 linear, u32 physical, bool write);
+// The same where `may` still lets the page be mapped, asked under the layer's lock: a page whose mappings another
+// thread revokes after changing what `may` reads (marked, then revoked) is either refused here or mapped before that
+// revoke, which then takes the mapping away. Asked before map_page, it could be marked and revoked in between and
+// mapped after.
+bool map_page_if(u32 linear, u32 physical, bool write, bool (*may)(void *opaque, u32 physical), void *opaque);
 // One linear page, in every context of the current address space.
 void invalidate(u32 linear);
 // Every mapping of a physical page, in every context: its windows and its aperture pages.

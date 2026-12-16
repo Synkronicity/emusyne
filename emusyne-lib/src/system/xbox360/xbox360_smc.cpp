@@ -33,6 +33,8 @@ void core::reset() {
     gpio = {};
     gpio_written = {};
     clock_enable = clock_status = 0;
+    clock_owed = 0;
+    clock_raise = false;
     smi_enable = smi_status = smi_ack = 0;
     smi_enable_written = smi_raise = false;
     clock_enable_written = clock_status_written = false;
@@ -54,9 +56,18 @@ void core::queue_reply(const message &reply) {
     }
 }
 
-bool core::clock_tick() {
-    ++elapsed_ms;
-    if (clock_enable != CLOCK_ENABLED || clock_status != CLOCK_ARMED) return false;
+bool core::clock_tick(u64 passed) {
+    elapsed_ms += passed;
+    if (clock_enable != CLOCK_ENABLED) {
+        clock_owed = 0;
+        return false;
+    }
+    const bool fires = clock_status == CLOCK_ARMED;
+    if (fires || clock_status == CLOCK_TAKEN) clock_owed = std::min(clock_owed + passed - fires, CLOCK_OWED_MOST);
+    if (!fires) {
+        clock_unarmed += passed;
+        return false;
+    }
     clock_status = CLOCK_TAKEN;
     return true;
 }
@@ -424,6 +435,11 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
                 report_unmodelled("xbox360 SMC", "clock interrupt status (+0x6C) written with a value not seen (1 arms it)", value);
             clock_status = value;
             clock_status_written = true;
+            if (value == CLOCK_ARMED && clock_owed && clock_enable == CLOCK_ENABLED) {
+                --clock_owed, ++clock_made_up;
+                clock_status = CLOCK_TAKEN;
+                clock_raise = true;
+            }
             return true;
         case 0x14: {
             const char c = static_cast<char>(value & 0xff);

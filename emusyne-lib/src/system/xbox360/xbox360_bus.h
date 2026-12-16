@@ -159,7 +159,28 @@ struct core final : jsm_system {
     // a host thread (a vCPU) of their own, not a guest thread's, where a job (the picture: ~1 ms)
     // held off that thread's interrupts, and every processor's IPI rendezvous waits for its
     // slowest. HOST_THREADS counts both in.
-    static constexpr u32 DEVICE = THREADS, HELPER = THREADS + 1, HOST_THREADS = THREADS + 2;
+    // The GPU's thread (GPUT, after that), where the host has a vCPU for it and XBOX360_GPU_THREAD is not 0: the command
+    // processor, and its waits for the renderer. The device thread is then the machine's clock alone: the SMC's millisecond,
+    // the display's vertical blanks and line compares, the audio's milliseconds, each at its own time (n periods from the
+    // first), never behind the GPU. On one thread, a ring that waited for the GPU (up to 77 ms at a time in Rise of the
+    // Tomb Raider's climb, 83% of the time) held the clock's interrupts with it: the milliseconds came in bursts the
+    // kernel took a part of, and the game ran in slow motion, its sound in pieces.
+    static constexpr u32 DEVICE = THREADS, HELPER = THREADS + 1, GPUT = THREADS + 2, HOST_THREADS = THREADS + 3;
+    bool gpu_thread{};
+    [[nodiscard]] u32 gpu_host() const { return gpu_thread ? GPUT : DEVICE; }
+    int gpu_loop();
+    bool clock_display();
+    // How late the clock's events went out, in machine cycles behind the host's clock: milliseconds and vertical blanks.
+    struct lateness {
+        u64 count{}, total{}, worst{}, over_1ms{}, over_5ms{}, worst_frame{};
+        void note(u64 late, u64 frame) {
+            ++count, total += late;
+            over_1ms += late > 3'200'000, over_5ms += late > 16'000'000;
+            if (late > worst) worst = late, worst_frame = frame;
+        }
+    } late_ms, late_blank, late_rise, late_lock; // and why: its thread awake that late, or waiting so long for the machine's lock
+    std::array<std::atomic<u64>, 3> pause_stages{}; // settle_kept_now's ticks: its pages waited for, the GPU's lock, the release
+    std::array<u64, THREADS + 2> late_lock_owner{}; // over 1 ms, who held it (the last, none or no guest thread)
     std::array<free_bell, HOST_THREADS> free_bells;
     // Bumped as each thread enters and leaves a chunk: odd while it may be inside a block.
     std::array<std::atomic<u32>, THREADS> free_seq{};
@@ -362,6 +383,14 @@ struct core final : jsm_system {
     bool free_ready() const;
     u64 live_time_base(PPC::core &c);
     void run_free(u64 budget);
+    // Free running in real time with the clock on a thread of its own: it runs on past the frame's end (free_end) while
+    // thread 0's host thread ends that frame and starts the next, at most CLOCK_PAST of machine time (a frontend that has
+    // stopped without a pause), so nothing that thread waits for (the GPU's copies) holds the machine's time, its
+    // vertical blanks or its audio. A pause (free_hold) stops it. The frames stay the display's: each ends a period after
+    // the last (frame_at), however late its work is done. XBOX360_CLOCK_STOPS=1: the clock stops at each frame's end.
+    static constexpr u64 CLOCK_PAST = 3'200'000'000ull / 4;
+    bool clock_runs_on{};
+    u64 frame_at{}, run_to{};
     // One chunk of thread c on this host thread: false where it is stopped, suspended or parked.
     bool free_turn(PPC::core &c);
     // Thread t's host thread sleeps until its bell rings (or the host counter reaches `until`, if
@@ -779,7 +808,40 @@ struct core final : jsm_system {
             if ((kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1) return true;
         return false;
     }
-    void mark_kept(u32 begin, u32 end, bool on);
+    // `taken` (on): the pages the CPU had taken back since an earlier resolve kept them.
+    void mark_kept(u32 begin, u32 end, bool on, u64 serial = 0, std::vector<u32> *taken = nullptr);
+    // By page: the newest kept resolve over it, and (a bit each) whether the CPU took it back from the renderer's copy
+    // since. Changed with the pages' bits under the lock, so a page is marked again or taken back, never half of each.
+    std::array<std::atomic<u64>, RAM_SIZE / 4096> kept_serials{};
+    std::array<u64, RAM_SIZE / 4096 / 64> taken_bits{};
+    std::mutex kept_lock;
+    // The kept pages of [begin, end) into RAM one at a time, where the GPU has finished them: true where none is left.
+    // Pages the GPU is still making are waited for (their own submission, no lock held).
+    bool take_back(u32 begin, u32 end);
+    bool take_back_now(u32 begin, u32 end, u64 &wait_for);
+    // The calling guest thread, stopped in an access that waits for the GPU: where an interrupt is there for it, the
+    // instruction is abandoned (as by a page fault), the interrupt taken now, and the instruction run again after it. A
+    // console's CPU is never held by the GPU so; here its vertical blank and clock would wait with it, two vertical
+    // blanks in one wait reaching the game as one. Returns where there is none, or where the access cannot be abandoned.
+    void give_way();
+    // The guest threads' waits for the GPU's lock at a register access, by register (its word offset in BAR0, a write's with
+    // bit 0 set) and thread: printed where any came to a millisecond.
+    struct register_wait {
+        u64 count{}, over_1ms{}, ticks{}, worst{};
+    };
+    std::mutex register_waits_lock;
+    std::map<u32, std::array<register_wait, THREADS>> register_waits;
+    void note_register_wait(u32 offset, bool write, u64 ticks);
+    std::atomic<u64> gave_way{0};
+    std::array<lateness, THREADS> pauses{}; // each guest thread's waits in settle_kept_now
+    std::array<std::atomic<u64>, THREADS> pause_from{}; // the host counter at the one it is in, 0 in none
+    std::atomic<u64> pages_taken_back{0}, takes_refused{0};
+    // Accesses that ran on from the last one's pages, and the pages taken ahead for them (take_ahead); the most accesses
+    // that reached kept pages in one frame, and which: a game whose CPU goes through whole surfaces shows here.
+    std::atomic<u64> takes_run_on{0}, pages_ahead{0}, traps_frame{0};
+    std::atomic<u32> traps_now{0}, traps_most{0};
+    std::atomic<u64> traps_most_frame{0};
+    void take_ahead(u32 first);
     // Before an access to [physical, physical + bytes) that RAM must hold: kept bytes there put in.
     void settle_kept(u32 physical, u32 bytes) {
         if (kept_any(physical, bytes)) [[unlikely]] settle_kept_now(physical, bytes);

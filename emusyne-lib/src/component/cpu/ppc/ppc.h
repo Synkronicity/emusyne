@@ -413,6 +413,9 @@ struct core {
     // looks and finds none (its external_check). Native mtmsrd that sets EE leaves for the loop to
     // take one only while this is set; 1 (look) until the machine has looked.
     u8 irq_hint{1};
+    // While core::run executes one instruction: an access may abandon it (interrupt_taken thrown, as for a page fault) and
+    // have it run again. Never in native code or a block's cells, nor in a host call's own accesses.
+    bool abandonable{};
     void hint_interrupt() { std::atomic_ref<u8>(irq_hint).store(1, std::memory_order_release); }
     // This thread's core's shared state: its own, unless the machine pairs it with a sibling.
     core_shared own_shared{};

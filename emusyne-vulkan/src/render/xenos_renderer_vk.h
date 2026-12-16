@@ -68,6 +68,13 @@ struct xenos_renderer {
     // display read, until release_kept puts the copies overlapping a range into RAM and lets them go
     // (the command processor's release_kept: a CPU's or device's access).
     bool release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_end, std::string &error);
+    // From any thread: the pages of kept copies whose newest resolve (`serials`, by page) is there and finished, put into
+    // RAM, and RAM's from then on (renderer_port::take_back). `done` says which.
+    void take_back(u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 &wait_for);
+    // From any thread: waits for submission `number` to be retired, `most_us` at most.
+    bool wait_finished(u64 number, u32 most_us) const;
+    // Retires the batches up to submission `number` (waited for), none after it.
+    void complete_to(u64 number);
     u64 kept_released{}, kept_bytes_released{};
 
 private:
@@ -433,6 +440,9 @@ private:
         bool kept{};
         // Its encodes put off, oldest first: its bytes are these applied over `bytes` in order.
         std::vector<deferred_encode> pending;
+        // The newest submission that writes its bytes (an encode, a copy it was joined from): once that has completed
+        // they can be read, whatever is in flight after it.
+        u64 writer{};
     };
     bool lazy_encodes = true;
     u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
@@ -539,6 +549,7 @@ private:
         buffer data;
         u32 extent{}; // the destination's extent from address (render_command::dest_extent)
         u64 recorded{}; // XBOX360_STORE_CHECK's tick (render_command::recorded_tick)
+        std::vector<u8> ram_then; // and the destination's bytes in RAM then (render_command::ram_then)
         u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         bool traced{}, is_float{};
         bool float32{}; // a wide target's pixels four 32-bit floats, not halves
@@ -720,6 +731,24 @@ private:
     // A query's eight-word count block, its pass counts last and whole (xenos_renderer_vk.cpp).
     void write_count_block(u32 at, const u32 (&w)[8]);
     std::array<in_flight, IN_FLIGHT> slots{};
+    // The kept copies (memories) by 4 KB page, for take_back: changed by the render worker under the lock. A page's
+    // newest resolve, the submission after which its bytes are in the copy (NOT_READY: an encode put off), and whether the
+    // CPU has it back.
+    struct kept_copy {
+        static constexpr u64 NOT_READY = ~0ull;
+        struct page_state {
+            u64 serial{}, ready{};
+            bool taken{};
+        };
+        u32 size{};
+        buffer bytes{};
+        std::vector<page_state> pages;
+    };
+    std::mutex kept_lock;
+    std::map<u32, kept_copy> kept_copies;
+    std::atomic<u64> finished_submission{0};
+    // take_back's pages: taken, and not (none holds its newest resolve yet, an encode put off, still in flight).
+    std::array<std::atomic<u64>, 4> take_counts{};
     u32 next_slot{};
     u64 completed{};
     // A retirement's failure (a store outside RAM), returned by the next batch.

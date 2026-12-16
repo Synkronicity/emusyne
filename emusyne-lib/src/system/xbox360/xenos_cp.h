@@ -48,6 +48,15 @@ struct cp_port {
     // than the renderer's copy (on), or no longer (off). The machine traps its CPUs' and devices'
     // accesses to them while on and asks for them (core::release_kept).
     void (*kept_pages)(void *, u32 begin, u32 end, bool on){};
+    // The same, on, for resolve `serial`: `taken` gets the pages the CPU had taken back since an earlier one
+    // (take_back), trapped again now: RAM's bytes there are newer than the copy's.
+    void (*keep_pages)(void *, u32 begin, u32 end, u64 serial, std::vector<u32> *taken){};
+    // The pages from `begin` to `end` put into RAM one by one where the renderer can at once (renderer_port::take_back),
+    // and trapped no more: true where none is left kept. The rest needs release_kept.
+    bool (*take_back)(void *, u32 begin, u32 end){};
+    // By page: a bit where kept (the machine's), and the serial of the newest kept resolve over it.
+    const std::atomic<u64> *kept_bits{};
+    const std::atomic<u64> *kept_serials{};
     // Whether the page at `physical` is trapped as kept (XBOX360_STORE_CHECK's release check).
     bool (*kept_page)(void *, u32 physical){};
     // A write the CPU can see is in RAM (the read pointer's writeback, a fence, a scratch register's,
@@ -237,8 +246,19 @@ public:
     // `cause` counts it (kept_release_causes): 0 an access the machine trapped, 1 a draw or resolve
     // reading the bytes, 2 a memory export, 3 the budget, 4 the CP's own write, 5 a memory poll.
     bool release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause = 0);
+    // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region
+    // (hollow); a region with no page kept let go.
+    bool tidy_pending(char *why, size_t why_size);
+    static constexpr u32 RELEASE_WHOLE = 6; // release_kept's cause: whole regions, no page alone
     std::atomic<u64> kept_releases{0}, kept_release_bytes{0};
     std::array<std::atomic<u64>, 6> kept_release_causes{};
+    // How often the machine's own accesses (or a memory export) took small kept resolves from each 64 KB of RAM: memory a
+    // game goes round every frame, whose resolves are made in RAM's layout at once (render_command::encode_now).
+    // XBOX360_EARLY_ENCODE=0: none.
+    std::array<u8, 0x2000> taken_back{};
+    u64 encoded_early{};
+    // Kept resolves whose destination's bytes the CPU had changed between their capture and their pages' trapping.
+    std::atomic<u64> captures_renewed{0};
 private:
     std::vector<pending_surface> pending;
     // Resolves counted (render_command::serial).

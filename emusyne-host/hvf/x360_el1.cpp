@@ -12,6 +12,9 @@
 #include "x86_resident.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -224,12 +227,12 @@ bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &con
 
 namespace {
 // The machine's CPU workers (helpers/cpu_workers.h): XBOX360_THREADED asks for them. The VM gets a
-// vCPU for each of the 360's threads, one for the machine's device thread and one for its helper
-// (the shared jobs) before it exists, and seven host threads wait outside it until the machine,
+// vCPU for each of the 360's threads, one for the machine's device thread, one for its helper
+// (the shared jobs) and one for its GPU, before it exists, and eight host threads wait outside it until the machine,
 // from inside, starts them; each then enters on its own vCPU and runs its worker (1-5 the guest's
-// threads, 6 the device thread, 7 the helper; one the machine does not use returns at once). A
+// threads, 6 the device thread, 7 the helper, 8 the GPU; one the machine does not use returns at once). A
 // worker sleeps in WFI and is woken by el1::wake.
-constexpr unsigned WORKERS = 7;
+constexpr unsigned WORKERS = 8;
 struct worker_hosts {
     std::array<std::thread, WORKERS> threads;
     std::atomic<bool> go{}, abandon{}, started{};
@@ -255,7 +258,10 @@ bool start_workers(void *, unsigned count, int (*worker)(void *, unsigned), void
     return true;
 }
 
-void sleep_worker(void *) { __asm__ volatile("wfi" ::: "memory"); }
+void sleep_worker(void *) {
+    __asm__ volatile("wfi" ::: "memory");
+    woke();
+}
 
 void wake_worker(void *, unsigned index) {
     if (index <= WORKERS) wake(workers.vcpu_of[index].load(std::memory_order_acquire));
@@ -263,6 +269,22 @@ void wake_worker(void *, unsigned index) {
 
 void kick_worker(void *, unsigned index) {
     if (index <= WORKERS) kick(workers.vcpu_of[index].load(std::memory_order_acquire));
+}
+
+// The machine's clock (the device thread, where the GPU has a thread of its own): some tens of microseconds of work each
+// millisecond, and every guest thread's time behind it when it is late. Under macOS's ordinary priorities it woke up to 76
+// ms late where the guest and the renderer kept every core busy. XBOX360_CLOCK_RT=0: as the others.
+constexpr unsigned CLOCK_WORKER = 6;
+void clock_priority() {
+    const char *const asked = std::getenv("XBOX360_CLOCK_RT"), *const gpu = std::getenv("XBOX360_GPU_THREAD");
+    if ((asked && asked[0] == '0') || (gpu && gpu[0] == '0')) return;
+    mach_timebase_info_data_t base{};
+    if (mach_timebase_info(&base) != KERN_SUCCESS || !base.numer) return;
+    const auto us = [&](uint64_t n) { return static_cast<uint32_t>(n * 1000 * base.denom / base.numer); };
+    thread_time_constraint_policy_data_t policy{us(1000), us(150), us(500), 1};
+    if (const kern_return_t rc = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                                                   THREAD_TIME_CONSTRAINT_POLICY_COUNT))
+        std::fprintf(stderr, "[el1-x360] the clock's thread is not real time (thread_policy_set %d): it may wake late\n", rc);
 }
 
 void prepare_workers() {
@@ -305,6 +327,7 @@ void prepare_workers() {
                 std::fprintf(stderr, "[el1-x360] worker %u: its heap could not be registered with the VM\n", k);
                 return;
             }
+            if (k == CLOCK_WORKER) clock_priority();
             enter([](void *) -> int {
                 workers.vcpu_of[index].store(current_vcpu(), std::memory_order_release);
                 workers.started.store(true, std::memory_order_release);

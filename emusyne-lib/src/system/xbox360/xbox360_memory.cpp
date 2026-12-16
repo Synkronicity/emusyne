@@ -2,11 +2,15 @@
 #include "helpers/wall_stamp.h"
 #include "helpers/ram_write_log.h"
 #include <atomic>
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <set>
 #include <tuple>
+#include <unordered_map>
+#include <vector>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -311,8 +315,9 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
     return true;
 }
 
-void core::mark_kept(u32 begin, u32 end, bool on) {
+void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *taken) {
     if (end <= begin || begin >= RAM_SIZE) return;
+    const std::lock_guard held_pages(kept_lock);
     const u32 first = begin >> 12, last = static_cast<u32>(std::min<u64>(u64{end} - 1, RAM_SIZE - 1) >> 12);
     u32 run = ~0u;
     bool marked = false;
@@ -325,7 +330,12 @@ void core::mark_kept(u32 begin, u32 end, bool on) {
     };
     for (u32 page = first; page <= last; ++page) {
         const u64 bit = u64{1} << (page & 63);
+        if (taken_bits[page >> 6] & bit) {
+            taken_bits[page >> 6] &= ~bit;
+            if (on && taken) taken->push_back(page);
+        }
         if (on) {
+            if (serial) kept_serials[page].store(serial, std::memory_order_relaxed);
             // (Most resolves go where the last went: their pages marked already, nothing written.)
             if (!(kept_bits[page >> 6].load(std::memory_order_relaxed) & bit) &&
                 !(kept_bits[page >> 6].fetch_or(bit, std::memory_order_acq_rel) & bit)) {
@@ -343,8 +353,130 @@ void core::mark_kept(u32 begin, u32 end, bool on) {
     if (marked) xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // the interpreter's cached pointers dropped
 }
 
+bool core::take_back(u32 begin, u32 end) {
+    // (A quarter of a millisecond at a time, 50 ms in all, interrupts looked for between.)
+    for (u32 round = 0; round < 200; ++round) {
+        u64 wait_for = 0;
+        if (take_back_now(begin, end, wait_for)) return true;
+        const auto &r = xenos_gpu.cp.renderer;
+        if (!wait_for || !r.wait_finished) return false;
+        give_way();
+        r.wait_finished(r.context, wait_for, 250);
+    }
+    return false;
+}
+
+// What reaches a kept page now (bytes_at): 0 a CPU's read, 1 its write, 2 a device.
+static thread_local int kept_direction = 2;
+
+void core::note_register_wait(u32 offset, bool write, u64 ticks) {
+    const PPC::core *c = tls_cpu;
+    if (!c || c->regs.pir >= THREADS || !host_clock.counter_hz) return;
+    const std::lock_guard held(register_waits_lock);
+    register_wait &w = register_waits[offset | write][c->regs.pir];
+    ++w.count, w.ticks += ticks, w.worst = std::max(w.worst, ticks), w.over_1ms += ticks > host_clock.counter_hz / 1000;
+}
+
+void core::give_way() {
+    static const bool off = test_env("XBOX360_GIVE_WAY") && test_env("XBOX360_GIVE_WAY")[0] == '0';
+    PPC::core *const c = tls_cpu;
+    // A CPU's own access to RAM only: one that reached a device is part done (a disc's transfer, started by the store).
+    if (off || kept_direction == 2 || !c || !c->abandonable || !c->mem.external_check || !(c->regs.msr & PPC::MSR_EE) || !free_running.load(std::memory_order_acquire)) return;
+    if (dec_local) c->check_live_dec();
+    if (iic.deliverable(c->regs.pir) == IIC::VECTOR_NONE && !std::atomic_ref<bool>(c->dec_pending).load(std::memory_order_acquire)) return;
+    // The interrupt's return address is the instruction itself.
+    const u64 next = c->regs.pc, taken = c->interrupts_taken;
+    c->regs.pc = c->cia;
+    c->mem.external_check(c->mem.ctx, *c);
+    if (c->interrupts_taken == taken) {
+        c->regs.pc = next;
+        return;
+    }
+    gave_way.fetch_add(1, std::memory_order_relaxed);
+    throw PPC::interrupt_taken{};
+}
+
+bool core::take_back_now(u32 begin, u32 end, u64 &wait_for) {
+    constexpr u32 MOST = 256; // pages at a time: a wider range is a surface's, better released whole
+    static const bool off = test_env("XBOX360_TAKE_BACK") && test_env("XBOX360_TAKE_BACK")[0] == '0';
+    const auto &r = xenos_gpu.cp.renderer;
+    if (off || !r.take_back || end <= begin || begin >= RAM_SIZE) return false;
+    const u32 first = begin >> 12, last = static_cast<u32>(std::min<u64>(u64{end} - 1, RAM_SIZE - 1) >> 12);
+    if (last - first >= MOST) return false;
+    std::array<u32, MOST> pages;
+    std::array<u64, MOST> serials;
+    std::array<bool, MOST> done{};
+    const std::lock_guard held(kept_lock);
+    u32 n = 0;
+    for (u32 page = first; page <= last; ++page)
+        if ((kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1)
+            pages[n] = page << 12, serials[n++] = kept_serials[page].load(std::memory_order_relaxed);
+    if (!n) return true;
+    r.take_back(r.context, ram, pages.data(), serials.data(), n, done.data(), &wait_for);
+    u32 got = 0;
+    for (u32 i = 0; i < n; ++i)
+        if (done[i]) {
+            const u32 page = pages[i] >> 12;
+            const u64 bit = u64{1} << (page & 63);
+            taken_bits[page >> 6] |= bit;
+            // Its bytes are in RAM: seen so by whoever sees it trapped no more.
+            kept_bits[page >> 6].fetch_and(~bit, std::memory_order_acq_rel);
+            kept_count.fetch_sub(1, std::memory_order_acq_rel);
+            ++got;
+        }
+    pages_taken_back.fetch_add(got, std::memory_order_relaxed);
+    if (got < n) takes_refused.fetch_add(1, std::memory_order_relaxed);
+    return got == n;
+}
+
+// The calling thread's access at page `first` is served: where it ran on from the pages an earlier one of its took, more
+// pages after it, twice as many each time (to 1 MB), so a CPU that goes through a whole surface stops a few times, not
+// once a page; one that touches a page here and there takes that page alone. Each thread follows four such runs (a copy
+// reads one and writes another). Only pages the GPU has finished; none waited for. XBOX360_TAKE_RUN=0: none.
+void core::take_ahead(u32 first) {
+    static const bool off = test_env("XBOX360_TAKE_RUN") && test_env("XBOX360_TAKE_RUN")[0] == '0';
+    if (off) return;
+    struct run {
+        u32 next{~0u}, pages{};
+        u64 used{};
+    };
+    static thread_local std::array<run, 4> runs;
+    static thread_local u64 clock = 0;
+    run *r = nullptr;
+    for (auto &k : runs)
+        if (k.next == first) r = &k;
+    if (r) {
+        r->pages = std::min(r->pages * 2, 256u);
+        const u64 before = pages_taken_back.load(std::memory_order_relaxed);
+        u64 wait_for = 0;
+        take_back_now((first + 1) << 12, static_cast<u32>(std::min<u64>(u64{first + r->pages} << 12, RAM_SIZE)), wait_for);
+        takes_run_on.fetch_add(1, std::memory_order_relaxed);
+        pages_ahead.fetch_add(pages_taken_back.load(std::memory_order_relaxed) - before, std::memory_order_relaxed);
+    } else {
+        r = &*std::min_element(runs.begin(), runs.end(), [](const run &a, const run &b) { return a.used < b.used; });
+        r->pages = 1;
+    }
+    r->used = ++clock;
+    // Where it will stop next, if it runs on: the first page still kept.
+    r->next = first + 1;
+    while (r->next < first + 256 && r->next < RAM_SIZE >> 12 && !kept_page(r->next << 12)) ++r->next;
+}
+
 void core::settle_kept_now(u32 physical, u32 bytes) {
     kept_traps.fetch_add(1, std::memory_order_relaxed);
+    if (const u64 f = frames; traps_frame.exchange(f, std::memory_order_relaxed) != f) traps_now.store(0, std::memory_order_relaxed);
+    if (const u32 n = traps_now.fetch_add(1, std::memory_order_relaxed) + 1; n > traps_most.load(std::memory_order_relaxed))
+        traps_most.store(n, std::memory_order_relaxed), traps_most_frame.store(frames, std::memory_order_relaxed);
+    // Each stretch the thread stands here with no interrupt taken, one ended by an interrupt (give_way's throw) too.
+    struct pause_note {
+        core &m;
+        u64 from;
+        ~pause_note() {
+            if (const PPC::core *c = tls_cpu; c && c->regs.pir < THREADS && m.host_clock.counter_hz)
+                m.pause_from[c->regs.pir] = 0, m.pauses[c->regs.pir].note(static_cast<u64>(static_cast<unsigned __int128>(m.host_clock.counter() - from) * 3'200'000'000ull / m.host_clock.counter_hz), m.frames);
+        }
+    } pause{*this, host_clock.counter()};
+    if (const PPC::core *c = tls_cpu; c && c->regs.pir < THREADS) pause_from[c->regs.pir] = pause.from;
     // XBOX360_KEPT_LOG=from_frame (a debugging aid): each CPU or device access that reaches a resolve kept on the
     // GPU, from that frame on: what reads the GPU's output, and from where (the first 4000).
     static const u64 kept_log_from = test_env("XBOX360_KEPT_LOG") ? std::strtoull(test_env("XBOX360_KEPT_LOG"), nullptr, 0) : 0;
@@ -358,8 +490,31 @@ void core::settle_kept_now(u32 physical, u32 bytes) {
     const u32 end = static_cast<u32>(std::min<u64>((u64{physical} + bytes + 0xfff) & ~u64{0xfff}, RAM_SIZE));
     char why[240];
     bool ok;
-    {
-        const gpu_guard held(*this);
+    // Where the time goes: its pages waited for, the GPU's lock, the release under it.
+    struct stage_note {
+        std::array<std::atomic<u64>, 3> &ticks;
+        u64 from;
+        u32 stage;
+        void next() {
+            const u64 now = machine_lock::ticks();
+            ticks[stage].fetch_add(now - from, std::memory_order_relaxed);
+            from = now, ++stage;
+        }
+        ~stage_note() { if (stage < 3) next(); }
+    } stages{pause_stages, machine_lock::ticks(), 0};
+    if (take_back(begin, end)) ok = true, take_ahead((end - 1) >> 12);
+    else {
+        // (Another thread may hold the GPU's lock long: interrupts taken meanwhile.)
+        stages.next();
+        if (threaded)
+            for (u32 n = 0; n < 2000 && !gpu_mutex.try_lock(); ++n) {
+                give_way();
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                if (n == 1999) gpu_mutex.lock();
+            }
+        else gpu_mutex.lock();
+        const std::unique_lock held(gpu_mutex, std::adopt_lock);
+        stages.next();
         ok = xenos_gpu.cp.release_kept(begin, end, why, sizeof why);
     }
     if (!ok) {
@@ -372,6 +527,10 @@ void core::settle_kept_now(u32 physical, u32 bytes) {
 u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
     if (t.what == translation::kind::ram) {
         if (!ram || t.physical + size > RAM_SIZE) return nullptr;
+        const struct direction {
+            direction(bool w) { kept_direction = w; }
+            ~direction() { kept_direction = 2; } // (left by give_way's throw too)
+        } held(writing);
         settle_kept(static_cast<u32>(t.physical), size); // a resolve kept on the GPU there: into RAM first
         return ram + t.physical;
     }
@@ -887,6 +1046,11 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == audio_bar ? audio.write(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
              : device == xma_bar ? xma.write(offset, reg, why, sizeof why)
                               : smc.write(offset, reg, why, sizeof why);
+        // Its clock armed again with a millisecond owed (smc.clock_tick): the next at once.
+        if (smc.clock_raise) {
+            smc.clock_raise = false;
+            pci_interrupt(0);
+        }
         // A reply the SMC queued while its SMI interrupt is enabled: routing slot 3.
         if (smc.smi_raise) {
             smc.smi_raise = false;
@@ -1230,7 +1394,8 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
             bool ok;
             {
                 std::optional<gpu_guard> held;
-                if (!GPU::core::is_display(io - base)) held.emplace(*this);
+                const u64 asked = machine_lock::ticks();
+                if (!GPU::core::is_display(io - base)) held.emplace(*this), note_register_wait(io - base, false, machine_lock::ticks() - asked);
                 ok = xenos_gpu.read(io - base, reg, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), why, sizeof why);
             }
             if (ok) return swap_lanes(reg, 4);
@@ -1407,7 +1572,7 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
             // goes on at once (XENOS::core::post_wptr).
             if (io - base == XENOS::REG::CP_RB_WPTR * 4 && device_thread && free_running.load(std::memory_order_acquire)) {
                 xenos_gpu.cp.post_wptr(std::byteswap(static_cast<u32>(swap_lanes(value, 4))));
-                free_wake(DEVICE);
+                free_wake(gpu_host());
                 return;
             }
             if (u32 number = std::byteswap(static_cast<u32>(swap_lanes(value, 4))); xenos_gpu.cp.lock_free((io - base) / 4, true, number))
@@ -1419,6 +1584,7 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
                 std::optional<gpu_guard> held;
                 if (!GPU::core::is_display(io - base)) held.emplace(*this);
                 const u64 t1 = machine_lock::ticks();
+                if (held) note_register_wait(io - base, true, t1 - t0);
                 ok = xenos_gpu.write(io - base, static_cast<u32>(swap_lanes(value, 4)), why, sizeof why);
                 gpu_write_wait_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
                 gpu_write_ticks.fetch_add(machine_lock::ticks() - t1, std::memory_order_relaxed);

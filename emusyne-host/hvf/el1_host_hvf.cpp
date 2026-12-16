@@ -896,6 +896,27 @@ void set_kick_handler(kick_handler handler, void *opaque) {
 
 // hv_vcpus_exit on a vCPU out of hv_vcpu_run is kept: its next run exits at once (measured), so
 // a kick is never lost, however it falls against the run loop's check of the flag.
+// EL1_LATE_LOG=ms (a debugging aid): each sleep that ended that late, each exit the host held that long, and (woke, from
+// the guest) each entry that took that long to reach guest code.
+static double late_ms(uint64_t ticks) {
+    static const mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t b{}; mach_timebase_info(&b); return b; }();
+    return static_cast<double>(ticks) * tb.numer / tb.denom / 1e6;
+}
+static const uint64_t late_log_ticks = [] {
+    const char *const asked = getenv("EL1_LATE_LOG");
+    return asked ? static_cast<uint64_t>(strtod(asked, nullptr) / late_ms(1)) : 0;
+}();
+static std::array<std::atomic<uint64_t>, max_vcpus> run_started{};
+void woke() {
+    if (!late_log_ticks) return;
+    const unsigned v = current_vcpu();
+    uint64_t now;
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+    const uint64_t from = v < max_vcpus ? run_started[v].load(std::memory_order_relaxed) : 0;
+    if (from && now > from && now - from > late_log_ticks)
+        fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: its entry took %.2f ms to reach guest code\n", v, late_ms(now), late_ms(now - from));
+}
+
 bool kick(unsigned vcpu) {
     if (vcpu_count < 2 || vcpu >= vcpus_created) return false;
     signals[vcpu].kicked.store(true, std::memory_order_release);
@@ -1738,6 +1759,8 @@ int enter(int (*fn)(void *), void *arg) {
         mach_timebase_info(&tb);
         test_abandon_due.store(mach_absolute_time() + test_abandon_ms * 1000000ull * tb.denom / tb.numer, std::memory_order_relaxed);
     }
+    uint64_t exit_at = 0, exit_x16 = 0;
+    bool exit_slept = false;
     const uint64_t test_abandon_at = vcpu_index == 1 ? test_abandon_due.load(std::memory_order_relaxed) : 0;
     for (;;) {
         // Another vCPU was left mid-run (note_abandoned): this one leaves too, the guest with it.
@@ -1755,7 +1778,20 @@ int enter(int (*fn)(void *), void *arg) {
         vcpu_sampler &sampler = vcpu_samplers[vcpu_index];
         const bool sampling_now = vcpu_sampling_on.load(std::memory_order_relaxed);
         if (sampling_now) sampler.in_vm.store(true, std::memory_order_release);
+        if (late_log_ticks) {
+            const uint64_t now = mach_absolute_time();
+            run_started[vcpu_index].store(now, std::memory_order_relaxed);
+            if (exit_at && now - exit_at > late_log_ticks && !exit_slept)
+                fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: an exit took %.2f ms on the host (reason %u, class %#x, x16 %lld)\n", vcpu_index, late_ms(now), late_ms(now - exit_at),
+                        exit_info->reason, static_cast<unsigned>(exit_info->exception.syndrome >> 26), static_cast<long long>(exit_x16));
+            exit_slept = false;
+        }
         EL1_CHECK(hv_vcpu_run(vcpu));
+        if (late_log_ticks) {
+            exit_at = mach_absolute_time();
+            if ((exit_info->exception.syndrome >> 26) == 0x16 || (exit_info->exception.syndrome >> 26) == 0x15) hv_vcpu_get_reg(vcpu, HV_REG_X16, &exit_x16);
+            else exit_x16 = 0;
+        }
         signal.in_guest.store(false, std::memory_order_release);
         if (sampling_now) {
             sampler.in_vm.store(false, std::memory_order_release);
@@ -1850,7 +1886,12 @@ int enter(int (*fn)(void *), void *arg) {
             EL1_CHECK(hv_vcpu_get_vtimer_offset(vcpu, &offset));
             if (several) {
                 vcpu_samplers[vcpu_index].outside.store(1, std::memory_order_relaxed);
-                sleep_until_wake(signal, (ctl & 1) && !(ctl & 2) ? compare + offset : 0);
+                const uint64_t until = (ctl & 1) && !(ctl & 2) ? compare + offset : 0;
+                sleep_until_wake(signal, until);
+                exit_slept = true;
+                if (late_log_ticks && until)
+                    if (const uint64_t now = mach_absolute_time(); now > until && now - until > late_log_ticks)
+                        fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: its sleep ended %.2f ms late (asked %.2f ms before its end)\n", vcpu_index, late_ms(now), late_ms(now - until), until > exit_at ? late_ms(until - exit_at) : -late_ms(exit_at - until));
                 vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
             } else if ((ctl & 1) && !(ctl & 2)) {
                 const uint64_t target = compare + offset;

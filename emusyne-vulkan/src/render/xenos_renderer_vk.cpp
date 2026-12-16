@@ -1119,6 +1119,10 @@ void xenos_renderer::teardown() {
     samplers.clear();
     free_image(dummy_texture);
     free_buffer(dummy_vertices);
+    if (take_counts[0] + take_counts[1] + take_counts[2] + take_counts[3])
+        std::fprintf(stderr, "[xenos renderer] pages taken back alone %llu; not: newest resolve not recorded yet %llu, its encode put off %llu, in flight %llu\n",
+                     static_cast<unsigned long long>(take_counts[0]), static_cast<unsigned long long>(take_counts[1]),
+                     static_cast<unsigned long long>(take_counts[2]), static_cast<unsigned long long>(take_counts[3]));
     if (encodes_deferred)
         std::fprintf(stderr, "[xenos renderer] kept resolves' encodes put off %llu: run when read %llu, dropped unread %llu\n",
                      static_cast<unsigned long long>(encodes_deferred), static_cast<unsigned long long>(encodes_flushed),
@@ -1128,6 +1132,11 @@ void xenos_renderer::teardown() {
         free_buffer(m.bytes);
     }
     memories.clear();
+    {
+        const std::lock_guard held(kept_lock);
+        kept_copies.clear();
+        finished_submission = 0;
+    }
     drain_pools();
     for (auto &slot : slots) {
         if (slot.fence) vkDestroyFence(device, slot.fence, nullptr);
@@ -3370,7 +3379,24 @@ void xenos_renderer::retire(in_flight &slot) {
         const bool in_ram = memory && memory->ram && u64{r.address} + size_t{r.extent} <= memory->ram_size;
         if (encoded && !verify_encode) {
             if (in_ram) X::check_renderer_store(r.address, r.address + r.extent, r.recorded, "a read-back resolve's store");
-            if (in_ram) store_encoded(r, memory->ram + r.address, nullptr);
+            if (in_ram && r.ram_then.size() == r.extent) {
+                // XBOX360_STORE_CHECK: the bytes this store changes that are not as they were when the resolve was
+                // recorded: written since, by the CPU, or by another resolve's store into the same place.
+                const u8 *ram = memory->ram + r.address;
+                const std::vector<u8> before(ram, ram + r.extent);
+                store_encoded(r, memory->ram + r.address, nullptr);
+                u32 newer = 0, first = 0;
+                for (u32 i = 0; i < r.extent; ++i)
+                    if (ram[i] != before[i] && before[i] != r.ram_then[i] && !newer++) first = i;
+                static u64 stores = 0, over = 0;
+                over += newer != 0;
+                if (newer && over <= 400)
+                    std::fprintf(stderr, "[xenos store check] a read-back resolve's store into %08x+%x overwrites %u bytes written since it was recorded (first %08x)\n",
+                                 r.address, r.extent, newer, r.address + first);
+                if (++stores % 2000 == 0)
+                    std::fprintf(stderr, "[xenos store check] read-back resolves' stores %llu, %llu over bytes written since\n",
+                                 static_cast<unsigned long long>(stores), static_cast<unsigned long long>(over));
+            } else if (in_ram) store_encoded(r, memory->ram + r.address, nullptr);
             else if (deferred_error.empty()) deferred_error = "xenos renderer: a resolve's store is outside RAM";
             free_buffer(r.data);
             free_buffer(r.stencil);
@@ -3805,6 +3831,7 @@ void xenos_renderer::retire(in_flight &slot) {
     slot.made.images.clear();
     slot.used = false;
     completed = slot.number;
+    finished_submission.store(completed, std::memory_order_release);
     // A composed picture's publication (present), once its batch is done.
     for (auto &ready : slot.on_retire) ready();
     slot.on_retire.clear();
@@ -4098,6 +4125,14 @@ void xenos_renderer::write_after(u32 at, u32 stored) {
 
 bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed) {
     if (m.pending.empty()) return true;
+    m.writer = submissions + 1; // the batch being recorded
+    {
+        const std::lock_guard held(kept_lock);
+        for (auto &[base, k] : kept_copies)
+            if (k.bytes.handle == m.bytes.handle)
+                for (auto &p : k.pages)
+                    if (p.ready == kept_copy::NOT_READY) p.ready = m.writer;
+    }
     const phase_note was = phase_now;
     if (timed && times.phases) phase(PHASE_ENCODE);
     // The pixels' copies and earlier writes into the copy before the encodes; each encode after the last (they may
@@ -4176,6 +4211,58 @@ void xenos_renderer::complete(bool wait) {
     }
 }
 
+void xenos_renderer::take_back(u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 &wait_for) {
+    const std::lock_guard held(kept_lock);
+    bool only_flight = true;
+    u64 newest = 0;
+    const u64 finished = finished_submission.load(std::memory_order_acquire);
+    for (u32 n = 0; n < count; ++n) {
+        const u32 at = pages[n];
+        kept_copy *from = nullptr;
+        kept_copy::page_state *state = nullptr;
+        u32 base = 0;
+        bool part = false;
+        for (auto &[b, k] : kept_copies) {
+            if (b >= at + 0x1000) break;
+            if (u64{b} + k.size <= at) continue;
+            auto &p = k.pages[(at >> 12) - (b >> 12)];
+            // A copy that begins or ends inside the page: another may hold the rest, so the whole copies' release does it.
+            part |= !p.taken && (b > at || u64{b} + k.size < u64{at} + 0x1000);
+            if (!p.taken && (!state || p.serial > state->serial)) from = &k, state = &p, base = b;
+        }
+        const u32 why = part || !state || state->serial < serials[n] ? 1 : state->ready == kept_copy::NOT_READY ? 2 : state->ready > finished ? 3 : 0;
+        take_counts[why].fetch_add(1, std::memory_order_relaxed);
+        if (why == 3) newest = std::max(newest, state->ready);
+        else if (why) only_flight = false;
+        if (why) continue;
+        vmaInvalidateAllocation(vk->allocator, from->bytes.allocation, at - base, 0x1000);
+        std::memcpy(ram + at, static_cast<const u8 *>(from->bytes.mapped) + (at - base), 0x1000);
+        jsm::g_ram_write_log.note(ram + at, 0x1000);
+        for (auto &[b, k] : kept_copies)
+            if (b < at + 0x1000 && u64{b} + k.size > at) k.pages[(at >> 12) - (b >> 12)].taken = true;
+        done[n] = true;
+    }
+    wait_for = only_flight ? newest : 0;
+}
+
+bool xenos_renderer::wait_finished(u64 number, u32 most_us) const {
+    // (Polled: the worker retires a batch after each job, and at once where it has none.)
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(most_us); finished_submission.load(std::memory_order_acquire) < number;) {
+        if (std::chrono::steady_clock::now() > until) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return true;
+}
+
+void xenos_renderer::complete_to(u64 number) {
+    for (u32 i = 0; i < IN_FLIGHT; ++i) {
+        in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
+        if (!slot.used) continue;
+        if (slot.number > number) break;
+        retire(slot);
+    }
+}
+
 bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_end, std::string &error) {
     out_begin = out_end = 0;
     // (Kept copies only: one a readback still writes into RAM goes by the retired-serial rule.)
@@ -4183,14 +4270,18 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
     for (const auto &[base, m] : memories)
         if (m.kept && base < end && u64{base} + m.size > begin) any = true;
     if (!any) return true;
-    // Every batch done (their encodes into the copies among them, and every draw and picture that
-    // reads them), then each copy there into RAM as it is (its bytes are the range's as RAM holds
-    // them) and let go.
-    complete(true);
-    // Their put-off encodes first, in a submission of their own (every batch has retired: the next slot is free).
+    // The newest batch that writes one of them done, then each copy there into RAM as it is (its bytes are the range's as
+    // RAM holds them) and let go: its buffer once the batches in flight, whose draws may read it, have retired. Batches
+    // after that one are not waited for (XBOX360_RELEASE_WAIT_ALL=1: every batch, as before 2026-12-15: Rise of the Tomb
+    // Raider's CPU writes each frame's data over the last one's resolves, and waited ~35 ms a time, 50 times a second).
+    // With encodes put off, every batch: they go in a submission of their own, in the next slot.
+    static const bool wait_all = std::getenv("XBOX360_RELEASE_WAIT_ALL") && std::getenv("XBOX360_RELEASE_WAIT_ALL")[0] == '1';
     bool put_off = false;
+    u64 writer = 0;
     for (const auto &[base, m] : memories)
-        if (m.kept && base < end && u64{base} + m.size > begin && !m.pending.empty()) put_off = true;
+        if (m.kept && base < end && u64{base} + m.size > begin) put_off |= !m.pending.empty(), writer = std::max(writer, m.writer);
+    if (wait_all || put_off) complete(true);
+    else complete_to(writer);
     if (put_off) {
         submit_drain();
         in_flight &slot = slots[next_slot];
@@ -4225,12 +4316,17 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
             // XBOX360_STORE_CHECK: the bytes it changes on pages not trapped as kept, where RAM's
             // bytes may be newer than the copy's (the CPU's, since the copy captured or read them back).
             static const bool store_check = std::getenv("XBOX360_STORE_CHECK") != nullptr;
+            const auto page_taken = [&](u32 copy, u32 at) {
+                const std::lock_guard held(kept_lock);
+                const auto k = kept_copies.find(copy);
+                return k != kept_copies.end() && k->second.pages[(at >> 12) - (copy >> 12)].taken;
+            };
             if (store_check && memory->kept_page) {
                 const u8 *from = static_cast<const u8 *>(m.bytes.mapped);
                 u32 changed = 0, pages = 0, first = 0, trapped = 0;
                 for (u32 at = base & ~0xfffu; at < base + m.size; at += 0x1000) {
                     const u32 b = std::max(at, base), e = std::min(at + 0x1000, base + m.size);
-                    if (memory->kept_page(memory->context, at)) {
+                    if (memory->kept_page(memory->context, at) || page_taken(base, at)) {
                         ++trapped;
                         continue;
                     }
@@ -4244,14 +4340,35 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
                     std::fprintf(stderr, "[xenos store check] a kept resolve's release into %08x-%08x changes %u bytes on %u untrapped pages "
                                          "(first %08x; %u pages trapped)\n", base, base + m.size, changed, pages, first, trapped);
             }
-            std::memcpy(memory->ram + base, m.bytes.mapped, m.size);
-            jsm::g_ram_write_log.note(memory->ram + base, m.size);
+            // The pages the CPU has back (take_back) are RAM's: the rest, a run of pages at a time. Its record goes with it,
+            // under the lock: a page is taken before this copy or not at all.
+            const std::lock_guard held(kept_lock);
+            const auto record = kept_copies.find(base);
+            const auto has_back = [&](u32 page) {
+                return record != kept_copies.end() && record->second.pages[page - (base >> 12)].taken;
+            };
+            const u32 last = static_cast<u32>((u64{base} + m.size - 1) >> 12);
+            for (u32 page = base >> 12; page <= last;) {
+                if (has_back(page)) {
+                    ++page;
+                    continue;
+                }
+                u32 to = page + 1;
+                while (to <= last && !has_back(to)) ++to;
+                const u32 b = std::max(page << 12, base), e = static_cast<u32>(std::min<u64>(u64{to} << 12, u64{base} + m.size));
+                std::memcpy(memory->ram + b, static_cast<const u8 *>(m.bytes.mapped) + (b - base), e - b);
+                jsm::g_ram_write_log.note(memory->ram + b, e - b);
+                kept_bytes_released += e - b;
+                page = to;
+            }
+            if (record != kept_copies.end()) kept_copies.erase(record);
             ++kept_released;
-            kept_bytes_released += m.size;
         }
         lo = std::min<u64>(lo, base), hi = std::max<u64>(hi, u64{base} + m.size);
         census_read(base, base + m.size, census_reads_release);
-        free_buffer(m.bytes);
+        // (The newest batch in flight holds it until it retires, after every one before it.)
+        if (in_flight &newest = slots[(next_slot + IN_FLIGHT - 1) % IN_FLIGHT]; newest.used) newest.made.buffers.push_back(m.bytes), m.bytes = {};
+        else free_buffer(m.bytes);
         it = memories.erase(it);
     }
     if (hi > lo) out_begin = static_cast<u32>(lo), out_end = static_cast<u32>(std::min<u64>(hi, 0xffffffffu));
@@ -5372,7 +5489,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 std::fprintf(stderr, " %08x+%x (kept %d, put off %zu)", b, old.size, int(old.kept), old.pending.size());
             std::fprintf(stderr, "\n");
         }
-        gpu_memory m{{}, size, ++memory_writes, c.serial, c.recorded_tick, c.keep};
+        // (By name: filled in by position, a field added in the middle had turned `kept` off, and the boot's check E74.)
+        gpu_memory m{.size = size, .written = ++memory_writes, .serial = c.serial, .recorded = c.recorded_tick, .kept = c.keep};
         for (const auto &[b, old] : joined)
             if (old.recorded && (!m.recorded || old.recorded < m.recorded)) m.recorded = old.recorded;
         if (c.chain && joined.size() == 1 && joined[0].first == base && joined[0].second.size == size) {
@@ -5439,7 +5557,48 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 made.buffers.push_back(old.bytes);
             }
         }
+        m.writer = submissions + 1; // the batch being recorded
         memories[base] = m;
+        // Pages the CPU had taken back from a copy this one carries on: RAM's bytes over it before the encode (after
+        // everything before it in the batch that reads the copy).
+        if (!c.taken_pages.empty()) {
+            memory_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            for (const auto &p : c.taken_pages) {
+                const u64 b = std::max<u64>(p.address, base), e = std::min<u64>(u64{p.address} + p.bytes.size(), u64{base} + size) & ~u64{3};
+                if (e > b) vkCmdUpdateBuffer(cb, m.bytes.handle, b - base, e - b, p.bytes.data() + (b - p.address));
+            }
+            memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        {
+            // Its pages' record, for take_back: the joined copies' carried over (their bytes in the new copy once this
+            // batch is done), this resolve's own pages new.
+            const std::lock_guard held(kept_lock);
+            kept_copy k;
+            k.size = size;
+            k.bytes = m.bytes;
+            k.pages.resize(((u64{base} + size - 1) >> 12) - (base >> 12) + 1);
+            const bool in_place = joined.size() == 1 && joined[0].second.bytes.handle == m.bytes.handle;
+            for (const auto &[b, old] : joined)
+                if (const auto was = kept_copies.find(b); was != kept_copies.end()) {
+                    for (size_t i = 0; i < was->second.pages.size(); ++i) {
+                        const auto &from = was->second.pages[i];
+                        auto &to = k.pages[(b >> 12) - (base >> 12) + i];
+                        to.serial = std::max(to.serial, from.serial);
+                        to.ready = in_place ? from.ready : m.writer;
+                        to.taken |= from.taken;
+                    }
+                    kept_copies.erase(was);
+                }
+            kept_copies.erase(base);
+            if (m.kept && size) {
+                const u64 end = std::min<u64>(u64{dest} + std::max(need, 1u), u64{base} + size);
+                for (u64 page = dest >> 12; page <= (end - 1) >> 12; ++page)
+                    k.pages[page - (base >> 12)] = {c.serial, m.writer, false};
+                kept_copies.emplace(base, std::move(k));
+            }
+        }
         const u32 info = c.reg(CTX::RB_COPY_DEST_INFO);
         resolve_push push{};
         push.rect_x = c.rect_x;
@@ -5509,7 +5668,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             }
         }
         gpu_memory &mem = memories[base];
-        if (lazy_encodes && c.keep && !c.traced && !verify_encode) {
+        if (lazy_encodes && c.keep && !c.encode_now && !c.traced && !verify_encode) {
             // Kept: put off until something reads the copy. One a later resolve writes every texel of is dropped (the
             // same destination, layout and format, its rectangle within this one's), and past 8 put off on one copy
             // they run (their pixels held meanwhile).
@@ -5538,6 +5697,11 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             e.rect_x = c.rect_x, e.rect_y = c.rect_y, e.rect_w = c.rect_w, e.rect_h = c.rect_h;
             mem.pending.push_back(std::move(e));
             ++encodes_deferred;
+            // Its pages' bytes are not there until it runs (after any flush above, which readies the pages before it).
+            const std::lock_guard held(kept_lock);
+            if (const auto k = kept_copies.find(base); k != kept_copies.end())
+                for (u64 page = dest >> 12; page <= (u64{dest} + std::max(need, 1u) - 1) >> 12; ++page)
+                    if (const size_t i = page - (base >> 12); i < k->second.pages.size()) k->second.pages[i].ready = kept_copy::NOT_READY;
             return true;
         }
         // Encoded now: after the copy's put-off ones.
@@ -6908,6 +7072,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         b.data = r.readback;
         b.extent = c.dest_extent;
         b.recorded = c.recorded_tick;
+        b.ram_then = std::move(c.ram_then);
         b.address = c.memory[0].address;
         b.info = c.reg(CTX::RB_COPY_DEST_INFO);
         b.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;

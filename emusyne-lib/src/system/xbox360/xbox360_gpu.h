@@ -153,6 +153,8 @@ struct core {
     // The command processor's resolves kept on the GPU (XENOS::cp_port::kept_pages), to the machine.
     void (*kept_pages)(void *machine, u32 begin, u32 end, bool on){};
     bool (*kept_page)(void *machine, u32 physical){};
+    void (*keep_pages)(void *machine, u32 begin, u32 end, u64 serial, std::vector<u32> *taken){};
+    bool (*take_back)(void *machine, u32 begin, u32 end){};
     // A write the CPU can see is in RAM (XENOS::cp_port::memory_written), to the machine. Any thread.
     void (*memory_written)(void *machine){};
     // The display's events looked for, and a held ring tried again: each millisecond.
@@ -177,6 +179,9 @@ struct core {
     // display_due is read without the display's lock (the timeline asks whether it has passed).
     u64 vblank_checked{}, vline_checked{};
     std::atomic<u64> display_due{};
+    // The vertical blanks raised, the machine time the last was due at (frame_origin + n periods + its line's offset), and
+    // those that fell together with a later one (two due between two looks: one interrupt for both).
+    u64 vblanks{}, vblank_at{}, vblanks_merged{}, vblanks_unseen{}; // unseen: raised with the last not acknowledged yet
     bool display_events(u64 now, char *why, size_t why_size);
     [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
     [[nodiscard]] bool vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset) const;

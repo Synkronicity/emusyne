@@ -46,8 +46,16 @@ struct core {
     static constexpr u32 CLOCK_ENABLED = 0x10000000, CLOCK_ARMED = 1, CLOCK_TAKEN = 3;
     u32 clock_enable{}, clock_status{};
     bool clock_enable_written{}, clock_status_written{};
-    // A millisecond passed: true where the clock interrupt fires now (armed and enabled).
-    bool clock_tick();
+    // `passed` milliseconds went by (more than one where the host ran the machine's timeline late): true where the clock
+    // interrupt fires now (armed and enabled). The others, and those that pass while the kernel has not armed it again since
+    // the last, are owed: each fires as it does (clock_raise, taken by the writer of the register). The console's kernel
+    // arms it well within the millisecond; here several milliseconds may be stepped through at once, or the thread that
+    // takes the interrupt be off its host CPU. The kernel keeps its time by counting these interrupts, so one lost put
+    // every game's clock a millisecond back for good.
+    bool clock_tick(u64 passed = 1);
+    static constexpr u64 CLOCK_OWED_MOST = 2000; // a longer stop (the host asleep) is not played back
+    u64 clock_owed{}, clock_made_up{}, clock_unarmed{}; // owed now; made up; those of them that passed on a clock not armed
+    bool clock_raise{};
     // The real-time clock (command 04h): milliseconds since 2001-11-15 00:00 UTC (Free60's SMC Command
     // 0x04 page; the 4532 kernel, 0x800658C0, adds that epoch in milliseconds from 1601 and scales
     // to 100 ns), counting machine milliseconds from its value at power-on: the host's clock, or

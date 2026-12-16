@@ -24,7 +24,9 @@ extern std::atomic<bool> texture_census_now;
 // XBOX360_STORE_CHECK=1 (a debugging aid): every device transfer into RAM (the disk's DMA) noted with
 // a tick, and every store the renderer makes into RAM (a read-back resolve's retirement, a kept
 // resolve's release) checked against them: one landing on bytes a transfer wrote after its resolve
-// was recorded overwrites newer data. store_check_tick: the tick now (0 when off).
+// was recorded overwrites newer data. A read-back resolve's store is also checked against the CPU's writes: the
+// bytes it changes that RAM no longer holds as when the resolve was recorded. store_check_tick: the tick now (0 when
+// off).
 u64 store_check_tick();
 void note_device_write(u32 begin, u32 end);
 void check_renderer_store(u32 begin, u32 end, u64 recorded, const char *what);
@@ -49,6 +51,12 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words);
 std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words);
 
 // Context registers by dword index (Xenia's register names).
+// The machine's bitmap of the RAM pages kept copies hold the newest bytes of (a bit a 4 KB page): a pending kept resolve
+// stands only for the pages of its range still set there, the CPU having taken the others back.
+void set_kept_bits(const std::atomic<u64> *bits);
+// Whether a kept copy holds the newest bytes of any page of [begin, end).
+bool any_page_kept(u64 begin, u64 end);
+
 namespace CTX {
 constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002, RB_STENCILREFMASK = 0x210d, RB_STENCILREFMASK_BF = 0x210c,
               PA_SC_WINDOW_OFFSET = 0x2080,
@@ -180,9 +188,21 @@ struct render_command {
     // Kept on the GPU (the CP's keep_resolves): its copy stays its range's newest bytes and nothing
     // is read back for RAM until the CP asks (renderer_port::release_kept).
     bool keep{};
+    // Kept, and the CPU keeps coming back for this memory (core::early_encode): its bytes made in RAM's layout with its
+    // batch, not put off until something reads them, so a release waits only for that batch.
+    bool encode_now{};
+    // Carried on (chain): pages of its destination the CPU had taken back from the GPU copy (cp_port::keep_pages), with
+    // RAM's bytes as they were trapped again: newer than the copy's, laid over them before it is encoded.
+    struct ram_page {
+        u32 address{};
+        std::array<u8, 4096> bytes;
+    };
+    std::vector<ram_page> taken_pages;
     u64 serial{}, retired_seen{};
-    // XBOX360_STORE_CHECK: the tick when the command processor recorded it (store_check_tick).
+    // XBOX360_STORE_CHECK: the tick when the command processor recorded it (store_check_tick), and, for a resolve
+    // read back into RAM, its destination's bytes in RAM then.
     u64 recorded_tick{};
+    std::vector<u8> ram_then;
     // A vertex shader's memory exports run on the GPU (kind::memory_export, xenos_cp.cpp gpu_export):
     // the shader over these vertices (each once, in order), its exports into the copy of RAM from
     // export_begin (export_bytes long, its bytes as captured in memory[export_memory]), which the
@@ -223,8 +243,11 @@ struct pending_surface {
     bool gpu{};
     // Kept on the GPU (render_command::keep): pending until released, not once retired.
     bool kept{};
+    // Stands for parts of its region no newer entry needs one for (core::tidy_pending): its range alone.
+    bool hollow{};
     u64 serial{};
     u32 region{};
+    u64 frame{}; // the machine's frame as it was recorded (XBOX360_KEPT_CENSUS)
 };
 
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
@@ -243,6 +266,7 @@ struct present_request {
     float h_ratio{}, v_ratio{}; // source pixels an output pixel along each axis; 0: 1:1
     u32 out_width{}, out_height{};           // the picture (the CRTC's active area)
     u32 pic_x{}, pic_y{}, pic_w{}, pic_h{};  // the part inside the borders
+    u64 frame{};                             // the scan-out's number (XBOX360_FILM)
     // The surface's 32-bit format (D1GRPH_CONTROL bits 8-10, AVIVO's): 0 ARGB8888, 1 ARGB2101010
     // (Halo 3's: red bits 20-29, green 10-19, blue 0-9 of the little-endian word).
     u32 format{};
@@ -296,6 +320,13 @@ struct renderer_port {
     // (after every job handed over before) and let go; [*out_begin, *out_end) the span they covered
     // (empty: none). Waited for.
     bool (*release_kept)(void *context, u32 begin, u32 end, u32 *out_begin, u32 *out_end, char *why, size_t why_size){};
+    // Single pages of kept copies put into RAM, on the calling thread (any), neither the command processor's lock nor the
+    // render worker waited for: those whose newest resolve (`serials`, by page) the GPU has finished. `done` says which;
+    // each is the copy's no more (no release puts it into RAM again until a resolve writes it).
+    // Where all that keeps the others is a submission still in flight, `wait_for` is it (else 0), for wait_finished.
+    void (*take_back)(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for){};
+    // Waits for that submission alone, from any thread: false where it had not finished after `most_us`.
+    bool (*wait_finished)(void *context, u64 submission, u32 most_us){};
     // The renderer counts occlusion queries' samples (render_command::count, kind::zpd): it writes
     // each query block's running counts once the draws before it are done. Else the CP writes them.
     bool counts_samples{};

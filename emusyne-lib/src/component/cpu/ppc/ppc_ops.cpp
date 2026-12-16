@@ -684,6 +684,7 @@ void op_sc(core &c, u32 op) {
 // hostcall N (HOST_CALL): the machine's own call, placed in guest code by the machine. The cached
 // tiers run it from the block (run_host_call); here where they leave it to the interpreter.
 void op_hostcall(core &c, u32 op) {
+    c.abandonable = false; // its work is the host's: not run twice
     u64 cycles = 0;
     if (c.mem.host_call && c.mem.host_call(c.mem.ctx, c, op & 0x03ffffffu, cycles)) c.charge += cycles;
     else c.stop("unknown instruction %08x at %016llx (a host call the machine has none for)", op, static_cast<unsigned long long>(c.cia));

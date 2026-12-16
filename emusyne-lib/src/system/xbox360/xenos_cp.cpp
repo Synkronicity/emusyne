@@ -70,6 +70,7 @@ void core::reset() {
     }
     if (port.kept_pages) port.kept_pages(port.context, 0, static_cast<u32>(std::min<u64>(port.ram_size, 0xffffffffu)), false);
     pending.clear();
+    taken_back = {};
     late_interrupts.clear();
     late_writes.clear();
     pending_job = handed_job = ram_job = data_job = sync_job = 0;
@@ -236,6 +237,8 @@ void core::print_wait_reasons(double seconds) {
 bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause) {
     if (!keep_resolves || end <= begin) return true;
     const bool all = begin == 0 && end == ~0u;
+    // Its pages alone, where the GPU has finished them: the rest of their copies stay on the GPU.
+    if (!all && cause != RELEASE_WHOLE && port.take_back && port.take_back(port.context, begin, end)) return true;
     // The batch being recorded handed over: its resolves come before the release.
     if (batch_resolves) flush_batch(1);
     // The kept resolves it touches, and every one their copies are joined with (a region).
@@ -275,6 +278,11 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
             // The renderer's copies reached kept resolves of other regions (joined there): theirs too.
             if (all || round >= 16 || !(out_end > out_begin && take(out_begin, out_end))) break;
         }
+        if (!all && (cause == 0 || cause == 2))
+            for (const auto &p : pending)
+                if (p.end - p.begin <= 0x40000 && std::find(regions.begin(), regions.end(), p.region) != regions.end())
+                    for (u32 g = p.begin >> 16; g <= (p.end - 1) >> 16 && g < taken_back.size(); ++g)
+                        if (taken_back[g] < 255) ++taken_back[g];
         std::erase_if(pending, [&](const pending_surface &p) { return std::find(regions.begin(), regions.end(), p.region) != regions.end(); });
         kept_releases.fetch_add(1, std::memory_order_relaxed);
         kept_release_causes[std::min<u32>(cause, 5)].fetch_add(1, std::memory_order_relaxed);
@@ -298,6 +306,43 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
             }
         }
     }
+    return true;
+}
+
+bool core::tidy_pending(char *why, size_t why_size) {
+    if (!port.kept_bits || !port.kept_serials) return true;
+    const auto kept = [&](u64 page) { return (port.kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1; };
+    struct span {
+        u32 region;
+        u64 lo, hi;
+        bool live;
+    };
+    std::vector<span> regions;
+    for (auto &p : pending) {
+        if (!p.kept || p.end <= p.begin) continue;
+        bool live = false, own = false;
+        for (u64 page = p.begin >> 12; page <= (u64{p.end} - 1) >> 12 && !own; ++page)
+            if (kept(page)) live = true, own = port.kept_serials[page].load(std::memory_order_relaxed) <= p.serial;
+        if (!own) p.hollow = true, p.picture = false, p.rects_n = 0;
+        const auto r = std::find_if(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; });
+        if (r == regions.end()) regions.push_back({p.region, p.begin, p.end, live});
+        else r->lo = std::min<u64>(r->lo, p.begin), r->hi = std::max<u64>(r->hi, p.end), r->live |= live;
+    }
+    for (const auto &r : regions) {
+        // None of its pages kept: its copy let go (nothing to put into RAM).
+        if (!r.live) {
+            if (!release_kept(static_cast<u32>(r.lo), static_cast<u32>(std::min<u64>(r.hi, 0xffffffffu)), why, why_size, RELEASE_WHOLE)) return false;
+            continue;
+        }
+        pending_surface *first = nullptr;
+        for (auto &p : pending)
+            if (p.hollow && p.region == r.region) {
+                if (!first) first = &p;
+                else first->begin = std::min(first->begin, p.begin), first->end = std::max(first->end, p.end),
+                     first->serial = std::max(first->serial, p.serial), p.end = p.begin;
+            }
+    }
+    std::erase_if(pending, [](const pending_surface &p) { return p.hollow && p.end <= p.begin; });
     return true;
 }
 
@@ -365,7 +410,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
     if (!physical(address, at, why, why_size)) return false;
     if (keep_resolves)
         for (const auto &p : pending)
-            if (p.kept && at < p.end && at + 4 > p.begin) {
+            if (p.kept && at < p.end && at + 4 > p.begin && any_page_kept(at, u64{at} + 4)) {
                 if (!release_kept(at & ~0xfffu, (at & ~0xfffu) + 0x1000, why, why_size, 4)) return false;
                 break;
             }
@@ -542,6 +587,14 @@ bool core::lock_free(u32 index, bool writing, u32 &value) {
     if (index == REG::CP_CPU_INT_STATUS) {
         value = cpu_int_status.load(std::memory_order_acquire);
         note_int('S', value);
+        return true;
+    }
+    // The graphics interrupt handler's first read, at every vertical blank (mmio has the rest on it). Under the GPU's lock
+    // it waited, interrupts held off, for as long as the GPU's thread waited for the renderer: 25.6 s of Rise of the Tomb
+    // Raider's first 190, up to 143 ms at a time, a third of the climb's vertical blanks late or seen as one with the next.
+    if (index == REG::MASTER_INT_SIGNAL) {
+        value = 0;
+        report_unmodelled("xenos CP", "MASTER_INT_SIGNAL read: 0, no block's graphics interrupt modelled");
         return true;
     }
     if (index >= REG::SCRATCH_REG0 && index <= REG::SCRATCH_REG7) {
@@ -728,6 +781,16 @@ bool core::raise_late(char *why, size_t why_size) {
             (late_interrupts.front().deadline != ~0ull && port.gpu_clocks && port.gpu_clocks(port.context) >= late_interrupts.front().deadline))) {
         interrupt_raised = std::chrono::steady_clock::now();
         const u32 mask = late_interrupts.front().mask;
+        // XBOX360_STORE_CHECK: the INTERRUPTs raised at their hold's end, the work before them not done.
+        static const bool store_check = test_env("XBOX360_STORE_CHECK") != nullptr;
+        if (store_check && renderer.finished) {
+            static u64 raised = 0, early = 0;
+            early += !renderer.finished(renderer.context, late_interrupts.front().job);
+            if (++raised % 1000 == 0)
+                std::fprintf(stderr, "[xenos store check] frame %llu: INTERRUPTs raised %llu, %llu of them before the renderer had finished the work they wait for\n",
+                             static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), static_cast<unsigned long long>(raised),
+                             static_cast<unsigned long long>(early));
+        }
         {
             const auto &li = late_interrupts.front();
             const u32 k = std::min<u32>(li.kind, 4);
@@ -1658,7 +1721,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             er.touch = [](void *c, u32 at, u32 bytes, char *why, size_t why_size) {
                 auto &self = *static_cast<core *>(c);
                 for (const auto &p : self.pending)
-                    if (p.kept && at < p.end && u64{at} + bytes > p.begin)
+                    if (p.kept && at < p.end && u64{at} + bytes > p.begin && any_page_kept(std::max<u64>(at, p.begin), std::min<u64>(u64{at} + bytes, p.end)))
                         return self.release_kept(at & ~0xfffu, static_cast<u32>(std::min<u64>((u64{at} + bytes + 0xfff) & ~u64{0xfff}, 0xffffffffu)),
                                                  why, why_size, 2);
                 return true;
@@ -2003,6 +2066,18 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     const u64 n = ++seen[why_kind];
                     if (n == 1 || n == 100 || n == 10000)
                         std::fprintf(stderr, "[xenos kept] %llu: %s (%08x-%08x)\n", static_cast<unsigned long long>(n), n == 1 ? why_text.c_str() : why_kind.c_str(), b, e);
+                    // Each draw's read of a vertex buffer there (the first 400): the CPU wrote that buffer before the
+                    // resolve was recorded (a later write of its would have put the resolve into RAM first).
+                    static u32 buffers = 0;
+                    if (why_text.starts_with("a vertex buffer") && ++buffers <= 400) {
+                        std::fprintf(stderr, "[xenos kept] frame %llu: a vertex buffer %08x-%08x, its draw after the resolves over it:",
+                                     static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), b, e);
+                        for (const auto &p : pending)
+                            if (p.begin < e && p.end > b)
+                                std::fprintf(stderr, " %08x-%08x (frame %llu, serial %llu%s)", p.begin, p.end, static_cast<unsigned long long>(p.frame),
+                                             static_cast<unsigned long long>(p.serial), p.kept ? ", kept" : "");
+                        std::fprintf(stderr, "\n");
+                    }
                 }
                 if (!release_kept(b & ~0xfffu, e > ~0xfffu ? ~0u : (e + 0xfff) & ~0xfffu, why, why_size, 1)) return false;
                 bool unkept = false;
@@ -2246,6 +2321,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         c.keep = keep_resolves && !keep_paused && c.gpu_memory && c.copy && !c.memory.empty();
         pending_surface p;
         p.serial = c.serial;
+        p.frame = frame.load(std::memory_order_relaxed);
         p.gpu = c.gpu_memory;
         p.kept = c.keep;
         const bool chained = c.chain;
@@ -2262,6 +2338,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             p.picture = c.keep_picture;
             p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
             p.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
+            // (A count of entries, not of releases: one colour table's 32 slices pass it at once.)
+            static const bool early = !(test_env("XBOX360_EARLY_ENCODE") && test_env("XBOX360_EARLY_ENCODE")[0] == '0');
+            if (early && c.keep && p.end > p.begin && p.end - p.begin <= 0x40000)
+                for (u32 g = p.begin >> 16; g <= (p.end - 1) >> 16 && g < taken_back.size(); ++g) c.encode_now |= taken_back[g] >= 8;
+            encoded_early += c.encode_now;
+            if (c.recorded_tick && !c.keep && u64{p.end} <= port.ram_size) c.ram_then.assign(port.ram + p.begin, port.ram + p.end);
         }
         // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
         // CPU-visible write, a wait or a full batch needs it (flush_batch's callers): each
@@ -2273,6 +2355,25 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             const char *n = test_env("XBOX360_RESOLVE_BATCH");
             return n ? std::max<u32>(1, static_cast<u32>(std::strtoul(n, nullptr, 10))) : 8u;
         }();
+        // Kept: its pages taken from the CPU first, then its destination's bytes read again: a CPU's store to a page it
+        // shares with the resolve, made since the capture read them, is in the copy the pages come back from.
+        if (p.kept && p.end > p.begin && port.keep_pages) {
+            if (pending.size() > 48 && !(resolve_serial & 15) && !tidy_pending(why, why_size)) return false;
+            std::vector<u32> taken;
+            port.keep_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), p.serial, &taken);
+            // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
+            for (const u32 page : taken) {
+                auto &b = c.taken_pages.emplace_back();
+                b.address = page << 12;
+                std::memcpy(b.bytes.data(), port.ram + b.address, b.bytes.size());
+            }
+            if (auto &then = c.memory[0]; then.address == p.begin && !then.bytes.empty() && u64{then.address} + then.bytes.size() <= port.ram_size) {
+                if (std::memcmp(then.bytes.data(), port.ram + then.address, then.bytes.size())) {
+                    std::memcpy(then.bytes.data(), port.ram + then.address, then.bytes.size());
+                    captures_renewed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         commands.push_back(std::move(c));
         batch_resolves = true;
         if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch(5);
@@ -2323,18 +2424,17 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     p.rects[p.rects_n++] = {static_cast<u16>(p.rect_x), static_cast<u16>(p.rect_y), static_cast<u16>(p.rect_w), static_cast<u16>(p.rect_h)};
                 }
             }
-            const auto same = std::find_if(pending.begin(), pending.end(), [&](const pending_surface &q) { return q.begin == p.begin; });
+            const auto same = std::find_if(pending.begin(), pending.end(), [&](const pending_surface &q) { return q.begin == p.begin && !q.hollow; });
             if (same == pending.end() || !chained) pending.push_back(p);
             else {
                 p.end = std::max(p.end, same->end);
                 if (!chain_pictures) p.picture = false;
                 *same = p;
             }
-            if (p.kept && port.kept_pages) port.kept_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), true);
             if (keep_resolves && !keep_over_budget) {
                 u64 kept = 0;
                 for (const auto &q : pending)
-                    if (q.kept) kept += q.end - q.begin;
+                    if (q.kept && !q.hollow) kept += q.end - q.begin;
                 keep_over_budget = kept > keep_budget;
             }
         }

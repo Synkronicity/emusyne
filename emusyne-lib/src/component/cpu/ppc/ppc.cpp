@@ -162,11 +162,13 @@ u64 core::run(u64 budget) {
                 }
         }
         regs.pc = next_address(cia + 4);
+        abandonable = true;
         try {
             e->exec(*this, op);
         } catch (const interrupt_taken &) {
             // The access that faulted set the interrupt up; the instruction is abandoned.
         }
+        abandonable = false;
         if (stopped) {
             // The machine refused an access: the instruction did not complete.
             regs.pc = cia;

@@ -153,6 +153,8 @@ void unprotect_checkpoint();
 using kick_handler = void (*)(void *opaque, uint64_t pc, const timer_registers &registers);
 void set_kick_handler(kick_handler handler, void *opaque);
 bool kick(unsigned vcpu);
+// EL1_LATE_LOG: from the guest, right after a WFI: logs an entry that took long to reach guest code.
+void woke();
 // The calling thread's vCPU: 0 for the VM's first thread, then in the order threads first
 // entered; ~0u for a thread with none. WHP and KVM: 0.
 unsigned current_vcpu();

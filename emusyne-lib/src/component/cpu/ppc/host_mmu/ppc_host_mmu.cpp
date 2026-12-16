@@ -85,8 +85,8 @@ static constexpr size_t MAX_CONTEXTS = 16;
 // A vCPU record for each of the Xbox 360's six threads: in lockstep one host thread runs them all
 // on record 0; in threaded mode each runs on a host thread of its own, bound to its own record
 // (bind_thread). The seventh, the machine's device thread's (its command processor's RAM write log
-// sessions).
-static constexpr u32 VCPUS = 7;
+// sessions); the eighth its clock's, where the command processor has a thread of its own.
+static constexpr u32 VCPUS = 8;
 struct policy_context {};
 struct policy_context_set {};
 struct policy_counters {};
@@ -177,6 +177,11 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out)
 }
 
 bool active() { return g_backing.machine != nullptr; }
+
+bool map_page_if(u32 linear, u32 physical, bool write, bool (*may)(void *opaque, u32 physical), void *opaque) {
+    [[maybe_unused]] const layer_guard held_layer;
+    return may(opaque, physical) && map_pages(linear & ~0xfffu, physical & ~0xfffu, 1, write);
+}
 
 // Contexts dropped for a new key (each then faults its pages in again), for the counters.
 static std::atomic<u64> g_context_evictions{0};
@@ -407,6 +412,7 @@ u8 *window() { return nullptr; }
 u8 *aperture() { return nullptr; }
 u8 *slow_aperture() { return nullptr; }
 bool map_page(u32, u32, bool) { return false; }
+bool map_page_if(u32, u32, bool, bool (*)(void *, u32), void *) { return false; }
 void invalidate(u32) {}
 void invalidate_matching(u32, u32, bool (*)(u64, void *), void *) {}
 void revoke_physical(u32) {}

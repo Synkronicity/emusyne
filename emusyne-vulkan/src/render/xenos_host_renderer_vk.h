@@ -66,6 +66,8 @@ private:
     static bool snapshot_hook(void *context, const char *path, char *why, size_t why_size);
     static bool present_hook(void *context, const XBOX360::XENOS::present_request &r);
     static bool take_picture_hook(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait);
+    static void take_back_hook(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for);
+    static bool wait_finished_hook(void *context, u64 submission, u32 most_us);
     static bool release_kept_hook(void *context, u32 begin, u32 end, u32 *out_begin, u32 *out_end, char *why, size_t why_size);
     // The display slots: composing (on the worker), held (by the frontend), their pictures.
     struct display_record {
@@ -80,6 +82,21 @@ private:
     i32 newest_display{-1};
     u64 present_sequence{}, published_sequence{};
     i32 claim_display();
+    // XBOX360_FILM=path,from,to,every (a debugging aid): each composed picture of scan-outs `from` to `to`, every `every`th,
+    // appended to `path` as it is (a header of four words: the scan-out, width, height, 0; then the pixels), by a thread of
+    // its own: neither the machine's threads nor the render worker wait, as they do for a still.
+    struct film_state {
+        std::string path;
+        u64 from{}, to{}, every{}, slots_done{};
+        std::deque<std::pair<i32, u64>> queue; // a slot held, its scan-out
+        std::condition_variable ready;
+        std::thread writer;
+        bool quit{};
+        u64 written{}, missed{};
+    } film;
+    void film_picture(i32 slot, u64 frame); // under display_lock
+    void film_loop();
+    void film_end();
     // A job of the renderer's own on the worker, numbered with the hand-overs, waited for: false with
     // `error` where it failed.
     bool run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error);

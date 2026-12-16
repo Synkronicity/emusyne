@@ -1,3 +1,4 @@
+#include <chrono>
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include <algorithm>
 #include <bit>
@@ -104,7 +105,19 @@ void index_bounds(const u8 *p, size_t size, bool index_32, u32 count, u32 reset,
 // The resolves not in RAM yet that this capture sees, and the renderer's textures as counted
 // (capture sets them).
 std::span<const pending_surface> unsettled;
+const std::atomic<u64> *kept_bitmap{};
 } // namespace
+void set_kept_bits(const std::atomic<u64> *bits) { kept_bitmap = bits; }
+bool any_page_kept(u64 begin, u64 end) {
+    if (!kept_bitmap || end <= begin) return true;
+    for (u64 page = begin >> 12; page <= (end - 1) >> 12;) {
+        const u64 bits = kept_bitmap[page >> 6].load(std::memory_order_acquire) >> (page & 63);
+        const u64 left = std::min<u64>(64 - (page & 63), ((end - 1) >> 12) - page + 1);
+        if (left == 64 ? bits : bits & ((u64{1} << left) - 1)) return true;
+        page += left;
+    }
+    return false;
+}
 // The resolve census's frames (XBOX360_RESOLVE_CENSUS): set by the command processor a draw at a time.
 std::atomic<bool> texture_census_now{false};
 
@@ -169,9 +182,24 @@ bool gpu_memory_on() {
     return !off;
 }
 
+// Bytes a pending resolve holds the newest of: a kept one only where its pages are still the copy's.
 bool overlaps_pending(u32 address, u32 bytes) {
     for (const auto &p : unsettled)
-        if (u64{address} < p.end && u64{address} + bytes > p.begin) return true;
+        if (u64{address} < p.end && u64{address} + bytes > p.begin &&
+            (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
+            return true;
+    return false;
+}
+
+// Pages of pending kept resolves there the CPU has taken back: RAM's, among the copy's.
+bool partly_taken(u32 address, u32 bytes) {
+    if (!kept_bitmap) return false;
+    for (const auto &p : unsettled)
+        if (p.kept && u64{address} < p.end && u64{address} + bytes > p.begin) {
+            const u64 b = std::max<u64>(address, p.begin) >> 12, e = (std::min<u64>(u64{address} + bytes, p.end) - 1) >> 12;
+            for (u64 page = b; page <= e; ++page)
+                if (!((kept_bitmap[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1)) return true;
+        }
     return false;
 }
 
@@ -792,6 +820,14 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                          static_cast<unsigned long long>(newest));
         };
         if (!overlaps_pending(address, bytes)) census("ram");
+        if (overlaps_pending(address, bytes) && partly_taken(address, bytes)) {
+            // Some of its pages are RAM's, the rest the copy's: all in RAM first.
+            census("partly taken");
+            out.needs_settle = true;
+            out.needs_settle_begin = address, out.needs_settle_end = static_cast<u32>(std::min<u64>(u64{address} + bytes, 0xffffffffu));
+            out.needs_settle_why = "a texture some of whose pages the CPU took back";
+            return true;
+        }
         if (overlaps_pending(address, bytes)) {
             // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
             // size and byte order, from its origin): the renderer's picture of it. Else the bytes,

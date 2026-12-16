@@ -100,7 +100,7 @@ int main() {
           "the buffer's rest, then the ring's, once memory matches");
 
     // An opcode with no model stops the machine.
-    ring(type3(0x23, 1)); ring(1); // VIZ_QUERY
+    ring(type3(0x7e, 1)); ring(1); // no such packet (VIZ_QUERY, 23h, had stood here until it was modelled)
     bool handled = false;
     u32 w = n;
     check(!cp.mmio(REG::CP_RB_WPTR, true, w, handled, why, sizeof why), "an unmodelled packet stops");
