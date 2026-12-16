@@ -335,6 +335,7 @@ private:
     // poll waits.
     std::unordered_map<u32, u32> deferred_writes;
     bool deferred_overflow{};
+    bool renderer_writes_later{}; // some of them the renderer's own (write_later), known done only once it is settled
     static constexpr size_t DEFERRED_LIMIT = 4096;
     // Memory polls passed on a value the renderer will write (WAIT_REG_MEM, COND_WRITE).
     u64 polls_assumed{};

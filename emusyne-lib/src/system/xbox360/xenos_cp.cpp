@@ -369,7 +369,7 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     // The resolves and query writes still being recorded go first.
     if (batch_resolves || zpd_unhanded) flush_batch(2);
     if (draw_trace && tracing.load(std::memory_order_relaxed)) std::fprintf(stderr, "[xenos cp] waits for the renderer: %s\n", reason);
-    jobs_unsettled = false;
+    jobs_unsettled = renderer_writes_later = false;
     // (Resolves kept on the GPU stay pending: their bytes go into RAM only when something else
     // reaches them, release_kept.)
     std::erase_if(pending, [](const pending_surface &p) { return !p.kept; });
@@ -448,6 +448,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
             u64 w0, w1;
             asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
+            renderer_writes_later = true;
             handed_job = std::max(handed_job, pending_job);
             ram_job = sync_job = pending_job, ram_job_kind = sync_job_kind = 4;
             if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = gpu_swap(value, address);
@@ -770,6 +771,10 @@ void core::apply_late_writes(bool all) {
         late_writes.pop_front();
         any = true;
     }
+    // All of them in RAM: no word is still to come (deferred_writes), and a memory poll reads RAM. Left there, an old word
+    // answered for one the CP or the CPU had written since: a WAIT_REG_MEM passed on it ran the ring ahead of the game
+    // (Batman: Arkham City hung after its logos, every time), and one it did not pass waited for the whole renderer.
+    if (any && late_writes.empty() && !renderer_writes_later) deferred_writes.clear(), deferred_overflow = false;
     if (any && port.memory_written) port.memory_written(port.context);
 }
 
@@ -1243,6 +1248,17 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     // the draws' retirement (render_command::zpd_at).
                     u32 at = 0;
                     if (!physical(block, at, why, why_size)) return false;
+                    // The CP's own writes into the block still waiting (late_writes) made now: Direct3D marks a query's
+                    // end block by the CP just before this event, and a mark made after the GPU had written the counts
+                    // left the query unfinished for ever (Batman: Arkham City after its logos; the renderer's own late
+                    // writes have the same care, for Mirror's Edge: its write_after).
+                    std::erase_if(late_writes, [&](const late_write &w) {
+                        if (w.at < at || w.at >= at + 32) return false;
+                        u8 *p = port.ram + w.at;
+                        for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(w.word >> (8 * i));
+                        deferred_writes.erase(w.at & ~3u);
+                        return true;
+                    });
                     render_command z;
                     z.what = render_command::kind::zpd;
                     z.zpd_at = at;
