@@ -781,6 +781,17 @@ int scalar_operands(u32 op) {
     return op < S_COUNT ? operands[op] : -1;
 }
 
+bool exports_in_loop(const program &p) {
+    u32 depth = 0;
+    for (const auto &st : p.steps) {
+        if (st.what == step::kind::loop_start) ++depth;
+        else if (st.what == step::kind::loop_end) depth -= depth != 0;
+        else if (depth && (st.what == step::kind::export_end || (st.what == step::kind::alu && st.op.exporting && st.op.vector_dest >= 32 && st.op.vector_dest < 62)))
+            return true;
+    }
+    return false;
+}
+
 u64 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools) {
     u64 met = 0;
     for (size_t n = 0; n < p.guards.size(); ++n)

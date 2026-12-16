@@ -248,6 +248,23 @@ struct render_command {
     std::vector<std::pair<u32, u32>> export_over;
     u32 export_begin{}, export_bytes{};
     i32 export_memory{-1};
+    // What it reads of memory exports of the GPU's not in RAM yet (pending_surface::exported), in their order: `bytes` from RAM
+    // address `address`, written by the export `serial`, laid over its captured bytes `to` bytes into its stream of `slot` (as
+    // captured: from vertex_skip on), or (slot -1, an export's) into its own destination. Copied on the GPU, nothing waited for.
+    struct export_read {
+        i32 slot{};
+        u32 address{}, to{}, bytes{};
+        u64 serial{};
+    };
+    std::vector<export_read> export_reads;
+    // Float constants loaded from memory an export of the GPU's had still to write (core::constants_coming): `words` of them
+    // from word `to` of the 512 of four, from RAM address `address` of the export `serial`'s result, each word's bytes
+    // reversed. Laid over the captured ones on the GPU.
+    struct constant_read {
+        u32 to{}, words{}, address{};
+        u64 serial{};
+    };
+    std::vector<constant_read> constant_reads;
     bool export_verify{};
     // A draw inside an occlusion query (core::zpd_open): the renderer counts the samples that pass
     // its depth and stencil tests into the running count the next query write writes.
@@ -280,6 +297,9 @@ struct pending_surface {
     bool kept{};
     // Stands for parts of its region no newer entry needs one for (core::tidy_pending): its range alone.
     bool hollow{};
+    // A memory export's destination (kind::memory_export): later streams read the renderer's copy (export_reads).
+    bool exported{};
+    u64 exporter{}; // its vertex shader (shader::hash)
     u64 serial{};
     u32 region{};
     u64 frame{}; // the machine's frame as it was recorded (XBOX360_KEPT_CENSUS)

@@ -278,6 +278,23 @@ public:
     std::atomic<u64> captures_renewed{0};
 private:
     std::vector<pending_surface> pending;
+    // RAM the command processor is about to read for itself (constants, a shader): whatever is pending there put there first.
+    bool land_pending(u32 address, u32 bytes, const char *reason, char *why, size_t why_size);
+    // The float constants (words from 0x4000) loaded from memory an export of the GPU's has still to write: where from (a RAM
+    // address, plus one; 0: the register file's) and that export's serial; the rows of four with any. The draws that use them
+    // name them (render_command::constant_reads) and the renderer lays them in; nothing is waited for. Once the export has
+    // landed, or where the CPU itself needs them, read from RAM.
+    std::array<u32, 0x800> constant_from{};
+    std::array<u64, 0x800> constant_serial{};
+    std::array<u64, 8> constant_rows_coming{};
+    u32 constants_coming{};
+    bool load_coming(u32 address, u32 first, u32 words);
+    void constant_written(u32 word);
+    void constants_landed(u64 retired);
+    void note_constant_reads(render_command &c) const;
+    bool constants_here(const shader *vs, const char *reason, char *why, size_t why_size);
+    // The memory exports' shaders whose results it has read so: the CPU's from then on (gpu_export).
+    std::vector<u64> exports_read_here;
     // Resolves counted (render_command::serial).
     u64 resolve_serial{};
 public:

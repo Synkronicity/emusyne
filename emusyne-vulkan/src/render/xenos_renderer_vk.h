@@ -43,6 +43,7 @@ struct xenos_renderer {
     bool setup(vk_context *context);
     void teardown();
     // The game's shader pack folder, before setup (xenos_shader_pack_vk.cpp): none, no pack.
+    std::atomic<u64> gpu_busy_ns{0}; // the batches' GPU time (XBOX360_RENDER_TIMES=4 or 5)
     void set_shader_pack(std::string folder) { shader_pack_folder = std::move(folder); }
     // A batch drawn; its resolves' bytes for RAM, in order. False with `error` where it failed.
     bool draw(std::vector<XBOX360::XENOS::render_command> &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
@@ -505,9 +506,22 @@ private:
     // export skeleton (shaders/xenos_export.comp) by its hash; its set: the vertex words, constants,
     // indices, the destination's copy.
     VkDescriptorSetLayout export_set_layout{};
+    VkDescriptorSetLayout export_texture_set_layout{}; // its textures, as a draw's set 1
     VkPipelineLayout export_layout{};
     std::unordered_map<u64, VkPipeline> export_pipelines;
     VkPipeline export_pipeline(const XBOX360::XENOS::shader &vs, std::string &error);
+    // Each export's destination as it left it, in order, for the later draws and exports that read it before it is in RAM
+    // (render_command::export_reads): kept until the command processor has seen it retired, no later command naming it then.
+    struct export_output {
+        u64 serial{};
+        u32 begin{}, bytes{};
+        buffer data;
+    };
+    std::vector<export_output> export_outputs;
+    u64 export_copies{}, export_copies_lacking{}, export_constants{};
+    VkDescriptorSetLayout lay_set_layout{}; // xenos_lay.comp: their results as constants
+    VkPipelineLayout lay_layout{};
+    VkPipeline lay_pipeline{};
     // XBOX360_EXPORT_VERIFY: exports compared with the CPU's (in RAM) at retirement; bytes that differed.
     u64 export_checks[3]{};
     // A multisampled depth target's resolve: one sample's depth and stencil read out
@@ -582,6 +596,12 @@ private:
         // The destination's bytes as captured (the copy's start): only the bytes the export changed
         // go into RAM, so the CPU's writes there since the capture stand.
         std::vector<u8> export_base;
+        // ... and where it began from earlier exports' bytes (export_reads, slot -1): theirs, over the captured ones.
+        struct export_started {
+            const u8 *from{};
+            u32 to{}, bytes{};
+        };
+        std::vector<export_started> export_starts;
         u64 export_vs{};
         // ... from a 2:10:10:10 unsigned normalised target: its pixels the host's 10:10:10:2 words, 4 bytes, not halves.
         bool packed10{};

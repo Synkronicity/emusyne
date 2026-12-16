@@ -312,6 +312,14 @@ add_custom_command(OUTPUT "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_zpd.comp"
         COMMENT "glslc xenos_zpd.comp -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
+# Constants a memory export wrote, laid into the draws that loaded them.
+set(_out "${DC_SHADER_GEN_DIR}/xenos_lay.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_lay.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_lay.comp"
+        COMMENT "glslc xenos_lay.comp -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
 # The pixel skeleton for shaders that export their depth (gl_FragDepth).
 set(_out "${DC_SHADER_GEN_DIR}/xenos_depth.frag.spv.inc")
 add_custom_command(OUTPUT "${_out}"

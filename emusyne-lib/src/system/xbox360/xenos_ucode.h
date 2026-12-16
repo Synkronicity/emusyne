@@ -193,6 +193,8 @@ constexpr u32 LOOP_BASE = 0x4908, LOOP_COUNT = 32;
 // A loop_start's or loop_end's `loop` for a do-while (a jump back on p0): no loop constant; up to 256
 // iterations, ended by its loop_end's predicated break; aL its enclosing loop's.
 constexpr u8 DO_WHILE = LOOP_COUNT;
+// Whether a memory export is written or ended inside a loop (the GPU's path keeps eA and eM as values: not across iterations).
+bool exports_in_loop(const program &p);
 // Which of the program's guards the boolean constants meet: bit n for guards[n].
 u64 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools);
 // Whether a step runs at a draw whose guards_met is `met`.

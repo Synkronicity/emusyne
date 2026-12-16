@@ -7,10 +7,12 @@
 #include <cstring>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <mutex>
 #include <string>
 
 #define XXH_INLINE_ALL
+#include "xenos_texture.h"
 #include "vendor/xxhash/xxhash.h"
 #include "helpers/ram_write_log.h"
 #include "component/gpu/coherence/source_check.h"
@@ -434,6 +436,107 @@ bool census_on(u64 f) {
     return f >= census_frames[0] && f <= census_frames[1] && f % census_frames[2] == 0;
 }
 
+// LOAD_ALU_CONSTANT from memory exports of the GPU's still to land: where the newest over it wrote all of it, the constants left
+// to come (constant_from). Rise of the Tomb Raider works out its ambient light so (harmonics, 128 bytes an object, ~300 objects,
+// four exports, each adding to the last's), then loads each object's before its draws: read before they had landed, the ice and
+// snow came out cyan, blue and yellow; waited for, ~14 ms of a picture's 45 (2026-12-16).
+bool core::load_coming(u32 address, u32 first, u32 words) {
+    static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
+    const u64 b = address & 0x1ffffffcu, e = b + 4ull * words;
+    if (off || pending.empty() || !words || first + words > 0x800 || e > port.ram_size) return false;
+    const pending_surface *home = nullptr;
+    for (size_t n = pending.size(); n-- > 0 && !home;)
+        if (b < pending[n].end && e > pending[n].begin) home = &pending[n];
+    if (!home || !home->exported || home->begin > b || home->end < e) return false;
+    if (renderer.retired_serial && home->serial <= renderer.retired_serial(renderer.context)) return false; // in RAM (land_pending lets it go)
+    for (u32 n = 0; n < words; ++n) {
+        const u32 w = first + n;
+        constants_coming += !constant_from[w];
+        constant_from[w] = static_cast<u32>(b) + 4 * n + 1;
+        constant_serial[w] = home->serial;
+        constant_rows_coming[w >> 8] |= u64{1} << ((w >> 2) & 63);
+    }
+    return true;
+}
+
+void core::constant_written(u32 word) {
+    if (!constant_from[word]) return;
+    constant_from[word] = 0;
+    --constants_coming;
+    const u32 row = word & ~3u;
+    if (!(constant_from[row] | constant_from[row + 1] | constant_from[row + 2] | constant_from[row + 3])) constant_rows_coming[word >> 8] &= ~(u64{1} << ((word >> 2) & 63));
+}
+
+// Those whose exports have landed (up to serial `retired`): RAM's now.
+void core::constants_landed(u64 retired) {
+    if (!constants_coming) return;
+    for (u32 k = 0; k < 8; ++k)
+        for (u64 rows = constant_rows_coming[k]; rows; rows &= rows - 1) {
+            const u32 row = (k * 64 + static_cast<u32>(std::countr_zero(rows))) * 4;
+            for (u32 w = row; w < row + 4; ++w) {
+                if (!constant_from[w] || constant_serial[w] > retired) continue;
+                u32 v;
+                std::memcpy(&v, port.ram + (constant_from[w] - 1), 4);
+                file[0x4000 + w] = __builtin_bswap32(v);
+                constant_written(w);
+            }
+        }
+}
+
+void core::note_constant_reads(render_command &c) const {
+    const auto from = [&](u32 base, u32 rows) {
+        for (u32 k = base / 256; k < (base + 4 * rows + 255) / 256; ++k)
+            for (u64 some = constant_rows_coming[k]; some; some &= some - 1) {
+                const u32 row = (k * 64 + static_cast<u32>(std::countr_zero(some))) * 4;
+                if (row >= base + 4 * rows) return;
+                for (u32 w = row; w < row + 4; ++w) {
+                    if (!constant_from[w]) continue;
+                    if (!c.constant_reads.empty())
+                        if (auto &last = c.constant_reads.back(); last.to + last.words == w && last.address + 4 * last.words == constant_from[w] - 1 && last.serial == constant_serial[w]) {
+                            ++last.words;
+                            continue;
+                        }
+                    c.constant_reads.push_back({w, 1, constant_from[w] - 1, constant_serial[w]});
+                }
+            }
+    };
+    if (c.vs) from(0, c.vs->constants);
+    if (c.ps) from(0x400, c.ps->constants);
+}
+
+// Constants the CPU is to work with itself (a memory export it makes, or tries): any still to come waited for.
+bool core::constants_here(const shader *vs, const char *reason, char *why, size_t why_size) {
+    if (!constants_coming || !vs) return true;
+    render_command c;
+    c.vs = std::shared_ptr<const shader>(std::shared_ptr<const shader>(), vs);
+    note_constant_reads(c);
+    return c.constant_reads.empty() || settle_pending(reason, why, why_size);
+}
+
+bool core::land_pending(u32 address, u32 bytes, const char *reason, char *why, size_t why_size) {
+    if (pending.empty() || !bytes) return true;
+    const u64 b = address & 0x1ffffffcu, e = b + bytes;
+    const auto over = [&](const pending_surface &p) { return b < p.end && e > p.begin; };
+    if (renderer.retired_serial && std::any_of(pending.begin(), pending.end(), [&](const pending_surface &p) { return !p.kept && over(p); })) {
+        const u64 retired = renderer.retired_serial(renderer.context);
+        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
+        retired_seen = std::max(retired_seen, retired);
+        constants_landed(retired);
+    }
+    bool wait = false, kept = false;
+    for (const auto &p : pending) {
+        if (!over(p)) continue;
+        if (p.kept) {
+            kept |= any_page_kept(std::max<u64>(b, p.begin), std::min<u64>(e, p.end));
+            continue;
+        }
+        wait = true;
+        if (p.exported && std::find(exports_read_here.begin(), exports_read_here.end(), p.exporter) == exports_read_here.end()) exports_read_here.push_back(p.exporter);
+    }
+    if (kept && !release_kept(static_cast<u32>(b) & ~0xfffu, static_cast<u32>(std::min<u64>((e + 0xfff) & ~u64{0xfff}, 0xffffffffu)), why, why_size, 4)) return false;
+    return !wait || settle_pending(reason, why, why_size);
+}
+
 bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     if (!jobs_unsettled) return true;
     deferred_writes.clear();
@@ -460,6 +563,7 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
         r.ticks += t1 - t0;
     }
     // Everything handed over is done: the writes and interrupts that waited for it made and raised.
+    constants_landed(~0ull);
     if (ok) apply_late_writes(true);
     return ok && (late_interrupts.empty() || raise_late(why, why_size));
 }
@@ -618,6 +722,7 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
             return false;
     }
     file[index] = value;
+    if (constants_coming && index - 0x4000u < 0x800u) constant_written(index - 0x4000u);
     if (!written_reported[index]) {
         written_reported[index] = true;
         report_unmodelled("xenos CP", "a register written by a packet: kept in the register file (by index)", index);
@@ -1423,6 +1528,8 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 }
                 return true;
             }
+            if (base == 0x4000 && load_coming(address, index - base, dwords & 0xfff)) return skip_rest();
+            if (!land_pending(address, 4 * (dwords & 0xfff), "constants loaded from memory", why, why_size)) return false;
             for (u32 n = 0; n < (dwords & 0xfff); ++n, ++index) {
                 u32 v = 0;
                 if (!ram_read((address + 4 * n) | 2, v, why, why_size) || !write_register(index, v, why, why_size)) return false;
@@ -1457,6 +1564,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 return false;
             }
             std::vector<u32> words(start_size & 0xffff);
+            if (opcode == IM_LOAD && !land_pending(first & ~3u, 4 * (start_size & 0xffff), "a shader loaded from memory", why, why_size)) return false;
             for (u32 &w : words) {
                 if (opcode == IM_LOAD_IMMEDIATE) {
                     if (!word(w)) return false;
@@ -1682,6 +1790,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
             const u64 retired = renderer.retired_serial(renderer.context);
             std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
             retired_seen = std::max(retired_seen, retired);
+            constants_landed(retired);
         }
         for (const auto &p : pending)
             if (p.end > p.begin) owned.emplace_back(p.begin, static_cast<u32>(std::min<u64>(p.end - p.begin, 0xffffffffu)));
@@ -1708,11 +1817,96 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     return ran;
 }
 
+// Whether an export shader's eA (its stream's base, format and count; the index aside: what lies past the count is dropped)
+// takes nothing from a texture: each register's components followed through the steps.
+static bool export_place_untextured(const UCODE::program &program) {
+    std::array<u8, 128> from{}; // a register's components some texture reached
+    u8 scalar_from = 0;         // the previous scalar's
+    const auto taken = [&](const UCODE::alu::source &s, u32 component) {
+        return s.temporary ? (from[s.index & 127] >> s.swizzle[component & 3]) & 1u : 0u;
+    };
+    // A loop's steps again until nothing more is reached (what one iteration leaves, the next reads), none of them clearing.
+    std::vector<std::pair<size_t, bool>> loops; // each open one's start, and whether anything was reached since it last began
+    for (size_t n = 0; n < program.steps.size(); ++n) {
+        const auto &st = program.steps[n];
+        if (st.what == UCODE::step::kind::loop_start) {
+            loops.emplace_back(n, false);
+            continue;
+        }
+        if (st.what == UCODE::step::kind::loop_end) {
+            if (!loops.empty() && loops.back().second) n = loops.back().first, loops.back().second = false;
+            else if (!loops.empty()) loops.pop_back();
+            continue;
+        }
+        struct note_growth {
+            const std::array<u8, 128> &now;
+            const u8 &scalar;
+            std::vector<std::pair<size_t, bool>> &loops;
+            std::array<u8, 128> then = now;
+            u8 scalar_then = scalar;
+            ~note_growth() {
+                if (now != then || scalar != scalar_then)
+                    for (auto &l : loops) l.second = true;
+            }
+        } growth{from, scalar_from, loops};
+        const bool always = st.guard < 0 && !st.predicated && !st.saved && loops.empty();
+        if (st.what == UCODE::step::kind::vertex_fetch) {
+            if (always) from[st.vfetch.dst_reg & 127] = 0;
+        } else if (st.what == UCODE::step::kind::texture_fetch) {
+            from[st.tfetch.dst_reg & 127] = 0xf;
+        } else if (st.what == UCODE::step::kind::alu) {
+            const auto &a = st.op;
+            // A component of the result from the same one of each source, for the operations that go component by component.
+            const bool alone = a.vector_op <= UCODE::V_CND_GT;
+            u8 each = 0;
+            for (u32 k = 0; k < 4; ++k)
+                for (const auto &s : a.src) each |= static_cast<u8>(taken(s, k) << k);
+            const u8 vector = alone ? each : each ? 0xf : 0;
+            // (The previous scalar's, in the operations that take it: add, multiply, multiply 2, subtract, retain.)
+            const bool previous = a.scalar_op == 1 || a.scalar_op == 3 || a.scalar_op == 4 || a.scalar_op == 26 || a.scalar_op == UCODE::S_RETAIN_PREV;
+            u8 scalar = previous || !always ? scalar_from : 0;
+            for (const auto *s : {&a.scalar_a, &a.scalar_b})
+                if (s->temporary && ((from[s->index & 127] >> (s->component & 3)) & 1)) scalar = 0xf;
+            scalar_from = scalar;
+            const u8 v = vector & a.vector_mask, w = scalar & a.scalar_mask;
+            if (a.exporting) {
+                if (a.vector_dest == 32 && ((v | w) & ~2u)) return false;
+                continue;
+            }
+            u8 &to = from[a.vector_dest & 127];
+            to = always ? static_cast<u8>((to & ~a.vector_mask) | v) : static_cast<u8>(to | v);
+            u8 &also = from[a.scalar_dest & 127];
+            also = always ? static_cast<u8>((also & ~a.scalar_mask) | w) : static_cast<u8>(also | w);
+        }
+    }
+    return true;
+}
+
 bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bool &done, char *why, size_t why_size) {
     done = false;
     const auto &program = loaded[0]->program;
-    for (const auto &st : program.steps)
-        if (st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::texture_fetch) return true;
+    // XBOX360_EXPORT_LOG: why each shader's are the CPU's, at its first of each reason.
+    static const bool told = test_env("XBOX360_EXPORT_LOG") != nullptr;
+    const auto cpus = [&](const char *reason) {
+        static std::set<std::pair<u64, const char *>> said;
+        if (told && said.insert({loaded[0]->hash, reason}).second)
+            std::fprintf(stderr, "[xenos export] vs %016llx by the CPU: %s\n", static_cast<unsigned long long>(loaded[0]->hash), reason);
+        return true;
+    };
+    // What the command processor itself reads: made here, the GPU's would be waited for (land_pending).
+    if (!verify && std::find(exports_read_here.begin(), exports_read_here.end(), loaded[0]->hash) != exports_read_here.end())
+        return cpus("its results are read by the command processor");
+    // Textures: 2D ones sampled as they are. (XBOX360_EXPORT_TEXTURES=0: none, such a shader the CPU's, as before 2026-12-16.)
+    static const bool no_textures = test_env("XBOX360_EXPORT_TEXTURES") && test_env("XBOX360_EXPORT_TEXTURES")[0] == '0';
+    bool textured = false;
+    if (UCODE::exports_in_loop(program)) return cpus("an export inside a loop");
+    for (const auto &st : program.steps) {
+        if (st.what != UCODE::step::kind::texture_fetch) continue;
+        if (no_textures || st.tfetch.query || st.tfetch.dimension != 1 || st.tfetch.register_gradients) return cpus("a texture fetch other than of a 2D texture");
+        textured = true;
+    }
+    // Where the exports go is read from a trial over RAM as it is (below): not from a texture.
+    if (textured && !export_place_untextured(program)) return cpus("where it writes may come from a texture");
     export_run er;
     er.vs = &program;
     er.met = UCODE::guards_met(program, std::span<const u32, UCODE::BOOL_COUNT>(file.data() + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
@@ -1730,12 +1924,12 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     u64 vertices = 0;
     char trial_why[240]{};
     // What the trial cannot run, the CPU's path meets (and says) itself.
-    if (!run_memory_exports(er, written, vertices, trial_why, sizeof trial_why) || trial.empty() || indices.empty()) return true;
+    if (!run_memory_exports(er, written, vertices, trial_why, sizeof trial_why) || trial.empty() || indices.empty()) return cpus(trial_why[0] ? "its trial run failed" : "its trial run exported nothing");
     for (const auto &t : trial)
-        if (t != trial[0]) return true;
+        if (t != trial[0]) return cpus("its first and last vertices' streams differ");
     const u32 x = trial[0][0], count = trial[0][2] & 0x7fffff, size = trial[0][3];
     const u64 begin = (4ull * (x & 0x3fffffff)) & 0x1fffffffull, bytes = u64{count} * size;
-    if (!bytes || begin + bytes > port.ram_size || bytes > (64u << 20) || (begin & 3)) return true;
+    if (!bytes || begin + bytes > port.ram_size || bytes > (64u << 20) || (begin & 3)) return cpus("its stream's range");
     // Indices from memory a pending resolve covers: the CPU's path (which puts them into RAM first).
     if (((initiator >> 6) & 3) == 0) {
         const u32 index_bytes = ((initiator >> 11) & 1) ? 4 * (initiator >> 16) : 2 * ((initiator >> 16) + 1);
@@ -1746,7 +1940,24 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     // A small one by the CPU (its vertices together: ~1.5 ns a step each): the GPU's is waited for at once (below), with every
     // draw before it, ~7 ms each in Halo 3, twice a picture. XBOX360_EXPORT_CPU_STEPS=n: up to n steps times vertices (0: none).
     static const u64 cpu_steps = test_env("XBOX360_EXPORT_CPU_STEPS") ? std::strtoull(test_env("XBOX360_EXPORT_CPU_STEPS"), nullptr, 0) : 1000000;
-    if (!verify && u64{program.steps.size()} * indices.size() <= cpu_steps) return true;
+    // (But the GPU's where the CPU would wait for the GPU: what it reads, or writes over, still to land or kept there.)
+    const auto on_gpu = [&](u64 at, u64 size_of) {
+        return std::any_of(pending.begin(), pending.end(), [&](const pending_surface &p) {
+            return at < p.end && at + size_of > p.begin && (!p.kept || any_page_kept(std::max<u64>(at, p.begin), std::min<u64>(at + size_of, p.end)));
+        });
+    };
+    bool waits = on_gpu(begin, bytes);
+    for (const auto &st : program.steps) {
+        if (waits || no_textures) break;
+        if (st.what == UCODE::step::kind::vertex_fetch)
+            waits = on_gpu(file[render_command::FETCH_BASE + 2 * st.vfetch.slot] & 0x1ffffffcu, file[render_command::FETCH_BASE + 2 * st.vfetch.slot + 1] & 0x3fffffcu);
+        else if (st.what == UCODE::step::kind::texture_fetch) {
+            const u32 *t = file.data() + render_command::FETCH_BASE + 6 * st.tfetch.slot;
+            waits = on_gpu(t[1] & 0x1ffff000u, surface_bytes(t[1] & 0x3f, ((t[0] >> 22) & 0x1ff) * 32, ((t[2] >> 13) & 0x1fff) + 1, t[0] >> 31));
+        }
+    }
+    if (no_textures) waits = false;
+    if (!verify && !waits && u64{program.steps.size()} * indices.size() <= cpu_steps) return cpus("small, and nothing of the GPU's to wait for");
     render_command ec;
     std::vector<std::pair<u32, u32>> over;
     for (u32 round = 0;; ++round) {
@@ -1792,6 +2003,8 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
         p.begin = static_cast<u32>(begin);
         p.end = static_cast<u32>(begin + bytes);
         p.region = ++region_count;
+        p.exported = true;
+        p.exporter = loaded[0]->hash;
         pending.push_back(p);
         jsm::g_ram_write_log.note(port.ram + begin, static_cast<size_t>(bytes));
         if (!jsm::g_ram_write_log.active()) textures.forget_reads();
@@ -1833,6 +2046,9 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     static const bool exports_on_cpu = test_env("XBOX360_EXPORT_ON_CPU") != nullptr;
     static const bool exports_verify = test_env("XBOX360_EXPORT_VERIFY") != nullptr;
     bool exported_on_gpu = false;
+    if (constants_coming && loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export &&
+        !constants_here(loaded[0].get(), "constants of a memory export's, themselves another's result", why, why_size))
+        return false;
     if (loaded[0] && loaded[0]->parsed && loaded[0]->program.memory_export && !exports_on_cpu && async_resolves.load(std::memory_order_relaxed) &&
         !gpu_export(initiator, dma_base, dma_size, exports_verify, exported_on_gpu, why, why_size))
         return false;
@@ -2189,6 +2405,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         // (One kept on the GPU stays: its bytes are not in RAM.)
         std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
         retired_seen = std::max(retired_seen, retired);
+        constants_landed(retired);
     }
     if (keep_over_budget) {
         // Kept past their budget: all into RAM, the copies let go.
@@ -2470,6 +2687,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     }
     c.traced = (resolve_trace || draw_trace) && trace_now;
     c.retired_seen = retired_seen;
+    if (constants_coming && c.what == render_command::kind::draw) note_constant_reads(c);
     // Textures the index dropped ride with this command; a resolve may write what this run
     // hashed.
     if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();

@@ -40,6 +40,10 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.settle = &settle_hook;
     cp->renderer.write_later = &write_later_hook;
     cp->renderer.times = &times_hook;
+    cp->renderer.gpu_busy = +[](void *context) -> u64 {
+        auto &self = *static_cast<xenos_host_renderer *>(context);
+        return self.worker ? self.worker->settled_renderer().gpu_busy_ns.load(std::memory_order_relaxed) : 0;
+    };
     cp->renderer.retired_serial = &retired_serial_hook;
     cp->renderer.finished = &finished_hook;
     cp->renderer.recorded = &recorded_hook;

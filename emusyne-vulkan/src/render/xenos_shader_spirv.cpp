@@ -178,9 +178,7 @@ const ps_probe &probe_named() {
 
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
                                                 bool plain_fetches) const {
-    if (exporter)
-        for (const auto &st : program.steps)
-            if (st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::texture_fetch) return {};
+    if (exporter && UCODE::exports_in_loop(program)) return {};
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
     const auto put = [](std::vector<u32> &to, u32 op, std::initializer_list<u32> operands) {

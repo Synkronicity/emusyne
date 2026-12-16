@@ -106,6 +106,7 @@ void index_bounds(const u8 *p, size_t size, bool index_32, u32 count, u32 reset,
 // (capture sets them).
 std::span<const pending_surface> unsettled;
 bool unsettled_unkept{}; // any of them not kept on the GPU
+u64 unkept_lo{}, unkept_hi{}; // the span of those
 const std::atomic<u64> *kept_bitmap{};
 } // namespace
 void set_kept_bits(const std::atomic<u64> *bits) { kept_bitmap = bits; }
@@ -186,12 +187,47 @@ bool gpu_memory_on() {
 // Bytes a pending resolve holds the newest of: a kept one only where its pages are still the copy's.
 // (Asked for every stream and texture of every draw: where every pending resolve is kept, the pages' own bits say no at once.)
 bool overlaps_pending(u32 address, u32 bytes) {
-    if (unsettled.empty() || (!unsettled_unkept && !any_page_kept(address, u64{address} + bytes))) return false;
+    if (unsettled.empty() || ((!unsettled_unkept || address >= unkept_hi || u64{address} + bytes <= unkept_lo) && !any_page_kept(address, u64{address} + bytes)))
+        return false;
     for (const auto &p : unsettled)
         if (u64{address} < p.end && u64{address} + bytes > p.begin &&
             (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
             return true;
     return false;
+}
+
+void note_unkept() {
+    unsettled_unkept = false, unkept_lo = ~0ull, unkept_hi = 0;
+    for (const auto &p : unsettled)
+        if (!p.kept) unsettled_unkept = true, unkept_lo = std::min<u64>(unkept_lo, p.begin), unkept_hi = std::max<u64>(unkept_hi, p.end);
+}
+
+// Where everything pending over [address, + bytes) is memory exports' (pending_surface::exported), what they write there noted
+// for the renderer to lay over the captured bytes (render_command::export_reads); else false, nothing noted. (Rise of the Tomb
+// Raider moves its snow on the GPU: the particles' state in textures it has just drawn, a vertex shader exporting a vertex
+// buffer from them, drawn at once. Each step had been waited for: ~14 ms of a picture's 45.) XBOX360_EXPORT_READS=0: waited
+// for, as before 2026-12-16.
+bool note_export_reads(u32 address, u32 bytes, i32 slot, render_command &out) {
+    static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
+    if (off || !bytes || (address & 3)) return false;
+    for (const auto &p : unsettled)
+        if (u64{address} < p.end && u64{address} + bytes > p.begin && !p.exported &&
+            (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
+            return false;
+    // The newest alone where it wrote over all of it: its copy began from those before it (an export's own destination).
+    for (size_t n = unsettled.size(); n-- > 0;) {
+        const auto &p = unsettled[n];
+        if (!p.exported || u64{address} >= p.end || u64{address} + bytes <= p.begin) continue;
+        if (p.begin > address || u64{address} + bytes > p.end) break;
+        out.export_reads.push_back({slot, address, 0, bytes, p.serial});
+        return true;
+    }
+    for (const auto &p : unsettled) {
+        if (!p.exported) continue;
+        const u32 b = std::max(address, p.begin), e = static_cast<u32>(std::min<u64>(u64{address} + bytes, p.end));
+        if (b < e) out.export_reads.push_back({slot, b, b - address, e - b, p.serial});
+    }
+    return true;
 }
 
 // Pages of pending kept resolves there the CPU has taken back: RAM's, among the copy's.
@@ -542,6 +578,15 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
             used[f.slot] = whole[f.slot] = true;
             report_unmodelled("xenos draw", "a vertex fetch in a pixel shader: its buffer whole, from the draw's vertex memory, by slot", f.slot);
         }
+    // Where a stream is a pending memory export's, the renderer gathers the draw's streams before its turn (export_reads):
+    // every one's bytes here, none by the key of a kept buffer an earlier command may still bring.
+    bool reads_exports = false;
+    if (unsettled_unkept)
+        for (u32 slot = 0; slot < used.size() && !reads_exports; ++slot) {
+            if (!used[slot]) continue;
+            const u64 at = out.fetch[2 * slot] & ~3u, to = at + (out.fetch[2 * slot + 1] & 0x3fffffcu);
+            for (const auto &p : unsettled) reads_exports |= p.exported && at < p.end && to > p.begin;
+        }
     for (u32 slot = 0; slot < used.size(); ++slot) {
         if (!used[slot]) continue;
         const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
@@ -559,6 +604,11 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 out.export_streams.emplace_back(slot, address);
                 continue;
             }
+            if (note_export_reads(address, bytes, static_cast<i32>(slot), out)) {
+                out.vertex_bytes[slot] = bytes;
+                if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
+                continue;
+            }
             out.needs_settle = true;
             out.needs_settle_why = "a vertex buffer in a pending resolve";
             out.needs_settle_begin = address, out.needs_settle_end = address + bytes;
@@ -566,7 +616,7 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         }
         out.vertex_bytes[slot] = bytes;
         // Kept by the renderer (texture_index's held_buffers): copied only where it lacks them.
-        if (texture_index *idx = held_textures; idx && bytes) {
+        if (texture_index *idx = held_textures; idx && bytes && !reads_exports) {
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a vertex buffer outside RAM", address);
             const u64 length_seed = XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; // "VERTEXBU"
             const u64 key = kept_region_key(*idx, idx->buffer_run, texture_index::BUFFER_RUN_LIMIT, ram, ram_size, address, bytes,
@@ -1765,7 +1815,7 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
                     std::span<const pending_surface> pending) {
     out = {};
     unsettled = pending;
-    unsettled_unkept = std::any_of(pending.begin(), pending.end(), [](const pending_surface &p) { return !p.kept; });
+    note_unkept();
     held_textures = nullptr;
     out.what = render_command::kind::memory_export;
     out.initiator = initiator;
@@ -1780,8 +1830,9 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
     out.vs = vs;
     out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
     if (!copy_vertices(*vs, out.vs_met, nullptr, 0, ram, ram_size, out, why, why_size)) return false;
+    if (!out.needs_settle && !copy_textures(*vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
     if (out.needs_settle) return true;
-    if (overlaps_pending(begin, bytes)) {
+    if (overlaps_pending(begin, bytes) && !note_export_reads(begin, bytes, -1, out)) {
         out.needs_settle = true;
         out.needs_settle_why = "a memory export's destination in a pending resolve";
         out.needs_settle_begin = begin, out.needs_settle_end = begin + bytes;
@@ -1802,7 +1853,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     recorded = false;
     out = {};
     unsettled = pending;
-    unsettled_unkept = std::any_of(pending.begin(), pending.end(), [](const pending_surface &p) { return !p.kept; });
+    note_unkept();
     held_textures = textures;
     if (textures) textures->added.clear(), textures->buffers_added.clear();
     out.initiator = initiator;
