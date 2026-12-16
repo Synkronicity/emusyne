@@ -13,7 +13,9 @@ class bug_report {
 public:
     ~bug_report();
     // Makes a report. With a capture, an Xbox game first draws on until the Render Inspector has its next frame (a
-    // paused one is paused again after), and the report is written with it. False while one is being made.
+    // paused one is paused again after), and the report is written with it, or without it after capture_seconds.
+    // False while one is being made.
+    static constexpr int capture_seconds = 3;
     bool make(imgui_emusyne_app &app, bool with_capture, bool open_folder);
     void poll(imgui_emusyne_app &app);
     [[nodiscard]] bool capturing() const { return capture_of != nullptr; }

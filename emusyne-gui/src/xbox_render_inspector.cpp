@@ -21,6 +21,7 @@
 #include "render/nvxx_inspect_vk.h"
 #include "render/vk_context.h"
 #include "host_memory.h"
+#include "system/xbox/xbox_bus.h"
 
 // The Xbox's Render Inspector. While its window is open the host renderer keeps the frames it draws
 // (NVxx_host_renderer::inspecting); this draws a kept frame again on a renderer of its own (NVxx_inspector)
@@ -416,14 +417,17 @@ void imgui_emusyne_app::destroy_xbox_inspector() {
 }
 
 // The frames L4 asked for, once the renderer has drawn them. The first kept frame only goes before the first saved, so
-// each saved frame is drawn again after its own. Ten seconds without them gives up.
+// each saved frame is drawn again after its own. Ten seconds without them gives up, for a bug report three.
 void imgui_emusyne_app::take_xbox_capture(bool window_open) {
     auto &c = xbox_capture;
     const u64 finished = xbox_host_renderer->finished_job();
     std::vector<frame_ptr> frames;
     for (auto &frame : xbox_host_renderer->inspect_frames())
         if (frame->last_job() <= finished) frames.push_back(std::move(frame));
-    if (frames.size() < size_t(c.wanted) + 1 && ImGui::GetTime() - c.asked_at < 10.0) return;
+    const bool report = bug_reports.capturing();
+    const u64 flips = static_cast<XBOX::core *>(fsys->sys)->gpu.guest_frames();
+    if (!c.flips_before) c.flips_before = flips;
+    if (frames.size() < size_t(c.wanted) + 1 && ImGui::GetTime() - c.asked_at < (report ? bug_report::capture_seconds : 10)) return;
     u32 saved = 0;
     std::string last;
     // The newest: with the inspector's window open there are older ones, kept before they were asked for.
@@ -431,11 +435,17 @@ void imgui_emusyne_app::take_xbox_capture(bool window_open) {
         last = save_frame(*fsys, settings.ini_folder_path(), frames, index);
         std::fprintf(stderr, "[xbox-capture] %s\n", last.c_str());
     }
-    if (!saved) c.message = "Capture: no frame drawn in 10 seconds";
+    if (!saved && report) {
+        // A movie is often the program's own pictures, which the renderer has no part in.
+        const u64 shown = flips - *c.flips_before;
+        c.message = "The game drew " + std::string(frames.empty() ? "nothing" : "no more than one frame") + " for " +
+                    std::to_string(bug_report::capture_seconds) + " seconds" +
+                    (shown ? ", but showed " + std::to_string(shown) + " pictures, as in a movie" : " and showed no new picture");
+    } else if (!saved) c.message = "Capture: no frame drawn in 10 seconds";
     else if (last.rfind("Saved ", 0) != 0) c.message = last;
     else c.message = "Captured " + std::to_string(saved) + (saved == 1 ? " frame, " : " frames, through ") +
                      std::filesystem::path(last.substr(6, last.find(".txt") - 6)).filename().string();
-    (bug_reports.capturing() ? c.for_report : c.by_hand) = saved_capture(last);
+    (report ? c.for_report : c.by_hand) = saved_capture(last);
     ++c.finished_count;
     c.wanted = 0;
     xbox_host_renderer->inspecting.store(window_open, std::memory_order_relaxed);

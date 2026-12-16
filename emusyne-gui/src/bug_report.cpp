@@ -421,10 +421,9 @@ bool bug_report::make(imgui_emusyne_app &app, bool with_capture, bool open_folde
     capture_of = f;
     from_menu = app.console.in_menu();
     pause_after = f->run_state != FSS_play;
-    if (!app.xbox_capture.wanted) { // else a hotkey's is under way, and serves
-        app.xbox_capture.wanted = 1;
-        app.xbox_capture.asked_at = ImGui::GetTime();
-    }
+    if (!app.xbox_capture.wanted) app.xbox_capture.wanted = 1; // else a hotkey's is under way, and serves
+    app.xbox_capture.asked_at = ImGui::GetTime();
+    app.xbox_capture.flips_before.reset();
     if (pause_after) app.do_play();
     return true;
 }
@@ -478,8 +477,8 @@ void bug_report::poll(imgui_emusyne_app &app)
     if (capturing()) {
         auto &c = app.xbox_capture;
         const bool here = app.fsys == capture_of;
-        // take_xbox_capture gives up after ten seconds; this is for a game whose renderer went first.
-        if (here && c.wanted && ImGui::GetTime() - c.asked_at < 12.0) return;
+        // take_xbox_capture gives up after capture_seconds; this is for a game whose renderer went first.
+        if (here && c.wanted && ImGui::GetTime() - c.asked_at < capture_seconds + 2.0) return;
         c.wanted = 0;
         if (here && pauses_after(app) && app.fsys->run_state == FSS_play) app.do_pause();
         capture_of = nullptr;

@@ -482,6 +482,7 @@ struct imgui_emusyne_app {
     struct xbox_capture_state {
         u32 wanted{};
         double asked_at{};
+        std::optional<u64> flips_before; // the game's, as a bug report's began
         std::string message;
         u64 finished_count{};
         // The last .nvxf the hotkeys or the inspector saved in this run, and the one a bug report took.
