@@ -261,6 +261,9 @@ public:
     // chosen; empty for none.
     std::string get_xbox_hard_disk() const;
     void set_xbox_hard_disk(const std::string &path);
+    // The same, chosen by hand: it ends a disk the command line gave this launch, so it is saved, the launch's own too.
+    // set_xbox_hard_disk is for what the program notes of a machine it starts, where a launch's disk stays the launch's.
+    void choose_xbox_hard_disk(const std::string &path);
     // Whether the Xbox hard disk at path is one Emusyne made (Make a new hard disk), and noting one.
     bool xbox_disk_made_here(const std::string &path) const;
     void note_xbox_disk_made(const std::string &path);
@@ -441,6 +444,8 @@ public:
     // independent of both installed-hardware and peripheral profiles.
     std::string get_resource_binding_path(jsm::systems system, const char *slot_id) const;
     bool set_resource_binding_path(jsm::systems system, const char *slot_id, const char *path);
+    // The same, chosen by hand, as choose_xbox_hard_disk is.
+    bool choose_resource_binding_path(jsm::systems system, const char *slot_id, const char *path);
 
     // Named core profiles for any catalog mode with installed configuration.
     void save_machine_profile(jsm::systems system, const char *name);
@@ -535,6 +540,8 @@ private:
     void shadow_transient(const std::string &section, const std::string &key);
     std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_launch_values;
     void put_launch_value(const std::pair<std::string, std::string> &id, const std::optional<std::string> &value);
+    // The value is set by hand from here on: save() writes it, and it stays after the launch. Whether it was the launch's.
+    bool end_launch_value(const std::string &section, const std::string &key);
     std::vector<RecentEntry> recent_entries;
     std::vector<RecentMachineEntry> recent_machine_entries;
     std::vector<std::string> used_systems, used_games, favorite_systems, favorite_games;
