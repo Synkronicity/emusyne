@@ -298,17 +298,17 @@ const mINI::INIMap<std::string> &AppSettings::ini_section(const std::string &nam
     return const_cast<mINI::INIStructure &>(m_ini)[name];
 }
 
-void AppSettings::check_thread([[maybe_unused]] const std::string &section) const
-{
 #if EMUSYNE_TEST_ENV
+void AppSettings::check_thread(const std::string &section) const
+{
     if (m_owner == std::thread::id{} || m_owner == std::this_thread::get_id()) return;
     static std::mutex lock;
     static std::set<std::string> told;
     const std::lock_guard hold(lock);
     if (told.insert(section).second)
         std::fprintf(stderr, "[settings] TEST: [%s] used by name on a thread that does not own the settings\n", section.c_str());
-#endif
 }
+#endif
 
 // A row's value from its text; none for a text that is no value.
 static std::optional<u32> bits_from_text(setting_kind kind, const std::string &text)
@@ -349,6 +349,14 @@ void AppSettings::decode_values()
         const std::string key(row.key);
         const std::optional<u32> bits = section.has(key) ? bits_from_text(row.kind, section.get(key)) : std::nullopt;
         m_values.put(i, bits.value_or(row.initial), bits.has_value());
+    }
+    const auto &hotkeys = ini_section("hotkeys");
+    for (size_t i = 0; i < hotkey_count; ++i) {
+        const std::string key(hotkey_rows[i].key);
+        std::string text = hotkeys.has(key) ? hotkeys.get(key) : std::string();
+        if (text == m_hotkeys[i].text) continue;
+        m_hotkeys[i].binding = Binding::from_ini(text);
+        m_hotkeys[i].text = std::move(text);
     }
 }
 
@@ -723,48 +731,16 @@ void AppSettings::ensure_defaults()
     if (!m_ini.has("settings") || !m_ini["settings"].has("recent_limit"))
         m_ini["settings"]["recent_limit"] = "20";
 
-    // Default hotkey bindings
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("fast_forward"))
-        m_ini["hotkeys"]["fast_forward"] = Binding::default_fast_forward().to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("fullscreen"))
-        m_ini["hotkeys"]["fullscreen"] = Binding::make_keyboard(ImGuiKey_F11).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("save_state"))
-        m_ini["hotkeys"]["save_state"] = Binding::make_keyboard(ImGuiKey_F5).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("load_state"))
-        m_ini["hotkeys"]["load_state"] = Binding::make_keyboard(ImGuiKey_F7).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("prev_slot"))
-        m_ini["hotkeys"]["prev_slot"] = Binding::make_keyboard(ImGuiKey_F6).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("next_slot"))
-        m_ini["hotkeys"]["next_slot"] = Binding::make_keyboard(ImGuiKey_F8).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("screenshot"))
-        m_ini["hotkeys"]["screenshot"] = Binding::make_keyboard(ImGuiKey_F12).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("release_mouse_capture"))
-        m_ini["hotkeys"]["release_mouse_capture"] = Binding::make_keyboard(ImGuiKey_ScrollLock).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("begin_keyboard_capture"))
-        m_ini["hotkeys"]["begin_keyboard_capture"] = Binding::make_keyboard(ImGuiKey_Enter).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("toggle_input_capture")) {
+    for (size_t i = 0; i < hotkey_count; ++i) {
+        const std::string key(hotkey_rows[i].key);
+        if (!hotkey_rows[i].in_new_ini || (m_ini.has("hotkeys") && m_ini["hotkeys"].has(key))) continue;
+        const hotkey id = static_cast<hotkey>(i);
+        m_ini["hotkeys"][key] = default_hotkey(id).to_ini();
         // The combined keyboard+mouse toggle owns the Back side button by default; the
         // mouse-only toggle exists unbound for users who want the split behaviour. One-time
         // migration: earlier builds seeded the mouse-only toggle with this same button.
-        m_ini["hotkeys"]["toggle_input_capture"] = Binding::make_mouse_button(3).to_ini();
-        m_ini["hotkeys"]["toggle_mouse_capture"] = Binding{}.to_ini();
+        if (id == hotkey::toggle_input_capture) m_ini["hotkeys"]["toggle_mouse_capture"] = Binding{}.to_ini();
     }
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("toggle_mouse_capture"))
-        m_ini["hotkeys"]["toggle_mouse_capture"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("pause"))
-        m_ini["hotkeys"]["pause"] = Binding::make_keyboard(ImGuiKey_Space).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("layout_cycle"))
-        m_ini["hotkeys"]["layout_cycle"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("layout_fav1"))
-        m_ini["hotkeys"]["layout_fav1"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("layout_fav2"))
-        m_ini["hotkeys"]["layout_fav2"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("recenter_head_tracking"))
-        m_ini["hotkeys"]["recenter_head_tracking"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("console_menu"))
-        m_ini["hotkeys"]["console_menu"] = default_hotkey("console_menu").to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("perf_overlay"))
-        m_ini["hotkeys"]["perf_overlay"] = default_hotkey("perf_overlay").to_ini();
 
     // Chassis hotkeys are stored per-core in [chassis.{core_key}] — no global defaults needed.
 
@@ -1542,56 +1518,29 @@ void AppSettings::set_display_layout_fav(jsm::systems sys, u32 fav_idx, u32 layo
 // hotkey bindings
 // ---------------------------------------------------------------------------
 
-Binding AppSettings::get_hotkey(const char* action) const
+void AppSettings::set(hotkey id, const Binding &b)
 {
-    if (!action || !action[0]) return Binding{};
-    if (!m_ini.has("hotkeys")) return Binding{};
-    const auto &sec = ini_section("hotkeys");
-    if (!sec.has(action)) return Binding{};
-    return Binding::from_ini(sec.get(action));
-}
-
-void AppSettings::set_hotkey(const char* action, const Binding& b)
-{
-    if (!action || !action[0]) return;
-    m_ini["hotkeys"][action] = b.to_ini();
+    const std::string key(hotkey_rows[static_cast<size_t>(id)].key), text = b.to_ini();
+    const auto &kept = ini_section("hotkeys");
+    if (kept.has(key) && kept.get(key) == text) return;
+    m_ini["hotkeys"][key] = text;
     save();
 }
 
-void AppSettings::clear_hotkey(const char* action)
+Binding AppSettings::default_hotkey(hotkey id)
 {
-    if (!action || !action[0]) return;
-    m_ini["hotkeys"][action] = default_hotkey(action).to_ini();
-    save();
+    const hotkey_row &row = hotkey_rows[static_cast<size_t>(id)];
+    if (row.source == BindingSource::Keyboard) return Binding::make_keyboard(static_cast<ImGuiKey>(row.input));
+    if (row.source == BindingSource::MouseButton) return Binding::make_mouse_button(row.input);
+    return {};
 }
 
-Binding AppSettings::default_hotkey(const char* action)
+Binding AppSettings::get_lightgun_binding(hotkey id) const
 {
-    const std::string_view a = action ? action : "";
-    if (a == "fast_forward") return Binding::default_fast_forward();
-    if (a == "fullscreen") return Binding::make_keyboard(ImGuiKey_F11);
-    if (a == "save_state") return Binding::make_keyboard(ImGuiKey_F5);
-    if (a == "load_state") return Binding::make_keyboard(ImGuiKey_F7);
-    if (a == "prev_slot") return Binding::make_keyboard(ImGuiKey_F6);
-    if (a == "next_slot") return Binding::make_keyboard(ImGuiKey_F8);
-    if (a == "screenshot") return Binding::make_keyboard(ImGuiKey_F12);
-    if (a == "release_mouse_capture") return Binding::make_keyboard(ImGuiKey_ScrollLock);
-    if (a == "begin_keyboard_capture") return Binding::make_keyboard(ImGuiKey_Enter);
-    if (a == "toggle_input_capture") return Binding::make_mouse_button(3);
-    if (a == "pause") return Binding::make_keyboard(ImGuiKey_Space);
-    if (a == "console_menu") return Binding::make_keyboard(ImGuiKey_Escape);
-    if (a == "perf_overlay") return Binding::make_keyboard(ImGuiKey_F10);
-    // Every other action has none, among them mic_toggle and push_to_talk.
-    return Binding{};
-}
-
-Binding AppSettings::get_lightgun_binding(const char *action) const
-{
-    Binding b = get_hotkey(action);
+    const Binding &b = get(id);
     if (!b.is_none()) return b;
     for (const lightgun_button &button : lightgun_buttons)
-        if (action && std::string_view(action) == button.key && button.default_mouse >= 0)
-            return Binding::make_mouse_button(button.default_mouse);
+        if (button.id == id && button.default_mouse >= 0) return Binding::make_mouse_button(button.default_mouse);
     return b;
 }
 

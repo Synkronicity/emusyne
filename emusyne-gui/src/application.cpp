@@ -6660,9 +6660,9 @@ static bool mouse_over_virtual_input()
 }
 
 // mouse_ok false (a finger, or the mouse over an on-screen controller): mouse-button bindings stand down.
-static bool lg_button_held(AppSettings &s, const char *action, bool mouse_ok)
+static bool lg_button_held(AppSettings &s, hotkey id, bool mouse_ok)
 {
-    const Binding b = s.get_lightgun_binding(action);
+    const Binding b = s.get_lightgun_binding(id);
     return !b.is_none() && !(!mouse_ok && b.source == BindingSource::MouseButton) && b.is_held();
 }
 
@@ -6715,12 +6715,12 @@ static void update_display_pointer_devices(full_system *fsys, AppSettings &setti
         const auto &pad = fsys->gun_virtual[gun_port - 1];
         // A Reload from a key or pad is the same shot off the screen as the mouse's.
         const gun_bound_state &bound = g_gun_bound[gun_port - 1];
-        const bool reload = live && (lg_button_held(settings, "lg_reload", mouse_ok) || pad.reload || bound.reload);
+        const bool reload = live && (lg_button_held(settings, hotkey::lg_reload, mouse_ok) || pad.reload || bound.reload);
         const bool trigger =
-            (live && (lg_button_held(settings, "lg_trigger", mouse_ok) || pad.trigger || bound.trigger)) || reload ||
+            (live && (lg_button_held(settings, hotkey::lg_trigger, mouse_ok) || pad.trigger || bound.trigger)) || reload ||
             finger;
-        const bool start = live && (lg_button_held(settings, "lg_start", mouse_ok) || pad.start || bound.start);
-        const bool b = live && (lg_button_held(settings, "lg_b", mouse_ok) || pad.b || bound.b);
+        const bool start = live && (lg_button_held(settings, hotkey::lg_start, mouse_ok) || pad.start || bound.start);
+        const bool b = live && (lg_button_held(settings, hotkey::lg_b, mouse_ok) || pad.b || bound.b);
         gun_hovered = hovered && pointer.inside;
         const i32 x = gun_hovered && !reload ? pointer.x : -1;
         const i32 y = gun_hovered && !reload ? pointer.y : -1;
@@ -9103,7 +9103,7 @@ static void render_microphone_settings(AppSettings &settings, voice_audio &voice
         ImGui::SetTooltip("Hot mic: every sound goes to the game.\n"
                           "Push-to-talk: only while the Push to Talk hotkey is held (silence otherwise).");
     if (mode == 1) {
-        const Binding ptt = settings.get_hotkey("push_to_talk");
+        const Binding &ptt = settings.get(hotkey::push_to_talk);
         ImGui::SameLine();
         if (ptt.is_none()) ImGui::TextDisabled("(set Push to Talk in Hotkeys)");
         else ImGui::TextDisabled("(hold %s)", ptt.display_name().c_str());
@@ -9288,7 +9288,7 @@ void imgui_emusyne_app::render_settings_page_general()
         // console_ui.h: perf_overlay_shown, perf_numbers, perf_graph; the overlay's hotkey turns it on or off.
         bool shown = console_ui::perf_overlay_shown(*this);
         if (ImGui::Checkbox("Show the performance overlay", &shown)) settings.set<setting::perf_overlay_shown>(shown);
-        if (const Binding key = settings.get_hotkey("perf_overlay"); !key.is_none()) {
+        if (const Binding &key = settings.get(hotkey::perf_overlay); !key.is_none()) {
             ImGui::SameLine();
             ImGui::TextDisabled("(%s)", key.display_name().c_str());
         }
@@ -9805,32 +9805,32 @@ void imgui_emusyne_app::render_settings_page_bios()
 // ---------------------------------------------------------------------------
 void imgui_emusyne_app::render_settings_page_hotkeys()
 {
-    struct HkRow { const char* label; const char* key; const char* tip = nullptr; };
+    struct HkRow { const char* label; hotkey id; const char* tip = nullptr; };
     static const HkRow hk_rows[] = {
-        {"Leave Fullscreen / Menu", "console_menu",
+        {"Leave Fullscreen / Menu", hotkey::console_menu,
          "The full GUI: leaves fullscreen. The console interface: opens its menu over the game."},
-        {"Play / Pause", "pause"},
-        {"Save State", "save_state"},
-        {"Load State", "load_state"},
-        {"Previous Slot", "prev_slot"},
-        {"Next Slot", "next_slot"},
-        {"Screenshot", "screenshot"},
-        {"Release Mouse Capture", "release_mouse_capture"},
-        {"Begin Keyboard Capture", "begin_keyboard_capture"},
-        {"Toggle Mouse Capture", "toggle_mouse_capture"},
-        {"Toggle Input Capture (KB+Mouse)", "toggle_input_capture"},
-        {"Recenter Head Tracking", "recenter_head_tracking"},
-        {"Performance Overlay", "perf_overlay",
+        {"Play / Pause", hotkey::pause},
+        {"Save State", hotkey::save_state},
+        {"Load State", hotkey::load_state},
+        {"Previous Slot", hotkey::prev_slot},
+        {"Next Slot", hotkey::next_slot},
+        {"Screenshot", hotkey::screenshot},
+        {"Release Mouse Capture", hotkey::release_mouse_capture},
+        {"Begin Keyboard Capture", hotkey::begin_keyboard_capture},
+        {"Toggle Mouse Capture", hotkey::toggle_mouse_capture},
+        {"Toggle Input Capture (KB+Mouse)", hotkey::toggle_input_capture},
+        {"Recenter Head Tracking", hotkey::recenter_head_tracking},
+        {"Performance Overlay", hotkey::perf_overlay,
          "Turns the performance overlay on or off. What it shows is Settings > General's Performance numbers and "
          "Frame-time graph."},
-        {"Render Inspector: 1 Frame", "inspector_capture_1",
+        {"Render Inspector: 1 Frame", hotkey::inspector_capture_1,
          "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
          "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
-        {"Render Inspector: 3 Frames", "inspector_capture_3", "The same, for the next 3 frames."},
-        {"Microphone On/Off", "mic_toggle",
+        {"Render Inspector: 3 Frames", hotkey::inspector_capture_3, "The same, for the next 3 frames."},
+        {"Microphone On/Off", hotkey::mic_toggle,
          "Every microphone (a voice device's, such as the Xbox Communicator's) on or off, as Settings > Audio's "
          "Microphone on."},
-        {"Push to Talk", "push_to_talk",
+        {"Push to Talk", hotkey::push_to_talk,
          "With the microphone in Push-to-talk mode (Settings > Audio), every microphone sends sound while this is "
          "held, silence otherwise."},
     };
@@ -9848,12 +9848,12 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
     ImGui::AlignTextToFramePadding();
     ImGui::Text("Fast Forward");
     ImGui::SameLine(key_col);
-    Binding ff_bind = settings.get_hotkey("fast_forward");
+    const Binding &ff_bind = settings.get(hotkey::fast_forward);
     if (capturing_ff) {
         ImGui::Button("Press a key...", ImVec2(160, 0));
         Binding captured = Binding::capture_any();
         if (!captured.is_none()) {
-            settings.set_hotkey("fast_forward", captured);
+            settings.set(hotkey::fast_forward, captured);
             capturing_ff = false;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
@@ -9863,7 +9863,7 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
             capturing_ff = true;
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##ff_reset")) {
-            settings.clear_hotkey("fast_forward");
+            settings.reset(hotkey::fast_forward);
             capturing_ff = false;
         }
     }
@@ -9872,12 +9872,12 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
     ImGui::AlignTextToFramePadding();
     ImGui::Text("Fullscreen");
     ImGui::SameLine(key_col);
-    Binding fs_bind = settings.get_hotkey("fullscreen");
+    const Binding &fs_bind = settings.get(hotkey::fullscreen);
     if (capturing_fs) {
         ImGui::Button("Press a key...", ImVec2(160, 0));
         Binding captured = Binding::capture_any();
         if (!captured.is_none()) {
-            settings.set_hotkey("fullscreen", captured);
+            settings.set(hotkey::fullscreen, captured);
             capturing_fs = false;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
@@ -9887,7 +9887,7 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
             capturing_fs = true;
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##fs_reset")) {
-            settings.clear_hotkey("fullscreen");
+            settings.reset(hotkey::fullscreen);
             capturing_fs = false;
         }
     }
@@ -9902,12 +9902,12 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
             ImGui::Text("%s", hk_rows[hi].label);
             if (hk_rows[hi].tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hk_rows[hi].tip);
             ImGui::SameLine(key_col);
-            Binding b = settings.get_hotkey(hk_rows[hi].key);
+            const Binding &b = settings.get(hk_rows[hi].id);
             if (capturing_hk == hi) {
                 ImGui::Button("Press a key...", ImVec2(160, 0));
                 Binding cap = Binding::capture_any();
                 if (!cap.is_none()) {
-                    settings.set_hotkey(hk_rows[hi].key, cap);
+                    settings.set(hk_rows[hi].id, cap);
                     capturing_hk = -1;
                 }
                 if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
@@ -9917,7 +9917,7 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
                     capturing_hk = hi;
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset")) {
-                    settings.clear_hotkey(hk_rows[hi].key);
+                    settings.reset(hk_rows[hi].id);
                     capturing_hk = -1;
                 }
             }
@@ -9944,14 +9944,14 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
             if (capturing_lg == li) {
                 ImGui::Button("Press input...", ImVec2(160, 0));
                 Binding cap = Binding::capture_any();
-                if (!cap.is_none()) { settings.set_hotkey(row.key, cap); capturing_lg = -1; }
+                if (!cap.is_none()) { settings.set(row.id, cap); capturing_lg = -1; }
                 if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturing_lg = -1;
             } else {
-                Binding b = settings.get_lightgun_binding(row.key);
+                Binding b = settings.get_lightgun_binding(row.id);
                 if (ImGui::Button(b.is_none() ? "(unbound)" : b.display_name().c_str(), ImVec2(160, 0)))
                     capturing_lg = li;
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Reset")) { settings.clear_hotkey(row.key); capturing_lg = -1; }
+                if (ImGui::SmallButton("Reset")) { settings.reset(row.id); capturing_lg = -1; }
             }
             ImGui::PopID();
         }
@@ -12024,7 +12024,7 @@ void imgui_emusyne_app::render_main_menu_bar()
 #endif
 
         ImGui::Separator();
-        Binding ss_bind = settings.get_hotkey("screenshot");
+        const Binding &ss_bind = settings.get(hotkey::screenshot);
         std::string ss_shortcut = ss_bind.is_none() ? "" : ss_bind.display_name();
         if (ImGui::MenuItem("Screenshot", ss_shortcut.empty() ? nullptr : ss_shortcut.c_str(), false, fsys != nullptr))
             fsys->screenshot = true;
@@ -12281,7 +12281,7 @@ void imgui_emusyne_app::render_main_menu_bar()
         // The listener faces the screen now: where the spatial sound's front goes.
         if (head_tracking::wanted()) {
             const head_tracking::state tracking = head_tracking::status();
-            Binding rc_bind = settings.get_hotkey("recenter_head_tracking");
+            const Binding &rc_bind = settings.get(hotkey::recenter_head_tracking);
             const std::string rc_shortcut = rc_bind.is_none() ? "" : rc_bind.display_name();
             if (ImGui::MenuItem("Recenter Head Tracking", rc_shortcut.empty() ? nullptr : rc_shortcut.c_str(), false,
                                 tracking == head_tracking::state::tracking))
@@ -12318,7 +12318,7 @@ void imgui_emusyne_app::render_main_menu_bar()
     }
 
     if (ImGui::BeginMenu("View")) {
-        Binding fs_bind = settings.get_hotkey("fullscreen");
+        const Binding &fs_bind = settings.get(hotkey::fullscreen);
         std::string fs_shortcut = fs_bind.is_none() ? "" : fs_bind.display_name();
         if (ImGui::MenuItem("Fullscreen", fs_shortcut.empty() ? nullptr : fs_shortcut.c_str(),
                             fullscreen_mode, fsys != nullptr)) {
@@ -19374,7 +19374,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             if (g_mouse_captured &&
                 ((ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
                      (io.KeyMods & ImGuiMod_Alt)) ||
-                    settings.get_hotkey("release_mouse_capture").was_pressed())) {
+                    settings.get(hotkey::release_mouse_capture).was_pressed())) {
                 esc_released_mouse = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
                 release_mouse_capture();
             }
@@ -19386,7 +19386,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // engaging press is a UI gesture only -- it is swallowed until released, so the guest never
         // sees it. Gated on WantTextInput so typing into a GUI text field doesn't flip capture.
         if (has_live_keyboard && !g_keyboard_captured && !io.WantTextInput && !Binding::capturing() && !camera_has_input) {
-            const Binding begin_kb = settings.get_hotkey("begin_keyboard_capture");
+            const Binding &begin_kb = settings.get(hotkey::begin_keyboard_capture);
             if (begin_kb.was_pressed()) {
                 focus_for_capture();
                 g_keyboard_captured = true;
@@ -19394,14 +19394,14 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
         // Toggle Mouse Capture flips mouse capture alone (unbound by default).
-        if (!Binding::capturing() && !camera_has_input && settings.get_hotkey("toggle_mouse_capture").was_pressed()) {
+        if (!Binding::capturing() && !camera_has_input && settings.get(hotkey::toggle_mouse_capture).was_pressed()) {
             if (g_mouse_captured) release_mouse_capture();
             else if (mouse_capturable) start_mouse_capture(fsys);
         }
         // Toggle Input Capture (default the Back side button) grabs or releases keyboard and
         // mouse together: if either is captured, everything releases; otherwise both engage.
         {
-            const Binding both = settings.get_hotkey("toggle_input_capture");
+            const Binding &both = settings.get(hotkey::toggle_input_capture);
             if (!Binding::capturing() && !camera_has_input && both.was_pressed()) {
                 if (g_mouse_captured || g_keyboard_captured) {
                     release_input_capture();
@@ -19416,38 +19416,38 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
 
-        push_to_talk_held = !suppress_kbd_hotkeys && settings.get_hotkey("push_to_talk").is_held();
+        push_to_talk_held = !suppress_kbd_hotkeys && settings.get(hotkey::push_to_talk).is_held();
         // Save-state slot hotkeys
         if (!suppress_kbd_hotkeys) {
             int slot = settings.get_state_slot(core_key);
-            if (settings.get_hotkey("recenter_head_tracking").was_pressed())
+            if (settings.get(hotkey::recenter_head_tracking).was_pressed())
                 head_tracking::recenter();
-            if (settings.get_hotkey("screenshot").was_pressed())
+            if (settings.get(hotkey::screenshot).was_pressed())
                 fsys->screenshot = true;
-            if (settings.get_hotkey("save_state").was_pressed()) {
+            if (settings.get(hotkey::save_state).was_pressed()) {
                 EmuThread::Guard g(emu_thread);
                 fsys->save_state_to_slot(slot);
                 invalidate_save_manager_cache();
             }
-            if (settings.get_hotkey("load_state").was_pressed()) {
+            if (settings.get(hotkey::load_state).was_pressed()) {
                 EmuThread::Guard g(emu_thread);
                 fsys->load_state_from_slot(slot);
             }
-            if (settings.get_hotkey("prev_slot").was_pressed())
+            if (settings.get(hotkey::prev_slot).was_pressed())
                 settings.set_state_slot(core_key, (slot + 9) % 10);
-            if (settings.get_hotkey("next_slot").was_pressed())
+            if (settings.get(hotkey::next_slot).was_pressed())
                 settings.set_state_slot(core_key, (slot + 1) % 10);
-            if (settings.get_hotkey("perf_overlay").was_pressed()) console.step_perf_overlay(*this);
+            if (settings.get(hotkey::perf_overlay).was_pressed()) console.step_perf_overlay(*this);
             // Every microphone on or off at once (voice_audio closes the host inputs while off).
-            if (settings.get_hotkey("mic_toggle").was_pressed()) {
+            if (settings.get(hotkey::mic_toggle).was_pressed()) {
                 const bool on = !settings.get_mic_enabled();
                 settings.set_mic_enabled(on);
                 snprintf(fsys->status_msg, sizeof(fsys->status_msg), "Microphone %s", on ? "on" : "off");
                 fsys->status_msg_time = ImGui::GetTime();
             }
             // An Xbox game: the next frames its renderer draws, saved for the Render Inspector (take_xbox_capture).
-            for (const auto &[action, frames] : {std::pair{"inspector_capture_1", 1u}, std::pair{"inspector_capture_3", 3u}})
-                if (settings.get_hotkey(action).was_pressed() && which == jsm::systems::XBOX && !xbox_capture.wanted) {
+            for (const auto &[action, frames] : {std::pair{hotkey::inspector_capture_1, 1u}, std::pair{hotkey::inspector_capture_3, 3u}})
+                if (settings.get(action).was_pressed() && which == jsm::systems::XBOX && !xbox_capture.wanted) {
                     xbox_capture.wanted = frames;
                     xbox_capture.asked_at = ImGui::GetTime();
                 }
@@ -19467,9 +19467,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // match runs in real time. Online the hotkey's press says so.
         const bool ff_online = online();
         const bool ff_allowed = (!fsys->sys || fsys->sys->can_fast_forward()) && !ff_online;
-        if (ff_online && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").was_pressed())
+        if (ff_online && !suppress_kbd_hotkeys && settings.get(hotkey::fast_forward).was_pressed())
             online_notice(online_no_fast_forward);
-        bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held();
+        bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && settings.get(hotkey::fast_forward).is_held();
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
 
         // Feed the RTC PIO this frame's wall-clock and apply boot/fast-forward (re)seeding before
@@ -19490,7 +19490,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode) || host_sleeping);
         if (gui_mt) {
-            int ff_now = (ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? 1 : 0;
+            int ff_now = (ff_allowed && !suppress_kbd_hotkeys && settings.get(hotkey::fast_forward).is_held()) ? 1 : 0;
             if (!ff_now && mt_ff.load(std::memory_order_relaxed) && fsys) fsys->end_fastforward();
             mt_ff.store(ff_now, std::memory_order_relaxed);
         }
@@ -19773,13 +19773,13 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // Play / Pause toggle. Not while the console's menu or the Settings window takes the key (Space accepts
         // there): the menu holds the game paused, and its Space would play it behind the menu.
         if (!suppress_kbd_hotkeys && !console.in_menu() && !(show_settings_window && io.WantCaptureKeyboard) &&
-            settings.get_hotkey("pause").was_pressed()) {
+            settings.get(hotkey::pause).was_pressed()) {
             if (fsys->run_state == FSS_play) pause_unless_online();
             else                             do_play();
         }
 
         // Toggle fullscreen
-        if (!benchmark_mode && !Binding::capturing() && settings.get_hotkey("fullscreen").was_pressed())
+        if (!benchmark_mode && !Binding::capturing() && settings.get(hotkey::fullscreen).was_pressed())
             console.toggle_fullscreen(*this);
 
         // The menu hotkey (Esc): the console interface's menu over the game; the full GUI's fullscreen left. Not
@@ -19787,7 +19787,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (!suppress_kbd_hotkeys && !esc_released_mouse && !console.in_menu() && !show_bios_warning &&
             !show_load_error && !start_question_open() && !notice_panel_open() &&
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
-            settings.get_hotkey("console_menu").was_pressed()) {
+            settings.get(hotkey::console_menu).was_pressed()) {
             if (console.active) console.open_menu();
             else if (fullscreen_mode) {
                 fullscreen_mode = false;
@@ -19797,15 +19797,15 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
         // Layout hotkeys (only meaningful when a second display is present)
         if (!suppress_kbd_hotkeys && fsys->has_second_display()) {
-            if (settings.get_hotkey("layout_cycle").was_pressed()) {
+            if (settings.get(hotkey::layout_cycle).was_pressed()) {
                 fsys->cycle_layout();
                 fsys->save_layout_settings(settings);
             }
-            if (settings.get_hotkey("layout_fav1").was_pressed()) {
+            if (settings.get(hotkey::layout_fav1).was_pressed()) {
                 fsys->set_layout(fsys->fav_layout[0]);
                 fsys->save_layout_settings(settings);
             }
-            if (settings.get_hotkey("layout_fav2").was_pressed()) {
+            if (settings.get(hotkey::layout_fav2).was_pressed()) {
                 fsys->set_layout(fsys->fav_layout[1]);
                 fsys->save_layout_settings(settings);
             }

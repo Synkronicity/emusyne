@@ -17,6 +17,7 @@
 #include "helpers/hardware_session.h"
 #include "emusyne_build_config.h"
 #include "mini/ini.h"
+#include "hotkey_table.h"
 #include "keybinding.h"
 #include "settings_table.h"
 
@@ -30,15 +31,15 @@ struct RecentMachineEntry {
     std::string path;
 };
 
-// A light gun's body buttons ([hotkeys] keys) and the mouse button each takes while unbound (ImGui's numbering:
+// A light gun's body buttons (hotkeys) and the mouse button each takes while unbound (ImGui's numbering:
 // 0 left, 1 right, 2 middle; -1 none). Right is Reload: IR guns (AimTrak, Wiimote) send a right click for a shot
 // off the screen.
-struct lightgun_button { const char *key, *label; int default_mouse; const char *default_name; };
+struct lightgun_button { hotkey id; const char *label; int default_mouse; const char *default_name; };
 inline constexpr lightgun_button lightgun_buttons[] = {
-    {"lg_trigger", "Trigger (A)", 0, "the left mouse button"},
-    {"lg_start", "Start", 2, "the middle mouse button"},
-    {"lg_b", "B", -1, "none"},
-    {"lg_reload", "Reload (off-screen shot)", 1, "the right mouse button"},
+    {hotkey::lg_trigger, "Trigger (A)", 0, "the left mouse button"},
+    {hotkey::lg_start, "Start", 2, "the middle mouse button"},
+    {hotkey::lg_b, "B", -1, "none"},
+    {hotkey::lg_reload, "Reload (off-screen shot)", 1, "the right mouse button"},
 };
 // The white frame around the game's picture while a light gun is connected ([settings] lightgun_border): its
 // thickness as a share of the picture's height, Off first.
@@ -342,13 +343,19 @@ public:
     void set_steel_battalion_panel_rect(int port, const f32 rect[4]);
 
     // Hotkey bindings
-    Binding get_hotkey(const char* action) const;
-    void    set_hotkey(const char* action, const Binding& b);
-    void    clear_hotkey(const char* action); // back to default_hotkey
-    // An action's hotkey until one is chosen: none for an action without one.
-    static Binding default_hotkey(const char* action);
+    // A hotkey's input, on the thread that owns the settings. It stays good until the settings change.
+    [[nodiscard]] const Binding &get(hotkey id) const
+    {
+        check_thread("hotkeys");
+        return m_hotkeys[static_cast<size_t>(id)].binding;
+    }
+    // Sets and saves it. The input the ini has already writes nothing.
+    void set(hotkey id, const Binding &b);
+    void reset(hotkey id) { set(id, default_hotkey(id)); }
+    // The input it has until one is chosen, its row's.
+    static Binding default_hotkey(hotkey id);
     // A light gun button's binding: the user's, or its default mouse button while none is saved (lightgun_buttons).
-    Binding get_lightgun_binding(const char *action) const;
+    Binding get_lightgun_binding(hotkey id) const;
     // The light gun's white border, an index into lightgun_border_names.
     int get_lightgun_border() const;
     void set_lightgun_border(int border);
@@ -575,6 +582,12 @@ private:
     // The values, decoded from m_ini after each change of it: as it loads, as it is saved (each persistent setter
     // saves), and as a transient or a launch's value goes in or out. A setter that does neither decodes them itself.
     setting_values m_values;
+    // The hotkeys' inputs, with the text each came from: decoded as the values are, where the text is another.
+    struct kept_hotkey {
+        std::string text;
+        Binding binding;
+    };
+    std::array<kept_hotkey, hotkey_count> m_hotkeys;
     void decode_values();
     void set_bits(setting id, u32 bits);
 #if EMUSYNE_TEST_ENV
@@ -582,7 +595,11 @@ private:
 #endif
     // Test builds: the text, and with it every getter by name and every setter, is the loading thread's alone. Another
     // thread at it is reported, once for a section; it wants get<setting::x>().
+#if EMUSYNE_TEST_ENV
     void check_thread(const std::string &section) const;
+#else
+    void check_thread(std::string_view) const {}
+#endif
     // What a transient setter replaced, by section and key (nullopt: nothing was set): save() writes
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.
