@@ -2521,6 +2521,7 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     // Clipping off (mode bit 4, recipe_of): depth clamped per fragment and nothing clipped at the near
     // and far planes, as the chip draws such primitives (Direct3D's fast clears, below 0).
     raster.depthClampEnable = (mode & 0x10) ? VK_TRUE : VK_FALSE;
+    raster.depthBiasEnable = VK_TRUE; // each draw's slope factor (0: none); its constant is in the window transform
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = samples_of(r.msaa);
@@ -2587,7 +2588,7 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     blending.pAttachments = attachments.data();
     const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                              VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                             VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+                                             VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = 5;
     dynamic.pDynamicStates = dynamic_states;
@@ -6779,6 +6780,30 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.offset[i] = std::bit_cast<float>(c.reg(CTX::PA_CL_VPORT_XSCALE + 2 * i + 1));
         }
         push.control[0] = c.reg(CTX::PA_CL_VTE_CNTL);
+        // The polygon offset: PA_SU_SC_MODE_CNTL bit 11 the front faces', bit 12 the back's, bit 13 points' and lines'
+        // (the front's values), each a scale of the depth's steepest slope (in sixteenths: Direct3D's 1.0 is written 16)
+        // and an offset in depth itself. The slope's is Vulkan's; its constant factor is in units of the depth format
+        // (a float's, by the primitive's own depth), so the offset goes into the window transform's, exact. Games draw
+        // their shadow maps with both: without them every sunlit surface shadowed itself in a fine hatching (Red Dead
+        // Redemption's Armadillo). XBOX360_POLY_OFFSET=0: none, as before 2026-12-16.
+        {
+            static const bool offsets = !std::getenv("XBOX360_POLY_OFFSET") || std::getenv("XBOX360_POLY_OFFSET")[0] != '0';
+            const u32 su = c.reg(CTX::PA_SU_SC_MODE_CNTL), prim = c.initiator & 0x3f;
+            const bool polygons = prim >= 4 && prim != 8;
+            const bool front = polygons && (su >> 11 & 1) && !(su & 1), behind = polygons && (su >> 12 & 1) && !(su & 2);
+            const auto value = [&](u32 n) { return std::bit_cast<float>(c.reg(CTX::PA_SU_POLY_OFFSET_FRONT_SCALE + n)); };
+            float slope = 0.0f, constant = 0.0f;
+            if (offsets && (front || (!polygons && (su >> 13 & 1)))) slope = value(0), constant = value(1);
+            else if (offsets && behind) slope = value(2), constant = value(3);
+            // One of the two faces drawn offset, or each its own: the front's for both.
+            if (offsets && polygons && !(su & 3) && (front != behind || (front && (value(0) != value(2) || value(1) != value(3)))))
+                report_unmodelled("xenos renderer", "a polygon offset not the same for the front and back faces drawn: one for both");
+            if (constant != 0.0f) {
+                push.offset[2] = ((push.control[0] & 0x20) ? push.offset[2] : 0.0f) + constant;
+                push.control[0] |= 0x20;
+            }
+            vkCmdSetDepthBias(cb, 0.0f, 0.0f, slope / 16.0f);
+        }
         // Bit 2: PA_CL_CLIP_CNTL's CLIP_DISABLE (bit 16) on a device without depth clamp: the vertex's
         // depth clamped in the shader instead (exact for flat primitives; the pipeline's clamp else).
         push.control[1] = ((c.reg(CTX::PA_SU_VTX_CNTL) & 1) ? 0u : 1u) | ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16 & 1) ? 2u : 0u) |
