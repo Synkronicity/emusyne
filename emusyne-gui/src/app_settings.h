@@ -5,6 +5,7 @@
 #include <atomic>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <optional>
 #include <map>
 #include <utility>
@@ -14,6 +15,7 @@
 #include "helpers/physical_io.h"
 #include "helpers/hardware_configuration.h"
 #include "helpers/hardware_session.h"
+#include "emusyne_build_config.h"
 #include "mini/ini.h"
 #include "keybinding.h"
 #include "settings_table.h"
@@ -570,6 +572,12 @@ private:
     setting_values m_values;
     void decode_values();
     void set_bits(setting id, u32 bits);
+#if EMUSYNE_TEST_ENV
+    std::thread::id m_owner; // the thread that loaded the settings
+#endif
+    // Test builds: the text, and with it every getter by name and every setter, is the loading thread's alone. Another
+    // thread at it is reported, once for a section; it wants get<setting::x>().
+    void check_thread(const std::string &section) const;
     // What a transient setter replaced, by section and key (nullopt: nothing was set): save() writes
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.

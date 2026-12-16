@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <iterator>
@@ -290,9 +292,22 @@ std::string AppSettings::ini_path() const
 // is there.
 const mINI::INIMap<std::string> &AppSettings::ini_section(const std::string &name) const
 {
+    check_thread(name);
     static const mINI::INIMap<std::string> none;
     if (!m_ini.has(name)) return none;
     return const_cast<mINI::INIStructure &>(m_ini)[name];
+}
+
+void AppSettings::check_thread([[maybe_unused]] const std::string &section) const
+{
+#if EMUSYNE_TEST_ENV
+    if (m_owner == std::thread::id{} || m_owner == std::this_thread::get_id()) return;
+    static std::mutex lock;
+    static std::set<std::string> told;
+    const std::lock_guard hold(lock);
+    if (told.insert(section).second)
+        std::fprintf(stderr, "[settings] TEST: [%s] used by name on a thread that does not own the settings\n", section.c_str());
+#endif
 }
 
 // A row's value from its text; none for a text that is no value.
@@ -518,6 +533,9 @@ static void convert_ansi_ini(const std::string &path)
 
 void AppSettings::load()
 {
+#if EMUSYNE_TEST_ENV
+    m_owner = std::this_thread::get_id();
+#endif
     ++m_input_revision;
     namespace fs = std::filesystem;
     const std::string path     = ini_path();
@@ -816,6 +834,7 @@ void AppSettings::ensure_defaults()
 
 void AppSettings::save()
 {
+    check_thread("save");
     decode_values();
     namespace fs = std::filesystem;
     const std::string path     = ini_path();
