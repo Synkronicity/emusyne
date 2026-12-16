@@ -1800,7 +1800,7 @@ struct perf_generic {
 };
 struct perf_generic_state {
     const jsm_system *sys{};
-    u64 ns{};
+    u64 ns{}, threads_ns{}; // when `last`'s pictures were counted, and its threads
     perf_report last{};
     perf_generic shown{};
 };
@@ -1829,26 +1829,38 @@ const perf_generic &perf_generic_update(jsm_system *sys) {
     now.threads = std::min(now.threads, perf_report::MAX_THREADS);
     feed_core_frames(sys, now);
     const u64 ns = SDL_GetTicksNS();
-    // A new machine, a reset or a change of what it counts (free running starting) starts again.
-    bool again = st.sys != sys || !st.ns || now.picture_counts != st.last.picture_counts || now.threads != st.last.threads;
+    // A new machine, a reset or a change of what it counts starts again.
+    bool again = st.sys != sys || !st.ns || now.picture_counts != st.last.picture_counts;
     for (u32 i = 0; !again && i < now.picture_counts; ++i) again = now.pictures[i] < st.last.pictures[i];
-    for (u32 t = 0; !again && t < now.threads; ++t)
-        again = now.thread[t].cycles < st.last.thread[t].cycles || now.thread[t].capacity < st.last.thread[t].capacity;
     if (again) {
         st.sys = sys;
-        st.ns = ns;
+        st.ns = st.threads_ns = ns;
         st.last = now;
         st.shown = {};
         st.shown.have = true;
         return st.shown;
     }
+    // The threads' counts alone start again where they changed or went back: the pictures a second are the pictures'
+    // alone. (A thread's cycles going back had started both again, many times a second: the Xbox 360's read 0.)
+    bool threads_again = now.threads != st.last.threads;
+    for (u32 t = 0; !threads_again && t < now.threads; ++t)
+        threads_again = now.thread[t].cycles < st.last.thread[t].cycles || now.thread[t].capacity < st.last.thread[t].capacity;
+    if (threads_again) {
+        st.last.threads = now.threads;
+        std::copy(std::begin(now.thread), std::end(now.thread), std::begin(st.last.thread));
+        st.threads_ns = ns;
+    }
     if (ns < st.ns + 500'000'000ull) return st.shown;
-    const double seconds = static_cast<double>(ns - st.ns) / 1e9;
-    perf_generic g;
+    perf_generic g = st.shown;
     g.have = true;
     u64 most = 0;
     for (u32 i = 0; i < now.picture_counts; ++i) most = std::max(most, now.pictures[i] - st.last.pictures[i]);
-    g.fps = static_cast<double>(most) / seconds;
+    g.fps = static_cast<double>(most) / (static_cast<double>(ns - st.ns) / 1e9);
+    st.ns = ns;
+    std::copy(std::begin(now.pictures), std::end(now.pictures), std::begin(st.last.pictures));
+    if (ns < st.threads_ns + 250'000'000ull) return st.shown = g; // too short a stretch: the speeds as they were
+    const double seconds = static_cast<double>(ns - st.threads_ns) / 1e9;
+    g.best = g.worst = 0.0;
     double sum = 0.0;
     for (u32 t = 0; t < now.threads; ++t) {
         const u64 capacity = now.thread[t].capacity - st.last.thread[t].capacity;
@@ -1863,7 +1875,7 @@ const perf_generic &perf_generic_update(jsm_system *sys) {
     }
     g.threads = now.threads;
     g.mean = now.threads ? sum / now.threads : 0.0;
-    st.ns = ns;
+    st.threads_ns = ns;
     st.last = now;
     st.shown = g;
     return st.shown;
