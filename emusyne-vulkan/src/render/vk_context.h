@@ -34,6 +34,7 @@ struct vk_context {
     std::string preferred_device;
     std::vector<std::string> devices;
     bool frag_stores_atomics{};
+    bool storage_write_any_format{}; // storage images written without their format named in the shader
     // Occlusion queries count exactly the samples that pass (VK_QUERY_CONTROL_PRECISE_BIT).
     bool occlusion_precise{};
     // Depth clamping instead of clipping (VkPipelineRasterizationStateCreateInfo::depthClampEnable).

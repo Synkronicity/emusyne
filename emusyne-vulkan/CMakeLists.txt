@@ -108,6 +108,21 @@ foreach(_depth 0 1 2 3)
         endforeach()
     endforeach()
 endforeach()
+# The Xenos resolves' conversion reading the render target itself (colour, multisampled colour, depth, multisampled
+# depth), and a texture's writing its image itself.
+foreach(_variant "xenos_resolve;1;-DSOURCE=1" "xenos_resolve;2;-DSOURCE=2" "xenos_resolve;3;-DSOURCE=3" "xenos_resolve;4;-DSOURCE=4"
+                 "xenos_untile;1;-DTO_IMAGE=1")
+    list(GET _variant 0 _name)
+    list(GET _variant 1 _number)
+    list(GET _variant 2 _define)
+    set(_out "${DC_SHADER_GEN_DIR}/${_name}_${_number}.comp.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp ${_define}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_name}.comp" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_name}.comp"
+            COMMENT "glslc ${_name}.comp (${_define}) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
 # The NVxx vertex stage for stereo (NVxx_renderer::set_stereo): multiview's second view, the right eye's,
 # moved across.
 set(_out "${DC_SHADER_GEN_DIR}/nvxx_stereo.vert.spv.inc")

@@ -12,9 +12,25 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // The rectangle as the resolve copied it out: 4 bytes a pixel (an 8:8:8:8 or 32-bit float
 // target's, a 2:10:10:10 unsigned normalised target's 10:10:10:2 word, or a depth target's depth),
 // 8 (a half-float target's four halves).
+// SOURCE (the build's): 0 those buffers; else the target itself, no copy of it made first: 1 a colour target, 2 a
+// multisampled one (one sample, or their average), 3 a depth target and its stencil, 4 a multisampled one (one sample).
+#ifndef SOURCE
+#define SOURCE 0
+#endif
+#if SOURCE == 0
 layout(set = 0, binding = 0) readonly buffer Pixels { uint pixels[]; };
 // A depth resolve's stencil bytes, four to a word.
 layout(set = 0, binding = 1) readonly buffer Stencil { uint stencil[]; };
+#elif SOURCE == 1 || SOURCE == 3
+layout(set = 0, binding = 0) uniform sampler2D target;
+#else
+layout(set = 0, binding = 0) uniform sampler2DMS target;
+#endif
+#if SOURCE == 3
+layout(set = 0, binding = 1) uniform usampler2D target_stencil;
+#elif SOURCE == 4
+layout(set = 0, binding = 1) uniform usampler2DMS target_stencil;
+#endif
 // The copy holding the destination (from dest_offset).
 layout(set = 0, binding = 2) buffer Memory { uint memory[]; };
 
@@ -38,8 +54,51 @@ layout(push_constant) uniform Push {
     uint memory_bytes; // the destination's extent
     float scale; // 2^(the exponent bias), the half-float kinds'
     uint dest_offset; // the destination's first byte in the copy (a region joining several)
-    uint pad1;
+    // SOURCE 1-4: bits 0-3 how a colour target's pixel is laid in words (its host format: 0 8:8:8:8, 1 10:10:10:2, 2 four
+    // halves, 3 four 32-bit floats, 4 one, 5 two); 4-7 how many samples are averaged (0: one is taken), 8-11 which one.
+    uint source;
 } p;
+
+// The pixel being resolved, as the words a copy of the target into a buffer holds.
+#if SOURCE == 0
+uint pixel_index;
+void load_pixel(uint x, uint y) { pixel_index = y * p.rect_w + x; }
+uint pixel(uint words, uint k) { return pixels[words * pixel_index + k]; }
+uint pixel_stencil() { return (stencil[pixel_index >> 2] >> ((pixel_index & 3u) * 8u)) & 0xffu; }
+#else
+uvec4 pixel_words;
+uint pixel(uint words, uint k) { return pixel_words[k]; }
+uint pixel_stencil() { return pixel_words.y; }
+void load_pixel(uint x, uint y) {
+    const ivec2 at = ivec2(p.rect_x + x, p.rect_y + y);
+    const int one = int((p.source >> 8) & 15u);
+#if SOURCE == 3
+    pixel_words = uvec4(floatBitsToUint(texelFetch(target, at, 0).r), texelFetch(target_stencil, at, 0).r & 0xffu, 0u, 0u);
+#elif SOURCE == 4
+    pixel_words = uvec4(floatBitsToUint(texelFetch(target, at, one).r), texelFetch(target_stencil, at, one).r & 0xffu, 0u, 0u);
+#else
+#if SOURCE == 1
+    const vec4 c = texelFetch(target, at, 0);
+#else
+    vec4 c;
+    const int average = int((p.source >> 4) & 15u);
+    if (average == 0) c = texelFetch(target, at, one);
+    else {
+        c = vec4(0.0);
+        for (int s = 0; s < average; ++s) c += texelFetch(target, at, s);
+        c /= float(average);
+    }
+#endif
+    const uint format = p.source & 15u;
+    if (format == 0u) pixel_words = uvec4(packUnorm4x8(c), 0u, 0u, 0u);
+    else if (format == 1u) {
+        const uvec4 u = uvec4(roundEven(clamp(c, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0)));
+        pixel_words = uvec4(u.x | u.y << 10 | u.z << 20 | u.w << 30, 0u, 0u, 0u);
+    } else if (format == 2u) pixel_words = uvec4(packHalf2x16(c.xy), packHalf2x16(c.zw), 0u, 0u);
+    else pixel_words = floatBitsToUint(c);
+#endif
+}
+#endif
 
 uint tiled_offset_2d(uint x, uint y, uint pitch, uint log2b) {
     const uint aligned = (pitch + 31u) & ~31u;
@@ -130,11 +189,12 @@ uint unorm(float v, float steps) { return uint(roundEven(clamp(is_nan(v) ? 0.0 :
 void main() {
     const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
     if (x >= p.rect_w || y >= p.rect_h) return;
-    const uint gx = p.rect_x + x, gy = p.rect_y + y, i = y * p.rect_w + x;
+    const uint gx = p.rect_x + x, gy = p.rect_y + y;
+    load_pixel(x, y);
     if (p.kind == 6u) {
         const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
         if ((at & ~3u) + 4u > p.memory_bytes) return;
-        const uint shift = 8u * ((p.dest_offset + at) & 2u), h16 = packHalf2x16(vec2(uintBitsToFloat(pixels[i]), 0.0)) & 0xffffu;
+        const uint shift = 8u * ((p.dest_offset + at) & 2u), h16 = packHalf2x16(vec2(uintBitsToFloat(pixel(1u, 0u)), 0.0)) & 0xffffu;
         const uint w = (p.dest_offset + at) >> 2;
         atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
         atomicOr(memory[w], swap_word(h16 << shift, p.mode));
@@ -144,7 +204,7 @@ void main() {
         // A 32:32 float target's two floats (two words a pixel) into 32:32 float (37: both words, an
         // 8-byte texel), 32-bit float (36: red) or 16:16 float (31: red the low half), the format in
         // flags bits 8-13.
-        const uint f = (p.flags >> 8) & 63u, r = pixels[2u * i], g = pixels[2u * i + 1u];
+        const uint f = (p.flags >> 8) & 63u, r = pixel(2u, 0u), g = pixel(2u, 1u);
         if (f == 37u) {
             const uint at = 8u * tiled_offset_2d(gx, gy, p.pitch, 3u);
             if (at + 8u > p.memory_bytes) return;
@@ -159,7 +219,7 @@ void main() {
         return;
     }
     if (p.kind == 13u) {
-        const uint v = pixels[i], red = (p.flags & 1u) != 0u ? (v >> 16) & 0xffu : v & 0xffu;
+        const uint v = pixel(1u, 0u), red = (p.flags & 1u) != 0u ? (v >> 16) & 0xffu : v & 0xffu;
         const uint at = tiled_offset_2d(gx, gy, p.pitch, 0u);
         if ((at & ~3u) + 4u > p.memory_bytes) return;
         const uint shift = 8u * ((p.dest_offset + at) & 3u), w = (p.dest_offset + at) >> 2;
@@ -170,7 +230,7 @@ void main() {
     if (p.kind == 12u) {
         // A 16-bit packed format (flags bits 8-13: 1:5:5:5 3, 5:6:5 4, 6:5:5 5, 8:8 10, 4:4:4:4 15),
         // each component rounded to its bits, red and blue swapped first where asked.
-        uint v = pixels[i];
+        uint v = pixel(1u, 0u);
         if ((p.flags & 1u) != 0u) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
         const uint f = (p.flags >> 8) & 63u, cr = v & 0xffu, cg = (v >> 8) & 0xffu, cb = (v >> 16) & 0xffu, ca = v >> 24;
         if (f == 7u) {
@@ -193,13 +253,13 @@ void main() {
         return;
     }
     if (p.kind == 0u || p.kind == 5u) {
-        uint v = pixels[i];
+        uint v = pixel(1u, 0u);
         if (p.kind == 5u) {
             // depth in bits 8-31 (24-bit normalised, or 20e4), stencil in 0-7.
             const bool host_float = (p.flags & 2u) != 0u, float_depth = (p.flags & 4u) != 0u;
             const float d = host_float ? clamp(uintBitsToFloat(v), 0.0, 1.0) : float(v & 0xffffffu) / 16777215.0;
             const uint d24 = float_depth ? float_to_20e4(d) : host_float ? uint(roundEven(d * 16777215.0)) : v & 0xffffffu;
-            v = d24 << 8 | ((stencil[i >> 2] >> ((i & 3u) * 8u)) & 0xffu);
+            v = d24 << 8 | pixel_stencil();
         }
         if ((p.flags & 1u) != 0u) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
         // Into a 3D texture's slice (flags bit 16, the slice in its group in bits 14-15): the 3D layout.
@@ -212,13 +272,13 @@ void main() {
     vec4 v;
     const bool packed = (p.flags & 8u) != 0u;
     if (packed) {
-        const uint word = pixels[i];
+        const uint word = pixel(1u, 0u);
         v = vec4(float(word & 0x3ffu) / 1023.0, float((word >> 10) & 0x3ffu) / 1023.0, float((word >> 20) & 0x3ffu) / 1023.0,
                  float(word >> 30) / 3.0) * p.scale;
     } else if ((p.flags & 64u) != 0u) {
-        v = uintBitsToFloat(uvec4(pixels[4u * i], pixels[4u * i + 1u], pixels[4u * i + 2u], pixels[4u * i + 3u])) * p.scale;
+        v = uintBitsToFloat(uvec4(pixel(4u, 0u), pixel(4u, 1u), pixel(4u, 2u), pixel(4u, 3u))) * p.scale;
     } else {
-        const uint lo = pixels[2u * i], hi = pixels[2u * i + 1u];
+        const uint lo = pixel(2u, 0u), hi = pixel(2u, 1u);
         v = vec4(half_value(lo, 0u), half_value(lo, 1u), half_value(hi, 0u), half_value(hi, 1u));
     }
     if ((p.flags & 1u) != 0u) v = v.zyxw;
@@ -242,7 +302,7 @@ void main() {
     }
     if (p.kind == 4u) {
         // A 10:10:10:2 target's own word where no bias scales it.
-        const uint word = packed && p.scale == 1.0 && (p.flags & 1u) == 0u ? pixels[i]
+        const uint word = packed && p.scale == 1.0 && (p.flags & 1u) == 0u ? pixel(1u, 0u)
                                                    : unorm(v.x, 1023.0) | unorm(v.y, 1023.0) << 10 | unorm(v.z, 1023.0) << 20 | unorm(v.w, 3.0) << 30;
         const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
         if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(word, p.mode);

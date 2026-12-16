@@ -146,6 +146,22 @@ bool core::batch_writes_ram() const {
     });
 }
 
+bool core::batch_full() const {
+    // A batch ends the pass open at its end: the targets written out, and read back in by the next. Red Dead Redemption's
+    // pictures of ~3,700 draws, cut each 256, had ~27 such ends (its scene's target alone 12 MB each way). So where the
+    // renderer has work waiting (the last batch not recorded yet, or the GPU two behind) the commands are gathered on, up to
+    // XBOX360_BATCH_MOST (1,024, the most a batch holds; 256: as before 2026-12-16).
+    static const size_t most = [] {
+        const char *e = test_env("XBOX360_BATCH_MOST");
+        return e ? std::clamp<size_t>(std::strtoul(e, nullptr, 0), 256, 1024) : size_t{1024};
+    }();
+    const size_t n = commands.size();
+    if (n < 256 || (n < most && n % 256)) return false;
+    if (n >= most || !renderer.recorded || !renderer.finished || !handed_job) return true;
+    const bool behind = !renderer.recorded(renderer.context, handed_job) || (handed_job > 1 && !renderer.finished(renderer.context, handed_job - 1));
+    return !behind;
+}
+
 bool core::flush_batch(u32 why) {
     if (commands.empty()) return true;
     // XBOX360_FLUSH_CENSUS: batches handed over by why, and those ending on a draw (the renderer's pass open at its
@@ -1297,7 +1313,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     zpd_open = zpd_unhanded = jobs_unsettled = true;
                     zpd_missed = false;
                     zpd_draws = 0;
-                    if (commands.size() >= 256 && !hand_over(false, why, why_size)) return false;
+                    if (batch_full() && !hand_over(false, why, why_size)) return false;
                     return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
                 }
                 // XBOX360_ZPD_SAMPLES=n (a bisecting aid): n samples each event, not 1000.
@@ -1734,7 +1750,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     static const long delay_ms = test_env("XBOX360_EXPORT_DELAY_MS") ? std::atol(test_env("XBOX360_EXPORT_DELAY_MS")) : 0;
     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     if (!async) return settle_pending("a memory export on the GPU", why, why_size);
-    if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch(5);
+    if (++resolves_held >= per_batch || batch_full()) flush_batch(5);
     return true;
 }
 
@@ -1817,7 +1833,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             export_to_verify.reset();
             batch_resolves = true;
             jobs_unsettled = true;
-            if (++resolves_held >= 8 || commands.size() >= 256) flush_batch(5);
+            if (++resolves_held >= 8 || batch_full()) flush_batch(5);
         }
         const double export_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - export_from).count();
         if (export_log && export_logged < 3000) {
@@ -2444,7 +2460,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         }
         commands.push_back(std::move(c));
         batch_resolves = true;
-        if (++resolves_held >= per_batch || commands.size() >= 256) flush_batch(5);
+        if (++resolves_held >= per_batch || batch_full()) flush_batch(5);
         jobs_unsettled = true;
         if (p.end > p.begin) {
             // Its region: a new one, or, carried on (chain), the one every pending resolve it
@@ -2516,7 +2532,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     c.gpu_memory = c.chain = false;
     commands.push_back(std::move(c));
     if (resolve) return hand_over(true, why, why_size);
-    return commands.size() < 256 || hand_over(false, why, why_size);
+    return !batch_full() || hand_over(false, why, why_size);
 }
 
 bool core::hand_over(bool settle, char *why, size_t why_size) {

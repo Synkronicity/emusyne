@@ -515,6 +515,17 @@ private:
     VkDescriptorSetLayout depth_sample_set_layout{};
     VkPipelineLayout depth_sample_layout{};
     VkPipeline depth_sample_pipeline{};
+    // A kept resolve's conversion reading its target itself (xenos_resolve.comp's SOURCE 1-4: colour, multisampled colour,
+    // depth, multisampled depth), and a texture's writing its image itself (xenos_untile.comp's TO_IMAGE): one compute pass
+    // where a copy out of the image, or into one, stood beside it. XBOX360_DIRECT_RESOLVES=0, XBOX360_DIRECT_DECODES=0: the
+    // copies, as before 2026-12-16.
+    VkDescriptorSetLayout resolve_direct_set_layout{}, untile_direct_set_layout{};
+    VkPipelineLayout resolve_direct_layout{}, untile_direct_layout{};
+    std::array<VkPipeline, 4> resolve_direct_pipelines{};
+    VkPipeline untile_direct_pipeline{};
+    bool direct_resolves{}, direct_decodes{};
+    // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.
+    bool storable(VkFormat format, u32 &image_format);
     // A multisampled colour target's one-sample resolve (shaders/xenos_colour_sample.comp).
     VkDescriptorSetLayout colour_sample_set_layout{};
     VkPipelineLayout colour_sample_layout{};

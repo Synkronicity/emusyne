@@ -255,6 +255,8 @@ public:
     // For a page of a kept copy wanted alone: the resolves recorded so far handed to the renderer; `encode`, with the
     // conversions put off in the copies there (render_command::kind::encode). Under the GPU's lock.
     void hand_kept(u32 begin, u32 end, bool encode);
+    // Whether the commands recorded so far go to the renderer now (looked at after each).
+    [[nodiscard]] bool batch_full() const;
     // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region
     // (hollow); a region with no page kept let go.
     bool tidy_pending(char *why, size_t why_size);

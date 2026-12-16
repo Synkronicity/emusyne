@@ -306,6 +306,7 @@ bool vk_context::pick_physical_device() {
     phys = best; queue_family = static_cast<u32>(best_qf); props = best_props;
     VkPhysicalDeviceFeatures f{}; vkGetPhysicalDeviceFeatures(best, &f);
     frag_stores_atomics = f.fragmentStoresAndAtomics;
+    storage_write_any_format = f.shaderStorageImageWriteWithoutFormat;
     occlusion_precise = f.occlusionQueryPrecise;
     depth_clamp = f.depthClamp;
     dual_source_blend = f.dualSrcBlend;
@@ -456,6 +457,7 @@ bool vk_context::create_logical_device() {
 
     VkPhysicalDeviceFeatures feats = {};
     feats.fragmentStoresAndAtomics = frag_stores_atomics ? VK_TRUE : VK_FALSE;
+    feats.shaderStorageImageWriteWithoutFormat = storage_write_any_format ? VK_TRUE : VK_FALSE;
     feats.occlusionQueryPrecise = occlusion_precise ? VK_TRUE : VK_FALSE;
     feats.dualSrcBlend = dual_source_blend ? VK_TRUE : VK_FALSE;
     feats.textureCompressionBC = texture_compression_bc ? VK_TRUE : VK_FALSE;

@@ -139,7 +139,9 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     if (o.wireframe) renderer.set_wireframe(true);
     cp->async_resolves.store(!o.sync, std::memory_order_relaxed);
     // None kept on the GPU, as none were while the dump was made (core::keep_paused).
-    cp->keep_resolves = false;
+    // XBOX360_REPLAY_KEEP=1: kept, as the live machine keeps them when no dump is made (the paths only they take, compared
+    // one way against another; what a frame reads of the dump's own RAM may differ).
+    cp->keep_resolves = std::getenv("XBOX360_REPLAY_KEEP") && std::getenv("XBOX360_REPLAY_KEEP")[0] == '1';
     std::fprintf(stderr, "xenos-replay: resolves %s\n", o.sync ? "waited for (XBOX360_REPLAY_SYNC=1)" : "handed over as the machine's are (real time)");
     // The live run's pending resolves (dump_event::retired), where the dump records them and resolves are handed
     // over (XBOX360_REPLAY_LIVE_PENDING=0: the replay's renderer's own).
