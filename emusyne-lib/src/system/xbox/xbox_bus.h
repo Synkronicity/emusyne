@@ -417,6 +417,11 @@ struct core final : jsm_system {
     // twice within 60 fields, grows it 1 ms (to halfway at most, where flips are no longer caught); it never shrinks
     // while a game runs (a reset or a video mode change sets it back to 0).
     u64 catcher_buffer{}, catcher_late_handler_field{};
+    // The vblank-pending bit of the game's last 64 flips (a bit a flip): the soft deadline is pushed back only for a
+    // game whose flips mostly come from its vblank handler; an unsynced game's flips meet a pending vblank by chance.
+    u64 catcher_handler_bits{};
+    u32 catcher_handler_seen{};
+    u64 catcher_resets{}; // the soft deadline sent back to the start of scanout
     bool catcher_vrr{}; // a variable refresh display: a flip the handler did not make shows at once
     bool catcher_announced{};
     u64 catcher_logged_at{}, catcher_logged[7]{}, catcher_logged_buffer{};

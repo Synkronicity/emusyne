@@ -1,6 +1,7 @@
 #include "../xbox_bus.h"
 #include "helpers/stall_watch.h"
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 
@@ -205,11 +206,12 @@ void core::catcher_status() {
         catcher_buffer == catcher_logged_buffer)
         return;
     std::fprintf(stderr, "[xbox-video] pictures taken at the flip %llu (late for their field %llu), a change made after "
-                         "halfway %llu, changed at halfway %llu, flips superseded before their time %llu%s; buffer %.0f ms\n",
+                         "halfway %llu, changed at halfway %llu, flips superseded before their time %llu%s; buffer %.0f ms, soft deadline "
+                         "reset %llu\n",
                  static_cast<unsigned long long>(catcher_counts[0]), static_cast<unsigned long long>(catcher_counts[3]),
                  static_cast<unsigned long long>(catcher_counts[1]), static_cast<unsigned long long>(catcher_counts[2]),
                  static_cast<unsigned long long>(catcher_counts[4]), catcher_vrr ? ", off-vblank flips shown at once" : "",
-                 double(catcher_buffer) / double(timing_hz / 1000));
+                 double(catcher_buffer) / double(timing_hz / 1000), static_cast<unsigned long long>(catcher_resets));
     std::copy(std::begin(catcher_counts), std::end(catcher_counts), std::begin(catcher_logged));
     catcher_logged_buffer = catcher_buffer;
 }
@@ -218,6 +220,18 @@ void core::catch_flip() {
     if (!gpu.host.scanout_catcher || !dynamic.enabled || !gpu.renderer_displays()) return;
     const u64 board_now = now(), ms = timing_hz / 1000;
     const bool handler = (gpu.pcrtc.pending & NVxx::regs::pcrtc_vblank) != 0;
+    catcher_handler_bits = catcher_handler_bits << 1 | (handler ? 1 : 0);
+    if (catcher_handler_seen < 64) ++catcher_handler_seen;
+    // A game whose flips stopped coming mostly from its vblank handler (unsynced play after synced films) gains
+    // nothing from a pushed-back soft deadline: it returns to the start of scanout. The handler share must fall below
+    // half to reset and rise above three quarters to grow, so a game near either does not move the deadline to and fro.
+    const u32 handler_flips = static_cast<u32>(std::popcount(catcher_handler_bits));
+    if (catcher_buffer && catcher_handler_seen >= 32 && 2 * handler_flips < catcher_handler_seen) {
+        catcher_buffer = 0;
+        ++catcher_resets;
+        std::fprintf(stderr, "[xbox-video] the game's flips no longer come from its vblank handler: soft deadline back to "
+                             "the start of scanout\n");
+    }
     const auto stop_pull_job = [&] {
         if (pull_job_busy()) {
             pull_job_serve();
@@ -250,9 +264,13 @@ void core::catch_flip() {
     catcher_caught = true;
     if (board_now > catcher_scanout_at) {
         // Scanout started with nothing; this flip shows at once. A late flip of the vblank's handler (its interrupt
-        // not yet taken) grows the buffer, if another came within 60 fields: once may be an unsynced flip by chance.
+        // not yet taken) pushes the soft deadline back, if another came within 60 fields (once may be an unsynced flip
+        // by chance) and most of the game's flips come from its handler. The test misses handler flips made after
+        // the handler acknowledged the interrupt (DOA2U makes a few); those before the hard deadline are still their
+        // field's picture.
         ++catcher_counts[3];
-        if (handler) {
+        const bool synced = catcher_handler_seen >= 32 && 4 * handler_flips > 3 * catcher_handler_seen;
+        if (handler && synced) {
             ++catcher_counts[5];
             const u64 field = gpu.vblank_count();
             if (catcher_late_handler_field && field - catcher_late_handler_field <= 60) {
