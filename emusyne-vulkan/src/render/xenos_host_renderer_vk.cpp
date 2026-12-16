@@ -16,7 +16,7 @@ void xenos_host_renderer::host(int (*fn)(void *), void *context) {
     else fn(context);
 }
 
-bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void *), void *context)) {
+bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void *), void *context), bool background) {
     detach();
     vk = std::make_unique<vk_context>();
     if (!vk->init(nullptr, vk_validation)) {
@@ -25,7 +25,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         return false;
     }
     worker = std::make_unique<xenos_render_worker>();
-    if (!worker->start(vk.get(), core.shader_pack_folder)) {
+    if (!worker->start(vk.get(), core.shader_pack_folder, background)) {
         std::fprintf(stderr, "xenos renderer: the renderer could not be set up; draws are reported, not drawn\n");
         worker.reset();
         vk->destroy();

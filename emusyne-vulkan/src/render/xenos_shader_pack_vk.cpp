@@ -163,6 +163,16 @@ struct xenos_renderer::shader_pack {
     std::vector<std::thread> threads;
     std::vector<VkPipelineCache> caches; // the threads' (the worker's where they share it)
     bool stopping{};
+    // The driver caches' saved parts, each read by a thread of its own as the pack opens. MoltenVK compiles every shader of
+    // a part as it makes the cache (2026-12-16: over a minute, for a game whose shaders macOS had not compiled for this app),
+    // and the window's thread had made them all, one after another, showing nothing. The compile threads begin once all are
+    // in. `skipped`: one was not read (closed first), so the file is not written over.
+    std::vector<std::thread> loaders;
+    u32 parts_left{};
+    u64 part_bytes{}, part_bytes_done{};
+    bool skipped{};
+    size_t opened_with{}; // jobs queued as the pack opened
+    bool hurry{};         // the machine waits for them: on the faster cores
     // What the threads did: pipelines built, failed; when they began, the last finished.
     u64 thread_builds{}, thread_failures{}, thread_ns{};
     clock_type::time_point began{}, finished{};
@@ -225,8 +235,13 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
     // Off the emulation's cores where it can be: the efficiency cores take these.
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #endif
+    {
+        std::unique_lock held(lock);
+        changed.wait(held, [&] { return stopping || !parts_left; });
+    }
     for (;;) {
         job j;
+        [[maybe_unused]] bool fast = false;
         {
             std::unique_lock held(lock);
             for (;;) {
@@ -248,11 +263,12 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             queues[which].pop_front();
             pending.erase(j.key);
             building.insert(j.key);
+            fast = j.ahead || j.interp || hurry;
         }
 #if defined(__APPLE__)
         // A lookahead's job, or an interpreter's state, on the faster cores where it can be: a draw is
         // about to wait for it.
-        pthread_set_qos_class_self_np(j.ahead || j.interp ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
+        pthread_set_qos_class_self_np(fast ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
 #endif
         const auto start = clock_type::now();
         VkPipeline p{};
@@ -413,22 +429,58 @@ void xenos_renderer::open_pack() {
             cache_good = false;
         }
     }
-    size_t at = sizeof ch;
-    const auto make_cache = [&](u32 part) {
-        VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        if (cache_good && part < ch.caches) {
-            create.initialDataSize = static_cast<size_t>(ch.bytes[part]);
-            create.pInitialData = create.initialDataSize ? cached.data() + at : nullptr;
-            at += create.initialDataSize;
-        }
-        VkPipelineCache cache{};
-        if (vkCreatePipelineCache(device, &create, nullptr, &cache) == VK_SUCCESS) return cache;
-        create.initialDataSize = 0;
-        create.pInitialData = nullptr;
-        return vkCreatePipelineCache(device, &create, nullptr, &cache) == VK_SUCCESS ? cache : VK_NULL_HANDLE;
+    const size_t cached_bytes = cached.size();
+    struct span {
+        size_t first{}, bytes{};
     };
-    pipeline_cache = make_cache(0);
-    for (size_t i = 0; i < threads; ++i) p.caches.push_back(own_caches ? make_cache(static_cast<u32>(i + 1)) : pipeline_cache);
+    std::array<span, MAX_CACHES> spans{};
+    if (cache_good) {
+        size_t at = sizeof ch;
+        for (u32 i = 0; i < ch.caches; ++i) {
+            spans[i] = {at, static_cast<size_t>(ch.bytes[i])};
+            at += spans[i].bytes;
+        }
+    }
+    // The worker's cache, then each compile thread's where they have their own (wait_pack: until they are in).
+    const u32 parts = own_caches ? static_cast<u32>(threads) + 1 : 1;
+    p.caches.assign(threads, VK_NULL_HANDLE);
+    p.parts_left = parts;
+    for (u32 i = 0; i < parts; ++i) p.part_bytes += spans[i].bytes;
+    const auto saved = std::make_shared<const std::vector<u8>>(std::move(cached));
+    for (u32 i = 0; i < parts; ++i)
+        p.loaders.emplace_back([pack = pack, this, saved, part = spans[i], i] {
+#if defined(__APPLE__)
+            pthread_setname_np("xenos-shader-cache");
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); // the machine waits for them
+#endif
+            {
+                const std::lock_guard held(pack->lock);
+                if (pack->stopping) {
+                    pack->skipped = true;
+                    --pack->parts_left;
+                    pack->changed.notify_all();
+                    return;
+                }
+            }
+            VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            create.initialDataSize = part.bytes;
+            create.pInitialData = part.bytes ? saved->data() + part.first : nullptr;
+            VkPipelineCache cache{};
+            if (vkCreatePipelineCache(device, &create, nullptr, &cache) != VK_SUCCESS) {
+                create.initialDataSize = 0;
+                create.pInitialData = nullptr;
+                if (vkCreatePipelineCache(device, &create, nullptr, &cache) != VK_SUCCESS) cache = VK_NULL_HANDLE;
+            }
+            const std::lock_guard held(pack->lock);
+            if (i) pack->caches[i - 1] = cache;
+            else {
+                pipeline_cache = cache;
+                if (!own_caches) std::fill(pack->caches.begin(), pack->caches.end(), cache);
+            }
+            pack->part_bytes_done += part.bytes;
+            --pack->parts_left;
+            pack->changed.notify_all();
+        });
 
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
@@ -482,11 +534,35 @@ void xenos_renderer::open_pack() {
     if (p.report)
         std::fprintf(stderr, "[xenos] shader pack %s: %zu pipelines, %zu shaders, %llu interpreter states; driver caches %s (%zu bytes%s)\n",
                      p.path.c_str(), p.recipes.size(), p.shaders.size(), static_cast<unsigned long long>(interp_prebuilt),
-                     p.cache_path.empty() ? "(none)" : p.cache_path.c_str(), cache_good ? cached.size() : size_t{0},
-                     cache_good || cached.empty() ? "" : ", another build's: dropped");
+                     p.cache_path.empty() ? "(none)" : p.cache_path.c_str(), cache_good ? cached_bytes : size_t{0},
+                     cache_good || !cached_bytes ? "" : ", another build's: dropped");
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
+    {
+        const std::lock_guard held(p.lock);
+        p.opened_with = p.pending.size();
+    }
     for (size_t i = 0; i < p.queues.size(); ++i)
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
+}
+
+void xenos_renderer::wait_pack() {
+    if (!pack) return;
+    std::unique_lock held(pack->lock);
+    pack->changed.wait(held, [&] { return !pack->parts_left; });
+}
+
+xenos_shader_progress xenos_renderer::shader_progress() const {
+    if (!pack) return {};
+    const std::lock_guard held(pack->lock);
+    if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
+    const size_t left = std::min(pack->opened_with, pack->pending.size() + pack->building.size());
+    return {false, pack->opened_with - left, pack->opened_with};
+}
+
+void xenos_renderer::hurry_pack(bool on) {
+    if (!pack) return;
+    const std::lock_guard held(pack->lock);
+    pack->hurry = on;
 }
 
 VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool interp, u32 wait_ms) {
@@ -636,9 +712,11 @@ void xenos_renderer::close_pack() {
         p.stopping = true;
         p.changed.notify_all();
     }
+    for (std::thread &t : p.loaders) t.join();
+    p.loaders.clear();
     for (std::thread &t : p.threads) t.join();
     p.threads.clear();
-    p.save(device, pipeline_cache, translator_stamp, true);
+    p.save(device, pipeline_cache, translator_stamp, !p.skipped);
     if (p.report) {
         const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
         std::fprintf(stderr,

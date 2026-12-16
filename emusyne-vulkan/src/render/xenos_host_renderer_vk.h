@@ -27,7 +27,11 @@ struct vk_context;
 struct xenos_host_renderer {
     ~xenos_host_renderer();
     // False where there is no Vulkan device: the slots stay empty and draws are reported, not drawn.
-    bool attach(XBOX360::XENOS::core &cp, void (*call_host)(int (*fn)(void *), void *context) = nullptr);
+    // `background`: it returns while the game's saved shaders are still being read; the machine must not run until
+    // shader_progress says they are in.
+    bool attach(XBOX360::XENOS::core &cp, void (*call_host)(int (*fn)(void *), void *context) = nullptr, bool background = false);
+    [[nodiscard]] xenos_shader_progress shader_progress() const { return worker ? worker->settled_renderer().shader_progress() : xenos_shader_progress{}; }
+    void hurry_shaders(bool on) { if (worker) worker->settled_renderer().hurry_pack(on); }
     void detach();
     [[nodiscard]] bool attached() const { return cp != nullptr; }
     bool vk_validation{};

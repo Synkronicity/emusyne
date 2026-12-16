@@ -549,10 +549,11 @@ void depth_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImag
 
 template struct render_worker<xenos_renderer>;
 
-bool xenos_render_worker::start(vk_context *context, const std::string &shader_pack) {
+bool xenos_render_worker::start(vk_context *context, const std::string &shader_pack, bool background) {
     if (running()) return true;
     renderer.set_shader_pack(shader_pack);
     if (!renderer.setup(context)) return false;
+    if (!background) renderer.wait_pack();
     launch("xenos-render");
     return true;
 }

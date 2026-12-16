@@ -169,7 +169,7 @@ struct imgui_emusyne_app {
     bool draw_load_progress_bar(float frac, const char *label, const char *verb = "Loading");
     // The Xbox renderer's generic pipelines, built before the machine runs: true (drawing the
     // progress) while they are, so the main loop holds the machine.
-    bool preparing_xbox_shaders();
+    bool preparing_shaders();
     // Record a just-loaded medium in the shared frontend state (Recent list, last-used dir,
     // initial-media path). Called by every load path so they all populate Recent identically.
     void remember_media(jsm::systems system, const char *path, bool is_folder);
@@ -910,9 +910,10 @@ struct imgui_emusyne_app {
     void gui_mt_start();                                       // set the machine up + spawn the emu thread (idempotent)
     void el1_start_failed(std::string reason);                 // a resident start that failed: why, for the log and the window
     bool el1_stop_ends_app();                                  // a stopped resident run: true where Emusyne ends here
-    // An Xbox's emu thread waits for its renderer's generic pipelines: gui_mt_start set up
-    // everything else, and preparing_xbox_shaders starts it (start_emu_thread) once they are built.
+    // An Xbox's emu thread waits for its renderer's generic pipelines, a 360's for the game's saved shaders: gui_mt_start
+    // set up everything else, and preparing_shaders starts it (start_emu_thread) once they are built.
     bool emu_start_pending{};
+    u64 shaders_from_ns{}; // when a 360's began
     void start_emu_thread();
     void gui_mt_stop();                                        // park+join the emu thread
 

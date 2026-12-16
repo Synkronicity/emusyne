@@ -32,6 +32,12 @@ struct cp_port;
 struct VmaAllocation_T;
 using VmaAllocation = VmaAllocation_T *;
 
+// A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count).
+struct xenos_shader_progress {
+    bool reading{};
+    u64 done{}, total{};
+};
+
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
 // draws into the EDRAM's render targets and resolves them into guest memory's layout. A render
 // target is a Vulkan image per (EDRAM base, pitch), kept between batches as the EDRAM keeps its
@@ -45,6 +51,12 @@ struct xenos_renderer {
     // The game's shader pack folder, before setup (xenos_shader_pack_vk.cpp): none, no pack.
     std::atomic<u64> gpu_busy_ns{0}; // the batches' GPU time (XBOX360_RENDER_TIMES=4 or 5)
     void set_shader_pack(std::string folder) { shader_pack_folder = std::move(folder); }
+    // How far the game's saved shaders are, and whether they are built on the faster cores (a frontend holding the machine
+    // until they are). Any thread, between setup and the end.
+    [[nodiscard]] xenos_shader_progress shader_progress() const;
+    void hurry_pack(bool on);
+    // Until the saved driver caches are in (read by threads of their own): before the first draw.
+    void wait_pack();
     // A batch drawn; its resolves' bytes for RAM, in order. False with `error` where it failed.
     bool draw(std::vector<XBOX360::XENOS::render_command> &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
               std::string &error);
@@ -870,7 +882,9 @@ struct xenos_render_worker : render_worker<xenos_renderer> {
         return n ? std::max<size_t>(1, std::strtoull(n, nullptr, 10)) : 256;
     }
     // `shader_pack`: the game's shader pack folder (none: no pack, no saved pipeline cache).
-    bool start(vk_context *context, const std::string &shader_pack = {});
+    // `background`: it returns while the saved driver caches are still being read (xenos_renderer::shader_progress); no draw may
+    // come before they are in.
+    bool start(vk_context *context, const std::string &shader_pack = {}, bool background = false);
     ~xenos_render_worker() { stop(); }
 };
 extern template struct render_worker<xenos_renderer>;

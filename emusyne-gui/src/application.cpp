@@ -5456,7 +5456,8 @@ void imgui_emusyne_app::gui_mt_start()
         // buffers, for screenshots and recordings). A renderer holds its machine's targets: another
         // machine gets one of its own.
         if (x360_host_renderer && x360_host_renderer_core != fsys->sys) retire_x360_host_renderer();
-        if (!x360_host_renderer) {
+        const bool made_now = !x360_host_renderer;
+        if (made_now) {
             // The game's shader pack: the pipelines it drew with before built ahead, the new ones kept.
             auto &cp = static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp;
             const std::u8string pack = fsys->game_folder(std::filesystem::path(settings.ini_folder_path()) / "shaders").u8string();
@@ -5466,7 +5467,7 @@ void imgui_emusyne_app::gui_mt_start()
                                        !el1_requested ? nullptr : +[](int (*fn)(void *), void *context) {
                                            el1::host_call_request request{fn, context};
                                            el1::call_host_service(el1::host_service::host_call, &request);
-                                       });
+                                       }, true);
             x360_host_renderer_core = fsys->sys;
             // The window shows the renderer's own display image (no pixels copied out each frame,
             // take_picture); EMUSYNE_X360_COPIED_DISPLAY=1 copies them instead, as headless runs do.
@@ -5476,6 +5477,14 @@ void imgui_emusyne_app::gui_mt_start()
             x360_host_renderer->share_display.store(share, std::memory_order_relaxed);
             static_cast<XBOX360::core *>(fsys->sys)->frontend_shows_renderer_display.store(share, std::memory_order_relaxed);
             fsys->host_display = share;
+        }
+        // The machine runs once the game's saved shaders are read and its pipelines built ahead (preparing_shaders shows how
+        // far they are), as the OG Xbox's. Read they must be, before any draw.
+        if (const xenos_shader_progress p = x360_host_renderer->shader_progress(); p.reading || (made_now && p.done < p.total)) {
+            x360_host_renderer->hurry_shaders(true);
+            shaders_from_ns = SDL_GetTicksNS();
+            emu_start_pending = true;
+            return;
         }
     }
 #endif
@@ -5560,7 +5569,7 @@ void imgui_emusyne_app::gui_mt_start()
         // never waits for one (XBOX::core::exact_frame_output).
         xbox.exact_frame_output = false;
         start_host_vsync(device ? device->window : nullptr);
-        // The machine runs once the renderer's generic pipelines are built (preparing_xbox_shaders
+        // The machine runs once the renderer's generic pipelines are built (preparing_shaders
         // shows their progress): no draw waits for one, and under dynamic timing no such wait
         // becomes guest time (an SMC boot challenge expiring).
         u32 total = 0;
@@ -15924,34 +15933,70 @@ bool imgui_emusyne_app::draw_load_progress_bar(float frac, const char *label, co
     return cancel;
 }
 
-bool imgui_emusyne_app::preparing_xbox_shaders()
+bool imgui_emusyne_app::preparing_shaders()
 {
+#if EMUSYNE_HAS_CORE(xbox) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
+    if (!emu_start_pending) return false;
+    // gui_mt_start left the machine's thread for when they are all built (emu_start_pending), so no draw waits.
+    const char *title = nullptr, *note = "";
+    char count[64] = "";
+    float part = 0.0f;
+    bool done = false, may_skip = false;
 #if EMUSYNE_HAS_CORE(xbox)
-    // Once per driver and shader version (the pipeline cache keeps them): about ten seconds on a
-    // cold cache, milliseconds after. gui_mt_start left the machine's thread for when they are all
-    // built (emu_start_pending), so no draw waits.
-    if (!emu_start_pending || !xbox_host_renderer) return false;
-    u32 total = 0;
-    const u32 built = xbox_host_renderer->pipeline_progress(total);
-    if (built >= total) {
-        emu_start_pending = false;
-        start_emu_thread();
-        return false;
-    }
-    const ImGuiViewport *vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.95f);
-    if (ImGui::Begin("##shaderprep", nullptr,
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
-        ImGui::TextUnformatted("Preparing shaders...");
-        ImGui::TextDisabled("Only the first time after an update.");
-        char count[32];
+    if (which == jsm::systems::XBOX && xbox_host_renderer) {
+        // Once per driver and shader version (the pipeline cache keeps them): about ten seconds on a
+        // cold cache, milliseconds after.
+        u32 total = 0;
+        const u32 built = xbox_host_renderer->pipeline_progress(total);
+        done = built >= total;
+        title = "Preparing shaders...", note = "Only the first time after an update.";
         snprintf(count, sizeof(count), "%u / %u", built, total);
-        ImGui::ProgressBar(total ? float(built) / float(total) : 0.0f, ImVec2(360.0f, 0.0f), count);
+        part = total ? float(built) / float(total) : 0.0f;
     }
-    ImGui::End();
-    return true;
+#endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) {
+        // First the driver's saved caches (each part's bytes as it is in: a part is one call of the driver's, which compiles
+        // all its shaders), then the pipelines the game drew with before, one by one; those may go on behind the game.
+        const xenos_shader_progress p = x360_host_renderer->shader_progress();
+        done = !p.reading && p.done >= p.total;
+        may_skip = !p.reading;
+        const unsigned seconds = static_cast<unsigned>((SDL_GetTicksNS() - shaders_from_ns) / 1'000'000'000ull);
+        if (p.reading) {
+            title = "Loading this game's saved shaders...", note = "A minute or two where macOS has not compiled them yet.";
+#if !defined(__APPLE__)
+            note = "";
+#endif
+            snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
+        } else {
+            title = "Preparing shaders...", note = "Or start now: those left are built as the game runs.";
+            snprintf(count, sizeof(count), "%llu / %llu, %u s", static_cast<unsigned long long>(p.done), static_cast<unsigned long long>(p.total), seconds);
+        }
+        part = p.total ? static_cast<float>(static_cast<double>(p.done) / static_cast<double>(p.total)) : 0.0f;
+    }
+#endif
+    if (!title) return false;
+    if (!done) {
+        const ImGuiViewport *vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowBgAlpha(0.95f);
+        if (ImGui::Begin("##shaderprep", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+            ImGui::TextUnformatted(title);
+            if (*note) ImGui::TextDisabled("%s", note);
+            ImGui::ProgressBar(part, ImVec2(360.0f, 0.0f), count);
+            if (may_skip && ImGui::Button("Start now")) done = true;
+        }
+        ImGui::End();
+    }
+    if (!done) return true;
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) x360_host_renderer->hurry_shaders(false);
+#endif
+    emu_start_pending = false;
+    start_emu_thread();
+    return false;
 #else
     return false;
 #endif
@@ -19616,7 +19661,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     }
 
     if (tick_machine_import()) return;
-    if (preparing_xbox_shaders()) return; // the machine starts once its renderer's pipelines are built
+    if (preparing_shaders()) return; // the machine starts once its renderer's pipelines are built
     if (!pending_machine_open.machine.empty()) {
         const auto open = std::move(pending_machine_open);
         pending_machine_open = {};
