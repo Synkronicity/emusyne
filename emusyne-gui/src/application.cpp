@@ -9243,7 +9243,7 @@ void imgui_emusyne_app::render_settings_page_general()
             settings.set_setting_int("perf_graph", graph);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
-                              "(16.7 and 33.4 ms at 59.94 Hz). Displayed frames: when the display showed each new frame, so "
+                              "(16.7 and 33.4 ms at 59.94 Hz, 20 and 40 ms at 50 Hz). Displayed frames: when the display showed each new frame, so "
                               "it keeps to the display's refresh, or follows each frame on a VRR display. Produced frames: "
                               "when each new frame came from the machine. With lows: the average, 1%% and 0.1%% lows and "
                               "the worst frame.");
