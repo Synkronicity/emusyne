@@ -265,7 +265,7 @@ public:
     [[nodiscard]] bool batch_full() const;
     // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region
     // (hollow); a region with no page kept let go.
-    bool tidy_pending(char *why, size_t why_size);
+    bool tidy_pending(render_command &next, char *why, size_t why_size);
     static constexpr u32 RELEASE_WHOLE = 6; // release_kept's cause: whole regions, no page alone
     std::atomic<u64> kept_releases{0}, kept_release_bytes{0};
     std::array<std::atomic<u64>, 6> kept_release_causes{};

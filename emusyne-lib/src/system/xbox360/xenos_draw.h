@@ -166,6 +166,9 @@ struct render_command {
     std::array<u32, 3> vertex_slots{};
     // Kept buffers the renderer lets go once this command is recorded (texture_index's choice).
     std::vector<u64> drop_buffers;
+    // Ranges (first address, one past the last) whose kept copies nothing needs any more, every page of them RAM's again
+    // (core::tidy_pending): let go before this command, nothing waited for.
+    std::vector<std::pair<u32, u32>> drop_kept;
     // Indices from memory (the initiator's source 0): their copy in `memory` (-1: generated), 32
     // bits each or 16, and their endian swap (VGT_DMA_SIZE bits 30-31).
     i32 indices{-1};

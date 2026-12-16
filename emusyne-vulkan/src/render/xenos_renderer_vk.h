@@ -518,7 +518,7 @@ private:
         buffer data;
     };
     std::vector<export_output> export_outputs;
-    u64 export_copies{}, export_copies_lacking{}, export_constants{};
+    u64 export_copies{}, export_copies_lacking{}, export_constants{}, kept_dropped{};
     VkDescriptorSetLayout lay_set_layout{}; // xenos_lay.comp: their results as constants
     VkPipelineLayout lay_layout{};
     VkPipeline lay_pipeline{};

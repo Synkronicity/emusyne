@@ -1286,6 +1286,7 @@ void xenos_renderer::teardown() {
     export_pipelines.clear();
     for (auto &o : export_outputs) free_buffer(o.data);
     export_outputs.clear();
+    if (kept_dropped) std::fprintf(stderr, "[xenos renderer] kept copies let go unread, nothing waited for: %llu\n", static_cast<unsigned long long>(kept_dropped));
     if (export_copies || export_constants)
         std::fprintf(stderr, "[xenos renderer] memory exports' results read on the GPU before they were in RAM: %llu as vertices, %llu as a draw's constants%s\n", static_cast<unsigned long long>(export_copies),
                      static_cast<unsigned long long>(export_constants),
@@ -4792,6 +4793,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         auto &bound = textures[n];
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         const auto &c = commands[n];
+        for (const auto &[from, to] : c.drop_kept)
+            std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; });
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
             const auto [lo, hi] = place_resolve(walked, c.memory[0].address, c.dest_extent, c.chain, walked_joined);
             walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
@@ -6439,6 +6442,22 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             }
         } stamp{cb, queries, static_cast<u32>(n) + 2};
         const auto &c = commands[n];
+        // Kept copies nothing needs any more (drop_kept): gone with this batch, its earlier draws and those in flight still theirs.
+        if (!c.drop_kept.empty()) {
+            const std::lock_guard held_lock(kept_lock);
+            for (const auto &[from, to] : c.drop_kept)
+                for (auto it = memories.begin(); it != memories.end();) {
+                    if (!it->second.kept || it->first < from || u64{it->first} + it->second.size > to) {
+                        ++it;
+                        continue;
+                    }
+                    drop_encodes(made, it->second);
+                    made.buffers.push_back(it->second.bytes);
+                    kept_copies.erase(it->first);
+                    it = memories.erase(it);
+                    ++kept_dropped;
+                }
+        }
         writes_before(n);
         // The textures whose copies the resolve before made final (or the batch's start), outside
         // any pass (none is open after a resolve).

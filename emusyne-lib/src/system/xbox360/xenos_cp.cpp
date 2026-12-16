@@ -383,7 +383,7 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
     return true;
 }
 
-bool core::tidy_pending(char *why, size_t why_size) {
+bool core::tidy_pending(render_command &next, char *why, size_t why_size) {
     if (!port.kept_bits || !port.kept_serials) return true;
     const auto kept = [&](u64 page) { return (port.kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1; };
     struct span {
@@ -403,7 +403,16 @@ bool core::tidy_pending(char *why, size_t why_size) {
         else r->lo = std::min<u64>(r->lo, p.begin), r->hi = std::max<u64>(r->hi, p.end), r->live |= live;
     }
     for (const auto &r : regions) {
-        // None of its pages kept: its copy let go (nothing to put into RAM).
+        // None of its pages kept: its copy let go (nothing to put into RAM), by the renderer as it comes to the next command.
+        // (Released as any other until 2026-12-16, every batch up to the copy's last waited for: 10-18 ms a time, ~1,000 times
+        // in Rise of the Tomb Raider's climb, half its late pictures.) XBOX360_TIDY_WAIT=1: so still.
+        static const bool waits = test_env("XBOX360_TIDY_WAIT") != nullptr;
+        if (!r.live && !waits) {
+            next.drop_kept.emplace_back(static_cast<u32>(r.lo), static_cast<u32>(std::min<u64>(r.hi, 0xffffffffu)));
+            for (auto &p : pending)
+                if (p.region == r.region) p.hollow = true, p.end = p.begin;
+            continue;
+        }
         if (!r.live) {
             if (!release_kept(static_cast<u32>(r.lo), static_cast<u32>(std::min<u64>(r.hi, 0xffffffffu)), why, why_size, RELEASE_WHOLE)) return false;
             continue;
@@ -2737,7 +2746,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         // Kept: its pages taken from the CPU first, then its destination's bytes read again: a CPU's store to a page it
         // shares with the resolve, made since the capture read them, is in the copy the pages come back from.
         if (p.kept && p.end > p.begin && port.keep_pages) {
-            if (pending.size() > 48 && !(resolve_serial & 15) && !tidy_pending(why, why_size)) return false;
+            if (pending.size() > 48 && !(resolve_serial & 15) && !tidy_pending(c, why, why_size)) return false;
             std::vector<u32> taken;
             port.keep_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), p.serial, &taken);
             // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
