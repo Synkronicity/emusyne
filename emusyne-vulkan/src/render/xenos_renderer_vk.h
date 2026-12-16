@@ -813,10 +813,14 @@ private:
     VkDescriptorPool recording_pool{};
     batch_resources *recording_made{};
     // The rectangle [x0, x1) x [y0, y1) of t brought up to date. `end_pass` is called before the first
-    // command it records (no render pass may be open across a copy). `overwritten`: the rectangle is
-    // about to be cleared, so the tiles wholly inside it become t's without their contents.
+    // command it records (no render pass may be open across a copy). `over`: the pixels
+    // about to be written over whole: the tiles wholly inside them become t's without their contents.
+    struct pixel_rect {
+        i32 x0, y0, x1, y1;
+    };
     template <typename F>
-    void edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, bool overwritten = false);
+    void edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, pixel_rect over);
+    u64 tiles_written_over{}; // left uncopied so
     image dummy_texture;
     buffer dummy_vertices;
     u64 submissions{};

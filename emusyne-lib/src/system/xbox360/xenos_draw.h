@@ -1,6 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <list>
@@ -43,6 +45,10 @@ struct shader {
     char refused[240]{};
     // The texture slots its fetches sample (query 0, a result from the image): a bit each.
     u32 fetch_slots{};
+    // Whether it may discard a pixel (a kill among its instructions).
+    bool kills{};
+    // The float constants it reads of its 256: those before this one (all where it indexes them by a register).
+    u32 constants{};
     u64 hash{};
 };
 // The machine's: parsed once, kept and shared (xenos_draw.cpp). parse_shader: a parse of one's own,
@@ -91,7 +97,22 @@ struct render_command {
     // constants (0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two).
     static constexpr u32 CONTEXT_BASE = 0x2000, CONTEXT_COUNT = 0x400, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
                          FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
-    std::vector<u32> context, alu;
+    std::vector<u32> context;
+    // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
+    // (All 8 KB copied for each draw, twice, had been a tenth of the command processor's time in Red Dead Redemption's town.)
+    std::vector<u32> alu;
+    u32 alu_vs{};
+    void take_constants(const u32 *file, u32 vs_constants, u32 ps_constants) {
+        alu_vs = 4 * vs_constants;
+        alu.resize(size_t{4} * (vs_constants + ps_constants));
+        std::copy_n(file + ALU_BASE, alu_vs, alu.begin());
+        std::copy_n(file + ALU_BASE + ALU_COUNT / 2, 4 * ps_constants, alu.begin() + alu_vs);
+    }
+    // Into 512 of four words each, the vertex shader's first (those neither reads left as they are there).
+    void put_constants(void *to) const {
+        std::memcpy(to, alu.data(), size_t{4} * alu_vs);
+        std::memcpy(static_cast<u8 *>(to) + 2 * size_t{ALU_COUNT}, alu.data() + alu_vs, 4 * (alu.size() - alu_vs));
+    }
     std::array<u32, FETCH_COUNT> fetch{};
     // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
     u64 vs_met{}, ps_met{};
@@ -121,6 +142,9 @@ struct render_command {
     // A screen-space draw under Direct3D's unbounded window scissor: the pixels its positions reach,
     // x and y from 0 (exclusive; 0 where none was found: the scissor bounds it). screen_extent.
     u32 extent_x1{}, extent_y1{};
+    // A draw of one upright rectangle in screen space: the pixels it covers whole, every sample, [x0, x1) by [y0, y1) (empty
+    // where it is no such draw, or could not be read). Direct3D's clears: what they write over need not be carried over.
+    i32 cover_x0{}, cover_y0{}, cover_x1{}, cover_y1{};
     // XBOX360_TARGET_DUMP: the draw's order + 1 where its targets are read back before it draws.
     u32 dump{};
     std::array<i32, 32> textures{};

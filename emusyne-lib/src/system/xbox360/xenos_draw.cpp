@@ -105,6 +105,7 @@ void index_bounds(const u8 *p, size_t size, bool index_32, u32 count, u32 reset,
 // The resolves not in RAM yet that this capture sees, and the renderer's textures as counted
 // (capture sets them).
 std::span<const pending_surface> unsettled;
+bool unsettled_unkept{}; // any of them not kept on the GPU
 const std::atomic<u64> *kept_bitmap{};
 } // namespace
 void set_kept_bits(const std::atomic<u64> *bits) { kept_bitmap = bits; }
@@ -183,7 +184,9 @@ bool gpu_memory_on() {
 }
 
 // Bytes a pending resolve holds the newest of: a kept one only where its pages are still the copy's.
+// (Asked for every stream and texture of every draw: where every pending resolve is kept, the pages' own bits say no at once.)
 bool overlaps_pending(u32 address, u32 bytes) {
+    if (unsettled.empty() || (!unsettled_unkept && !any_page_kept(address, u64{address} + bytes))) return false;
     for (const auto &p : unsettled)
         if (u64{address} < p.end && u64{address} + bytes > p.begin &&
             (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
@@ -197,8 +200,11 @@ bool partly_taken(u32 address, u32 bytes) {
     for (const auto &p : unsettled)
         if (p.kept && u64{address} < p.end && u64{address} + bytes > p.begin) {
             const u64 b = std::max<u64>(address, p.begin) >> 12, e = (std::min<u64>(u64{address} + bytes, p.end) - 1) >> 12;
-            for (u64 page = b; page <= e; ++page)
-                if (!((kept_bitmap[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1)) return true;
+            for (u64 page = b; page <= e;) {
+                const u64 left = std::min<u64>(64 - (page & 63), e - page + 1), all = left == 64 ? ~u64{0} : (u64{1} << left) - 1;
+                if (((kept_bitmap[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & all) != all) return true;
+                page += left;
+            }
         }
     return false;
 }
@@ -578,16 +584,11 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
     return true;
 }
 
-// A draw with no viewport transform (PA_CL_VTE_CNTL: screen-space positions, not divided by W)
-// under Direct3D's unbounded window scissor (8192): the pixels its vertices reach, where the vertex
-// shader passes a fetched 32-bit float position straight to its export (a max of one register with
-// itself: Direct3D's screen-space quads). Its target, pass and EDRAM claim are bounded by it; the
-// scissor alone had made BioShock Infinite's 128x128 targets 8192 rows tall, over every EDRAM tile.
-// (Xenia estimates the same extent by running the vertex shader on the CPU.) False where it cannot
-// say: the scissor bounds the draw then.
-bool screen_extent(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, u32 &x1, u32 &y1) {
-    const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL), br = out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
-    if ((vte & 0x3f) || !(vte & 0x100) || ((br >> 16) & 0x7fff) < 8192) return false;
+// The screen positions of a draw with no viewport transform (PA_CL_VTE_CNTL: not divided by W), where its vertex shader
+// hands on x and y as it fetched them. False where it does not, or where they cannot be read.
+bool screen_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys) {
+    const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL);
+    if ((vte & 0x3f) || !(vte & 0x100)) return false;
     const u32 prim = out.initiator & 0x3f;
     if (prim == 1 || !s.parsed || !fetches_by_vertex_index(s.program, met)) return false;
     const auto &steps = s.program.steps;
@@ -641,7 +642,6 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, const u8
         bytes = std::span<const u8>(ram + at, n);
     }
     const u32 endian = out.fetch[2 * f->slot + 1] & 3, skip = out.vertex_skip[f->slot];
-    std::vector<float> xs, ys;
     xs.reserve(hi - lo + 1);
     ys.reserve(hi - lo + 1);
     for (u64 v = lo; v <= hi; ++v) {
@@ -655,6 +655,29 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, const u8
         xs.push_back(x);
         ys.push_back(y);
     }
+    return true;
+}
+
+// Its vertices moved by the window offset, where PA_SU_SC_MODE_CNTL says so.
+void window_offset(const render_command &out, i32 &ox, i32 &oy) {
+    ox = oy = 0;
+    if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1) {
+        const u32 off = out.reg(CTX::PA_SC_WINDOW_OFFSET);
+        ox = static_cast<i32>(off << 17) >> 17;
+        oy = static_cast<i32>(off << 1) >> 17;
+    }
+}
+
+// A draw with no viewport transform (PA_CL_VTE_CNTL: screen-space positions, not divided by W)
+// under Direct3D's unbounded window scissor (8192): the pixels its vertices reach, where the vertex
+// shader passes a fetched 32-bit float position straight to its export (a max of one register with
+// itself: Direct3D's screen-space quads). Its target, pass and EDRAM claim are bounded by it; the
+// scissor alone had made BioShock Infinite's 128x128 targets 8192 rows tall, over every EDRAM tile.
+// (Xenia estimates the same extent by running the vertex shader on the CPU.) False where it cannot
+// say: the scissor bounds the draw then.
+bool screen_extent(const render_command &out, const std::vector<float> &xs, const std::vector<float> &ys, u32 &x1, u32 &y1) {
+    if (((out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff) < 8192) return false;
+    const u32 prim = out.initiator & 0x3f;
     float mx = 0.0f, my = 0.0f;
     for (size_t i = 0; i < xs.size(); ++i) mx = std::max(mx, xs[i]), my = std::max(my, ys[i]);
     // A rectangle's fourth corner: its diagonal's ends less the third corner (the diagonal the
@@ -667,12 +690,8 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, const u8
             const size_t a = c == 0 ? 1 : 0, b = c == 2 ? 1 : 2;
             mx = std::max(mx, xs[i + a] + xs[i + b] - xs[i + c]), my = std::max(my, ys[i + a] + ys[i + b] - ys[i + c]);
         }
-    i32 ox = 0, oy = 0;
-    if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1) {
-        const u32 off = out.reg(CTX::PA_SC_WINDOW_OFFSET);
-        ox = static_cast<i32>(off << 17) >> 17;
-        oy = static_cast<i32>(off << 1) >> 17;
-    }
+    i32 ox, oy;
+    window_offset(out, ox, oy);
     // One past the last pixel a sample at most mx reaches: a pixel's samples lie within 0.375 of its
     // centre, whichever half-pixel convention, so none of pixel ceil(mx + 0.375) is covered. Tight,
     // not a pixel over: a 4x-MSAA surface's EDRAM rows are 8 pixels, so a rectangle to 359.5 taken
@@ -681,6 +700,28 @@ bool screen_extent(const shader &s, u64 met, const render_command &out, const u8
     x1 = static_cast<u32>(std::clamp(static_cast<i32>(std::ceil(mx + 0.375f)) + ox, 1, 16384));
     y1 = static_cast<u32>(std::clamp(static_cast<i32>(std::ceil(my + 0.375f)) + oy, 1, 16384));
     return true;
+}
+
+// The pixels a draw of one upright rectangle covers whole (render_command::cover_x0): a rectangle list's three corners, two
+// of its sides along the axes. A pixel's samples lie within 0.375 of its centre (a single-sampled one's at it; the wider
+// bound for all), its centre at its number or half past it by PA_SU_VTX_CNTL bit 0.
+void rectangle_cover(const std::vector<float> &xs, const std::vector<float> &ys, render_command &out) {
+    if ((out.initiator & 0x3f) != 8 || xs.size() != 3) return;
+    const auto upright = [&](size_t corner, size_t a, size_t b) {
+        return (xs[corner] == xs[a] && ys[corner] == ys[b]) || (xs[corner] == xs[b] && ys[corner] == ys[a]);
+    };
+    if (!upright(0, 1, 2) && !upright(1, 0, 2) && !upright(2, 0, 1)) return;
+    const auto [x0, x1] = std::minmax_element(xs.begin(), xs.end());
+    const auto [y0, y1] = std::minmax_element(ys.begin(), ys.end());
+    const float centre = out.reg(CTX::PA_SU_VTX_CNTL) & 1 ? 0.5f : 0.0f;
+    const u32 msaa = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+    const float reach = msaa ? 0.375f : 0.0f;
+    i32 ox, oy;
+    window_offset(out, ox, oy);
+    out.cover_x0 = static_cast<i32>(std::ceil(*x0 - centre + reach)) + ox, out.cover_y0 = static_cast<i32>(std::ceil(*y0 - centre + reach)) + oy;
+    // (A sample on the right or bottom edge is not the rectangle's.)
+    out.cover_x1 = static_cast<i32>(std::ceil(*x1 - centre - reach)) + ox, out.cover_y1 = static_cast<i32>(std::ceil(*y1 - centre - reach)) + oy;
+    if (out.cover_x1 <= out.cover_x0 || out.cover_y1 <= out.cover_y0) out.cover_x0 = out.cover_y0 = out.cover_x1 = out.cover_y1 = 0;
 }
 
 long extent_draw = 0;
@@ -1231,7 +1272,13 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (!out.needs_settle) {
         static const bool off = test_env("XBOX360_NO_SCREEN_EXTENT") != nullptr;
         u32 x1 = 0, y1 = 0;
-        if (!off && screen_extent(*out.vs, out.vs_met, out, ram, ram_size, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
+        // (Read only for the draws that use them: an unbounded scissor's, and single rectangles.)
+        const bool unbounded = ((out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff) >= 8192, single = prim == 8 && (out.initiator >> 16) == 3;
+        std::vector<float> xs, ys;
+        if (!off && (unbounded || single) && screen_positions(*out.vs, out.vs_met, out, ram, ram_size, xs, ys)) {
+            if (unbounded && screen_extent(out, xs, ys, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
+            rectangle_cover(xs, ys, out);
+        }
         // XBOX360_EXTENT_LOG=n: the first n draws' extents (0 where none), by their order.
         static long extent_log = test_env("XBOX360_EXTENT_LOG") ? std::atol(test_env("XBOX360_EXTENT_LOG")) : 0;
         // XBOX360_EXTENT_ONLY=a,b (a bisecting aid): extents for draws a to b-1 only.
@@ -1664,8 +1711,14 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
     s->hash = shader_hash(pixel, s->words);
     s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
     if (s->parsed)
-        for (const auto &st : s->program.steps)
+        for (const auto &st : s->program.steps) {
             if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.query == 0 && st.tfetch.slot < 32) s->fetch_slots |= 1u << st.tfetch.slot;
+            else if (st.what == UCODE::step::kind::alu) {
+                s->kills |= UCODE::vector_kills(st.op.vector_op) || UCODE::scalar_kills(st.op.scalar_op);
+                for (const auto *o : {&st.op.src[0], &st.op.src[1], &st.op.src[2], &st.op.scalar_a, &st.op.scalar_b})
+                    if (!o->temporary) s->constants = std::max(s->constants, o->relative || o->loop_relative ? 256u : std::min(o->index, 255u) + 1);
+            }
+        }
     return s;
 }
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
@@ -1690,11 +1743,12 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
                     std::span<const pending_surface> pending) {
     out = {};
     unsettled = pending;
+    unsettled_unkept = std::any_of(pending.begin(), pending.end(), [](const pending_surface &p) { return !p.kept; });
     held_textures = nullptr;
     out.what = render_command::kind::memory_export;
     out.initiator = initiator;
     out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
-    out.alu.assign(file + render_command::ALU_BASE, file + render_command::ALU_BASE + render_command::ALU_COUNT);
+    out.take_constants(file, vs->constants, 0);
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     out.vertices.fill(-1);
@@ -1726,6 +1780,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     recorded = false;
     out = {};
     unsettled = pending;
+    unsettled_unkept = std::any_of(pending.begin(), pending.end(), [](const pending_surface &p) { return !p.kept; });
     held_textures = textures;
     if (textures) textures->added.clear(), textures->buffers_added.clear();
     out.initiator = initiator;
@@ -1878,7 +1933,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             if (st.what == UCODE::step::kind::alu && UCODE::runs(st, out.ps_met) && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask))
                 written |= 0xfu << (4 * st.op.vector_dest);
         out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] &= written;
-        out.alu.assign(file + render_command::ALU_BASE, file + render_command::ALU_BASE + render_command::ALU_COUNT);
+        out.take_constants(file, vs->constants, ps->constants);
         if (source == SOURCE_DMA) {
             // Indices from memory (Xenia's reading of VGT_DMA_BASE and VGT_DMA_SIZE): the count
             // the initiator gives, at 16 or 32 bits (bit 11), swapped by VGT_DMA_SIZE's bits 30-31.

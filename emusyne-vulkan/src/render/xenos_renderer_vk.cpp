@@ -1124,6 +1124,8 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] pages taken back alone %llu; not: newest resolve not recorded yet %llu, its encode put off %llu, in flight %llu\n",
                      static_cast<unsigned long long>(take_counts[0]), static_cast<unsigned long long>(take_counts[1]),
                      static_cast<unsigned long long>(take_counts[2]), static_cast<unsigned long long>(take_counts[3]));
+    if (tiles_written_over)
+        std::fprintf(stderr, "[xenos renderer] EDRAM tiles not carried over to a target whose draw or clear writes them whole: %llu\n", static_cast<unsigned long long>(tiles_written_over));
     if (encodes_deferred)
         std::fprintf(stderr, "[xenos renderer] kept resolves' encodes put off %llu: run when read %llu, dropped unread %llu\n",
                      static_cast<unsigned long long>(encodes_deferred), static_cast<unsigned long long>(encodes_flushed),
@@ -1328,6 +1330,11 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     static const u32 min_rows = std::getenv("XBOX360_DEBUG_MIN_TARGET_ROWS") ? static_cast<u32>(std::atoi(std::getenv("XBOX360_DEBUG_MIN_TARGET_ROWS"))) : 0;
     rows = std::max(rows, std::min((min_rows + 15) & ~15u, 16384u));
     if (depth) format = 0;
+    // 2:10:10:10 float by its two names (3, and 0xC "as 16:16:16:16", which only blends at another precision): the same bits
+    // in EDRAM, so one image. Apart, a game that draws its scene as one and its blended draws as the other had the whole
+    // target copied at each change (Red Dead Redemption: ~25 times in three pictures). XBOX360_ONE_FLOAT10=0: apart.
+    static const bool one_float10 = !(std::getenv("XBOX360_ONE_FLOAT10") && std::getenv("XBOX360_ONE_FLOAT10")[0] == '0');
+    if (format == 0xc && one_float10) format = 3;
     const u64 key = target_key(depth, base, pitch, msaa, format);
     auto found = targets.find(key);
     if (found != targets.end() && found->second.height >= rows) return &found->second;
@@ -1689,7 +1696,7 @@ void xenos_renderer::phase(phase_note next) {
 }
 
 template <typename F>
-void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, bool overwritten) {
+void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, pixel_rect over) {
     const u32 tw = tile_width(t.msaa, wide_target(t.depth, t.format)), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
     x0 = std::clamp(x0, 0, static_cast<i32>(t.width));
     x1 = std::clamp(x1, x0, static_cast<i32>(t.width));
@@ -1725,9 +1732,11 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 if (const auto lost = targets.find(from); lost != targets.end()) lost->second.synced_at = 0;
                 marked = from;
             }
-            if (overwritten && tx * tw >= static_cast<u32>(x0) && ty * th >= static_cast<u32>(y0) &&
-                std::min(tx * tw + tw, t.width) <= static_cast<u32>(x1) && std::min(ty * th + th, t.height) <= static_cast<u32>(y1))
+            if (static_cast<i32>(tx * tw) >= over.x0 && static_cast<i32>(ty * th) >= over.y0 &&
+                static_cast<i32>(std::min(tx * tw + tw, t.width)) <= over.x1 && static_cast<i32>(std::min(ty * th + th, t.height)) <= over.y1) {
+                ++tiles_written_over;
                 continue;
+            }
             const auto found = targets.find(from);
             if (found == targets.end()) continue;
             const target &u = found->second;
@@ -3101,7 +3110,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
                     u32 end = tx + 1;
                     while (end < per_row && held(ty, end)) ++end;
                     edram_sync(cb, twin, static_cast<i32>(tx * tw), static_cast<i32>(ty * 16), static_cast<i32>(end * tw),
-                               static_cast<i32>(ty * 16 + 16), [] {});
+                               static_cast<i32>(ty * 16 + 16), [] {}, pixel_rect{});
                     tx = end;
                 }
             ++twinned;
@@ -5955,7 +5964,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         made.buffers.push_back(constants);
         auto *k = static_cast<u8 *>(constants.mapped);
         std::memset(k, 0, CONSTANT_BYTES);
-        std::memcpy(k, c.alu.data(), ALU_BYTES);
+        c.put_constants(k);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
         fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT);
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
@@ -6066,9 +6075,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const i32 rx1 = rx0 + static_cast<i32>(c.rect_w), ry1 = ry0 + static_cast<i32>(c.rect_h);
                 // A target only cleared (not read by the copy) needs none of the tiles the clear covers.
                 sync_cause = c.copy ? 1 : 2;
-                if (t && (c.copy || c.clear_color)) edram_sync(cb, *t, rx0, ry0, rx1, ry1, [] {}, !c.copy);
+                const pixel_rect cleared{rx0, ry0, rx1, ry1};
+                if (t && (c.copy || c.clear_color)) edram_sync(cb, *t, rx0, ry0, rx1, ry1, [] {}, c.copy ? pixel_rect{} : cleared);
                 sync_cause = c.copy && !t ? 3 : 4;
-                if (c.clear_depth || (c.copy && !t)) edram_sync(cb, *zt, rx0, ry0, rx1, ry1, [] {}, !(c.copy && !t));
+                if (c.clear_depth || (c.copy && !t)) edram_sync(cb, *zt, rx0, ry0, rx1, ry1, [] {}, c.copy && !t ? pixel_rect{} : cleared);
             }
             if (!c.copy) goto clears;
             if (!t) {
@@ -6508,7 +6518,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             return fail("xenos renderer: a draw's constants buffer could not be made");
         made.buffers.push_back(constants);
         auto *k = static_cast<u8 *>(constants.mapped);
-        std::memcpy(k, c.alu.data(), ALU_BYTES);
+        c.put_constants(k);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
         fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT);
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
@@ -6615,17 +6625,32 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     ++times.pass_ends[2];
                 }
             };
+            // What it writes over whole: a screen-space rectangle (render_command::cover_x0: Direct3D's clears) whose every
+            // pixel passes, and no colour blended or masked; its tiles' old bytes are brought from no other target.
+            // XBOX360_COVERED=0: brought, as before 2026-12-16.
+            static const bool covered_off = std::getenv("XBOX360_COVERED") && std::getenv("XBOX360_COVERED")[0] == '0';
+            const u32 dc = c.reg(CTX::RB_DEPTHCONTROL), colorcontrol = c.reg(CTX::RB_COLORCONTROL), mode = c.reg(CTX::RB_MODECONTROL) & 7;
+            const bool z_passes = !(dc & 2) || ((dc >> 4) & 7) == 7, stencil_passes = !(dc & 1) || (!(dc & 0x80) && ((dc >> 8) & 7) == 7);
+            const bool every_pixel = !covered_off && c.cover_x1 > c.cover_x0 && z_passes && stencil_passes && !(c.reg(CTX::PA_SU_SC_MODE_CNTL) & 3) &&
+                                     ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) || vk->depth_clamp) && !(c.ps && mode != 5 && c.ps->kills) && !(colorcontrol & 0x18) &&
+                                     !interpreted;
+            const pixel_rect covered = every_pixel ? pixel_rect{std::max(c.cover_x0, sx0), std::max(c.cover_y0, sy0), std::min(c.cover_x1, sx1), std::min(c.cover_y1, sy1)}
+                                                   : pixel_rect{};
             // A draw that writes no colour to a target (a Z pass) leaves that target's tiles to
             // whoever wrote them last: it may share EDRAM with the depth.
             for (u32 i = 0; i < 4; ++i)
                 if (ts[i] && ((c.reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf)) {
                     sync_cause = 5;
-                    edram_sync(cb, *ts[i], sx0, sy0, sx1, sy1, end_pass);
+                    const bool whole = mode == 4 && ((c.reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf) == 0xf && (c.reg(CTX::blend_control(i)) & 0x1fff1fff) == 0x00010001;
+                    edram_sync(cb, *ts[i], sx0, sy0, sx1, sy1, end_pass, whole ? covered : pixel_rect{});
                 }
             // So with one that neither tests depth nor stencil (it neither reads nor writes them).
             sync_cause = 6;
             sync_command = &c;
-            if (c.reg(CTX::RB_DEPTHCONTROL) & 3) edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass);
+            // (Depth and stencil share their tiles' words: both written, the stencil zeroed or replaced under a whole mask.)
+            const u32 zpass = (dc >> 14) & 7;
+            const bool depth_whole = (dc & 7) == 7 && (zpass == 1 || zpass == 2) && ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff;
+            if (dc & 3) edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass, depth_whole ? covered : pixel_rect{});
             sync_command = nullptr;
             if (c.dump) {
                 // XBOX360_TARGET_DUMP_MRT=k: its k-th colour target instead of the first (a G-buffer's others).

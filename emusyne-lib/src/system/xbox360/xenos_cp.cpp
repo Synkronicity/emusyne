@@ -1872,7 +1872,8 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // XBOX360_VS_LIST=hash: the same for a vertex shader (its constants c0 on, not c256 on).
     // ",all" after the hash: every draw with it, not the first alone (its draw number given).
     for (u32 which = 0; which < 2; ++which) {
-        const char *list_env = test_env(which ? "XBOX360_PS_LIST" : "XBOX360_VS_LIST");
+        static const char *const list_envs[2] = {test_env("XBOX360_VS_LIST"), test_env("XBOX360_PS_LIST")};
+        const char *list_env = list_envs[which];
         if (!list_env || !loaded[which] || !loaded[which]->parsed) continue;
         const u64 want = std::strtoull(list_env, nullptr, 16);
         static bool listed_by[2] = {};
