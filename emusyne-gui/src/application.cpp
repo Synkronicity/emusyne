@@ -19212,9 +19212,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             ::dbg.suppress_break = is_online;
         }
         // A bug report's capture has the game draw on under its menu too.
-        menu_over_running_game = !benchmark_mode && (menus_keep_running() || bug_reports.capturing()) &&
-            (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
-             notice_panel_open());
+        menu_over_running_game = !benchmark_mode && (bug_reports.pauses_after(*this) ||
+            ((menus_keep_running() || bug_reports.capturing()) &&
+             (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
+              notice_panel_open())));
         { u64 _in0=SDL_GetTicksNS();
             bool chassis_reset = false;
             if (!(gui_mt && replaying)) {

@@ -17,6 +17,8 @@ public:
     bool make(imgui_emusyne_app &app, bool with_capture, bool open_folder);
     void poll(imgui_emusyne_app &app);
     [[nodiscard]] bool capturing() const { return capture_of != nullptr; }
+    // A paused game draws on for the capture, and is paused again after: it sees the host's input released meanwhile.
+    [[nodiscard]] bool pauses_after(const imgui_emusyne_app &app) const;
     [[nodiscard]] bool busy() const { return capturing() || worker.joinable(); }
     // The last one's file, or why there is none; what to do with the file; and its folder.
     [[nodiscard]] const std::string &result() const { return last; }

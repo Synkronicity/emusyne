@@ -399,6 +399,12 @@ std::string bug_report::advice() const
     return "Add this file (" + size_text(last_bytes) + ") to the bug report: drag it onto the issue's page.";
 }
 
+// Opened from the console's menu, it stays paused only while that menu is still open.
+bool bug_report::pauses_after(const imgui_emusyne_app &app) const
+{
+    return capturing() && pause_after && (!from_menu || app.console.in_menu());
+}
+
 bool bug_report::make(imgui_emusyne_app &app, bool with_capture, bool open_folder)
 {
     if (busy()) return false;
@@ -475,8 +481,7 @@ void bug_report::poll(imgui_emusyne_app &app)
         // take_xbox_capture gives up after ten seconds; this is for a game whose renderer went first.
         if (here && c.wanted && ImGui::GetTime() - c.asked_at < 12.0) return;
         c.wanted = 0;
-        // Still paused for its menu, if the menu is still open.
-        if (here && pause_after && app.fsys->run_state == FSS_play && (!from_menu || app.console.in_menu())) app.do_pause();
+        if (here && pauses_after(app) && app.fsys->run_state == FSS_play) app.do_pause();
         capture_of = nullptr;
         write(app, true);
     }
