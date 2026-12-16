@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <optional>
 #include "helpers/wall_stamp.h"
+#include "helpers/emu_rdtsc.h"
 #include "helpers/ram_write_log.h"
 #include <atomic>
 #include <array>
@@ -548,11 +550,65 @@ u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
     return nullptr;
 }
 
+namespace {
+// XBOX360_DISK_CENSUS=1: each place (direction, first sector, sectors) the hard disk was asked for, and how often.
+struct disk_place {
+    u64 times{}, first_frame{}, last_frame{};
+};
+std::mutex disk_places_lock;
+std::map<std::array<u32, 3>, disk_place> disk_places;
+void disk_census(u32 way, u32 lba, u32 count, u64 frame) {
+    static const bool on = test_env("XBOX360_DISK_CENSUS") != nullptr;
+    if (!on) return;
+    const std::lock_guard held(disk_places_lock);
+    disk_place &p = disk_places[{way, lba, count}];
+    if (!p.times++) p.first_frame = frame;
+    p.last_frame = frame;
+}
+} // namespace
+
+void core::print_disk_census() const {
+    const std::lock_guard held(disk_places_lock);
+    if (disk_places.empty()) return;
+    std::vector<std::pair<u64, std::array<u32, 3>>> most;
+    std::map<u32, u64> sizes[2];
+    for (const auto &[at, p] : disk_places) most.emplace_back(p.times, at), sizes[at[0]][at[2]] += p.times;
+    std::sort(most.rbegin(), most.rend());
+    std::fprintf(stderr, "[xbox360 disk] %zu places; reads by sectors:", disk_places.size());
+    for (const auto &[n, times] : sizes[0]) std::fprintf(stderr, " %u x%llu", n, static_cast<unsigned long long>(times));
+    std::fprintf(stderr, "; writes:");
+    for (const auto &[n, times] : sizes[1]) std::fprintf(stderr, " %u x%llu", n, static_cast<unsigned long long>(times));
+    std::fprintf(stderr, "\n");
+    for (size_t i = 0; i < most.size() && i < 30; ++i) {
+        const disk_place &p = disk_places[most[i].second];
+        std::fprintf(stderr, "[xbox360 disk]   %s sector %08x, %u sectors: %llu times, frames %llu to %llu\n", most[i].second[0] ? "write" : "read",
+                     most[i].second[1], most[i].second[2], static_cast<unsigned long long>(p.times), static_cast<unsigned long long>(p.first_frame),
+                     static_cast<unsigned long long>(p.last_frame));
+    }
+}
+
 // A SATA port's registers (xbox360_sata.h). Its registers are little-endian; after each access the
 // port moves any DMA it is ready for, through RAM, and its interrupt is noted.
 bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
     const char *why = "";
     const bool in_cdb = port.drive.cdb_phase; // before the write that may end it
+    struct access_time {
+        disk_use *u;
+        u64 from;
+        ~access_time() {
+            if (!u) return;
+            u->accesses.fetch_add(1, std::memory_order_relaxed);
+            u->ticks.fetch_add(emu_rdtsc() - from, std::memory_order_relaxed);
+        }
+    } timed{&port == &sata_hdd ? &disk_used : nullptr, emu_rdtsc()};
+    if (&port == &sata_hdd && writing && bar == 0 && offset == 7)
+        if (const u32 command = static_cast<u32>(swap_lanes(value, size)) & 0xff; command == 0xc8 || command == 0xca) {
+            const u32 way = command == 0xca, count = port.drive.sec_count ? port.drive.sec_count : 256;
+            disk_used.commands[way].fetch_add(1, std::memory_order_relaxed);
+            disk_used.sectors[way].fetch_add(count, std::memory_order_relaxed);
+            disk_census(way, (u32{port.drive.drvhead} & 0xf) << 24 | u32{port.drive.lba2} << 16 | u32{port.drive.lba1} << 8 | port.drive.lba0, count,
+                        xenos_gpu.cp.frame.load(std::memory_order_relaxed));
+        }
     const bool ok = writing ? port.write(bar, offset, size, swap_lanes(value, size), why) : port.read(bar, offset, size, value, why);
     if (!ok) {
         cpu().stop("%s of %u bytes at I/O %08x: SATA %s BAR%u +0x%x: %s", writing ? "write" : "read", size, io, port.name,
@@ -615,8 +671,20 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
     return true;
 }
 
-// A SATA port's bus master moves what it is ready to, and its interrupt goes to the PCI line.
+// A SATA port's bus master moves what it is ready to, and its interrupt goes to the PCI line. Called at every access to the
+// port's registers, ~16 a command, most with nothing to move; timed by the counter (the host's steady clock takes ~0.6 us
+// in the VM: Red Dead Redemption copies its disc to the hard disk by ~3,500 commands a second as it plays, and its busiest
+// thread spent 6% of its time asking the time here).
 void core::sata_move(SATA::port &port) {
+    const bool moves = (port.dma.status & 1) && (port.dma.command & 1) && port.drive.dma_pending;
+    if (moves) sata_transfer(port);
+    if (port.irq_rose()) {
+        if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
+        pci_interrupt(&port == &sata_dvd ? 1 : 2);
+    }
+}
+
+void core::sata_transfer(SATA::port &port) {
     const ATA::bus_master::memory mem{this,
         [](void *ctx, u64 address, u8 *out, u32 bytes) {
             auto *m = static_cast<core *>(ctx);
@@ -636,10 +704,10 @@ void core::sata_move(SATA::port &port) {
             XENOS::note_device_write(static_cast<u32>(address), static_cast<u32>(address + bytes));
             return true;
         }};
-    const auto started = std::chrono::steady_clock::now();
+    const u64 started = emu_rdtsc();
     port.run_dma(mem);
     {
-        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        const u64 ns = (emu_rdtsc() - started) * 1'000'000'000 / emu_rdtsc_hz();
         sata_hold &h = sata_holds[&port == &sata_dvd ? 0 : 1];
         h.moves.fetch_add(1, std::memory_order_relaxed);
         h.ns.fetch_add(ns, std::memory_order_relaxed);
@@ -655,10 +723,6 @@ void core::sata_move(SATA::port &port) {
                              static_cast<unsigned>(&cpu() - threads.data()), ns / 1e6);
             }
         }
-    }
-    if (port.irq_rose()) {
-        if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
-        pci_interrupt(&port == &sata_dvd ? 1 : 2);
     }
 }
 

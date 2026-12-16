@@ -1209,6 +1209,7 @@ private:
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);
     bool sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     void sata_move(SATA::port &port);
+    void sata_transfer(SATA::port &port);
     // XBOX360_SATA_DELAY_US: each port's started transfer, held until its machine time (DVD, disk).
     struct sata_delay {
         u64 due{};
@@ -1217,11 +1218,21 @@ private:
     std::array<sata_delay, 2> sata_delays{};
     // How long each port's transfers held the guest thread that started them (sata_move runs the copy in
     // place, the disc image's pages faulted in as it reads): moves, host nanoseconds in all and at most,
-    // and those over 1 ms and 5 ms. Printed at the end of a run (DVD, disk).
+    // and those over 1 ms and 5 ms. Printed at the end of a run (DVD, disk). (To 2026-12-16 every register access was
+    // counted as a move.)
     struct sata_hold {
         std::atomic<u64> moves{}, ns{}, worst_ns{}, over_1ms{}, over_5ms{};
     };
     std::array<sata_hold, 2> sata_holds{};
+    // The hard disk's reads and writes (READ DMA C8h, WRITE DMA CAh), their sectors, its register accesses and the
+    // time they took (the host counter's ticks), since the start: told with the real-time report. XBOX360_DISK_CENSUS=1: the places asked
+    // for most, at the end of the run (sata_access).
+    struct disk_use {
+        std::atomic<u64> commands[2]{}, sectors[2]{}, accesses{}, ticks{};
+    };
+    disk_use disk_used{};
+    void print_disk_census() const;
+
     bool ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     // An EHCI controller's interrupt line, raised through its routing slot (5, 7) on a rising edge.
     void ehci_interrupt(u32 which);

@@ -15,6 +15,7 @@
 #include <string>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/emu_rdtsc.h"
 #include "xenos_tiling.h"
 #include "helpers/sha1.h"
 #include "helpers/test_env.h"
@@ -1652,6 +1653,7 @@ void core::free_stop() {
                                  "bus master command %02x status %02x\n",
                          p->name, p->drive.status, p->drive.error, p->drive.sec_count, p->drive.irq, p->irq_seen, (p->drive.devctl >> 1) & 1,
                          p->dma.command, p->dma.status);
+        print_disk_census();
         print_generation_causes(nullptr, 0);
         for (u32 slot = 0; slot < pci_reasserted.size(); ++slot)
             if (pci_reasserted[slot])
@@ -4644,6 +4646,16 @@ u32 core::finish_frame() {
                                  static_cast<unsigned long long>(by[1]), static_cast<unsigned long long>(by[2]), static_cast<unsigned long long>(by[3]),
                                  static_cast<unsigned long long>(by[4]));
                 rt_stats_shown = seq;
+                // The hard disk's use over the stretch (disk_use).
+                static u64 disk_was[6]{};
+                const u64 disk_now[6] = {disk_used.commands[0].load(), disk_used.commands[1].load(), disk_used.sectors[0].load(),
+                                         disk_used.sectors[1].load(), disk_used.accesses.load(), disk_used.ticks.load()};
+                if (disk_now[4] != disk_was[4])
+                    std::fprintf(stderr, "[xbox360 real time]   hard disk: %llu reads (%.1f MB), %llu writes (%.1f MB), %llu register accesses, %.1f ms in them\n",
+                                 static_cast<unsigned long long>(disk_now[0] - disk_was[0]), (disk_now[2] - disk_was[2]) / 2048.0,
+                                 static_cast<unsigned long long>(disk_now[1] - disk_was[1]), (disk_now[3] - disk_was[3]) / 2048.0,
+                                 static_cast<unsigned long long>(disk_now[4] - disk_was[4]), 1e3 * static_cast<double>(disk_now[5] - disk_was[5]) / static_cast<double>(emu_rdtsc_hz()));
+                std::copy(std::begin(disk_now), std::end(disk_now), std::begin(disk_was));
             }
             // The cycle tally: each thread's cycles emulated over the stretch (its instructions, each
             // device access at its cost, time asleep at the wall clock's rate), GHz of wall against

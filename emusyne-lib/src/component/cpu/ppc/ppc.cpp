@@ -2,6 +2,8 @@
 #include <bit>
 #include <cstdarg>
 #include <cstdio>
+#include <unordered_set>
+#include <mutex>
 #include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
@@ -85,6 +87,17 @@ void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
         std::fprintf(stderr, "[ppc exception] %03x at %016llx (thread %llu), cause %016llx, lr %016llx, msr %016llx\n", vector,
                      static_cast<unsigned long long>(srr0), static_cast<unsigned long long>(regs.pir), static_cast<unsigned long long>(cause),
                      static_cast<unsigned long long>(regs.lr), static_cast<unsigned long long>(regs.msr));
+    }
+    // And each data or instruction storage or segment exception (0x300, 0x380, 0x400, 0x480) by its instruction's address,
+    // each once, the first 400: a guest's wild access among the kernel's ordinary faults (a title that quits by itself).
+    if (exc_left > 0 && vector >= 0x300 && vector <= 0x480) {
+        static std::mutex lock;
+        static std::unordered_set<u64> seen;
+        const std::lock_guard held(lock);
+        if (seen.size() < 400 && seen.insert(srr0 ^ u64{vector} << 48).second)
+            std::fprintf(stderr, "[ppc exception] %03x at %016llx (thread %llu), DAR %016llx, DSISR %08llx, lr %016llx, msr %016llx\n", vector,
+                         static_cast<unsigned long long>(srr0), static_cast<unsigned long long>(regs.pir), static_cast<unsigned long long>(regs.dar),
+                         static_cast<unsigned long long>(regs.dsisr), static_cast<unsigned long long>(regs.lr), static_cast<unsigned long long>(regs.msr));
     }
     // SRR1 0:32, 37:41 and 48:63 from the MSR; 33:36 and 42:47 the cause.
     constexpr u64 FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
