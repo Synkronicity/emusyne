@@ -1759,7 +1759,7 @@ int enter(int (*fn)(void *), void *arg) {
         mach_timebase_info(&tb);
         test_abandon_due.store(mach_absolute_time() + test_abandon_ms * 1000000ull * tb.denom / tb.numer, std::memory_order_relaxed);
     }
-    uint64_t exit_at = 0, exit_x16 = 0;
+    uint64_t exit_at = 0, exit_x16 = 0, exit_x0 = 0, exit_x1 = 0;
     bool exit_slept = false;
     const uint64_t test_abandon_at = vcpu_index == 1 ? test_abandon_due.load(std::memory_order_relaxed) : 0;
     for (;;) {
@@ -1782,15 +1782,28 @@ int enter(int (*fn)(void *), void *arg) {
             const uint64_t now = mach_absolute_time();
             run_started[vcpu_index].store(now, std::memory_order_relaxed);
             if (exit_at && now - exit_at > late_log_ticks && !exit_slept)
-                fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: an exit took %.2f ms on the host (reason %u, class %#x, x16 %lld)\n", vcpu_index, late_ms(now), late_ms(now - exit_at),
-                        exit_info->reason, static_cast<unsigned>(exit_info->exception.syndrome >> 26), static_cast<long long>(exit_x16));
+            {
+                // What it asked for: a system call (hvc 4) by its number, a host service (hvc 6) by the function it names.
+                char what[200];
+                const unsigned ec = static_cast<unsigned>(exit_info->exception.syndrome >> 26), imm = static_cast<unsigned>(exit_info->exception.syndrome & 0xffff);
+                if (ec == 0x16 && imm == 4) snprintf(what, sizeof what, "system call %lld", static_cast<long long>(exit_x16));
+                else if (ec == 0x16 && imm == 6 && exit_x0 == static_cast<uint64_t>(host_service::host_call) && exit_x1) {
+                    Dl_info di{};
+                    dladdr(reinterpret_cast<const void *>(reinterpret_cast<const host_call_request *>(exit_x1)->fn), &di);
+                    snprintf(what, sizeof what, "host call %s", di.dli_sname ? di.dli_sname : "?");
+                } else snprintf(what, sizeof what, "reason %u, class %#x, %u, x0 %llu", exit_info->reason, ec, imm, static_cast<unsigned long long>(exit_x0));
+                fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: an exit took %.2f ms on the host (%s)\n", vcpu_index, late_ms(now), late_ms(now - exit_at), what);
+            }
             exit_slept = false;
         }
         EL1_CHECK(hv_vcpu_run(vcpu));
         if (late_log_ticks) {
             exit_at = mach_absolute_time();
-            if ((exit_info->exception.syndrome >> 26) == 0x16 || (exit_info->exception.syndrome >> 26) == 0x15) hv_vcpu_get_reg(vcpu, HV_REG_X16, &exit_x16);
-            else exit_x16 = 0;
+            if ((exit_info->exception.syndrome >> 26) == 0x16 || (exit_info->exception.syndrome >> 26) == 0x15) {
+                hv_vcpu_get_reg(vcpu, HV_REG_X16, &exit_x16);
+                hv_vcpu_get_reg(vcpu, HV_REG_X0, &exit_x0);
+                hv_vcpu_get_reg(vcpu, HV_REG_X1, &exit_x1);
+            } else exit_x16 = exit_x0 = exit_x1 = 0;
         }
         signal.in_guest.store(false, std::memory_order_release);
         if (sampling_now) {
