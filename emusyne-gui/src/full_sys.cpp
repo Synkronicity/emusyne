@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdio>
 #include "qcow2_host.h"
+#include "legacy_text.h"
 #include "helpers/console_diagnostics.h"
 #include <iostream>
 #include <filesystem>
@@ -473,7 +474,8 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
     if (str_ends_with_ci(path, ".xiso") || compressed_disc_name(path) ||
-        (str_ends_with_ci(path, ".iso") && xiso_game_partition(path, partition, partition_bytes)))
+        (str_ends_with_ci(path, ".iso") && xiso_game_partition(path, partition, partition_bytes)) ||
+        (which == jsm::systems::XBOX && str_ends_with_ci(path, ".iso") && dvd_video_image(path)))
         return mfs_add_xiso_path(ROMs, path);
 
     fs::path fpath = path;
@@ -2535,6 +2537,8 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
                     last_xbox_dsp_opt = settings.get_core_option(core_key, opt.key, -2);
                     core_value = xbox_dsp_mode(settings, core_key);
                 }
+                // A command line's --option is this launch's alone: the machine keeps nothing of it for later launches.
+                if (settings.is_launch_value(std::string("core_opts.") + core_key, opt.key)) sys->option_for_launch(opt.key, core_value);
                 sys->option_changed(opt.key, core_value);
             }
         }
@@ -2547,9 +2551,16 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     port_layout_key = compute_port_layout_key();
     if (!port_layout_key.empty())
         settings.move_game_settings(core_key, legacy_game_settings_id().c_str(), game_settings_id().c_str());
+    // An older Windows build keyed a game whose name has letters outside ASCII by those letters in the ANSI code page.
+    if (const std::string ansi_key = legacy_text::to_ansi(port_layout_key); !ansi_key.empty()) {
+        settings.move_game_settings(core_key, hash16(ansi_key).c_str(), game_settings_id().c_str());
+        settings.move_game_port_layout(sys->kind, ansi_key, port_layout_key);
+    }
     // A saved machine started with no game keeps its own last ports (its dashboard's); with a game in, the bundle's
     // ports never count. Only a layout the user chose for this game may hold a light gun.
     const std::string game_id = peripheral_profile_game_id();
+    if (const std::string ansi_id = legacy_text::to_ansi(game_id); !ansi_id.empty())
+        settings.move_game_peripheral_profile_selection(sys->kind, ansi_id, game_id);
     bool have_layout = false, users_layout = false;
     if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))
         users_layout = have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
@@ -2595,6 +2606,22 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
 
     state_save_dir = core_saves_dir;
     sram_save_dir = core_saves_dir;
+    // An older Windows build wrote a game's saved states through miniz, which takes UTF-8 names, with the game's name
+    // in the ANSI code page: a letter outside ASCII became U+FFFD in the file's name. Such a file takes its game's
+    // name now, once.
+    for (i32 slot = 0; slot < 10; ++slot) {
+        char wanted[600];
+        get_slot_path(wanted, sizeof(wanted), slot);
+        const std::string old_name = legacy_text::as_zip_writer_named(wanted);
+        if (old_name.empty()) break;
+        std::error_code rename_error;
+        const std::filesystem::path from(old_name), to(std::string{wanted});
+        if (std::filesystem::exists(from, rename_error) && !std::filesystem::exists(to, rename_error)) {
+            std::filesystem::rename(from, to, rename_error);
+            std::fprintf(stderr, "[state] %s: %s\n", wanted,
+                         rename_error ? rename_error.message().c_str() : "renamed from the name an older build gave it");
+        }
+    }
 
     if (pending_sram.valid && pending_sram.ps && !pending_sram.ps->ready_to_use) {
         std::string stem = "bios";
@@ -2837,13 +2864,17 @@ static bool jsst_hex_decode(std::string_view encoded, std::string &value)
         if (high < 0 || low < 0) return false;
         value[i] = static_cast<char>((high << 4) | low);
     }
+    // A path an older Windows build saved in the ANSI code page.
+    value = legacy_text::to_utf8(value);
     return true;
 }
 
-static void jsst_append_machine_construction_meta(
+static bool jsst_append_machine_construction_meta(
         std::string &meta, const machine_construction_request &request)
 {
-    if (!request.family || !request.mode) return;
+    if (!request.family || !request.mode) return true;
+    std::vector<resolved_configuration_entry> entries;
+    if (!configuration_entries_to_save(*request.mode, request.configuration, entries)) return false;
 
     meta += "machine_core_family="
             + std::string(request.family->id.value) + "\n";
@@ -2860,11 +2891,11 @@ static void jsst_append_machine_construction_meta(
              static_cast<unsigned long long>(request.hash));
     meta += "machine_construction_hash=" + std::string(hash) + "\n";
     meta += "machine_config_count="
-            + std::to_string(request.configuration.entries.size())
+            + std::to_string(entries.size())
             + "\n";
 
-    for (size_t i = 0; i < request.configuration.entries.size(); i++) {
-        const resolved_configuration_entry &entry = request.configuration.entries[i];
+    for (size_t i = 0; i < entries.size(); i++) {
+        const resolved_configuration_entry &entry = entries[i];
         std::string prefix =
                 "machine_config_" + std::to_string(i);
         meta += prefix + "_field=" + entry.field_id + "\n";
@@ -2875,6 +2906,7 @@ static void jsst_append_machine_construction_meta(
         std::string value_hex = jsst_hex_encode(configuration_value_text(entry.value));
         meta += prefix + "_value_hex=" + value_hex + "\n";
     }
+    return true;
 }
 
 static bool jsst_machine_construction_from_meta(
@@ -2943,6 +2975,29 @@ static bool jsst_machine_construction_from_meta(
         return true;
 
     if (config_count < mode->configuration.size()) return true;
+    // A file an older build wrote with every field, the added ones at their historical choice among them, under the
+    // hash that leaves out the ones it was not given: read without the subset of those that gives its hash.
+    {
+        std::vector<size_t> historical;
+        for (size_t i = 0; i < saved.size(); ++i)
+            if (at_historical_choice(*mode, {saved[i].field_id, assignments[i].value})) historical.push_back(i);
+        for (u32 left_out = 1; !historical.empty() && historical.size() <= 16 && left_out < (1u << historical.size());
+             ++left_out) {
+            std::vector<configuration_assignment> older;
+            for (size_t i = 0, h = 0; i < assignments.size(); ++i) {
+                const bool out = h < historical.size() && historical[h] == i && ((left_out >> h++) & 1);
+                if (!out) older.push_back(assignments[i]);
+            }
+            machine_construction_request repaired;
+            configuration_error repair_error;
+            if (make_machine_construction_request(catalog, {family_id}, mode->id, older, repaired, repair_error) &&
+                config_hash == repaired.configuration.hash &&
+                saved_construction_hash_matches(repaired, mode_id, construction_hash)) {
+                request = std::move(repaired);
+                return true;
+            }
+        }
+    }
     std::fprintf(stderr, "machine bundle: configuration hash mismatch (stored %016llx, resolved %016llx)\n",
                  static_cast<unsigned long long>(config_hash),
                  static_cast<unsigned long long>(request.configuration.hash));
@@ -3608,7 +3663,11 @@ bool full_system::persist_machine_bundle()
     meta += "machine_bundle_shared_folder_hex=" + jsst_hex_encode(shared_folder_path) + "\n";
     meta += "machine_bundle_shared_folder_read_only=" +
         std::to_string(!shared_folder || shared_folder->read_only ? 1 : 0) + "\n";
-    jsst_append_machine_construction_meta(meta, construction_request);
+    if (!jsst_append_machine_construction_meta(meta, construction_request)) {
+        std::fprintf(stderr, "[machine] %s was not saved: no set of its configuration's fields gives its hash, so the "
+                             "file kept its last contents\n", machine_bundle_path.c_str());
+        return false;
+    }
     jsst_append_hardware_topology_meta(meta, *machine->devices);
     const std::vector<jsst_persistent_store_entry> stores = jsst_live_persistent_stores(*machine->devices);
     jsst_append_persistent_store_meta(meta, stores);
@@ -4485,9 +4544,13 @@ void full_system::save_state_to_slot(i32 slot)
                  JSST_VERSION_MAJOR, JSST_VERSION_MINOR);
         meta_str = buf;
 
-        if (has_construction_request)
-            jsst_append_machine_construction_meta(
-                    meta_str, construction_request);
+        if (has_construction_request && !jsst_append_machine_construction_meta(meta_str, construction_request)) {
+            std::fprintf(stderr, "[state] slot %d was not saved: no set of the machine's configuration fields gives its "
+                                 "hash\n", slot);
+            snprintf(status_msg, sizeof(status_msg), "Save state failed (configuration)");
+            status_msg_time = ImGui::GetTime();
+            return;
+        }
         jsst_append_hardware_topology_meta(meta_str, *machine->devices);
         jsst_append_persistent_store_meta(meta_str, state_stores);
         jsst_append_chassis_switch_meta(meta_str, chassis_switches);

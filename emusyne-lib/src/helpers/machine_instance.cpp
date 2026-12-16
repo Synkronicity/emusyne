@@ -8,6 +8,8 @@
 #include "machines/construct_core.h"
 machine_instance::~machine_instance() = default;
 
+bool (*saved_binding_path_matches)(std::string_view saved, std::string_view live) = nullptr;
+
 namespace
 {
 
@@ -45,6 +47,10 @@ struct state_reader {
         return true;
     }
 };
+
+bool same_binding_path(std::string_view saved, std::string_view live) {
+    return saved == live || (saved_binding_path_matches && saved_binding_path_matches(saved, live));
+}
 
 void state_fail(deserialize_ret &result, std::string_view reason) {
     result.success = false;
@@ -211,7 +217,7 @@ void machine_instance::load_state(serialized_state &state, deserialize_ret &resu
             return candidate.slot_id == saved.slot_id;
         });
         if (live == live_bindings.end() || live->owner_id != saved.owner_id ||
-            live->resource_id != saved.resource_id || live->backing_path != saved.backing_path ||
+            live->resource_id != saved.resource_id || !same_binding_path(saved.backing_path, live->backing_path) ||
             live->bound_at != saved.bound_at) {
             state_fail(result, "resource bindings differ");
             return;

@@ -58,7 +58,9 @@ bool core::pcrtc_write(u32 offset, u8 width, u32 value) {
                     else if (host.renderer.flush) host.renderer.flush(host.renderer.context); // ends the frame with nothing to draw
                 }
             }
+            const bool changed = start != pcrtc.start;
             pcrtc.start = start;
+            if (changed && port.flipped) port.flipped(port.context);
             return true;
         }
         case regs::PCRTC_RASTER: return true;

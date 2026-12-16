@@ -504,6 +504,9 @@ void core::dynamic_refresh_tsc() {
 }
 
 void core::set_frame_rate(u32 hz) {
+    catcher_buffer = 0;
+    catcher_handler_bits = 0;
+    catcher_handler_seen = 0;
     frame_hz = hz;
     const u64 num = hz == 50 ? 50 : 60000, den = hz == 50 ? 1 : 1001;
     frame_cycles = timing_hz * den / num;

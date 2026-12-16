@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 
 #include "helpers/hardware_configuration.h"
 #include "helpers/hardware_session.h"
@@ -23,6 +24,10 @@ struct machine_instance {
     void save_state(serialized_state &state);
     void load_state(serialized_state &state, deserialize_ret &result);
 };
+
+// A saved state's binding path whose bytes differ from the live one may still name the same file, written by an
+// older host build in another encoding: the host may answer whether it does. Null: only equal bytes match.
+extern bool (*saved_binding_path_matches)(std::string_view saved, std::string_view live);
 
 struct machine_runtime_config {
     u32 pc_min_mhz{}, pc_target_mhz{};

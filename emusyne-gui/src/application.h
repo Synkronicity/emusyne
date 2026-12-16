@@ -18,6 +18,7 @@
 #include <unordered_map>
 
 #include "full_sys.h"
+#include "whp_setup.h"
 #include "helpers/int.h"
 #include "component/cpu/x86/diagnostics/runtime_profile_config.h"
 #include "component/cpu/x86/diagnostics/state_trace.h"
@@ -532,7 +533,14 @@ struct imgui_emusyne_app {
     // latest (the window's frame shows it).
     void wait_xbox_display(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
     bool xbox_frames_due() const;
+    u64 xbox_stamp() const;
+    u64 xbox_field_due() const;
+    u64 xbox_frame_period_ns() const;
+    u64 xbox_held_theta(u64 latch_lead, u64 refresh_ns);
+    void retake_host_display();
     u64 xbox_display_due_lag() const;
+    u64 xbox_display_due_lag_p50() const;
+    u64 xbox_display_due_lag_p90() const;
     void wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
     u64 host_display_due_by{}; // steady-clock ns; 0: the newest frame
     std::atomic<u64> xbox_due_boundary{0}; // steady-clock ns
@@ -611,10 +619,16 @@ struct imgui_emusyne_app {
     std::string startup_bios, startup_eeprom, startup_hdd;
     std::vector<std::pair<std::string, std::string>> startup_firmware, startup_options;
     std::string startup_argument_errors;
-    bool startup_load_failed = false; // a --load that names no system this build has (in startup_argument_errors)
+    std::string startup_load_problem; // a --load that names no system this build has, or is no SYSTEM:PATH
+    bool launch_with_arg_errors = false; // --launch-with-arg-errors: the mistakes said, the rest of the line runs
+    void argument_error(const char *format, ...) __attribute__((format(printf, 2, 3)));
+    void skip_option_value(int argc, char **argv, int &i);
+    int other_argument(int argc, char **argv, int i);
     const full_system *launch_values_owner = nullptr;
     bool launch_values_watched = false; // the first frame's machine is the launch's
-    bool apply_launch_values();
+    bool apply_launch_values(std::string &errors);
+    // The command line's launch checked before any window (main): false, its mistakes printed, and the app exits.
+    bool check_command_line();
     void watch_launch_values();
     void *rec_file = nullptr;          // FILE* (kept void* to avoid <cstdio> in the header)
     std::string rec_cur_spec;          // input spec of the currently-open run
@@ -952,6 +966,19 @@ struct imgui_emusyne_app {
     bool refuse_off_on_host(jsm::systems system);
     // The mode id refuse_off_on_host refused, while its load error shows: the error can turn it on.
     std::string load_error_enable_mode{};
+    // The load error is the Windows Hypervisor Platform's (machine_can_run): why it is not there, and its feature
+    // turned on (whp_job) or Windows restarted from the error and from the first run's screen.
+    bool load_error_whp = false;
+    bool whp_known_read = false;
+    whp_setup::facts whp_known{};
+    whp_setup::reason whp_reason{whp_setup::reason::unknown};
+    whp_setup::job whp_job{};
+    whp_setup::job_state whp_seen{whp_setup::job_state::idle};
+    std::string whp_restart_error{};
+    void whp_refresh();
+    void whp_poll();
+    std::string whp_text() const;
+    void whp_restart();
     // The EL1 worker stopped on a failure while running: shown once, the machine paused.
     bool show_machine_stopped = false, machine_stopped_reported = false;
     std::string machine_stopped_message{};

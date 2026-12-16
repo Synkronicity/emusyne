@@ -207,6 +207,7 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
     if (settings.audio_mode >= 1 && settings.audio_mode <= 3) audio = (audio & ~0xffu) | static_cast<u32>(settings.audio_mode == 2 ? 1 : settings.audio_mode == 3 ? 2 : 0);
     if (settings.digital_audio >= 1 && settings.digital_audio <= 3)
         audio = (audio & ~0x00030000u) | (settings.digital_audio == 2 ? 0x00010000u : settings.digital_audio == 3 ? 0x00030000u : 0u);
+    if (settings.language >= 1 && settings.language <= 9) put32(&eeprom[0x90], static_cast<u32>(settings.language));
     put32(&eeprom[0x94], video);
     put32(&eeprom[0x98], audio);
     if (settings.time_zone == 1 && zone) {
@@ -230,5 +231,23 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
     if (eeprom == before) return false;
     put32(&eeprom[0x60], eeprom_checksum(&eeprom[0x64], 0xc0 - 0x64));
     return true;
+}
+u32 eeprom_section_checksum(const u8 *data, size_t size) { return eeprom_checksum(data, size); }
+
+void eeprom_device::without_launch(std::array<u8, 256> &e) const {
+    const auto none_written = [&](size_t from, size_t to) {
+        return std::none_of(written.begin() + from, written.begin() + to, [](bool w) { return w; });
+    };
+    if (launch_byte[0] && none_written(0, 0x30) && std::equal(e.begin(), e.begin() + 0x30, launched.begin()))
+        std::copy(kept.begin(), kept.begin() + 0x30, e.begin());
+    bool back_low = false, back_high = false;
+    for (size_t at = 0x30; at < e.size(); ++at) {
+        if (!launch_byte[at] || written[at] || e[at] != launched[at] || e[at] == kept[at]) continue;
+        e[at] = kept[at];
+        back_low |= at < 0x60;
+        back_high |= at >= 0x60 && at < 0xc0;
+    }
+    if (back_low) put32(&e[0x30], eeprom_checksum(&e[0x34], 0x60 - 0x34));
+    if (back_high) put32(&e[0x60], eeprom_checksum(&e[0x64], 0xc0 - 0x64));
 }
 }

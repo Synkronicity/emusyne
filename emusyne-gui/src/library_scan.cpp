@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -26,6 +28,7 @@
 #endif
 
 #include "app_settings.h"
+#include "legacy_text.h"
 #include "full_sys.h"
 #include "helpers/hardware_catalog.h"
 #include "qcow2_host.h"
@@ -144,7 +147,13 @@ void lower_priority() {
 } // namespace
 
 library_scanner::library_scanner(std::string path) : cache_path(std::move(path)) {
-    thread = std::thread([this] { run(); });
+    thread = std::thread([this] {
+        try {
+            run();
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "[library] the scan stopped: %s\n", e.what());
+        }
+    });
 }
 
 library_scanner::~library_scanner() {
@@ -323,6 +332,16 @@ bool library_scanner::scan(const library_request &request, cached &out) {
     // folder walked is stamped: a file added, removed or renamed in it changes its time.
     std::vector<std::pair<fs::path, size_t>> files;
     std::set<fs::path> seen, sheet_dirs;
+    // On Windows a path's string() is in the ANSI code page, and std::filesystem throws for a name with a letter
+    // the code page lacks: such a file is left out of the list.
+    size_t left_out = 0;
+    std::string first_left_out;
+    const auto leave_out = [&](const fs::path &path) {
+        if (left_out++ == 0) {
+            const std::u8string name = path.u8string();
+            first_left_out.assign(name.begin(), name.end());
+        }
+    };
     for (size_t fi = 0; fi < folders.size() && files.size() < library_folder_files; ++fi) {
         out.stamps.push_back({folders[fi], write_time(folders[fi])});
         ec.clear();
@@ -330,22 +349,27 @@ bool library_scanner::scan(const library_request &request, cached &out) {
              !ec && it != end && files.size() < library_folder_files; it.increment(ec)) {
             wait_while_paused();
             if (stopping) return false;
-            const std::string name = it->path().filename().string();
-            if (!name.empty() && name[0] == '.') { // hidden: a Mac's ._ files, .git and the like
+            try {
+                const std::string name = it->path().filename().string();
+                if (!name.empty() && name[0] == '.') { // hidden: a Mac's ._ files, .git and the like
+                    if (it->is_directory(ec)) it.disable_recursion_pending();
+                    continue;
+                }
+                if (it.depth() >= library_folder_depth - 1) it.disable_recursion_pending();
+                else if (it->is_directory(ec) && !it->is_symlink(ec)) out.stamps.push_back({it->path().string(), write_time(it->path().string())});
+                if (!it->is_regular_file(ec)) continue;
+                if (!seen.insert(it->path().lexically_normal()).second) continue;
+                const std::string ext = it->path().extension().string();
+                if (is_sheet(ext)) sheet_dirs.insert(it->path().parent_path());
+                files.push_back({it->path(), fi});
+            } catch (const std::exception &) {
                 if (it->is_directory(ec)) it.disable_recursion_pending();
-                continue;
+                leave_out(it->path());
             }
-            if (it.depth() >= library_folder_depth - 1) it.disable_recursion_pending();
-            else if (it->is_directory(ec) && !it->is_symlink(ec)) out.stamps.push_back({it->path().string(), write_time(it->path().string())});
-            if (!it->is_regular_file(ec)) continue;
-            if (!seen.insert(it->path().lexically_normal()).second) continue;
-            const std::string ext = it->path().extension().string();
-            if (is_sheet(ext)) sheet_dirs.insert(it->path().parent_path());
-            files.push_back({it->path(), fi});
         }
     }
     const core_mode_description *chosen = request.chosen;
-    for (const auto &[path, fi] : files) {
+    for (const auto &[path, fi] : files) try {
         const std::string &folder = folders[fi];
         const std::string ext = path.extension().string();
         if (ext.empty() || ext_is(ext, ".zip")) continue;
@@ -385,7 +409,12 @@ bool library_scanner::scan(const library_request &request, cached &out) {
         list.push_back({path.stem().string(), path.string(),
                         std::string(runs->label) + (where.empty() ? "" : "  ·  " + where), runs->system, false,
                         AppSettings::usage_path(path.string().c_str())});
+    } catch (const std::exception &) {
+        leave_out(path);
     }
+    if (left_out)
+        std::fprintf(stderr, "[library] %zu file(s) left out: a name with a letter this Windows code page lacks (%s)\n",
+                     left_out, first_left_out.c_str());
     // By the letter strip's letters, then in natural order.
     std::stable_sort(list.begin(), list.end(),
                      [](const library_entry &a, const library_entry &b) {
@@ -404,6 +433,7 @@ void library_scanner::load_cache() {
     const hardware_catalog &catalog = get_hardware_catalog();
     cached *entry = nullptr;
     while (std::getline(in, line)) {
+        line = legacy_text::to_utf8(line); // a path an older Windows build kept in the ANSI code page
         const std::vector<std::string> f = split_fields(line);
         if (f[0] == "family" && f.size() == 3) {
             entry = &cache[f[1]];

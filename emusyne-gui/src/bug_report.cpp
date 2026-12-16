@@ -1,4 +1,5 @@
 #include "bug_report.h"
+#include "legacy_text.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -166,12 +167,14 @@ user_spellings user_now() {
     user_spellings user;
     add_home(user, get_user_dir());
 #if defined(_WIN32)
+    // The system's ANSI code page: CP_ACP is UTF-8 under the manifest, and an older build's log used the other.
+    const UINT ansi = legacy_text::system_ansi_code_page() ? legacy_text::system_ansi_code_page() : CP_ACP;
     for (const std::wstring &form : windows_forms(L"USERPROFILE", true)) {
-        add_home(user, narrow(form, CP_ACP));
+        add_home(user, narrow(form, ansi));
         add_home(user, narrow(form, CP_UTF8));
     }
     for (const std::wstring &form : windows_forms(L"USERNAME", false)) {
-        add_name(user, narrow(form, CP_ACP));
+        add_name(user, narrow(form, ansi));
         add_name(user, narrow(form, CP_UTF8));
     }
 #else

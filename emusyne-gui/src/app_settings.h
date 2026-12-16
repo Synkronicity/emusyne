@@ -85,6 +85,8 @@ public:
     void set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value);
     void drop_launch_values();
     [[nodiscard]] bool has_launch_values() const { return !m_launch_values.empty(); }
+    // Whether a setting's value is still this launch's alone (not changed by hand since).
+    [[nodiscard]] bool is_launch_value(const std::string &section, const std::string &key) const;
     void set_bios_dir_for_launch(const char *slug, const std::string &dir);
     void set_bios_file_for_launch(const char *slug, std::string_view filename, const std::string &path,
                                   const std::string &member);
@@ -468,6 +470,10 @@ public:
     void save_game_port_layout(jsm::systems system, std::string_view game_key, const peripheral_profile &profile);
     // Deletes the game's layout, its mouse port and its microphone's removal.
     void delete_game_port_layout(jsm::systems system, std::string_view game_key);
+    // A game's layout, mouse and microphone kept under another key (the name an older build keyed it by): moved to
+    // to, unless to has its own.
+    void move_game_port_layout(jsm::systems system, std::string_view from, std::string_view to);
+    void move_game_peripheral_profile_selection(jsm::systems system, std::string_view from, std::string_view to);
     // The port whose light gun the mouse aims in that game ([peripheral.<mode>.game_mouse]): 0..4, -1 not set.
     int get_game_mouse_port(jsm::systems system, std::string_view game_key) const;
     void set_game_mouse_port(jsm::systems system, std::string_view game_key, int port);
@@ -501,6 +507,10 @@ public:
     // A pad's port was chosen (padN_player saved); without one it takes the lowest free port (resolve_pad_ports).
     bool has_pad_player(const char* core_key, int pad_index) const;
     void set_pad_player(const char* core_key, int pad_index, int player);
+    // A player's controller by name, "{guid}#{ordinal}" as bindings name theirs ([input.<core>.devices] p1_device to
+    // p4_device): for a launcher that knows the controllers and not their order here. Ahead of padN_player.
+    std::string get_player_device(const char* core_key, int player) const;
+    void clear_player_devices(const char* core_key);
     // The port whose light gun the host mouse aims ("mouse_port"): 1..4, 0 none, -1 not set (the first light gun
     // plugged in).
     int get_mouse_port(const char* core_key) const;

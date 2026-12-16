@@ -291,6 +291,40 @@ static u64 configuration_hash(const resolved_machine_configuration &configuratio
     return hash;
 }
 
+bool at_historical_choice(const core_mode_description &mode, const resolved_configuration_entry &entry)
+{
+    const config_field_description *field = find_config_field(mode, {entry.field_id});
+    return field && !field->historical_choice_id.value.empty() &&
+           entry.value == make_choice_value(field->historical_choice_id.value);
+}
+
+bool configuration_entries_to_save(const core_mode_description &mode,
+                                   const resolved_machine_configuration &configuration,
+                                   std::vector<resolved_configuration_entry> &entries)
+{
+    entries = configuration.entries;
+    if (configuration_hash(configuration) == configuration.hash) return true;
+    std::vector<size_t> historical;
+    for (size_t i = 0; i < configuration.entries.size(); ++i)
+        if (at_historical_choice(mode, configuration.entries[i])) historical.push_back(i);
+    if (historical.empty() || historical.size() > 16) return false;
+    for (u32 left_out = 1; left_out < (1u << historical.size()); ++left_out) {
+        std::vector<resolved_configuration_entry> kept;
+        std::vector<configuration_assignment> given;
+        for (size_t i = 0, h = 0; i < configuration.entries.size(); ++i) {
+            const bool out = h < historical.size() && historical[h] == i && ((left_out >> h++) & 1);
+            if (out) continue;
+            kept.push_back(configuration.entries[i]);
+            given.push_back({configuration.entries[i].field_id, configuration.entries[i].value});
+        }
+        if (configuration_hash(configuration, &mode, given) == configuration.hash) {
+            entries = std::move(kept);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool resolve_machine_configuration(const core_mode_description &mode,
                                    std::span<const configuration_assignment> assignments,
                                    resolved_machine_configuration &configuration,

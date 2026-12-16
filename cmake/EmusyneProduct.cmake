@@ -16,7 +16,7 @@ else()
     if(NOT _emusyne_tag_failed AND _emusyne_tag MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?)$")
         set(EMUSYNE_ENGINE_VERSION "${CMAKE_MATCH_1}")
     else()
-        set(EMUSYNE_ENGINE_VERSION 0.1.10.1)
+        set(EMUSYNE_ENGINE_VERSION 0.1.11)
     endif()
 endif()
 
