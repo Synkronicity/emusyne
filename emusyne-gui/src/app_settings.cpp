@@ -1463,6 +1463,9 @@ void AppSettings::set_play_window_zoom(jsm::systems sys, float zoom)
 
     char buf[32];
     snprintf(buf, sizeof(buf), "%.3f", zoom);
+    // The zoom kept already: nothing to write. A play window smaller than the smallest zoom asks for it every frame,
+    // and each save rewrote the settings file.
+    if (m_ini.has(sec) && m_ini[sec].has("play_window_zoom") && m_ini[sec]["play_window_zoom"] == buf) return;
     m_ini[sec]["play_window_zoom"] = buf;
     save();
 }
