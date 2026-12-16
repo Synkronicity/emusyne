@@ -176,7 +176,12 @@ void render_batch::give_back_raw(std::vector<std::vector<u8>> &raw, std::vector<
 render_batch render_source::take(core &gpu, bool display) {
     render_batch batch;
     batch.spares = spares;
-    gpu.host.spares_budget = &spares->budget;
+    if (gpu.host.spares_budget.get() != &spares->budget) {
+        // Another renderer's, or the first: the buffers kept so far are in no count of this one's.
+        gpu.host.raw_spares.clear();
+        gpu.host.raw_index_spares.clear();
+        gpu.host.spares_budget = std::shared_ptr<spare_budget>(spares, &spares->budget);
+    }
     batch.commands = std::move(gpu.host.render_commands);
     gpu.host.render_commands.clear();
     gpu.host.composed_reads.clear();
