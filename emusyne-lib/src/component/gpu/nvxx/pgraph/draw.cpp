@@ -509,11 +509,8 @@ void core::gather_array_attributes(graphics::draw_capture_t &capture, u32 count,
         else lay_out_vertices(*this, capture, 0, supplied);
         return;
     }
-    const auto reuse = [](auto &storage, auto &spares) {
-        if (!storage.capacity() && !spares.empty()) {
-            storage.swap(spares.back());
-            spares.pop_back();
-        }
+    const auto reuse = [&](auto &storage, auto &spares) {
+        if (!storage.capacity() && host.spares_budget) host.spares_budget->take(spares, storage);
         storage.clear();
     };
     reuse(capture.raw, host.raw_spares);
@@ -807,11 +804,7 @@ bool core::gather_composed(graphics::draw_capture_t &capture, u32 count, u32 fir
         }
         source.bytes += span;
     }
-    auto &spares = host.raw_spares;
-    if (!capture.raw.capacity() && !spares.empty()) {
-        capture.raw.swap(spares.back());
-        spares.pop_back();
-    }
+    if (!capture.raw.capacity() && host.spares_budget) host.spares_budget->take(host.raw_spares, capture.raw);
     capture.raw.clear();
     source.append(capture.raw);
     capture.raw_at = source.raw_at;

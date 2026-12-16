@@ -3,6 +3,7 @@
 #include "pgraph/pgraph.h"
 #include "display/scanout.h"
 #include "display/pvideo.h"
+#include "spare_budget.h"
 #include "texture/format.h"
 #include "component/gpu/coherence/source_check.h"
 #include <array>
@@ -45,6 +46,7 @@ struct command_spares {
     static constexpr size_t raw_kept = 8192;
     std::vector<std::vector<u8>> raw;
     std::vector<std::vector<u32>> raw_indices;
+    spare_budget budget;
     std::vector<std::vector<graphics::draw_capture_t::draw_part>> parts;
 #if defined(NVXX_KEPT_VERTICES)
     std::vector<graphics::raw_run_table> raw_tables;

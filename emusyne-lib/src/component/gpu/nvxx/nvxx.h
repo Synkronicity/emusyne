@@ -1,6 +1,7 @@
 #pragma once
 #include "helpers/int.h"
 #include "helpers/test_env.h"
+#include "spare_budget.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -236,6 +237,8 @@ struct core {
 #endif
         std::vector<std::vector<u8>> raw_spares;
         std::vector<std::vector<u32>> raw_index_spares;
+        // The budget raw_spares and raw_index_spares draw on, shared with the batches' (render_source::take sets it).
+        spare_budget *spares_budget{};
         std::vector<std::vector<graphics::draw_capture_t::draw_part>> part_spares;
         u32 merged_draws{};
         u64 same_state_serial{};
