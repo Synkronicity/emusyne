@@ -10,6 +10,8 @@
 #include <mutex>
 #include <string>
 
+#define XXH_INLINE_ALL
+#include "vendor/xxhash/xxhash.h"
 #include "helpers/ram_write_log.h"
 #include "component/gpu/coherence/source_check.h"
 #include "helpers/report_unmodelled.h"
@@ -2043,7 +2045,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 // Divided by w where the VTE says the position is homogeneous (VTX_XY_FMT clear).
                 const bool divide = !(file[CTX::PA_CL_VTE_CNTL] & 0x100);
                 u32 inside = 0, behind = 0, odd = 0;
-                float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+                float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, z0 = 1e30f, z1 = -1e30f;
                 std::vector<std::array<u32, 4>> seen;
                 for (const auto &p : positions) {
                     if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || !std::isfinite(p[3])) {
@@ -2061,17 +2063,25 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     const float sx = p[0] / w * f(CTX::PA_CL_VPORT_XSCALE) + f(CTX::PA_CL_VPORT_XSCALE + 1);
                     const float sy = p[1] / w * f(CTX::PA_CL_VPORT_XSCALE + 2) + f(CTX::PA_CL_VPORT_XSCALE + 3);
                     x0 = std::min(x0, sx), x1 = std::max(x1, sx), y0 = std::min(y0, sy), y1 = std::max(y1, sy);
+                    z0 = std::min(z0, p[2] / w), z1 = std::max(z1, p[2] / w);
                 }
                 std::fprintf(stderr, "[xenos probe all] frame %llu draw %llu vs %016llx ps %016llx prim %u indices %u vte %08x colormask %08x depthcontrol %08x "
                              "surface %08x color0 %08x depth %08x blend0 %08x mode %08x program %08x su %08x: %s %zu sampled, "
-                             "%u inside, %u behind, %u not finite, %zu distinct; screen x %g..%g y %g..%g%s\n",
+                             "%u inside, %u behind, %u not finite, %zu distinct; screen x %g..%g y %g..%g; z %g..%g (of 0..1; its viewport's %g + %g), clip %08x; "
+                             "indices at %08x size %08x hash %016llx, positions' hash %016llx%s\n",
                              static_cast<unsigned long long>(frame_now),
                              static_cast<unsigned long long>(draws_done.load(std::memory_order_relaxed)), static_cast<unsigned long long>(loaded[0]->hash),
                              static_cast<unsigned long long>(loaded[1] ? loaded[1]->hash : 0),
                              initiator & 0x3f, initiator >> 16, file[CTX::PA_CL_VTE_CNTL], file[CTX::RB_COLOR_MASK], file[CTX::RB_DEPTHCONTROL],
                              file[CTX::RB_SURFACE_INFO], file[CTX::color_info(0)], file[CTX::RB_DEPTH_INFO], file[CTX::RB_BLENDCONTROL0], file[CTX::RB_MODECONTROL],
                              file[CTX::SQ_PROGRAM_CNTL], file[CTX::PA_SU_SC_MODE_CNTL],
-                             ok ? "ran," : failed, positions.size(), inside, behind, odd, seen.size(), x0, x1, y0, y1,
+                             ok ? "ran," : failed, positions.size(), inside, behind, odd, seen.size(), x0, x1, y0, y1, z0, z1,
+                             f(CTX::PA_CL_VPORT_XSCALE + 5), f(CTX::PA_CL_VPORT_XSCALE + 4), file[0x2204], dma_base, dma_size,
+                             static_cast<unsigned long long>([&]() -> u64 {
+                                 const u64 bytes = (initiator >> 16) * (((initiator >> 11) & 1) ? 4ull : 2ull), at = dma_base & ~1u;
+                                 return ((initiator >> 6) & 3) == 0 && at + bytes <= port.ram_size ? XXH3_64bits(port.ram + at, bytes) : 0;
+                             }()),
+                             static_cast<unsigned long long>(XXH3_64bits(positions.data(), positions.size() * sizeof positions[0])),
                              loaded[1] && loaded[1]->parsed && loaded[1]->program.exports_depth ? "; the pixel shader exports depth" : "");
                 // The pixel shader's textures: each fetch constant once (Xenia's field notes:
                 // dword 0 signs 2-9, clamps 10-18; 1 format 0-5, address 12-31; 2 size; 3 exp_adjust
