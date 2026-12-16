@@ -3787,6 +3787,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
 
 void NVxx_renderer::teardown() {
     if (!ctx) return;
+    // Those being built are finished, as a driver's compiler cannot be stopped; the rest are no longer wanted.
+    if (prebuild) prebuild->next.store(prebuild->jobs.size());
     adopt_prebuild();
     finish_render();
     vkDeviceWaitIdle(ctx->device);
