@@ -1299,7 +1299,7 @@ void visibility_reports(const NVxx::chip &model) {
     require(slot(0x90, 2) == 1234 && slot(0x90, 3) == 0, model.name,
             "written with the renderer's count once it has drawn the batch");
 
-    // Without honest fences (the GUI's renderer) a semaphore release is written at once, but a report
+    // Without honest fences (a fixed clock's) a semaphore release is written at once, but a report
     // still waits for the drawing, for its count.
     b.gpu.host.renderer.finished = nullptr;
     b.gpu.host.renderer.drawn = &finished;

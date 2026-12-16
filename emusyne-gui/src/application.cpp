@@ -5083,10 +5083,11 @@ void imgui_emusyne_app::gui_mt_start()
 #if EMUSYNE_HAS_CORE(xbox)
     if (fsys && fsys->sys && which == jsm::systems::XBOX) {
         // The NV2A draws through the shared host renderer, as headless and the GF3 do: its frames land
-        // in guest RAM and the scanout shows them with the video overlay. On a fixed clock and paced
-        // the CPU runs ahead of the host GPU and the host MMU settles a render-target page it touches
-        // first (pending_ram); uncapped, the fences are honest. --xbox-honest-fences and
-        // --xbox-run-ahead-fences choose either in any mode (XBOX::core::honest_fences).
+        // in guest RAM and the scanout shows them with the video overlay. On a fixed clock the CPU runs
+        // ahead of the host GPU and the host MMU settles a render-target page it touches first
+        // (pending_ram); in HLE timing, uncapped and paced, the fences are honest unless the title's own
+        // GPU timing says otherwise. --xbox-honest-fences and --xbox-run-ahead-fences choose either in
+        // any mode (XBOX::core::honest_fences).
         // A renderer holds its machine's targets, textures and stores: another machine gets one of its own.
         // A render-off benchmark (the fixed clock's throughput) draws nothing: the machine runs without a
         // host renderer, as headless --no-render's does.
@@ -5139,7 +5140,7 @@ void imgui_emusyne_app::gui_mt_start()
         if (draws) {
             xbox_host_renderer->attach(xbox.gpu, !el1_requested ? nullptr : +[](void *request) {
                 el1::call_host_service(el1::host_service::nvxx_flush, request);
-            }, xbox.honest_fences); // uncapped or --xbox-honest-fences, unless --xbox-run-ahead-fences
+            }, xbox.honest_fences); // HLE timing or --xbox-honest-fences, unless --xbox-run-ahead-fences
             // The renderer composes the display, and the window samples it straight from the GPU where
             // the two Vulkan devices can share an image (show_host_display); a timing switch decides it
             // again (follow_xbox_timing).
@@ -21982,8 +21983,8 @@ int main(int argc, char** argv)
             "  --pc-dynamic-paced         dynamic timing, paced near the configured CPU MHz\n"
             "  --xbox-dynamic             the Xbox's dynamic timing, uncapped: host-clocked devices, EL1 timer\n"
             "  --xbox-dynamic-paced       the Xbox's dynamic timing, paced near the console's 733 MHz\n"
-            "  --xbox-honest-fences       honest GPU fences in every mode (uncapped's default)\n"
-            "  --xbox-run-ahead-fences    the MMU-fenced run-ahead in every mode (LLE's and paced's default)\n"
+            "  --xbox-honest-fences       honest GPU fences in every mode (uncapped's and paced's default)\n"
+            "  --xbox-run-ahead-fences    the MMU-fenced run-ahead in every mode (LLE's default)\n"
             "  --pc-machine-cpu MODEL      CPU override when opening a PC emachine\n"
             "  --pc-board BOARD            compatible or bx6 motherboard override\n"
             "  --pc-bios BIOS              micronics, bochs, bochs3, or bx6 (seabios alias)\n"

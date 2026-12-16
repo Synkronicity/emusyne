@@ -463,7 +463,7 @@ void core::pull_job_tripwire(const char *what) const {
     std::abort();
 }
 
-// A report the job records as it does a draw: under honest fences (uncapped) it joins the completions, and
+// A report the job records as it does a draw: under honest fences (HLE timing) it joins the completions, and
 // the look that writes it is the CPU's. Halo and Fable put a visibility test around nearly every draw. Without
 // honest fences a report's path may wait: it goes through the CPU's thread.
 bool core::pull_job_report_fits(u32 method, u32 word) const {
