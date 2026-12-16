@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include "ptimer.h"
@@ -635,6 +636,12 @@ private:
     template<bool observed> bool puller_method(u32 subchannel, u32 method, u32 parameter);
     u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 word_count);
     u32 puller_burst_state(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count);
+    // Test builds, XBOX_TEST_BURST_VERIFY=N: every Nth run of state words is taken again word by word
+    // (puller_method) from the state it started on, and the two results compared byte for byte (PGRAPH, the methods'
+    // owners, the draw state serial) with the words taken; the first difference aborts.
+    struct burst_verify_state;
+    std::shared_ptr<burst_verify_state> burst_verify;
+    u32 puller_burst_state_verified(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count);
     // A method a run of state words may take on its own handler (puller_burst_state): none that holds the
     // puller, traps, binds, notifies, reports, releases a semaphore, flips or ends a draw, and none the burst takes
     // otherwise (index lists, inline vertices).
