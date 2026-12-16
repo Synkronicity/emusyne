@@ -268,6 +268,60 @@ void core::hand_kept(u32 begin, u32 end, bool encode) {
     }
 }
 
+void core::untrap(u64 lo, u64 hi) {
+    if (port.kept_pages) {
+        const u64 first = lo >> 12, last = std::min<u64>((hi - 1) >> 12, (port.ram_size - 1) >> 12);
+        u64 run = ~0ull;
+        for (u64 page = first; page <= last + 1; ++page) {
+            bool covered = page > last;
+            if (!covered)
+                for (const auto &p : pending)
+                    if (p.kept && p.begin < ((page + 1) << 12) && p.end > (page << 12)) {
+                        covered = true;
+                        break;
+                    }
+            if (!covered && run == ~0ull) run = page;
+            if (covered && run != ~0ull) {
+                port.kept_pages(port.context, static_cast<u32>(run << 12), static_cast<u32>(std::min<u64>(page << 12, 0xffffffffu)), false);
+                run = ~0ull;
+            }
+        }
+    }
+}
+
+bool core::leave_to_export(u64 begin, u64 end, std::vector<std::pair<u32, u32>> &over) {
+    if (!port.kept_bits) return false;
+    struct span {
+        u32 region;
+        u64 lo, hi;
+    };
+    std::vector<span> regions;
+    for (const auto &p : pending)
+        if (p.begin < end && p.end > begin) {
+            if (!p.kept || !p.gpu || !p.region) return false;
+            if (std::none_of(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; })) regions.push_back({p.region, ~0ull, 0});
+        }
+    if (regions.empty()) return false;
+    for (const auto &p : pending)
+        for (auto &s : regions)
+            if (p.region == s.region) {
+                if (p.begin < begin || p.end > end) return false;
+                s.lo = std::min<u64>(s.lo, p.begin), s.hi = std::max<u64>(s.hi, p.end);
+            }
+    // Pages the CPU took back are RAM's: the copy's bytes there are older.
+    for (const auto &s : regions)
+        for (u64 page = s.lo >> 12; page <= (s.hi - 1) >> 12; ++page)
+            if (!((port.kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1)) return false;
+    std::erase_if(pending, [&](const pending_surface &p) {
+        return std::any_of(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; });
+    });
+    for (const auto &s : regions) {
+        over.emplace_back(static_cast<u32>(s.lo), static_cast<u32>(s.hi));
+        untrap(s.lo, s.hi);
+    }
+    return true;
+}
+
 bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause) {
     if (!keep_resolves || end <= begin) return true;
     const bool all = begin == 0 && end == ~0u;
@@ -321,25 +375,7 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
         kept_releases.fetch_add(1, std::memory_order_relaxed);
         kept_release_causes[std::min<u32>(cause, 5)].fetch_add(1, std::memory_order_relaxed);
     }
-    // The pages no kept resolve covers now: not trapped.
-    if (port.kept_pages) {
-        const u64 first = lo >> 12, last = std::min<u64>((hi - 1) >> 12, (port.ram_size - 1) >> 12);
-        u64 run = ~0ull;
-        for (u64 page = first; page <= last + 1; ++page) {
-            bool covered = page > last;
-            if (!covered)
-                for (const auto &p : pending)
-                    if (p.kept && p.begin < ((page + 1) << 12) && p.end > (page << 12)) {
-                        covered = true;
-                        break;
-                    }
-            if (!covered && run == ~0ull) run = page;
-            if (covered && run != ~0ull) {
-                port.kept_pages(port.context, static_cast<u32>(run << 12), static_cast<u32>(std::min<u64>(page << 12, 0xffffffffu)), false);
-                run = ~0ull;
-            }
-        }
-    }
+    untrap(lo, hi);
     return true;
 }
 
@@ -1699,6 +1735,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     static const u64 cpu_steps = test_env("XBOX360_EXPORT_CPU_STEPS") ? std::strtoull(test_env("XBOX360_EXPORT_CPU_STEPS"), nullptr, 0) : 1000000;
     if (!verify && u64{program.steps.size()} * indices.size() <= cpu_steps) return true;
     render_command ec;
+    std::vector<std::pair<u32, u32>> over;
     for (u32 round = 0;; ++round) {
         if (!capture_export(file.data(), port.ram, port.ram_size, loaded[0], initiator, static_cast<u32>(begin), static_cast<u32>(bytes), indices, ec,
                             why, why_size, pending))
@@ -1708,6 +1745,23 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
         // waited for), then captured again; past a few rounds, the CPU's path.
         if (round >= 4) return true;
         const u32 b = ec.needs_settle_begin, e = ec.needs_settle_end;
+        // An older picture's surface where it writes: its bytes taken over on the GPU. (Just Cause 2 exports into the memory one
+        // of its targets was resolved into, each picture: 1 MB put into RAM, the command processor waiting for it, to be
+        // written over.) XBOX360_EXPORT_OVER=0: into RAM, as before.
+        static const bool take_over = !(test_env("XBOX360_EXPORT_OVER") && test_env("XBOX360_EXPORT_OVER")[0] == '0');
+        if (take_over && keep_resolves && !verify && b == begin && e == begin + bytes && leave_to_export(begin, begin + bytes, over)) continue;
+        // XBOX360_EXPORT_SETTLES=from (a debugging aid): each from that frame on, and the pending resolves there (the first 60).
+        static const u64 settles_from = test_env("XBOX360_EXPORT_SETTLES") ? std::strtoull(test_env("XBOX360_EXPORT_SETTLES"), nullptr, 0) : ~0ull;
+        if (static u32 told = 0; frame.load(std::memory_order_relaxed) >= settles_from && told < 60) {
+            ++told;
+            std::fprintf(stderr, "[xenos export] frame %llu: %s, %08x-%08x (its destination %08x-%08x):", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                         ec.needs_settle_why, b, e, static_cast<u32>(begin), static_cast<u32>(begin + bytes));
+            for (const auto &p : pending)
+                if (p.begin < e && p.end > b)
+                    std::fprintf(stderr, " %08x-%08x (region %u, serial %llu%s%s)", p.begin, p.end, p.region, static_cast<unsigned long long>(p.serial),
+                                 p.kept ? ", kept" : "", p.hollow ? ", hollow" : "");
+            std::fprintf(stderr, "\n");
+        }
         if (keep_resolves && !release_kept(b & ~0xfffu, e > ~0xfffu ? ~0u : (e + 0xfff) & ~0xfffu, why, why_size, 2)) return false;
         bool unkept = false;
         for (const auto &p : pending) unkept |= !p.kept && p.begin < e && p.end > b;
@@ -1715,6 +1769,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     }
     report_unmodelled("xenos CP", "a vertex shader's memory export run on the GPU: its stream's whole range (base, count times element size) "
                                   "pending until the batch retires");
+    ec.export_over = std::move(over);
     ec.export_verify = verify;
     ec.retired_seen = retired_seen;
     ec.serial = ++resolve_serial;
@@ -1740,17 +1795,18 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
         const char *n = test_env("XBOX360_RESOLVE_BATCH");
         return n ? std::max<u32>(1, static_cast<u32>(std::strtoul(n, nullptr, 10))) : 8u;
     }();
-    // Waited for at once (in RAM before the next packet, as the CPU's path makes them): a game may
-    // read what it exports with no fence between (Just Cause 2 stopped in its first cutscene with
-    // them left pending in a batch nothing handed over). XBOX360_EXPORT_ASYNC=1: left pending, as an
-    // asynchronous resolve's destination (CPU reads of it not trapped).
-    static const bool async = test_env("XBOX360_EXPORT_ASYNC") != nullptr;
+    // Handed over at once, then left to land as a resolve read back into RAM does: the fences after it wait for it
+    // (data_job), and what reads its destination before. (Until 2026-12-16 waited for here, with everything before it: Just
+    // Cause 2 had stopped in its first cutscene with them left in a batch nothing handed over; its three a picture, each
+    // waited for, held the command processor 0.7 of each second.) XBOX360_EXPORT_ASYNC=0: waited for here; 1: not handed
+    // over at once.
+    static const char async = test_env("XBOX360_EXPORT_ASYNC") ? test_env("XBOX360_EXPORT_ASYNC")[0] : '2';
     // XBOX360_EXPORT_DELAY_MS=n (a test's): each GPU export n ms slower, as the CPU's path took (does
     // a game's behaviour follow its pace).
     static const long delay_ms = test_env("XBOX360_EXPORT_DELAY_MS") ? std::atol(test_env("XBOX360_EXPORT_DELAY_MS")) : 0;
     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-    if (!async) return settle_pending("a memory export on the GPU", why, why_size);
-    if (++resolves_held >= per_batch || batch_full()) flush_batch(5);
+    if (async == '0') return settle_pending("a memory export on the GPU", why, why_size);
+    if (++resolves_held >= per_batch || async != '1' || batch_full()) flush_batch(5);
     return true;
 }
 

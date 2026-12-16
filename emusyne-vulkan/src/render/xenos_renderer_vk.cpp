@@ -4769,6 +4769,9 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             if (in_place) note_range_write(c.memory[0].address, c.memory[0].address + c.dest_extent, walked_writes);
             else note_range_write(static_cast<u32>(lo), static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), walked_writes);
         }
+        // (A memory export's that takes over the copies within its destination: run_export frees them.)
+        if (!c.export_over.empty())
+            std::erase_if(walked, [&](const auto &w) { return w.first >= c.export_begin && u64{w.first} + w.second.size <= u64{c.export_begin} + c.export_bytes; });
         if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
@@ -6099,9 +6102,42 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             vertex_base[slot_index] = static_cast<u32>(placed[static_cast<size_t>(m)]) - c.vertex_skip[slot_index];
         }
         buffer vertices = dummy_vertices, constants, indices, dest;
-        if (words) {
-            if (!make_buffer(VkDeviceSize{words} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vertices)) return false;
+        // Streams the GPU holds the newest of (export_streams): from the copies of kept resolves that hold them, their
+        // put-off encodes first. One copy holding every stream: bound as it is; else each copied beside the rest.
+        struct held_stream {
+            u32 slot_index, offset, bytes, placed;
+            VkBuffer from;
+        };
+        std::vector<held_stream> held;
+        for (const auto &[slot_index, address] : c.export_streams) {
+            const u32 bytes = c.vertex_bytes[slot_index];
+            gpu_memory *home = nullptr;
+            u32 base = 0;
+            for (auto &[b, m] : memories)
+                if (b <= address && u64{address} + bytes <= u64{b} + m.size && (!home || m.written > home->written)) home = &m, base = b;
+            if (!home) {
+                export_error = "xenos renderer: a memory export's stream in a copy of kept resolves the renderer does not hold";
+                return false;
+            }
+            if (!flush_encodes(cb, slot.pool, made, *home, true)) return false;
+            held.push_back({slot_index, address - base, bytes, words, home->bytes.handle});
+            words += bytes / 4;
+        }
+        const bool bound_whole = !held.empty() && held[0].placed == 0 && std::all_of(held.begin(), held.end(), [&](const held_stream &h) { return h.from == held[0].from; });
+        for (const auto &h : held) vertex_base[h.slot_index] = (bound_whole ? h.offset / 4 : h.placed) - c.vertex_skip[h.slot_index];
+        if (!held.empty())
+            memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        if (bound_whole) vertices.handle = held[0].from;
+        else if (words) {
+            if (!make_buffer(VkDeviceSize{words} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, vertices)) return false;
             made.buffers.push_back(vertices);
+            for (const auto &h : held) {
+                const VkBufferCopy region{h.offset, VkDeviceSize{4} * h.placed, h.bytes};
+                vkCmdCopyBuffer(cb, h.from, vertices.handle, 1, &region);
+            }
+            if (!held.empty())
+                memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
             for (size_t m = 0; m < placed.size(); ++m)
                 if (placed[m] >= 0)
                     std::memcpy(static_cast<u8 *>(vertices.mapped) + 4 * static_cast<size_t>(placed[m]), c.memory[m].bytes.data(),
@@ -6127,7 +6163,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         vmaFlushAllocation(vk->allocator, indices.allocation, 0, VK_WHOLE_SIZE);
         // The destination's copy: the readback's, freed when the batch retires.
         const auto &captured = c.memory[static_cast<size_t>(c.export_memory)].bytes;
-        if (!make_buffer((VkDeviceSize{c.export_bytes} + 3) & ~VkDeviceSize{3}, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dest)) return false;
+        if (!make_buffer((VkDeviceSize{c.export_bytes} + 3) & ~VkDeviceSize{3}, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dest)) return false;
         std::memcpy(dest.mapped, captured.data(), std::min<size_t>(captured.size(), c.export_bytes));
         vmaFlushAllocation(vk->allocator, dest.allocation, 0, VK_WHOLE_SIZE);
         readback rb;
@@ -6141,6 +6177,35 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         else rb.export_base.assign(captured.begin(), captured.begin() + std::min<size_t>(captured.size(), c.export_bytes));
         rb.export_vs = c.vs->hash;
         slot.readbacks.push_back(std::move(rb));
+        // Kept resolves there let go by the command processor (export_over): their bytes from their copies over the captured
+        // ones, and the copies with nothing outside the destination freed with this batch.
+        if (!c.export_over.empty()) {
+            const u64 dest_end = u64{c.export_begin} + c.export_bytes;
+            for (const auto &[lo, hi] : c.export_over)
+                for (auto &[b, m] : memories) {
+                    const u64 from = std::max<u64>(lo, b), to = std::min<u64>(hi, u64{b} + m.size);
+                    if (from >= to) continue;
+                    if (!flush_encodes(cb, slot.pool, made, m, true)) return false;
+                    memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                    const VkBufferCopy region{from - b, from - c.export_begin, to - from};
+                    vkCmdCopyBuffer(cb, m.bytes.handle, dest.handle, 1, &region);
+                }
+            memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            const std::lock_guard held_lock(kept_lock);
+            for (auto it = memories.begin(); it != memories.end();) {
+                const bool within = it->second.kept && it->first >= c.export_begin && u64{it->first} + it->second.size <= dest_end &&
+                                    std::none_of(held.begin(), held.end(), [&](const held_stream &h) { return h.from == it->second.bytes.handle; });
+                if (!within) {
+                    ++it;
+                    continue;
+                }
+                made.buffers.push_back(it->second.bytes);
+                kept_copies.erase(it->first);
+                it = memories.erase(it);
+            }
+        }
         const VkDescriptorSet set = compute_set(export_set_layout, {vertices.handle, constants.handle, indices.handle, dest.handle});
         if (!set) return false;
         const export_push push{static_cast<u32>(c.export_indices.size()), c.export_begin, c.export_bytes, 0};

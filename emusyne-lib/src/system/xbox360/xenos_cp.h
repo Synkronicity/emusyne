@@ -255,6 +255,11 @@ public:
     // For a page of a kept copy wanted alone: the resolves recorded so far handed to the renderer; `encode`, with the
     // conversions put off in the copies there (render_command::kind::encode). Under the GPU's lock.
     void hand_kept(u32 begin, u32 end, bool encode);
+    // The kept resolves a memory export writes over, [begin, end): where all of them, and all their copies hold, lie within,
+    // let go without going into RAM; `over` gets their ranges (render_command::export_over). False, nothing done, where not.
+    bool leave_to_export(u64 begin, u64 end, std::vector<std::pair<u32, u32>> &over);
+    // The pages from `lo` to `hi` that no kept resolve covers: trapped no more.
+    void untrap(u64 lo, u64 hi);
     // Whether the commands recorded so far go to the renderer now (looked at after each).
     [[nodiscard]] bool batch_full() const;
     // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region

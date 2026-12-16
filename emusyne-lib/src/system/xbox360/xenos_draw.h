@@ -240,6 +240,12 @@ struct render_command {
     // the CPU left it) and writes nothing.
     std::vector<u8> export_expected;
     std::vector<u32> export_indices;
+    // Its vertex slots whose stream lies in one of the renderer's copies of kept resolves, each with the stream's address:
+    // read there, not put into RAM first (vertex_bytes its length, no memory entry).
+    std::vector<std::pair<u32, u32>> export_streams;
+    // The ranges (first address, one past the last) of its destination whose old bytes are a kept resolve's, taken from the
+    // renderer's copy, which then goes: the command processor has let that resolve go (core::leave_to_export).
+    std::vector<std::pair<u32, u32>> export_over;
     u32 export_begin{}, export_bytes{};
     i32 export_memory{-1};
     bool export_verify{};

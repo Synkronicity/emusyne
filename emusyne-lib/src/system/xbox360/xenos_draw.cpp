@@ -209,6 +209,22 @@ bool partly_taken(u32 address, u32 bytes) {
     return false;
 }
 
+// Whether one of the renderer's copies of kept resolves (one region) holds the newest of every byte there, none of its pages
+// taken back by the CPU.
+bool in_one_copy(u32 address, u32 bytes) {
+    u32 region = 0;
+    for (const auto &p : unsettled)
+        if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+            if (!p.kept || !p.gpu || !p.region || (region && p.region != region)) return false;
+            region = p.region;
+        }
+    if (!region || partly_taken(address, bytes)) return false;
+    u64 lo = ~0ull, hi = 0;
+    for (const auto &p : unsettled)
+        if (p.region == region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
+    return lo <= address && u64{address} + bytes <= hi;
+}
+
 bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_command &out, i32 &index, const char *what,
                  char *why, size_t why_size) {
     if (u64{address} + bytes > ram_size) {
@@ -537,6 +553,12 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         out.vertex_slots[slot / 32] |= 1u << slot % 32;
         out.vertex_skip[slot] = static_cast<u32>(a);
         if (overlaps_pending(address, bytes)) {
+            // A memory export's: where one copy of the renderer's holds all of it, read there.
+            if (out.what == render_command::kind::memory_export && gpu_memory_on() && in_one_copy(address, bytes)) {
+                out.vertex_bytes[slot] = bytes;
+                out.export_streams.emplace_back(slot, address);
+                continue;
+            }
             out.needs_settle = true;
             out.needs_settle_why = "a vertex buffer in a pending resolve";
             out.needs_settle_begin = address, out.needs_settle_end = address + bytes;

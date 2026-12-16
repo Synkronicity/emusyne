@@ -236,6 +236,23 @@ struct machine {
     std::array<u32, EXPORT_ELEMENTS> em_mask{};
     // The last page an export's write found holding nothing kept on the GPU (export_run::touch).
     u32 clean_page{~0u};
+    // Reads of a stream or texture too large to be asked for whole (WHOLE_MOST) ask for each page as they come to it; the
+    // pages found clean (by their low bits), and whether one could not be had.
+    mutable std::array<u32, 64> read_pages = [] {
+        std::array<u32, 64> none;
+        none.fill(~0u);
+        return none;
+    }();
+    mutable bool refused{};
+    bool by_page{};
+    void about_to_read(u64 at) const {
+        if (!by_page) return;
+        const u32 page = static_cast<u32>(at >> 12);
+        u32 &known = read_pages[page & 63];
+        if (known == page) return;
+        known = page;
+        if (!r.touch(r.touch_context, page << 12, 0x1000, why, why_size)) refused = true;
+    }
     // An export open (eA and eM0-eM4 as written): kept in `collect`, where set, not made (a check's).
     struct made {
         vec ea;
@@ -270,6 +287,7 @@ struct machine {
         if (at >= words) return 0;
         const u64 p = ((d0 & ~3u) + 4ull * at) & RAM_MASK;
         if (p + 4 > r.ram_size) return 0;
+        about_to_read(p);
         u32 w;
         std::memcpy(&w, r.ram + p, 4);
         return swap(w, endian);
@@ -350,7 +368,7 @@ struct machine {
         const auto word = [&](u64 a) {
             a &= RAM_MASK & ~3ull;
             u32 w = 0;
-            if (a + 4 <= r.ram_size) std::memcpy(&w, r.ram + a, 4);
+            if (a + 4 <= r.ram_size) about_to_read(a), std::memcpy(&w, r.ram + a, 4);
             return swap(w, t.endian);
         };
         const u32 w0 = word(at), shift = 8 * static_cast<u32>(at & 3);
@@ -1132,15 +1150,25 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
     } else {
         return fail(why, why_size, "a memory export draw's indices from the packet", r.initiator);
     }
-    // A dump's copy of the streams its vertex fetches read, whole; what the GPU holds newer there
-    // put into RAM first.
+    // A dump's copy of the streams its vertex fetches read, whole; what the GPU holds newer there put into RAM first. Of one
+    // larger than WHOLE_MOST only the pages read, as they are (machine::about_to_read): Just Cause 2's particles read a few
+    // texels each of a 1280x720 surface, 5,900 draws in two minutes, and 24.8 GB had gone into RAM for them, the command
+    // processor held 0.7 of each second. XBOX360_EXPORT_PAGES=0: whole, as before 2026-12-16.
+    constexpr u32 WHOLE_MOST = 64 << 10;
+    static const bool pages = !(test_env("XBOX360_EXPORT_PAGES") && test_env("XBOX360_EXPORT_PAGES")[0] == '0');
+    bool by_page = false;
+    const auto touch_whole = [&](u32 at, u32 bytes) {
+        if (!r.touch) return true;
+        if (pages && bytes > WHOLE_MOST) return by_page = true;
+        return r.touch(r.touch_context, at, bytes, why, why_size);
+    };
     if ((g_reads || r.touch) && !r.trial) {
         for (const auto &st : r.vs->steps) {
             if (st.what == UCODE::step::kind::vertex_fetch) {
                 const u32 d0 = r.file[0x4800 + 2 * st.vfetch.slot], d1 = r.file[0x4800 + 2 * st.vfetch.slot + 1];
                 const u32 at = (d0 & ~3u) & RAM_MASK, bytes = static_cast<u32>(std::min<u64>(4ull * ((d1 >> 2) & 0xffffff), RAM_MASK + 1ull - at));
                 if (g_reads) note_read(at, bytes);
-                if (r.touch && !r.touch(r.touch_context, at, bytes, why, why_size)) return false;
+                if (!touch_whole(at, bytes)) return false;
             } else if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.query == 0) {
                 const u32 *c = r.file + 0x4800 + 6 * st.tfetch.slot;
                 if ((c[0] & 3) != 2) continue;
@@ -1149,7 +1177,7 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
                 const u32 at = (c[1] & ~0xfffu) & RAM_MASK,
                           bytes = static_cast<u32>(std::min<u64>(surface_bytes(format, pitch, height, c[0] >> 31), RAM_MASK + 1ull - at));
                 if (g_reads) note_read(at, bytes);
-                if (r.touch && !r.touch(r.touch_context, at, bytes, why, why_size)) return false;
+                if (!touch_whole(at, bytes)) return false;
             }
         }
     }
@@ -1164,6 +1192,7 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
         return true;
     }
     machine m{r, written, why, why_size};
+    m.by_page = by_page;
     // XBOX360_EXPORT_SCALAR=1: a vertex at a time; XBOX360_EXPORT_CHECK=1: both, the exports compared (the first 20 that
     // differ told).
     static const bool scalar = test_env("XBOX360_EXPORT_SCALAR") != nullptr, compare = test_env("XBOX360_EXPORT_CHECK") != nullptr;
@@ -1173,7 +1202,7 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
         lane_machine together{m, *kept};
         for (size_t at = 0; at < indices.size(); at += LANES) {
             const std::span<const u32> some(indices.data() + at, std::min<size_t>(LANES, indices.size() - at));
-            if (!together.run(some)) return false;
+            if (!together.run(some) || m.refused) return false;
             if (compare)
                 for (u32 l = 0; l < some.size(); ++l) {
                     std::vector<machine::made> alone;
@@ -1195,7 +1224,7 @@ bool run_memory_exports(const export_run &r, std::vector<std::pair<u32, u32>> &w
     for (const u32 i : indices) {
         if (r.probe && vertices >= r.probe_most) break;
         m.position = {};
-        if (!m.vertex(i)) return false;
+        if (!m.vertex(i) || m.refused) return false;
         if (r.probe) r.probe->push_back({m.position[0], m.position[1], m.position[2], m.position[3]});
         if (r.probe_interp) r.probe_interp->push_back({m.interp0[0], m.interp0[1], m.interp0[2], m.interp0[3]});
         ++vertices;
