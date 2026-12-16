@@ -481,6 +481,12 @@ struct imgui_emusyne_app {
     struct NVxx_host_renderer *xbox_host_renderer{};
     void *xbox_host_renderer_core{};  // the machine it draws for
     void retire_xbox_host_renderer(); // deletes it with its display imports and inspector frames
+    // A screenshot of a picture rendered above 1x, written on its own thread, which is joined before the renderer goes.
+    // Each joins the one before it.
+    std::thread screenshot_writer;
+    std::atomic<u32> screenshots_writing{};
+    bool start_scaled_screenshot(u32 width, u32 height);
+    void finish_screenshot();
     // The Xbox's Render Inspector (xbox_render_inspector.cpp): the frames the host renderer keeps while
     // it is open, drawn again with chosen commands on a renderer of its own, its buffers and textures,
     // and the selected draw's programs.

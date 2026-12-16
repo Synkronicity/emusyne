@@ -178,6 +178,15 @@ struct NVxx_renderer {
         const u32 *right_pixels{};
     };
     [[nodiscard]] display_image display_info(u32 slot) const;
+    // A slot's picture at the size it was rendered, copied for a screenshot alone, as X8R8G8B8 words. `copied` runs once
+    // `read` holds it, until drop_display_read. Whoever asks holds the slot, so that it is not composed meanwhile.
+    struct display_read {
+        const u32 *pixels{};
+        u32 width{}, height{}; // the picture's, scaled
+        void *buffer{}, *allocation{};
+    };
+    bool read_display(u32 slot, display_read &read, std::function<void()> copied);
+    void drop_display_read(display_read &read);
 
     struct vertex {
         std::array<f32, 4> position{}, diffuse{}, specular{}, fog{};

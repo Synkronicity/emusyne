@@ -5280,8 +5280,9 @@ static void construct_ss_path(char *out, size_t out_sz, multi_file_set &ROMs, co
             for (u32 i = 0; i < 100000; i++) {
                 char filename[256];
                 snprintf(filename, sizeof(filename), "%s_%04u.png", base_name, i);
-                std::filesystem::path p = dir / filename;
-                if (!std::filesystem::exists(p, ec)) {
+                std::filesystem::path p = dir / filename, part = p;
+                part += ".part"; // one still being written (place_screenshot)
+                if (!std::filesystem::exists(p, ec) && !std::filesystem::exists(part, ec)) {
                     snprintf(out, out_sz, "%s", p.string().c_str());
                     return;
                 }
@@ -5324,6 +5325,57 @@ static void ss_scale_rgba(u32 *dst, u32 dst_w, u32 dst_h, u32 *src, u32 src_stri
             dst_line[x] = src_line[sx];
         }
     }
+}
+
+bool full_system::place_screenshot(screenshot_file &file)
+{
+    if (!output.display) return false;
+    const auto &view = should_hide_overscan() ? output.without_overscan : output.with_overscan;
+    file.width = view.x_size;
+    file.height = view.y_size;
+    char path[500];
+    construct_ss_path(path, sizeof(path), ROMs, sys ? sys->label : "emusyne",
+                      sys ? AppSettings::sys_to_label(sys->kind) : "", screenshot_game(), app_settings);
+    file.path = path;
+    if (FILE *part = fopen((file.path + ".part").c_str(), "wb")) fclose(part); // keeps the name
+    return true;
+}
+
+// Under another name until it is whole: a bug report takes the newest screenshot there is. With no pixels (none could
+// be read) the name is given back.
+bool full_system::write_screenshot(const screenshot_file &file, double scale, u32 *rgba, u32 buf_width, u32 buf_height)
+{
+    const u32 width = ss_float_to_u32(static_cast<f32>(file.width * scale)),
+              height = ss_float_to_u32(static_cast<f32>(file.height * scale));
+    std::vector<u32> shaped;
+    if (rgba && (width != buf_width || height != buf_height)) {
+        shaped.resize(static_cast<size_t>(width) * height);
+        ss_scale_rgba(shaped.data(), width, height, rgba, buf_width, 0, 0, buf_width, buf_height);
+        rgba = shaped.data();
+    }
+    const std::string part = file.path + ".part";
+    std::error_code error;
+    if (rgba && stbi_write_png(part.c_str(), static_cast<i32>(width), static_cast<i32>(height), 4, rgba, static_cast<i32>(width * 4)))
+        std::filesystem::rename(part, file.path, error);
+    else
+        error = std::make_error_code(std::errc::io_error);
+    if (!error) return true;
+    std::error_code gone;
+    std::filesystem::remove(part, gone);
+    return false;
+}
+
+void full_system::screenshot_written(const std::string &path, bool ok)
+{
+    const std::string name = path.substr(path.find_last_of("/\\") + 1);
+    if (ok) {
+        printf("\nWrote screenshot: %s", path.c_str());
+        snprintf(status_msg, sizeof(status_msg), "Saved %s", name.c_str());
+    } else {
+        printf("\nCould not write screenshot: %s", path.c_str());
+        snprintf(status_msg, sizeof(status_msg), "Screenshot failed");
+    }
+    status_msg_time = ImGui::GetTime();
 }
 
 void full_system::take_screenshot(void *where, u32 buf_width, u32 buf_height, bool whole_picture)

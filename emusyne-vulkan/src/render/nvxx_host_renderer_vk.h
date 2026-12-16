@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -112,6 +113,10 @@ struct NVxx_host_renderer {
     using shown_display = host_shown_display;
     bool acquire_display(shown_display &shown, u64 due_by = 0);
     void release_display(u32 slot);
+    // A held slot's picture at the size it was rendered (X8R8G8B8, shown_display's width and height), handed to `use`:
+    // for a screenshot alone. Waits for the GPU's copy, so on a thread of the screenshot's own, never the machine's or
+    // the window's. False where it could not be read.
+    bool read_display(u32 slot, const std::function<void(const u32 *pixels)> &use);
     bool wait_display_since(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
     std::atomic<u64> frame_due{0}; // steady-clock ns; 0: none
     // Real time, steady-clock ns. seal_due: the stamp of the picture being sealed, which is its field's scheduled time,

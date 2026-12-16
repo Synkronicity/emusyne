@@ -738,6 +738,15 @@ public:
 
     void blank_output_until_next_frame();
     void take_screenshot(void *where, u32 buf_width, u32 buf_height, bool whole_picture = false);
+    // A whole picture's screenshot written on a thread of its own: its name and shape (take_screenshot's, at 1x) taken
+    // here, on the GUI's thread; write_screenshot at the render scale on the other; then screenshot_written here.
+    struct screenshot_file {
+        std::string path;
+        f32 width{}, height{};
+    };
+    bool place_screenshot(screenshot_file &file);
+    static bool write_screenshot(const screenshot_file &file, double scale, u32 *rgba, u32 buf_width, u32 buf_height);
+    void screenshot_written(const std::string &path, bool ok);
     std::string screenshot_game();
     std::string numbered_dump_base(const std::string &root, std::initializer_list<const char *> extensions);
     std::filesystem::path game_folder(const std::filesystem::path &root);
