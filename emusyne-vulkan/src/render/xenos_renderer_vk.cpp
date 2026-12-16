@@ -3528,15 +3528,15 @@ void xenos_renderer::retire(in_flight &slot) {
                         const u32 out_word = swapped(word);
                         std::memcpy(base + at, &out_word, 4);
                     }
-            } else if (format == 30) {
-                // 16-bit float, red alone: its half at the texel's two bytes within its swapped word
+            } else if (format == 30 || format == 24) {
+                // 16-bit float or 16 (normalised), red alone: its value at the texel's two bytes within its swapped word
                 // (as a 32-bit float target's, below).
                 for (u32 y = 0; y < r.rect_h; ++y)
                     for (u32 x = 0; x < r.rect_w; ++x) {
                         const size_t i = size_t{y} * r.rect_w + x;
                         const size_t at = 2 * size_t{X::tiled_offset_2d(r.rect_x + x, r.rect_y + y, r.pitch, 1)};
                         if ((at & ~size_t{3}) + 4 > size_t{r.extent}) continue;
-                        const u32 shift = 8 * static_cast<u32>(at & 2), half = float_to_half(value(i, 0));
+                        const u32 shift = 8 * static_cast<u32>(at & 2), half = component(value(i, 0));
                         u32 word;
                         std::memcpy(&word, base + (at & ~size_t{3}), 4);
                         word = (word & ~swapped(0xffffu << shift)) | swapped(half << shift);
@@ -5636,7 +5636,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             push.kind = format == 7 ? 4 : format == 6 ? 7 : format == 16 ? 8 : format == 17 ? 9 : format == 32 || format == 31 || format == 30 ? 3
                       : number == 3 ? 11 : number == 2 ? 10 : number == 1 ? 2 : 1;
             if (format == 25 || format == 31) push.flags |= 16u; // two components, 32 bits a texel
-            if (format == 30) push.flags |= 32u;                 // red alone, 16 bits a texel
+            if (format == 30 || format == 24) push.flags |= 32u; // red alone, 16 bits a texel
             if (sf == 2) push.flags |= 8u; // its pixels 10:10:10:2 words, not halves
             if (r.float32) push.flags |= 64u; // its pixels four 32-bit floats
         }

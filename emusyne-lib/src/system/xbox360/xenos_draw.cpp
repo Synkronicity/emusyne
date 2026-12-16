@@ -1479,9 +1479,10 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
                 report_unmodelled("xenos draw", "a 32:32 float target resolved into 32-bit float (red) or 16:16 float (rounded to nearest even), by format", dest_format);
         }
         if (two_source) {
-            // Or into 16-bit float (30): red alone, two bytes a texel (Skyrim's).
-            if (!((dest_format == 25 && number <= 1) || ((dest_format == 31 || dest_format == 30) && number == 7)))
-                return fail(why, why_size, "a 16:16 target resolved into a format other than 16:16 (normalised), its float or 16-bit float", info);
+            // Or into 16-bit float (30) or 16 (24, normalised): red alone, two bytes a texel (Skyrim's; the train ride of Red
+            // Dead Redemption's opening, which had stopped here).
+            if (!(((dest_format == 25 || dest_format == 24) && number <= 1) || ((dest_format == 31 || dest_format == 30) && number == 7)))
+                return fail(why, why_size, "a 16:16 target resolved into a format other than 16:16 or 16 (normalised) or their floats", info);
             if ((info >> 24) & 1) return fail(why, why_size, "a 16:16 resolve swapping red and blue", info);
             if (command == 0 && !(source_format == 6 && dest_format == 31 && !((info >> 16) & 0x3f)))
                 return fail(why, why_size, "a raw resolve of a 16:16 target into another format", info);

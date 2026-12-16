@@ -239,10 +239,10 @@ struct parser {
             t.lod_bias = static_cast<i8>(sign_extend((d[2] >> 2) & 0x7f, 7));
             if (t.register_gradients && (t.lod_bias || t.register_lod))
                 report_unmodelled("xenos shader", "a texture fetch with register gradients and an LOD bias or register LOD: the gradients alone");
-            // Its offsets (bits 16-30, three signed 5-bit halves of a texel; Xenia's notes): not a
-            // cube map's, which would move its face coordinates.
+            // Its offsets (bits 16-30, three signed 5-bit halves of a texel; Xenia's notes). A cube map's move its
+            // coordinates on the face (xenos_ops.glsl xenos_texture_cube); its third would be the face's: not seen.
             for (u32 i = 0; i < 3; ++i) t.offset[i] = static_cast<i8>(sign_extend((d[2] >> (16 + 5 * i)) & 0x1f, 5));
-            if (t.dimension == 3 && (t.offset[0] || t.offset[1] || t.offset[2])) return refuse("a cube map fetch's offsets", at, d[2]);
+            if (t.dimension == 3 && t.offset[2]) return refuse("a cube map fetch's offset of its face", at, d[2]);
             // A 1D fetch: x alone, sampled at the middle of a 2D texture's one row (the capture makes
             // a 1D texture's constant that; xenos_shader_spirv's coordinate (x, 0.5)).
             if (t.dimension == 0) t.offset[1] = t.offset[2] = 0;

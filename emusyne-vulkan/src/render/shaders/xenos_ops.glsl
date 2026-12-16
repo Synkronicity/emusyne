@@ -415,7 +415,10 @@ vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormaliz
     const float level = clamp(lod.y != 0.0 ? l : l + log2(max(max(length(dx * size), length(dy * size)), 1e-8)), 0.0, top);
 #endif
     const float margin = min(0.5 * exp2(ceil(level)) / rows, 0.5);
-    const vec2 st = vec2(coord.x - 1.0, clamp(coord.y - 1.0, margin, 1.0 - margin));
+    // The fetch's offset, in texels, moves the coordinates on the face and not off it (the chip adds it to the texel's
+    // address before sampling, the face already chosen; that it stays on the face inferred): Red Dead Redemption's opening
+    // reads a cube's neighbouring texels so.
+    const vec2 st = vec2(clamp(coord.x - 1.0 + offset.x / size.x, 0.0, 1.0), clamp(coord.y - 1.0 + offset.y / rows, margin, 1.0 - margin));
     const vec2 uv = vec2(st.x, (face + st.y) / 6.0);
 #ifdef XENOS_VERTEX
     const vec4 sampled = textureLod(xenos_textures[b], uv, l);
