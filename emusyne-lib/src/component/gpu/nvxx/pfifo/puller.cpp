@@ -94,6 +94,7 @@ bool core::puller_method(u32 subchannel, u32 method, u32 parameter) {
     return true;
 }
 
+#if EMUSYNE_TEST_ENV
 // XBOX_TEST_BURST_VERIFY (test builds): a run of state words puller_burst_state took, taken again from the same
 // state through the one-word path. PGRAPH is compared byte for byte: its containers and shared blocks by what they
 // hold, the rest by its bytes, padding (bytes no constructor writes) left out.
@@ -103,6 +104,13 @@ struct core::burst_verify_state {
     graphics before, burst;
     std::array<u8, 0x800> owner_before{}, owner_burst{};
     u64 serial_before{}, serial_burst{};
+    // Verified words by method; why verified runs ended (stop_names); words the renderer might have held before.
+    std::array<u64, 0x800> method_words{};
+    static constexpr const char *stop_names[] = {"at the last word given", "interrupt", "context request", "NOTIFY",
+                                                 "2D upload", "method the burst leaves", "method with no owner yet",
+                                                 "handler declined"};
+    std::array<u64, std::size(stop_names)> stops{};
+    u64 may_hold{};
     std::vector<std::pair<size_t, size_t>> ranges; // byte ranges of graphics compared as bytes
     size_t padding{};
     explicit burst_verify_state(u32 every_nth) : every(every_nth) {
@@ -145,8 +153,20 @@ struct core::burst_verify_state {
                      static_cast<unsigned long long>(words), static_cast<unsigned long long>(unreplayed),
                      static_cast<unsigned long long>(unreplayed_words));
     }
-    ~burst_verify_state() { summary(); }
+    ~burst_verify_state() {
+        summary();
+        std::fprintf(stderr, "[burst-verify] verified runs ended:");
+        for (size_t i = 0; i < stops.size(); ++i)
+            std::fprintf(stderr, "%s %s %llu", i ? "," : "", stop_names[i], static_cast<unsigned long long>(stops[i]));
+        std::fprintf(stderr, "; the renderer might hold before %llu words\n[burst-verify] words by method:",
+                     static_cast<unsigned long long>(may_hold));
+        for (size_t i = 0; i < method_words.size(); ++i)
+            if (method_words[i]) std::fprintf(stderr, " %04zx:%llu", i * 4, static_cast<unsigned long long>(method_words[i]));
+        std::fprintf(stderr, "\n");
+    }
 };
+
+#endif
 
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.
@@ -211,6 +231,7 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
         }
         pgraph.constant_blocks.written = true;
     } else if (increments) {
+#if EMUSYNE_TEST_ENV
         static const u32 verify_every = [] {
             const char *every = test_env("XBOX_TEST_BURST_VERIFY");
             return every ? static_cast<u32>(std::max(1l, std::strtol(every, nullptr, 10))) : 0u;
@@ -218,6 +239,9 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
         if (verify_every && !burst_verify) burst_verify = std::make_shared<burst_verify_state>(verify_every);
         taken = burst_verify ? puller_burst_state_verified(subchannel, object_class, method, bytes, word_count)
                              : puller_burst_state(subchannel, object_class, method, bytes, word_count);
+#else
+        taken = puller_burst_state(subchannel, object_class, method, bytes, word_count);
+#endif
     }
     if (taken) {
         pgraph.evidence.methods += taken;
@@ -271,6 +295,7 @@ u32 core::puller_burst_state(u32 subchannel, u32 object_class, u32 method, const
     return taken;
 }
 
+#if EMUSYNE_TEST_ENV
 namespace {
 template<class T> bool same_vector(const std::vector<T> &a, const std::vector<T> &b) {
     return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(T)));
@@ -311,6 +336,17 @@ u32 core::puller_burst_state_verified(u32 subchannel, u32 object_class, u32 meth
         v.unreplayed_words += taken;
         return taken;
     }
+    {
+        size_t why = 0;
+        if (taken < word_count) {
+            const u32 next = at(taken);
+            const u8 owner = method_owner[(next >> 2) & 0x7ff];
+            why = !pgraph.accepting() ? 1 : pfifo.requested ? 2 : pgraph.notify_pending ? 3 : g2d.pending ? 4
+                : !burst_state_method(next) ? 5 : owner != 1 && owner != 2 && owner != 3 && owner != 5 ? 6 : 7;
+        }
+        ++v.stops[why];
+    }
+    for (u32 i = 0; i < taken; ++i) ++v.method_words[(at(i) >> 2) & 0x7ff];
     // As puller_burst's caller ends a burst, then as the one-word path takes the same words.
     pgraph.evidence.methods += taken;
     pgraph.load_object(subchannel);
@@ -327,7 +363,9 @@ u32 core::puller_burst_state_verified(u32 subchannel, u32 object_class, u32 meth
         std::abort();
     };
     for (u32 i = 0; i < taken; ++i) {
-        if (renderer_may_hold(subchannel, at(i)) && host.renderer.finished && renderer_holds(subchannel, at(i)))
+        const bool may_hold = renderer_may_hold(subchannel, at(i));
+        v.may_hold += may_hold;
+        if (may_hold && host.renderer.finished && renderer_holds(subchannel, at(i)))
             fail("the one-word path holds before this word", at(i));
         if (!puller_method<false>(subchannel, at(i), word(i))) fail("the one-word path did not take this word", at(i));
         if (i + 1 < taken && (!pgraph.accepting() || pfifo.requested || pgraph.notify_pending || g2d.pending ||
@@ -357,6 +395,8 @@ u32 core::puller_burst_state_verified(u32 subchannel, u32 object_class, u32 meth
     if (!(v.passages & 0xfffff)) v.summary();
     return taken;
 }
+
+#endif
 
 thread_local bool core::on_pull_job{};
 void core::pull_job_fence_tripwire() const {
