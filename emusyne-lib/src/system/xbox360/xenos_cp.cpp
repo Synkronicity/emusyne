@@ -234,6 +234,24 @@ void core::print_wait_reasons(double seconds) {
     wait_reasons.clear();
 }
 
+void core::hand_kept(u32 begin, u32 end, bool encode) {
+    if (encode) {
+        render_command c;
+        c.what = render_command::kind::encode;
+        c.export_begin = begin;
+        c.export_bytes = end - begin;
+        commands.push_back(std::move(c));
+        flush_batch(1);
+        // A small surface so asked for: its next resolves converted at once after a few times (taken_back).
+        for (const auto &p : pending)
+            if (p.kept && p.begin < end && p.end > begin && p.end - p.begin <= 0x40000)
+                for (u32 g = p.begin >> 16; g <= (p.end - 1) >> 16 && g < taken_back.size(); ++g)
+                    if (taken_back[g] < 255) ++taken_back[g];
+    } else if (batch_resolves) {
+        flush_batch(1);
+    }
+}
+
 bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause) {
     if (!keep_resolves || end <= begin) return true;
     const bool all = begin == 0 && end == ~0u;
@@ -1769,9 +1787,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         };
         std::vector<std::pair<u32, u32>> written;
         u64 vertices = 0;
-        // XBOX360_EXPORT_LOG=1 (a debugging aid): each memory export draw, its frame, what it wrote,
-        // and the kept resolves it put into RAM (their bytes), the first 3,000.
-        static const bool export_log = test_env("XBOX360_EXPORT_LOG") != nullptr;
+        // XBOX360_EXPORT_LOG=from (a debugging aid): each memory export draw from that frame on, its frame, what it wrote,
+        // the textures it read, and the kept resolves it put into RAM (their bytes), the first 3,000.
+        static const u64 export_log_from = test_env("XBOX360_EXPORT_LOG") ? std::strtoull(test_env("XBOX360_EXPORT_LOG"), nullptr, 0) : ~0ull;
+        const bool export_log = frame.load(std::memory_order_relaxed) >= export_log_from;
         static u32 export_logged = 0;
         const u64 released_before = kept_release_bytes.load(std::memory_order_relaxed);
         const bool waited = unsettled && !jobs_unsettled;
@@ -1817,6 +1836,14 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 done_slots |= 1ull << st.vfetch.slot;
                 std::fprintf(stderr, " %u at %08x (%u words)", st.vfetch.slot, file[0x4800 + 2 * st.vfetch.slot] & ~3u,
                              (file[0x4800 + 2 * st.vfetch.slot + 1] >> 2) & 0xffffff);
+            }
+            std::fprintf(stderr, "; textures");
+            u32 texture_slots = 0;
+            for (const auto &st : loaded[0]->program.steps) {
+                if (st.what != UCODE::step::kind::texture_fetch || (texture_slots >> st.tfetch.slot & 1)) continue;
+                texture_slots |= 1u << st.tfetch.slot;
+                const u32 *k = file.data() + 0x4800 + 6 * st.tfetch.slot;
+                std::fprintf(stderr, " %u at %08x (format %u, %ux%u)", st.tfetch.slot, k[1] & ~0xfffu, k[1] & 0x3f, (k[2] & 0x1fff) + 1, ((k[2] >> 13) & 0x1fff) + 1);
             }
             std::fprintf(stderr, "\n");
         }

@@ -82,7 +82,9 @@ struct memory_copy {
 struct render_command {
     // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
     // (renderer_port::counts_samples); it draws nothing.
-    enum class kind : u8 { draw, resolve, zpd, memory_export } what{};
+    // encode: the kept copies from export_begin on for export_bytes given their put-off conversions with this batch (a
+    // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
+    enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
     std::shared_ptr<const shader> vs, ps;
     // The registers at the command: the context (0x2000-0x23FF), the float constants
     // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
@@ -136,6 +138,8 @@ struct render_command {
     // reads a kept one's from RAM at the capture).
     std::array<u64, 96> vertex_keys{};
     std::array<u32, 96> vertex_bytes{};
+    // The slots the draw's shaders fetch from, a bit each: the renderer looks at no others.
+    std::array<u32, 3> vertex_slots{};
     // Kept buffers the renderer lets go once this command is recorded (texture_index's choice).
     std::vector<u64> drop_buffers;
     // Indices from memory (the initiator's source 0): their copy in `memory` (-1: generated), 32
@@ -341,7 +345,10 @@ struct renderer_port {
     // Single pages of kept copies put into RAM, on the calling thread (any), neither the command processor's lock nor the
     // render worker waited for: those whose newest resolve (`serials`, by page) the GPU has finished. `done` says which;
     // each is the copy's no more (no release puts it into RAM again until a resolve writes it).
-    // Where all that keeps the others is a submission still in flight, `wait_for` is it (else 0), for wait_finished.
+    // What keeps the others, in `wait_for`: 0 nothing that passes (a copy ending inside the page); TAKE_UNRECORDED a newest
+    // resolve the render worker has not recorded yet; TAKE_PUT_OFF its conversion put off until something reads it
+    // (kind::encode asks for it); else the submission still in flight, for wait_finished.
+    static constexpr u64 TAKE_UNRECORDED = ~0ull, TAKE_PUT_OFF = ~0ull - 1;
     void (*take_back)(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for){};
     // Waits for that submission alone, from any thread: false where it had not finished after `most_us`.
     bool (*wait_finished)(void *context, u64 submission, u32 most_us){};

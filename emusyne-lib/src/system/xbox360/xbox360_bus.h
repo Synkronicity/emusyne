@@ -851,7 +851,8 @@ struct core final : jsm_system {
     std::array<u64, RAM_SIZE / 4096 / 64> taken_bits{};
     std::mutex kept_lock;
     // The kept pages of [begin, end) into RAM one at a time, where the GPU has finished them: true where none is left.
-    // Pages the GPU is still making are waited for (their own submission, no lock held).
+    // Pages the GPU is still making are waited for (their own submission, no lock held); a resolve not handed over yet, or
+    // one whose conversion was put off, is first asked for (XENOS::core::hand_kept).
     bool take_back(u32 begin, u32 end);
     bool take_back_now(u32 begin, u32 end, u64 &wait_for);
     // The calling guest thread, stopped in an access that waits for the GPU: where an interrupt is there for it, the
@@ -871,6 +872,9 @@ struct core final : jsm_system {
     std::array<lateness, THREADS> pauses{}; // each guest thread's waits in settle_kept_now
     std::array<std::atomic<u64>, THREADS> pause_from{}; // the host counter at the one it is in, 0 in none
     std::atomic<u64> pages_taken_back{0}, takes_refused{0};
+    // Asked for pages alone and given up, so the whole copies were released: more than 256 pages; a copy ending inside a page
+    // (or a renderer without it); 50 ms over, its resolve not recorded, its conversion not made, or still in flight.
+    std::array<std::atomic<u64>, 5> take_refusals{};
     // Accesses that ran on from the last one's pages, and the pages taken ahead for them (take_ahead); the most accesses
     // that reached kept pages in one frame, and which: a game whose CPU goes through whole surfaces shows here.
     std::atomic<u64> takes_run_on{0}, pages_ahead{0}, traps_frame{0};

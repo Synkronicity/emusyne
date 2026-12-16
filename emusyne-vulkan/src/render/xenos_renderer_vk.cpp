@@ -149,25 +149,26 @@ constexpr u32 COPY_SETS = 4 * MAX_COMMANDS;
 // bits 1-12 then the constant's swizzle over the image's own components (xenos_format_channels's
 // missing components folded in); y that scale; z the LOD bias (dword 4 bits 12-21, signed, 1/32nds).
 // The same rules as xenos_texel_signs, xenos_format_channels and xenos_lod, which keep the rest.
-bool format_in(u32 format, std::initializer_list<u32> list) { return std::find(list.begin(), list.end(), format) != list.end(); }
+// A set of formats (0-63) as a bit each: 32 slots a draw ask which sets theirs is in.
+template <u32... FORMATS>
+constexpr bool format_in(u32 format) { return ((u64{1} << FORMATS) | ...) >> (format & 63) & 1; }
 // Whether xenos_texel_signs only scales what a slot's fetch constant `w` samples (fetch_fast's x bit 0).
 bool fetch_plain(const u32 *w) {
     const u32 format = w[1] & 0x3f;
-    const bool decoded = format_in(format, {24, 25, 26, 7, 54, 16, 17, 55, 56});
+    const bool decoded = format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(format);
     const u32 signs = (w[0] >> 2) & 0xff;
-    const bool integer = w[3] & 1, float_format = format_in(format, {22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38});
+    const bool integer = w[3] & 1, float_format = format_in<22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38>(format);
     return decoded || (signs == 0 && !integer) || float_format;
 }
 void fetch_fast_of(const u32 *fetch, u8 *to) {
     for (u32 slot = 0; slot < 32; ++slot) {
         const u32 *w = fetch + 6 * slot;
         const u32 format = w[1] & 0x3f;
-        const auto in = [format](std::initializer_list<u32> list) { return format_in(format, list); };
         std::array<u32, 4> channel{0, 1, 2, 3};
-        if (format <= 2 || in({8, 9, 22, 23, 24, 27, 30, 33, 36, 58, 59})) channel = {0, 0, 0, 0};
-        else if (in({10, 25, 28, 31, 34, 37, 49, 60})) channel = {0, 1, 1, 1};
-        else if (in({4, 5, 16, 17, 55, 56, 57})) channel = {0, 1, 2, 2};
-        const bool decoded = in({24, 25, 26, 7, 54, 16, 17, 55, 56});
+        if (format <= 2 || format_in<8, 9, 22, 23, 24, 27, 30, 33, 36, 58, 59>(format)) channel = {0, 0, 0, 0};
+        else if (format_in<10, 25, 28, 31, 34, 37, 49, 60>(format)) channel = {0, 1, 1, 1};
+        else if (format_in<4, 5, 16, 17, 55, 56, 57>(format)) channel = {0, 1, 2, 2};
+        const bool decoded = format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(format);
         const i32 adjust = static_cast<i32>(w[3] << 13) >> 26;
         const bool plain = fetch_plain(w);
         const float scale = decoded || !adjust ? 1.0f : std::ldexp(1.0f, adjust);
@@ -4214,7 +4215,7 @@ void xenos_renderer::complete(bool wait) {
 
 void xenos_renderer::take_back(u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 &wait_for) {
     const std::lock_guard held(kept_lock);
-    bool only_flight = true;
+    u32 worst = 0; // what keeps a page, the least passing first: 1 a partial copy, 2 not recorded, 3 an encode put off, 4 in flight
     u64 newest = 0;
     const u64 finished = finished_submission.load(std::memory_order_acquire);
     for (u32 n = 0; n < count; ++n) {
@@ -4234,8 +4235,11 @@ void xenos_renderer::take_back(u8 *ram, const u32 *pages, const u64 *serials, u3
         const u32 why = part || !state || state->serial < serials[n] ? 1 : state->ready == kept_copy::NOT_READY ? 2 : state->ready > finished ? 3 : 0;
         take_counts[why].fetch_add(1, std::memory_order_relaxed);
         if (why == 3) newest = std::max(newest, state->ready);
-        else if (why) only_flight = false;
-        if (why) continue;
+        if (why) {
+            const u32 kind = part ? 1 : why + 1;
+            worst = worst ? std::min(worst, kind) : kind;
+            continue;
+        }
         vmaInvalidateAllocation(vk->allocator, from->bytes.allocation, at - base, 0x1000);
         std::memcpy(ram + at, static_cast<const u8 *>(from->bytes.mapped) + (at - base), 0x1000);
         jsm::g_ram_write_log.note(ram + at, 0x1000);
@@ -4243,7 +4247,7 @@ void xenos_renderer::take_back(u8 *ram, const u32 *pages, const u64 *serials, u3
             if (b < at + 0x1000 && u64{b} + k.size > at) k.pages[(at >> 12) - (b >> 12)].taken = true;
         done[n] = true;
     }
-    wait_for = only_flight ? newest : 0;
+    wait_for = worst == 4 ? newest : worst == 3 ? X::renderer_port::TAKE_PUT_OFF : worst == 2 ? X::renderer_port::TAKE_UNRECORDED : 0;
 }
 
 bool xenos_renderer::wait_finished(u64 number, u32 most_us) const {
@@ -4403,6 +4407,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         u32 at{}, endian{}, extra{}, frame{};
     };
     std::vector<zpd_write> zpd_writes;
+    std::vector<std::pair<u64, u64>> encodes_wanted; // kind::encode's ranges, given theirs at the batch's end
     u32 counted = 0;
     {
         size_t kept = 0;
@@ -4410,6 +4415,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             auto &c = commands[n];
             if (c.what == X::render_command::kind::zpd) {
                 zpd_writes.push_back({kept, c.zpd_at, c.zpd_endian, c.zpd_extra, c.zpd_frame});
+                continue;
+            }
+            if (c.what == X::render_command::kind::encode) {
+                encodes_wanted.emplace_back(c.export_begin, u64{c.export_begin} + c.export_bytes);
                 continue;
             }
             if (c.count) ++counted;
@@ -4624,7 +4633,18 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 const char *v = std::getenv("XBOX360_RANGE_KEYS");
                 return !v || v[0] != '0';
             }();
-            if (m == memories.end() || (range_keys ? range_version(it->second.begin, it->second.end) : m->second.written) != std::get<1>(it->first)) {
+            // (Only the writes since it was last looked at: every batch looks at every decode kept.)
+            bool written = false;
+            if (range_keys) {
+                cached_decode &d = it->second;
+                const u64 made_at = std::get<1>(it->first);
+                const size_t fresh = static_cast<size_t>(std::min<u64>(range_writes_ever - d.looked, range_writes.size()));
+                for (auto w = range_writes.end() - static_cast<std::ptrdiff_t>(fresh); w != range_writes.end() && !written; ++w)
+                    written = w->begin < d.end && w->end > d.begin && w->serial > made_at;
+                written |= range_floor > made_at;
+                d.looked = range_writes_ever;
+            }
+            if (m == memories.end() || (range_keys ? written : m->second.written != std::get<1>(it->first))) {
                 made.images.push_back(it->second.img);
                 decode_cache_bytes -= it->second.bytes;
                 it = decode_cache.erase(it);
@@ -6345,7 +6365,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         // A draw.
         // The kept vertex buffers it brings the bytes of (vertex_keys with a copy): made once, first,
         // whether or not it is drawn (a later command names them without their bytes).
-        for (u32 slot = 0; slot < 96; ++slot) {
+        std::array<u8, 96> streams;
+        u32 stream_count = 0;
+        for (u32 w = 0; w < 3; ++w)
+            for (u32 left = c.vertex_slots[w]; left; left &= left - 1) streams[stream_count++] = static_cast<u8>(32 * w + static_cast<u32>(std::countr_zero(left)));
+        for (u32 s = 0; s < stream_count; ++s) {
+            const u32 slot = streams[s];
             const u64 key = c.vertex_keys[slot];
             const i32 m = c.vertices[slot];
             if (!key || m < 0 || kept_buffers.count(key)) continue;
@@ -6411,7 +6436,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         std::array<u32, 96> vertex_base{};
         u64 one_key = 0;
         bool one_kept = true, any_stream = false;
-        for (u32 slot = 0; slot < 96 && one_kept; ++slot) {
+        for (u32 s = 0; s < stream_count && one_kept; ++s) {
+            const u32 slot = streams[s];
             if (c.vertices[slot] < 0 && !c.vertex_keys[slot]) continue;
             any_stream = true;
             const u64 key = c.vertex_keys[slot];
@@ -6422,8 +6448,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         const auto kept_one = one_kept && any_stream ? kept_buffers.find(one_key) : kept_buffers.end();
         if (kept_one != kept_buffers.end()) {
             vertices = kept_one->second.b;
-            for (u32 slot = 0; slot < 96; ++slot)
-                if (c.vertex_keys[slot]) vertex_base[slot] = 0u - c.vertex_skip[slot];
+            for (u32 s = 0; s < stream_count; ++s)
+                if (const u32 slot = streams[s]; c.vertex_keys[slot]) vertex_base[slot] = 0u - c.vertex_skip[slot];
             ++kept_binds;
         } else if (any_stream) {
             // Each stream's bytes: its copy, or a kept buffer's (which the batch's earlier commands made).
@@ -6434,7 +6460,8 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
             };
             std::vector<std::pair<std::pair<i32, u64>, source>> sources;
             u32 words = 0;
-            for (u32 slot = 0; slot < 96; ++slot) {
+            for (u32 s = 0; s < stream_count; ++s) {
+                const u32 slot = streams[s];
                 const i32 m = c.vertices[slot];
                 const u64 key = c.vertex_keys[slot];
                 if (m < 0 && !key) continue;
@@ -6551,9 +6578,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                     return false;
             return true;
         };
-        for (const auto &[held, set] : texture_sets)
-            if (same(held)) {
-                sets[1] = set;
+        // (The newest first: a draw's textures are most often the last one's.)
+        for (auto it = texture_sets.rbegin(); it != texture_sets.rend(); ++it)
+            if (same(it->first)) {
+                sets[1] = it->second;
                 break;
             }
         if (!sets[1]) {
@@ -6944,9 +6972,12 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         ++times.pass_ends[4];
     }
     writes_before(~size_t{0});
-    // A readback's copy reads its copy's bytes: put-off encodes into it (a kept resolve after it in the batch) first.
+    // A readback's copy reads its copy's bytes: put-off encodes into it (a kept resolve after it in the batch) first. And
+    // those asked for (kind::encode).
     for (auto &[base, m] : memories)
-        if (!m.pending.empty() && std::any_of(readback_copies.begin(), readback_copies.end(), [&](const readback_copy &rc) { return rc.from == m.bytes.handle; }) &&
+        if (!m.pending.empty() &&
+            (std::any_of(readback_copies.begin(), readback_copies.end(), [&](const readback_copy &rc) { return rc.from == m.bytes.handle; }) ||
+             std::any_of(encodes_wanted.begin(), encodes_wanted.end(), [&](const auto &r) { return r.first < u64{base} + m.size && r.second > base; })) &&
             !flush_encodes(cb, slot.pool, made, m, true))
             return fail("xenos renderer: a put-off encode before a readback");
     if (!readback_copies.empty()) {

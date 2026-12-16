@@ -355,21 +355,72 @@ void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *
     if (marked) xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // the interpreter's cached pointers dropped
 }
 
+// What reaches a kept page now (bytes_at): 0 a CPU's read, 1 its write, 2 a device.
+static thread_local int kept_direction = 2;
+
 bool core::take_back(u32 begin, u32 end) {
+    // XBOX360_TAKE_WAIT=0: only a submission in flight waited for (as to 2026-12-16); anything else, the whole copies released.
+    static const bool patient = !test_env("XBOX360_TAKE_WAIT") || test_env("XBOX360_TAKE_WAIT")[0] != '0';
+    using port = XENOS::renderer_port;
+    const u64 began = machine_lock::ticks();
+    bool handed = false, asked = false;
+    // XBOX360_TAKE_LOG=from,to: each that waited in those frames: who, its pages, how long, and what for.
+    static const std::array<u64, 2> log_frames = [] {
+        const char *e = test_env("XBOX360_TAKE_LOG");
+        char *end{};
+        const u64 from = e ? std::strtoull(e, &end, 0) : ~0ull;
+        return std::array<u64, 2>{from, e && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : from};
+    }();
+    struct take_note {
+        core &m;
+        u32 begin, end;
+        u64 began;
+        const bool &handed, &asked;
+        u32 flights{}, rounds{};
+        ~take_note() {
+            if (!rounds || m.frames < log_frames[0] || m.frames > log_frames[1]) return;
+            const PPC::core *c = tls_cpu;
+            std::fprintf(stderr, "[take] frame %llu thread %d %08x-%08x %s: %.2f ms, %u rounds (%u in flight)%s%s\n", static_cast<unsigned long long>(m.frames),
+                         c && c->regs.pir < THREADS ? static_cast<int>(c->regs.pir) : -1, begin, end, kept_direction == 0 ? "read" : kept_direction == 1 ? "write" : "device",
+                         1e3 * static_cast<double>(machine_lock::ticks() - began) / static_cast<double>(emu_rdtsc_hz()), rounds, flights, handed ? ", handed over" : "", asked ? ", conversion asked" : "");
+        }
+    } note{*this, begin, end, began, handed, asked};
     // (A quarter of a millisecond at a time, 50 ms in all, interrupts looked for between.)
-    for (u32 round = 0; round < 200; ++round) {
+    for (;;) {
         u64 wait_for = 0;
         if (take_back_now(begin, end, wait_for)) return true;
         const auto &r = xenos_gpu.cp.renderer;
-        if (!wait_for || !r.wait_finished) return false;
+        const bool coming = wait_for == port::TAKE_UNRECORDED || wait_for == port::TAKE_PUT_OFF;
+        if (!wait_for || !r.wait_finished || (coming && !patient)) {
+            take_refusals[end - begin > 256u << 12 ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (host_clock.counter_hz && machine_lock::ticks() - began > host_clock.counter_hz / 20) {
+            take_refusals[coming ? wait_for == port::TAKE_PUT_OFF ? 3 : 2 : 4].fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        // Its newest resolve in the batch the command processor is still recording: handed over. Its conversion put off: asked
+        // for, with a batch. Each once, then the render worker's turn. (Rise of the Tomb Raider's lighting passes export a few KB
+        // over memory old pictures had covered; released whole, the pictures' joined copies took 37 MB and ~15 ms a time.)
+        if (bool &once = wait_for == port::TAKE_PUT_OFF ? asked : handed; coming && !once) {
+            if (threaded)
+                while (!gpu_mutex.try_lock()) {
+                    give_way();
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+            else gpu_mutex.lock();
+            const std::unique_lock held(gpu_mutex, std::adopt_lock);
+            once = true;
+            ++note.rounds;
+            xenos_gpu.cp.hand_kept(begin, end, wait_for == port::TAKE_PUT_OFF);
+            continue;
+        }
+        ++note.rounds, note.flights += !coming;
         give_way();
-        r.wait_finished(r.context, wait_for, 250);
+        if (coming) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        else r.wait_finished(r.context, wait_for, 250);
     }
-    return false;
 }
-
-// What reaches a kept page now (bytes_at): 0 a CPU's read, 1 its write, 2 a device.
-static thread_local int kept_direction = 2;
 
 void core::note_register_wait(u32 offset, bool write, u64 ticks) {
     const PPC::core *c = tls_cpu;

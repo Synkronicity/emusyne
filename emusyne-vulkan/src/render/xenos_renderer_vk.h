@@ -348,6 +348,7 @@ private:
         VkFormat host{};
         u64 bytes{}, used{};
         u32 begin{}, end{}; // the texture's bytes
+        u64 looked{};       // range_writes_ever when last compared with the writes
     };
     // The GPU copies' writes as the batches' walks meet them (a resolve's destination range, or a whole copy made or
     // joined), newest last, with their write serials: a texture's bytes are as they were while no write since overlaps
@@ -359,7 +360,7 @@ private:
         u64 serial{};
     };
     std::deque<range_write> range_writes;
-    u64 range_floor{};
+    u64 range_floor{}, range_writes_ever{};
     u64 range_version(u32 begin, u32 end) const {
         for (auto it = range_writes.rbegin(); it != range_writes.rend(); ++it)
             if (it->begin < end && it->end > begin) return std::max(it->serial, range_floor);
@@ -367,6 +368,7 @@ private:
     }
     void note_range_write(u32 begin, u32 end, u64 serial) {
         range_writes.push_back({begin, end, serial});
+        ++range_writes_ever;
         if (range_writes.size() > 4096) range_floor = std::max(range_floor, range_writes.front().serial), range_writes.pop_front();
     }
     std::map<std::tuple<u32, u64, u32, u64>, cached_decode> decode_cache;

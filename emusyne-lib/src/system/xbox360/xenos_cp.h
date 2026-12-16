@@ -252,6 +252,9 @@ public:
     // `cause` counts it (kept_release_causes): 0 an access the machine trapped, 1 a draw or resolve
     // reading the bytes, 2 a memory export, 3 the budget, 4 the CP's own write, 5 a memory poll.
     bool release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause = 0);
+    // For a page of a kept copy wanted alone: the resolves recorded so far handed to the renderer; `encode`, with the
+    // conversions put off in the copies there (render_command::kind::encode). Under the GPU's lock.
+    void hand_kept(u32 begin, u32 end, bool encode);
     // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region
     // (hollow); a region with no page kept let go.
     bool tidy_pending(char *why, size_t why_size);

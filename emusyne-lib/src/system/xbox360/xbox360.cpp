@@ -1550,6 +1550,11 @@ void core::free_stop() {
                              "the most accesses in a frame %u (frame %llu)\n",
                      static_cast<unsigned long long>(pages_taken_back.load()), static_cast<unsigned long long>(takes_run_on.load()),
                      static_cast<unsigned long long>(pages_ahead.load()), traps_most.load(), static_cast<unsigned long long>(traps_most_frame.load()));
+        std::fprintf(stderr, "[xbox360] kept pages wanted alone and given up, the whole copies released: %llu of more than 256 pages, %llu a copy ending "
+                             "inside a page, after 50 ms: %llu not recorded, %llu not converted, %llu in flight\n",
+                     static_cast<unsigned long long>(take_refusals[0].load()), static_cast<unsigned long long>(take_refusals[1].load()),
+                     static_cast<unsigned long long>(take_refusals[2].load()), static_cast<unsigned long long>(take_refusals[3].load()),
+                     static_cast<unsigned long long>(take_refusals[4].load()));
     }
     {
         char cp_state[400];

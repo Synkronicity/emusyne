@@ -528,6 +528,7 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         const bool part = ranged && !whole[slot];
         const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
         const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
+        out.vertex_slots[slot / 32] |= 1u << slot % 32;
         out.vertex_skip[slot] = static_cast<u32>(a);
         if (overlaps_pending(address, bytes)) {
             out.needs_settle = true;
