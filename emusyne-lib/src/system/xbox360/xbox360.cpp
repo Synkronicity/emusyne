@@ -3610,8 +3610,16 @@ void core::core_loop(u32 w, u64 end) {
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
         for (const u32 t : {a, b}) {
-            // The other thread runnable at its last turn: this one's chunk ends at the slice.
-            core_slice_end[w] = core_runnable[t ^ 1] ? host_clock.counter() + core_slice_ticks : 0;
+            // This thread's bell taken before it looks at what rang it: one after that is for its next turn.
+            free_bells[t].rung.exchange(0, std::memory_order_seq_cst);
+            // The other thread runnable at its last turn, or rung since (an interrupt for it, or it was resumed): this one's
+            // chunk ends at the slice. Rung while this host thread slept, it is only woken, not kicked (free_wake): this
+            // thread, with work of its own by then, had run first and with no end to its chunk but its own timers, the
+            // other's interrupt waiting 50 ms and more, or, where this one spun for the other, up to its decrementer's
+            // 43 s (2026-12-16: a game started after another, its boot standing 40 s at a time).
+            core_slice_end[w] = core_runnable[t ^ 1] || free_bells[t ^ 1].rung.load(std::memory_order_seq_cst)
+                                    ? host_clock.counter() + core_slice_ticks
+                                    : 0;
             tls_cpu = &threads[t];
             core_runnable[t] = free_turn(threads[t]);
             ran = ran || core_runnable[t];
@@ -3661,8 +3669,9 @@ void core::core_wait(u32 w, u64 until) {
     late_slept[a].store(host_clock.counter(), std::memory_order_relaxed);
     late_slept[b].store(host_clock.counter(), std::memory_order_relaxed);
     while (!done()) g_cpu_workers.sleep(g_cpu_workers.host);
-    ba.sleeping.store(0, std::memory_order_relaxed);
-    bb.sleeping.store(0, std::memory_order_relaxed);
+    // Before either's bell is looked at again (core_loop): a ringer that still saw them asleep only wakes.
+    ba.sleeping.store(0, std::memory_order_seq_cst);
+    bb.sleeping.store(0, std::memory_order_seq_cst);
 }
 
 void core::core_arm(u32 w, bool fired) {
