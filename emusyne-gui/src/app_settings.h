@@ -45,7 +45,7 @@ inline constexpr lightgun_button lightgun_buttons[] = {
 inline constexpr const char *lightgun_border_names[] = {"Off", "Thin", "Medium", "Thick"};
 inline constexpr float lightgun_border_shares[] = {0.0f, 0.02f, 0.04f, 0.06f};
 
-// The values decoded from the ini's text (settings_table.h), and which of them it has. The thread that owns the
+// The values decoded from the ini's text (settings_table.h), and which of them it has a value for. The thread that owns the
 // settings writes them; any thread reads them.
 struct setting_values {
     std::array<std::atomic<u32>, setting_count> bits;
@@ -76,7 +76,7 @@ public:
     {
         return setting_from_bits<setting_type<id>>(m_values.bits[static_cast<size_t>(id)].load(std::memory_order_relaxed));
     }
-    // Whether the ini has it, or its row's value stands.
+    // Whether the ini has a value for it; its row's stands where it has none.
     [[nodiscard]] bool is_set(setting id) const { return m_values.kept[static_cast<size_t>(id)].load(std::memory_order_relaxed); }
     // Sets and saves it. The value the ini has already writes nothing; one over a transient value is the ini's from then on.
     template <setting id>
@@ -568,7 +568,7 @@ private:
     // A section in place (getters read it there; a reference stays good until the ini gains a section).
     const mINI::INIMap<std::string> &ini_section(const std::string &name) const;
     // The values, decoded from m_ini after each change of it: as it loads, as it is saved (each persistent setter
-    // saves), and as a transient or a launch's value goes in or out.
+    // saves), and as a transient or a launch's value goes in or out. A setter that does neither decodes them itself.
     setting_values m_values;
     void decode_values();
     void set_bits(setting id, u32 bits);
