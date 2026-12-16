@@ -17,6 +17,8 @@
 #include "helpers/hardware_session.h"
 #include "emusyne_build_config.h"
 #include "mini/ini.h"
+#include "hotkey_table.h"
+#include "key_combination.h"
 #include "keybinding.h"
 #include "settings_table.h"
 
@@ -30,22 +32,22 @@ struct RecentMachineEntry {
     std::string path;
 };
 
-// A light gun's body buttons ([hotkeys] keys) and the mouse button each takes while unbound (ImGui's numbering:
+// A light gun's body buttons (hotkeys) and the mouse button each takes while unbound (ImGui's numbering:
 // 0 left, 1 right, 2 middle; -1 none). Right is Reload: IR guns (AimTrak, Wiimote) send a right click for a shot
 // off the screen.
-struct lightgun_button { const char *key, *label; int default_mouse; const char *default_name; };
+struct lightgun_button { hotkey id; const char *label; int default_mouse; const char *default_name; };
 inline constexpr lightgun_button lightgun_buttons[] = {
-    {"lg_trigger", "Trigger (A)", 0, "the left mouse button"},
-    {"lg_start", "Start", 2, "the middle mouse button"},
-    {"lg_b", "B", -1, "none"},
-    {"lg_reload", "Reload (off-screen shot)", 1, "the right mouse button"},
+    {hotkey::lg_trigger, "Trigger (A)", 0, "the left mouse button"},
+    {hotkey::lg_start, "Start", 2, "the middle mouse button"},
+    {hotkey::lg_b, "B", -1, "none"},
+    {hotkey::lg_reload, "Reload (off-screen shot)", 1, "the right mouse button"},
 };
 // The white frame around the game's picture while a light gun is connected ([settings] lightgun_border): its
 // thickness as a share of the picture's height, Off first.
 inline constexpr const char *lightgun_border_names[] = {"Off", "Thin", "Medium", "Thick"};
 inline constexpr float lightgun_border_shares[] = {0.0f, 0.02f, 0.04f, 0.06f};
 
-// The values decoded from the ini's text (settings_table.h), and which of them it has. The thread that owns the
+// The values decoded from the ini's text (settings_table.h), and which of them it has a value for. The thread that owns the
 // settings writes them; any thread reads them.
 struct setting_values {
     std::array<std::atomic<u32>, setting_count> bits;
@@ -76,7 +78,7 @@ public:
     {
         return setting_from_bits<setting_type<id>>(m_values.bits[static_cast<size_t>(id)].load(std::memory_order_relaxed));
     }
-    // Whether the ini has it, or its row's value stands.
+    // Whether the ini has a value for it; its row's stands where it has none.
     [[nodiscard]] bool is_set(setting id) const { return m_values.kept[static_cast<size_t>(id)].load(std::memory_order_relaxed); }
     // Sets and saves it. The value the ini has already writes nothing; one over a transient value is the ini's from then on.
     template <setting id>
@@ -345,13 +347,19 @@ public:
     void set_steel_battalion_panel_rect(int port, const f32 rect[4]);
 
     // Hotkey bindings
-    Binding get_hotkey(const char* action) const;
-    void    set_hotkey(const char* action, const Binding& b);
-    void    clear_hotkey(const char* action); // back to default_hotkey
-    // An action's hotkey until one is chosen: none for an action without one.
-    static Binding default_hotkey(const char* action);
+    // A hotkey's inputs, on the thread that owns the settings. They stay good until the settings change.
+    [[nodiscard]] const key_combination &get(hotkey id) const
+    {
+        check_thread("hotkeys");
+        return m_hotkeys[static_cast<size_t>(id)].inputs;
+    }
+    // Sets and saves them. The inputs the ini has already write nothing.
+    void set(hotkey id, const key_combination &inputs);
+    void reset(hotkey id) { set(id, default_hotkey(id)); }
+    // The input it has until one is chosen, its row's.
+    static Binding default_hotkey(hotkey id);
     // A light gun button's binding: the user's, or its default mouse button while none is saved (lightgun_buttons).
-    Binding get_lightgun_binding(const char *action) const;
+    key_combination get_lightgun_binding(hotkey id) const;
     // The light gun's white border, an index into lightgun_border_names.
     int get_lightgun_border() const;
     void set_lightgun_border(int border);
@@ -576,8 +584,14 @@ private:
     // A section in place (getters read it there; a reference stays good until the ini gains a section).
     const mINI::INIMap<std::string> &ini_section(const std::string &name) const;
     // The values, decoded from m_ini after each change of it: as it loads, as it is saved (each persistent setter
-    // saves), and as a transient or a launch's value goes in or out.
+    // saves), and as a transient or a launch's value goes in or out. A setter that does neither decodes them itself.
     setting_values m_values;
+    // The hotkeys' inputs, with the text each came from: decoded as the values are, where the text is another.
+    struct kept_hotkey {
+        std::string text;
+        key_combination inputs;
+    };
+    std::array<kept_hotkey, hotkey_count> m_hotkeys;
     void decode_values();
     void set_bits(setting id, u32 bits);
 #if EMUSYNE_TEST_ENV
@@ -585,7 +599,11 @@ private:
 #endif
     // Test builds: the text, and with it every getter by name and every setter, is the loading thread's alone. Another
     // thread at it is reported, once for a section; it wants get<setting::x>().
+#if EMUSYNE_TEST_ENV
     void check_thread(const std::string &section) const;
+#else
+    void check_thread(std::string_view) const {}
+#endif
     // What a transient setter replaced, by section and key (nullopt: nothing was set): save() writes
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.

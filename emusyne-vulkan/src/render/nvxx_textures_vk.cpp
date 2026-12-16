@@ -762,7 +762,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             (NVxx::depth_texture_floating(color) ? 64u : 0u) |
             (depth_bits && ((stage.filter >> 24) & 15) != 1 ? 128u : 0u) | // a shadow map's MAG filter is not nearest
             (layout.volume ? 16u | (stage.format >> 28) << 16 : 0u) | // a volume's log2 depth
-            (nearest_reads(stage) ? stage_nearest : 0u),
+            (nearest_reads(stage) ? stage_nearest | (render_sixths != scale_one ? stage_finer : 0u) : 0u),
         color};
     // find_unread_textures foresees which stages come to memory below; the two choose alike.
     if (samples_white(stage, layout)) return &white_texture;

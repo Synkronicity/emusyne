@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
+#include "helpers/test_env.h"
 #include "render/vk_context.h"
 #include "render/vk_external_memory.h"
 #include "vma/vk_mem_alloc.h"
@@ -364,6 +366,65 @@ NVxx_renderer::display_image NVxx_renderer::display_info(u32 slot) const {
     return {d.width, d.height, d.frame_width, d.frame_height, d.sixths, d.generation, d.texture, d.memory_fd, d.shared_size,
             d.shared_type, ctx->device_uuid, static_cast<const u32 *>(d.pixels.map),
             d.right_shown ? static_cast<const u32 *>(d.right_pixels.map) : nullptr};
+}
+
+bool NVxx_renderer::read_display(u32 slot, display_read &read, std::function<void()> copied) {
+    if (!initialized || slot >= display_slots || !displays[slot].image) return false;
+    static const bool fails = test_env("EMUSYNE_TEST_NO_DISPLAY_READ") != nullptr; // test builds: as out of memory
+    if (fails) return false;
+    display_slot &d = displays[slot];
+    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    create.size = static_cast<VkDeviceSize>(d.width) * d.height * 4;
+    create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo allocate{};
+    allocate.usage = VMA_MEMORY_USAGE_AUTO;
+    allocate.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator, &create, &allocate, &buffer, &allocation, &info) != VK_SUCCESS) return false;
+    read = {static_cast<const u32 *>(info.pMappedData), d.width, d.height, buffer, allocation};
+    VkCommandBuffer command = begin_command();
+    // A shared slot was released to the window's device as a copy's source (compose_display): taken back as that, and
+    // released again alike, as the window's own copy does.
+    const bool shared = d.memory_fd >= 0;
+    const VkImageLayout shown = shared ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : d.layout;
+    VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    image.oldLayout = shown;
+    image.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    image.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    image.srcQueueFamilyIndex = shared ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED;
+    image.dstQueueFamilyIndex = shared ? ctx->queue_family : VK_QUEUE_FAMILY_IGNORED;
+    image.image = d.image;
+    image.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &image);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {d.width, d.height, 1};
+    vkCmdCopyImageToBuffer(command, d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+    std::swap(image.oldLayout, image.newLayout);
+    std::swap(image.srcQueueFamilyIndex, image.dstQueueFamilyIndex);
+    image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    image.dstAccessMask = shared ? 0 : VK_ACCESS_SHADER_READ_BIT;
+    VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    host.buffer = buffer;
+    host.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 0, nullptr, 1, &host, 1, &image);
+    submit(command, VK_NULL_HANDLE, [this, allocation, copied = std::move(copied)] {
+        vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+        copied();
+    });
+    return true;
+}
+
+void NVxx_renderer::drop_display_read(display_read &read) {
+    if (read.buffer) vmaDestroyBuffer(allocator, static_cast<VkBuffer>(read.buffer), static_cast<VmaAllocation>(read.allocation));
+    read = {};
 }
 
 bool NVxx_renderer::compose_display(const NVxx::display_frame &frame, u32 slot, bool share,

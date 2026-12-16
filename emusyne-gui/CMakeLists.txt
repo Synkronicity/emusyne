@@ -70,6 +70,8 @@ target_sources(
         src/bug_report.h
         src/benchmark_bundle.cpp
         src/benchmark.h
+        src/key_combination.cpp
+        src/hotkey_input.cpp
         src/keybinding.cpp
         src/keybinding.h
         src/keymap_translate.cpp
@@ -246,6 +248,18 @@ if(WIN32)
     # and narrow file names carry every letter, as the file dialogs' answers do.
     file(WRITE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc "1 ICON \"${EMUSYNE_ICON_DIR}/emusyne.ico\"\n1 24 \"${CMAKE_CURRENT_SOURCE_DIR}/res/windows/emusyne.manifest\"\n")
     target_sources(emusyne-gui PRIVATE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc)
+    # The name and version in the file's Properties, and the name Task Manager shows. Windows keeps a version as four
+    # numbers (0.1.12 is 0,1,12,0); the text beside them is the version as written.
+    string(REGEX MATCHALL "[0-9]+" _version_numbers "${EMUSYNE_PRODUCT_VERSION}")
+    list(APPEND _version_numbers 0 0 0 0)
+    list(SUBLIST _version_numbers 0 4 _version_numbers)
+    list(JOIN _version_numbers "," EMUSYNE_VERSION_NUMBERS)
+    get_target_property(EMUSYNE_GUI_EXE_NAME emusyne-gui OUTPUT_NAME)
+    if(NOT EMUSYNE_GUI_EXE_NAME)
+        set(EMUSYNE_GUI_EXE_NAME emusyne-gui)
+    endif()
+    configure_file(res/windows/version.rc.in ${EMUSYNE_GENERATED_DIR}/emusyne_version.rc @ONLY)
+    target_sources(emusyne-gui PRIVATE ${EMUSYNE_GENERATED_DIR}/emusyne_version.rc)
 elseif(NOT ANDROID)
     if(APPLE)
         set(_window_icon ${EMUSYNE_ICON_DIR}/window-macos.png)

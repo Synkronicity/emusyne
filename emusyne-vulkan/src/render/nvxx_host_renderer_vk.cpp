@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <optional>
 #include <ranges>
 #include <tuple>
@@ -1669,6 +1670,24 @@ void NVxx_host_renderer::mark_shown(u32 slot, u64 sequence) {
 void NVxx_host_renderer::release_display(u32 slot) {
     std::lock_guard guard(display_lock);
     if (slot < displays.size() && displays[slot].held) --displays[slot].held;
+}
+
+bool NVxx_host_renderer::read_display(u32 slot, const std::function<void(const u32 *pixels)> &use) {
+    if (!worker.running()) return false;
+    NVxx_renderer::display_read read;
+    const auto copied = std::make_shared<std::promise<bool>>();
+    worker.run([&read, slot, copied](NVxx_renderer &renderer) {
+        if (!renderer.read_display(slot, read, [copied] { copied->set_value(true); })) copied->set_value(false);
+    });
+    const bool got = copied->get_future().get() && read.pixels;
+    if (got) use(read.pixels);
+    const auto dropped = std::make_shared<std::promise<void>>();
+    worker.run([&read, dropped](NVxx_renderer &renderer) {
+        renderer.drop_display_read(read);
+        dropped->set_value();
+    });
+    dropped->get_future().wait();
+    return got;
 }
 
 bool NVxx_host_renderer::take_display(u32 *out, u32 out_stride, u32 width, u32 height, u64 sequence) {

@@ -2,6 +2,8 @@
 
 Emusyne is a rename of JSMooCh.
 
+If you're just here for Xbox, go check out [README-XBOX.MD](docs/README-XBOX.txt)!
+
 ## What you're probably here for
 If you're just here for an emulator to play on, check out Releases (coming soon). This file details some history and general compatibility and statuses.
 

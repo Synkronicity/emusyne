@@ -26,6 +26,7 @@
 #include "system/pc/pc_diagnostics.h"
 #include "xbox_auto_scale.h"
 #include "app_settings.h"
+#include "hotkey_input.h"
 #include "benchmark.h"
 #include "bios_service.h"
 #include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
@@ -88,6 +89,13 @@ void set_xbox_scaling_setting(AppSettings &settings, int value);
 // A game's frame limit, kept per game: 0 the display's (xbox_display_frame_limit), 1 60 a second, 2 30, 3 none.
 int xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id);
 void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id, int value);
+// That setting's value as the menus name it, by the machine's frame rate: "60 fps" is "50 fps" in a 50 Hz mode.
+std::string xbox_frame_limit_name(int value, double machine_fps);
+// The shape a game's picture is shown in, kept per game: 0 Automatic, 1 always 4:3, 2 always 16:9
+// (XBOX::core::picture_shapes).
+int xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id);
+void set_xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id, int value);
+const char *xbox_picture_shape_name(int value);
 // The vblanks a frame the display's own limit holds a machine of that frame rate to: 0 unless the display takes
 // a frame every two to four vblanks (Gamescope's frame limit at 30 over a 60 Hz machine; only Gamescope says).
 int xbox_display_frame_limit(double machine_fps);
@@ -364,6 +372,9 @@ struct imgui_emusyne_app {
     // A menu, popup or notice is open over a game that keeps running online: the machine sees the host's
     // input released (update_input), so the presses that work the menu do not reach the game.
     bool menu_over_running_game{};
+    hotkey_input hotkey_state; // this frame's hotkeys
+    // The Exit hotkey: powers the game off, its saves written, and ends the app. False where it was not pressed.
+    bool exit_by_hotkey(const ImGuiIO &io);
     // The Xbox on a dynamic clock: the window presents at the machine's refresh rate by the wall clock (frame n at
     // the epoch plus n frames), the newest image or the last again, never waiting for the machine's frame.
     u64 vblank_present_epoch_ns{}, vblank_present_n{};
@@ -450,11 +461,10 @@ struct imgui_emusyne_app {
     void open_perf_log_folder() const;
     // The Vulkan device as the performance log and a bug report name it; empty before there is one.
     [[nodiscard]] std::string gpu_description() const;
-    // File > Save Bug Report... (and the console's Save bug report): one report written at a time.
+    // File > Make a Bug Report... (and the console's Make a bug report): one at a time.
     bug_report bug_reports;
     bool show_bug_report{};
-    bool bug_report_with_capture{};
-    bug_report::capture bug_report_capture;  // the window's, found as it opens
+    bool bug_report_with_capture{true};
     void render_bug_report_window();
     struct pc_glide_renderer *pc_renderer{};
     // Second renderer instance backing the Render Inspector's debug view (triangle filter /
@@ -486,6 +496,12 @@ struct imgui_emusyne_app {
     struct xenos_host_renderer *x360_host_renderer{};
     void *x360_host_renderer_core{};
     void retire_x360_host_renderer();
+    // A screenshot of a picture rendered above 1x, written on its own thread, which is joined before the renderer goes.
+    // Each joins the one before it.
+    std::thread screenshot_writer;
+    std::atomic<u32> screenshots_writing{};
+    bool start_scaled_screenshot(u32 width, u32 height);
+    void finish_screenshot();
     // The Xbox's Render Inspector (xbox_render_inspector.cpp): the frames the host renderer keeps while
     // it is open, drawn again with chosen commands on a renderer of its own, its buffers and textures,
     // and the selected draw's programs.
@@ -495,8 +511,11 @@ struct imgui_emusyne_app {
     struct xbox_capture_state {
         u32 wanted{};
         double asked_at{};
+        std::optional<u64> flips_before; // the game's, as a bug report's began
         std::string message;
         u64 finished_count{};
+        // The last .nvxf the hotkeys or the inspector saved in this run, and the one a bug report took.
+        std::filesystem::path by_hand, for_report;
     } xbox_capture;
     void take_xbox_capture(bool window_open);
     void render_xbox_inspector();

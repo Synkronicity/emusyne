@@ -566,7 +566,9 @@ void core::update_display_aspect() {
     // The HD modes (720p, 1080i: 1280 columns and more) are 16:9 whatever the setting; at 480 lines
     // it is EEPROM 94h bit 16, the dashboard's Widescreen.
     // A patch that makes the game draw 16:9 does so whatever the EEPROM says.
-    const bool widescreen = display.pixelometry.cols.visible >= 1280 || patch_widescreen.load(std::memory_order_relaxed) ||
+    const picture_shapes shape = picture_shape.load(std::memory_order_relaxed);
+    const bool widescreen = shape != picture_shapes::automatic ? shape == picture_shapes::wide :
+        display.pixelometry.cols.visible >= 1280 || patch_widescreen.load(std::memory_order_relaxed) ||
         (smbus.eeprom.loaded && (smbus.eeprom.bytes[0x96] & 1) && disc_widescreen.load(std::memory_order_relaxed));
     const u32 width = widescreen ? 16 : 4;
     if (display.geometry.physical_aspect_ratio.width == width) return;

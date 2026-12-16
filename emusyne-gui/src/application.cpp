@@ -1596,6 +1596,34 @@ int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, 
     const int choice = xbox_frame_limit_setting(settings, game_id);
     return choice == 0 ? xbox_display_frame_limit(machine_fps) : choice == 3 ? 0 : choice;
 }
+std::string xbox_frame_limit_name(int value, double machine_fps)
+{
+    if (machine_fps <= 0.0) machine_fps = 60.0;
+    const auto rate = [&](int vblanks) { return std::to_string(int(machine_fps / vblanks + 0.5)) + " fps"; };
+    if (value >= 3) return "Off";
+    if (value > 0) return rate(value);
+    const int vblanks = xbox_display_frame_limit(machine_fps);
+    return vblanks ? "Display (" + rate(vblanks) + ")" : "Display";
+}
+
+int xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!core_key || game_id.empty()) return 0;
+    return std::clamp(settings.get_game_video_option(core_key, game_id.c_str(), "picture_shape"), 0, 2);
+}
+void set_xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id, int value)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!core_key || game_id.empty()) return;
+    if (value <= 0) settings.clear_game_video_option(core_key, game_id.c_str(), "picture_shape");
+    else settings.set_game_video_option(core_key, game_id.c_str(), "picture_shape", std::min(value, 2));
+}
+const char *xbox_picture_shape_name(int value)
+{
+    static constexpr const char *names[]{"Automatic", "4:3", "16:9"};
+    return names[std::clamp(value, 0, 2)];
+}
 
 // The game image's size as the window last drew it, in the display's own pixels for each of the
 // frame's (the Play window, or the fullscreen view): the Xbox's render scale follows it.
@@ -2337,48 +2365,33 @@ void imgui_emusyne_app::render_bug_report_window()
     if (!show_bug_report) return;
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (!ImGui::Begin("Save Bug Report", &show_bug_report, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::Begin("Make a Bug Report", &show_bug_report, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::End();
         return;
-    }
-    if (ImGui::IsWindowAppearing()) {
-        bug_report_capture = bug_report::newest_capture(*this);
-        bug_report_with_capture = false;
     }
     ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34.0f);
     ImGui::TextUnformatted("One zip to add to a bug report: this session's log and the one before, the performance "
                            "log, the settings and the game's newest screenshot. Your home folder and user name are "
                            "taken out of the text files in it.");
     if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX) {
-        if (bug_report_capture.bytes) {
-            char label[96];
-            std::snprintf(label, sizeof label, "Include the newest Render Inspector capture (%.1f MB)",
-                          static_cast<double>(bug_report_capture.bytes) / 1048576.0);
-            ImGui::Checkbox(label, &bug_report_with_capture);
-            if (ImGui::IsItemHovered()) {
-                const std::u8string name = bug_report_capture.nvxf.filename().u8string();
-                ImGui::SetTooltip("%s, saved with the inspector's Save frame", reinterpret_cast<const char *>(name.c_str()));
-            }
-        } else {
-            ImGui::TextDisabled("No Render Inspector capture of this game to include.");
-        }
+        ImGui::Checkbox("Include a Render Inspector capture", &bug_report_with_capture);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The game's next frame, as the renderer drew it, and the last one you captured of this\n"
+                              "game yourself since Emusyne started. A paused game runs on for a moment for it.");
     }
-    const bool writing = bug_reports.writing();
-    ImGui::BeginDisabled(writing);
-    if (ImGui::Button(writing ? "Saving...###save" : "Save###save"))
-        bug_reports.start(*this, bug_report_with_capture && bug_report_capture.bytes, true);
+    const bool busy = bug_reports.busy();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button(busy ? "Saving...###save" : "Save###save")) bug_reports.make(*this, bug_report_with_capture, true);
     ImGui::EndDisabled();
-    if (!writing && !bug_reports.result().empty()) {
+    if (!busy && !bug_reports.result().empty()) {
         if (bug_reports.failed()) {
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "Not saved:");
             ImGui::TextUnformatted(bug_reports.result().c_str());
         } else {
             ImGui::TextUnformatted("Saved:");
             ImGui::TextUnformatted(bug_reports.result().c_str());
-            if (ImGui::Button("Open Folder")) {
-                const std::u8string folder = (std::filesystem::path(settings.ini_folder_path()) / "bug-reports").u8string();
-                SDL_OpenURL(("file://" + std::string(folder.begin(), folder.end())).c_str());
-            }
+            ImGui::TextUnformatted(bug_reports.advice().c_str());
+            if (ImGui::Button("Open Folder")) bug_report::open_folder(*this);
         }
     }
     ImGui::PopTextWrapPos();
@@ -2388,7 +2401,7 @@ void imgui_emusyne_app::render_bug_report_window()
 void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
 {
     perf_log_game &game = g_perf_game;
-    const bool wanted = settings.get_setting_int("perf_log", 1) != 0 && !benchmark_mode && !startup_benchmark_zip[0] &&
+    const bool wanted = settings.get<setting::perf_log>() != 0 && !benchmark_mode && !startup_benchmark_zip[0] &&
                         !startup_replay_path[0] && !startup_record_path[0];
     if (!wanted) {
         if (game.machine) g_perf_log.end_game("the performance log was turned off");
@@ -2930,6 +2943,9 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         frame_limit = u32(std::max(0, xbox_frame_limit_vblanks(settings, xbox_game_id(fsys),
                                                                fsys->output.display ? fsys->output.display->fps : 0.0)));
         static_cast<XBOX::core *>(fsys->sys)->frame_limit.store(i32(frame_limit), std::memory_order_relaxed);
+        static_cast<XBOX::core *>(fsys->sys)->picture_shape.store(
+            static_cast<XBOX::core::picture_shapes>(xbox_picture_shape_setting(settings, xbox_game_id(fsys))),
+            std::memory_order_relaxed);
     }
 #else
     const u32 frame_limit = 0;
@@ -5745,8 +5761,79 @@ void imgui_emusyne_app::wait_gpu_idle()
 #endif
 }
 
+void imgui_emusyne_app::finish_screenshot()
+{
+    if (screenshot_writer.joinable()) screenshot_writer.join();
+}
+
+// The screenshot of a picture rendered above 1x, at the size it was rendered (width and height are the console's). This
+// thread only holds the picture and names the file: the copy from the GPU, the shape and the PNG are a thread's of
+// their own, as a large one takes seconds. False, with nothing begun, for a picture at 1x.
+bool imgui_emusyne_app::start_scaled_screenshot([[maybe_unused]] u32 width, [[maybe_unused]] u32 height)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    host_shown_display shown;
+    if (!width || !height || xbox_host_renderer->show_right_eye || !xbox_host_renderer->acquire_display(shown)) return false;
+    full_system::screenshot_file file;
+    const bool scaled = shown.sixths != host_shown_display::sixths_one;
+    const bool room = screenshots_writing.load() < 3; // each holds its whole picture in memory
+    if (!scaled || !room || !fsys->place_screenshot(file)) {
+        xbox_host_renderer->release_display(shown.slot);
+        if (!scaled || room) return false;
+        snprintf(fsys->status_msg, sizeof(fsys->status_msg), "Still saving the last screenshots");
+        fsys->status_msg_time = ImGui::GetTime();
+        return true;
+    }
+    ++screenshots_writing;
+    screenshot_writer = std::thread([this, owner = fsys, renderer = xbox_host_renderer, shown, file, width, height,
+                                     before = std::move(screenshot_writer)]() mutable {
+        // The console's whole output: black where the picture does not reach.
+        const u32 wide = NVxx_renderer::scaled(width, shown.sixths), high = NVxx_renderer::scaled(height, shown.sixths);
+        std::vector<u32> pixels;
+        bool read = false, ok = false;
+        try {
+            pixels.assign(size_t(wide) * high, 0xff000000u);
+            read = renderer->read_display(shown.slot, [&](const u32 *from) {
+                const u32 columns = std::min(wide, shown.width), rows = std::min(high, shown.height);
+                for (u32 y = 0; y < rows; ++y)
+                    for (u32 x = 0; x < columns; ++x)
+                        pixels[size_t(y) * wide + x] = NVxx::scanout_rgba(from[size_t(y) * shown.width + x]);
+            });
+        } catch (const std::bad_alloc &) {
+        }
+        renderer->release_display(shown.slot);
+        if (before.joinable()) before.join();
+        try {
+            ok = read && full_system::write_screenshot(file, double(shown.sixths) / host_shown_display::sixths_one,
+                                                       pixels.data(), wide, high);
+        } catch (const std::bad_alloc &) {
+        }
+        if (!ok) {
+            std::fprintf(stderr, "[screenshot] the picture could not be %s at %ux%u: saved at 1x\n", read ? "written" : "read",
+                         wide, high);
+            pixels.resize(size_t(width) * height);
+            ok = renderer->take_display(pixels.data(), width, width, height);
+            for (u32 &pixel : pixels) pixel = NVxx::scanout_rgba(pixel);
+            ok = full_system::write_screenshot(file, 1.0, ok ? pixels.data() : nullptr, width, height);
+        }
+        --screenshots_writing;
+        struct written { imgui_emusyne_app *app; full_system *owner; std::string path; bool ok; };
+        auto *said = new written{this, owner, file.path, ok};
+        if (!SDL_RunOnMainThread([](void *opaque) {
+                const std::unique_ptr<written> w(static_cast<written *>(opaque));
+                if (w->app->fsys == w->owner) w->owner->screenshot_written(w->path, w->ok);
+            }, said, false))
+            delete said;
+    });
+    return true;
+#else
+    return false;
+#endif
+}
+
 void imgui_emusyne_app::retire_xbox_host_renderer()
 {
+    finish_screenshot(); // it reads from the renderer
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
     wait_gpu_idle();
     destroy_host_display_imports();
@@ -6480,7 +6567,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 ? &captured_mouse_poll_until : nullptr;
             mpio.mouse.poll_ctx = nullptr;
         }
-        g_cap_mouse_sens = settings.get_setting_int("capture_mouse_sens_pct", 100) / 100.0f;
+        g_cap_mouse_sens = settings.get<setting::capture_mouse_sens_pct>() / 100.0f;
     }
 
     {
@@ -6565,7 +6652,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         // while the machine runs: it is renewed every frame for a moment, so a pause or a stop ends it.
         if (padix >= 0) {
             // On a Steam Deck's own controller, as two simulated motors unless the setting says not ("deck_rumble").
-            gp::set_deck_rumble(settings.get_setting_int("deck_rumble", 1) == 1);
+            gp::set_deck_rumble(settings.get<setting::deck_rumble>() == 1);
             static u64 last_rumble_seq[5] = {};
             static bool rumble_held[5] = {};
             const auto &rumble = ctr->rumble;
@@ -6638,7 +6725,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             }
         }
         for (HID_digital_button &button : ctr->digital_buttons) button.resolve_input();
-        if (!settings.get_setting_bool("impossible_dpad_inputs", false)) {
+        if (!settings.get<setting::impossible_dpad_inputs>()) {
             if (dpad_up && dpad_down && dpad_up->state && dpad_down->state)
                 dpad_up->state = dpad_down->state = 0;
             if (dpad_left && dpad_right && dpad_left->state && dpad_right->state)
@@ -7059,10 +7146,10 @@ static bool mouse_over_virtual_input()
 }
 
 // mouse_ok false (a finger, or the mouse over an on-screen controller): mouse-button bindings stand down.
-static bool lg_button_held(AppSettings &s, const char *action, bool mouse_ok)
+static bool lg_button_held(AppSettings &s, hotkey id, bool mouse_ok)
 {
-    const Binding b = s.get_lightgun_binding(action);
-    return !b.is_none() && !(!mouse_ok && b.source == BindingSource::MouseButton) && b.is_held();
+    const key_combination b = s.get_lightgun_binding(id);
+    return !(!mouse_ok && b.has(BindingSource::MouseButton)) && b.is_held();
 }
 
 // The pointer over the game's picture feeds the touch screen, the light gun and the mouse. Called just after the
@@ -7114,12 +7201,12 @@ static void update_display_pointer_devices(full_system *fsys, AppSettings &setti
         const auto &pad = fsys->gun_virtual[gun_port - 1];
         // A Reload from a key or pad is the same shot off the screen as the mouse's.
         const gun_bound_state &bound = g_gun_bound[gun_port - 1];
-        const bool reload = live && (lg_button_held(settings, "lg_reload", mouse_ok) || pad.reload || bound.reload);
+        const bool reload = live && (lg_button_held(settings, hotkey::lg_reload, mouse_ok) || pad.reload || bound.reload);
         const bool trigger =
-            (live && (lg_button_held(settings, "lg_trigger", mouse_ok) || pad.trigger || bound.trigger)) || reload ||
+            (live && (lg_button_held(settings, hotkey::lg_trigger, mouse_ok) || pad.trigger || bound.trigger)) || reload ||
             finger;
-        const bool start = live && (lg_button_held(settings, "lg_start", mouse_ok) || pad.start || bound.start);
-        const bool b = live && (lg_button_held(settings, "lg_b", mouse_ok) || pad.b || bound.b);
+        const bool start = live && (lg_button_held(settings, hotkey::lg_start, mouse_ok) || pad.start || bound.start);
+        const bool b = live && (lg_button_held(settings, hotkey::lg_b, mouse_ok) || pad.b || bound.b);
         gun_hovered = hovered && pointer.inside;
         const i32 x = gun_hovered && !reload ? pointer.x : -1;
         const i32 y = gun_hovered && !reload ? pointer.y : -1;
@@ -7611,6 +7698,21 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                       "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
                                       "Either goes a step lower while the GPU cannot keep up (on Linux it follows the window's size only).\n"
                                       "1x-8x: fixed, however the GPU copes.");
+                if (!game_id.empty()) {
+                    ImGui::SameLine();
+                    const int shape = xbox_picture_shape_setting(settings, game_id);
+                    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Automatic").x + ImGui::GetFrameHeight() * 1.5f);
+                    if (ImGui::BeginCombo("Picture shape (this game)", xbox_picture_shape_name(shape))) {
+                        for (int n = 0; n < 3; ++n)
+                            if (ImGui::Selectable(xbox_picture_shape_name(n), n == shape))
+                                set_xbox_picture_shape_setting(settings, game_id, n);
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Automatic: 16:9 where the game draws it, as far as this is known.\n"
+                                          "16:9: for a game image patched for widescreen that shows in 4:3.\n"
+                                          "It changes only the shape the picture is shown in, not what the game draws.");
+                }
             }
             if (!composite && fsys->can_hide_overscan()) {
                 ImGui::SameLine();
@@ -8931,7 +9033,7 @@ bool frontend_capability_available(
         return false;
     }
     if (capability.value == "frontend.async_workers") {
-        i32 configured = settings.get_setting_int("async_workers", -1);
+        i32 configured = settings.get<setting::async_workers>();
         i32 available = configured == 0 ? 0
             : configured > 0 ? configured : WorkPool::physical_cores() - 2;
         return std::min(available, WorkPool::CAP) > 1;
@@ -9608,7 +9710,7 @@ static void render_microphone_settings(AppSettings &settings, voice_audio &voice
         ImGui::SetTooltip("Hot mic: every sound goes to the game.\n"
                           "Push-to-talk: only while the Push to Talk hotkey is held (silence otherwise).");
     if (mode == 1) {
-        const Binding ptt = settings.get_hotkey("push_to_talk");
+        const key_combination &ptt = settings.get(hotkey::push_to_talk);
         ImGui::SameLine();
         if (ptt.is_none()) ImGui::TextDisabled("(set Push to Talk in Hotkeys)");
         else ImGui::TextDisabled("(hold %s)", ptt.display_name().c_str());
@@ -9759,21 +9861,21 @@ void imgui_emusyne_app::render_settings_page_general()
     }
 
     {
-        int theme = settings.get_setting_int("ui_theme", ui_theme_night);
+        int theme = settings.get<setting::ui_theme>();
         ImGui::AlignTextToFramePadding();
         ImGui::Text("Theme");
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##ui_theme", &theme, "Day (slate background)\0Night (dark background, muted accents)\0"))
-            settings.set_setting_int("ui_theme", theme);
+            settings.set<setting::ui_theme>(theme);
     }
 #if !defined(__ANDROID__)
     {
         // update_notice.cpp: once a day a question to GitHub, its answer told at quit.
-        bool notify = settings.get_setting_bool("notify_updates", true);
+        bool notify = settings.get<setting::notify_updates>();
         if (ImGui::Checkbox("Notify me of updates to Emusyne", &notify)) {
-            settings.set_setting_bool("notify_updates", notify);
-            settings.set_setting_bool("notify_updates_asked", true);
+            settings.set<setting::notify_updates>(notify);
+            settings.set<setting::notify_updates_asked>(true);
         }
     }
 #endif
@@ -9792,8 +9894,8 @@ void imgui_emusyne_app::render_settings_page_general()
     {
         // console_ui.h: perf_overlay_shown, perf_numbers, perf_graph; the overlay's hotkey turns it on or off.
         bool shown = console_ui::perf_overlay_shown(*this);
-        if (ImGui::Checkbox("Show the performance overlay", &shown)) settings.set_setting_bool("perf_overlay_shown", shown);
-        if (const Binding key = settings.get_hotkey("perf_overlay"); !key.is_none()) {
+        if (ImGui::Checkbox("Show the performance overlay", &shown)) settings.set<setting::perf_overlay_shown>(shown);
+        if (const key_combination &key = settings.get(hotkey::perf_overlay); !key.is_none()) {
             ImGui::SameLine();
             ImGui::TextDisabled("(%s)", key.display_name().c_str());
         }
@@ -9803,16 +9905,16 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##perf_numbers", &numbers, "Off\0FPS\0FPS and CPU\0Everything\0"))
-            settings.set_setting_int("perf_numbers", numbers);
+            settings.set<setting::perf_numbers>(numbers);
         ImGui::AlignTextToFramePadding();
         ImGui::Text("Frame-time graph");
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##perf_graph", &graph, "Off\0Displayed frames\0Displayed frames, lows\0Produced frames, lows\0"))
-            settings.set_setting_int("perf_graph", graph);
+            settings.set<setting::perf_graph>(graph);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
-                              "(16.7 and 33.4 ms at 59.94 Hz). Displayed frames: when the display showed each new frame, so "
+                              "(16.7 and 33.4 ms at 59.94 Hz, 20 and 40 ms at 50 Hz). Displayed frames: when the display showed each new frame, so "
                               "it keeps to the display's refresh, or follows each frame on a VRR display. Produced frames: "
                               "when each new frame came from the machine. With lows: the average, 1%% and 0.1%% lows and "
                               "the worst frame.");
@@ -9822,7 +9924,7 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##perf_average", &average, "1/15 second\0" "1/2 second\0" "1 second\0" "10 seconds\0"))
-            settings.set_setting_int("perf_average", average);
+            settings.set<setting::perf_average>(average);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("How long the frame rate is averaged over. Longer is steadier; shorter follows a change "
                               "sooner. It starts over when fast-forward ends or the timing or frame limit changes.");
@@ -9872,9 +9974,9 @@ void imgui_emusyne_app::render_settings_page_general()
     ImGui::Text("Multi-thread UI/emulator cores");
     ImGui::SameLine(280);
     {
-        bool mt = settings.get_setting_bool("mt_ui_split", true);
+        bool mt = settings.get<setting::mt_ui_split>();
         if (ImGui::Checkbox("##mt_ui_split", &mt))
-            settings.set_setting_bool("mt_ui_split", mt);
+            settings.set<setting::mt_ui_split>(mt);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Run the emulator on its own thread while this thread renders and presents.\n"
                               "The two overlap, so a frame costs max(emulation, render) instead of their sum.\n"
@@ -9888,11 +9990,11 @@ void imgui_emusyne_app::render_settings_page_general()
     {
         // -1 auto / 0 off / N explicit. The pool is sized once at startup (per-worker state, e.g. the SH4
         // JIT's per-worker MIR contexts, can't survive a live resize) -> changes apply on restart.
-        int aw = settings.get_setting_int("async_workers", -1);
+        int aw = settings.get<setting::async_workers>();
         int idx = aw < 0 ? 0 : (aw == 0 ? 1 : aw + 1); // 0=Auto 1=Off 2..7=1..6
         ImGui::SetNextItemWidth(120);
         if (ImGui::Combo("##async_workers", &idx, "Auto\0Off\0" "1\0" "2\0" "3\0" "4\0" "5\0" "6\0"))
-            settings.set_setting_int("async_workers", idx == 0 ? -1 : (idx == 1 ? 0 : idx - 1));
+            settings.set<setting::async_workers>(idx == 0 ? -1 : (idx == 1 ? 0 : idx - 1));
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Background worker threads (texture decode, JIT compile) on the spare CPU cores.\n"
                               "Auto = physical cores minus the dedicated emulator/UI threads (capped at 6),\n"
@@ -9922,9 +10024,9 @@ void imgui_emusyne_app::render_settings_page_general()
     ImGui::Text("Skip renders");
     ImGui::SameLine(180);
     {
-        bool ffsr = settings.get_setting_bool("ff_skip_render", false);
+        bool ffsr = settings.get<setting::ff_skip_render>();
         if (ImGui::Checkbox("##ff_skip_render", &ffsr))
-            settings.set_setting_bool("ff_skip_render", ffsr);
+            settings.set<setting::ff_skip_render>(ffsr);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Draw only the last frame of each fast-forward batch instead of every frame.\n"
                               "Faster, but the picture goes stale -- at high speeds you can fast-forward\n"
@@ -10060,17 +10162,17 @@ void imgui_emusyne_app::render_settings_page_general()
                               "require the physical D-pad.");
     }
     {
-        int winding = settings.get_setting_int("generic_button_winding", 0);
+        int winding = settings.get<setting::generic_button_winding>();
         if (ImGui::Combo("Default generic keyboard-to-controller button winding", &winding,
             "Clockwise\0Counter-clockwise\0"))
-            settings.set_setting_int("generic_button_winding", winding);
+            settings.set<setting::generic_button_winding>(winding);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Controls how the generic A/S/Z/X keyboard diamond maps to four-button controllers.");
     }
     {
-        bool impossible = settings.get_setting_bool("impossible_dpad_inputs", false);
+        bool impossible = settings.get<setting::impossible_dpad_inputs>();
         if (ImGui::Checkbox("Impossible D-pad inputs", &impossible))
-            settings.set_setting_bool("impossible_dpad_inputs", impossible);
+            settings.set<setting::impossible_dpad_inputs>(impossible);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Allow Up+Down or Left+Right to reach an emulated controller simultaneously.");
     }
@@ -10310,124 +10412,82 @@ void imgui_emusyne_app::render_settings_page_bios()
 // ---------------------------------------------------------------------------
 void imgui_emusyne_app::render_settings_page_hotkeys()
 {
-    struct HkRow { const char* label; const char* key; const char* tip = nullptr; };
+    struct HkRow { const char* label; hotkey id; const char* tip = nullptr; };
     static const HkRow hk_rows[] = {
-        {"Leave Fullscreen / Menu", "console_menu",
+        {"Fast Forward", hotkey::fast_forward},
+        {"Fullscreen", hotkey::fullscreen},
+        {"Leave Fullscreen / Menu", hotkey::console_menu,
          "The full GUI: leaves fullscreen. The console interface: opens its menu over the game."},
-        {"Play / Pause", "pause"},
-        {"Save State", "save_state"},
-        {"Load State", "load_state"},
-        {"Previous Slot", "prev_slot"},
-        {"Next Slot", "next_slot"},
-        {"Screenshot", "screenshot"},
-        {"Release Mouse Capture", "release_mouse_capture"},
-        {"Begin Keyboard Capture", "begin_keyboard_capture"},
-        {"Toggle Mouse Capture", "toggle_mouse_capture"},
-        {"Toggle Input Capture (KB+Mouse)", "toggle_input_capture"},
-        {"Recenter Head Tracking", "recenter_head_tracking"},
-        {"Performance Overlay", "perf_overlay",
+        {"Play / Pause", hotkey::pause},
+        {"Save State", hotkey::save_state},
+        {"Load State", hotkey::load_state},
+        {"Previous Slot", hotkey::prev_slot},
+        {"Next Slot", hotkey::next_slot},
+        {"Screenshot", hotkey::screenshot},
+        {"Release Mouse Capture", hotkey::release_mouse_capture},
+        {"Begin Keyboard Capture", hotkey::begin_keyboard_capture},
+        {"Toggle Mouse Capture", hotkey::toggle_mouse_capture},
+        {"Toggle Input Capture (KB+Mouse)", hotkey::toggle_input_capture},
+        {"Recenter Head Tracking", hotkey::recenter_head_tracking},
+        {"Performance Overlay", hotkey::perf_overlay,
          "Turns the performance overlay on or off. What it shows is Settings > General's Performance numbers and "
          "Frame-time graph."},
-        {"Render Inspector: 1 Frame", "inspector_capture_1",
+        {"Render Inspector: 1 Frame", hotkey::inspector_capture_1,
          "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
          "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
-        {"Render Inspector: 3 Frames", "inspector_capture_3", "The same, for the next 3 frames."},
-        {"Microphone On/Off", "mic_toggle",
+        {"Render Inspector: 3 Frames", hotkey::inspector_capture_3, "The same, for the next 3 frames."},
+        {"Microphone On/Off", hotkey::mic_toggle,
          "Every microphone (a voice device's, such as the Xbox Communicator's) on or off, as Settings > Audio's "
          "Microphone on."},
-        {"Push to Talk", "push_to_talk",
+        {"Push to Talk", hotkey::push_to_talk,
          "With the microphone in Push-to-talk mode (Settings > Audio), every microphone sends sound while this is "
          "held, silence otherwise."},
+        {"Exit", hotkey::exit,
+         "Closes the game, its saves written, and then Emusyne. For starting games from another program, with a "
+         "controller. None at first."},
     };
-    // The labels' column: past the widest label on the page (Fast Forward, Fullscreen and the rows below).
+    // The labels' column: past the widest label on the page.
     float widest = 0.f;
-    for (const char *label : {"Fast Forward", "Fullscreen"}) widest = std::max(widest, ImGui::CalcTextSize(label).x);
     for (const HkRow &row : hk_rows) widest = std::max(widest, ImGui::CalcTextSize(row.label).x);
     const float key_col = std::max(160.f, widest + ImGui::GetStyle().ItemSpacing.x * 2.f);
-    static bool capturing_ff = false;
-    static bool capturing_fs = false;
+
+    // The row that waits for its inputs, one at a time. Esc alone keeps the ones it has; Reset gives Esc back to the
+    // hotkey that has it at first.
+    static hotkey waiting = hotkey::count;
+    static combination_capture wait;
+    const auto input_button = [&](hotkey id, const key_combination &shown, const char *none) {
+        const ImVec2 size(std::max(160.f, ImGui::CalcTextSize(shown.display_name().c_str()).x + ImGui::GetStyle().FramePadding.x * 2.f), 0);
+        if (waiting == id) {
+            const bool cancel = wait.so_far().is_none() && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+            const bool got = wait.update(true) && !cancel;
+            ImGui::Button(got || wait.so_far().is_none() ? "Press a key..." : (wait.so_far().display_name() + " ...").c_str(), size);
+            if (got) settings.set(id, wait.so_far());
+            if (got || cancel) waiting = hotkey::count;
+        } else if (ImGui::Button(shown.is_none() ? none : shown.display_name().c_str(), size)) {
+            waiting = id;
+            wait.begin();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset")) {
+            settings.reset(id);
+            if (waiting == id) waiting = hotkey::count;
+        }
+    };
 
     ImGui::Spacing();
-
-    // Fast Forward binding
-    ImGui::AlignTextToFramePadding();
-    ImGui::Text("Fast Forward");
-    ImGui::SameLine(key_col);
-    Binding ff_bind = settings.get_hotkey("fast_forward");
-    if (capturing_ff) {
-        ImGui::Button("Press a key...", ImVec2(160, 0));
-        Binding captured = Binding::capture_any();
-        if (!captured.is_none()) {
-            settings.set_hotkey("fast_forward", captured);
-            capturing_ff = false;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-            capturing_ff = false;
-    } else {
-        if (ImGui::Button(ff_bind.display_name().c_str(), ImVec2(160, 0)))
-            capturing_ff = true;
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Reset##ff_reset")) {
-            settings.clear_hotkey("fast_forward");
-            capturing_ff = false;
-        }
-    }
-
-    // Fullscreen binding
-    ImGui::AlignTextToFramePadding();
-    ImGui::Text("Fullscreen");
-    ImGui::SameLine(key_col);
-    Binding fs_bind = settings.get_hotkey("fullscreen");
-    if (capturing_fs) {
-        ImGui::Button("Press a key...", ImVec2(160, 0));
-        Binding captured = Binding::capture_any();
-        if (!captured.is_none()) {
-            settings.set_hotkey("fullscreen", captured);
-            capturing_fs = false;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-            capturing_fs = false;
-    } else {
-        if (ImGui::Button(fs_bind.display_name().c_str(), ImVec2(160, 0)))
-            capturing_fs = true;
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Reset##fs_reset")) {
-            settings.clear_hotkey("fullscreen");
-            capturing_fs = false;
-        }
-    }
-
-    // Save-state and other hotkeys
-    {
-        static const int num_hk_rows = (int)(sizeof(hk_rows)/sizeof(hk_rows[0]));
-        static int capturing_hk = -1;
-        for (int hi = 0; hi < num_hk_rows; hi++) {
-            ImGui::PushID(hi + 200);
-            ImGui::AlignTextToFramePadding();
-            ImGui::Text("%s", hk_rows[hi].label);
-            if (hk_rows[hi].tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hk_rows[hi].tip);
-            ImGui::SameLine(key_col);
-            Binding b = settings.get_hotkey(hk_rows[hi].key);
-            if (capturing_hk == hi) {
-                ImGui::Button("Press a key...", ImVec2(160, 0));
-                Binding cap = Binding::capture_any();
-                if (!cap.is_none()) {
-                    settings.set_hotkey(hk_rows[hi].key, cap);
-                    capturing_hk = -1;
-                }
-                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-                    capturing_hk = -1;
-            } else {
-                if (ImGui::Button(b.display_name().c_str(), ImVec2(160, 0)))
-                    capturing_hk = hi;
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Reset")) {
-                    settings.clear_hotkey(hk_rows[hi].key);
-                    capturing_hk = -1;
-                }
-            }
-            ImGui::PopID();
-        }
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("Click a hotkey, then press its input, or several held together, such as Ctrl + Q or two buttons of a pad. "
+                       "Esc keeps the one it has.");
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+    for (const HkRow &row : hk_rows) {
+        ImGui::PushID(static_cast<int>(row.id) + 200);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s", row.label);
+        if (row.tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", row.tip);
+        ImGui::SameLine(key_col);
+        input_button(row.id, settings.get(row.id), "(none)");
+        ImGui::PopID();
     }
 
     // Light gun (Dreamcast, Xbox). Aim is the mouse (or a finger) over the game picture; these are the gun's body
@@ -10435,29 +10495,16 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
     // connected. D-pad + Start also come from the port's mapped controller, so a pad/keyboard can share menu duty.
     ImGui::SeparatorText("Light Gun");
     {
-        static int capturing_lg = -1;
         float lg_col = key_col;
         for (const lightgun_button &row : lightgun_buttons)
             lg_col = std::max(lg_col, ImGui::CalcTextSize(row.label).x + ImGui::GetStyle().ItemSpacing.x * 2.f);
-        for (int li = 0; li < static_cast<int>(std::size(lightgun_buttons)); li++) {
-            const lightgun_button &row = lightgun_buttons[li];
-            ImGui::PushID(li + 400);
+        for (const lightgun_button &row : lightgun_buttons) {
+            ImGui::PushID(static_cast<int>(row.id) + 200);
             ImGui::AlignTextToFramePadding();
             ImGui::Text("%s", row.label);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Unbound: %s.", row.default_name);
             ImGui::SameLine(lg_col);
-            if (capturing_lg == li) {
-                ImGui::Button("Press input...", ImVec2(160, 0));
-                Binding cap = Binding::capture_any();
-                if (!cap.is_none()) { settings.set_hotkey(row.key, cap); capturing_lg = -1; }
-                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturing_lg = -1;
-            } else {
-                Binding b = settings.get_lightgun_binding(row.key);
-                if (ImGui::Button(b.is_none() ? "(unbound)" : b.display_name().c_str(), ImVec2(160, 0)))
-                    capturing_lg = li;
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Reset")) { settings.clear_hotkey(row.key); capturing_lg = -1; }
-            }
+            input_button(row.id, settings.get_lightgun_binding(row.id), "(unbound)");
             ImGui::PopID();
         }
         ImGui::AlignTextToFramePadding();
@@ -10484,17 +10531,14 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
     // picture or going fullscreen; these toggles choose which ways can leave it. Each is on by default.
     ImGui::SeparatorText("Input Capture release (DC keyboard/mouse)");
     {
-        struct CapRow { const char* label; const char* key; const char* tip; };
-        static const CapRow rows[] = {
-            { "Scroll Lock key", "kbm_rel_scrolllock", "Release with the Release Input Capture hotkey (default Scroll Lock)." },
-            { "Input Mode Toggle", "kbm_rel_inputtoggle", "Toggle capture with the Input Mode Toggle hotkey." },
-            { "Lose window focus", "kbm_rel_focusloss", "Release automatically when the window loses focus." },
+        const auto row = [&]<setting id>(const char *label, const char *tip) {
+            bool v = settings.get<id>();
+            if (ImGui::Checkbox(label, &v)) settings.set<id>(v);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
         };
-        for (auto& r : rows) {
-            bool v = settings.get_setting_bool(r.key, true);
-            if (ImGui::Checkbox(r.label, &v)) settings.set_setting_bool(r.key, v);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.tip);
-        }
+        row.operator()<setting::kbm_rel_scrolllock>("Scroll Lock key", "Release with the Release Input Capture hotkey (default Scroll Lock).");
+        row.operator()<setting::kbm_rel_inputtoggle>("Input Mode Toggle", "Toggle capture with the Input Mode Toggle hotkey.");
+        row.operator()<setting::kbm_rel_focusloss>("Lose window focus", "Release automatically when the window loses focus.");
     }
 }
 
@@ -12532,7 +12576,7 @@ void imgui_emusyne_app::render_main_menu_bar()
 #endif
 
         ImGui::Separator();
-        Binding ss_bind = settings.get_hotkey("screenshot");
+        const key_combination &ss_bind = settings.get(hotkey::screenshot);
         std::string ss_shortcut = ss_bind.is_none() ? "" : ss_bind.display_name();
         if (ImGui::MenuItem("Screenshot", ss_shortcut.empty() ? nullptr : ss_shortcut.c_str(), false, fsys != nullptr))
             fsys->screenshot = true;
@@ -12567,15 +12611,15 @@ void imgui_emusyne_app::render_main_menu_bar()
             const std::string path = settings.saves_dir_in_use();
             if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
         }
-        if (ImGui::MenuItem("Performance Log", nullptr, settings.get_setting_int("perf_log", 1) != 0))
-            settings.set_setting_int("perf_log", settings.get_setting_int("perf_log", 1) ? 0 : 1);
+        if (ImGui::MenuItem("Performance Log", nullptr, settings.get<setting::perf_log>() != 0))
+            settings.set<setting::perf_log>(settings.get<setting::perf_log>() ? 0 : 1);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("How each game ran, written to %s.\nSend that file with a report.", perf_log_file().c_str());
         if (ImGui::MenuItem("Open Performance Log Folder")) open_perf_log_folder();
-        if (ImGui::MenuItem("Save Bug Report...")) show_bug_report = true;
+        if (ImGui::MenuItem("Make a Bug Report...")) show_bug_report = true;
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("One zip for a bug report: this session's log, the settings, the performance log\n"
-                              "and the game's newest screenshot.");
+                              "the game's newest screenshot and, for an Xbox game, a Render Inspector capture.");
         ImGui::Separator();
         if (ImGui::MenuItem("Settings..."))
             show_settings_window = true;
@@ -12768,9 +12812,9 @@ void imgui_emusyne_app::render_main_menu_bar()
             if (is_playing) pause_unless_online();
             else            do_play();
         }
-        bool keep_running = settings.get_setting_bool("keep_running_with_menus", false);
+        bool keep_running = settings.get<setting::keep_running_with_menus>();
         if (ImGui::MenuItem("Keep running with menus open", nullptr, &keep_running))
-            settings.set_setting_bool("keep_running_with_menus", keep_running);
+            settings.set<setting::keep_running_with_menus>(keep_running);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Menus open over the running game instead of pausing it; the game sees the controls let go.\n"
                               "Pause still pauses.");
@@ -12789,7 +12833,7 @@ void imgui_emusyne_app::render_main_menu_bar()
         // The listener faces the screen now: where the spatial sound's front goes.
         if (head_tracking::wanted()) {
             const head_tracking::state tracking = head_tracking::status();
-            Binding rc_bind = settings.get_hotkey("recenter_head_tracking");
+            const key_combination &rc_bind = settings.get(hotkey::recenter_head_tracking);
             const std::string rc_shortcut = rc_bind.is_none() ? "" : rc_bind.display_name();
             if (ImGui::MenuItem("Recenter Head Tracking", rc_shortcut.empty() ? nullptr : rc_shortcut.c_str(), false,
                                 tracking == head_tracking::state::tracking))
@@ -12834,7 +12878,7 @@ void imgui_emusyne_app::render_main_menu_bar()
     }
 
     if (ImGui::BeginMenu("View")) {
-        Binding fs_bind = settings.get_hotkey("fullscreen");
+        const key_combination &fs_bind = settings.get(hotkey::fullscreen);
         std::string fs_shortcut = fs_bind.is_none() ? "" : fs_bind.display_name();
         if (ImGui::MenuItem("Fullscreen", fs_shortcut.empty() ? nullptr : fs_shortcut.c_str(),
                             fullscreen_mode, fsys != nullptr)) {
@@ -12843,9 +12887,9 @@ void imgui_emusyne_app::render_main_menu_bar()
         }
         {
             // The picture in an OS window of its own (picture_window): what a recorder's window capture picks.
-            const bool picture_window = settings.get_setting_bool("picture_window", false);
+            const bool picture_window = settings.get<setting::picture_window>();
             if (ImGui::MenuItem("Picture in its own window", nullptr, picture_window))
-                settings.set_setting_bool("picture_window", !picture_window);
+                settings.set<setting::picture_window>(!picture_window);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("The game's picture in a window of its own, nothing else in it: a recorder (OBS's window\n"
                                   "capture) can pick it. The Xbox's, the Xbox 360's and the Dreamcast's pictures.");
@@ -12936,9 +12980,9 @@ void imgui_emusyne_app::render_main_menu_bar()
         if (ImGui::MenuItem("Core Options for current core", nullptr, show_core_options, fsys != nullptr))
             show_core_options = !show_core_options;
         ImGui::Separator();
-        const bool night = settings.get_setting_int("ui_theme", ui_theme_night) == ui_theme_night;
+        const bool night = settings.get<setting::ui_theme>() == ui_theme_night;
         if (ImGui::MenuItem("Night Theme", nullptr, night))
-            settings.set_setting_int("ui_theme", night ? ui_theme_day : ui_theme_night);
+            settings.set<setting::ui_theme>(night ? ui_theme_day : ui_theme_night);
         // The full GUI is this menu bar and the windows: off leaves the console interface alone (Full GUI on its
         // quick menu, or in its Other settings, brings them back).
         if (console.available && ImGui::MenuItem("Full GUI", nullptr, true)) console.set_full_gui(*this, false);
@@ -15115,7 +15159,7 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
         auto env3 = [](const char *name, bool fallback) { // tri-state env: unset -> setting, "0" -> off, else -> on
             const char *v = test_env(name); return v ? (strcmp(v, "0") != 0) : fallback;
         };
-        const bool mt_opt = settings.get_setting_bool("mt_ui_split", true);
+        const bool mt_opt = settings.get<setting::mt_ui_split>();
         // The Xbox runs on the emulation thread whatever the setting (its machine lives in the resident
         // host's VM, which that thread owns).
         gui_mt =
@@ -17612,7 +17656,7 @@ void imgui_emusyne_app::do_setup_onstart()
     }
     // "Async workers": configure the shared pool BEFORE any client lazily starts it (resizing a live pool
     // would break per-worker state like the SH4 JIT's async_ctxs). -1 auto / 0 off / N explicit.
-    g_work_pool.configure(settings.get_setting_int("async_workers", -1));
+    g_work_pool.configure(settings.get<setting::async_workers>());
     fullscreen_mode = settings.get_fullscreen();
     vrr_display = settings.get_setting_bool("vrr_display", false);
     show_save_manager = settings.get_show_save_manager();
@@ -19262,6 +19306,26 @@ void imgui_emusyne_app::close_machine()
     fsys = nullptr;
 }
 
+bool imgui_emusyne_app::exit_by_hotkey(const ImGuiIO &io)
+{
+    const key_combination &inputs = settings.get(hotkey::exit);
+    // A key alone may be text, and while the game has the keyboard every key is the game's.
+    const ImGuiKey key = inputs.key();
+    const bool writes = (key >= ImGuiKey_0 && key <= ImGuiKey_Z) || (key >= ImGuiKey_Apostrophe && key <= ImGuiKey_GraveAccent) ||
+                        (key >= ImGuiKey_Keypad0 && key <= ImGuiKey_KeypadEqual) || key == ImGuiKey_Space || key == ImGuiKey_Backspace;
+    const bool text = inputs.parts.size() == 1 && (io.WantTextInput || (writes && console.keys_write()));
+    const bool typed = key != ImGuiKey_None && (text || guest_has_keyboard());
+    if (benchmark_mode || typed || Binding::capturing() || !hotkey_state.pressed(hotkey::exit)) return false;
+    app_trace::mark("the Exit hotkey");
+    // One still loading is left to the app's own end, as when its window is closed.
+    if (fsys && !fsys->is_loading()) {
+        do_power_off(false);
+        close_machine();
+    }
+    done = true;
+    return true;
+}
+
 bool imgui_emusyne_app::guest_has_keyboard() const {
     return g_keyboard_captured && fsys && fsys->io.keyboard.vec;
 }
@@ -19364,7 +19428,7 @@ void imgui_emusyne_app::wait_for_present_vblank()
 
 bool imgui_emusyne_app::menus_keep_running() const
 {
-    return online() || settings.get_setting_bool("keep_running_with_menus", false);
+    return online() || settings.get<setting::keep_running_with_menus>();
 }
 
 bool imgui_emusyne_app::pause_unless_online()
@@ -19502,8 +19566,8 @@ void imgui_emusyne_app::render_first_run_screen()
         if (m == AppSettings::ProfileMode::Portable && settings.get_saves_dir().empty())
             settings.set_saves_dir(settings.portable_saves_dir().c_str());
         if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
-        settings.set_setting_bool("notify_updates", first_run_notify_updates);
-        settings.set_setting_bool("notify_updates_asked", true);
+        settings.set<setting::notify_updates>(first_run_notify_updates);
+        settings.set<setting::notify_updates_asked>(true);
         apply_compatibility_settings(settings);
         needs_first_run = false;
         console_log::open(settings.ini_folder_path());
@@ -19746,7 +19810,7 @@ void imgui_emusyne_app::render_spatial_sound_hint() {}
 // The interface's colours: Day is Dear ImGui's dark style over a slate background; Night keeps the
 // window behind the game near black and takes the blue out of the accents, for dark games.
 void imgui_emusyne_app::apply_ui_theme() {
-    const int theme = settings.get_setting_int("ui_theme", ui_theme_night);
+    const int theme = settings.get<setting::ui_theme>();
     if (theme == applied_ui_theme) return;
     applied_ui_theme = theme;
     ImGuiStyle &style = ImGui::GetStyle();
@@ -19786,9 +19850,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     if (el1_stop_ends_app()) return;
     if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
     { u64 _rp0=SDL_GetTicksNS(); reap_fsys(); g_ml_reap_ns += SDL_GetTicksNS()-_rp0; } // free cores deferred from last frame's switch (GPU now idle) before any drawing
+    hotkey_state.new_frame(settings);
+    if (exit_by_hotkey(io)) return;
     watch_launch_values();
     tick_perf_log(io);
-    bug_reports.poll();
+    bug_reports.poll(*this);
     std::string window_title = fsys && !fsys->display_name().empty()
         ? fsys->display_name() + " — " EMUSYNE_PRODUCT_NAME : idle_window_title();
     if (console.active) window_title = console.window_title(*this, std::move(window_title));
@@ -19846,7 +19912,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // The Xbox and the 360 run on the emulation thread whatever the setting: their machines live
         // in the resident host's VM (EL1, WHP), which that thread sets up and owns (gui_mt_start).
         bool want = fsys && !fsys->is_loading() &&
-            (xbox_want || (settings.get_setting_bool("mt_ui_split", true) && (dc_want || pc_want)));
+            (xbox_want || (settings.get<setting::mt_ui_split>() && (dc_want || pc_want)));
         if (gui_mt && !want) { gui_mt_stop(); gui_mt = false; }
         else if (!gui_mt && want) gui_mt = true;
     }
@@ -20034,9 +20100,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             // Online a break the guest hits (a breakpoint) does not stop the machine: dbg_break logs it instead.
             ::dbg.suppress_break = is_online;
         }
-        menu_over_running_game = !benchmark_mode && menus_keep_running() &&
-            (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
-             notice_panel_open());
+        // A bug report's capture has the game draw on under its menu too.
+        menu_over_running_game = !benchmark_mode && (bug_reports.pauses_after(*this) ||
+            ((menus_keep_running() || bug_reports.capturing()) &&
+             (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || console.holds_input() ||
+              notice_panel_open())));
         { u64 _in0=SDL_GetTicksNS();
             bool chassis_reset = false;
             if (!(gui_mt && replaying)) {
@@ -20081,7 +20149,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             if (g_mouse_captured &&
                 ((ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
                      (io.KeyMods & ImGuiMod_Alt)) ||
-                    settings.get_hotkey("release_mouse_capture").was_pressed())) {
+                    hotkey_state.pressed(hotkey::release_mouse_capture))) {
                 esc_released_mouse = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
                 release_mouse_capture();
             }
@@ -20093,23 +20161,23 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // engaging press is a UI gesture only -- it is swallowed until released, so the guest never
         // sees it. Gated on WantTextInput so typing into a GUI text field doesn't flip capture.
         if (has_live_keyboard && !g_keyboard_captured && !io.WantTextInput && !Binding::capturing() && !camera_has_input) {
-            const Binding begin_kb = settings.get_hotkey("begin_keyboard_capture");
-            if (begin_kb.was_pressed()) {
+            const key_combination &begin_kb = settings.get(hotkey::begin_keyboard_capture);
+            if (hotkey_state.pressed(hotkey::begin_keyboard_capture)) {
                 focus_for_capture();
                 g_keyboard_captured = true;
-                if (begin_kb.source == BindingSource::Keyboard) g_capture_swallow_key = begin_kb.key;
+                if (begin_kb.key() != ImGuiKey_None) g_capture_swallow_key = begin_kb.key();
             }
         }
         // Toggle Mouse Capture flips mouse capture alone (unbound by default).
-        if (!Binding::capturing() && !camera_has_input && settings.get_hotkey("toggle_mouse_capture").was_pressed()) {
+        if (!Binding::capturing() && !camera_has_input && hotkey_state.pressed(hotkey::toggle_mouse_capture)) {
             if (g_mouse_captured) release_mouse_capture();
             else if (mouse_capturable) start_mouse_capture(fsys);
         }
         // Toggle Input Capture (default the Back side button) grabs or releases keyboard and
         // mouse together: if either is captured, everything releases; otherwise both engage.
         {
-            const Binding both = settings.get_hotkey("toggle_input_capture");
-            if (!Binding::capturing() && !camera_has_input && both.was_pressed()) {
+            const key_combination &both = settings.get(hotkey::toggle_input_capture);
+            if (!Binding::capturing() && !camera_has_input && hotkey_state.pressed(hotkey::toggle_input_capture)) {
                 if (g_mouse_captured || g_keyboard_captured) {
                     release_input_capture();
                 } else {
@@ -20117,19 +20185,19 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     if (has_live_keyboard) {
                         focus_for_capture();
                         g_keyboard_captured = true;
-                        if (both.source == BindingSource::Keyboard) g_capture_swallow_key = both.key;
+                        if (both.key() != ImGuiKey_None) g_capture_swallow_key = both.key();
                     }
                 }
             }
         }
 
-        push_to_talk_held = !suppress_kbd_hotkeys && settings.get_hotkey("push_to_talk").is_held();
+        push_to_talk_held = !suppress_kbd_hotkeys && hotkey_state.held(hotkey::push_to_talk);
         // Save-state slot hotkeys
         if (!suppress_kbd_hotkeys) {
             int slot = settings.get_state_slot(core_key);
-            if (settings.get_hotkey("recenter_head_tracking").was_pressed())
+            if (hotkey_state.pressed(hotkey::recenter_head_tracking))
                 head_tracking::recenter();
-            if (settings.get_hotkey("screenshot").was_pressed())
+            if (hotkey_state.pressed(hotkey::screenshot))
                 fsys->screenshot = true;
             // EMUSYNE_SHOT_EVERY_S=N: a screenshot every N seconds (checking a run unattended).
             if (static const char *every = std::getenv("EMUSYNE_SHOT_EVERY_S"); every && std::atoi(every) > 0) {
@@ -20141,30 +20209,30 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     fsys->screenshot = true;
                 }
             }
-            if (settings.get_hotkey("save_state").was_pressed()) {
+            if (hotkey_state.pressed(hotkey::save_state)) {
                 EmuThread::Guard g(emu_thread);
                 fsys->save_state_to_slot(slot);
                 invalidate_save_manager_cache();
             }
-            if (settings.get_hotkey("load_state").was_pressed()) {
+            if (hotkey_state.pressed(hotkey::load_state)) {
                 EmuThread::Guard g(emu_thread);
                 fsys->load_state_from_slot(slot);
             }
-            if (settings.get_hotkey("prev_slot").was_pressed())
+            if (hotkey_state.pressed(hotkey::prev_slot))
                 settings.set_state_slot(core_key, (slot + 9) % 10);
-            if (settings.get_hotkey("next_slot").was_pressed())
+            if (hotkey_state.pressed(hotkey::next_slot))
                 settings.set_state_slot(core_key, (slot + 1) % 10);
-            if (settings.get_hotkey("perf_overlay").was_pressed()) console.step_perf_overlay(*this);
+            if (hotkey_state.pressed(hotkey::perf_overlay)) console.step_perf_overlay(*this);
             // Every microphone on or off at once (voice_audio closes the host inputs while off).
-            if (settings.get_hotkey("mic_toggle").was_pressed()) {
+            if (hotkey_state.pressed(hotkey::mic_toggle)) {
                 const bool on = !settings.get_mic_enabled();
                 settings.set_mic_enabled(on);
                 snprintf(fsys->status_msg, sizeof(fsys->status_msg), "Microphone %s", on ? "on" : "off");
                 fsys->status_msg_time = ImGui::GetTime();
             }
             // An Xbox game: the next frames its renderer draws, saved for the Render Inspector (take_xbox_capture).
-            for (const auto &[action, frames] : {std::pair{"inspector_capture_1", 1u}, std::pair{"inspector_capture_3", 3u}})
-                if (settings.get_hotkey(action).was_pressed() && which == jsm::systems::XBOX && !xbox_capture.wanted) {
+            for (const auto &[action, frames] : {std::pair{hotkey::inspector_capture_1, 1u}, std::pair{hotkey::inspector_capture_3, 3u}})
+                if (hotkey_state.pressed(action) && which == jsm::systems::XBOX && !xbox_capture.wanted) {
                     xbox_capture.wanted = frames;
                     xbox_capture.asked_at = ImGui::GetTime();
                 }
@@ -20184,9 +20252,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // match runs in real time. Online the hotkey's press says so.
         const bool ff_online = online();
         const bool ff_allowed = (!fsys->sys || fsys->sys->can_fast_forward()) && !ff_online;
-        if (ff_online && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").was_pressed())
+        if (ff_online && !suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward))
             online_notice(online_no_fast_forward);
-        bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held();
+        bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && hotkey_state.held(hotkey::fast_forward);
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
 
         // Feed the RTC PIO this frame's wall-clock and apply boot/fast-forward (re)seeding before
@@ -20207,7 +20275,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode) || host_sleeping);
         if (gui_mt) {
-            int ff_now = (ff_allowed && !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? 1 : 0;
+            int ff_now = (ff_allowed && !suppress_kbd_hotkeys && hotkey_state.held(hotkey::fast_forward)) ? 1 : 0;
             if (!ff_now && mt_ff.load(std::memory_order_relaxed) && fsys) fsys->end_fastforward();
             mt_ff.store(ff_now, std::memory_order_relaxed);
         }
@@ -20362,7 +20430,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // but the screen goes stale -- with a big frame_multi you can fast-forward through a
                 // whole scene having rendered almost none of it. Default to doing every render; the
                 // option is there for anyone who wants the speed back.
-                bool ff_skip = settings.get_setting_bool("ff_skip_render", false);
+                bool ff_skip = settings.get<setting::ff_skip_render>();
                 if (dc && frame_multi > 1) {
                     for (u32 i = 0; i < frame_multi; i++) {
                         // Always render the LAST frame of the batch, so leaving fast-forward lands on a
@@ -20490,13 +20558,13 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // Play / Pause toggle. Not while the console's menu or the Settings window takes the key (Space accepts
         // there): the menu holds the game paused, and its Space would play it behind the menu.
         if (!suppress_kbd_hotkeys && !console.in_menu() && !(show_settings_window && io.WantCaptureKeyboard) &&
-            settings.get_hotkey("pause").was_pressed()) {
+            hotkey_state.pressed(hotkey::pause)) {
             if (fsys->run_state == FSS_play) pause_unless_online();
             else                             do_play();
         }
 
         // Toggle fullscreen
-        if (!benchmark_mode && !Binding::capturing() && settings.get_hotkey("fullscreen").was_pressed())
+        if (!benchmark_mode && !Binding::capturing() && hotkey_state.pressed(hotkey::fullscreen))
             console.toggle_fullscreen(*this);
 
         // The menu hotkey (Esc): the console interface's menu over the game; the full GUI's fullscreen left. Not
@@ -20504,7 +20572,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (!suppress_kbd_hotkeys && !esc_released_mouse && !console.in_menu() && !show_bios_warning &&
             !show_load_error && !start_question_open() && !notice_panel_open() &&
             !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
-            settings.get_hotkey("console_menu").was_pressed()) {
+            hotkey_state.pressed(hotkey::console_menu)) {
             if (console.active) console.open_menu();
             else if (fullscreen_mode) {
                 fullscreen_mode = false;
@@ -20514,15 +20582,15 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
         // Layout hotkeys (only meaningful when a second display is present)
         if (!suppress_kbd_hotkeys && fsys->has_second_display()) {
-            if (settings.get_hotkey("layout_cycle").was_pressed()) {
+            if (hotkey_state.pressed(hotkey::layout_cycle)) {
                 fsys->cycle_layout();
                 fsys->save_layout_settings(settings);
             }
-            if (settings.get_hotkey("layout_fav1").was_pressed()) {
+            if (hotkey_state.pressed(hotkey::layout_fav1)) {
                 fsys->set_layout(fsys->fav_layout[0]);
                 fsys->save_layout_settings(settings);
             }
-            if (settings.get_hotkey("layout_fav2").was_pressed()) {
+            if (hotkey_state.pressed(hotkey::layout_fav2)) {
                 fsys->set_layout(fsys->fav_layout[1]);
                 fsys->save_layout_settings(settings);
             }
@@ -20568,14 +20636,16 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
 #endif
-        // The Xbox's display from the renderer: the screenshot is its newest frame.
+        // The Xbox's display from the renderer: the screenshot is its newest frame, above 1x at the size it was
+        // rendered, whether the window shows that image (host_display_ds) or the 1x copy.
 #if EMUSYNE_HAS_CORE(xbox)
-        if (fsys->screenshot && host_display_ds && xbox_host_renderer && fsys->sys &&
-            which == jsm::systems::XBOX) {
+        if (fsys->screenshot && xbox_host_renderer && fsys->sys && which == jsm::systems::XBOX) {
             const auto &display = static_cast<XBOX::core *>(fsys->sys)->pios.display.display;
             const u32 width = display.cur_output_width, height = display.cur_output_height;
-            std::vector<u32> pixels(size_t(width) * height);
-            if (xbox_host_renderer->take_display(pixels.data(), width, width, height)) {
+            std::vector<u32> pixels;
+            if (start_scaled_screenshot(width, height)) fsys->screenshot = false;
+            else if (host_display_ds && (pixels.resize(size_t(width) * height),
+                                         xbox_host_renderer->take_display(pixels.data(), width, width, height))) {
                 // X8R8G8B8 words to the RGBA the screenshot writes.
                 for (u32 &pixel : pixels) pixel = NVxx::scanout_rgba(pixel);
                 fsys->screenshot = false;
@@ -21018,10 +21088,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                                           "Turn this off to use emulator hotkeys. Virtual keys still work.");
                 }
                 if (has_live_mouse) {
-                    float sens = settings.get_setting_int("capture_mouse_sens_pct", 100) / 100.0f;
+                    float sens = settings.get<setting::capture_mouse_sens_pct>() / 100.0f;
                     ImGui::SetNextItemWidth(160);
                     if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.1f, 3.0f, "%.2fx"))
-                        settings.set_setting_int("capture_mouse_sens_pct", static_cast<int>(sens * 100.0f + 0.5f));
+                        settings.set<setting::capture_mouse_sens_pct>(static_cast<int>(sens * 100.0f + 0.5f));
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Scales relative host mouse movement sent to the guest.");
                 }
@@ -21333,6 +21403,7 @@ void imgui_emusyne_app::at_end()
     // The NV2A's and the GeForce3's host renderers stop their threads here, after their machines.
     // Never deleted, the threads ran on into the process's exit, where the driver's own statics go
     // under a pipeline still compiling (Adreno's compiler takes 20 s over one of BMT's transforms).
+    finish_screenshot();
     delete xbox_host_renderer;
     xbox_host_renderer = nullptr;
     xbox_host_renderer_core = nullptr;
@@ -21947,7 +22018,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
 #if defined(__ANDROID__)
     // [settings] trace_log = 1: the steps, beats and watchdog in the log (app_trace.h), to find where the app stops.
-    if (app.settings.get_setting_int("trace_log", 0)) {
+    if (app.settings.get<setting::trace_log>()) {
         app_trace::begin_tracing();
         SDL_AddEventWatch(trace_event, nullptr);
         app_trace::mark("SDL is up");
@@ -22022,7 +22093,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip on
     // every Adreno; the system's where Turnip does not start (a GPU it does not know) and on other GPUs.
     if (!vk_dispatch_driver_chosen()) {
-        const int choice = app.settings.get_setting_int("gpu_driver", 0);
+        const int choice = app.settings.get<setting::gpu_driver>();
         bool adreno = false;
         const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler(&adreno) : 0;
         if (compiler) printf("vk: Qualcomm shader compiler E%03u.%02u\n", compiler / 100, compiler % 100);
@@ -22370,7 +22441,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             gp::handle_event(event); // open/close gamepads on hotplug
             if (event.type == SDL_EVENT_QUIT) quit = true;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) quit = true;
-            if (g_picture_window.handle_event(event)) app.settings.set_setting_bool("picture_window", false); // its own close
+            if (g_picture_window.handle_event(event)) app.settings.set<setting::picture_window>(false); // its own close
 
             if (fps_camera::mouse_captured()) fps_camera::handle_event(event);
             // While input is captured for the DC, feed the host mouse into the accumulator the guest drains.
@@ -22419,7 +22490,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                         break;
                     }
                     case SDL_EVENT_WINDOW_FOCUS_LOST:
-                        if (app.settings.get_setting_bool("kbm_rel_focusloss", true)) release_mouse_capture();
+                        if (app.settings.get<setting::kbm_rel_focusloss>()) release_mouse_capture();
                         break;
                     default: break;
                 }
@@ -22690,7 +22761,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // The picture in its own window: opened and closed with its setting and the host display's frames.
         {
             const auto &copy = app.host_display_copy;
-            const bool want = app.settings.get_setting_bool("picture_window", false) && app.fsys && app.fsys->sys &&
+            const bool want = app.settings.get<setting::picture_window>() && app.fsys && app.fsys->sys &&
                               copy.written && copy.image && app.host_display_ds;
             if (!want && g_picture_window.window) g_picture_window.close(vk);
             if (want) {
@@ -22706,7 +22777,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                                               : std::clamp(app.settings.get_play_window_zoom(app.fsys->sys->kind), 0.25f, 4.0f);
                     const int w = native.x > 0.0f ? int(native.x * zoom) : 1280, h = native.y > 0.0f ? int(native.y * zoom) : 720;
                     if (!g_picture_window.open(vk, name, w, h, ui_script_path && *ui_script_path)) {
-                        app.settings.set_setting_bool("picture_window", false);  // said why above; not tried each frame
+                        app.settings.set<setting::picture_window>(false);  // said why above; not tried each frame
                     } else {
                         // Locked, 1:1 is applied on the first frame (follow_size: within the screen's usable area).
                         g_picture_window.sized_for = locked ? ImVec2{} : ImVec2(native.x * zoom, native.y * zoom);
@@ -22824,9 +22895,9 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
     // The stereo as last left (the strip's sliders). Convergence is in a game's own units, which differ by
     // orders of magnitude between games (Thief's interface ~650, Forza's car ~13000): each disc title keeps
     // its own (xr_convergence_<title>), the one without a title xr_convergence.
-    float depth = float(app.settings.get_setting_int("xr_depth", 350)) / 10000.0f;
-    float convergence = float(app.settings.get_setting_int("xr_convergence", 100)) / 100.0f;
-    float screen_m = float(app.settings.get_setting_int("xr_screen", 220)) / 100.0f;
+    float depth = float(app.settings.get<setting::xr_depth>()) / 10000.0f;
+    float convergence = float(app.settings.get<setting::xr_convergence>()) / 100.0f;
+    float screen_m = float(app.settings.get<setting::xr_screen>()) / 100.0f;
     u32 stereo_title = 0;
     const auto convergence_key = [](u32 title) {
         static char key[32];
@@ -22942,7 +23013,7 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
         if (title != stereo_title) {
             stereo_title = title;
             convergence = float(app.settings.get_setting_int(convergence_key(title),
-                                app.settings.get_setting_int("xr_convergence", 100))) / 100.0f;
+                                app.settings.get<setting::xr_convergence>())) / 100.0f;
         }
 #endif
 
@@ -22982,9 +23053,9 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
                 changed = true;
             }
             if (changed) {
-                app.settings.set_setting_int("xr_depth", int(std::lround(depth * 10000.0f)));
+                app.settings.set<setting::xr_depth>(int(std::lround(depth * 10000.0f)));
                 app.settings.set_setting_int(convergence_key(stereo_title), int(std::lround(convergence * 100.0f)));
-                app.settings.set_setting_int("xr_screen", int(std::lround(screen_m * 100.0f)));
+                app.settings.set<setting::xr_screen>(int(std::lround(screen_m * 100.0f)));
             }
         }
         ImGui::End();

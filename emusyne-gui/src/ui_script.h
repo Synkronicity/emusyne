@@ -33,6 +33,15 @@ private:
     u64 until_frame{}; // `until N`: steps wait for the machine's frame N
     std::vector<held_key> held;
     i32 mouse_up{};
+    // A controller of the script's own, for its button steps: SDL has it as any other.
+    struct SDL_Joystick *pad{};
+    bool wants_pad{};
+    struct held_button {
+        i32 button, axis, frames; // button or axis, the other -1
+    };
+    std::vector<held_button> buttons;
+    void attach_pad();
+    bool hold_buttons(const std::string &names, i32 frames);
     std::string shot_path;
     std::string file;
 };

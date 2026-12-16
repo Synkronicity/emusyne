@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 #include "imgui.h"
 
 // -----------------------------------------------------------------------
@@ -98,6 +100,9 @@ struct Binding {
     // device; a gamepad's names it only when it is not `port_pad` while the port has one (port_pad >= 0), so a
     // binding made with the port's own pad, or for a port with none, follows whichever pad the port has.
     static Binding capture_any(int port_pad = -1);
+    // Every input pressed this frame, with the pad it came from (-1: none). Ctrl, Shift, Alt and Super are among them, as
+    // ImGuiMod_* keys, whichever side's. As capture_any's without a port, a gamepad's names no device.
+    static std::vector<std::pair<Binding, int>> capture_all();
     // A binder called capture_any this frame or the last: it waits for an input, which no hotkey takes.
     static bool capturing();
 

@@ -298,17 +298,17 @@ const mINI::INIMap<std::string> &AppSettings::ini_section(const std::string &nam
     return const_cast<mINI::INIStructure &>(m_ini)[name];
 }
 
-void AppSettings::check_thread([[maybe_unused]] const std::string &section) const
-{
 #if EMUSYNE_TEST_ENV
+void AppSettings::check_thread(const std::string &section) const
+{
     if (m_owner == std::thread::id{} || m_owner == std::this_thread::get_id()) return;
     static std::mutex lock;
     static std::set<std::string> told;
     const std::lock_guard hold(lock);
     if (told.insert(section).second)
         std::fprintf(stderr, "[settings] TEST: [%s] used by name on a thread that does not own the settings\n", section.c_str());
-#endif
 }
+#endif
 
 // A row's value from its text; none for a text that is no value.
 static std::optional<u32> bits_from_text(setting_kind kind, const std::string &text)
@@ -319,7 +319,8 @@ static std::optional<u32> bits_from_text(setting_kind kind, const std::string &t
             case setting_kind::yes_if_1: return setting_bits(text == "1");
             case setting_kind::whole: return setting_bits(static_cast<i32>(std::stoi(text)));
             case setting_kind::size: return static_cast<u32>(std::stoul(text));
-            case setting_kind::real: return setting_bits(static_cast<f32>(std::stof(text)));
+            case setting_kind::real:
+            case setting_kind::real_4: return setting_bits(static_cast<f32>(std::stof(text)));
         }
     } catch (...) {}
     return std::nullopt;
@@ -332,10 +333,11 @@ static std::string text_from_bits(setting_kind kind, u32 bits)
         case setting_kind::yes_if_1: return bits ? "1" : "0";
         case setting_kind::whole: return std::to_string(setting_from_bits<i32>(bits));
         case setting_kind::size: return std::to_string(bits);
-        case setting_kind::real: break;
+        case setting_kind::real:
+        case setting_kind::real_4: break;
     }
     char text[32];
-    snprintf(text, sizeof(text), "%g", static_cast<f64>(setting_from_bits<f32>(bits)));
+    snprintf(text, sizeof(text), kind == setting_kind::real_4 ? "%.4f" : "%g", static_cast<f64>(setting_from_bits<f32>(bits)));
     return text;
 }
 
@@ -345,9 +347,16 @@ void AppSettings::decode_values()
         const setting_row &row = setting_rows[i];
         const auto &section = ini_section(std::string(row.section));
         const std::string key(row.key);
-        const bool kept = section.has(key);
-        const std::optional<u32> bits = kept ? bits_from_text(row.kind, section.get(key)) : std::nullopt;
-        m_values.put(i, bits.value_or(row.initial), kept);
+        const std::optional<u32> bits = section.has(key) ? bits_from_text(row.kind, section.get(key)) : std::nullopt;
+        m_values.put(i, bits.value_or(row.initial), bits.has_value());
+    }
+    const auto &hotkeys = ini_section("hotkeys");
+    for (size_t i = 0; i < hotkey_count; ++i) {
+        const std::string key(hotkey_rows[i].key);
+        std::string text = hotkeys.has(key) ? hotkeys.get(key) : std::string();
+        if (text == m_hotkeys[i].text) continue;
+        m_hotkeys[i].inputs = key_combination::from_ini(text);
+        m_hotkeys[i].text = std::move(text);
     }
 }
 
@@ -565,6 +574,7 @@ void AppSettings::load()
     convert_ansi_ini(path);
     mINI::INIFile file(path);
     file.read(m_ini);
+    decode_values(); // the recent lists' limit, below
 
     const int recent_limit = get_recent_limit();
 
@@ -721,48 +731,16 @@ void AppSettings::ensure_defaults()
     if (!m_ini.has("settings") || !m_ini["settings"].has("recent_limit"))
         m_ini["settings"]["recent_limit"] = "20";
 
-    // Default hotkey bindings
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("fast_forward"))
-        m_ini["hotkeys"]["fast_forward"] = Binding::default_fast_forward().to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("fullscreen"))
-        m_ini["hotkeys"]["fullscreen"] = Binding::make_keyboard(ImGuiKey_F11).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("save_state"))
-        m_ini["hotkeys"]["save_state"] = Binding::make_keyboard(ImGuiKey_F5).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("load_state"))
-        m_ini["hotkeys"]["load_state"] = Binding::make_keyboard(ImGuiKey_F7).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("prev_slot"))
-        m_ini["hotkeys"]["prev_slot"] = Binding::make_keyboard(ImGuiKey_F6).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("next_slot"))
-        m_ini["hotkeys"]["next_slot"] = Binding::make_keyboard(ImGuiKey_F8).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("screenshot"))
-        m_ini["hotkeys"]["screenshot"] = Binding::make_keyboard(ImGuiKey_F12).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("release_mouse_capture"))
-        m_ini["hotkeys"]["release_mouse_capture"] = Binding::make_keyboard(ImGuiKey_ScrollLock).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("begin_keyboard_capture"))
-        m_ini["hotkeys"]["begin_keyboard_capture"] = Binding::make_keyboard(ImGuiKey_Enter).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("toggle_input_capture")) {
+    for (size_t i = 0; i < hotkey_count; ++i) {
+        const std::string key(hotkey_rows[i].key);
+        if (!hotkey_rows[i].in_new_ini || (m_ini.has("hotkeys") && m_ini["hotkeys"].has(key))) continue;
+        const hotkey id = static_cast<hotkey>(i);
+        m_ini["hotkeys"][key] = default_hotkey(id).to_ini();
         // The combined keyboard+mouse toggle owns the Back side button by default; the
         // mouse-only toggle exists unbound for users who want the split behaviour. One-time
         // migration: earlier builds seeded the mouse-only toggle with this same button.
-        m_ini["hotkeys"]["toggle_input_capture"] = Binding::make_mouse_button(3).to_ini();
-        m_ini["hotkeys"]["toggle_mouse_capture"] = Binding{}.to_ini();
+        if (id == hotkey::toggle_input_capture) m_ini["hotkeys"]["toggle_mouse_capture"] = Binding{}.to_ini();
     }
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("toggle_mouse_capture"))
-        m_ini["hotkeys"]["toggle_mouse_capture"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("pause"))
-        m_ini["hotkeys"]["pause"] = Binding::make_keyboard(ImGuiKey_Space).to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("layout_cycle"))
-        m_ini["hotkeys"]["layout_cycle"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("layout_fav1"))
-        m_ini["hotkeys"]["layout_fav1"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("layout_fav2"))
-        m_ini["hotkeys"]["layout_fav2"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("recenter_head_tracking"))
-        m_ini["hotkeys"]["recenter_head_tracking"] = Binding{}.to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("console_menu"))
-        m_ini["hotkeys"]["console_menu"] = default_hotkey("console_menu").to_ini();
-    if (!m_ini.has("hotkeys") || !m_ini["hotkeys"].has("perf_overlay"))
-        m_ini["hotkeys"]["perf_overlay"] = default_hotkey("perf_overlay").to_ini();
 
     // Chassis hotkeys are stored per-core in [chassis.{core_key}] — no global defaults needed.
 
@@ -1113,16 +1091,15 @@ void AppSettings::set_favorite_game(const char *path, bool favorite)
 
 int AppSettings::get_recent_limit() const
 {
-    return std::clamp(get_setting_int("recent_limit", 20), 1, 30);
+    return std::clamp(get<setting::recent_limit>(), 1, 30);
 }
 
 void AppSettings::set_recent_limit(int limit)
 {
     limit = std::clamp(limit, 1, 30);
-    m_ini["settings"]["recent_limit"] = std::to_string(limit);
     if (recent_entries.size() > static_cast<size_t>(limit)) recent_entries.resize(limit);
     if (recent_machine_entries.size() > static_cast<size_t>(limit)) recent_machine_entries.resize(limit);
-    save();
+    set<setting::recent_limit>(limit);
 }
 
 void AppSettings::clear_recent()
@@ -1138,69 +1115,43 @@ void AppSettings::clear_recent()
 
 AppSettings::OnBootAction AppSettings::get_on_boot_action() const
 {
-    if (!m_ini.has("settings")) return OnBoot_Play;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("on_boot")) return OnBoot_Play;
-    try {
-        int v = std::stoi(sec.get("on_boot"));
-        if (v == 1) return OnBoot_LoadRecent;
-        if (v == 2) return OnBoot_Pause;
-        return OnBoot_Play;
-    } catch (...) { return OnBoot_Play; }
+    const i32 action = get<setting::on_boot>();
+    return action == OnBoot_LoadRecent || action == OnBoot_Pause ? static_cast<OnBootAction>(action) : OnBoot_Play;
 }
 
 void AppSettings::set_on_boot_action(OnBootAction a)
 {
-    m_ini["settings"]["on_boot"] = std::to_string((int)a);
-    save();
+    set<setting::on_boot>(a);
 }
 
 int AppSettings::get_ff_speed_global() const
 {
-    if (!m_ini.has("settings")) return 800;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("ff_speed")) return 800;
-    try { return std::stoi(sec.get("ff_speed")); } catch (...) { return 800; }
+    return get<setting::ff_speed>();
 }
 
 void AppSettings::set_ff_speed_global(int pct)
 {
-    m_ini["settings"]["ff_speed"] = std::to_string(pct);
-    save();
+    set<setting::ff_speed>(pct);
 }
 
-int AppSettings::get_persistent_store_sync_interval_ms() const {
-    if (!m_ini.has("settings")) return 10000;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("persistent_store_sync_interval_ms")) return 10000;
-    try {
-        int v = std::stoi(sec.get("persistent_store_sync_interval_ms"));
-        return v < 0 ? 0 : v;
-    } catch (...) {
-        return 10000;
-    }
+int AppSettings::get_persistent_store_sync_interval_ms() const
+{
+    return std::max(get<setting::persistent_store_sync_interval_ms>(), 0);
 }
 
-void AppSettings::set_persistent_store_sync_interval_ms(int ms) {
-    if (ms < 0) ms = 0;
-    m_ini["settings"]["persistent_store_sync_interval_ms"] = std::to_string(ms);
-    save();
+void AppSettings::set_persistent_store_sync_interval_ms(int ms)
+{
+    set<setting::persistent_store_sync_interval_ms>(std::max(ms, 0));
 }
 
-bool AppSettings::get_persistent_store_sync_on_pause() const {
-    if (!m_ini.has("settings")) return true;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("persistent_store_sync_on_pause")) return true;
-    try {
-        return std::stoi(sec.get("persistent_store_sync_on_pause")) != 0;
-    } catch (...) {
-        return true;
-    }
+bool AppSettings::get_persistent_store_sync_on_pause() const
+{
+    return get<setting::persistent_store_sync_on_pause>();
 }
 
-void AppSettings::set_persistent_store_sync_on_pause(bool v) {
-    m_ini["settings"]["persistent_store_sync_on_pause"] = v ? "1" : "0";
-    save();
+void AppSettings::set_persistent_store_sync_on_pause(bool v)
+{
+    set<setting::persistent_store_sync_on_pause>(v);
 }
 
 std::string AppSettings::get_x87_note_publication() const {
@@ -1226,16 +1177,12 @@ void AppSettings::set_x87_note_publication(const char* value) {
 
 bool AppSettings::get_rtc_default_user() const
 {
-    if (!m_ini.has("settings")) return false;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("rtc_default_user")) return false;
-    try { return std::stoi(sec.get("rtc_default_user")) != 0; } catch (...) { return false; }
+    return get<setting::rtc_default_user>();
 }
 
 void AppSettings::set_rtc_default_user(bool v)
 {
-    m_ini["settings"]["rtc_default_user"] = v ? "1" : "0";
-    save();
+    set<setting::rtc_default_user>(v);
 }
 
 int AppSettings::get_ff_speed_core(const char* core_key) const
@@ -1272,50 +1219,33 @@ int AppSettings::effective_ff_speed(const char* core_key) const
 
 bool AppSettings::get_fullscreen() const
 {
-    if (!m_ini.has("settings")) return false;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("fullscreen")) return false;
-    try { return std::stoi(sec.get("fullscreen")) != 0; } catch (...) { return false; }
+    return get<setting::fullscreen>();
 }
 
 void AppSettings::set_fullscreen(bool enabled)
 {
-    m_ini["settings"]["fullscreen"] = enabled ? "1" : "0";
-    save();
+    set<setting::fullscreen>(enabled);
 }
 
 u32 AppSettings::get_audio_output_rate() const
 {
-    if (!m_ini.has("settings")) return 0;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("audio_output_rate")) return 0;
-    try { return static_cast<u32>(std::stoul(sec.get("audio_output_rate"))); } catch (...) { return 0; }
+    return get<setting::audio_output_rate>();
 }
 
 void AppSettings::set_audio_output_rate(u32 rate)
 {
-    m_ini["settings"]["audio_output_rate"] = std::to_string(rate);
-    save();
+    set<setting::audio_output_rate>(rate);
 }
 
 int AppSettings::get_audio_prime_padding() const
 {
-    if (!m_ini.has("settings")) return 1; // default: quarter-frame ramp
-    const auto &sec = ini_section("settings");
-    if (!sec.has("audio_prime_padding")) return 1;
-    try {
-        int v = std::stoi(sec.get("audio_prime_padding"));
-        if (v < 0 || v > 3) return 1;
-        return v;
-    } catch (...) { return 1; }
+    const i32 padding = get<setting::audio_prime_padding>();
+    return padding < 0 || padding > 3 ? 1 : padding;
 }
 
 void AppSettings::set_audio_prime_padding(int v)
 {
-    if (v < 0) v = 0;
-    if (v > 3) v = 3;
-    m_ini["settings"]["audio_prime_padding"] = std::to_string(v);
-    save();
+    set<setting::audio_prime_padding>(std::clamp(v, 0, 3));
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,30 +1342,22 @@ void AppSettings::set_voice_device(std::string_view label, bool output, const st
 
 bool AppSettings::get_show_save_manager() const
 {
-    if (!m_ini.has("settings")) return false;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("show_save_manager")) return false;
-    try { return std::stoi(sec.get("show_save_manager")) != 0; } catch (...) { return false; }
+    return get<setting::show_save_manager>();
 }
 
 void AppSettings::set_show_save_manager(bool v)
 {
-    m_ini["settings"]["show_save_manager"] = v ? "1" : "0";
-    save();
+    set<setting::show_save_manager>(v);
 }
 
 bool AppSettings::get_show_media() const
 {
-    if (!m_ini.has("settings")) return true;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("show_media")) return true;
-    try { return std::stoi(sec.get("show_media")) != 0; } catch (...) { return true; }
+    return get<setting::show_media>();
 }
 
 void AppSettings::set_show_media(bool v)
 {
-    m_ini["settings"]["show_media"] = v ? "1" : "0";
-    save();
+    set<setting::show_media>(v);
 }
 
 bool AppSettings::get_debug_window_open(const char* core_key, const char* window_key, bool default_val) const
@@ -1457,11 +1379,7 @@ void AppSettings::set_debug_window_open(const char* core_key, const char* window
 
 float AppSettings::get_virtual_scale() const
 {
-    if (!m_ini.has("settings")) return 0.70f;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("virtual_scale")) return 0.70f;
-    float v = 0.70f;
-    try { v = std::stof(sec.get("virtual_scale")); } catch (...) { v = 0.70f; }
+    float v = get<setting::virtual_scale>();
     if (v < 0.3f) v = 0.3f;
     if (v > 2.0f) v = 2.0f;
     return v;
@@ -1471,10 +1389,7 @@ void AppSettings::set_virtual_scale(float s)
 {
     if (s < 0.3f) s = 0.3f;
     if (s > 2.0f) s = 2.0f;
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%.4f", s);
-    m_ini["settings"]["virtual_scale"] = buf;
-    save();
+    set<setting::virtual_scale>(s);
 }
 
 std::optional<bool> AppSettings::get_steel_battalion_panel_open() const
@@ -1603,67 +1518,40 @@ void AppSettings::set_display_layout_fav(jsm::systems sys, u32 fav_idx, u32 layo
 // hotkey bindings
 // ---------------------------------------------------------------------------
 
-Binding AppSettings::get_hotkey(const char* action) const
+void AppSettings::set(hotkey id, const key_combination &inputs)
 {
-    if (!action || !action[0]) return Binding{};
-    if (!m_ini.has("hotkeys")) return Binding{};
-    const auto &sec = ini_section("hotkeys");
-    if (!sec.has(action)) return Binding{};
-    return Binding::from_ini(sec.get(action));
-}
-
-void AppSettings::set_hotkey(const char* action, const Binding& b)
-{
-    if (!action || !action[0]) return;
-    m_ini["hotkeys"][action] = b.to_ini();
+    const std::string key(hotkey_rows[static_cast<size_t>(id)].key), text = inputs.to_ini();
+    const auto &kept = ini_section("hotkeys");
+    if (kept.has(key) && kept.get(key) == text) return;
+    m_ini["hotkeys"][key] = text;
     save();
 }
 
-void AppSettings::clear_hotkey(const char* action)
+Binding AppSettings::default_hotkey(hotkey id)
 {
-    if (!action || !action[0]) return;
-    m_ini["hotkeys"][action] = default_hotkey(action).to_ini();
-    save();
+    const hotkey_row &row = hotkey_rows[static_cast<size_t>(id)];
+    if (row.source == BindingSource::Keyboard) return Binding::make_keyboard(static_cast<ImGuiKey>(row.input));
+    if (row.source == BindingSource::MouseButton) return Binding::make_mouse_button(row.input);
+    return {};
 }
 
-Binding AppSettings::default_hotkey(const char* action)
+key_combination AppSettings::get_lightgun_binding(hotkey id) const
 {
-    const std::string_view a = action ? action : "";
-    if (a == "fast_forward") return Binding::default_fast_forward();
-    if (a == "fullscreen") return Binding::make_keyboard(ImGuiKey_F11);
-    if (a == "save_state") return Binding::make_keyboard(ImGuiKey_F5);
-    if (a == "load_state") return Binding::make_keyboard(ImGuiKey_F7);
-    if (a == "prev_slot") return Binding::make_keyboard(ImGuiKey_F6);
-    if (a == "next_slot") return Binding::make_keyboard(ImGuiKey_F8);
-    if (a == "screenshot") return Binding::make_keyboard(ImGuiKey_F12);
-    if (a == "release_mouse_capture") return Binding::make_keyboard(ImGuiKey_ScrollLock);
-    if (a == "begin_keyboard_capture") return Binding::make_keyboard(ImGuiKey_Enter);
-    if (a == "toggle_input_capture") return Binding::make_mouse_button(3);
-    if (a == "pause") return Binding::make_keyboard(ImGuiKey_Space);
-    if (a == "console_menu") return Binding::make_keyboard(ImGuiKey_Escape);
-    if (a == "perf_overlay") return Binding::make_keyboard(ImGuiKey_F10);
-    // Every other action has none, among them mic_toggle and push_to_talk.
-    return Binding{};
-}
-
-Binding AppSettings::get_lightgun_binding(const char *action) const
-{
-    Binding b = get_hotkey(action);
+    const key_combination &b = get(id);
     if (!b.is_none()) return b;
     for (const lightgun_button &button : lightgun_buttons)
-        if (action && std::string_view(action) == button.key && button.default_mouse >= 0)
-            return Binding::make_mouse_button(button.default_mouse);
+        if (button.id == id && button.default_mouse >= 0) return Binding::make_mouse_button(button.default_mouse);
     return b;
 }
 
 int AppSettings::get_lightgun_border() const
 {
-    return std::clamp(get_setting_int("lightgun_border", 0), 0, static_cast<int>(std::size(lightgun_border_names)) - 1);
+    return std::clamp(get<setting::lightgun_border>(), 0, static_cast<int>(std::size(lightgun_border_names)) - 1);
 }
 
 void AppSettings::set_lightgun_border(int border)
 {
-    set_setting_int("lightgun_border", border);
+    set<setting::lightgun_border>(border);
 }
 
 const char* AppSettings::sys_to_core_key(jsm::systems sys)
@@ -1805,39 +1693,29 @@ void AppSettings::shadow_transient(const std::string &section, const std::string
 
 bool AppSettings::get_states_in_saves_dir_global() const
 {
-    if (!m_ini.has("settings")) return false;
-    const auto &s = ini_section("settings");
-    if (!s.has("states_in_saves_dir")) return false;
-    return s.get("states_in_saves_dir") == "1";
+    return get<setting::states_in_saves_dir>();
 }
 void AppSettings::set_states_in_saves_dir_global(bool v)
 {
-    m_ini["settings"]["states_in_saves_dir"] = v ? "1" : "0";
-    save();
+    set<setting::states_in_saves_dir>(v);
 }
 
 bool AppSettings::get_sram_in_saves_dir_global() const
 {
-    if (!m_ini.has("settings")) return false;
-    const auto &s = ini_section("settings");
-    if (!s.has("sram_in_saves_dir")) return false;
-    return s.get("sram_in_saves_dir") == "1";
+    return get<setting::sram_in_saves_dir>();
 }
 void AppSettings::set_sram_in_saves_dir_global(bool v)
 {
-    m_ini["settings"]["sram_in_saves_dir"] = v ? "1" : "0";
-    save();
+    set<setting::sram_in_saves_dir>(v);
 }
 
-bool AppSettings::get_restore_persistent_stores_from_state_global() const {
-    if (!m_ini.has("settings")) return false;
-    const auto &s = ini_section("settings");
-    if (!s.has("restore_persistent_stores_from_state")) return false;
-    return s.get("restore_persistent_stores_from_state") == "1";
+bool AppSettings::get_restore_persistent_stores_from_state_global() const
+{
+    return get<setting::restore_persistent_stores_from_state>();
 }
-void AppSettings::set_restore_persistent_stores_from_state_global(bool v) {
-    m_ini["settings"]["restore_persistent_stores_from_state"] = v ? "1" : "0";
-    save();
+void AppSettings::set_restore_persistent_stores_from_state_global(bool v)
+{
+    set<setting::restore_persistent_stores_from_state>(v);
 }
 
 // ---------------------------------------------------------------------------
@@ -1863,41 +1741,29 @@ static bool core_get_bool(const mINI::INIStructure& ini,
 
 bool AppSettings::get_show_virtual_controller_global() const
 {
-    if (!m_ini.has("settings")) return true;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("show_virtual_controller")) return true;
-    try { return std::stoi(sec.get("show_virtual_controller")) != 0; } catch (...) { return true; }
+    return get<setting::show_virtual_controller>();
 }
 void AppSettings::set_show_virtual_controller_global(bool v)
 {
-    m_ini["settings"]["show_virtual_controller"] = v ? "1" : "0";
-    save();
+    set<setting::show_virtual_controller>(v);
 }
 
 bool AppSettings::get_show_virtual_keyboard_global() const
 {
-    if (!m_ini.has("settings")) return true;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("show_virtual_keyboard")) return true;
-    try { return std::stoi(sec.get("show_virtual_keyboard")) != 0; } catch (...) { return true; }
+    return get<setting::show_virtual_keyboard>();
 }
 void AppSettings::set_show_virtual_keyboard_global(bool v)
 {
-    m_ini["settings"]["show_virtual_keyboard"] = v ? "1" : "0";
-    save();
+    set<setting::show_virtual_keyboard>(v);
 }
 
 bool AppSettings::get_stick_as_dpad() const
 {
-    if (!m_ini.has("settings")) return true;
-    const auto &sec = ini_section("settings");
-    if (!sec.has("stick_as_dpad")) return true; // default: on
-    try { return std::stoi(sec.get("stick_as_dpad")) != 0; } catch (...) { return true; }
+    return get<setting::stick_as_dpad>();
 }
 void AppSettings::set_stick_as_dpad(bool v)
 {
-    m_ini["settings"]["stick_as_dpad"] = v ? "1" : "0";
-    save();
+    set<setting::stick_as_dpad>(v);
 }
 
 std::string AppSettings::get_console_value(const char *key) const

@@ -234,9 +234,10 @@ bool core::merge_draw(graphics::draw_capture_t &s) {
 #if defined(NVXX_KEPT_VERTICES)
     extend_raw_span(*last, before, s.raw.size(), runs, nruns, run_bytes);
 #endif
-    if (s.raw.capacity() && host.raw_spares.size() < command_spares::raw_kept) host.raw_spares.push_back(std::move(s.raw));
-    if (s.raw_indices.capacity() && host.raw_index_spares.size() < command_spares::raw_kept)
-        host.raw_index_spares.push_back(std::move(s.raw_indices));
+    if (host.spares_budget) {
+        host.spares_budget->keep(host.raw_spares, s.raw);
+        host.spares_budget->keep(host.raw_index_spares, s.raw_indices);
+    }
     return true;
 }
 

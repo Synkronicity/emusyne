@@ -616,6 +616,10 @@ struct core final : jsm_system {
     i32 network_wanted{-1};
     // A patch that makes the game draw 16:9 is in place: the picture is 16:9 whatever the EEPROM says.
     std::atomic<bool> patch_widescreen{};
+    // The picture's shape as the frontend asks for it, for this game: automatic by the mode, the EEPROM, the title
+    // and its patches (update_display_aspect); or one shape always, as for a disc image patched to draw 16:9.
+    enum class picture_shapes : i32 { automatic, standard, wide };
+    std::atomic<picture_shapes> picture_shape{picture_shapes::automatic};
     u32 title_fixes_for{~0u};
     bool title_entered{};
     // The kernel's animation runs a frame a Present.

@@ -16,6 +16,8 @@
 #include "helpers/enums.h"
 #include "helpers/int.h"
 #include "bios_service.h"
+#include "hotkey_table.h"
+#include "key_combination.h"
 #include "library_scan.h"
 
 struct imgui_emusyne_app;
@@ -96,6 +98,8 @@ struct console_ui {
     void toggle_fullscreen(imgui_emusyne_app &app);
     // The menu over a running game is open.
     [[nodiscard]] bool in_menu() const { return menu_open; }
+    // A key that writes is text: the screen shown has a search the keys type into.
+    [[nodiscard]] bool keys_write() const { return letters_are_text || search_typing; }
     // The pads are this interface's: its menu is open, or it waits for the buttons that closed it to come up.
     [[nodiscard]] bool holds_input() const { return menu_open || resume_pending; }
     // The strip across the top of a running game that a click opens the menu from (the mouse went to the top
@@ -139,7 +143,7 @@ struct console_ui {
                       patch, patch_wide, patch_remove, patch_add,
                       quit } kind{heading};
         std::string label;
-        std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID;
+        std::string key;         // the option's key; system: its family's ID;
                                  // xbox_hardware: its machine configuration field; voice_input and voice_output: the
                                  // voice device's label
         int index{};             // pad_player: the pad; mouse_gun_replace: the port; invert_y and the dead zones: 0 the left, 1 the right;
@@ -148,6 +152,7 @@ struct console_ui {
         u64 device{};            // port_device: the device whose port it is (key: the port's id)
         int port{1};             // invert_y, the dead zones, game_input_flag and _percent (key: the setting's): the
                                  // controller's port
+        ::hotkey action{::hotkey::count}; // hotkey: which
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
     // mappings: all systems', and a controller type's.
@@ -318,16 +323,19 @@ private:
     const core_family_description *computer_asked{};
     bool full_gui_asked{};                    // the full GUI's notice is up
     std::string full_gui_toast;               // what its OK says after
-    bool report_shown{};                      // Save bug report's panel is up
+    bool report_shown{};                      // Make a bug report's panel is up
     bool report_waiting{};                    // the report it asked for, not yet written (follow_bug_report)
     // The keyboard and mouse were used last, not a controller: the hints name keys.
     bool keys_last{};
     bool keys_ours{};                         // the keyboard is the screens' (no full GUI window has it)
-    // The Hotkeys page's wait for an input, which becomes the hotkey of the action named (none: no wait). The
-    // buttons and keys are the wait's: nothing else reads them.
-    std::string binding_key, binding_label;
+    // The Hotkeys page's wait for an input, which becomes binding_action's, or a button mapping row's. The buttons
+    // and keys are the wait's: nothing else reads them.
+    enum class wait_for { nothing, hotkey, mapping } waits{};
+    ::hotkey binding_action{::hotkey::count};
+    combination_capture binding_wait; // the hotkey's
+    std::string binding_label;
     double binding_until{};                   // the wait ends with nothing chosen
-    // A button mapping row's wait (binding_key names it too): the row, whose kind says whether a controller's input
+    // A button mapping row's wait: the row, whose kind says whether a controller's input
     // or a key answers it.
     settings_row binding_row;
     // The controller type the "this controller" mapping page shows (a device type id).
@@ -400,6 +408,7 @@ private:
     std::vector<int> library_results;         // the index's places the query finds
     bool library_results_stale{true};
     bool library_typing{};                    // the search shows: the keys type into it
+    bool letters_are_text{};                  // it does, or they open it (the home, a games list)
     bool library_keys_typed{};                // the keyboard typed into it: the on-screen keyboard hides
     bool library_in_keys{};                   // the focus is on the on-screen keyboard, not the games
     int osk_focus{};                          // the on-screen keyboard's focused key
@@ -482,8 +491,8 @@ private:
     // `no` null: A's answer alone, which B gives too.
     int question_panel(const nav_input &nav, const std::string &title, const std::string &message, const char *yes,
                        const char *no);
-    // Save bug report (the menu over a game, Other settings): the report, without a capture, and its panel,
-    // which says where it went.
+    // Make a bug report (the menu over a game, Other settings): the report, an Xbox game's with a Render Inspector
+    // capture, and its panel, which says where it went.
     void save_bug_report(imgui_emusyne_app &app);
     void render_bug_report_panel(imgui_emusyne_app &app, const nav_input &nav);
     // Its report written after its panel was closed: a toast says where it went.

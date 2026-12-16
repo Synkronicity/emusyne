@@ -169,13 +169,19 @@ void render_batch::give_back_raw(std::vector<std::vector<u8>> &raw, std::vector<
         }
     if (!spares || (raw.empty() && raw_indices.empty())) return;
     std::lock_guard hold(spares->lock);
-    keep_storage(spares->raw, raw);
-    keep_storage(spares->raw_indices, raw_indices);
+    for (auto &v : raw) spares->budget.keep(spares->raw, v);
+    for (auto &v : raw_indices) spares->budget.keep(spares->raw_indices, v);
 }
 
 render_batch render_source::take(core &gpu, bool display) {
     render_batch batch;
     batch.spares = spares;
+    if (gpu.host.spares_budget.get() != &spares->budget) {
+        // Another renderer's, or the first: the buffers kept so far are in no count of this one's.
+        gpu.host.raw_spares.clear();
+        gpu.host.raw_index_spares.clear();
+        gpu.host.spares_budget = std::shared_ptr<spare_budget>(spares, &spares->budget);
+    }
     batch.commands = std::move(gpu.host.render_commands);
     gpu.host.render_commands.clear();
     gpu.host.composed_reads.clear();
@@ -198,8 +204,8 @@ render_batch render_source::take(core &gpu, bool display) {
             spares->raw_tables.pop_back();
         }
 #endif
-        keep_storage(gpu.host.raw_spares, spares->raw);
-        keep_storage(gpu.host.raw_index_spares, spares->raw_indices);
+        spares->budget.move(gpu.host.raw_spares, spares->raw);
+        spares->budget.move(gpu.host.raw_index_spares, spares->raw_indices);
         keep_storage(gpu.host.part_spares, spares->parts);
     }
     gpu.host.flipped_at = ~0u;

@@ -911,7 +911,7 @@ endif()
 if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
     set(_gui_dir ${CMAKE_SOURCE_DIR}/emusyne-gui)
     add_executable(keybinding-ini-tests src/gui-tests/keybinding_ini_tests.cpp
-            ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
+            ${_gui_dir}/src/key_combination.cpp ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
             ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
             ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
     target_include_directories(keybinding-ini-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui
@@ -925,12 +925,12 @@ if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
 
     # The settings, each test in a folder of its own: the command line's machine files against a choice made by hand, and
     # the values against the ini's text.
-    foreach(settings_test launch-values app-settings)
+    foreach(settings_test launch-values app-settings hotkey-combinations)
         string(REPLACE "-" "_" _settings_test_file ${settings_test})
         add_executable(${settings_test}-tests src/gui-tests/${_settings_test_file}_tests.cpp
                 ${_gui_dir}/src/app_settings.cpp ${_gui_dir}/src/bios_service.cpp ${_gui_dir}/src/host_profile.cpp
                 ${_gui_dir}/src/legacy_text.cpp ${_gui_dir}/src/input_layers.cpp ${_gui_dir}/src/keymap_translate.cpp
-                ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
+                ${_gui_dir}/src/hotkey_input.cpp ${_gui_dir}/src/key_combination.cpp ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
                 ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
                 ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
         target_include_directories(${settings_test}-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui

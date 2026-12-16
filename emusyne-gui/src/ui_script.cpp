@@ -70,13 +70,55 @@ bool ui_script::load(const char *path) {
         size_t start = line.find_first_not_of(" \t");
         if (start == std::string::npos) continue;
         lines.push_back(line.substr(start));
+        wants_pad |= lines.back().rfind("button ", 0) == 0;
     }
     loaded = true;
     std::fprintf(stderr, "[ui-script] %s: %zu steps\n", path, lines.size());
     return true;
 }
 
+void ui_script::attach_pad() {
+    wants_pad = false;
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.vendor_id = 0x4a53;
+    desc.product_id = 0x0001;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+    desc.name = "UI script pad";
+    if (const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc)) pad = SDL_OpenJoystick(id);
+    if (!pad) {
+        std::fprintf(stderr, "[ui-script] no pad of its own: %s\n", SDL_GetError());
+        return;
+    }
+    for (const SDL_GamepadAxis trigger : {SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER})
+        SDL_SetJoystickVirtualAxis(pad, trigger, SDL_JOYSTICK_AXIS_MIN);
+}
+
+// SDL's names ("back", "leftshoulder", "lefttrigger"), joined by '+': held together for `frames`.
+bool ui_script::hold_buttons(const std::string &names, i32 frames) {
+    std::istringstream list(names);
+    for (std::string name; std::getline(list, name, '+');) {
+        const i32 button = SDL_GetGamepadButtonFromString(name.c_str()), axis = SDL_GetGamepadAxisFromString(name.c_str());
+        if (!pad || (button < 0 && axis < 0)) return false;
+        if (button >= 0) SDL_SetJoystickVirtualButton(pad, button, true);
+        else SDL_SetJoystickVirtualAxis(pad, axis, SDL_JOYSTICK_AXIS_MAX);
+        buttons.push_back({button, button >= 0 ? -1 : axis, frames});
+    }
+    return true;
+}
+
 void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
+    if (wants_pad) attach_pad();
+    for (held_button &b : buttons) {
+        if (--b.frames > 0) continue;
+        if (b.button >= 0) SDL_SetJoystickVirtualButton(pad, b.button, false);
+        else SDL_SetJoystickVirtualAxis(pad, b.axis, SDL_JOYSTICK_AXIS_MIN);
+    }
+    std::erase_if(buttons, [](const held_button &b) { return b.frames <= 0; });
     for (size_t i = 0; i < held.size();) {
         if (--held[i].frames <= 0) {
             io.AddKeyEvent(static_cast<ImGuiKey>(held[i].key), false);
@@ -167,6 +209,13 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         f32 dy = 0;
         if (words >> dy) io.AddMouseWheelEvent(0.0f, dy);
         else bad();
+    } else if (verb == "button") {
+        // button NAME[+NAME...] [frames]: on the script's own controller, for the program to read as any other.
+        std::string names;
+        i32 frames = 1;
+        words >> names;
+        if (!(words >> frames)) frames = 1;
+        if (!hold_buttons(names, frames)) bad();
     } else if (verb == "pad") {
         std::string button;
         words >> button;
