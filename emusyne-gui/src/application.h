@@ -86,6 +86,13 @@ void set_xbox_scaling_setting(AppSettings &settings, int value);
 // A game's frame limit, kept per game: 0 the display's (xbox_display_frame_limit), 1 60 a second, 2 30, 3 none.
 int xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id);
 void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id, int value);
+// That setting's value as the menus name it, by the machine's frame rate: "60 fps" is "50 fps" in a 50 Hz mode.
+std::string xbox_frame_limit_name(int value, double machine_fps);
+// The shape a game's picture is shown in, kept per game: 0 Automatic, 1 always 4:3, 2 always 16:9
+// (XBOX::core::picture_shapes).
+int xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id);
+void set_xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id, int value);
+const char *xbox_picture_shape_name(int value);
 // The vblanks a frame the display's own limit holds a machine of that frame rate to: 0 unless the display takes
 // a frame every two to four vblanks (Gamescope's frame limit at 30 over a 60 Hz machine; only Gamescope says).
 int xbox_display_frame_limit(double machine_fps);
