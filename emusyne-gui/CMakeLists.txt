@@ -70,6 +70,8 @@ target_sources(
         src/bug_report.h
         src/benchmark_bundle.cpp
         src/benchmark.h
+        src/key_combination.cpp
+        src/hotkey_input.cpp
         src/keybinding.cpp
         src/keybinding.h
         src/keymap_translate.cpp

@@ -466,7 +466,7 @@ u8 joy_hat_pressed(i32 device, i32 hat) {
     return static_cast<u8>(j->cur_hat[static_cast<size_t>(hat)] & ~j->prev_hat[static_cast<size_t>(hat)]);
 }
 
-captured_input capture(bool fresh) {
+std::vector<captured_input> capture_all(bool fresh) {
     // Each device's axes where the wait began, taken again when the devices change.
     static std::vector<std::vector<f32>> rest;
     static u32 rest_rev = 0;
@@ -479,42 +479,43 @@ captured_input capture(bool fresh) {
             for (i32 a = 0; a < devices[d].info.axes; ++a) rest[d].push_back(axis_value(devices[d], a));
         rest_rev = devices_rev;
     }
-    captured_input got;
+    std::vector<captured_input> all;
     for (size_t d = 0; d < devices.size(); ++d) {
         const device_entry &e = devices[d];
+        captured_input got;
         got.device = static_cast<i32>(d);
         got.pad = e.info.pad;
         if (e.info.pad >= 0) {
-            for (i32 b = 0; b < NB && e.info.pad < MAXPADS; b++)
-                if (cur_btn[e.info.pad][b] && !prev_btn[e.info.pad][b]) { got.kind = captured_input::pad_button; got.index = b; return got; }
+            got.kind = captured_input::pad_button;
+            for (got.index = 0; got.index < NB && e.info.pad < MAXPADS; ++got.index)
+                if (cur_btn[e.info.pad][got.index] && !prev_btn[e.info.pad][got.index]) all.push_back(got);
             continue;
         }
-        for (i32 b = 0; b < e.info.buttons; ++b)
-            if (joy_button_pressed(got.device, b)) { got.kind = captured_input::joy_button; got.index = b; return got; }
-        for (i32 h = 0; h < e.info.hats; ++h)
-            if (const u8 on = joy_hat_pressed(got.device, h)) {
-                got.kind = captured_input::joy_hat;
-                got.index = h;
+        got.kind = captured_input::joy_button;
+        for (got.index = 0; got.index < e.info.buttons; ++got.index)
+            if (joy_button_pressed(got.device, got.index)) all.push_back(got);
+        got.kind = captured_input::joy_hat;
+        for (got.index = 0; got.index < e.info.hats; ++got.index)
+            if (const u8 on = joy_hat_pressed(got.device, got.index)) {
                 got.hat = on & SDL_HAT_UP ? SDL_HAT_UP : on & SDL_HAT_RIGHT ? SDL_HAT_RIGHT : on & SDL_HAT_DOWN ? SDL_HAT_DOWN : SDL_HAT_LEFT;
-                return got;
+                all.push_back(got);
             }
     }
     for (size_t d = 0; d < devices.size() && d < rest.size(); ++d) {
         const device_entry &e = devices[d];
         for (i32 a = 0; a < e.info.axes && a < static_cast<i32>(rest[d].size()); ++a) {
             const f32 v = axis_value(e, a), from = rest[d][static_cast<size_t>(a)];
-            if (v - from > CAP_THRESH || from - v > CAP_THRESH) {
-                got.kind = e.info.pad >= 0 ? captured_input::pad_axis : captured_input::joy_axis;
-                got.device = static_cast<i32>(d);
-                got.pad = e.info.pad;
-                got.index = a;
-                got.positive = v > from;
-                got.rest = from;
-                return got;
-            }
+            if (v - from > CAP_THRESH || from - v > CAP_THRESH)
+                all.push_back({.kind = e.info.pad >= 0 ? captured_input::pad_axis : captured_input::joy_axis,
+                               .device = static_cast<i32>(d), .pad = e.info.pad, .index = a, .positive = v > from, .rest = from});
         }
     }
-    return {};
+    return all;
+}
+
+captured_input capture(bool fresh) {
+    const auto all = capture_all(fresh);
+    return all.empty() ? captured_input{} : all.front();
 }
 
 } // namespace gp

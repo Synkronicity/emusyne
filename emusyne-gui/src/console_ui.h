@@ -17,6 +17,7 @@
 #include "helpers/int.h"
 #include "bios_service.h"
 #include "hotkey_table.h"
+#include "key_combination.h"
 #include "library_scan.h"
 
 struct imgui_emusyne_app;
@@ -95,6 +96,8 @@ struct console_ui {
     void toggle_fullscreen(imgui_emusyne_app &app);
     // The menu over a running game is open.
     [[nodiscard]] bool in_menu() const { return menu_open; }
+    // A key that writes is text: the screen shown has a search the keys type into.
+    [[nodiscard]] bool keys_write() const { return letters_are_text || search_typing; }
     // The pads are this interface's: its menu is open, or it waits for the buttons that closed it to come up.
     [[nodiscard]] bool holds_input() const { return menu_open || resume_pending; }
     // The strip across the top of a running game that a click opens the menu from (the mouse went to the top
@@ -327,6 +330,7 @@ private:
     // and keys are the wait's: nothing else reads them.
     enum class wait_for { nothing, hotkey, mapping } waits{};
     ::hotkey binding_action{::hotkey::count};
+    combination_capture binding_wait; // the hotkey's
     std::string binding_label;
     double binding_until{};                   // the wait ends with nothing chosen
     // A button mapping row's wait: the row, whose kind says whether a controller's input
@@ -402,6 +406,7 @@ private:
     std::vector<int> library_results;         // the index's places the query finds
     bool library_results_stale{true};
     bool library_typing{};                    // the search shows: the keys type into it
+    bool letters_are_text{};                  // it does, or they open it (the home, a games list)
     bool library_keys_typed{};                // the keyboard typed into it: the on-screen keyboard hides
     bool library_in_keys{};                   // the focus is on the on-screen keyboard, not the games
     int osk_focus{};                          // the on-screen keyboard's focused key

@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "helpers/int.h"
 
 namespace gp {
@@ -72,4 +73,5 @@ namespace gp {
         u8 hat{};          // a hat's direction (SDL_HAT_*)
     };
     captured_input capture(bool fresh);
+    std::vector<captured_input> capture_all(bool fresh); // every one this frame, the buttons and hats first
 }

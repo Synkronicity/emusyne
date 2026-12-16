@@ -31,6 +31,7 @@
     row(inspector_capture_3, None, 0, false) \
     row(mic_toggle, None, 0, false) \
     row(push_to_talk, None, 0, false) \
+    row(exit, None, 0, false) \
     row(lg_trigger, None, 0, false) \
     row(lg_start, None, 0, false) \
     row(lg_b, None, 0, false) \
