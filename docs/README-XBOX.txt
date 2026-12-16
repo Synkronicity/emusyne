@@ -66,7 +66,7 @@ GUI config
 ----------
 There's two GUI experiences, the "console" one and the "full GUI." Most people will want to stick with the "console" one. The "full GUI" one allows things like advanced setup and debugging with things like render inspector, texture inspector, etc. - in short, nothing most people need. And it's a lot more cluttered.
 
-Oh, and if you're playing on a controller, start + select (or their equivalents on your controller) for 3 seconds held brings up the menu with all these options.
+Oh, and if you're playing on a controller, start + select (or their equivalents on your controller) held for about half a second brings up the menu with all these options.
 
 Performance - DSP
 -----------
