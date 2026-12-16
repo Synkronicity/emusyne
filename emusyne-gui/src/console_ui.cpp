@@ -3066,7 +3066,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.settings.set_setting_bool("vrr_display", app.vrr_display);
         break;
     case settings_row::snap_refresh:
-        app.settings.set_setting_bool("snap_refresh", !app.settings.get_setting_bool("snap_refresh", false));
+        app.settings.set<setting::snap_refresh>(!app.settings.get<setting::snap_refresh>());
         break;
     case settings_row::notify_updates:
         app.settings.set_setting_bool("notify_updates", !app.settings.get_setting_bool("notify_updates", true));
@@ -3304,7 +3304,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
     case console_ui::settings_row::vrr_display: return app.vrr_display ? "On" : "Off";
-    case console_ui::settings_row::snap_refresh: return app.settings.get_setting_bool("snap_refresh", false) ? "On" : "Off";
+    case console_ui::settings_row::snap_refresh: return app.settings.get<setting::snap_refresh>() ? "On" : "Off";
     case console_ui::settings_row::notify_updates: return app.settings.get_setting_bool("notify_updates", true) ? "On" : "Off";
     case console_ui::settings_row::inspector_memory: {
         static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};
