@@ -56,6 +56,8 @@ struct board_port : coherence::board {
     bool (*system_alias)(void *, const dma_address &, u32 size, u32 &offset){};
     // PCRTC's raster status: the beam's scanline and whether it is in vertical blank.
     bool (*beam)(void *, u32 &line, bool &vblank){};
+    // PCRTC_START took a new address (the register holds it).
+    void (*flipped)(void *){};
     void (*renderer_wait)(void *){};
     // WAIT_FOR_IDLE: PGRAPH stalls there on hardware, but the pusher fetches on into CACHE1:
     // software sees the stall only through what follows it or by reading the pusher's state. The
@@ -121,6 +123,7 @@ struct core {
     std::array<u64, 16> pull_job_stops{};
     [[nodiscard]] bool pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted = true);
     u32 pull_job_mode{};
+    bool pull_inline{}; // this write's pull runs here, not on the job: a small kick the guest waits on
     bool pull_stop_for_job{};
     bool pull_wants_job{};
     // A GET read or a PUT needs the lap guard (guard_ring_lap) only with a fence within the writer's reach.
@@ -228,12 +231,15 @@ struct core {
         // targets read for the next frame's start hold what the flip showed, not draws made after it.
         const std::atomic<bool> *flush_at_flip{};
         bool flushes_at_flip() const { return flush_at_flip && flush_at_flip->load(std::memory_order_relaxed); }
+        bool scanout_catcher{}; // front-buffer changes are taken as they happen (PCRTC_START written by the CPU)
         struct {
             void *context{};
             void (*flush)(void *){};
             void (*settle)(void *, u32 begin, u32 end){};
             bool (*present)(void *, u32 offset, u32 pitch, u32 width, u32 height, u32 *out, u32 out_stride){};
             bool (*display)(void *, const scanout_geometry &){};
+            std::atomic<u64> *seal_due{}; // steady-clock ns when the picture a seal takes is due on screen; 0: none
+            std::atomic<u64> *field_due{}; // steady-clock ns of the current field's scheduled time, the pictures' grid
             const std::atomic<u32> *batches_waiting{};
             bool (*take_display)(void *, u32 *out, u32 out_stride, u32 width, u32 height){};
             bool (*show_frame)(void *, const scanout_geometry &, bool exact, u32 *out, u32 out_stride, u32 width,
@@ -632,6 +638,7 @@ private:
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
     bool renderer_holds(u32 subchannel, u32 method);
     bool waits_for_renderer_2d(u32 subchannel, u32 cls, u32 method) const;
+    [[nodiscard]] bool pull_job_takes_2d(u32 subchannel, u32 cls, u32 method) const;
     bool holding_for_renderer{};
     struct deferred_completion {
         // pattern_colour: PATT_COLOR0, through which Xbox Direct3D reports its pushbuffer progress.

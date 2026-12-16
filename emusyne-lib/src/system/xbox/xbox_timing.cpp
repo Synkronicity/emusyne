@@ -1,6 +1,7 @@
 #include "xbox_bus.h"
 #include "helpers/stall_watch.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -110,7 +111,7 @@ void core::advance_devices_to(u64 now, const device_dues &due) {
     // The frame's end comes after the devices' events of its time (the vblank among them).
     if (frame_end_armed && !frame_ended && now >= frame_event_at) {
         frame_ended = true;
-        frame_event_at += loop_steps.next();
+        frame_event_at += next_frame_step();
     }
 }
 
@@ -225,9 +226,12 @@ bool core::park_wait_loop() {
         dynamic.park_voids++;
         return false;
     }
+    if (pull_job_take_over()) { // the guest waits on what the job pulls: the CPU's thread pulls it, then it looks again
+        dynamic.park_voids++;
+        return false;
+    }
     dynamic.park_board = board;
     dynamic.last_park_eip = cpu.regs.EIP;
-    const bool on_job = pull_job_busy(); // pull_job_judge's share
     if (gpu.pull_deferred && !pull_job.on) take_deferred_pull_idle(); // TEMP: credited with the wait, the CPU idle through it
     if (apu_host.thread.enabled) apu_publish_horizon(dynamic.event_board);
     const u64 until = counter_at(dynamic.event_board);
@@ -284,7 +288,6 @@ bool core::park_wait_loop() {
     dynamic.park_wait_ticks += slept;
     dynamic.idle_wait_ticks += slept;
     dynamic.parks++;
-    if (on_job) pull_job.parked_ticks += slept;
     return true;
 }
 
@@ -501,11 +504,52 @@ void core::dynamic_refresh_tsc() {
 }
 
 void core::set_frame_rate(u32 hz) {
+    catcher_buffer = 0;
     frame_hz = hz;
     const u64 num = hz == 50 ? 50 : 60000, den = hz == 50 ? 1 : 1001;
     frame_cycles = timing_hz * den / num;
     vblank_steps = loop_steps = {frame_cycles, timing_hz * den % num, num, 0};
+    synced_frame_cycles = 0;
+    display_synced = false;
     pios.display.display.fps = static_cast<double>(num) / static_cast<double>(den); // the frontend paces by it
+}
+
+void core::take_display_sync() {
+    const u64 num = frame_hz == 50 ? 50 : 60000, den = frame_hz == 50 ? 1 : 1001;
+    u64 length = static_cast<u64>(static_cast<unsigned __int128>(display_sync_period_ns.load(std::memory_order_relaxed)) *
+                                  timing_hz / 1'000'000'000u);
+    if ((length > frame_cycles ? length - frame_cycles : frame_cycles - length) * 100 > frame_cycles) length = 0;
+    // Windows' compositor reports its refresh period a counter tick (0.1 us) apart from read to read.
+    if (length && synced_frame_cycles &&
+        (length > synced_frame_cycles ? length - synced_frame_cycles : synced_frame_cycles - length) < timing_hz / 1'000'000)
+        return;
+    if (length == synced_frame_cycles) return;
+    synced_frame_cycles = length;
+    display_synced = length != 0;
+    if (length) vblank_steps = loop_steps = {length, 0, 1, 0};
+    else vblank_steps = loop_steps = {frame_cycles, timing_hz * den % num, num, 0};
+    pios.display.display.fps = length ? static_cast<double>(timing_hz) / static_cast<double>(length)
+                                      : static_cast<double>(num) / static_cast<double>(den);
+}
+
+void core::hold_vblank_phase(u64 vblank_counter) {
+    const u64 phase_ns = display_sync_phase_ns.load(std::memory_order_relaxed);
+    if (!synced_frame_cycles || !phase_ns) return;
+    const u64 real_hz = dynamic.host.counter_hz;
+    const i64 span = static_cast<i64>(static_cast<unsigned __int128>(synced_frame_cycles) * real_hz / timing_hz);
+    const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const i64 phase = static_cast<i64>(dynamic.host.counter()) +
+                      static_cast<i64>(static_cast<__int128>(static_cast<i64>(phase_ns) - now_ns) *
+                                       static_cast<i64>(real_hz) / 1'000'000'000);
+    i64 off = (static_cast<i64>(vblank_counter) - phase) % span;
+    if (off > span / 2) off -= span;
+    if (off < -span / 2) off += span;
+    if (std::abs(off) <= static_cast<i64>(real_hz / 50000)) return;
+    const i64 trim = static_cast<i64>(static_cast<__int128>(std::clamp<i64>(off / 16, -span / 128, span / 128)) *
+                                      static_cast<i64>(timing_hz) / static_cast<i64>(real_hz));
+    gpu_vblank_at = static_cast<u64>(static_cast<i64>(gpu_vblank_at) - trim);
+    frame_event_trim -= trim;
 }
 
 void core::encoder_written(u8 reg) {

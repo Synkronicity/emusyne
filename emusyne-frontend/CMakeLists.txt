@@ -14,6 +14,7 @@ add_library(emusyne-frontend STATIC
         src/raw_disc_source.cpp  # Xbox game discs: loaded or streamed
         src/raw_disc_source.h
         src/xiso_loader.cpp  # Xbox game discs (XISO, XGD1)
+        src/audio_cd_folder.cpp  # a folder of songs as an audio CD
         src/xiso_loader.h
         src/host_fs_dir.cpp   # shared folders: host side of host_fs
         src/host_fs_dir.h
@@ -31,6 +32,7 @@ add_library(emusyne-frontend STATIC
         src/xbox_game_content.cpp  # the Xbox's: content and update folders, signed for a console on its E:
         src/xbox_game_content.h
         src/xbox_game_content_disk.cpp  # a disk file brought in line, with its console's key
+        src/xbox_patches.cpp  # Xbox games' IPS/BPS patches, kept per title and default.xbe beside the saves
         src/xbox_save_files.h
         src/xbox_save_console.cpp  # the console a disk's saves are signed on and the titles' keys (the Xbox core's EEPROM and certificate code)
         src/xbox_auto_scale.h

@@ -26,6 +26,9 @@ struct ImDrawList;
 struct Binding;
 union SDL_Event;
 
+// A family's other names, as the search finds it ("gba", "md", "dc"...): whether `name` is one, case aside.
+bool family_called(std::string_view family_id, std::string_view name);
+
 struct console_ui {
     bool active{};        // this interface alone; false: the full GUI over it
     bool available{true}; // under the full GUI too: false on Android, and for a benchmark, a replay or a recording
@@ -106,6 +109,10 @@ struct console_ui {
     [[nodiscard]] static bool perf_overlay_shown(const imgui_emusyne_app &app);
     [[nodiscard]] static int perf_numbers(const imgui_emusyne_app &app);
     [[nodiscard]] static int perf_graph(const imgui_emusyne_app &app);
+    // The frame rate's averaging window: 0 1/15 s, 1 1/2 s, 2 1 s, 3 10 s (the default).
+    [[nodiscard]] static int perf_average(const imgui_emusyne_app &app);
+    [[nodiscard]] static double perf_average_seconds(int choice);
+    static constexpr const char *perf_average_names[]{"1/15 second", "1/2 second", "1 second", "10 seconds"};
     // What the overlay shows now: the numbers' level (0 none), and the graph's.
     [[nodiscard]] int stats_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_numbers(app) : 0; }
     [[nodiscard]] int graph_level(imgui_emusyne_app &app) const { return perf_overlay_shown(app) ? perf_graph(app) : 0; }
@@ -123,12 +130,13 @@ struct console_ui {
         enum kind_t { heading, note, model, option, advanced_toggle, fast_forward, on_boot, stick_dpad, audio, audio_preset, audio_reset, audio_rate, audio_ramp, other_settings, controllers,
                       pad_player, keyboard_player, mouse_port, mouse_gun_replace, port_device, port_layout_reset, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       game_input_flag, game_input_percent, memory_card, memory_card_new, memory_card_eject,
-                      bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, vrr_display, full_gui, picture_window, notify_updates, perf_log, inspector_memory, save_report, hotkeys, hotkey,
+                      bios_folder, bios_file, bios_find, games_folder, games_folder_add, window_mode, vrr_display, snap_refresh, full_gui, picture_window, notify_updates, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, xbox_hardware, systems, system, systems_all, systems_none,
                       lightgun_border,
                       mic_enabled, mic_mode, mic_indicator, mic_input, mic_gain, mic_level, voice_input, voice_output,
                       mapping_all, mapping_type, map_type_choice, map_generic_pad, map_generic_key, map_type_pad,
                       map_type_key, map_reset,
+                      patch, patch_wide, patch_remove, patch_add,
                       quit } kind{heading};
         std::string label;
         std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID;
@@ -143,7 +151,16 @@ struct console_ui {
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys, Systems, and Controllers' button
     // mappings: all systems', and a controller type's.
-    enum class settings_page { system, audio, other, controllers, hotkeys, systems, mapping_all, mapping_type };
+    enum class settings_page { system, audio, other, controllers, hotkeys, systems, mapping_all, mapping_type, xbox_patches };
+    // The Xbox game's Patches page (the game menu's page 9), read as it opens and after each change: its patches
+    // (patch rows: key the file, index 1 when on; patch_wide: index 1 when it makes the game 16:9).
+    struct patch_line {
+        std::string file, status;
+        bool on{}, widescreen{};
+    };
+    std::vector<patch_line> patch_lines;
+    std::string patch_title, patch_why;
+    void read_patches(imgui_emusyne_app &app);
     // The orders the home's systems and a games list are in: the most recently used first, then those never
     // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
     enum class sort_mode { last_used, alphabetical, favorites };

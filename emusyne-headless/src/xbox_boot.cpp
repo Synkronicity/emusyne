@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cctype>
 #include <filesystem>
+#include "audio_cd_folder.h"
 #include <fstream>
 #include <memory>
 #include <limits>

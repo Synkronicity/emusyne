@@ -81,9 +81,29 @@ void after_install() {
     if (std::getenv("PARA_REAL_TS_DEBUG")) std::thread(real_ts_debug_thread).detach(); // TEMP
 }
 
-void guard_fpu(XBOX::core *) {}
+// The guest's CR0.TS and EM by a write-protected page beside the CPU, as on WHP: the host's CR0.TS
+// would cost a CLTS and a MOV to CR0, both serializing, around each checked store while the
+// guest's TS is set. TEMP PARA_FPU_GUARD=0 (test builds): the host's CR0.TS.
+bool fpu_guard_wanted() {
+    const char *setting = test_env("PARA_FPU_GUARD");
+    return !(setting && !std::strcmp(setting, "0"));
+}
+void guard_fpu(XBOX::core *xbox) {
+    if (u8 *const guard = xbox->fpu_guard_page(); guard && fpu_guard_wanted()) {
+        const bool guarded = set_fpu_guard_page(guard) && xbox->cpu.configure_fpu_guard(guard, &protect_fpu_guard);
+        std::fprintf(stderr, guarded ? "[kvm] FPU guard page: CR0.TS and EM by write protection\n"
+                                     : "[kvm] no FPU guard page: para mirrors CR0.TS\n");
+    }
+}
 #if EMUSYNE_HAS_CORE(pc)
-void guard_fpu(PC::core *) {}
+void guard_fpu(PC::core *pc) {
+    if (u8 *const guard = pc->cpu.fpu_guard_page(); guard && fpu_guard_wanted()) {
+        const bool guarded = set_fpu_guard_page(guard) &&
+            pc->cpu.visit([&](auto &cpu) { return cpu.configure_fpu_guard(guard, &protect_fpu_guard); });
+        std::fprintf(stderr, guarded ? "[kvm] FPU guard page: CR0.TS and EM by write protection\n"
+                                     : "[kvm] no FPU guard page: para mirrors CR0.TS\n");
+    }
+}
 #endif
 
 int host_reserve(void *, void *request) noexcept {
@@ -100,13 +120,14 @@ int host_reserve(void *, void *request) noexcept {
 }
 
 bool board_diagnostics() { return true; }
-[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { kvm_resume_fault_context(context); }
-// Stops the VM on the saved context's stack: the run loop reports a fault no one claimed.
+[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { resume_fault_context(context); }
+// Stops the VM on the saved context's stack (its context part): the run loop reports a fault no one claimed.
 [[noreturn]] inline void fault_fatal(fault_context &saved) {
-    asm volatile("mov %0, %%rsp; out %%al, $0xEB; ud2" ::"r"(&saved) : "memory");
+    asm volatile("mov %0, %%rsp; out %%al, $0xEB; ud2" ::"r"(static_cast<host_memory::x86_64_fault_context *>(&saved))
+                 : "memory");
     __builtin_unreachable();
 }
-constexpr bool fpu_guard_faults = false;
+constexpr bool fpu_guard_faults = true;
 inline void note_nm_from_c() { nm_from_c++; } // TEMP
 inline void note_nm_from_para() { nm_from_para++; } // TEMP: less nm_own below, the guest's own
 [[gnu::always_inline]] inline void note_nm_own(uint64_t pc) {
@@ -125,6 +146,9 @@ void report_xbox_timing() {
                  (unsigned long long)t.pv_eoi_skips, (unsigned long long)t.arms_from_idle,
                  (unsigned long long)t.arms_later, (unsigned long long)t.arms_earlier);
     std::fprintf(stderr, "[kvm] real TS: #NM from C %llu, from para's code %llu, of them para's own scratch %llu\n", (unsigned long long)nm_from_c, (unsigned long long)nm_from_para, (unsigned long long)nm_own); // TEMP
+    if (const auto g = get_fpu_guard_stats(); g.protects || g.hits || g.late_opens)
+        std::fprintf(stderr, "[kvm] FPU guard: protects=%llu hits=%llu late opens=%llu\n",
+                     (unsigned long long)g.protects, (unsigned long long)g.hits, (unsigned long long)g.late_opens);
     std::fprintf(stderr, "[kvm-apic] interrupts=%llu arms=%llu (already armed %llu) waits=%llu halts=%llu naps=%llu "
                          "checkpoint arms=%llu hits=%llu refused=%llu rep-stops=%llu wakes=%llu/%llu\n",
                  (unsigned long long)t.interrupts, (unsigned long long)t.arms, (unsigned long long)t.same_arms,

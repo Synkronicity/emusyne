@@ -2460,7 +2460,11 @@ VkDescriptorSet NVxx_renderer::make_descriptor(
     const std::array<VkImageView, 4> &views, const std::array<VkImageView, 4> &volumes,
     const std::array<VkImageView, 4> &signed_views, const std::array<VkSampler, 4> &samplers) {
     const texture_binding binding{views, volumes, signed_views, samplers};
-    if (const auto found = descriptor_sets.find(binding); found != descriptor_sets.end()) return found->second;
+    if (last_binding_set && binding == last_binding) return last_binding_set;
+    if (const auto found = descriptor_sets.find(binding); found != descriptor_sets.end()) {
+        last_binding = binding;
+        return last_binding_set = found->second;
+    }
     VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &descriptor_layout;
@@ -2499,7 +2503,8 @@ VkDescriptorSet NVxx_renderer::make_descriptor(
     writes[13].pBufferInfo = &far;
     vkUpdateDescriptorSets(ctx->device, static_cast<u32>(writes.size()) - (far_reads.buffer ? 0 : 1), writes.data(), 0, nullptr);
     descriptor_sets.emplace(binding, set);
-    return set;
+    last_binding = binding;
+    return last_binding_set = set;
 }
 
 void NVxx_renderer::submit_transfer(VkCommandBuffer command, VkBuffer staging, void *allocation) {
@@ -2691,7 +2696,8 @@ NVxx::target_blend NVxx_renderer::target_blend_for(const NVxx::graphics::draw_ca
 void NVxx_renderer::note_far_reads() {
     vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(far_reads.allocation), 0, VK_WHOLE_SIZE);
     const volatile u32 *bits = static_cast<const volatile u32 *>(far_reads.map);
-    for (u32 word = 0; word < target_kind_limit / 32 && word < far_kinds.size() / 32; ++word)
+    const size_t used = std::min<size_t>((target_kinds.size() + 31) / 32, far_kinds.size() / 32);
+    for (u32 word = 0; word < used; ++word)
         for (u32 set = bits[word]; set; set &= set - 1) {
             const u32 kind = word * 32 + static_cast<u32>(std::countr_zero(set));
             if (far_kinds[kind]) continue;
@@ -2889,6 +2895,7 @@ void NVxx_renderer::destroy_frame_resources() {
     descriptor_pools.clear();
     descriptor_pool_in_use = 0;
     descriptor_sets.clear();
+    last_binding_set = VK_NULL_HANDLE;
     if (occlusion_pool) vkDestroyQueryPool(ctx->device, occlusion_pool, nullptr);
     occlusion_pool = VK_NULL_HANDLE;
     occlusion_capacity = 0;
@@ -2987,6 +2994,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vkResetDescriptorPool(ctx->device, descriptor_pools[pool], 0);
     descriptor_pool_in_use = 0;
     descriptor_sets.clear();
+    last_binding_set = VK_NULL_HANDLE;
     ++render_generation;
     apply_textures(work);
     stage_textures(work);
@@ -3127,12 +3135,14 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         pass_channels = 0;
         ctx->CmdEndRendering(command_buffer);
         if (open_target->smaller_alias) [[unlikely]] give_larger_aliases(command_buffer, *open_target);
+        if (open_target->row_inner) [[unlikely]] give_row_holder(command_buffer, *open_target);
         open_target = nullptr;
     };
     const auto begin_pass = [&](gpu_surface *target) {
         if (open_target == target) return;
         end_pass();
         take_alias_colour(command_buffer, target);
+        if (target->row_inner) [[unlikely]] take_row_holder(command_buffer, *target);
         if (target->depth->under_colour)
             if (gpu_surface *over = colour_over_zeta(*target->depth); over && over != target)
                 colour_as_zeta(command_buffer, *target->depth, *over);
@@ -3236,7 +3246,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
         // a smaller target's pixels to the larger ones at its address first, which the textures may read (X-Men:
         // The Official Game composites its 256x256 shadow mask right after blurring into its first 128x128 pixels).
-        if (open_target && open_target != target && open_target->smaller_alias) [[unlikely]] end_pass();
+        if (open_target && open_target != target && (open_target->smaller_alias || open_target->row_inner)) [[unlikely]]
+            end_pass();
         const size_t index = static_cast<size_t>(&recorded - commands.data());
         const u8 sampled = work.sampled_targets.empty() ? 0xff : work.sampled_targets[index];
         const u32 sixths = target->sixths;
@@ -3470,7 +3481,12 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             if (((sampled >> stage) & 1) && texture && !texture->volume) {
                 const NVxx::graphics::tex_stage_t &read = command.stages[stage];
                 u32 x = 0, y = 0;
-                if (gpu_surface *source = sampled_surface(read)) {
+                gpu_surface *source = sampled_surface(read);
+                // The larger target it lies in drew its rows since (row_holder): they are the newer pixels.
+                if (source && source->row_inner) [[unlikely]]
+                    if (gpu_surface *holder = region_surface(read, x, y); holder && holder->drawn > source->drawn)
+                        source = nullptr;
+                if (source) {
                     // A swizzled texture's coordinates span its 2^u by 2^v texels, of which a target drawn with a
                     // smaller clip covers the top-left corner: the texture reads a copy of the target's image in that
                     // corner of an image of the texture's size. Volvo: Drive for Life draws its 640x480 scene into the
@@ -3830,6 +3846,7 @@ void NVxx_renderer::teardown() {
     for (auto &[key, surface] : surfaces) destroy_surface(surface);
     destroy_surface(scanout);
     surfaces.clear();
+    last_surface = nullptr;
     destroy_mip_chains();
     destroy_cube_images();
     for (auto &[key, depth] : depth_targets) destroy_depth(depth);

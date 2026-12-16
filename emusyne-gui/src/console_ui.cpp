@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "tinyfiledialogs.h"
+#include "ui_script.h"
 #include "folder_dialog.h"
 
 #include "application.h"
@@ -384,6 +385,21 @@ void request_quit() {
 }
 
 } // namespace
+
+bool family_called(std::string_view family_id, std::string_view name) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    std::string_view rest = family_synonyms(family_id);
+    while (!rest.empty()) {
+        const size_t bar = rest.find('|');
+        const std::string_view one = rest.substr(0, bar);
+        if (one.size() == name.size() && std::equal(one.begin(), one.end(), name.begin(),
+                                                     [&](char a, char b) { return lower(a) == lower(b); }))
+            return true;
+        if (bar == std::string_view::npos) break;
+        rest.remove_prefix(bar + 1);
+    }
+    return false;
+}
 
 bool console_ui::opens_full_gui(imgui_emusyne_app &app) { return app.settings.get_console_value("interface") == "desktop"; }
 // Fullscreen on or off: this interface's Window setting (Other settings'), or under the full GUI the
@@ -1087,7 +1103,7 @@ std::string console_ui::bios_row_value(imgui_emusyne_app &app, const settings_ro
     switch (r.status) {
     case bios_status::ok: color = rgba(110, 200, 110); return "Found";
     case bios_status::unknown_hash: color = rgba(220, 190, 80); return "Unknown version";
-    case bios_status::bad_hash: color = rgba(230, 110, 80); return "Wrong file";
+    case bios_status::bad_hash: color = rgba(220, 190, 80); return "Not supported (can try)";
     case bios_status::missing:
         if (r.file->optional) return "Not there (optional)";
         color = rgba(230, 110, 80);
@@ -1524,7 +1540,7 @@ void console_ui::open_audio_advanced(imgui_emusyne_app &app) {
 namespace {
 
 struct SAVE_ROW {
-    enum kind_t { heading, note, save, import, file, import_all, select_all, export_selected, delete_selected } kind{heading};
+    enum kind_t { heading, note, save, import, file, import_all, select_all, export_selected, delete_selected, soundtrack, soundtrack_add } kind{heading};
     std::string label, value;
     size_t title{}, save_index{};
     std::string path;
@@ -1611,6 +1627,17 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
         }
         rows.push_back({SAVE_ROW::heading, "Import", {}, page.titles.size()});
         rows.push_back({SAVE_ROW::import, "Import saves from a .zip…"});
+        // The custom soundtracks (the dashboard's Music): A exports one, X deletes it; WMA songs come in as one.
+        if (page.listed) {
+            rows.push_back({SAVE_ROW::heading, "Custom soundtracks", {}, page.titles.size()});
+            for (const xbox_soundtracks::soundtrack &st : page.soundtracks.soundtracks) {
+                char value[64];
+                std::snprintf(value, sizeof value, "%zu %s · %u:%02u", st.songs.size(), st.songs.size() == 1 ? "song" : "songs",
+                              st.milliseconds / 60000, st.milliseconds / 1000 % 60);
+                rows.push_back({SAVE_ROW::soundtrack, st.name, value, page.titles.size(), 0, std::to_string(st.id)});
+            }
+            rows.push_back({SAVE_ROW::soundtrack_add, "Add WMA songs as a soundtrack…"});
+        }
     }
     const auto focusable = [&](int i) {
         return i >= 0 && i < static_cast<int>(rows.size()) && rows[i].kind != SAVE_ROW::heading &&
@@ -1737,6 +1764,10 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
         page.select(page.titles[focus->title].id, focus_save->id, !focus_selected);
         return;
     }
+    if (focus && focus->kind == SAVE_ROW::soundtrack && nav.alt) {
+        page.remove_soundtrack(app, static_cast<u32>(std::strtoul(focus->path.c_str(), nullptr, 10)));
+        return;
+    }
     // An export goes to the exports folder, named for the game and the save.
     const auto export_now = [&](const std::string &save_id) {
         const xbox_saves::title_info &title = page.titles[focus->title];
@@ -1788,6 +1819,32 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
                 show_toast("Exported to " + std::filesystem::path(path).filename().string());
         }
         break;
+    case SAVE_ROW::soundtrack: {
+        const std::string folder = (std::filesystem::path(page.export_folder(app)) / "Soundtracks" / focus->label).string();
+        page.export_soundtrack(app, static_cast<u32>(std::strtoul(focus->path.c_str(), nullptr, 10)), folder);
+        break;
+    }
+    case SAVE_ROW::soundtrack_add: {
+        // WMA files, named for their folder (an album's folder, as music is kept).
+        std::string answer;
+        if (!ui_script_answer(answer)) {
+            const char *patterns[] = {"*.wma"};
+            const char *picked = tinyfd_openFileDialog("WMA songs for a new soundtrack", nullptr, 1, patterns, "WMA songs", 1);
+            answer = picked ? picked : "";
+        }
+        std::vector<std::string> files;
+        for (size_t at = 0; at < answer.size();) {
+            size_t end = answer.find('|', at);
+            if (end == std::string::npos) end = answer.size();
+            if (end > at) files.push_back(answer.substr(at, end - at));
+            at = end + 1;
+        }
+        if (files.empty()) break;
+        std::string name = std::filesystem::path(files[0]).parent_path().filename().string();
+        if (name.empty()) name = "My soundtrack";
+        page.import_soundtrack(app, name, files);
+        break;
+    }
     case SAVE_ROW::heading: case SAVE_ROW::note: break;
     }
 }
@@ -2283,6 +2340,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
 #if defined(_WIN32) || defined(__APPLE__)
         rows.push_back({settings_row::vrr_display, "Variable refresh rate display"});
 #endif
+        rows.push_back({settings_row::snap_refresh, "Sync to the display's refresh rate"});
         rows.push_back({settings_row::full_gui, "Full GUI"});
         rows.push_back({settings_row::picture_window, "Picture in its own window"});
 #if !defined(__ANDROID__)
@@ -2296,6 +2354,22 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::heading, "Light gun"});
         for (const lightgun_button &b : lightgun_buttons) rows.push_back({settings_row::hotkey, b.label, b.key});
         rows.push_back({settings_row::lightgun_border, "White border"});
+    } else if (page == settings_page::xbox_patches) {
+        if (!patch_why.empty()) {
+            rows.push_back({settings_row::note, patch_why});
+        } else {
+            rows.push_back({settings_row::heading, patch_title});
+            if (patch_lines.empty()) rows.push_back({settings_row::note, "No patches for this game yet"});
+            for (const patch_line &line : patch_lines) {
+                rows.push_back({settings_row::patch, line.file, line.file, line.on ? 1 : 0});
+                rows.push_back({settings_row::note, "    " + line.status});
+                rows.push_back({settings_row::patch_wide, "    Makes the game widescreen", line.file, line.widescreen ? 1 : 0});
+                rows.push_back({settings_row::patch_remove, "    Remove", line.file});
+            }
+            rows.push_back({settings_row::heading, ""});
+            rows.push_back({settings_row::patch_add, "Add a patch…"});
+            rows.push_back({settings_row::note, "While a patch is on, the Xbox's network is off"});
+        }
     } else if (page == settings_page::systems) {
         rows.push_back({settings_row::heading, "Every system"});
         rows.push_back({settings_row::systems_all, "All"});
@@ -2980,6 +3054,9 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.vrr_display = !app.vrr_display;
         app.settings.set_setting_bool("vrr_display", app.vrr_display);
         break;
+    case settings_row::snap_refresh:
+        app.settings.set_setting_bool("snap_refresh", !app.settings.get_setting_bool("snap_refresh", false));
+        break;
     case settings_row::notify_updates:
         app.settings.set_setting_bool("notify_updates", !app.settings.get_setting_bool("notify_updates", true));
         app.settings.set_setting_bool("notify_updates_asked", true);
@@ -3060,6 +3137,19 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.xbox_saves.message.clear();
         app.xbox_saves.refresh(app);
         break;
+    case settings_row::patch: case settings_row::patch_wide: case settings_row::patch_remove: case settings_row::patch_add: {
+        if ((row.kind == settings_row::patch_remove || row.kind == settings_row::patch_add) && step) return;
+        using change = imgui_emusyne_app::xbox_patch_change_kind;
+        const change kind = row.kind == settings_row::patch ? change::on
+                          : row.kind == settings_row::patch_wide ? change::widescreen
+                          : row.kind == settings_row::patch_remove ? change::remove : change::add;
+        std::string message;
+        const bool ok = app.xbox_patch_change(kind, row.key, !row.index, message);
+        if (!message.empty()) show_toast(message);
+        else if (ok) show_toast(xbox_patches::restart_notice);
+        read_patches(app);
+        break;
+    }
     case settings_row::systems:
         if (step) return;
         current = screen::systems;
@@ -3204,6 +3294,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::picture_window: return app.settings.get_setting_bool("picture_window", false) ? "On" : "Off";
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
     case console_ui::settings_row::vrr_display: return app.vrr_display ? "On" : "Off";
+    case console_ui::settings_row::snap_refresh: return app.settings.get_setting_bool("snap_refresh", false) ? "On" : "Off";
     case console_ui::settings_row::notify_updates: return app.settings.get_setting_bool("notify_updates", true) ? "On" : "Off";
     case console_ui::settings_row::inspector_memory: {
         static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};
@@ -3234,6 +3325,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         const core_family_description *f = get_hardware_catalog().find_core_family({row.key});
         return f && gui_family_chosen(app.settings, *f) ? "On" : "Off";
     }
+    case console_ui::settings_row::patch: case console_ui::settings_row::patch_wide: return row.index ? "On" : "Off";
     case console_ui::settings_row::systems: {
         const size_t on = app.offered_families().size(), all = app.available_families().size();
         return on == all ? "All" : std::to_string(on) + " of " + std::to_string(all);
@@ -3277,6 +3369,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
     case row_t::voice_input: case row_t::voice_output: case row_t::map_type_choice: case row_t::lightgun_border:
+    case row_t::patch: case row_t::patch_wide:
         return true;
     default: return false;
     }
@@ -3526,6 +3619,8 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                    "window and its capture hotkeys. More keeps more frames of a heavy game.";
         } else if (row.kind == settings_row::vrr_display) {
             help = imgui_emusyne_app::vrr_display_help;
+        } else if (row.kind == settings_row::snap_refresh) {
+            help = imgui_emusyne_app::snap_refresh_help;
         } else if (row.kind == settings_row::notify_updates) {
             help = "Once a day, ask GitHub whether a newer version of Emusyne is out, and tell you when you quit.";
         } else if (row.kind == settings_row::perf_log) {
@@ -3557,7 +3652,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                 switch (r.status) {
                 case bios_status::ok: help += " The right file."; break;
                 case bios_status::missing: help += r.file->optional ? " Optional." : " The system cannot start without it."; break;
-                case bios_status::bad_hash: help += " Not the file this system needs (another one, or damaged)."; break;
+                case bios_status::bad_hash: help += " Not a version this system supports (another one, or damaged), but the machine can try to start with it."; break;
                 case bios_status::unknown_hash: help += " A version this emulator does not know: it may work."; break;
                 case bios_status::unchecked: break;
                 }
@@ -3583,6 +3678,16 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                    "each one is.";
         } else if (row.kind == settings_row::window_mode) {
             help = "This interface fullscreen, or in a window.";
+        } else if (row.kind == settings_row::patch) {
+            help = "This patch to the game's default.xbe, on or off. " + std::string(xbox_patches::restart_notice) + " " +
+                   xbox_patches::network_notice;
+        } else if (row.kind == settings_row::patch_wide) {
+            help = "The patch makes the game draw 16:9, so the picture is 16:9 while it is on, whatever the console's "
+                   "video setting. Guessed from the patch's name; change it if the guess is wrong.";
+        } else if (row.kind == settings_row::patch_remove) {
+            help = "Removes Emusyne's copy of this patch; the file you added it from stays where it is.";
+        } else if (row.kind == settings_row::patch_add) {
+            help = std::string("An IPS or BPS file for this game's default.xbe. ") + xbox_patches::release_notice;
         } else if (row.kind == settings_row::systems || row.kind == settings_row::system) {
             help = "The systems this interface and the desktop's menus offer. With only one on, this is that "
                    "system's emulator: it opens on its games.";
@@ -5184,7 +5289,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     if (const device_type_description *type = menu_page == 6 ? get_hardware_catalog().find_device_type({mapping_type_id}) : nullptr)
         system = std::string(type->label);
     text_fit(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT,
-             menu_page == 8 ? "Save slots"
+             menu_page == 9 ? "Patches"
+             : menu_page == 8 ? "Save slots"
              : menu_page == 7 ? get_audio_ui_strings().page_title
              : menu_page >= 5 ? "Button mapping" : menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers"
              : menu_page == 2 ? "Other settings" : game,
@@ -5219,12 +5325,13 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
     if (menu_page) {
         if (nav.back) {
-            menu_page = menu_page == 7 ? audio_back : menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
+            menu_page = menu_page == 9 ? 0 : menu_page == 7 ? audio_back : menu_page >= 5 ? 3 : menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
             settings_focus = 0;
             list_scroll = 0;
             return;
         }
-        const settings_page page = menu_page == 7 ? settings_page::audio
+        const settings_page page = menu_page == 9 ? settings_page::xbox_patches
+                                 : menu_page == 7 ? settings_page::audio
                                  : menu_page == 6 ? settings_page::mapping_type
                                  : menu_page == 5 ? settings_page::mapping_all
                                  : menu_page == 4 ? settings_page::hotkeys
@@ -5238,7 +5345,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             hint("X", "None");
         } else if (page == settings_page::mapping_all || page == settings_page::mapping_type) {
             hint("Y", "Clear");
-        } else if (page != settings_page::controllers) {
+        } else if (page != settings_page::controllers && page != settings_page::xbox_patches) {
             hint("Y", "Quick menu");
         }
         hint("B", "Back");
@@ -5246,7 +5353,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, hard_disk, audio, controllers, settings, save_report, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, render_scale, scaling, stats, stats_numbers, stats_graph, stats_average, hard_disk, music_folder, audio, controllers, settings, save_report, patches, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5280,6 +5387,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({stats, "Performance overlay"});
     items.push_back({stats_numbers, "Performance numbers"});
     items.push_back({stats_graph, "Frame-time graph"});
+    items.push_back({stats_average, "Frame rate average"});
     items.push_back({keep_running, "Keep running with menus open"});
     std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
     for (const std::string &key : quick_options(app)) {
@@ -5350,12 +5458,14 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         items.push_back({header, "This game"});
         items.push_back({game_scale, "Resolution"});
         items.push_back({frame_limit, "Frame limit"});
+        items.push_back({patches, "Patches…"});
     }
     if (xbox) {
         items.push_back({header, "All games"});
         items.push_back({render_scale, "Resolution"});
         items.push_back({scaling, "Scaling"});
         if (app.can_change_xbox_disk()) items.push_back({hard_disk, "Change hard disk…"});
+        if (active) items.push_back({music_folder, "Put in a music folder as an audio CD…"});
     }
     items.push_back({header, ""});
     items.push_back({audio, get_audio_ui_strings().page_title});
@@ -5375,7 +5485,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             app.settings.set_state_slot(core_key, (slot + (step > 0 ? 1 : 9)) % 10);
         else if (action == stats) app.settings.set_setting_bool("perf_overlay_shown", !perf_overlay_shown(app));
         else if (action == stats_numbers) app.settings.set_setting_int("perf_numbers", (perf_numbers(app) + 4 + step) % 4);
-        else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 3 + step) % 3);
+        else if (action == stats_graph) app.settings.set_setting_int("perf_graph", (perf_graph(app) + 4 + step) % 4);
+        else if (action == stats_average) app.settings.set_setting_int("perf_average", (perf_average(app) + 4 + step) % 4);
         else if (action == game_scale || action == render_scale) step_scale(action == game_scale, step);
         else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
@@ -5433,8 +5544,11 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             static constexpr const char *levels[]{"Off", "FPS", "FPS and CPU", "Everything"};
             value = levels[perf_numbers(app)];
         } else if (action == stats_graph) {
-            static constexpr const char *levels[]{"Off", "Game frames", "Game and shown frames, lows"};
+            static constexpr const char *levels[]{"Off", "Displayed frames", "Displayed frames, lows",
+                                                  "Produced frames, lows"};
             value = levels[perf_graph(app)];
+        } else if (action == stats_average) {
+            value = perf_average_names[perf_average(app)];
         }
         else if (action == scaling) {
             static constexpr const char *names[]{"Sharp bilinear", "Bilinear", "Nearest neighbour"};
@@ -5500,13 +5614,27 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         menu_page = 8;
         slots_focus = slot;
         break;
-    case stats: case stats_numbers: case stats_graph: step_item(item, 1); break;
+    case stats: case stats_numbers: case stats_graph: case stats_average: step_item(item, 1); break;
     case game_scale: case render_scale: step_scale(action == game_scale, 1); break;
     case frame_limit: set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 1) % 4); break;
     case scaling: set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 1) % 3); break;
     case quick_option: case present_option: case rumble: case fullscreen: case keep_running: step_item(item, 1); break;
     case full_gui: active ? full_gui_on(app) : set_full_gui(app, false); break;
     case hard_disk: app.open_xbox_disk_change(); break;
+    case music_folder: {
+        // The dashboard plays the CD, and copies it into a soundtrack.
+        std::string folder;
+        if (!ui_script_answer(folder)) {
+            const char *picked = tinyfd_selectFolderDialog("A folder of songs (WAV, FLAC, MP3) as an audio CD", nullptr);
+            folder = picked ? picked : "";
+        }
+        std::string message;
+        if (!folder.empty()) {
+            app.insert_music_folder(folder, message);
+            show_toast(message);
+        }
+        break;
+    }
     case audio:
         audio_back = 0;
         menu_page = 7;
@@ -5516,6 +5644,12 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     case controllers:
         controllers_back = 0;
         menu_page = 3;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case patches:
+        read_patches(app);
+        menu_page = 9;
         settings_focus = 0;
         list_scroll = 0;
         break;
@@ -5553,7 +5687,16 @@ int console_ui::perf_numbers(const imgui_emusyne_app &app) {
 }
 
 int console_ui::perf_graph(const imgui_emusyne_app &app) {
-    return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 2);
+    return std::clamp(app.settings.get_setting_int("perf_graph", 0), 0, 3);
+}
+
+int console_ui::perf_average(const imgui_emusyne_app &app) {
+    return std::clamp(app.settings.get_setting_int("perf_average", 3), 0, 3);
+}
+
+double console_ui::perf_average_seconds(int choice) {
+    static constexpr double seconds[]{1.0 / 15.0, 0.5, 1.0, 10.0};
+    return seconds[std::clamp(choice, 0, 3)];
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
@@ -5807,4 +5950,23 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         const ImVec2 size = text_size(20 * s, toast.c_str());
         text(dl, 20 * s, {vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + 32 * s}, COL_TEXT, toast.c_str());
     }
+}
+
+void console_ui::read_patches(imgui_emusyne_app &app) {
+    patch_lines.clear();
+    patch_title.clear();
+    patch_why.clear();
+#if EMUSYNE_HAS_CORE(xbox)
+    const imgui_emusyne_app::xbox_patch_view view = app.xbox_patch_view_now();
+    if (!view.ok) {
+        patch_why = view.why;
+        return;
+    }
+    patch_title = view.title_name;
+    for (const xbox_patches::entry &entry : view.entries)
+        patch_lines.push_back({entry.file, imgui_emusyne_app::xbox_patch_status_text(view, entry), entry.on, entry.widescreen});
+#else
+    (void)app;
+    patch_why = "This build has no Xbox.";
+#endif
 }

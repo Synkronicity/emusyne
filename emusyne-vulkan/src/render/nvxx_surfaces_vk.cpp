@@ -3,6 +3,7 @@
 
 #ifdef JSM_VULKAN
 #include <algorithm>
+#include <tuple>
 #include <chrono>
 #include <cstring>
 
@@ -16,12 +17,21 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     const surface_key key{state.color_offset, state.zeta_offset, 0, 0,
                           state.pitch, state.zeta_pitch, NVxx::target_format(state.format), 0};
     u32 width = NVxx::surface_width(state), height = NVxx::surface_height(state);
+    if (last_surface && key == last_surface_key && width == last_surface_width && height == last_surface_height)
+        return last_surface;
+    const u32 asked_width = width, asked_height = height;
     if (auto extent = surface_extents.find(key); extent != surface_extents.end()) {
         width = std::max(width, extent->second.first);
         height = std::max(height, extent->second.second);
     }
     if (auto found = surfaces.find(key); found != surfaces.end()) {
-        if (found->second.width >= width && found->second.height >= height) return &found->second;
+        if (found->second.width >= width && found->second.height >= height) {
+            last_surface_key = key;
+            last_surface_width = asked_width;
+            last_surface_height = asked_height;
+            return last_surface = &found->second;
+        }
+        last_surface = nullptr;
         if (display_surface == &found->second) { display_surface = nullptr; display_view = VK_NULL_HANDLE; }
         width = std::max(width, found->second.width);
         height = std::max(height, found->second.height);
@@ -51,9 +61,11 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     vkCmdClearColorImage(initialize, surface.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          &black, 1, &color_range);
     submit_and_wait(initialize);
+    last_surface = nullptr;
     auto [it, inserted] = surfaces.emplace(key, surface);
     find_zeta_pairs();
     note_alias_sizes(state.color_offset);
+    note_row_aliases();
     return inserted ? &it->second : nullptr;
 }
 
@@ -346,6 +358,78 @@ void NVxx_renderer::give_larger_aliases(VkCommandBuffer command, gpu_surface &dr
         if (&other != &drawn && layout_aliases(drawn, other) && other.color &&
             (other.width > drawn.width || other.height > drawn.height))
             take_alias_colour(command, &other);
+}
+
+// A linear target can start inside a larger one's rows, at its pitch and format, and so hold the same pixels there: Need for
+// Speed: Most Wanted draws the second player's half of the screen into the frame buffer, then gives it its colour
+// treatment as a 640x240 target at the frame buffer's 240th row (issue 107). The holder drawn last, and where in it.
+NVxx_renderer::gpu_surface *NVxx_renderer::row_holder(const gpu_surface &inner, u32 &x, u32 &y) {
+    gpu_surface *found = nullptr;
+    const u32 bytes = NVxx::surface_bytes(inner.format);
+    if (inner.type != 1 || !bytes || !inner.pitch) return nullptr;
+    for (auto &[key, outer] : surfaces) {
+        if (&outer == &inner || !outer.color || outer.type != 1 || outer.pitch != inner.pitch ||
+            outer.sixths != inner.sixths || inner.color_offset <= outer.color_offset ||
+            NVxx::target_format(outer.format) != NVxx::target_format(inner.format) || (found && outer.drawn <= found->drawn))
+            continue;
+        const u32 within = inner.color_offset - outer.color_offset, row = within / outer.pitch;
+        const u32 column = (within % outer.pitch) / bytes;
+        if ((within % outer.pitch) % bytes || column + inner.width > outer.width || row + inner.height > outer.height)
+            continue;
+        found = &outer;
+        x = column;
+        y = row;
+    }
+    return found;
+}
+
+void NVxx_renderer::note_row_aliases() {
+    for (auto &[key, surface] : surfaces) {
+        u32 x = 0, y = 0;
+        surface.row_inner = row_holder(surface, x, y) != nullptr;
+    }
+}
+
+void NVxx_renderer::copy_rows(VkCommandBuffer command, gpu_surface &from, u32 from_x, u32 from_y, gpu_surface &to,
+                              u32 to_x, u32 to_y, u32 width, u32 height) {
+    const u32 sixths = to.sixths;
+    const u32 w = std::min(scaled(from_x + width, sixths) - scaled(from_x, sixths), scaled(to_x + width, sixths) - scaled(to_x, sixths));
+    const u32 h = std::min(scaled(from_y + height, sixths) - scaled(from_y, sixths), scaled(to_y + height, sixths) - scaled(to_y, sixths));
+    if (!w || !h) return;
+    const VkImageLayout was = from.color_layout;
+    image_barrier(command, from.color, VK_IMAGE_ASPECT_COLOR_BIT, from.color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(command, to.color, VK_IMAGE_ASPECT_COLOR_BIT, to.color_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+    region.srcOffset = {static_cast<i32>(scaled(from_x, sixths)), static_cast<i32>(scaled(from_y, sixths)), 0};
+    region.dstOffset = {static_cast<i32>(scaled(to_x, sixths)), static_cast<i32>(scaled(to_y, sixths)), 0};
+    region.extent = {w, h, 1};
+    vkCmdCopyImage(command, from.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region);
+    // The draw this pass begins with may read it as a texture.
+    if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        image_barrier(command, from.color, VK_IMAGE_ASPECT_COLOR_BIT, from.color_layout, was);
+}
+
+// The holder drew those rows since: the inner target begins with them.
+void NVxx_renderer::take_row_holder(VkCommandBuffer command, gpu_surface &inner) {
+    u32 x = 0, y = 0;
+    gpu_surface *holder = row_holder(inner, x, y);
+    if (!holder || holder->drawn <= inner.drawn) return;
+    copy_rows(command, *holder, x, y, inner, 0, 0, inner.width, inner.height);
+    inner.drawn = holder->drawn;
+    ++inner.other_writes;
+}
+
+// What the inner target drew is the holder's rows too, which it scans out or reads whole.
+void NVxx_renderer::give_row_holder(VkCommandBuffer command, gpu_surface &inner) {
+    u32 x = 0, y = 0;
+    gpu_surface *holder = row_holder(inner, x, y);
+    if (!holder) return;
+    copy_rows(command, inner, 0, 0, *holder, x, y, inner.width, inner.height);
+    holder->drawn = inner.drawn;
+    ++holder->other_writes;
+    holder->channels |= inner.channels;
 }
 
 // Splinter Cell draws its scene with its zeta buffer bound and composites its bloom
@@ -1574,6 +1658,7 @@ void NVxx_renderer::fit_commands(const std::vector<NVxx::graphics::render_comman
 }
 
 void NVxx_renderer::render_scale_now() {
+    last_surface = nullptr;
     if (!initialized) return;
     const u32 sixths = std::min(requested_sixths, fit_sixths);
     if (sixths == render_sixths) return;
@@ -1788,6 +1873,7 @@ bool NVxx_renderer::read_surface_pixels(gpu_surface &surface, u32 *destination) 
 
 void NVxx_renderer::measure_surfaces(const std::vector<NVxx::graphics::render_command> &commands) {
     surface_extents.clear();
+    last_surface = nullptr;
     for (const auto &command : commands) {
         if (std::holds_alternative<NVxx::graphics::report_capture_t>(command)) continue;
         const auto &state = NVxx::command_surface(command);
@@ -1856,6 +1942,7 @@ void NVxx_renderer::forget_images() {
     textures.clear();
     for (auto &[key, surface] : surfaces) destroy_surface(surface);
     surfaces.clear();
+    last_surface = nullptr;
     destroy_mip_chains();
     destroy_cube_images();
     for (auto &[key, depth] : depth_targets) destroy_depth(depth);
@@ -1879,29 +1966,46 @@ void NVxx_renderer::take_textures(NVxx::render_batch &batch) {
     apply_textures(batch);
 }
 
+// Targets at one address and zeta come in the order they were last drawn, the latest last, so a listing that names them
+// by address alone (inspect-replay's files) ends with the pixels drawn last there; and in an order of their own
+// whatever the map's, which depends on what the process held before.
 std::vector<NVxx_renderer::target_info> NVxx_renderer::held_targets() const {
-    std::vector<target_info> held;
+    std::vector<std::pair<target_info, u64>> held;
     for (const auto &[key, surface] : surfaces)
         if (surface.color)
-            held.push_back({surface.color_offset, surface.zeta_offset, surface.pitch,
-                            surface.depth ? surface.depth->zeta_pitch : 0, surface.format, surface.type, surface.width,
-                            surface.height});
-    std::sort(held.begin(), held.end(), [](const target_info &a, const target_info &b) {
-        return a.color_offset != b.color_offset ? a.color_offset < b.color_offset : a.zeta_offset < b.zeta_offset;
+            held.push_back({{surface.color_offset, surface.zeta_offset, surface.pitch,
+                             surface.depth ? surface.depth->zeta_pitch : 0, surface.format, surface.type, surface.width,
+                             surface.height},
+                            surface.drawn});
+    std::sort(held.begin(), held.end(), [](const auto &a, const auto &b) {
+        const target_info &x = a.first, &y = b.first;
+        return std::tie(x.color_offset, x.zeta_offset, a.second, x.width, x.height, x.pitch, x.format, x.type, x.zeta_pitch) <
+               std::tie(y.color_offset, y.zeta_offset, b.second, y.width, y.height, y.pitch, y.format, y.type, y.zeta_pitch);
     });
-    return held;
+    std::vector<target_info> targets;
+    targets.reserve(held.size());
+    for (const auto &[target, drawn] : held) targets.push_back(target);
+    return targets;
 }
 
+// The target held_targets named: several of other sizes or kinds may share its address, zeta, pitch and format. One
+// no longer held as it was (resized since) reads the latest drawn of those that share them.
 bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32> &destination) {
     finish_render();
+    gpu_surface *same = nullptr, *latest = nullptr;
     for (auto &[key, surface] : surfaces) {
         if (!surface.color || surface.color_offset != target.color_offset || surface.zeta_offset != target.zeta_offset ||
             surface.pitch != target.pitch || surface.format != target.format)
             continue;
-        destination.resize(static_cast<size_t>(surface.width) * surface.height);
-        return read_surface_pixels(surface, destination.data());
+        if (surface.type == target.type && surface.width == target.width && surface.height == target.height &&
+            (surface.depth ? surface.depth->zeta_pitch : 0) == target.zeta_pitch)
+            same = &surface;
+        if (!latest || surface.drawn > latest->drawn) latest = &surface;
     }
-    return false;
+    gpu_surface *read = same ? same : latest;
+    if (!read) return false;
+    destination.resize(static_cast<size_t>(read->width) * read->height);
+    return read_surface_pixels(*read, destination.data());
 }
 
 bool NVxx_renderer::read_latest_target(u32 color_offset, target_info &target, std::vector<u32> &destination) {

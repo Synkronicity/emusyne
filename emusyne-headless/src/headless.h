@@ -192,6 +192,7 @@ struct run_config {
     std::string ss_savefile;
     std::string ss_loadfile;
     std::string record_file;
+    std::vector<std::string> xbox_patches; // --xbox-patch: IPS/BPS files to default.xbe
     std::string replay_file;
     bool input_real_time{};
 };

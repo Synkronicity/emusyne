@@ -47,8 +47,7 @@ class MarkerIntervalTests(unittest.TestCase):
         self.assertEqual(self.load_record(text).guest_code, code)
         with self.assertRaisesRegex(SystemExit, "invalid guest snapshot source layout"):
             self.load_record(text.replace("4012", "4001"))
-        with self.assertRaisesRegex(SystemExit, "snapshot length/hash mismatch"):
-            self.load_record(text.replace(code.hex(), code.hex() + "90"))
+        self.assert_left_out(text.replace(code.hex(), code.hex() + "90"))
 
     def test_paired_crc_snapshot_and_independent_lanes(self):
         code = b"123456789"
@@ -57,8 +56,7 @@ class MarkerIntervalTests(unittest.TestCase):
                 f"{value:016x}\t0\nG\t0\t{code.hex()}\n")
         self.assertEqual(self.load_record(text).guest_code, code)
         for mask in (1, 1 << 32):
-            with self.assertRaisesRegex(SystemExit, "snapshot length/hash mismatch"):
-                self.load_record(text.replace(f"{value:016x}", f"{value ^ mask:016x}"))
+            self.assert_left_out(text.replace(f"{value:016x}", f"{value ^ mask:016x}"))
 
     def test_guest_snapshot_hash_and_length(self):
         code = bytes.fromhex("90c3")
@@ -68,8 +66,7 @@ class MarkerIntervalTests(unittest.TestCase):
         text = ("R\t0\t1\t0\tblock\t1000\t1010\t4000\t8000\t2\t2\t1b\t0\t0\t"
                 f"{h:016x}\t0\nG\t0\t90c3\n")
         self.assertEqual(self.load_record(text).guest_code, code)
-        with self.assertRaisesRegex(SystemExit, "snapshot length/hash mismatch"):
-            self.load_record(text.replace("G\t0\t90c3", "G\t0\t90cc"))
+        self.assert_left_out(text.replace("G\t0\t90c3", "G\t0\t90cc"))
 
     @unittest.skipUnless(importlib.util.find_spec("xxhash"), "optional XXH3 snapshots require xxhash")
     def test_xxh3_guest_snapshot_hash_and_length(self):
@@ -81,10 +78,8 @@ class MarkerIntervalTests(unittest.TestCase):
                     f"{h:016x}\t0\nG\t0\t{code.hex()}\n")
             self.assertEqual(self.load_record(text).guest_code, code)
             changed = bytes([code[0] ^ 1]) + code[1:]
-            with self.assertRaisesRegex(SystemExit, "snapshot length/hash mismatch"):
-                self.load_record(text.replace(f"G\t0\t{code.hex()}", f"G\t0\t{changed.hex()}"))
-            with self.assertRaisesRegex(SystemExit, "snapshot length/hash mismatch"):
-                self.load_record(text.replace(f"G\t0\t{code.hex()}", f"G\t0\t{code[:-1].hex()}"))
+            self.assert_left_out(text.replace(f"G\t0\t{code.hex()}", f"G\t0\t{changed.hex()}"))
+            self.assert_left_out(text.replace(f"G\t0\t{code.hex()}", f"G\t0\t{code[:-1].hex()}"))
             with mock.patch.dict("sys.modules", {"xxhash": None}):
                 with self.assertRaisesRegex(SystemExit, "XXH3 snapshots require Python package xxhash"):
                     self.load_record(text)
@@ -106,6 +101,28 @@ class MarkerIntervalTests(unittest.TestCase):
     def test_unknown_snapshot_hash_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, "unsupported code hash"):
             self.load_record("# code-hash=unknown\n")
+
+    def assert_left_out(self, text: str) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            record = self.load_record(text)
+        self.assertEqual(record.guest_code, b"")
+        self.assertIn("do not match their record's length or hash; left out: 0", stderr.getvalue())
+
+    def test_snapshot_past_its_cells_is_kept(self):
+        # A block that compiles in the callee of its last call: the hash and snapshot take in the callee's bytes.
+        code = bytes.fromhex("85c074f3e8d4f5ffff5357")
+        h = 14695981039346656037
+        for byte in code:
+            h = ((h ^ byte) * 1099511628211) & ((1 << 64)-1)
+        text = (f"R\t0\t1\t0\tblock\t1000\t1100\t4000\t8000\t3\t9\t1b\t0\t0\t{h:x}\t0\n"
+                "C\t0\t0\t4000\t85\t00\tc0\t2\nC\t0\t1\t4002\t74\t00\t00\t2\n"
+                "C\t0\t2\t4004\te8\t00\t00\t5\n"
+                f"G\t0\t{code.hex()}\n")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.load_record(text).guest_code, code)
+        self.assertIn("1 guest snapshots run past their cells", stderr.getvalue())
 
     def load_record(self, text: str) -> profile.Record:
         with tempfile.TemporaryDirectory() as directory:

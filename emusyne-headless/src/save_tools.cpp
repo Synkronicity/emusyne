@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "helpers/fatx/xbox_soundtracks.h"
+
 #include "helpers/fatx/fatx.h"
 #include "helpers/fatx/xbox_saves.h"
 #include "headless.h"
@@ -270,6 +272,95 @@ i32 run_save_tool(i32 argc, char **argv) {
         const fatx::check_report report = dst.check();
         print_report(to_letter, report);
         return report.clean() ? 0 : 1;
+    }
+    // --soundtrack-ls X.qcow2 | --soundtrack-add X.qcow2 NAME SONG.wma... | --soundtrack-rm X.qcow2 ID |
+    // --soundtrack-export X.qcow2 ID FOLDER: the custom soundtracks on E: (helpers/fatx/xbox_soundtracks).
+    if (!tool.rfind("--soundtrack-", 0)) {
+        const bool writes = tool == "--soundtrack-add" || tool == "--soundtrack-rm";
+        bool in_use = false;
+        std::string note;
+        const std::unique_ptr<qcow2::image> image = qcow2_host::open_disk(disk_path, writes, note, error, in_use);
+        if (!image || (writes && !image->writable())) {
+            std::fprintf(stderr, "%s: %s\n", disk_path.c_str(), error.empty() ? note.c_str() : error.c_str());
+            return 1;
+        }
+        fatx::qcow2_io io(*image);
+        fatx::volume e;
+        if (!e.open_partition(io, 'E')) {
+            std::fprintf(stderr, "%s: E: %s\n", disk_path.c_str(), e.error().c_str());
+            return 1;
+        }
+        if (tool == "--soundtrack-ls") {
+            xbox_soundtracks::database db;
+            if (!xbox_soundtracks::read(e, db, error)) {
+                std::fprintf(stderr, "%s\n", error.c_str());
+                return 1;
+            }
+            std::printf("%zu soundtracks, next soundtrack ID %u, next song ID %u\n", db.soundtracks.size(), db.next_soundtrack_id, db.next_song_id);
+            for (const auto &st : db.soundtracks) {
+                std::printf("%u \"%s\": %zu songs, %u:%02u\n", st.id, st.name.c_str(), st.songs.size(), st.milliseconds / 60000, st.milliseconds / 1000 % 60);
+                for (const auto &sg : st.songs)
+                    std::printf("   %s \"%s\" %u:%02u\n", xbox_soundtracks::song_file(sg).c_str(), sg.name.c_str(), sg.milliseconds / 60000, sg.milliseconds / 1000 % 60);
+            }
+            return 0;
+        }
+        if (tool == "--soundtrack-add") {
+            if (argc < 5) return -1;
+            std::vector<xbox_soundtracks::new_song> songs;
+            for (i32 n = 4; n < argc; ++n) {
+                std::FILE *f = std::fopen(argv[n], "rb");
+                xbox_soundtracks::new_song s;
+                s.name = std::filesystem::path(argv[n]).stem().string();
+                if (f) {
+                    u8 chunk[65536];
+                    for (size_t got; (got = std::fread(chunk, 1, sizeof chunk, f)) > 0;) s.bytes.insert(s.bytes.end(), chunk, chunk + got);
+                    std::fclose(f);
+                }
+                const auto info = xbox_soundtracks::read_wma(s.bytes);
+                if (info.ok && !info.title.empty()) s.name = info.title;
+                songs.push_back(std::move(s));
+            }
+            const std::time_t now = std::time(nullptr);
+            const std::tm local = *std::localtime(&now);
+            const u32 stamp = fatx::encode_time({static_cast<u32>(local.tm_year + 1900), static_cast<u32>(local.tm_mon + 1),
+                                                 static_cast<u32>(local.tm_mday), static_cast<u32>(local.tm_hour),
+                                                 static_cast<u32>(local.tm_min), static_cast<u32>(local.tm_sec)});
+            u32 id = 0;
+            if (!xbox_soundtracks::add(e, argv[3], songs, {stamp, stamp, stamp}, id, error) || !image->flush()) {
+                std::fprintf(stderr, "add failed: %s\n", error.c_str());
+                return 1;
+            }
+            std::printf("soundtrack %u \"%s\": %zu songs\n", id, argv[3], songs.size());
+            return 0;
+        }
+        if (tool == "--soundtrack-rm") {
+            if (argc < 4) return -1;
+            if (!xbox_soundtracks::remove(e, static_cast<u32>(std::strtoul(argv[3], nullptr, 10)), error) || !image->flush()) {
+                std::fprintf(stderr, "remove failed: %s\n", error.c_str());
+                return 1;
+            }
+            std::printf("soundtrack %s removed\n", argv[3]);
+            return 0;
+        }
+        if (tool == "--soundtrack-export") {
+            if (argc < 5) return -1;
+            std::filesystem::create_directories(argv[4]);
+            u32 files = 0;
+            if (!xbox_soundtracks::export_songs(e, static_cast<u32>(std::strtoul(argv[3], nullptr, 10)),
+                                                [&](const std::string &name, std::span<const u8> bytes) {
+                                                    std::FILE *f = std::fopen((std::filesystem::path(argv[4]) / name).string().c_str(), "wb");
+                                                    const bool ok = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+                                                    if (f) std::fclose(f);
+                                                    files += ok;
+                                                    return ok;
+                                                }, error)) {
+                std::fprintf(stderr, "export failed: %s\n", error.c_str());
+                return 1;
+            }
+            std::printf("%u songs to %s\n", files, argv[4]);
+            return 0;
+        }
+        return -1;
     }
     if (tool == "--fatx-put") {
         if (argc < 5) return -1;

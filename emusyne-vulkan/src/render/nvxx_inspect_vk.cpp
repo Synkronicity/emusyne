@@ -10,6 +10,7 @@
 #include <unordered_map>
 
 #include "component/gpu/nvxx/inspect.h"
+#include "helpers/test_env.h"
 
 bool NVxx_inspector::setup(vk_context *context) {
     if (renderer.ready()) return true;
@@ -17,7 +18,10 @@ bool NVxx_inspector::setup(vk_context *context) {
         renderer.teardown();
         return false;
     }
-    renderer.pipeline_cache_path.clear();
+    // The inspector's replays leave the frontend's pipeline cache alone; a test naming one of its own
+    // (NVXX_PIPELINE_CACHE: the corpus, one file per worker and mode) keeps it, written as the renderer closes, so its
+    // next pass starts with the pipelines this one compiled.
+    if (!test_env("NVXX_PIPELINE_CACHE")) renderer.pipeline_cache_path.clear();
     return true;
 }
 

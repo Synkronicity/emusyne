@@ -27,6 +27,7 @@ extern char **environ;
 #endif
 #include "build.h"
 #include "emusyne_build_config.h"
+#include "legacy_text.h"
 #include "application.h"
 #include "el1_host.h"
 #include "el1_profile.h"
@@ -74,6 +75,7 @@ extern char **environ;
 #include "gamepad_input.h"
 #include "fps_camera_controls.h"
 #include "ui_script.h"
+#include "audio_cd_songs.h"
 #include "xr_quest.h"
 #include "head_tracking.h"
 #include "spatial_audio_mac.h"
@@ -362,6 +364,9 @@ static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
     return past > 0 ? u64(past) : 0;
 }
 // Whether it is now a refresh after the given one (and not yet two): the window's image came then.
+static std::atomic<bool> g_vsync_virtual{false};
+static void set_virtual_vsync(u64, u64) {}
+static void clear_virtual_vsync() {}
 static bool refresh_later(u64 refresh) {
     const u64 period = g_host_vsync_period.load(std::memory_order_acquire), now = mach_absolute_time();
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
@@ -388,7 +393,23 @@ static double window_ns_per_tick() {
     }();
     return ns_per_tick;
 }
+// Where the window's tick comes from when the display's refresh is unknown: the console's own picture schedule
+// (set_virtual_vsync), held in the same units as the measured refresh so the pacing code is the same.
+static std::atomic<bool> g_vsync_virtual{false};
+static void set_virtual_vsync(u64 phase_steady_ns, u64 period_ns) {
+    const i64 from_now = i64(phase_steady_ns) - i64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now().time_since_epoch()).count());
+    g_window_vsync_period.store(u64(double(period_ns) / window_ns_per_tick()), std::memory_order_relaxed);
+    g_window_vsync.store(u64(i64(window_counter_now()) + i64(double(from_now) / window_ns_per_tick())), std::memory_order_relaxed);
+    g_vsync_virtual.store(true, std::memory_order_relaxed);
+}
+static void clear_virtual_vsync() {
+    if (!g_vsync_virtual.exchange(false, std::memory_order_relaxed)) return;
+    g_window_vsync.store(0, std::memory_order_relaxed);
+    g_window_vsync_period.store(0, std::memory_order_relaxed);
+}
 static void poll_window_vsync() {
+    g_vsync_virtual.store(false, std::memory_order_relaxed);
     using timing_fn = HRESULT(WINAPI *)(HWND, DWM_TIMING_INFO *);
     static const timing_fn timing = [] {
         HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
@@ -427,13 +448,44 @@ static bool refresh_later(u64 refresh) {
     return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
 }
 #else
+// No refresh to read here: the window's tick is the console's own picture schedule when it has one
+// (set_virtual_vsync), on the steady clock.
+static std::atomic<u64> g_virtual_vsync{0}, g_virtual_period{0};
+static std::atomic<bool> g_vsync_virtual{false};
+static u64 steady_tick_now() {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+static void set_virtual_vsync(u64 phase_steady_ns, u64 period_ns) {
+    g_virtual_period.store(period_ns, std::memory_order_relaxed);
+    g_virtual_vsync.store(phase_steady_ns, std::memory_order_relaxed);
+    g_vsync_virtual.store(true, std::memory_order_relaxed);
+}
+static void clear_virtual_vsync() {
+    g_virtual_vsync.store(0, std::memory_order_relaxed);
+    g_virtual_period.store(0, std::memory_order_relaxed);
+    g_vsync_virtual.store(false, std::memory_order_relaxed);
+}
 static void start_host_vsync(SDL_Window *) {}
 static void stop_host_vsync() {}
-static u64 refresh_after(u64) { return 0; }
-static u64 refresh_period_ns() { return 0; }
-static std::chrono::steady_clock::time_point before_refresh(u64, u64) { return {}; }
-static void sleep_before_refresh(u64, u64) {}
-static u64 late_for_refresh(u64, u64) { return 0; }
+static u64 refresh_after(u64 lead_ns) {
+    const u64 refresh = g_virtual_vsync.load(std::memory_order_relaxed), period = g_virtual_period.load(std::memory_order_relaxed);
+    if (!refresh || !period) return 0;
+    const u64 earliest = steady_tick_now() + lead_ns;
+    const u64 past = (earliest >= refresh ? earliest - refresh : period - (refresh - earliest) % period) % period;
+    return earliest + (past ? period - past : 0);
+}
+static u64 refresh_period_ns() { return g_virtual_period.load(std::memory_order_relaxed); }
+static std::chrono::steady_clock::time_point before_refresh(u64 refresh, u64 lead_ns) {
+    return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(i64(refresh) - i64(lead_ns)));
+}
+static void sleep_before_refresh(u64 refresh, u64 lead_ns) {
+    const i64 from_now = i64(refresh) - i64(lead_ns) - i64(steady_tick_now());
+    if (from_now > 0) SDL_DelayPrecise(u64(from_now));
+}
+static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
+    const i64 past = i64(steady_tick_now()) + i64(lead_ns) - i64(refresh);
+    return past > 0 ? u64(past) : 0;
+}
 static bool refresh_later(u64) { return false; }
 #endif
 #if !defined(_WIN32) || defined(__APPLE__)
@@ -847,7 +899,23 @@ int imgui_emusyne_app::mouse_port(const char *core_key) const {
     return 0;
 }
 
-// Each connected pad's port (0: none): its saved one, else the lowest of the system's ports no other pad has, in pad
+// The pad the settings name as a player's controller ("{guid}#{ordinal}", the ordinal 0 when left out), -1 when they
+// name none or it is not connected.
+static int named_player_pad(const AppSettings &settings, const char *core_key, int player) {
+    std::string guid = settings.get_player_device(core_key, player);
+    if (guid.empty()) return -1;
+    int ordinal = 0;
+    if (const size_t hash = guid.find('#'); hash != std::string::npos) {
+        ordinal = std::atoi(guid.c_str() + hash + 1);
+        guid.resize(hash);
+    }
+    for (char &c : guid) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const i32 device = gp::find_device(guid, ordinal);
+    return device < 0 ? -1 : gp::device(device).pad;
+}
+
+// Each connected pad's port (0: none): the player it is named for, else its saved one unless another pad is named
+// for that, else the lowest of the system's ports no other pad has, in pad
 // order, so two new pads take two ports. The keyboard and mouse don't count; with every port taken a pad gets none.
 // The running machine's ports when it is the system `core_key` names, else the catalog's.
 static std::vector<int> resolve_pad_ports(const AppSettings &settings, const char *core_key, const full_system *fsys) {
@@ -855,11 +923,18 @@ static std::vector<int> resolve_pad_ports(const AppSettings &settings, const cha
     std::vector<int> result(static_cast<size_t>(std::max(pads, 0)), 0);
     if (!core_key || !core_key[0]) return result;
     std::vector<int> saved(result.size(), -1);
-    bool taken[5]{};
+    bool taken[5]{}, named[5]{};
+    for (int player = 1; player <= 4; ++player)
+        if (const int pad = named_player_pad(settings, core_key, player); pad >= 0 && pad < pads && saved[pad] < 0) {
+            saved[pad] = player;
+            taken[player] = named[player] = true;
+        }
     for (int i = 0; i < pads; ++i)
-        if (settings.has_pad_player(core_key, i)) {
-            saved[i] = settings.get_pad_player(core_key, i);
-            if (saved[i] >= 1 && saved[i] <= 4) taken[saved[i]] = true;
+        if (saved[i] < 0 && settings.has_pad_player(core_key, i)) {
+            const int player = settings.get_pad_player(core_key, i);
+            if (player >= 1 && player <= 4 && named[player]) continue;
+            saved[i] = player;
+            if (player >= 1 && player <= 4) taken[player] = true;
         }
     std::vector<controller_port> ports;
     bool resolved_ports = false;
@@ -995,6 +1070,7 @@ void reconcile_follow_plugs(full_system &fsys, const AppSettings &settings, cons
 void imgui_emusyne_app::follow_inputs() {
     static u32 revision = ~0u;
     static int pads = -1;
+    static u32 devices = ~0u;
     static const void *machine = nullptr;
     static std::string key;
     const void *now = fsys && fsys->machine ? fsys->machine.get() : nullptr;
@@ -1003,10 +1079,12 @@ void imgui_emusyne_app::follow_inputs() {
         machine = nullptr;
         return;
     }
-    if (revision == settings.input_revision() && pads == gp::count() && machine == now && key == fsys->port_layout_key)
+    if (revision == settings.input_revision() && pads == gp::count() && devices == gp::devices_revision() &&
+        machine == now && key == fsys->port_layout_key)
         return;
     revision = settings.input_revision();
     pads = gp::count();
+    devices = gp::devices_revision();
     machine = now;
     key = fsys->port_layout_key;
     reconcile_follow_plugs(*fsys, settings, core_key, this);
@@ -1015,7 +1093,24 @@ void imgui_emusyne_app::follow_inputs() {
 void imgui_emusyne_app::assign_input_port(const char *core_key, int pad_index, int port) {
     if (!core_key || !core_key[0]) return;
     if (pad_index < 0) settings.set_kbd_player(core_key, port);
-    else settings.set_pad_player(core_key, pad_index, port);
+    else {
+        bool named = false;
+        for (int player = 1; player <= 4; ++player) named |= !settings.get_player_device(core_key, player).empty();
+        if (named) { // chosen here instead of by name: the named pads keep their players by place, then this one's
+            const std::vector<int> now = pad_ports(core_key);
+            for (size_t i = 0; i < now.size(); ++i) {
+                const int pad = static_cast<int>(i);
+                bool by_name = false;
+                for (int player = 1; player <= 4; ++player) by_name |= named_player_pad(settings, core_key, player) == pad;
+                // A pad whose saved player a name took keeps the one it has now; one with none saved still takes
+                // the lowest free player, as before (saving it would put two pads on one player).
+                if (by_name || (settings.has_pad_player(core_key, pad) && settings.get_pad_player(core_key, pad) != now[i]))
+                    settings.set_pad_player(core_key, pad, now[i]);
+            }
+            settings.clear_player_devices(core_key);
+        }
+        settings.set_pad_player(core_key, pad_index, port);
+    }
     if (fsys) reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
@@ -1333,12 +1428,11 @@ static void replay_mouse_poll(void *, i32 &dx, i32 &dy, i32 &dw, u32 &buttons) {
 static double snapped_pace_fps(double guest_fps, AppSettings &settings, SDL_Window *window) {
     if (guest_fps <= 0.0) guest_fps = 60.0;
     if (!settings.get_setting_bool("snap_refresh", false) || !window) return guest_fps;
-    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-    if (m && m->refresh_rate > 0.0f) {
-        double hz = static_cast<double>(m->refresh_rate);
-        double d = guest_fps - hz; if (d < 0) d = -d;
-        if (d / hz < 0.03) return hz;
-    }
+    double hz = 0.0;
+    if (const u64 period = refresh_period_ns()) hz = 1e9 / double(period);
+    else if (const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); m && m->refresh_rate > 0.0f)
+        hz = static_cast<double>(m->refresh_rate); // the mode's nominal rate (Windows reports whole hertz)
+    if (hz > 0.0 && std::abs(guest_fps - hz) / hz < 0.01) return hz;
     return guest_fps;
 }
 
@@ -2504,71 +2598,106 @@ static float draw_console_perf_lines(int level, float top) {
     return top + height;
 }
 
-// The frame-time graph (Settings: Frame-time graph): the game's frames and the window's, the newest last. The game's:
-// an Xbox's flips, by the board time between them (a vblank's worth each, as its display shows them), or what a core
-// notes (note_game_frame_time). The window's: the host time between its presents of a new frame, for any system.
+// The frame-time graph (Settings: Frame-time graph), the newest last. Displayed frames: the time between the moments
+// the display showed a new frame of the machine's, as the display reports them (VK_GOOGLE_display_timing), else as
+// each present returned. Produced frames: the time between the moments a new frame came to the window from the
+// machine, or what a core notes itself (note_game_frame_time).
 struct frame_times {
     std::array<float, 600> ms{};
     u32 count = 0, next = 0;
-    void push(float v) {
+    double last_at = 0.0; // when the newest came (ImGui::GetTime), 0 for none since the graph last showed
+    void push(float v, double at) {
         ms[next] = v;
         next = (next + 1) % static_cast<u32>(ms.size());
         if (count < ms.size()) ++count;
+        last_at = at;
     }
     float back(u32 i) const { return ms[(next + ms.size() - 1 - i) % ms.size()]; } // i frames before the newest
-    void clear() { count = next = 0; }
+    void clear() { count = next = 0; last_at = 0.0; }
 };
 static frame_times g_game_frames, g_shown_frames;
+static double g_core_noted_at = 0.0;   // when a core last noted a frame itself: its own times, not the window's
+static bool g_graph_wants_presents{};  // the graph shows this window frame: the present loop times its presents
+static bool g_window_frame_new{};      // this window frame carries a new frame of the machine's
 
 void note_game_frame_time(float ms) {
-    if (ms > 0.0f) g_game_frames.push(ms);
+    if (ms <= 0.0f) return;
+    g_core_noted_at = ImGui::GetTime();
+    g_game_frames.push(ms, g_core_noted_at);
 }
 
-// Each window frame while the graph shows: the frames since the last.
-static void note_frame_times(full_system *fsys, jsm::systems which, double now, bool shown_new) {
-    static double last_shown = 0.0, last_noted = 0.0;
+// Whether the graph's displayed frames are the display's own reports, or the times the presents returned.
+static bool g_graph_display_timed = false;
+
+// After each present (the window's loop): the displayed frames. With display timing, each present carries its number
+// and whether it holds a new frame; the display's report of when each reached the screen comes a frame or two later.
+static void note_presents(vk_context &vk, VkPresentTimeGOOGLE *time, u32 &id, bool attach, u64 returned_ns) {
+    static std::array<bool, 256> holds_new{};
+    static u64 last_shown_ns = 0;
+    static bool was_on = false;
+    if (!g_graph_wants_presents) {
+        was_on = false;
+        return;
+    }
+    if (!was_on) last_shown_ns = 0; // just turned on: no interval from before
+    was_on = true;
+    g_graph_display_timed = vk.display_timing;
+    const double now = ImGui::GetTime();
+    if (!vk.display_timing) {
+        if (!attach && g_window_frame_new) { // as the present returned
+            if (last_shown_ns && returned_ns > last_shown_ns)
+                g_shown_frames.push(static_cast<float>((returned_ns - last_shown_ns) / 1e6), now);
+            last_shown_ns = returned_ns;
+        }
+        return;
+    }
+    if (attach) {
+        time->presentID = ++id;
+        holds_new[id % holds_new.size()] = g_window_frame_new;
+        return;
+    }
+    u32 count = 0;
+    if (vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, nullptr) != VK_SUCCESS || !count) return;
+    std::array<VkPastPresentationTimingGOOGLE, 32> past;
+    count = std::min<u32>(count, past.size());
+    if (vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, past.data()) < 0) return;
+    for (u32 i = 0; i < count; ++i) {
+        if (!holds_new[past[i].presentID % holds_new.size()] || !past[i].actualPresentTime) continue;
+        if (last_shown_ns && past[i].actualPresentTime > last_shown_ns)
+            g_shown_frames.push(static_cast<float>((past[i].actualPresentTime - last_shown_ns) / 1e6), now);
+        last_shown_ns = past[i].actualPresentTime;
+    }
+}
+
+// Each window frame while the graph shows: whether it carries a new frame of the machine's, and the produced frames.
+static void note_frame_times(full_system *fsys, jsm::systems which, double now, bool new_frame) {
+    static double last_new = 0.0, last_noted = 0.0;
     static const void *for_sys = nullptr;
-    static u64 seen = 0, board_ns = 0;
     const void *sys = fsys ? fsys->sys : nullptr;
     if (sys != for_sys) {
         for_sys = sys;
         g_game_frames.clear();
         g_shown_frames.clear();
-        last_shown = 0.0;
-        seen = board_ns = 0;
+        last_new = 0.0;
     }
     // Hidden a while (the menu over it, the overlay off): its gap is not a frame.
-    if (now - last_noted > 0.25) last_shown = 0.0;
-    last_noted = now;
-    if (shown_new) {
-        if (last_shown > 0.0 && now > last_shown) g_shown_frames.push(static_cast<float>((now - last_shown) * 1e3));
-        last_shown = now;
+    if (now - last_noted > 0.25) {
+        last_new = 0.0;
+        g_game_frames.last_at = g_shown_frames.last_at = 0.0;
     }
+    last_noted = now;
+    g_graph_wants_presents = true;
+    g_window_frame_new = new_frame;
     // A core with a frame-time ring of its own (the Xbox 360's): its frames, the overlay's numbers on or not.
     if (fsys && fsys->sys && which != jsm::systems::XBOX) {
         perf_report report{};
         if (fsys->sys->get_perf(report) && report.frame_seq) feed_core_frames(fsys->sys, report);
     }
-#if EMUSYNE_HAS_CORE(xbox)
-    if (!sys || which != jsm::systems::XBOX) return;
-    const auto &stats = static_cast<XBOX::core *>(fsys->sys)->frame_stats;
-    const u64 recorded = stats.recorded.load(std::memory_order_acquire);
-    // Far behind (a pause, a reset rewound it): from near now, as the worker may be writing the ring's oldest.
-    if (recorded < seen || recorded - seen > XBOX::FRAME_STATS::ring_size / 2) {
-        seen = recorded > 8 ? recorded - 8 : 0;
-        board_ns = 0;
+    // A core that notes its own frames (note_game_frame_time) keeps the produced series to itself.
+    if (new_frame && now - g_core_noted_at > 1.0) {
+        if (last_new > 0.0 && now > last_new) g_game_frames.push(static_cast<float>((now - last_new) * 1e3), now);
+        last_new = now;
     }
-    for (; seen < recorded; ++seen) {
-        const XBOX::frame_record &r = stats.ring[seen % XBOX::FRAME_STATS::ring_size];
-        board_ns += r.board_ns;
-        if (!r.flips) continue;
-        const float each = static_cast<float>(static_cast<double>(board_ns) / 1e6 / static_cast<double>(r.flips));
-        for (u64 f = 0; f < r.flips && f < 8; ++f) g_game_frames.push(each);
-        board_ns = 0;
-    }
-#else
-    (void)which;
-#endif
 }
 
 // A series' average frame rate, its 1% and 0.1% lows (the frame rates of its 99th and 99.9th percentile frame times)
@@ -2585,28 +2714,38 @@ static frame_lows lows_of(const frame_times &t) {
 }
 
 // The graph `top` below the window's top, as Digital Foundry draws one: frame time against time, the last 4 seconds,
-// each frame a step as wide as it lasted and as high as its time, over lines at 16.7 and 33.3 ms (60 and 30 fps): the
-// game's frames in green, and at level 2 the frames the window showed in blue, with each one's lows under it.
-static void draw_frame_graph(int level, float top) {
-    const bool game = g_game_frames.count > 0;
+// each frame a step as wide as it lasted and as high as its time, over lines at the machine's full and half speed (a
+// frame of its display, and two: 16.7 and 33.4 ms at 59.94 Hz, 20 and 40 at 50). Levels 1 and 2: the frames the display
+// showed, in blue, which keep to its refresh (or follow each frame on a VRR display); level 3: the frames as the
+// machine produced them, in green. Levels 2 and 3 add the series' average, 1% and 0.1% lows and worst frame.
+//
+// The time axis is the last 4 seconds up to now, not the last frames: once no new frame has come for three frames of
+// the display, the line runs on from the newest, red, at the time waited so far, to the top of the graph and along it.
+static void draw_frame_graph(int level, float top, double machine_fps, double now) {
+    const bool game = level >= 3 && g_game_frames.count > 1;
     const frame_times &main = game ? g_game_frames : g_shown_frames;
     if (main.count < 2) return;
-    const bool both = level >= 2 && game && g_shown_frames.count > 1;
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     ImFont *font = ImGui::GetFont();
     const float scale = vp->Size.y / 800.0f, pad = 6.0f * scale, small = std::max(10.0f, 13.0f * scale);
     const float w = std::min(vp->Size.x, std::max(240.0f, 360.0f * scale)), h = std::max(54.0f, 80.0f * scale);
-    const int text_lines = level >= 2 ? (both ? 2 : 1) : 0;
+    const int text_lines = level >= 2 ? 1 : 0;
     const ImVec2 a{vp->Pos.x, vp->Pos.y + top};
     dl->AddRectFilled(a, {a.x + w, a.y + h + 2.0f * pad + text_lines * small * 1.3f}, IM_COL32(0, 0, 0, 170));
+    // Without the display's reports, the displayed frames are the presents' return times, not what the screen showed.
+    if (!game && !g_graph_display_timed)
+        dl->AddText(font, small, {a.x + pad, a.y + pad * 0.5f}, IM_COL32(255, 255, 255, 120), "present times");
     const float left = a.x + pad, right = a.x + w - pad, bottom = a.y + pad + h;
     constexpr float span_ms = 4000.0f;
     const float per_ms = (right - left) / span_ms;
-    // 50 ms tall, or 100 when a frame in the span is past 50.
-    float range = 50.0f;
+    const float full = static_cast<float>(1000.0 / (machine_fps > 0.0 ? machine_fps : 60000.0 / 1001.0));
+    // The wait since the newest frame, as the frame still to come.
+    const float waiting = main.last_at > 0.0 && now > main.last_at ? static_cast<float>((now - main.last_at) * 1e3) : 0.0f;
+    // 50 ms tall, or 100 when a frame in the span (or the wait) is past 50.
+    float range = waiting > 50.0f ? 100.0f : 50.0f;
     {
-        float t = 0.0f;
+        float t = waiting;
         for (u32 i = 0; i < main.count && t < span_ms; ++i) {
             const float ms = main.back(i);
             if (ms > 50.0f) range = 100.0f;
@@ -2614,12 +2753,26 @@ static void draw_frame_graph(int level, float top) {
         }
     }
     const auto y_of = [&](float ms) { return bottom - std::min(ms, range) / range * h; };
-    for (const float guide : {1000.0f / 60.0f, 1000.0f / 30.0f})
-        dl->AddLine({left, y_of(guide)}, {right, y_of(guide)}, IM_COL32(255, 255, 255, 70), 1.0f);
+    for (const float guide : {full, 2.0f * full}) {
+        dl->AddLine({left, y_of(guide)}, {right, y_of(guide)}, IM_COL32(255, 255, 255, 90), 1.0f);
+        char mark[16];
+        snprintf(mark, sizeof mark, "%.1f", guide);
+        const float size = small * 0.8f, wide = font->CalcTextSizeA(size, FLT_MAX, 0.0f, mark).x;
+        dl->AddText(font, size, {right - wide, y_of(guide) - size - 1.0f}, IM_COL32(255, 255, 255, 140), mark);
+    }
     const auto plot = [&](const frame_times &t, ImU32 color) {
         static std::array<ImVec2, 1202> path;
         int points = 0;
         float x = right;
+        if (waiting > 0.0f) {
+            const float y = y_of(waiting), from = std::max(left, right - waiting * per_ms);
+            // Shorter waits are the frame on its way (the display reports a present a frame or two late).
+            if (waiting > 3.0f * full) {
+                dl->AddLine({right, y}, {from, y}, IM_COL32(255, 70, 60, 240), 2.0f);
+                x = from;
+            }
+            if (x <= left) return;
+        }
         for (u32 i = 0; i < t.count && x > left && points + 2 <= static_cast<int>(path.size()); ++i) {
             const float ms = t.back(i), y = y_of(ms);
             path[points++] = {x, y};
@@ -2628,7 +2781,6 @@ static void draw_frame_graph(int level, float top) {
         }
         dl->AddPolyline(path.data(), points, color, ImDrawFlags_None, 2.0f);
     };
-    if (both) plot(g_shown_frames, IM_COL32(100, 200, 255, 200));
     plot(main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
     if (!text_lines) return;
     const auto write = [&](int row, const char *name, const frame_times &t, ImU32 ink) {
@@ -2640,8 +2792,7 @@ static void draw_frame_graph(int level, float top) {
         const float size = wide > room ? small * room / wide : small;
         dl->AddText(font, size, {left, bottom + pad * 0.5f + row * small * 1.3f}, ink, text);
     };
-    write(0, game ? "Game" : "Shown", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
-    if (both) write(1, "Shown", g_shown_frames, IM_COL32(100, 200, 255, 240));
+    write(0, game ? "Produced" : "Displayed", main, game ? IM_COL32(110, 230, 120, 240) : IM_COL32(100, 200, 255, 240));
 }
 
 #if EMUSYNE_HAS_CORE(xbox)
@@ -2788,6 +2939,11 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     } else {
         if (auto_mode != chosen) xbox_auto_scale.reset();
         auto_mode = chosen;
+        static u32 limit_seen = 0;
+        if (frame_limit != limit_seen) {
+            limit_seen = frame_limit;
+            xbox_auto_scale.restart_look();
+        }
         XBOX::auto_scale::counts counts;
         counts.now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -2806,6 +2962,9 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         counts.flips = xbox.gpu.guest_frames();
         counts.starts = xbox.gpu.scanout_starts;
         counts.overlay = xbox.gpu.pvideo.frames_shown;
+        counts.presents = xbox_window_presents;
+        counts.unshown = xbox_pictures_unshown;
+        counts.refresh_ns = vrr_display ? 0 : g_display_cycle_ns.load(std::memory_order_relaxed);
         g_xbox_render_scale_shown = xbox_auto_scale.follow(counts, fits, frame_limit);
     }
     // Auto stepping with the GPU's load changes scale as the game plays: its targets come from kept, pooled memory.
@@ -2900,7 +3059,7 @@ bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display
     }
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
-    if (which == jsm::systems::XBOX && xbox_host_renderer && xbox_host_renderer->acquire_display(shown)) {
+    if (which == jsm::systems::XBOX && xbox_host_renderer && xbox_host_renderer->acquire_display(shown, host_display_due_by)) {
         host_display_owner = jsm::systems::XBOX;
         return true;
     }
@@ -3108,6 +3267,113 @@ void imgui_emusyne_app::show_host_display()
     host_display_ds = copy.descriptor;
 }
 
+static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
+static u64 g_window_backlog; // presents for a refresh another present was already for: one queued behind it
+
+// The fields' grid: the current field's scheduled time (the fixed clock: its frame's stamp).
+u64 imgui_emusyne_app::xbox_field_due() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which != jsm::systems::XBOX || !xbox_host_renderer) return 0;
+    const u64 field = xbox_host_renderer->field_due.load(std::memory_order_relaxed);
+    return field ? field : xbox_host_renderer->due_now();
+#else
+    return 0;
+#endif
+}
+
+u64 imgui_emusyne_app::xbox_stamp() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    return which == jsm::systems::XBOX && xbox_host_renderer ? xbox_host_renderer->due_now() : 0;
+#else
+    return 0;
+#endif
+}
+
+u64 imgui_emusyne_app::xbox_frame_period_ns() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return 0;
+    const double fps = static_cast<const XBOX::core *>(fsys->sys)->pios.display.display.fps;
+    return fps > 1 ? u64(1e9 / fps) : 0;
+#else
+    return 0;
+#endif
+}
+
+// theta: how long before the refresh a picture's scheduled capture must be to show at it. The captures are on a
+// fixed grid, so theta moves a picture to the other refresh only as it passes one: it is held 1 ms clear of them.
+// It grows at once to what the latch and the typical publish lag need; it shrinks only after 2 s with room, so a
+// move costs one repeat (growing) or one skip (shrinking).
+u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
+{
+    static struct { u64 theta, waiting_since, called_at; } hold{};
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+#if EMUSYNE_HAS_CORE(xbox)
+    const u64 lag = xbox_host_renderer ? xbox_host_renderer->display_due_lag_p50() : 0;
+#else
+    const u64 lag = 0;
+#endif
+    const u64 want = latch_lead + lag;
+    if (hold.called_at && now - hold.called_at > 250'000'000) hold = {};
+    hold.called_at = now;
+    const u64 stamp = xbox_field_due(), grid = xbox_frame_period_ns();
+    if (!stamp || !grid) return want;
+    const i64 pv = i64(grid), h = 1'000'000;
+    // x: from the latest capture at or before the boundary to the boundary, plus h; the band [0, 2h] is within h
+    // of a capture.
+    const auto x_of = [&](u64 theta) { return ((i64(refresh_ns) - i64(theta) - i64(stamp) + h) % pv + pv) % pv; };
+    const auto in_band = [&](u64 theta) { return x_of(theta) <= 2 * h; };
+    if (!hold.theta || want >= hold.theta) {
+        hold.theta = want;
+        hold.waiting_since = 0;
+    } else if (hold.theta - want < 1'000'000) {
+        hold.waiting_since = 0;
+    } else {
+        const i64 to_band = (pv - x_of(hold.theta) + 2 * h) % pv; // shrinking raises x: this far to the band's top
+        if (i64(hold.theta - want) < to_band - 2 * h) {
+            hold.theta = want;
+            hold.waiting_since = 0;
+        } else {
+            if (!hold.waiting_since) hold.waiting_since = now;
+            if (now - hold.waiting_since >= 2'000'000'000) {
+                hold.theta = want;
+                hold.waiting_since = 0;
+            }
+        }
+    }
+    if (in_band(hold.theta)) hold.theta += u64(x_of(hold.theta)) + 100'000; // past the capture: x below 0
+    return hold.theta;
+}
+
+// At the latch: the picture chosen by the boundary, if it is newer than the one the window's UI was built with,
+// its slot is imported and it is the same size; otherwise the earlier one.
+void imgui_emusyne_app::retake_host_display()
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    auto &copy = host_display_copy;
+    if (which != jsm::systems::XBOX || !xbox_host_renderer || !copy.image || !copy.written) return;
+    int &held = host_display_held[(host_display_frames + host_display_held.size() - 1) % host_display_held.size()];
+    host_shown_display shown;
+    if (!xbox_host_renderer->acquire_display(shown, host_display_due_by)) return;
+    const u64 current = host_display_source ? host_display_source_sequence : copy.sequence;
+    const auto &imported = host_display_imports[shown.slot];
+    const u32 levels = copy.prescale == 1 && shown.sixths != host_shown_display::sixths_one
+        ? 1 + u32(std::floor(std::log2(double(std::max(shown.width, shown.height))))) : 1;
+    if (shown.sequence <= current || !imported.image || imported.generation != shown.generation ||
+        shown.width * copy.prescale != copy.width || shown.height * copy.prescale != copy.height || levels != copy.levels) {
+        release_host_display_slot(shown.slot);
+        return;
+    }
+    if (held >= 0) release_host_display_slot(u32(held));
+    held = int(shown.slot);
+    host_display_source = imported.image;
+    host_display_source_sequence = shown.sequence;
+#endif
+}
+
 // The window shows the Xbox's display, composed on another thread, as the machine runs: its frames
 // need little time of their own, and may present late in a refresh.
 #if EMUSYNE_HAS_CORE(xbox)
@@ -3130,10 +3396,28 @@ void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point 
 {
     if (xbox_host_renderer) xbox_host_renderer->wait_display_since(since, until);
 }
+
+bool imgui_emusyne_app::xbox_frames_due() const
+{
+    return xbox_host_renderer && xbox_host_renderer->frame_due.load(std::memory_order_relaxed) != 0;
+}
+
+u64 imgui_emusyne_app::xbox_display_due_lag() const
+{
+    return xbox_host_renderer ? xbox_host_renderer->display_due_lag() : 0;
+}
+
+void imgui_emusyne_app::wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until)
+{
+    if (xbox_host_renderer) xbox_host_renderer->wait_display_due(due_by, until);
+}
 #else
 bool imgui_emusyne_app::paces_xbox_display() const { return false; }
 bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
+bool imgui_emusyne_app::xbox_frames_due() const { return false; }
+u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 #endif
 
 // The window's image for the display at a frame's size, sampled as the frame shows, with levels
@@ -3281,6 +3565,9 @@ void imgui_emusyne_app::show_host_display() {}
 bool imgui_emusyne_app::paces_xbox_display() const { return false; }
 bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
+bool imgui_emusyne_app::xbox_frames_due() const { return false; }
+u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
+void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
 bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return false; }
 void imgui_emusyne_app::record_host_display_copy(void *) {}
 #endif
@@ -4577,6 +4864,10 @@ void imgui_emusyne_app::emu_thread_produce()
             // An uncapped Xbox benchmark measures real time as it is played: likewise. Fast forward too: waiting
             // for each present would hold it to the display's refresh rate.
             skip_output = true;
+        } else if ((pc_mt || xbox_mt) && !benchmark_mode && !replaying) {
+            // A fixed clock in live play keeps the machine's own rate (the deadline below), not the display's: the
+            // window shows the newest frame it has taken, and a frame it has not taken yet is not waited for.
+            skip_output = true;
         } else {
             // A single outstanding token keeps the worker at a frame boundary until the GUI has consumed
             // VGA state and acquired the zero-copy Glide slot. Return through EmuThread's loop instead of
@@ -4612,6 +4903,14 @@ void imgui_emusyne_app::emu_thread_produce()
         auto &pc = *static_cast<PC::core *>(fsys->sys);
         pc.skip_frame_output = skip_output;
         pc.frontend_host_ns = steady_now_ns(); // pairs host time with board time at the run's start
+    }
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+    if (xbox_host_renderer) {
+        u64 due = 0;
+        if (xbox_mt && !real_time() && mt_pace_ns && !mt_ff.load(std::memory_order_relaxed))
+            due = u64(i64(steady_now_ns()) + (i64(mt_pace_ns) - i64(SDL_GetTicksNS())));
+        xbox_host_renderer->frame_due.store(due, std::memory_order_relaxed);
     }
 #endif
     mt_in_advance.store(true, std::memory_order_release);
@@ -4732,6 +5031,21 @@ void imgui_emusyne_app::emu_thread_produce()
         u64 period = static_cast<u64>(1e9 / fps), now = SDL_GetTicksNS();
         if (mt_pace_ns == 0) mt_pace_ns = now;
         mt_pace_ns += period;
+        if (const u64 boundary = xbox_due_boundary.load(std::memory_order_relaxed);
+            xbox_mt && boundary && xbox_sync_period_ns.load(std::memory_order_relaxed)) {
+            const i64 p = i64(period), due = i64(mt_pace_ns) - (i64(now) - i64(steady_now_ns()));
+            i64 off = (due - (i64(boundary) - p / 2)) % p;
+            if (off > p / 2) off -= p;
+            if (off < -p / 2) off += p;
+            mt_pace_ns -= std::clamp<i64>(off, -250'000, 250'000);
+        }
+        if (xbox_mt || pc_mt) {
+            // Each frame due one machine period after the last on the host's clock, slept to precisely. A few frames
+            // behind, the next runs at once and the rate holds; further behind, the schedule starts again from now.
+            if (now < mt_pace_ns) SDL_DelayPrecise(mt_pace_ns - now);
+            else if (now - mt_pace_ns > 4 * period) mt_pace_ns = now;
+            return;
+        }
         if (now < mt_pace_ns) SDL_DelayNS(mt_pace_ns - now);
         else mt_pace_ns = now; // behind: reset the deadline, don't accumulate debt
     } else if (bench_spec.fps_cap > 0) {
@@ -4758,6 +5072,33 @@ bool imgui_emusyne_app::pc_real_time() const
            static_cast<const PC::core *>(fsys->sys)->clock.dynamic;
 #else
     return false;
+#endif
+}
+
+u64 imgui_emusyne_app::xbox_display_sync_period() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX || vrr_display || benchmark_mode || replaying || rec_file ||
+        !settings.get_setting_bool("snap_refresh", false) || g_vsync_virtual.load(std::memory_order_relaxed))
+        return 0;
+    const u64 period = refresh_period_ns();
+    if (!period) return 0;
+    const double fps = static_cast<const XBOX::core *>(fsys->sys)->frame_hz == 50 ? 50.0 : 60000.0 / 1001.0;
+    const double hz = 1e9 / double(period);
+    return std::abs(fps - hz) / hz < 0.01 ? period : 0;
+#else
+    return 0;
+#endif
+}
+
+void imgui_emusyne_app::set_xbox_display_sync([[maybe_unused]] u64 period_ns, [[maybe_unused]] u64 phase_ns)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return;
+    auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+    xbox.display_sync_phase_ns.store(period_ns ? phase_ns : 0, std::memory_order_relaxed);
+    xbox.display_sync_period_ns.store(period_ns, std::memory_order_relaxed);
+    xbox_sync_period_ns.store(period_ns, std::memory_order_relaxed);
 #endif
 }
 
@@ -5459,6 +5800,14 @@ static bool find_load_system(const char *name, jsm::systems &out)
             }
         }
     }
+    // A family's own name or one of its other names (gba, md, dc...): its first mode.
+    for (const core_family_description *family : catalog.core_families()) {
+        if (family->modes.empty()) continue;
+        if (load_name_equal(name, std::string(family->id.value).c_str()) || family_called(family->id.value, name)) {
+            out = family->modes.front().system;
+            return true;
+        }
+    }
 
     return false;
 }
@@ -5568,6 +5917,18 @@ static bool parse_load_spec(const char *spec, jsm::systems &system, char *path, 
 
     snprintf(path, path_sz, "%s", delim + 1);
     return path[0] != 0;
+}
+
+// Why a --load spec names nothing to start: it is no SYSTEM:PATH, or its system is not one this build has.
+static std::string load_spec_problem(const char *spec)
+{
+    const char *delim = strchr(spec, ':');
+    if (!delim || delim == spec || !delim[1]) return std::string("--load ") + spec + ": not SYSTEM:PATH.";
+    std::string systems;
+    for (const core_family_description *family : get_hardware_catalog().core_families())
+        for (const core_mode_description &mode : family->modes)
+            systems += (systems.empty() ? "" : ", ") + std::string(mode.id.value);
+    return "--load: this build has no system called " + std::string(spec, delim) + " (its systems: " + systems + ").";
 }
 
 static std::string display_filename_from_path(const std::string& path)
@@ -6114,17 +6475,20 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         u32 revision{~0u};
         const char *core{};
         int pads{-1};
+        u32 devices{~0u};
         int kbd_player{};
         int pad_for_player[5]{};
         int mouse_port{-1};
         std::string layout_key;
     } assignment;
     if (assignment.revision != settings.input_revision() || assignment.core != core_key || assignment.pads != gp::count() ||
+        assignment.devices != gp::devices_revision() ||
         assignment.layout_key != fsys->port_layout_key) {
         assignment.layout_key = fsys->port_layout_key;
         assignment.revision = settings.input_revision();
         assignment.core = core_key;
         assignment.pads = gp::count();
+        assignment.devices = gp::devices_revision();
         assignment.kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
         // 1..4, 0 none, -1 the first gun: the game's own, else (no game) the system's.
         assignment.mouse_port = effective_mouse_port(fsys, settings, core_key);
@@ -9371,6 +9735,11 @@ void imgui_emusyne_app::render_settings_page_general()
     if (ImGui::Checkbox("Variable refresh rate display", &vrr_display)) settings.set_setting_bool("vrr_display", vrr_display);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", vrr_display_help);
 #endif
+    {
+        bool snap = settings.get_setting_bool("snap_refresh", false);
+        if (ImGui::Checkbox("Sync to the display's refresh rate", &snap)) settings.set_setting_bool("snap_refresh", snap);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", snap_refresh_help);
+    }
 
     ImGui::Spacing();
     ImGui::SeparatorText("Performance overlay");
@@ -9393,12 +9762,24 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::Text("Frame-time graph");
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
-        if (ImGui::Combo("##perf_graph", &graph, "Off\0Game frames\0Game and shown frames, lows\0"))
+        if (ImGui::Combo("##perf_graph", &graph, "Off\0Displayed frames\0Displayed frames, lows\0Produced frames, lows\0"))
             settings.set_setting_int("perf_graph", graph);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-            ImGui::SetTooltip("The game's frame times over the last 4 seconds as a green line, with marks at 16.7 ms "
-                              "(60 fps) and 33.3 ms (30 fps). With lows: the frames the window showed as a blue line, "
-                              "and each one's average, 1%% and 0.1%% lows and worst frame.");
+            ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
+                              "(16.7 and 33.4 ms at 59.94 Hz). Displayed frames: when the display showed each new frame, so "
+                              "it keeps to the display's refresh, or follows each frame on a VRR display. Produced frames: "
+                              "when each new frame came from the machine. With lows: the average, 1%% and 0.1%% lows and "
+                              "the worst frame.");
+        int average = console_ui::perf_average(*this);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Frame rate average");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::Combo("##perf_average", &average, "1/15 second\0" "1/2 second\0" "1 second\0" "10 seconds\0"))
+            settings.set_setting_int("perf_average", average);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("How long the frame rate is averaged over. Longer is steadier; shorter follows a change "
+                              "sooner. It starts over when fast-forward ends or the timing or frame limit changes.");
     }
 
     ImGui::Spacing();
@@ -9417,16 +9798,6 @@ void imgui_emusyne_app::render_settings_page_general()
                 "Off (no vsync; lowest latency, may tear)\0"))
             settings.set_setting_int("vsync", vs);
 
-        bool snap = settings.get_setting_bool("snap_refresh", false);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("Snap to host refresh");
-        ImGui::SameLine(180);
-        if (ImGui::Checkbox("##snap_refresh", &snap))
-            settings.set_setting_bool("snap_refresh", snap);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("When the emulated refresh is within 3%% of the monitor's refresh rate, pace to the\n"
-                              "monitor's rate instead (e.g. 59.94 -> 60). Removes the periodic judder from the\n"
-                              "refresh mismatch under VSync. The game then runs ~0.1%% off-speed.");
     }
     // GPU to use: Automatic (a discrete GPU before an integrated one) or one of the GPUs found by name. It takes
     // effect at the next start: the window's renderer keeps the device it started on.
@@ -9760,7 +10131,7 @@ void imgui_emusyne_app::render_settings_page_bios()
         switch (s) {
             case bios_status::ok:           return "OK";
             case bios_status::unknown_hash: return "Present";
-            case bios_status::bad_hash:     return "Bad hash";
+            case bios_status::bad_hash:     return "Unsupported version";
             case bios_status::missing:      return "Missing";
             default:                        return "?";
         }
@@ -11101,7 +11472,20 @@ bool imgui_emusyne_app::check_required_bios_or_warn(jsm::systems system,
     }
 
     const bios_sources sources = bios_get_sources(system, settings);
-    if (bios_ok_to_launch(system, sources, configuration)) return true;
+    bios_unsupported_notice.clear();
+    std::vector<std::string> unsupported;
+    for (const BIOSCheckResult &r : bios_check(system, sources, configuration))
+        if (r.status == bios_status::bad_hash) unsupported.push_back(std::string(r.file->filename));
+    if (!unsupported.empty()) {
+        std::string files;
+        for (const std::string &file : unsupported) files += (files.empty() ? "" : ", ") + file;
+        bios_unsupported_notice = files + (unsupported.size() == 1 ? " isn't a supported version" : " aren't supported versions") +
+                                  " of the " + AppSettings::sys_to_label(system) + " BIOS; trying it anyway.";
+    }
+    if (bios_ok_to_launch(system, sources, configuration)) {
+        if (!bios_unsupported_notice.empty()) std::fprintf(stderr, "[bios] %s\n", bios_unsupported_notice.c_str());
+        return true;
+    }
 
     std::string missing;
     for (const BIOSCheckResult &r : bios_check(system, sources, configuration))
@@ -11419,7 +11803,7 @@ void imgui_emusyne_app::render_bios_warning()
                     switch (r.status) {
                     case bios_status::ok: ImGui::TextColored(found, "Found"); break;
                     case bios_status::unknown_hash: ImGui::TextColored(odd, "Unknown version (may work)"); break;
-                    case bios_status::bad_hash: ImGui::TextColored(bad, "Wrong file"); break;
+                    case bios_status::bad_hash: ImGui::TextColored(odd, "Not a supported version (you can try it)"); break;
                     case bios_status::missing:
                         if (r.file->optional) ImGui::TextColored(quiet, "Not there (optional)");
                         else ImGui::TextColored(bad, "Missing");
@@ -12097,6 +12481,9 @@ void imgui_emusyne_app::render_main_menu_bar()
         if (gui_core_mode_enabled(jsm::systems::XBOX, settings) &&
             ImGui::MenuItem("Xbox HDD Save Manager...", nullptr, show_xbox_save_manager))
             show_xbox_save_manager = !show_xbox_save_manager;
+        if (gui_core_mode_enabled(jsm::systems::XBOX, settings) &&
+            ImGui::MenuItem("Patches for this game...", nullptr, show_xbox_patches, fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX))
+            show_xbox_patches = !show_xbox_patches;
 #endif
         ImGui::Separator();
         if (ImGui::MenuItem("Open Saves Folder")) {
@@ -12770,11 +13157,27 @@ void imgui_emusyne_app::render_media_window()
                                     pio.disc_drive.door_open = false;
                                 }
                             }
+                            // The Xbox's dashboard plays an audio CD and copies it into a soundtrack: a folder of
+                            // songs goes in as one.
+                            if (!media_present && pio.disc_drive.insert_disc && fsys->sys->kind == jsm::systems::XBOX &&
+                                ImGui::Button("Insert a Music Folder...")) {
+                                std::string folder;
+                                if (!ui_script_answer(folder)) {
+                                    const char *picked = tinyfd_selectFolderDialog("A folder of songs (WAV, FLAC, MP3) as an audio CD", start_path(loaded).c_str());
+                                    folder = picked ? picked : "";
+                                }
+                                std::string message;
+                                if (!folder.empty() && !insert_music_folder(folder, message)) show_app_notice("Audio CD", message.c_str());
+                                else if (!folder.empty()) audio_cd_message = message;
+                            }
                         } else if (pio.disc_drive.open_drive && ImGui::Button("Open Drive")) {
                             EmuThread::Guard guard(emu_thread);
                             pio.disc_drive.open_drive(fsys->sys);
                             pio.disc_drive.door_open = true;
+                            audio_cd_message.clear();
                         }
+                        if (!audio_cd_message.empty() && fsys->sys->kind == jsm::systems::XBOX)
+                            ImGui::TextWrapped("%s", audio_cd_message.c_str());
                         break;
                     case DDM_generic_attach:
                         if (media_present) {
@@ -15196,6 +15599,53 @@ bool imgui_emusyne_app::xbox_game_media(const char *path) const
     return slot && !machine_anchor_resource(catalog.find_resource(slot->device_type_id, slot->resource_id));
 }
 
+bool imgui_emusyne_app::insert_music_folder(const std::string &folder, std::string &message)
+{
+    if (!fsys || !fsys->sys || fsys->sys->kind != jsm::systems::XBOX || folder.empty()) return false;
+    physical_io_device *drive = nullptr;
+    for (physical_io_device *pio : fsys->live_pios())
+        if (pio->kind == HID_DISC_DRIVE && pio->disc_drive.mechanism == DDM_tray) drive = pio;
+    if (!drive || !fsys->media_change_allowed(*drive)) {
+        message = "This machine's drive cannot change its disc now.";
+        return false;
+    }
+    // A step at a time, as by hand: each holds the machine only while it moves the tray or the disc.
+    if (!drive->disc_drive.door_open && drive->disc_drive.open_drive) {
+        EmuThread::Guard guard(emu_thread);
+        drive->disc_drive.open_drive(fsys->sys);
+        drive->disc_drive.door_open = true;
+    }
+    if (drive->disc_drive.media_present && drive->disc_drive.remove_disc) eject_media_with_recording(*drive);
+    audio_cd_last_note().clear();
+    load_media_into_slot(*drive, folder.c_str());
+    const bool in = drive->disc_drive.media_present;
+    // The tray closes once the machine has run a second with it open: a kernel that never saw it open would keep
+    // the last disc's contents.
+    tray_close_drive = drive;
+    tray_close_machine = fsys;
+    tray_close_frame = fsys->int_time.frames == ~u64(0) ? 0 : fsys->int_time.frames + 60;
+    message = in ? "The music folder is in the drive as an audio CD: the dashboard's Music plays it, and copies it into a soundtrack."
+                 : "The folder did not go in as an audio CD.";
+    if (!audio_cd_last_note().empty()) message += " " + audio_cd_last_note() + ".";
+    return in;
+}
+
+void imgui_emusyne_app::close_tray_when_seen()
+{
+    if (!tray_close_drive) return;
+    if (!fsys || fsys != tray_close_machine) {
+        tray_close_drive = nullptr;
+        return;
+    }
+    if (fsys->int_time.frames != ~u64(0) && fsys->int_time.frames < tray_close_frame) return;
+    physical_io_device &drive = *tray_close_drive;
+    tray_close_drive = nullptr;
+    if (!drive.disc_drive.door_open || !drive.disc_drive.close_drive) return;
+    EmuThread::Guard guard(emu_thread);
+    drive.disc_drive.close_drive(fsys->sys);
+    drive.disc_drive.door_open = false;
+}
+
 void imgui_emusyne_app::load_media_into_slot(physical_io_device &pio, const char *path)
 {
     if (!fsys || !fsys->sys || !path || !path[0]) return;
@@ -15224,7 +15674,9 @@ void imgui_emusyne_app::load_media_into_slot(physical_io_device &pio, const char
     jsm::systems system = fsys->sys->kind;
     EmuThread::Guard mtg(emu_thread); // MT: tray cycle + store rebind must not race the emu worker
     if (!insert_media_with_recording(pio, path, false)) {
-        show_app_notice("Could not attach media", "The selected file could not be attached to this device.");
+        show_app_notice("Could not attach media", fsys->media_refusal.empty()
+                                                      ? "The selected file could not be attached to this device."
+                                                      : std::string(path) + "\n\n" + fsys->media_refusal + ".");
         return;
     }
     const resource_description *resource = fsys->machine && fsys->machine->devices
@@ -15495,10 +15947,14 @@ bool imgui_emusyne_app::preparing_xbox_shaders()
 
 void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *path, bool is_folder)
 {
-    // A hard disk another program has open (xemu) is not opened, and the machine does not start.
+    // A hard disk another program has open (xemu), or a disc the drive does not read (a CD's CHD in the Xbox's), is
+    // not opened, and the machine does not start.
     if (!fsys->worked && !fsys->media_refusal.empty()) {
         const std::string detail = std::string(path) + "\n\n" + fsys->media_refusal + ".";
-        show_app_notice("Could not open the hard disk", detail);
+        std::string extension = std::filesystem::path(path).extension().string();
+        for (char &c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool disc = extension == ".chd";
+        show_app_notice(disc ? "Could not open the disc" : "Could not open the hard disk", detail);
         return;
     }
     // Apply saved runtime core options.
@@ -15506,6 +15962,7 @@ void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *
         fsys->apply_core_options(settings, ck);
     fsys->load_layout_settings(settings);
     invalidate_save_manager_cache();
+    show_bios_notice();
     fsys->has_played_once = false;
     last_frame_was_whole = false;
 
@@ -16004,19 +16461,156 @@ void imgui_emusyne_app::apply_pc_execution_overrides([[maybe_unused]] bool bench
 #endif
 }
 
+namespace {
+// Every option of the GUI's command line, wherever it is read (parse_command_line, main), with the words that
+// follow it (-1: the rest of the line). An option this build leaves out still takes its words, and a mistyped
+// one is offered the nearest name.
+struct command_line_option { std::string_view name; int values; };
+constexpr command_line_option command_line_options[] = {
+    {"--version", 0}, {"--help", 0}, {"--launch-with-arg-errors", 0}, {"--el1", 0}, {"--whp", 0}, {"--legacy", 0},
+    {"--xr", 0}, {"--xr-hz", 1}, {"--create-benchmark", -1}, {"--embed-benchmark-media", -1},
+    {"--machine", 1}, {"--load", 1}, {"--load-folder", 1}, {"--replay", 1}, {"--record", 1}, {"--benchmark", 1},
+    {"--resource", 1}, {"--rtc", 1}, {"--bios", 1}, {"--firmware", 1}, {"--eeprom", 1}, {"--hdd", 1}, {"--option", 1},
+    {"--console", 0}, {"--desktop", 0}, {"--windowed", 0}, {"--system", 1}, {"--vulkan-driver", 1},
+    {"--xbox-dynamic", 0}, {"--xbox-dynamic-paced", 0}, {"--xbox-honest-fences", 0}, {"--xbox-run-ahead-fences", 0},
+    {"--pc-dynamic", 0}, {"--pc-dynamic-paced", 0}, {"--pc-frame-gate-ram-hash", 0}, {"--pc-native-map-no-code", 0},
+    {"--pc-trace-hash-memory", 0}, {"--pc-aperture-profile", 1}, {"--pc-baseline-threshold", 1}, {"--pc-bios", 1},
+    {"--pc-block-duration-divisor", 1}, {"--pc-block-instructions", 1}, {"--pc-board", 1},
+    {"--pc-board-diagnostic", 1}, {"--pc-boundary-cycles", 1}, {"--pc-boundary-force-cycles", 1},
+    {"--pc-boundary-force-quiet-cycles", 1}, {"--pc-cfg", 1}, {"--pc-compile-schedule-record", 1},
+    {"--pc-compile-schedule-replay", 1}, {"--pc-disk-model", 1}, {"--pc-execution", 1}, {"--pc-fault-log", 1},
+    {"--pc-frame-gate", 1}, {"--pc-interrupt-log", 1}, {"--pc-jit-catalog", 1}, {"--pc-jit-catalog-limit", 1},
+    {"--pc-jit-catalog-workers", 1}, {"--pc-jit-threshold", 1}, {"--pc-kernel-hot", 1}, {"--pc-machine-cpu", 1},
+    {"--pc-memory-intervals", 1}, {"--pc-memory-timing", 1}, {"--pc-mir-upgrades", 1},
+    {"--pc-native-diagnostic", 1}, {"--pc-native-map", 1}, {"--pc-profile", 1}, {"--pc-realtime-clock", 1},
+    {"--pc-slow-profile", 1}, {"--pc-trace", 1}, {"--pc-trace-blocks", 1}, {"--pc-trace-cycles", 1},
+    {"--pc-trace-every", 1}, {"--pc-trace-memory", 1}, {"--pc-x87-mode", 1},
+};
+
+const command_line_option *find_command_line_option(std::string_view name)
+{
+    for (const command_line_option &option : command_line_options)
+        if (option.name == name) return &option;
+    return nullptr;
+}
+
+// The option a mistyped one most likely meant: two edits away at most (and fewer than half its letters).
+std::string_view nearest_command_line_option(std::string_view typed)
+{
+    std::string_view best;
+    size_t best_distance = 3;
+    for (const command_line_option &option : command_line_options) {
+        const std::string_view name = option.name;
+        std::vector<size_t> row(name.size() + 1);
+        for (size_t j = 0; j <= name.size(); ++j) row[j] = j;
+        for (size_t a = 1; a <= typed.size(); ++a) {
+            size_t diagonal = row[0];
+            row[0] = a;
+            for (size_t j = 1; j <= name.size(); ++j) {
+                const size_t above = row[j];
+                row[j] = std::min({row[j] + 1, row[j - 1] + 1, diagonal + (typed[a - 1] != name[j - 1])});
+                diagonal = above;
+            }
+        }
+        if (row[name.size()] < best_distance && row[name.size()] * 2 < name.size()) {
+            best_distance = row[name.size()];
+            best = name;
+        }
+    }
+    return best;
+}
+}
+
+void imgui_emusyne_app::argument_error(const char *format, ...)
+{
+    char text[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(text, sizeof text, format, arguments);
+    va_end(arguments);
+    std::string line(text);
+    while (!line.empty() && line.back() == '\n') line.pop_back();
+    startup_argument_errors += line + "\n";
+}
+
+// Past the words an option takes (as an option this build leaves out still takes them).
+void imgui_emusyne_app::skip_option_value(int argc, char **argv, int &i)
+{
+    const command_line_option *option = find_command_line_option(argv[i]);
+    const int values = option ? option->values : 0;
+    if (values < 0) i = argc - 1;
+    else i = std::min(argc - 1, i + values);
+}
+
+// An argument no branch of parse_command_line took: a platform's own (passed over), an option this build leaves
+// out, one missing its value, a mistyped option, or a stray word. Returns the last argument it took.
+int imgui_emusyne_app::other_argument(int argc, char **argv, int i)
+{
+    const std::string_view argument(argv[i]);
+#if defined(__APPLE__)
+    // macOS's own: a Finder launch's process serial number, and AppKit's defaults with their values.
+    if (argument.starts_with("-psn_")) return i;
+    if (argument.starts_with("-NS") || argument.starts_with("-Apple")) return i + 1 < argc && argv[i + 1][0] != '-' ? i + 1 : i;
+#endif
+    if (const command_line_option *option = find_command_line_option(argument)) {
+        int last = i;
+        skip_option_value(argc, argv, last);
+        if (argument == "--create-benchmark" || argument == "--embed-benchmark-media")
+            argument_error("%s: it goes first, with its paths (see --help)", argv[i]);
+        else if (argument == "--xr" || argument == "--xr-hz") argument_error("%s: this build has no headset view", argv[i]);
+        else if (argument == "--vulkan-driver" && last > i) argument_error("%s: this build has no choice of Vulkan driver", argv[i]);
+        else if (option->values > 0 && last == i)
+            argument_error("%s needs %s", argv[i], argument == "--load" || argument == "--load-folder" ? "SYSTEM:PATH" : "a value");
+        else argument_error("%s is not taken here", argv[i]);
+        return last;
+    }
+    if (argument.starts_with("-")) {
+        const std::string_view nearest = nearest_command_line_option(argument);
+        if (nearest.empty()) argument_error("%s: no such option", argv[i]);
+        else argument_error("%s: no such option; did you mean %.*s?", argv[i], int(nearest.size()), nearest.data());
+        return i;
+    }
+#if !defined(__ANDROID__) // an app's intent path stays as it is
+    argument_error("%s: not an option, nor SYSTEM:PATH", argv[i]);
+#endif
+    return i;
+}
+
 void imgui_emusyne_app::parse_command_line(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         bool is_folder = false;
         const char *spec = nullptr;
 
+        // Options main() reads (passed over), and the ones of a core this build leaves out (their words too).
+        if (!strcmp(argv[i], "--el1") || !strcmp(argv[i], "--whp") || !strcmp(argv[i], "--legacy")) continue;
+        if (!strcmp(argv[i], "--launch-with-arg-errors")) { launch_with_arg_errors = true; continue; }
+#if defined(__ANDROID__)
+        if (!strcmp(argv[i], "--xr")) continue;
+        if (!strcmp(argv[i], "--xr-hz")) { skip_option_value(argc, argv, i); continue; }
+#endif
+#if !EMUSYNE_HAS_CORE(pc)
+        if (!strncmp(argv[i], "--pc-", 5)) {
+            argument_error("%s: this build has no PC", argv[i]);
+            skip_option_value(argc, argv, i);
+            continue;
+        }
+#endif
+#if !EMUSYNE_HAS_CORE(xbox)
+        if (!strncmp(argv[i], "--xbox-", 7)) {
+            argument_error("%s: this build has no Xbox", argv[i]);
+            continue;
+        }
+#endif
+
         if (!strcmp(argv[i], "--pc-memory-timing") || !strcmp(argv[i], "--pc-memory-intervals")) {
 #if defined(PC_MEMORY_TIMING)
             const bool path = !strcmp(argv[i], "--pc-memory-timing");
-            if (++i == argc) { std::fprintf(stderr, "Missing memory diagnostic argument\n"); std::exit(2); }
+            if (++i == argc) { argument_error("Missing memory diagnostic argument"); goto next_argument; }
             (path ? pc_memory_timing_path : pc_memory_timing_intervals) = argv[i];
 #else
-            std::fprintf(stderr, "Memory observation requires a PC_MEMORY_TIMING build\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("Memory observation requires a PC_MEMORY_TIMING build"); goto next_argument;
 #endif
             continue;
         }
@@ -16031,7 +16625,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
                 pc_diagnostic_override->frame_gate_ram_hash = true;
             } else {
                 if (++i == argc || !argv[i][0]) {
-                    std::fprintf(stderr, "Frame gate/compiler schedule requires a path\n"); std::exit(2);
+                    argument_error("Frame gate/compiler schedule requires a path"); goto next_argument;
                 }
                 if (option == "--pc-frame-gate") {
                     if (!pc_diagnostic_override) pc_diagnostic_override.emplace();
@@ -16044,20 +16638,21 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
                 }
             }
 #else
-            std::fprintf(stderr, "Frame gate/compiler schedule requires PC_LOCKSTEP_DIAG\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("Frame gate/compiler schedule requires PC_LOCKSTEP_DIAG"); goto next_argument;
 #endif
             continue;
         }
         if (!strcmp(argv[i], "--pc-board-diagnostic")) {
 #if defined(PC_BOARD_DIAGNOSTICS)
-            if (++i == argc) { std::fprintf(stderr, "Missing PC board diagnostic selection\n"); std::exit(2); }
+            if (++i == argc) { argument_error("Missing PC board diagnostic selection"); goto next_argument; }
             if (!pc_diagnostic_override) pc_diagnostic_override.emplace();
             auto &options = *pc_diagnostic_override;
             const std::string_view value(argv[i]);
             const auto equals = value.find('=');
             const auto key = value.substr(0, equals);
             const auto invalid = [&] {
-                std::fprintf(stderr, "Invalid or unavailable PC board diagnostic: %s\n", argv[i]); std::exit(2);
+                argument_error("Invalid or unavailable PC board diagnostic: %s\n", argv[i]); goto next_argument;
             };
 #if (defined(PC_EVENT_PROFILE) && PC_EVENT_PROFILE) || (defined(PC_AUDIO_STATE_PROFILE) && PC_AUDIO_STATE_PROFILE) || (defined(PC_NONRAM_CENSUS) && PC_NONRAM_CENSUS)
             const auto ranges = [&] {
@@ -16100,7 +16695,8 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
 #endif
             invalid();
 #else
-            std::fprintf(stderr, "PC board diagnostics require the corresponding diagnostic build flags\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("PC board diagnostics require the corresponding diagnostic build flags"); goto next_argument;
 #endif
             continue;
         }
@@ -16111,11 +16707,11 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             // for per-block --pc-trace rows; it prints no per-boundary register dump.
             const bool quiet = !strcmp(argv[i], "--pc-boundary-force-quiet-cycles");
             const bool force = quiet || !strcmp(argv[i], "--pc-boundary-force-cycles");
-            if (++i == argc) { std::fprintf(stderr, "Missing boundary cycle interval\n"); std::exit(2); }
+            if (++i == argc) { argument_error("Missing boundary cycle interval"); goto next_argument; }
             const std::string_view value(argv[i]);
             const auto colon = value.find(':');
             const auto invalid = [&] {
-                std::fprintf(stderr, "Invalid boundary cycle interval: %s\n", argv[i]); std::exit(2);
+                argument_error("Invalid boundary cycle interval: %s\n", argv[i]); goto next_argument;
             };
             if (colon == std::string_view::npos) invalid();
             X86::boundary_diagnostic_config::interval interval;
@@ -16131,20 +16727,21 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             }
             if (force) pc_boundary_override->force_window = interval;
 #else
-            std::fprintf(stderr, "Boundary tracing requires a PC_LOCKSTEP_DIAG build\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("Boundary tracing requires a PC_LOCKSTEP_DIAG build"); goto next_argument;
 #endif
             continue;
         }
         if (!strcmp(argv[i], "--pc-native-diagnostic")) {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
-            if (++i == argc) { std::fprintf(stderr, "Missing native diagnostic selection\n"); std::exit(2); }
+            if (++i == argc) { argument_error("Missing native diagnostic selection"); goto next_argument; }
             if (!pc_native_diagnostic_override) pc_native_diagnostic_override.emplace();
             auto &options = *pc_native_diagnostic_override;
             const std::string_view value(argv[i]);
             const auto equals = value.find('=');
             const auto key = value.substr(0, equals);
             const auto invalid = [&] {
-                std::fprintf(stderr, "Invalid native diagnostic selection: %s\n", argv[i]); std::exit(2);
+                argument_error("Invalid native diagnostic selection: %s\n", argv[i]); goto next_argument;
             };
             if (equals == std::string_view::npos) {
                 if (key == "checked-writes") options.checked_writes = true;
@@ -16178,7 +16775,8 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
                 else invalid();
             }
 #else
-            std::fprintf(stderr, "Native diagnostics require a PC_LOCKSTEP_DIAG build\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("Native diagnostics require a PC_LOCKSTEP_DIAG build"); goto next_argument;
 #endif
             continue;
         }
@@ -16191,11 +16789,12 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             if (!pc_state_trace_override) pc_state_trace_override.emplace();
             auto &trace = *pc_state_trace_override;
             if (option == "--pc-trace-hash-memory") { trace.hash_memory = true; continue; }
-            if (++i == argc) { std::fprintf(stderr, "Missing PC trace argument\n"); std::exit(2); }
+            if (++i == argc) { argument_error("Missing PC trace argument"); goto next_argument; }
             const std::string_view value(argv[i]);
+            bool bad = false;
             const auto invalid = [&] {
-                std::fprintf(stderr, "Invalid %.*s value: %s\n", int(option.size()), option.data(), argv[i]);
-                std::exit(2);
+                if (!bad) argument_error("Invalid %.*s value: %s", int(option.size()), option.data(), argv[i]);
+                bad = true;
             };
             const auto number = [&](std::string_view text, int base = 10) -> u64 {
                 u64 n{};
@@ -16219,9 +16818,11 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
                 } else if (option == "--pc-trace-cycles") trace.cycles = X86::state_trace_config::interval{first, end};
                 else trace.blocks = {first, end};
             }
-            if (!trace.valid()) invalid();
+            if (!bad && !trace.valid()) invalid();
+            if (bad) pc_state_trace_override.reset(); // the tracing is left out whole
 #else
-            std::fprintf(stderr, "PC tracing requires a PC_LOCKSTEP_DIAG build\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("PC tracing requires a PC_LOCKSTEP_DIAG build"); goto next_argument;
 #endif
             continue;
         }
@@ -16232,12 +16833,13 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             if (no_code) pc_profile_override->native_map_code = false;
             else {
                 if (++i == argc || !argv[i][0]) {
-                    std::fprintf(stderr, "Native code map requires a path\n"); std::exit(2);
+                    argument_error("Native code map requires a path"); goto next_argument;
                 }
                 pc_profile_override->native_map_path = argv[i];
             }
 #else
-            std::fprintf(stderr, "Native code maps require a PC_CI_RUNTIME_PROFILES build\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("Native code maps require a PC_CI_RUNTIME_PROFILES build"); goto next_argument;
 #endif
             continue;
         }
@@ -16245,7 +16847,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             !strcmp(argv[i], "--pc-aperture-profile")) {
 #if defined(PC_CI_RUNTIME_PROFILES)
             const std::string_view option(argv[i]);
-            if (++i == argc) { std::fprintf(stderr, "Missing PC profile argument\n"); std::exit(2); }
+            if (++i == argc) { argument_error("Missing PC profile argument"); goto next_argument; }
             if (!pc_profile_override) pc_profile_override.emplace();
             auto &profile = *pc_profile_override;
             const std::string_view value(argv[i]);
@@ -16266,15 +16868,16 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             else if (value == "compile-report") profile.native_compile_report = true;
             else if (value == "compile-time") profile.native_compile_time = true;
             else if (value == "compile-stages") profile.native_compile_stages = true;
-            else { std::fprintf(stderr, "Unknown PC profile: %s\n", argv[i]); std::exit(2); }
+            else { argument_error("Unknown PC profile: %s\n", argv[i]); goto next_argument; }
 #else
-            std::fprintf(stderr, "PC profiling requires a PC_CI_RUNTIME_PROFILES build\n"); std::exit(2);
+            skip_option_value(argc, argv, i);
+            argument_error("PC profiling requires a PC_CI_RUNTIME_PROFILES build"); goto next_argument;
 #endif
             continue;
         }
         if (!strcmp(argv[i], "--pc-jit-catalog")) {
             if (++i == argc || !argv[i][0]) {
-                std::fprintf(stderr, "--pc-jit-catalog requires a file path\n"); std::exit(2);
+                argument_error("--pc-jit-catalog requires a file path"); goto next_argument;
             }
             if (!pc_catalog_override) pc_catalog_override.emplace();
             pc_catalog_override->path = argv[i];
@@ -16282,12 +16885,12 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         }
         if (!strcmp(argv[i], "--pc-jit-catalog-limit") || !strcmp(argv[i], "--pc-jit-catalog-workers")) {
             const bool workers = !strcmp(argv[i], "--pc-jit-catalog-workers");
-            if (++i == argc) { std::fprintf(stderr, "%s requires a number\n", argv[i-1]); std::exit(2); }
+            if (++i == argc) { argument_error("%s requires a number\n", argv[i-1]); goto next_argument; }
             u32 value{};
             const char *end = argv[i] + std::strlen(argv[i]);
             const auto parsed = std::from_chars(argv[i], end, value);
             if (parsed.ec != std::errc{} || parsed.ptr != end || (!workers && !value)) {
-                std::fprintf(stderr, "Invalid compilation catalog value: %s\n", argv[i]); std::exit(2);
+                argument_error("Invalid compilation catalog value: %s\n", argv[i]); goto next_argument;
             }
             if (!pc_catalog_override) pc_catalog_override.emplace();
             if (workers) pc_catalog_override->workers = value;
@@ -16321,14 +16924,14 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             continue;
         }
         if (!strcmp(argv[i], "--pc-realtime-clock")) {
-            const auto invalid = [] {
-                std::fprintf(stderr, "--pc-realtime-clock requires MIN:TARGET, 1 <= MIN <= TARGET <= 1000 MHz\n");
-                std::exit(2);
+            const auto invalid = [&] {
+                argument_error("--pc-realtime-clock requires MIN:TARGET, 1 <= MIN <= TARGET <= 1000 MHz");
+                pc_runtime_override.pc_min_mhz = pc_runtime_override.pc_target_mhz = 0;
             };
-            if (++i == argc) invalid();
+            if (++i == argc) { invalid(); continue; }
             const std::string_view value(argv[i]);
             const auto colon = value.find(':');
-            if (colon == std::string_view::npos) invalid();
+            if (colon == std::string_view::npos) { invalid(); continue; }
             const auto first = std::from_chars(value.data(), value.data() + colon,
                                                pc_runtime_override.pc_min_mhz);
             const auto last = std::from_chars(value.data() + colon + 1,
@@ -16342,19 +16945,19 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         }
         if (!strcmp(argv[i], "--pc-machine-cpu")) {
             if (++i == argc) {
-                std::fprintf(stderr, "--pc-machine-cpu requires a CPU model\n"); std::exit(2);
+                argument_error("--pc-machine-cpu requires a CPU model"); goto next_argument;
             }
             const std::string_view value(argv[i]);
             if (value != "8086" && value != "80286" && value != "80386" && value != "80486" &&
                 value != "pentium" && value != "pentium_2" && value != "pentium_3") {
-                std::fprintf(stderr, "Invalid --pc-machine-cpu model: %s\n", argv[i]); std::exit(2);
+                argument_error("Invalid --pc-machine-cpu model: %s\n", argv[i]); goto next_argument;
             }
             pc_machine_cpu_override = value;
             continue;
         }
         if (!strcmp(argv[i], "--pc-board")) {
             if (++i == argc || (strcmp(argv[i], "compatible") && strcmp(argv[i], "bx6"))) {
-                std::fprintf(stderr, "--pc-board requires compatible or bx6\n"); std::exit(2);
+                argument_error("--pc-board requires compatible or bx6"); goto next_argument;
             }
             pc_board_override = argv[i];
             continue;
@@ -16363,15 +16966,15 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             if (++i == argc || (strcmp(argv[i], "micronics") && strcmp(argv[i], "bochs") &&
                                 strcmp(argv[i], "bochs3") && strcmp(argv[i], "seabios") &&
                                 strcmp(argv[i], "bx6"))) {
-                std::fprintf(stderr, "--pc-bios requires micronics, bochs, bochs3, or bx6\n");
-                std::exit(2);
+                argument_error("--pc-bios requires micronics, bochs, bochs3, or bx6");
+                goto next_argument;
             }
             pc_bios_override = argv[i];
             continue;
         }
         if (!strcmp(argv[i], "--pc-disk-model")) {
             if (++i == argc || (strcmp(argv[i], "5400rpm") && strcmp(argv[i], "7200rpm"))) {
-                std::fprintf(stderr, "--pc-disk-model requires 5400rpm or 7200rpm\n"); std::exit(2);
+                argument_error("--pc-disk-model requires 5400rpm or 7200rpm"); goto next_argument;
             }
             pc_rotating_disk_override = !strcmp(argv[i], "5400rpm") ? 1 : 2;
             continue;
@@ -16386,21 +16989,21 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             const auto found = ++i == argc ? std::end(modes) : std::find_if(std::begin(modes), std::end(modes),
                 [&](const auto &mode) { return !strcmp(argv[i], mode.first); });
             if (found == std::end(modes)) {
-                std::fprintf(stderr, "--pc-x87-mode requires softfloat, host, double"
+                argument_error("--pc-x87-mode requires softfloat, host, double"
 #if defined(EMUSYNE_X64_PARA)
                                      " or direct_hardware"
 #endif
-                                     "\n");
-                std::exit(2);
+                                     "");
+                goto next_argument;
             }
             pc_x87_mode_override = found->second;
             continue;
         }
         if (!strcmp(argv[i], "--pc-execution")) {
-            if (++i == argc) { std::fprintf(stderr, "--pc-execution requires ci, jit-sync, jit-async, or jit-tiered\n"); std::exit(2); }
+            if (++i == argc) { argument_error("--pc-execution requires ci, jit-sync, jit-async, or jit-tiered"); goto next_argument; }
             const std::string_view mode(argv[i]);
             if (mode != "ci" && mode != "jit-sync" && mode != "jit-async" && mode != "jit-tiered") {
-                std::fprintf(stderr, "--pc-execution requires ci, jit-sync, jit-async, or jit-tiered\n"); std::exit(2);
+                argument_error("--pc-execution requires ci, jit-sync, jit-async, or jit-tiered"); goto next_argument;
             }
             pc_native_override = mode != "ci";
             pc_async_override = mode == "jit-async" || mode == "jit-tiered";
@@ -16411,7 +17014,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             !strcmp(argv[i], "--pc-mir-upgrades") || !strcmp(argv[i], "--pc-baseline-threshold") ||
             !strcmp(argv[i], "--pc-block-instructions") || !strcmp(argv[i], "--pc-block-duration-divisor")) {
             const std::string_view option(argv[i]);
-            if (++i == argc) { std::fprintf(stderr, "%s requires a number\n", argv[i-1]); std::exit(2); }
+            if (++i == argc) { argument_error("%s requires a number\n", argv[i-1]); goto next_argument; }
             u32 value{};
             const char *end = argv[i] + std::strlen(argv[i]);
             const auto parsed = std::from_chars(argv[i], end, value);
@@ -16421,7 +17024,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
                 (option == "--pc-block-instructions" && (!value || value > 4096)) ||
                 (option == "--pc-baseline-threshold" && !value) ||
                 (option == "--pc-block-duration-divisor" && value != 1100 && value != 2200)) {
-                std::fprintf(stderr, "Invalid %.*s value: %s\n", int(option.size()), option.data(), argv[i]); std::exit(2);
+                argument_error("Invalid %.*s value: %s\n", int(option.size()), option.data(), argv[i]); goto next_argument;
             }
             if (option == "--pc-cfg") pc_cfg_override = value != 0;
             else if (option == "--pc-kernel-hot") pc_kernel_hot_override = value != 0;
@@ -16452,7 +17055,7 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             std::string binding(argv[++i]);
             const size_t equals = binding.find('=');
             if (equals == std::string::npos || equals == 0 || equals + 1 == binding.size()) {
-                std::fprintf(stderr, "Invalid --resource; expected stable_slot_id=path\n");
+                argument_error("Invalid --resource; expected stable_slot_id=path\n");
                 continue;
             }
             startup_resource_bindings.emplace_back(binding.substr(0, equals), binding.substr(equals + 1));
@@ -16462,6 +17065,27 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             snprintf(startup_machine_path, sizeof(startup_machine_path), "%s", argv[++i]);
             continue;
         }
+        if (!strcmp(argv[i], "--bios") || !strcmp(argv[i], "--eeprom") || !strcmp(argv[i], "--hdd")) {
+            const std::string option(argv[i]);
+            if (i + 1 == argc || !argv[i + 1][0]) {
+                startup_argument_errors += option + " needs a path.\n";
+                continue;
+            }
+            (option == "--bios" ? startup_bios : option == "--eeprom" ? startup_eeprom : startup_hdd) = argv[++i];
+            continue;
+        }
+        if (!strcmp(argv[i], "--firmware") || !strcmp(argv[i], "--option")) {
+            const std::string option(argv[i]);
+            const std::string pair = i + 1 < argc ? argv[++i] : "";
+            const size_t equals = pair.find('=');
+            if (equals == std::string::npos || equals == 0 || equals + 1 == pair.size()) {
+                startup_argument_errors += option + (option == "--option" ? " needs KEY=VALUE" : " needs FILE=PATH") +
+                                           (pair.empty() ? std::string(".") : ", not \"" + pair + "\".") + "\n";
+                continue;
+            }
+            (option == "--option" ? startup_options : startup_firmware).emplace_back(pair.substr(0, equals), pair.substr(equals + 1));
+            continue;
+        }
         if (!strcmp(argv[i], "--console")) { console.active = console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--desktop")) { console.active = false; console.interface_given = true; continue; }
         if (!strcmp(argv[i], "--windowed")) { console.windowed = true; continue; }
@@ -16469,8 +17093,8 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         if (!strcmp(argv[i], "--vulkan-driver") && i + 1 < argc) { vk_dispatch_choose_driver(argv[++i]); continue; }
 #endif
         if (!strcmp(argv[i], "--system")) {
-            if (++i == argc) { std::fprintf(stderr, "--system requires a system, as xbox or genesis\n"); std::exit(2); }
-            if (!console.set_scope(argv[i])) std::exit(2);
+            if (++i == argc) { argument_error("--system requires a system, as xbox or genesis"); goto next_argument; }
+            if (!console.set_scope(argv[i])) { argument_error("--system: no system or model is named %s (the systems are listed above)", argv[i]); goto next_argument; }
             console.active = console.interface_given = true;
             continue;
         }
@@ -16481,9 +17105,10 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             spec = argv[++i];
             is_folder = true;
         }
-        else if (strchr(argv[i], ':')) {
+        else if (argv[i][0] != '-' && strchr(argv[i], ':')) {
             spec = argv[i];
         }
+        else i = other_argument(argc, argv, i);
 
         if (spec) {
             jsm::systems system;
@@ -16496,14 +17121,19 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
             }
             else {
                 printf("\nCould not parse load spec '%s'. Use --load system:/path/to/file", spec);
+                startup_load_problem = load_spec_problem(spec);
             }
         }
+        next_argument:;
     }
     if ((pc_runtime_override.pc_target_mhz || !pc_machine_cpu_override.empty() ||
          !pc_board_override.empty() || !pc_bios_override.empty()) &&
         (startup_benchmark_zip[0] || startup_replay_path[0] || startup_record_path[0])) {
-        std::fprintf(stderr, "PC live startup overrides cannot be combined with benchmark, replay or recording\n");
-        std::exit(2);
+        argument_error("PC live startup overrides cannot be combined with benchmark, replay or recording");
+        pc_runtime_override.pc_min_mhz = pc_runtime_override.pc_target_mhz = 0;
+        pc_machine_cpu_override.clear();
+        pc_board_override.clear();
+        pc_bios_override.clear();
     }
 #if defined(__ANDROID__)
     if (android_headset() && !(console.interface_given && console.active)) console.available = false; // a headset's controllers point at its panel
@@ -16532,6 +17162,249 @@ void imgui_emusyne_app::parse_command_line(int argc, char **argv)
         }
         fullscreen_mode = !console.windowed;
     }
+}
+
+namespace {
+// A core option's value from the command line: a number, a choice's id or label, or for a switch on/off.
+bool launch_option_value(const core_option_description &option, const std::string &text, i32 &value)
+{
+    std::string lower(text);
+    for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    char *end = nullptr;
+    const long number = std::strtol(text.c_str(), &end, 10);
+    const bool numeric = !text.empty() && end && !*end;
+    if (option.kind == COK_boolean) {
+        if (numeric && (number == 0 || number == 1)) value = static_cast<i32>(number);
+        else if (lower == "on" || lower == "true" || lower == "yes") value = 1;
+        else if (lower == "off" || lower == "false" || lower == "no") value = 0;
+        else return false;
+        return true;
+    }
+    for (const config_choice_description &choice : option.choices) {
+        std::string label(choice.label);
+        for (char &c : label) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if ((numeric && choice.value == number) || choice.id.value == text || label == lower) {
+            value = static_cast<i32>(choice.value);
+            return true;
+        }
+    }
+    if (numeric && option.choices.empty()) {
+        value = static_cast<i32>(number);
+        return true;
+    }
+    return false;
+}
+}
+
+// The command line's launch, checked in main before any window shows: the arguments' form, the game, folder or
+// machine file they name, and the launch's machine files and options (set for the launch when all is well).
+// Each problem is printed on a line of its own, "emusyne-gui: ...", and main exits with status 2. A replay's or a
+// benchmark's game and machine are checked as before, where they load. What goes wrong later, as a valid game
+// loads, still says so in the window.
+bool imgui_emusyne_app::check_command_line()
+{
+    namespace fs = std::filesystem;
+    std::string errors = startup_argument_errors;
+    const bool tooling = startup_benchmark_zip[0] || startup_replay_path[0];
+    bool bad_load = false, bad_machine = false;
+    // std::filesystem throws for a path it cannot convert (on Windows, a letter the ANSI code page lacks).
+    try {
+        if (!tooling) {
+            std::error_code error;
+            if (!startup_load_problem.empty()) errors += startup_load_problem + "\n";
+            if (startup_has_load && !startup_load_folder && !fs::exists(startup_load_path, error)) {
+                errors += std::string("--load: ") + startup_load_path + " does not exist.\n";
+                bad_load = true;
+            }
+            if (startup_has_load && startup_load_folder && !fs::is_directory(startup_load_path, error)) {
+                errors += std::string("--load-folder: ") + startup_load_path +
+                          (fs::exists(startup_load_path, error) ? " is not a folder.\n" : " does not exist.\n");
+                bad_load = true;
+            }
+            if (startup_machine_path[0]) {
+                machine_bundle_manifest manifest;
+                bad_machine = true;
+                if (!fs::exists(startup_machine_path, error))
+                    errors += std::string("--machine: ") + startup_machine_path + " does not exist.\n";
+                else if (!read_machine_bundle(startup_machine_path, manifest))
+                    errors += std::string("--machine: ") + startup_machine_path + " is not a machine file Emusyne can read.\n";
+                else bad_machine = false;
+            }
+        }
+        apply_launch_values(errors);
+    } catch (const std::exception &e) {
+        errors += std::string("a file the command line names could not be checked: ") + e.what() + "\n";
+    }
+    if (errors.empty()) return true;
+    // --launch-with-arg-errors: the GUI starts without the arguments in error; with no game, if the game was one.
+    if (launch_with_arg_errors) {
+        if (bad_load) startup_has_load = false;
+        if (bad_machine) startup_machine_path[0] = 0;
+    }
+    for (size_t at = 0; at < errors.size();) {
+        size_t end = errors.find('\n', at);
+        if (end == std::string::npos) end = errors.size();
+        if (end > at) std::fprintf(stderr, "emusyne-gui: %.*s\n", static_cast<int>(end - at), errors.c_str() + at);
+        at = end + 1;
+    }
+    if (launch_with_arg_errors) {
+        std::fprintf(stderr, "emusyne-gui: starting without them (--launch-with-arg-errors)\n");
+        return true;
+    }
+    std::fprintf(stderr, "emusyne-gui: see emusyne-gui --help\n");
+    return false;
+}
+
+// The command line's machine files and options (--bios, --firmware, --eeprom, --hdd, --option) for the game or
+// machine it starts: checked, then set for that launch only (AppSettings::set_launch_value). False: what was
+// wrong added to errors, a line each, and nothing set.
+bool imgui_emusyne_app::apply_launch_values(std::string &errors)
+{
+    const bool given = !startup_bios.empty() || !startup_eeprom.empty() || !startup_hdd.empty() ||
+                       !startup_firmware.empty() || !startup_options.empty();
+    if (!given) return true;
+    const size_t errors_before = errors.size();
+    namespace fs = std::filesystem;
+    const auto readable_file = [&](const std::string &option, const std::string &path) {
+        std::error_code error;
+        if (fs::is_regular_file(path, error) && !error) return true;
+        errors += option + ": " + path + (fs::exists(path, error) ? " is not a file.\n" : " does not exist.\n");
+        return false;
+    };
+    jsm::systems system{};
+    bool known = false;
+    if (startup_has_load) {
+        system = startup_load_system;
+        known = true;
+    } else if (startup_machine_path[0]) {
+        machine_bundle_manifest manifest;
+        known = read_machine_bundle(startup_machine_path, manifest);
+        system = manifest.system;
+    }
+    if (!known && startup_load_problem.empty() && !startup_machine_path[0]) // (check_command_line names those)
+        errors += "--bios, --firmware, --eeprom, --hdd and --option are for the game or machine the command line "
+                  "starts: add --load SYSTEM:PATH or --machine PATH.\n";
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = known ? catalog.find_core_mode(system) : nullptr;
+    const firmware_description *firmware = mode ? mode->firmware : nullptr;
+    const std::string label = known ? AppSettings::sys_to_label(system) : "";
+    const std::string slug = firmware ? std::string(firmware->directory_id) : std::string();
+    const auto firmware_file = [&](std::string_view name) -> const firmware_file_description * {
+        if (firmware)
+            for (const firmware_file_description &file : firmware->files)
+                if (file.filename == name) return &file;
+        return nullptr;
+    };
+    const auto firmware_names = [&] {
+        std::string names;
+        if (firmware)
+            for (const firmware_file_description &file : firmware->files)
+                names += (names.empty() ? "" : ", ") + std::string(file.filename);
+        return names;
+    };
+    std::vector<std::pair<std::string, firmware_file_location>> files; // set for the launch, by catalog name
+    bool folder = false;
+    if (known && !startup_bios.empty()) {
+        std::error_code error;
+        if (!firmware) errors += label + " has no BIOS or firmware files for --bios.\n";
+        else if (fs::is_directory(startup_bios, error) && !error) folder = true;
+        else if (readable_file("--bios", startup_bios)) {
+            files = bios_files_in(system, startup_bios);
+            if (files.empty())
+                errors += "--bios: " + startup_bios + " is none of the " + label + "'s firmware files (" +
+                          firmware_names() + "). Give its BIOS folder, or name one file with --firmware FILE=PATH.\n";
+        }
+    }
+    for (const auto &[name, path] : startup_firmware) {
+        if (!known) break;
+        const firmware_file_description *file = firmware_file(name);
+        if (!file) {
+            errors += "--firmware: " + label + " has no firmware file named " + name +
+                      (firmware ? " (its files: " + firmware_names() + ").\n" : ".\n");
+            continue;
+        }
+        if (readable_file("--firmware " + name, path)) files.push_back({name, bios_file_location(*file, path)});
+    }
+    if (known && !startup_eeprom.empty()) {
+        const firmware_file_description *file = firmware_file("eeprom.bin");
+        std::error_code error;
+        if (!file) errors += label + " has no EEPROM file for --eeprom.\n";
+        else if (readable_file("--eeprom", startup_eeprom)) {
+            if (system == jsm::systems::XBOX && fs::file_size(startup_eeprom, error) != 256)
+                errors += "--eeprom: " + startup_eeprom + " is not an Xbox EEPROM image (256 bytes).\n";
+            else files.push_back({"eeprom.bin", {startup_eeprom, {}}});
+        }
+    }
+    bool hdd_ok = false;
+    if (known && !startup_hdd.empty()) {
+        const size_t before_hdd = errors.size();
+        if (!mode || !catalog.find_launch_resource(*mode, {"hard_disk"}))
+            errors += label + " has no hard disk for --hdd.\n";
+        else if (startup_machine_path[0] && !startup_has_load)
+            errors += "--hdd: a saved machine keeps its own hard disk. Start the game with --load and --hdd instead "
+                      "of --machine.\n";
+        else if (readable_file("--hdd", startup_hdd) && system == jsm::systems::XBOX &&
+                 !qcow2_host::is_xbox_hard_disk(startup_hdd) && !qcow2_host::is_raw_xbox_disk(startup_hdd))
+            errors += "--hdd: " + startup_hdd + " is not an Xbox hard disk (a .qcow2, or a raw image).\n";
+        hdd_ok = errors.size() == before_hdd;
+    }
+    const char *core_key = known ? AppSettings::sys_to_core_key(system) : nullptr;
+    std::vector<std::pair<std::string, i32>> options;
+    for (const auto &[given_key, text] : startup_options) {
+        if (!known) break;
+        const std::string_view replacement = deprecated_core_option_replacement(given_key);
+        std::string key = replacement.empty() ? given_key : std::string(replacement);
+        i32 value{};
+        const core_option_description *option = mode ? catalog.find_core_option(*mode, {key}) : nullptr;
+        if (!option || !core_key || option->kind == COK_action) {
+            errors += "--option: " + label + " has no option " + given_key + ".\n";
+            continue;
+        }
+        if (!launch_option_value(*option, text, value)) {
+            std::string choices;
+            for (const config_choice_description &choice : option->choices)
+                if (!choice.retired) choices += (choices.empty() ? "" : ", ") + std::string(choice.id.value);
+            if (option->kind == COK_boolean) choices = "on, off";
+            errors += "--option " + given_key + ": " + text + " is not one of its values" +
+                      (choices.empty() ? std::string(".\n") : " (" + choices + ").\n");
+            continue;
+        }
+        if (!replacement.empty()) { // its old numbers, as headless reads them
+            char *end = nullptr;
+            std::strtol(text.c_str(), &end, 10);
+            std::string old_key = given_key;
+            core_option_replace_deprecated(old_key, value, !text.empty() && end && !*end, "--option");
+        }
+        options.emplace_back(key, value);
+    }
+    // A mistake starts nothing, unless --launch-with-arg-errors: then what was right is set for the launch.
+    if (errors.size() != errors_before && !launch_with_arg_errors) return false;
+    if (folder) {
+        settings.set_bios_dir_for_launch(slug.c_str(), startup_bios);
+        for (const firmware_file_description &file : firmware->files) settings.clear_bios_file_for_launch(slug.c_str(), file.filename);
+    }
+    for (const auto &[name, where] : files) settings.set_bios_file_for_launch(slug.c_str(), name, where.path, where.member);
+    if (hdd_ok) {
+        const std::string path = fs::absolute(startup_hdd).lexically_normal().string();
+        settings.set_resource_binding_path_for_launch(system, "hard_disk", path);
+        if (system == jsm::systems::XBOX) settings.set_xbox_hard_disk_for_launch(path);
+    }
+    for (const auto &[key, value] : options) settings.set_core_option_for_launch(core_key, key.c_str(), std::to_string(value));
+    return true;
+}
+
+// The launch's values last while the game or machine it started does: they go when it closes, or when the
+// startup made none.
+void imgui_emusyne_app::watch_launch_values()
+{
+    if (!settings.has_launch_values()) return;
+    if (!launch_values_watched) {
+        launch_values_watched = true;
+        launch_values_owner = fsys;
+    }
+    if (fsys && fsys == launch_values_owner) return;
+    settings.drop_launch_values();
+    launch_values_owner = nullptr;
 }
 
 void imgui_emusyne_app::do_setup_onstart()
@@ -16669,7 +17542,7 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         // As File → Load: an Xbox game disc opens in the most recently used Xbox machine, unless a
         // hard disk (--resource hard_disk=...) or a replay says otherwise; with none, Play asks
         // which disk (do_play).
-        if (which == jsm::systems::XBOX && !startup_replay_path[0] && !startup_load_folder &&
+        if (which == jsm::systems::XBOX && !startup_replay_path[0] && !startup_load_folder && startup_hdd.empty() &&
             std::none_of(startup_resource_bindings.begin(), startup_resource_bindings.end(),
                          [](const auto &binding) { return binding.first == "hard_disk"; }) &&
             xbox_game_media(startup_load_path)) {
@@ -16742,6 +17615,7 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         // (get_last_dir), same as loading through the UI -- otherwise it never contributes to either, and a
         // later --benchmark can't resolve the game by name.
         remember_media(which, startup_load_path, startup_load_folder);
+        show_bios_notice();
 
         if (startup_record_path[0] && !record_begin(startup_load_path))
             return -1;
@@ -18333,6 +19207,15 @@ bool imgui_emusyne_app::pause_unless_online()
     return false;
 }
 
+void imgui_emusyne_app::show_bios_notice()
+{
+    if (bios_unsupported_notice.empty() || !fsys || !fsys->worked) return;
+    snprintf(fsys->status_msg, sizeof(fsys->status_msg), "%s", bios_unsupported_notice.c_str());
+    fsys->status_msg_time = ImGui::GetTime();
+    if (console.active) console.notify(bios_unsupported_notice);
+    bios_unsupported_notice.clear();
+}
+
 void imgui_emusyne_app::online_notice(const char *text)
 {
     if (fsys) {
@@ -18709,6 +19592,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     if (el1_stop_ends_app()) return;
     if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
     { u64 _rp0=SDL_GetTicksNS(); reap_fsys(); g_ml_reap_ns += SDL_GetTicksNS()-_rp0; } // free cores deferred from last frame's switch (GPU now idle) before any drawing
+    watch_launch_values();
     tick_perf_log(io);
     bug_reports.poll();
     std::string window_title = fsys && !fsys->display_name().empty()
@@ -19094,6 +19978,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
         static u32  key_was_down = 0;
         static u64  wc_last_ns   = 0;   // wall-clock fallback state
+        static u64  wc_last_vblank = 0; // the compositor's vblank the frames last came due at (Windows)
         static double wc_accum   = 0.0;
         static u64 wc_slot_ns = 0; // slot-based pacing: wall-clock deadline for the next emulated frame
 
@@ -19123,6 +20008,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
         // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
         // The core told first: a play() before the emu thread runs its next frame.
+        close_tray_when_seen();
         tell_core_running(fsys->run_state == FSS_play && !menu_open && !host_sleeping);
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode) || host_sleeping);
@@ -19307,9 +20193,30 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 u64 now_ns = SDL_GetTicksNS();
                 const bool dc2 = fsys->sys && which == jsm::systems::DREAMCAST;
                 int frameskip = core_key ? (int)settings.get_core_option(core_key, "frameskip", 0) : 0;
-                if (wc_last_ns == 0) wc_last_ns = now_ns;
-                wc_accum += static_cast<double>(now_ns - wc_last_ns);
+                // A window that presents on each refresh: the frames come due at the compositor's vblanks, in whole
+                // refreshes, not at the moment this loop gets here (which moves with the image's release and the
+                // frames run before it), so a core slower than the display repeats one frame a beat, not a burst.
+                // The compositor moves its vblank only when it composes (a minimized or hidden window's stays put for
+                // up to half a second): the refreshes are its last vblank carried forward in whole periods.
+                double elapsed_ns = wc_last_ns ? static_cast<double>(now_ns - wc_last_ns) : 0.0;
+#if defined(_WIN32)
+                if (device && device->present_mode == VK_PRESENT_MODE_FIFO_KHR && !vrr_display) {
+                    poll_window_vsync();
+                    const u64 vblank = g_window_vsync.load(std::memory_order_relaxed);
+                    const u64 period = g_window_vsync_period.load(std::memory_order_relaxed);
+                    if (vblank && period) {
+                        const i64 since = i64(window_counter_now()) - i64(vblank), p = i64(period);
+                        const u64 refresh = u64(i64(vblank) + (since >= 0 ? since / p : -((p - 1 - since) / p)) * p);
+                        if (wc_last_vblank && wc_last_ns)
+                            elapsed_ns = refresh > wc_last_vblank ? double(refresh - wc_last_vblank) * window_ns_per_tick() : 0.0;
+                        if (refresh > wc_last_vblank) wc_last_vblank = refresh;
+                    } else {
+                        wc_last_vblank = 0;
+                    }
+                }
+#endif
                 wc_last_ns = now_ns;
+                wc_accum += elapsed_ns;
                 int avail = (int)(wc_accum / interval_ns);
                 int maxrun = 2 + (frameskip > 0 ? frameskip : 0);
                 int to_run = avail < 0 ? 0 : (avail > maxrun ? maxrun : avail);
@@ -19358,6 +20265,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             // Paused — keep wall-clock baseline fresh so we don't
             // accumulate a huge debt while paused
             wc_last_ns = SDL_GetTicksNS();
+            wc_last_vblank = 0;
             wc_accum   = 0.0;
             wc_slot_ns = 0; // re-pin the pacing slot on the next frame
         }
@@ -19426,6 +20334,27 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
 
+        // The frame rate's average starts over when its pace changes: fast-forward on or off, the timing, the
+        // frame limit, and a pause (a menu's too) ending, so the time stopped is no part of it. A new system or game
+        // resets it elsewhere.
+        {
+            static i64 pace_seen = -1;
+            i64 pace = gui_mt ? mt_ff.load(std::memory_order_relaxed) : (ff_held ? 1 : 0);
+            if (fsys->run_state == FSS_play && !menu_open) pace |= i64(1) << 40;
+            if (fsys->sys) {
+                for (const auto &opt : fsys->sys->options)
+                    if (!std::strcmp(opt.key, "xbox_timing") || !std::strcmp(opt.key, "pc_timing")) pace |= i64(opt.value + 1) << 1;
+#if EMUSYNE_HAS_CORE(xbox)
+                if (fsys->sys->kind == jsm::systems::XBOX)
+                    pace |= i64(static_cast<XBOX::core *>(fsys->sys)->frame_limit.load(std::memory_order_relaxed) + 1) << 16;
+#endif
+            }
+            if (pace != pace_seen) {
+                if (pace_seen >= 0) fsys->restart_fps_average();
+                pace_seen = pace;
+            }
+            fsys->fps_window = console_ui::perf_average_seconds(console_ui::perf_average(*this));
+        }
         fsys->update_fps_meter(ImGui::GetTime());
         // The PC Glide image lives in a Vulkan target, not in the emulated VGA
         // backbuffer. Route every screenshot request through the image that the
@@ -19751,9 +20680,21 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     update_perf_line();
                     stats_at = now;
                 }
-                if (graph) note_frame_times(fsys, which, now, host_display_new_frame());
+                if (graph) {
+                    // A machine drawn in software (no host display) shows a new frame when its count of frames
+                    // moved since the window's last frame.
+                    static u64 graph_frames = 0;
+                    bool new_frame = host_display_new_frame();
+                    if (!new_frame && fsys && fsys->sys && !fsys->host_display) {
+                        const u64 frames = fsys->get_framevars().master_frame;
+                        new_frame = frames != graph_frames;
+                        graph_frames = frames;
+                    }
+                    note_frame_times(fsys, which, now, new_frame);
+                }
                 const float below = draw_console_perf_lines(stats, top);
-                if (graph) draw_frame_graph(graph, below);
+                if (graph)
+                    draw_frame_graph(graph, below, fsys && fsys->output.display ? fsys->output.display->fps : 0.0, now);
             };
             if (console.active) {
                 // The pointer is the game's (a light gun's, a touch screen's) while no menu or panel is over it and
@@ -19778,6 +20719,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             render_emu_fullscreen(fsys, io, nearest_sampler, settings, show_ui && !gun, fs_tex, !console.in_menu());
             perf_overlay(show_ui ? ImGui::GetFrameHeight() : 0.0f); // under the menu bar while it shows
             render_settings_window();
+#if EMUSYNE_HAS_CORE(xbox)
+            render_xbox_patches_window(); // over the game, which it acts on (the disc in the drive)
+#endif
             if (show_ui) { SDL_ShowCursor(); render_main_menu_bar(); }
             else if (g_gun_over_picture && get_gun_cursor()) SDL_ShowCursor(); // the light gun's crosshair
             else hide_cursor();
@@ -20049,6 +20993,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_xbox_saves_window();
         render_xbox_save_manager();
         render_xbox360_title_updates_window();
+#if EMUSYNE_HAS_CORE(xbox)
+        render_xbox_patches_window();
+#endif
         render_machine_configuration_window();
         render_xbox_peripherals_window();
         render_settings_window();
@@ -20878,15 +21825,14 @@ static int vulkan_main(imgui_emusyne_app &app) {
     app.update_checks_allowed = !scripted; // a scripted run neither asks GitHub nor stops at quit to tell
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
 #if EMUSYNE_TURNIP
-    // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip where
-    // the system's Qualcomm compiler builds only the generic pipelines (render/vk_driver_info.h); on a newer one,
-    // the system's driver draws faster.
+    // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip on
+    // every Adreno; the system's where Turnip does not start (a GPU it does not know) and on other GPUs.
     if (!vk_dispatch_driver_chosen()) {
         const int choice = app.settings.get_setting_int("gpu_driver", 0);
-        const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler() : 0;
+        bool adreno = false;
+        const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler(&adreno) : 0;
         if (compiler) printf("vk: Qualcomm shader compiler E%03u.%02u\n", compiler / 100, compiler % 100);
-        if (choice == 2 || (compiler && compiler < qualcomm_compiler_specializes))
-            vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
+        if (choice == 2 || (choice == 0 && adreno)) vk_dispatch_choose_driver("libvulkan_freedreno_app.so");
     }
 #endif
 #endif
@@ -20987,6 +21933,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     u32 img = 0;
     VkResult acq = VK_SUCCESS;
     u64 frame_work_ns = 1'000'000;  // a frame's work to its submit, the longest of late (decaying)
+    u64 latch_work_ns = 1'500'000;  // from the latch to the submit, the longest of late (decaying)
+    u64 latch_began_ns = 0;
     u64 gpu_margin_ns = 1'000'000;  // a frame's time beyond its work: the GPU's, a late start's (fed back)
     u64 paced_refresh = 0;          // the refresh the last frame presented for, 0 when not paced
     // A paced frame presents this long before its refresh. On the M4's display a present ~2.2 ms
@@ -21066,31 +22014,137 @@ static int vulkan_main(imgui_emusyne_app &app) {
             // frame missed its refresh though presented in time. The margin grows a millisecond a
             // miss, and a late present's lateness (below), and comes back 10 us a frame.
             if (have_image && paced_refresh) {
-                if (refresh_later(paced_refresh)) gpu_margin_ns = std::min<u64>(gpu_margin_ns + 1'000'000, 12'000'000);
+                if (!g_vsync_virtual.load(std::memory_order_relaxed) && refresh_later(paced_refresh))
+                    gpu_margin_ns = std::min<u64>(gpu_margin_ns + 1'000'000, 12'000'000);
                 else gpu_margin_ns = std::max<u64>(gpu_margin_ns - 10'000, 1'000'000);
             }
         }
         // Xbox display: draw the newest machine frame composed by the frame's latest start, and
         // present just before the refresh. A machine frame composed later waits one refresh.
         // A variable refresh rate display has no refresh to pace to: it follows the presents (follows_xbox_frames).
-        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display;
-        if (paces_to_refresh) poll_window_vsync(); // Windows: the compositor's refresh
+        // Test builds: EMUSYNE_TEST_FOLLOW presents each machine picture as it comes (the path without a refresh to
+        // pace to); EMUSYNE_TEST_CAPTURE_AT takes the picture that far into active scanout (0: its start).
+        static const bool test_follow = test_env("EMUSYNE_TEST_FOLLOW") != nullptr;
+        const bool paces_to_refresh = have_image && app.paces_xbox_display() && !app.vrr_display && !test_follow;
+        static const bool no_refresh = test_env("EMUSYNE_TEST_NO_REFRESH") != nullptr; // test builds: as without one
+        if ((paces_to_refresh || test_follow) && !no_refresh) poll_window_vsync(); // Windows: the compositor's refresh
+        // No refresh known (not variable refresh): the window ticks once a console field, a fixed offset after each
+        // picture's scheduled time, and presents the newest picture whose time has come.
+        bool ticks_virtually = false;
+#if !defined(__ANDROID__) // Android and the Quest follow the pictures as before: untried there
+        if (paces_to_refresh && (no_refresh || !refresh_period_ns() || g_vsync_virtual.load(std::memory_order_relaxed)) &&
+            app.real_time() && !test_env("EMUSYNE_TEST_NO_LATCH")) {
+            const u64 stamp = app.xbox_field_due(), period = app.xbox_frame_period_ns();
+            // The latch a field's typical picture is ready by: its scheduled time, the publish lag's p90 (at most
+            // 4 ms), 1 ms more. Not the GPU margin: it keeps a present from missing a display's refresh, and this tick
+            // is no refresh.
+#if EMUSYNE_HAS_CORE(xbox)
+            const u64 lag = std::min<u64>(app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p90() : 0, 4'000'000);
+#else
+            const u64 lag = 0;
+#endif
+            if (stamp && period) {
+                set_virtual_vsync(stamp + lag + 1'000'000 + latch_work_ns + present_lead_ns, period);
+                ticks_virtually = true;
+            }
+        }
+#endif
+        // Out of real time (LLE, another system, a pause), there is no virtual tick: the window behaves as before.
+        if (!ticks_virtually) clear_virtual_vsync();
+#if EMUSYNE_HAS_CORE(xbox)
+        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX) {
+            static const char *capture_at = test_env("EMUSYNE_TEST_CAPTURE_AT");
+            static_cast<XBOX::core *>(app.fsys->sys)->test_capture_fraction = capture_at ? std::clamp(std::atof(capture_at), 0.0, 0.99) : 0.0;
+            // Real time takes each picture as the game flips to it (the scanout catcher); test builds can take it as
+            // active scanout starts instead (EMUSYNE_TEST_NO_CATCHER). The fixed clock (LLE) is unchanged.
+            static const bool catcher = test_env("EMUSYNE_TEST_NO_CATCHER") == nullptr;
+            auto &xbox = *static_cast<XBOX::core *>(app.fsys->sys);
+            xbox.gpu.host.scanout_catcher = catcher && xbox.dynamic.enabled;
+            xbox.catcher_vrr = app.vrr_display;
+            static const char *capture_us = test_env("EMUSYNE_TEST_CAPTURE_US");
+            static_cast<XBOX::core *>(app.fsys->sys)->test_capture_us = capture_us ? u64(std::clamp(std::atoll(capture_us), 0LL, 8000LL)) : 0;
+        }
+#endif
         paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
-        if (paced_refresh) {
+        app.host_display_due_by = 0;
+        u64 due_boundary = 0;
+        g_latch = {};
+        // Real time: the picture is chosen at the latch by its scheduled time (test builds: EMUSYNE_TEST_NO_LATCH picks
+        // the newest picture published by the frame's start, as before).
+        static const bool latch_mode = test_env("EMUSYNE_TEST_NO_LATCH") == nullptr;
+        if (paced_refresh && latch_mode && app.real_time() && app.xbox_stamp() && app.xbox_frame_period_ns()) {
+            // The picture is chosen at the latch, the last moment its copy can be recorded and submitted for the
+            // refresh: the newest whose scheduled capture is theta or more before the refresh, published by then.
+            const auto as_ns = [](std::chrono::steady_clock::time_point t) {
+                return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+            };
+            const u64 refresh_ns = as_ns(before_refresh(paced_refresh, 0));
+            const u64 latch_lead = latch_work_ns + present_lead_ns +
+                                   (g_vsync_virtual.load(std::memory_order_relaxed) ? 0 : gpu_margin_ns);
+            // On the console's own tick the latch already follows the fields' grid: pictures scheduled up to just
+            // before it are taken, with no hold.
+            const u64 theta = g_vsync_virtual.load(std::memory_order_relaxed) ? latch_lead + 500'000
+                                                                              : app.xbox_held_theta(latch_lead, refresh_ns);
+            app.host_display_due_by = refresh_ns > theta ? refresh_ns - theta : 0;
+            due_boundary = app.host_display_due_by;
+            g_latch = before_refresh(paced_refresh, latch_lead);
+            jsm::waiting w("the window's frame start before the latch (paced)");
+            app.wait_xbox_display(std::chrono::steady_clock::time_point::max(), before_refresh(paced_refresh, frame_work_ns + latch_lead));
+        } else if (paced_refresh) {
             const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
             jsm::waiting w("the Xbox's next display frame (paced)");
-            app.wait_xbox_display(before_refresh(paced_refresh, start_lead_ns + refresh_period_ns()),
-                                  before_refresh(paced_refresh, start_lead_ns));
+            const auto start = before_refresh(paced_refresh, start_lead_ns);
+            if (app.xbox_frames_due()) {
+                const u64 period = refresh_period_ns();
+                const u64 margin = std::clamp<u64>(app.xbox_display_due_lag() + 1'000'000, 2'000'000, period ? period : 16'000'000);
+                const auto as_ns = [](std::chrono::steady_clock::time_point t) {
+                    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+                };
+                const u64 refresh_ns = as_ns(before_refresh(paced_refresh, 0)), start_ns = as_ns(start);
+                const u64 offset = refresh_ns > start_ns ? refresh_ns - start_ns + margin : margin;
+                static u64 due_offset = 0;
+                if (!due_offset || offset > due_offset + 1'000'000 || offset + 1'000'000 < due_offset) due_offset = offset;
+                app.host_display_due_by = refresh_ns > due_offset ? refresh_ns - due_offset : 0;
+                due_boundary = app.host_display_due_by;
+                app.wait_xbox_display_due(app.host_display_due_by, start);
+            } else {
+                app.wait_xbox_display(before_refresh(paced_refresh, start_lead_ns + refresh_period_ns()), start);
+            }
+        }
+        app.xbox_due_boundary.store(due_boundary, std::memory_order_relaxed);
+        {
+            const u64 period = app.xbox_display_sync_period();
+            u64 phase = 0;
+            if (period && paced_refresh) {
+                const auto as_ns = [](std::chrono::steady_clock::time_point t) {
+                    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+                };
+                const u64 refresh_ns = as_ns(before_refresh(paced_refresh, 0));
+                const u64 offset = frame_work_ns + gpu_margin_ns + present_lead_ns + period / 2 + 2'000'000;
+                static u64 sync_offset = 0;
+                if (!sync_offset || offset > sync_offset + 1'000'000 || offset + 1'000'000 < sync_offset) sync_offset = offset;
+                phase = refresh_ns > sync_offset ? refresh_ns - sync_offset : 0;
+            }
+            app.set_xbox_display_sync(period, phase);
         }
         // Without a display link to pace to, the window's frame waits for the machine's: a new frame
         // draws and presents at once, and a refresh with none presents nothing (below), so a game at 30
         // fps shows the display 30 frames a second, each as soon as it can, instead of 60 of which half
-        // repeat and the other half wait up to a refresh behind the newest. The wait ends after a
-        // refresh's time regardless: the window still takes input and shows its own UI.
+        // repeat and the other half wait up to a refresh behind the newest. The wait ends a quarter
+        // past the machine's frame time regardless: the window still takes input and shows its own UI.
         if (!paced_refresh && have_image && app.follows_xbox_frames()) {
             const auto now = std::chrono::steady_clock::now();
             jsm::waiting w("the Xbox's next display frame");
-            app.wait_xbox_display(frames_seen_at, now + std::chrono::milliseconds(16));
+            const double fps = app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0;
+            const auto limit = std::chrono::microseconds(fps > 0.0 ? std::max<i64>(16000, i64(1.25e6 / fps)) : 16000);
+            app.wait_xbox_display(frames_seen_at, now + limit);
+#if EMUSYNE_HAS_CORE(xbox)
+            if (app.real_time() && app.xbox_host_renderer) { // a picture shows from its scheduled time, never before
+                const u64 due = app.xbox_host_renderer->newest_due();
+                const u64 at = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (due > at && due - at < 20'000'000) std::this_thread::sleep_for(std::chrono::nanoseconds(due - at));
+            }
+#endif
         }
         frames_seen_at = std::chrono::steady_clock::now();
         const u64 frame_began = SDL_GetTicksNS();
@@ -21283,7 +22337,26 @@ static int vulkan_main(imgui_emusyne_app &app) {
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cb, &bi);
+        if (g_latch.time_since_epoch().count()) {
+            app.wait_xbox_display_due(app.host_display_due_by, g_latch);
+            app.retake_host_display();
+            latch_began_ns = SDL_GetTicksNS();
+        }
         app.record_host_display_copy(cb); // the Xbox display's newest frame into the window's image
+#if EMUSYNE_HAS_CORE(xbox)
+        if (app.xbox_host_renderer && app.real_time()) {
+            static u64 logged_at = 0, logged_backlog = 0, logged_unshown = 0;
+            const u64 now = SDL_GetTicksNS(), unshown = app.xbox_host_renderer->never_shown();
+            if (now - logged_at >= 10'000'000'000ull && (unshown != logged_unshown || g_window_backlog != logged_backlog)) {
+                std::fprintf(stderr, "[window] Xbox pictures never shown (a newer one's time came first) %llu; presents "
+                                     "that queued behind the display %llu\n",
+                             (unsigned long long)unshown, (unsigned long long)g_window_backlog);
+                logged_at = now;
+                logged_unshown = unshown;
+                logged_backlog = g_window_backlog;
+            }
+        }
+#endif
 
         // The image comes cleared, and ready to draw into (take_image).
         if (menus.pass) {
@@ -21337,6 +22410,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         frame_work_ns = std::clamp<u64>(std::max<u64>(frame_work_ns - frame_work_ns / 32, SDL_GetTicksNS() - frame_began),
                                         500'000, 8'000'000);
+        if (latch_began_ns) {
+            latch_work_ns = std::clamp<u64>(std::max<u64>(latch_work_ns - latch_work_ns / 32, SDL_GetTicksNS() - latch_began_ns),
+                                            500'000, 6'000'000);
+            latch_began_ns = 0;
+        }
 
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
         pi.swapchainCount = 1; pi.pSwapchains = &vk.swapchain; pi.pImageIndices = &img;
@@ -21345,6 +22423,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
             // host's cores busy compiling) or its GPU work came late. The next frames start that
             // much earlier. The sleep's own overshoot is not counted: added every frame, it held
             // the margin a few milliseconds up, a frame's start before the machine's frame came.
+            // Two presents for one refresh: the second waits in the swapchain behind the first.
+            static std::chrono::steady_clock::time_point last_refresh{};
+            const auto this_refresh = before_refresh(paced_refresh, 0);
+            const auto apart = this_refresh > last_refresh ? this_refresh - last_refresh : last_refresh - this_refresh;
+            if (last_refresh.time_since_epoch().count() && apart < std::chrono::nanoseconds(refresh_period_ns() / 2)) ++g_window_backlog;
+            last_refresh = this_refresh;
             u64 late_ns = late_for_refresh(paced_refresh, present_lead_ns);
             const u64 slept = SDL_GetTicksNS();
             sleep_before_refresh(paced_refresh, present_lead_ns);
@@ -21354,14 +22438,15 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
                 late_ns += SDL_GetTicksNS() - woke;
             }
-            gpu_margin_ns = std::min<u64>(gpu_margin_ns + late_ns, 12'000'000);
+            if (!g_vsync_virtual.load(std::memory_order_relaxed)) gpu_margin_ns = std::min<u64>(gpu_margin_ns + late_ns, 12'000'000);
         } else {
             pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done[img];
         }
         VkPresentTimeGOOGLE present_time{};
         VkPresentTimesInfoGOOGLE present_times = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
-        if (present_log && vk.display_timing) {
-            present_time.presentID = ++present_id;
+        if (vk.display_timing && (present_log || g_graph_wants_presents)) {
+            if (g_graph_wants_presents) note_presents(vk, &present_time, present_id, true, 0);
+            else present_time.presentID = ++present_id;
             present_times.swapchainCount = 1; present_times.pTimes = &present_time;
             pi.pNext = &present_times;
         }
@@ -21372,13 +22457,24 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         const u64 presented = SDL_GetTicksNS();
         g_display_cycle_ns.store(vk.display_cycle_ns(), std::memory_order_relaxed);
+        if (const u64 picture = app.host_display_copy.sequence) {
+            ++app.xbox_window_presents;
+            if (app.xbox_picture_presented && picture > app.xbox_picture_presented + 1)
+                app.xbox_pictures_unshown += picture - app.xbox_picture_presented - 1;
+            app.xbox_picture_presented = picture;
+        }
+        // The graph reads the display's reports itself (each is reported once): the log's T lines wait while it shows.
+        const bool graph_timed = g_graph_wants_presents;
+        note_presents(vk, nullptr, present_id, false, presented);
+        g_graph_wants_presents = false;
         if (present_log) {
             const auto steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
             std::fprintf(present_log, "P,%u,%lld,%llu,%llu\n", present_id, (long long)steady_ns,
                          (unsigned long long)app.host_display_copy.sequence,
                          (unsigned long long)g_display_cycle_ns.load(std::memory_order_relaxed));
             u32 count = 0;
-            if (vk.display_timing && vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, nullptr) == VK_SUCCESS && count) {
+            if (!graph_timed && vk.display_timing &&
+                vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, nullptr) == VK_SUCCESS && count) {
                 std::vector<VkPastPresentationTimingGOOGLE> past(count);
                 vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, past.data());
                 for (u32 i = 0; i < count; ++i)
@@ -21815,8 +22911,28 @@ static std::string android_shared_storage()
 }
 #endif
 
+#if defined(_WIN32)
+#include <windows.h>
+// The console shows this process's text, UTF-8 under the manifest, in its output code page; the shell that started
+// the process shares that console and gets its own code page back at exit.
+static UINT g_shell_output_code_page = 0;
+static void restore_shell_output_code_page() {
+    if (g_shell_output_code_page) SetConsoleOutputCP(g_shell_output_code_page);
+}
+#endif
+
 int main(int argc, char** argv)
 {
+#if defined(_WIN32)
+    if (GetACP() == CP_UTF8 && (g_shell_output_code_page = GetConsoleOutputCP()) != 0 &&
+        g_shell_output_code_page != CP_UTF8 && SetConsoleOutputCP(CP_UTF8))
+        std::atexit(restore_shell_output_code_page);
+    else g_shell_output_code_page = 0;
+    // A saved state from an older build holds its media's path in the ANSI code page.
+    saved_binding_path_matches = [](std::string_view saved, std::string_view live) {
+        return legacy_text::to_utf8(saved) == live;
+    };
+#endif
     install_sparse_containers();
 #if defined(__ANDROID__)
     // The headset's activity (EmusyneXrActivity) starts with --xr, its display's rate --xr-hz: a log of its
@@ -21868,6 +22984,17 @@ int main(int argc, char** argv)
             "  --machine PATH             load an emachine file\n"
             "  --load SYSTEM:PATH         load media for a system\n"
             "  --load-folder SYSTEM:PATH  load a media folder\n"
+            "  --launch-with-arg-errors   say the command line's mistakes, then start without the arguments\n"
+            "                             they are in (without them a mistake ends the launch, status 2)\n"
+            "  The game or machine the command line starts can take its files and options; they apply\n"
+            "  to that launch only and are never saved:\n"
+            "  --bios PATH                the system's BIOS/firmware folder, or one firmware file or .zip\n"
+            "  --firmware FILE=PATH       one firmware file, by its file name (as mcpx_1.0.bin)\n"
+            "  --eeprom PATH              the Xbox's EEPROM (eeprom.bin, 256 bytes); a hard disk takes it\n"
+            "                             on its first start and keeps its own after\n"
+            "  --hdd PATH                 the hard disk (an Xbox's .qcow2 or raw image)\n"
+            "  --option KEY=VALUE         a core option, by key and a number or choice (repeatable),\n"
+            "                             as xbox_pal60=off\n"
             "  --replay PATH              replay an .einp input recording\n"
             "  --record PATH              record input to an .einp file\n"
             "  --benchmark PATH           run a benchmark bundle\n"
@@ -22018,6 +23145,14 @@ int main(int argc, char** argv)
     app.do_setup_onstart();
     if (!app.needs_first_run) console_log::open(app.settings.ini_folder_path());
     app.parse_command_line(argc, argv);
+    // A launch the command line got wrong ends here, before any window: its mistakes in the log too, on a new
+    // profile as well (its folder made for the log alone).
+    if (!app.check_command_line()) {
+        if (app.needs_first_run) console_log::open(app.settings.ini_folder_path());
+        std::fflush(stderr);
+        console_log::flush_before_end();
+        return 2;
+    }
 #if defined(EMUSYNE_XR)
     if (xr) return xr_vulkan_main(app, xr_hz);
 #elif defined(__ANDROID__)

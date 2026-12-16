@@ -133,6 +133,8 @@ cat > $C/Info.plist <<EOF
 	<string>$version</string>
 	<key>CFBundleVersion</key>
 	<string>$version</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.games</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$minos</string>
 	<key>NSHighResolutionCapable</key>

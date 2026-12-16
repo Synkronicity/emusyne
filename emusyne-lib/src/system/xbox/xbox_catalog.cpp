@@ -172,7 +172,8 @@ CT_PORTS(ports,
     CT_PORT("controller.2", "Controller port 2", "xbox.controller_port", XBOX::USB::bind_controller_port),
     CT_PORT("controller.3", "Controller port 3", "xbox.controller_port", XBOX::USB::bind_controller_port),
     CT_PORT("controller.4", "Controller port 4", "xbox.controller_port", XBOX::USB::bind_controller_port));
-CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso", ".cci", ".cso", ".zso");
+// A .chd only when it holds a DVD (chdman createdvd): the front end reads its metadata.
+CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso", ".cci", ".cso", ".zso", ".chd");
 // The console's hard disk: the dashboard on C:, saves on E:.
 CT_EXTENSIONS(machine_extensions, ".qcow2");
 CT_RESOURCES(resources,
@@ -332,6 +333,21 @@ CT_OPTION_CHOICES(digital_audio_choices,
     CT_CHOICE("dolby_digital", "Dolby Digital", 2),
     CT_CHOICE("dolby_digital_dts", "Dolby Digital and DTS", 3));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("dashboard", "Dashboard", 0), CT_CHOICE("host", "This computer's", 1));
+CT_OPTION_CHOICES(pal60_choices,
+    CT_CHOICE("on", "On (50 or 60 Hz)", 0),
+    CT_CHOICE("off", "Off (50 Hz only)", 1),
+    CT_CHOICE("dashboard", "Dashboard", 2));
+CT_OPTION_CHOICES(language_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("english", "English", 1),
+    CT_CHOICE("japanese", "Japanese", 2),
+    CT_CHOICE("german", "German", 3),
+    CT_CHOICE("french", "French", 4),
+    CT_CHOICE("spanish", "Spanish", 5),
+    CT_CHOICE("italian", "Italian", 6),
+    CT_CHOICE("korean", "Korean", 7),
+    CT_CHOICE("chinese", "Chinese (Traditional)", 8),
+    CT_CHOICE("portuguese", "Portuguese", 9));
 CT_OPTION_CHOICES(region_choices,
     CT_CHOICE("automatic", "Automatic (the game's)", 4),
     CT_CHOICE("machine", "Machine's own", 0),
@@ -462,11 +478,22 @@ CT_OPTIONS(options,
                        "Xbox Live at Insignia, its fan-run revival (register the console once with "
                        "Insignia's Setup Assistant). Online play runs in real time: use Timing "
                        "HLE/uncapped or HLE/paced. Switches at once, like the cable.")),
+    CT_CORE_OPTION_CHOICE("xbox_language", "Language", 0, language_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The console's language, which games start in if their disc has it. Dashboard: the "
+                       "console's own setting. Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_video_mode", "Video mode", 4, video_mode_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("The dashboard's video setting. Widescreen: games that support it draw "
                        "16:9. Automatic: widescreen for the games known to support it. "
                        "Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_pal60", "PAL60", 0, pal60_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("A European (PAL) console's 60 Hz mode, the dashboard's PAL60 switch. On: games "
+                       "that offer 60 Hz run at it. Off: 50 Hz only, the games' PAL versions (some run "
+                       "slower). Dashboard: the console's own setting. Applies at the next restart."),
         CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox_hd_modes", "HDTV modes", 1, hd_mode_choices,
         CT_OPTION_CATEGORY("Dashboard Overrides"),

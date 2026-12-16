@@ -78,6 +78,21 @@ public:
     std::string get_slot_rom_path(jsm::systems sys, int slot) const;
     void        set_slot_rom_path(jsm::systems sys, int slot, const char* path);
 
+    // Values for one launch only, the command line's machine files and options (--bios, --firmware, --eeprom,
+    // --hdd, --option): in memory as transient values, so the ini keeps what they replace however often it is
+    // saved meanwhile, and a load() keeps them. drop_launch_values() puts the saved values back, except where a
+    // setting was changed by hand since (a persistent set ends a transient value). nullopt: unset for the launch.
+    void set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value);
+    void drop_launch_values();
+    [[nodiscard]] bool has_launch_values() const { return !m_launch_values.empty(); }
+    void set_bios_dir_for_launch(const char *slug, const std::string &dir);
+    void set_bios_file_for_launch(const char *slug, std::string_view filename, const std::string &path,
+                                  const std::string &member);
+    void clear_bios_file_for_launch(const char *slug, std::string_view filename);
+    void set_xbox_hard_disk_for_launch(const std::string &path);
+    bool set_resource_binding_path_for_launch(jsm::systems system, const char *slot_id, const std::string &path);
+    void set_core_option_for_launch(const char *core_key, const char *opt_key, const std::string &value);
+
     const std::vector<RecentEntry>& get_recent() const { return recent_entries; }
     void push_recent(jsm::systems sys, const char* path);
     const std::vector<RecentMachineEntry>& get_recent_machines() const { return recent_machine_entries; }
@@ -456,6 +471,10 @@ public:
     void save_game_port_layout(jsm::systems system, std::string_view game_key, const peripheral_profile &profile);
     // Deletes the game's layout, its mouse port and its microphone's removal.
     void delete_game_port_layout(jsm::systems system, std::string_view game_key);
+    // A game's layout, mouse and microphone kept under another key (the name an older build keyed it by): moved to
+    // to, unless to has its own.
+    void move_game_port_layout(jsm::systems system, std::string_view from, std::string_view to);
+    void move_game_peripheral_profile_selection(jsm::systems system, std::string_view from, std::string_view to);
     // The port whose light gun the mouse aims in that game ([peripheral.<mode>.game_mouse]): 0..4, -1 not set.
     int get_game_mouse_port(jsm::systems system, std::string_view game_key) const;
     void set_game_mouse_port(jsm::systems system, std::string_view game_key, int port);
@@ -489,6 +508,10 @@ public:
     // A pad's port was chosen (padN_player saved); without one it takes the lowest free port (resolve_pad_ports).
     bool has_pad_player(const char* core_key, int pad_index) const;
     void set_pad_player(const char* core_key, int pad_index, int player);
+    // A player's controller by name, "{guid}#{ordinal}" as bindings name theirs ([input.<core>.devices] p1_device to
+    // p4_device): for a launcher that knows the controllers and not their order here. Ahead of padN_player.
+    std::string get_player_device(const char* core_key, int player) const;
+    void clear_player_devices(const char* core_key);
     // The port whose light gun the host mouse aims ("mouse_port"): 1..4, 0 none, -1 not set (the first light gun
     // plugged in).
     int get_mouse_port(const char* core_key) const;
@@ -509,6 +532,8 @@ private:
     std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_transient_shadow;
     bool m_transient_session{};
     void shadow_transient(const std::string &section, const std::string &key);
+    std::map<std::pair<std::string, std::string>, std::optional<std::string>> m_launch_values;
+    void put_launch_value(const std::pair<std::string, std::string> &id, const std::optional<std::string> &value);
     std::vector<RecentEntry> recent_entries;
     std::vector<RecentMachineEntry> recent_machine_entries;
     std::vector<std::string> used_systems, used_games, favorite_systems, favorite_games;

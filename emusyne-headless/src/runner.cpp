@@ -6,6 +6,9 @@
 #include "helpers/test_env.h"
 #include "xbox360_game_content.h"
 #include "xbox_game_content.h"
+#include "helpers/xbe_patch.h"
+#include <filesystem>
+#include <fstream>
 #include "stb_image_write.h"
 
 namespace headless {
@@ -402,6 +405,27 @@ i32 run_game(const run_config &input_config)
         }
         return 0;
     }
+
+#if EMUSYNE_HAS_CORE(xbox)
+    // --xbox-patch: IPS or BPS files to default.xbe, offered for whatever game goes in; one made for another
+    // release is left out with the reason. A name that says 16:9 makes the game's picture 16:9.
+    if (cfg.kind == jsm::XBOX && !cfg.xbox_patches.empty()) {
+        std::vector<XBOX::user_patch> patches;
+        for (const std::string &file : cfg.xbox_patches) {
+            std::ifstream in(file, std::ios::binary);
+            XBOX::user_patch patch;
+            patch.bytes.assign(std::istreambuf_iterator<char>(in), {});
+            patch.name = std::filesystem::path(file).filename().string();
+            patch.widescreen = xbe_patch::name_says_widescreen(patch.name);
+            if (patch.bytes.empty()) {
+                printf("--xbox-patch: cannot read %s\n", file.c_str());
+                return 1;
+            }
+            patches.push_back(std::move(patch));
+        }
+        static_cast<XBOX::core *>(sys)->user_patches_for = [patches](u32, const std::string &) { return patches; };
+    }
+#endif
 
     // BIOS: per-system file list (most carts need none). Loaded from --bios <dir>.
     {

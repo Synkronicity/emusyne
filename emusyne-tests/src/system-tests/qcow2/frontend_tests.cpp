@@ -988,12 +988,22 @@ void queued(const std::string &work, bool long_run) {
         };
         u64 late_at = fill(0x41);
         check(late_at != 0, "dropped: a write finds the queue full and is late");
-        // Room within the moment, each time: never answered as failed.
+        // Room within the moment, each time: never answered as failed. The image takes a write at a time until the
+        // late one has room: how many that is is the queue's to say, as it shortens once the image proves slower (and
+        // a sleep of microseconds lasts a millisecond or more on Windows, which the writes' times take in).
+        const auto answered = [&] {
+            disc_answers late;
+            while ((late = d.take(d.ctx, nullptr, 0)) == DA_started) {
+                i64 none = 0;
+                allowed.compare_exchange_strong(none, 1);
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            return late;
+        };
         bool none_failed = true;
         std::vector<u8> data(4096, 0x41);
         allowed = 1;
-        disc_answers answer = DA_started;
-        while ((answer = d.take(d.ctx, nullptr, 0)) == DA_started) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        disc_answers answer = answered();
         none_failed &= answer == DA_done;
         std::copy(data.begin(), data.end(), model.begin() + static_cast<std::ptrdiff_t>(late_at));
         for (u32 trial = 0; trial < 60; ++trial) {
@@ -1001,7 +1011,7 @@ void queued(const std::string &work, bool long_run) {
             data.assign(4096, static_cast<u8>(0x50 + trial));
             allowed = 1;
             answer = d.start_write(d.ctx, at, data.data(), data.size());
-            while (answer == DA_started) answer = d.take(d.ctx, nullptr, 0);
+            if (answer == DA_started) answer = answered();
             none_failed &= answer == DA_done;
             std::copy(data.begin(), data.end(), model.begin() + static_cast<std::ptrdiff_t>(at));
         }
@@ -1225,6 +1235,7 @@ int run_frontend(const std::string &work, bool long_run) {
     late_drive();
     queued(work, long_run);
     copy_keeps_margin(work);
+    chd_discs(work);
 #if !defined(_WIN32)
     disc_in_memory(work, long_run);
 #endif

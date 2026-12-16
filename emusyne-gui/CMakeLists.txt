@@ -47,6 +47,8 @@ target_sources(
         src/cpu_profile_controls.cpp
         src/console_ui.cpp
         src/console_ui.h
+        src/legacy_text.cpp
+        src/legacy_text.h
         src/library_scan.cpp
         src/library_scan.h
         src/ui_script.cpp
@@ -76,6 +78,7 @@ target_sources(
         src/fps_camera_controls.cpp
         src/fps_camera_controls.h
         src/audiowrap.cpp
+        src/audio_cd_songs.cpp
         src/audio_dump.cpp
         src/audio_dump.h
         src/spatial_audio_mac.cpp
@@ -104,6 +107,7 @@ target_sources(
         src/xbox_content_page.h
         src/xbox360_title_updates_page.cpp
         src/xbox360_title_updates_page.h
+        src/xbox_patches_page.cpp
         src/xbox_saves_page.h
         src/virtual_input.h
         src/build.h
@@ -233,7 +237,9 @@ if(WIN32)
     target_link_libraries(emusyne-gui PRIVATE ole32 shell32)
     # The update notice's question to GitHub (update_check.cpp).
     target_link_libraries(emusyne-gui PRIVATE winhttp)
-    file(WRITE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc "1 ICON \"${EMUSYNE_ICON_DIR}/emusyne.ico\"\n")
+    # The manifest makes the process's ANSI code page UTF-8 (Windows 10 1903 and later): its arguments, environment
+    # and narrow file names carry every letter, as the file dialogs' answers do.
+    file(WRITE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc "1 ICON \"${EMUSYNE_ICON_DIR}/emusyne.ico\"\n1 24 \"${CMAKE_CURRENT_SOURCE_DIR}/res/windows/emusyne.manifest\"\n")
     target_sources(emusyne-gui PRIVATE ${EMUSYNE_GENERATED_DIR}/emusyne_icon.rc)
 elseif(NOT ANDROID)
     if(APPLE)

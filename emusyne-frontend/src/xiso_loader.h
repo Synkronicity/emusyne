@@ -8,6 +8,10 @@
 // first.
 
 bool xiso_game_partition(const char *path, u64 &offset, u64 &length);
+// Why the Xbox's drive does not take the file, a phrase for the user ("it is ..."); empty when it does.
+std::string xiso_refusal(const char *path);
+// A .chd an Xbox disc is in: a DVD's (chdman createdvd) holding the game partition.
+bool xiso_chd(const char *path);
 bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path);
 // default.xbe's certificate gives the title, forty UTF-16 characters at most.
 std::string xiso_title(const char *path);

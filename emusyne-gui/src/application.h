@@ -32,6 +32,7 @@
 #include "xbox_content_page.h"
 #include "xbox_saves_page.h"
 #include "xbox360_title_updates_page.h"
+#include "xbox_patches.h"
 #include "bug_report.h"
 #include "voice_audio.h"
 
@@ -175,11 +176,18 @@ struct imgui_emusyne_app {
     // Live-swap a medium into a specific IO slot of the RUNNING system (no reset), then remember
     // it. Used by the "Swap media" menu and the Media window's Insert buttons.
     void load_media_into_slot(physical_io_device &pio, const char *path);
+    // The Xbox's tray: a folder of songs goes in as an audio CD, which the dashboard plays and copies into a
+    // soundtrack. The tray opens, a disc in it comes out, and it closes. message: what happened, for the window.
+    bool insert_music_folder(const std::string &folder, std::string &message);
     void boot_bios_for_system(jsm::systems system);
     // `configuration`: the machine actually starting (a machine bundle's own); otherwise the
     // machine configured in Settings.
     bool check_required_bios_or_warn(jsm::systems system,
                                      const resolved_machine_configuration *configuration = nullptr);
+    // The firmware files the machine starts with that are not a supported version: said once, as it starts, never
+    // stopping it (show_bios_notice).
+    std::string bios_unsupported_notice;
+    void show_bios_notice();
     void render_bios_warning();
     // Surfaces a failed machine load.
     void render_load_error();
@@ -540,10 +548,24 @@ struct imgui_emusyne_app {
     // Waits for the Xbox's newest frame to be one composed since `since`, until `until` at the
     // latest (the window's frame shows it).
     void wait_xbox_display(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
+    bool xbox_frames_due() const;
+    u64 xbox_stamp() const;
+    u64 xbox_field_due() const;
+    u64 xbox_frame_period_ns() const;
+    u64 xbox_held_theta(u64 latch_lead, u64 refresh_ns);
+    void retake_host_display();
+    u64 xbox_display_due_lag() const;
+    void wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
+    u64 host_display_due_by{}; // steady-clock ns; 0: the newest frame
+    std::atomic<u64> xbox_due_boundary{0}; // steady-clock ns
+    [[nodiscard]] u64 xbox_display_sync_period() const; // ns; 0: the Xbox keeps its own rate
+    void set_xbox_display_sync(u64 period_ns, u64 phase_ns);
+    std::atomic<u64> xbox_sync_period_ns{0};
     void follow_xbox_timing();
     void follow_xbox_render_scale();
     u32 xbox_scale_pending{}, xbox_scale_held{};  // the scale the window asks for, and for how many frames
     XBOX::auto_scale xbox_auto_scale;  // Render scale Auto's state
+    u64 xbox_window_presents{}, xbox_pictures_unshown{}, xbox_picture_presented{};
     void follow_pc_timing();
     u32 pc_timing_generation{~0u}; // the PC's timing_generation the mouse feed follows
     u32 xbox_timing_generation{~0u}; // the machine's timing_generation the display follows
@@ -605,6 +627,23 @@ struct imgui_emusyne_app {
     i64 startup_rtc_epoch = -1;
     char startup_record_path[1024]{};
     std::vector<std::pair<std::string, std::string>> startup_resource_bindings;
+    // The command line's machine files and options for the game or machine it starts (--bios, --firmware,
+    // --eeprom, --hdd, --option): that launch's only (AppSettings::set_launch_value), until it closes. Mistakes
+    // in them are shown once the window is up.
+    std::string startup_bios, startup_eeprom, startup_hdd;
+    std::vector<std::pair<std::string, std::string>> startup_firmware, startup_options;
+    std::string startup_argument_errors;
+    std::string startup_load_problem; // a --load that names no system this build has, or is no SYSTEM:PATH
+    bool launch_with_arg_errors = false; // --launch-with-arg-errors: the mistakes said, the rest of the line runs
+    void argument_error(const char *format, ...) __attribute__((format(printf, 2, 3)));
+    void skip_option_value(int argc, char **argv, int &i);
+    int other_argument(int argc, char **argv, int i);
+    const full_system *launch_values_owner = nullptr;
+    bool launch_values_watched = false; // the first frame's machine is the launch's
+    bool apply_launch_values(std::string &errors);
+    // The command line's launch checked before any window (main): false, its mistakes printed, and the app exits.
+    bool check_command_line();
+    void watch_launch_values();
     void *rec_file = nullptr;          // FILE* (kept void* to avoid <cstdio> in the header)
     std::string rec_cur_spec;          // input spec of the currently-open run
     unsigned long long rec_run_frames = 0;
@@ -897,6 +936,8 @@ struct imgui_emusyne_app {
         "On for a G-SYNC, FreeSync or ProMotion display with its variable refresh rate on: each Xbox frame is shown "
         "as soon as it is drawn, and the display follows the game. Off for a display with a fixed refresh rate, "
         "which the Xbox's frames are timed to.";
+    static constexpr const char *snap_refresh_help =
+        "If real display within 1%, runs console at real display rate. No online play.";
     console_ui console; // the controller interface: alone, or under the full GUI
     voice_audio voice; // voice devices' host microphones and earpieces (the Audio settings' Microphone)
     bool push_to_talk_held{}; // this frame's Push to talk hotkey, for every microphone
@@ -926,6 +967,13 @@ struct imgui_emusyne_app {
     // A saved machine to open (with this media) at the next frame, not inside a window's drawing.
     struct { std::string machine, media; } pending_machine_open;
     std::string load_error_title{};
+    std::string audio_cd_message{}; // what the last music folder put in the Xbox's drive came to
+    // A tray left open for the machine to see before it closes (insert_music_folder): the drive, its machine, and
+    // the machine's frame from which it closes.
+    physical_io_device *tray_close_drive{};
+    const void *tray_close_machine{};
+    u64 tray_close_frame{};
+    void close_tray_when_seen();
     std::string load_error_message{};
     // A system off on this host's platform (core_mode_off_here) that a startup load names: says how to
     // turn it on in the load-error window, where the GUI would otherwise exit. False for any other system.
@@ -1026,6 +1074,26 @@ struct imgui_emusyne_app {
     bool xbox_save_manager_was_showing{};
     i32 xbox_save_manager_power{-1};
     bool xbox_saves_title_data{}; // exports include the title's TDATA
+    // The patches of the game in the drive (xbox_patches_page.cpp): the full GUI's window and the console's page.
+    struct xbox_patch_view {
+        bool ok{};
+        std::string why; // when not: why there is nothing to show
+        u32 title{};
+        std::string sha1, title_name;
+        std::vector<xbox_patches::entry> entries;
+        struct state {
+            std::string name, result;
+            bool ok{};
+        };
+        std::vector<state> statuses;
+    };
+    enum class xbox_patch_change_kind { add, on, widescreen, remove };
+    xbox_patch_view xbox_patch_view_now();
+    bool xbox_patch_change(xbox_patch_change_kind kind, const std::string &file, bool value, std::string &message);
+    static std::string xbox_patch_status_text(const xbox_patch_view &view, const xbox_patches::entry &entry);
+    void render_xbox_patches_window();
+    bool show_xbox_patches{};
+    std::string xbox_patch_message;
     struct {
         std::string title, save, name;
         std::vector<std::pair<std::string, std::string>> saves; // or the selected saves, as (title, save) IDs

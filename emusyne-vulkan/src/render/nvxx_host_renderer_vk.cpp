@@ -89,6 +89,8 @@ void NVxx_host_renderer::attach(NVxx::core &gpu, void (*call_service)(void *requ
         self.service(&self.request_slot());
         self.after_service(*r->gpu);
     };
+    gpu.host.renderer.seal_due = &seal_due;
+    gpu.host.renderer.field_due = &field_due;
     gpu.host.renderer.display = [](void *context, const NVxx::scanout_geometry &scanned) {
         auto *r = static_cast<service_request *>(context);
         NVxx_host_renderer &self = *r->self;
@@ -827,16 +829,31 @@ void NVxx_host_renderer::settle_shared_memory(NVxx::core &gpu) {
             spans.push_back({image.source.base, image.end});
         }
     }
+    // Whether two targets' pixels share memory. Linear targets at one pitch side by side share none although their
+    // spans interleave: NASCAR Heat 2002 draws its cars' light maps, 32 and 64 pixels wide, beside each other in rows of
+    // 512 bytes, and samples each as a texture after its neighbours are drawn.
+    const auto share_pixels = [&](const target_key &a, u64 a_base, u64 a_end, const target_key &b, u64 b_base, u64 b_end) {
+        if (a_base >= b_end || b_base >= a_end) return false;
+        const target_record &first = targets[a], &second = targets[b];
+        const u64 pitch = first.state.pitch;
+        if (first.state.type != 1 || second.state.type != 1 || !pitch || second.state.pitch != pitch) return true;
+        const u64 a_row = static_cast<u64>(first.width) * NVxx::surface_bytes(first.state.format),
+                  b_row = static_cast<u64>(second.width) * NVxx::surface_bytes(second.state.format);
+        if (!a_row || !b_row || a_row > pitch || b_row > pitch) return true;
+        // Each one's bytes of a row, from its start's place in the row, wrapping past the row's end.
+        const u64 a_column = a_base % pitch, b_column = b_base % pitch;
+        return (b_column + pitch - a_column) % pitch < a_row || (a_column + pitch - b_column) % pitch < b_row;
+    };
     for (size_t i = 0; i < overlay_pool.size(); ++i)
         for (size_t j = i + 1; stored[i] && j < overlay_pool.size(); ++j)
-            if (stored[j] && overlay_pool[j].source.base < overlay_pool[i].end &&
-                overlay_pool[i].source.base < overlay_pool[j].end)
+            if (stored[j] && share_pixels(overlay_pool[i].key, overlay_pool[i].source.base, overlay_pool[i].end,
+                                          overlay_pool[j].key, overlay_pool[j].source.base, overlay_pool[j].end))
                 overlay_dead.insert(overlay_pool[i].key);
     for (const auto &[key, record] : targets) {
         if (record.pending || !record.stored || !record.stored_length) continue;
         for (size_t j = 0; j < overlay_pool.size(); ++j)
-            if (stored[j] && overlay_pool[j].source.base < record.stored_base + record.stored_length &&
-                record.stored_base < overlay_pool[j].end) {
+            if (stored[j] && share_pixels(key, record.stored_base, record.stored_base + record.stored_length,
+                                          overlay_pool[j].key, overlay_pool[j].source.base, overlay_pool[j].end)) {
                 overlay_dead.insert(key);
                 break;
             }
@@ -1389,8 +1406,12 @@ bool NVxx_host_renderer::seal_frame(NVxx::core &gpu, const NVxx::scanout_geometr
     frame->sequence = sealed_frames + 1;
     frame->geometry = scanned;
     const u32 bytes = scanned.bpp / 8;
-    if (!scanned.width || !scanned.height || (bytes != 2 && bytes != 4) || scanned.pitch < scanned.width * bytes)
+    if (!scanned.width || !scanned.height || (bytes != 2 && bytes != 4) || scanned.pitch < scanned.width * bytes) {
+        // No picture: black (NASCAR Heat 2002 turns the screen off while it loads, over the last program's frame).
+        std::lock_guard guard(display_lock);
+        display_blank = true;
         return true;
+    }
     const u8 *const memory = gpu.port.memory(gpu.port.context);
     // The CRTC scans out 16- and 32-bit colors: memory a B8 or G8B8 target drew into shows as those.
     const target_key *shown = nullptr;
@@ -1499,22 +1520,33 @@ bool NVxx_host_renderer::seal_frame(NVxx::core &gpu, const NVxx::scanout_geometr
         frame->ramp_on == last_sealed->ramp_on && (!frame->ramp_on || frame->ramp == last_sealed->ramp) &&
         (frame->from_target ? frame->target.format == last_sealed->target.format : frame->memory == last_sealed->memory)) {
         shown_late = false;
+        if (const u64 due = due_now()) {
+            std::lock_guard guard(display_lock);
+            seen_due = due;
+        }
+        display_published.notify_all();
         return true;
     }
     frame->overlay_free = gpu.pvideo.shown < 0;
     last_sealed = frame;
     last_composed = key;
     ++sealed_frames;
+    const u64 due = due_now();
+    if (due) {
+        std::lock_guard guard(display_lock);
+        sealed_dues[sealed_due_next++ % sealed_dues.size()] = {frame->sequence, due};
+        seen_due = due;
+    }
     sealed.sequence = frame->sequence;
-    sealed.job = worker.run([this, frame, share](NVxx_renderer &renderer) {
+    sealed.job = worker.run([this, frame, share, due](NVxx_renderer &renderer) {
         const i32 slot = claim_display();
         if (slot < 0) {
             display_redo.store(true, std::memory_order_relaxed);
             return;
         }
         const bool composed = renderer.compose_display(*frame, static_cast<u32>(slot), share,
-                                                       [this, slot, sequence = frame->sequence, &renderer] {
-            publish_display(static_cast<u32>(slot), sequence, renderer.display_info(static_cast<u32>(slot)));
+                                                       [this, slot, sequence = frame->sequence, due, &renderer] {
+            publish_display(static_cast<u32>(slot), sequence, due, renderer.display_info(static_cast<u32>(slot)));
         });
         if (!composed) {
             abandon_display(static_cast<u32>(slot));
@@ -1546,19 +1578,41 @@ i32 NVxx_host_renderer::claim_display() {
         if (d.composing || d.held || slot == newest_display) continue;
         if (best < 0 || d.sequence < displays[best].sequence) best = slot;
     }
-    if (best >= 0) displays[best].composing = true;
+    if (best >= 0) {
+        if (displays[best].sequence && !displays[best].shown) unshown.fetch_add(1, std::memory_order_relaxed);
+        displays[best].composing = true;
+    }
     return best;
 }
 
-void NVxx_host_renderer::publish_display(u32 slot, u64 sequence, const NVxx_renderer::display_image &image) {
+void NVxx_host_renderer::publish_display(u32 slot, u64 sequence, u64 due, const NVxx_renderer::display_image &image) {
     {
         std::lock_guard guard(display_lock);
         display_record &d = displays[slot];
         d.composing = false;
+        d.shown = false;
         d.sequence = sequence;
+        d.due = due;
         d.image = image;
         d.published = std::chrono::steady_clock::now();
+        if (due) {
+            const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d.published.time_since_epoch()).count());
+            due_lags[due_lags_next++ % due_lags.size()] = now > due ? now - due : 0;
+            if (due_lags_next % 32 == 0) {
+                const u32 n = std::min<u32>(due_lags_next, static_cast<u32>(due_lags.size()));
+                std::array<u64, 256> sorted = due_lags;
+                const u32 at = n * 98 / 100;
+                std::nth_element(sorted.begin(), sorted.begin() + at, sorted.begin() + n);
+                due_lag.store(sorted[at], std::memory_order_relaxed);
+                const u32 at90 = n * 90 / 100, at50 = n / 2;
+                std::nth_element(sorted.begin(), sorted.begin() + at90, sorted.begin() + at);
+                due_lag_p90.store(sorted[at90], std::memory_order_relaxed);
+                std::nth_element(sorted.begin(), sorted.begin() + at50, sorted.begin() + at90);
+                due_lag_p50.store(sorted[at50], std::memory_order_relaxed);
+            }
+        }
         if (newest_display < 0 || sequence > displays[newest_display].sequence) newest_display = static_cast<i32>(slot);
+        display_blank = false;
     }
     display_published.notify_all();
 }
@@ -1568,12 +1622,23 @@ void NVxx_host_renderer::abandon_display(u32 slot) {
     displays[slot].composing = false;
 }
 
-bool NVxx_host_renderer::acquire_display(shown_display &shown) {
+bool NVxx_host_renderer::acquire_display(shown_display &shown, u64 due_by) {
     std::lock_guard guard(display_lock);
-    if (newest_display < 0) return false;
-    display_record &d = displays[newest_display];
+    if (newest_display < 0 || display_blank) return false; // the window shows the machine's own (black) picture
+    i32 chosen = newest_display;
+    if (due_by && displays[newest_display].due > due_by) {
+        i32 best = -1;
+        for (i32 slot = 0; slot < static_cast<i32>(displays.size()); ++slot) {
+            const display_record &r = displays[slot];
+            if (r.composing || !r.sequence || !r.due || r.due > due_by) continue;
+            if (best < 0 || r.sequence > displays[best].sequence) best = slot;
+        }
+        if (best >= 0) chosen = best;
+    }
+    display_record &d = displays[chosen];
+    d.shown = true;
     ++d.held;
-    shown = {static_cast<u32>(newest_display), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
+    shown = {static_cast<u32>(chosen), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
              d.image.memory_type, d.image.device_uuid, d.image.width, d.image.height, d.image.sixths};
     return true;
 }
@@ -1586,6 +1651,17 @@ bool NVxx_host_renderer::wait_display_since(std::chrono::steady_clock::time_poin
     });
 }
 
+bool NVxx_host_renderer::wait_display_due(u64 due_by, std::chrono::steady_clock::time_point until) {
+    std::unique_lock guard(display_lock);
+    return display_published.wait_until(guard, until, [&] {
+        if (seen_due <= due_by) return false;
+        u64 target = 0;
+        for (const auto &[sequence, due] : sealed_dues)
+            if (due && due <= due_by) target = std::max(target, sequence);
+        return !target || (newest_display >= 0 && displays[newest_display].sequence >= target);
+    });
+}
+
 void NVxx_host_renderer::release_display(u32 slot) {
     std::lock_guard guard(display_lock);
     if (slot < displays.size() && displays[slot].held) --displays[slot].held;
@@ -1593,7 +1669,7 @@ void NVxx_host_renderer::release_display(u32 slot) {
 
 bool NVxx_host_renderer::take_display(u32 *out, u32 out_stride, u32 width, u32 height, u64 sequence) {
     std::lock_guard guard(display_lock);
-    if (newest_display < 0 || !out || displays[newest_display].sequence < sequence) return false;
+    if (newest_display < 0 || display_blank || !out || displays[newest_display].sequence < sequence) return false;
     const auto &image = displays[newest_display].image;
     if (!image.pixels) return false;
     const u32 *const pixels = show_right_eye && image.right_pixels ? image.right_pixels : image.pixels;

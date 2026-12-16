@@ -13,7 +13,11 @@
 #include "sparse_container.h"
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox_new_machine.h"
+#include "system/xbox/xbox_titles.h"
+#include "helpers/sha1.h"
+#include "helpers/xbe_patch.h"
 #include "xbox_save_files.h"
+#include <fstream>
 #endif
 
 namespace headless {
@@ -30,6 +34,65 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1);
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
 i32 run_save_tool(i32 argc, char **argv);
+
+// xbe-patches DISC PATCH...: each IPS or BPS patch planned against the disc's default.xbe as the Xbox puts it in
+// RAM (sites, or why not). The disc: an XISO, or a full image whose game partition starts at 18300000h.
+static int xbe_patches(int argc, char **argv) {
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: %s xbe-patches DISC PATCH...\n", argv[0]);
+        return 2;
+    }
+    std::ifstream disc(argv[2], std::ios::binary);
+    if (!disc) {
+        std::fprintf(stderr, "cannot open %s\n", argv[2]);
+        return 1;
+    }
+    disc.seekg(0, std::ios::end);
+    const u64 total = static_cast<u64>(disc.tellg());
+    u64 partition = 0;
+    const XBOX::partition_reader read = [&](u64 at, void *out, u64 bytes) {
+        if (at + partition > total || bytes > total - at - partition) return false;
+        disc.clear();
+        disc.seekg(static_cast<std::streamoff>(at + partition));
+        disc.read(static_cast<char *>(out), static_cast<std::streamsize>(bytes));
+        return static_cast<u64>(disc.gcount()) == bytes;
+    };
+    XBOX::title_info title = XBOX::read_disc_title(read, total);
+    if (!title.id && total > 0x18300000) {
+        partition = 0x18300000;
+        title = XBOX::read_disc_title(read, total - partition);
+    }
+    const std::vector<u8> xbe = XBOX::read_disc_xbe(read, total - partition);
+    if (!title.id || xbe.empty()) {
+        std::fprintf(stderr, "%s: no Xbox game partition with a default.xbe\n", argv[2]);
+        return 1;
+    }
+    std::string hash;
+    for (u8 b : sha1::hash(xbe)) {
+        char two[3];
+        std::snprintf(two, sizeof two, "%02x", b);
+        hash += two;
+    }
+    std::printf("disc: %s (title %08x), default.xbe %zu bytes, SHA-1 %s\n", title.name.c_str(), title.id, xbe.size(), hash.c_str());
+    int refused = 0;
+    for (int n = 3; n < argc; ++n) {
+        std::ifstream in(argv[n], std::ios::binary);
+        const std::vector<u8> bytes{std::istreambuf_iterator<char>(in), {}};
+        const xbe_patch::plan plan = xbe_patch::plan_patch(xbe, bytes);
+        const std::string name = std::filesystem::path(argv[n]).filename().string();
+        if (!plan.ok) {
+            refused++;
+            std::printf("REFUSED %s: %s\n", name.c_str(), plan.error.c_str());
+            continue;
+        }
+        std::string sections;
+        for (const std::string &s : plan.sections) sections += (sections.empty() ? "" : ",") + s;
+        std::printf("OK %s: %zu sites, %u bytes (%u in the header, %u signature/digest bytes left), sections %s%s\n", name.c_str(),
+                    plan.sites.size(), plan.changed_bytes, plan.header_bytes, plan.ignored_bytes,
+                    sections.empty() ? "-" : sections.c_str(), xbe_patch::name_says_widescreen(name) ? ", 16:9" : "");
+    }
+    return refused ? 3 : 0;
+}
 #endif
 i32 run_x360_tu_tool(i32 argc, char **argv);
 i32 run_xbox_content_tool(i32 argc, char **argv);
@@ -51,6 +114,9 @@ int main(int argc, char **argv)
 #endif
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
     if (argc > 1 && std::strcmp(argv[1], "xenos-replay") == 0) return xenos_replay(argc, argv);
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+    if (argc > 1 && std::strcmp(argv[1], "xbe-patches") == 0) return xbe_patches(argc, argv);
 #endif
     setvbuf(stdout, nullptr, _IONBF, 0); // unbuffered so progress shows live
 #if defined(__ANDROID__)
@@ -112,6 +178,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (argc > 2 && (!strncmp(argv[1], "--fatx-", 7) || !strncmp(argv[1], "--saves-", 8) ||
+                     !strncmp(argv[1], "--soundtrack-", 13) ||
                      !strcmp(argv[1], "--nvram-hdd-key"))) {
         const i32 status = run_save_tool(argc, argv);
         if (status >= 0) return status;

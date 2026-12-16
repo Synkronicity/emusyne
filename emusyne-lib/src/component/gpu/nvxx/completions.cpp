@@ -24,7 +24,8 @@ bool core::defer_completion(const deferred_completion &completion) {
         completion.what == deferred_completion::kind::report ? host.renderer.drawn : nullptr;
     if (!finished) return false;
     if (on_pull_job && (completion.what == deferred_completion::kind::report ||
-                       completion.what == deferred_completion::kind::semaphore)) { // pull_job_takes
+                       completion.what == deferred_completion::kind::semaphore ||
+                       completion.what == deferred_completion::kind::pattern_colour)) { // pull_job_takes
         if (!host.render_commands.empty() && finished->load(std::memory_order_acquire) >= host.renderer.handed)
             flush_render_commands();
         deferred_completion queued = completion;

@@ -106,7 +106,7 @@ bool core::write(u32 offset, u8 width, u32 value) {
         static_cast<u64>(offset) + width > regs::aperture_size || !engine_registers_enabled(offset)) return false;
     if (write_modelled(offset, width, value)) {
         // The job's, unless the channel is held: the CPU's thread looks at the hold, a word away, itself.
-        if (pull_job_mode >= 2 && user_space(offset) && !pulling && !pfifo.held) pull_deferred = true;
+        if (pull_job_mode >= 2 && !pull_inline && user_space(offset) && !pulling && !pfifo.held) pull_deferred = true;
         else if (pfifo_block(offset) || user_space(offset)) pfifo_pull();
         return true;
     }

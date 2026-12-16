@@ -326,6 +326,13 @@ struct core final : jsm_system {
     bool skip_frame_output{};
     bool exact_frame_output{true};
     std::atomic<bool> frontend_shows_renderer_display{false};
+    std::atomic<u64> display_sync_period_ns{0}, display_sync_phase_ns{0}; // steady-clock ns; 0: none
+    bool display_synced{};
+    u64 synced_frame_cycles{}; // 0: the encoder's frame
+    i64 frame_event_trim{};
+    void take_display_sync();
+    void hold_vblank_phase(u64 vblank_counter);
+    [[nodiscard]] u64 frame_length() const { return synced_frame_cycles ? synced_frame_cycles : frame_cycles; }
     [[nodiscard]] u64 board_at(u64 counter) const { return dynamic.clock.board_at(counter); }
     [[nodiscard]] u64 counter_at(u64 board) const { return dynamic.clock.counter_at(board); }
     [[nodiscard]] u64 now() const {
@@ -397,8 +404,36 @@ struct core final : jsm_system {
         cpu.dynamic_checkpoint(page_offset, host_pc, gprs);
     }
     i64 next_deadline{};
-    // Free-running scanout; PCRTC delivers the vblank interrupt.
+    // Free-running scanout; PCRTC delivers the vblank interrupt. Active scanout starts a vertical blank after it.
     u64 gpu_vblank_at{};
+    u64 gpu_scanout_at{};
+    u64 late_captures{}; // scanout captures served with their vblank, before the guest's handler could run
+    // The scanout catcher (real time): armed at each vblank. A front-buffer change while armed is taken at once,
+    // stamped with the field's scheduled time (active scanout's start + catcher_buffer); after that time, if the field
+    // had no picture, with its own. Unchanged by halfway through scanout, the picture there is taken and it disarms;
+    // a change while disarmed is the next field's picture, taken at its scheduled time.
+    bool catcher_armed{}, catcher_caught{}, catcher_pending{};
+    // The field's scheduled time is active scanout's start + catcher_buffer. A late flip of the game's vblank handler,
+    // twice within 60 fields, grows it 1 ms (to halfway at most, where flips are no longer caught); it never shrinks
+    // while a game runs (a reset or a video mode change sets it back to 0).
+    u64 catcher_buffer{}, catcher_late_handler_field{};
+    bool catcher_vrr{}; // a variable refresh display: a flip the handler did not make shows at once
+    bool catcher_announced{};
+    u64 catcher_logged_at{}, catcher_logged[7]{}, catcher_logged_buffer{};
+    void catcher_status();
+    void catcher_disarm();
+    [[nodiscard]] u64 catcher_host_ns(u64 at) const;
+    u64 catcher_scanout_at{}, catcher_start_due{}, catcher_half_at{};
+    // The front-buffer changes counted at the last picture: a game flipping faster than the fields returns to the
+    // same address with new contents, so a field compares the count, not the address.
+    u64 catcher_taken_flips{~0ull};
+    u64 catcher_counts[7]{}; // at the flip, at the scheduled time (a change while disarmed), at halfway (changed), after the
+                             // scheduled time, later flips before it (composed there), the handler's late ones, variable refresh
+    void catcher_take(u64 at);
+    void catch_flip();
+    [[nodiscard]] u64 vertical_blank_cycles() const;
+    double test_capture_fraction{}; // test builds: the capture this far into active scanout
+    u64 test_capture_us{};          // test builds: and this many microseconds later
     // The hard disk a 5400 rpm IDE disk, the DVD a 5x CAV drive that spins up before it reads a disc.
     enum class drive_timing : u8 { instant, fast, realistic };
     drive_timing drive_timing_mode{drive_timing::fast};
@@ -458,6 +493,11 @@ struct core final : jsm_system {
         }
     };
     frame_steps vblank_steps{}, loop_steps{};
+    u64 next_frame_step() {
+        const i64 step = static_cast<i64>(loop_steps.next()) + frame_event_trim;
+        frame_event_trim = 0;
+        return static_cast<u64>(step);
+    }
     void set_frame_rate(u32 hz);
     void encoder_written(u8 reg);
     stop_record stopped{};
@@ -528,7 +568,45 @@ struct core final : jsm_system {
         std::string what;
         std::vector<site> sites;
         bool applied{}, refused{};
+        // A user's patch (user_patches_for) for the title: it holds the network out while applied.
+        bool user{}, widescreen{};
+        u32 title{};
     };
+    // The frontend's patches for a title, asked as its disc goes in, with default.xbe's SHA-1 in hex. Their sites
+    // are planned then and written as the title starts, as its fixes are.
+    std::function<std::vector<user_patch>(u32 title_id, const std::string &xbe_sha1)> user_patches_for;
+    std::mutex user_fixes_lock;
+    std::vector<title_fix_state> user_fixes;
+    // A page's change while the game runs: planned now, shown on the page, written only as the machine next starts.
+    std::vector<title_fix_state> pending_user_fixes;
+    bool user_fixes_pending{}, pending_user_widescreen{};
+    std::atomic<u32> user_fixes_generation{};
+    u32 user_fixes_seen{};
+    void prepare_user_patches(const partition_reader &read, u64 size, title_info &title);
+    // The disc's default.xbe, kept while the frontend offers patches, so a patch page can plan them again.
+    std::vector<u8> disc_xbe;
+    std::string disc_xbe_sha1;
+    u32 disc_xbe_title{};
+    bool disc_title_widescreen{};
+    // Each patch offered for the disc in the drive: applied (how much and where) or left out (why).
+    struct user_patch_status {
+        std::string name, result;
+        bool ok{}, widescreen{}, wants_128mb{};
+        size_t sites{};
+    };
+    std::vector<user_patch_status> user_patch_statuses;
+    bool plan_user_patches(bool inserting);
+    // The frontend's patches for the disc in the drive planned again (a page added one or turned one on or off):
+    // they go into the game as it next starts.
+    void replan_user_patches();
+    // At a reset: the patches a page changed since the game started take their place.
+    void adopt_pending_user_patches();
+    std::vector<user_patch_status> patch_statuses(u32 &title_id, std::string &xbe_sha1);
+    // A patched game never reaches other people: the cable is out from its patch's start to the next power-on.
+    bool network_held_by_patch{};
+    i32 network_wanted{-1};
+    // A patch that makes the game draw 16:9 is in place: the picture is 16:9 whatever the EEPROM says.
+    std::atomic<bool> patch_widescreen{};
     u32 title_fixes_for{~0u};
     bool title_entered{};
     // The kernel's animation runs a frame a Present.
@@ -616,20 +694,16 @@ struct core final : jsm_system {
         std::vector<u8> request_bytes;
         std::atomic<bool> request{};
         u64 runs{}, run_ticks{}, waits{}, wait_ticks{}, finish_ticks{}, stores{}, free_accesses{};
+        // A guest that kicks a little work and waits for it at once (SVC Chaos: a sprite, 153 words, then polls its
+        // semaphore): handed to the job, each kick's state crosses cores twice and the guest parks until the job's
+        // wake. A small pull the guest waits on is taken over (pull_job_take_over), and the next small kicks are
+        // pulled on the CPU's thread as their PUT is written, the 64th still handed to the job to see whether the
+        // guest waits on it.
+        static constexpr u32 small_kick_words = 512, inline_kicks = 63;
+        u32 inline_left{};
+        u64 take_overs{}, take_over_ticks{}, kicks_inline{};
         struct finish_pull_row { u64 count{}, ticks{}, longest{}, over2ms{}, over2ms_ticks{}; };
         std::array<finish_pull_row, 2> finish_pulls{}; // the CPU's own pull after a job that moved nothing, or words
-        // The job rests while the guest waits on it: then the CPU has nothing to run beside it, and pays for its
-        // slower pull and its hand-offs (Tomb Raider Legend, -11%). Resting, what would be posted is pulled at once
-        // on the CPU's thread. Judged every judge_vblanks (pull_job_judge); a rest ends in a trial. A job that runs
-        // little is judged too when it is posted rest_runs times a vblank or more: then its hand-offs are the cost
-        // (SVC Chaos hands a 2D method back after nearly every sprite, ~370 posts a vblank: 20 fps, 58 resting).
-        static constexpr u32 judge_vblanks = 64, rest_first = 8, rest_most = 64, rest_after = 2, rest_runs = 64,
-                                   posts_trial_vblanks = 8;
-        bool resting{}, trial{}, rest_by_posts{};
-        u32 vblanks{}, rest_left{}, rest_span{rest_first}, rest_share{70}, rest_ran{25}, over{};
-        u64 judged_at{}, parked_ticks{}, judged_run{}, judged_parked{}, judged_wait{}, judged_runs{};
-        u64 windows_on{}, windows_resting{}, rests{}, trials{};
-        std::array<u64, 11> shares{}; // tenths of a run the guest waited through, then "job barely ran"
     } pull_job;
     [[nodiscard]] bool pull_job_busy() const { return pull_job.on && pull_job.state.load(std::memory_order_acquire) != 0; }
     void start_pull_job();
@@ -638,7 +712,6 @@ struct core final : jsm_system {
     void pull_job_post();
     void pull_job_serve();
     void pull_job_finish(bool go_on = true);
-    void pull_job_judge();
     [[nodiscard]] bool pull_job_needs_quiet(u32 offset, bool write) const;
 #if defined(XBOX_DIAG)
     struct { u64 last{}, from{}, ticks[13]{}; bool read{}; } pull_stall;
@@ -648,6 +721,8 @@ struct core final : jsm_system {
     void pull_job_clear_stop();
     void pull_for_cpu_then_job(bool job_moved = true);
     void pull_job_wait(u32 offset);
+    bool pull_job_take_over();
+    [[nodiscard]] bool pull_job_kick_inline(u32 put);
     [[nodiscard]] bool pull_job_free_get(u32 &value);
     [[nodiscard]] bool pull_job_free_put(u32 value);
     u32 deferred_missed{}, deferred_skipped{};

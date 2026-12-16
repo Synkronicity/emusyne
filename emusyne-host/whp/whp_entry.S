@@ -43,6 +43,96 @@ whp_unhandled:
     out 0xEA, al
     ud2
 
+/* The context at RSP: the general registers, the hardware's frame, CR2, FXSAVE's state and, where the CPU has AVX
+   (\avx), the YMM upper halves; a CPU without it has no YMM state and takes none of its instructions. */
+.macro SAVE_CONTEXT avx
+    sub rsp, 928
+    mov [rsp+0], rax
+    mov [rsp+8], rcx
+    mov [rsp+16], rdx
+    mov [rsp+24], rbx
+    mov [rsp+40], rbp
+    mov [rsp+48], rsi
+    mov [rsp+56], rdi
+    mov [rsp+64], r8
+    mov [rsp+72], r9
+    mov [rsp+80], r10
+    mov [rsp+88], r11
+    mov [rsp+96], r12
+    mov [rsp+104], r13
+    mov [rsp+112], r14
+    mov [rsp+120], r15
+    mov rax, [rsp+960]
+    mov [rsp+32], rax
+    mov rax, [rsp+936]
+    mov [rsp+128], rax
+    mov rax, [rsp+952]
+    mov [rsp+136], rax
+    mov rax, [rsp+928]
+    mov [rsp+144], rax
+    mov rax, cr2
+    mov [rsp+152], rax
+    /* CR0.TS as found goes in FXSAVE's software bytes; the way out restores it, unless the guest
+       no longer wants it. C's floating point runs clear. */
+    mov rax, cr0
+    mov [rsp+624], al
+    clts
+    fxsave64 [rsp+160]
+.if \avx
+    vextractf128 [rsp+672], ymm0, 1
+    vextractf128 [rsp+688], ymm1, 1
+    vextractf128 [rsp+704], ymm2, 1
+    vextractf128 [rsp+720], ymm3, 1
+    vextractf128 [rsp+736], ymm4, 1
+    vextractf128 [rsp+752], ymm5, 1
+    vextractf128 [rsp+768], ymm6, 1
+    vextractf128 [rsp+784], ymm7, 1
+    vextractf128 [rsp+800], ymm8, 1
+    vextractf128 [rsp+816], ymm9, 1
+    vextractf128 [rsp+832], ymm10, 1
+    vextractf128 [rsp+848], ymm11, 1
+    vextractf128 [rsp+864], ymm12, 1
+    vextractf128 [rsp+880], ymm13, 1
+    vextractf128 [rsp+896], ymm14, 1
+    vextractf128 [rsp+912], ymm15, 1
+.endif
+.endm
+
+.macro C_STATE avx
+    /* C runs with C's floating-point environment. The interrupted one (the guest's own x87
+       control word and MXCSR, unmasked exceptions and a pending x87 error included) is in the
+       saved image, which every return restores. */
+    fninit
+    ldmxcsr [rip + whp_c_mxcsr]
+.if \avx
+    vzeroupper
+.endif
+    cld
+.endm
+
+/* A context's FXSAVE state and, with AVX, its YMM upper halves back, from the context at \base. */
+.macro RESTORE_VECTORS base, avx
+    fxrstor64 [\base+160]
+.if \avx
+    vinsertf128 ymm0, ymm0, [\base+672], 1
+    vinsertf128 ymm1, ymm1, [\base+688], 1
+    vinsertf128 ymm2, ymm2, [\base+704], 1
+    vinsertf128 ymm3, ymm3, [\base+720], 1
+    vinsertf128 ymm4, ymm4, [\base+736], 1
+    vinsertf128 ymm5, ymm5, [\base+752], 1
+    vinsertf128 ymm6, ymm6, [\base+768], 1
+    vinsertf128 ymm7, ymm7, [\base+784], 1
+    vinsertf128 ymm8, ymm8, [\base+800], 1
+    vinsertf128 ymm9, ymm9, [\base+816], 1
+    vinsertf128 ymm10, ymm10, [\base+832], 1
+    vinsertf128 ymm11, ymm11, [\base+848], 1
+    vinsertf128 ymm12, ymm12, [\base+864], 1
+    vinsertf128 ymm13, ymm13, [\base+880], 1
+    vinsertf128 ymm14, ymm14, [\base+896], 1
+    vinsertf128 ymm15, ymm15, [\base+912], 1
+.endif
+.endm
+
 .global whp_timer_interrupt
 whp_timer_interrupt:
     /* The local APIC's service timer, on its own IST stack (a fault inside its handler takes
@@ -121,6 +211,42 @@ whp_simd_error:
     push -7
     jmp whp_page_fault
 
+/* The entries for a CPU without AVX: the same, on to whp_page_fault_sse. */
+.global whp_timer_interrupt_sse
+whp_timer_interrupt_sse:
+    push -4
+    jmp whp_page_fault_sse
+.global whp_wake_interrupt_sse
+whp_wake_interrupt_sse:
+    push -5
+    jmp whp_page_fault_sse
+.global whp_divide_error_sse
+whp_divide_error_sse:
+    push -1
+    jmp whp_page_fault_sse
+.global whp_debug_trap_sse
+whp_debug_trap_sse:
+    push -3
+    jmp whp_page_fault_sse
+.global whp_x87_error_sse
+whp_x87_error_sse:
+    push -6
+    jmp whp_page_fault_sse
+.global whp_device_not_available_sse
+whp_device_not_available_sse:
+    push -8
+    jmp whp_page_fault_sse
+.global whp_simd_error_sse
+whp_simd_error_sse:
+    push -7
+    jmp whp_page_fault_sse
+.global whp_general_protection_sse
+whp_general_protection_sse:
+    cmp qword ptr [rsp], 0
+    jne whp_unhandled
+    mov qword ptr [rsp], -2
+    jmp whp_page_fault_sse
+
 .global whp_page_fault
 .global whp_general_protection
 whp_general_protection:
@@ -133,61 +259,8 @@ whp_general_protection:
 
 whp_page_fault:
     /* IST stack is 16-byte aligned before its six-qword hardware frame. */
-    sub rsp, 928
-    mov [rsp+0], rax
-    mov [rsp+8], rcx
-    mov [rsp+16], rdx
-    mov [rsp+24], rbx
-    mov [rsp+40], rbp
-    mov [rsp+48], rsi
-    mov [rsp+56], rdi
-    mov [rsp+64], r8
-    mov [rsp+72], r9
-    mov [rsp+80], r10
-    mov [rsp+88], r11
-    mov [rsp+96], r12
-    mov [rsp+104], r13
-    mov [rsp+112], r14
-    mov [rsp+120], r15
-    mov rax, [rsp+960]
-    mov [rsp+32], rax
-    mov rax, [rsp+936]
-    mov [rsp+128], rax
-    mov rax, [rsp+952]
-    mov [rsp+136], rax
-    mov rax, [rsp+928]
-    mov [rsp+144], rax
-    mov rax, cr2
-    mov [rsp+152], rax
-    /* CR0.TS as found goes in FXSAVE's software bytes; the way out restores it, unless the guest
-       no longer wants it. C's floating point runs clear. */
-    mov rax, cr0
-    mov [rsp+624], al
-    clts
-    fxsave64 [rsp+160]
-    vextractf128 [rsp+672], ymm0, 1
-    vextractf128 [rsp+688], ymm1, 1
-    vextractf128 [rsp+704], ymm2, 1
-    vextractf128 [rsp+720], ymm3, 1
-    vextractf128 [rsp+736], ymm4, 1
-    vextractf128 [rsp+752], ymm5, 1
-    vextractf128 [rsp+768], ymm6, 1
-    vextractf128 [rsp+784], ymm7, 1
-    vextractf128 [rsp+800], ymm8, 1
-    vextractf128 [rsp+816], ymm9, 1
-    vextractf128 [rsp+832], ymm10, 1
-    vextractf128 [rsp+848], ymm11, 1
-    vextractf128 [rsp+864], ymm12, 1
-    vextractf128 [rsp+880], ymm13, 1
-    vextractf128 [rsp+896], ymm14, 1
-    vextractf128 [rsp+912], ymm15, 1
-    /* C runs with C's floating-point environment. The interrupted one (the guest's own x87
-       control word and MXCSR, unmasked exceptions and a pending x87 error included) is in the
-       saved image, which every return restores. */
-    fninit
-    ldmxcsr [rip + whp_c_mxcsr]
-    vzeroupper
-    cld
+    SAVE_CONTEXT 1
+    C_STATE 1
     mov rcx, rsp
     sub rsp, 32
     call whp_resident_page_fault
@@ -201,6 +274,25 @@ whp_page_fault:
     mov rcx, rsp
     jmp whp_resume_fault_context
 
+/* The same for a CPU without AVX (whp_runtime.cpp gates these instead): no YMM state to keep. */
+.global whp_page_fault_sse
+whp_page_fault_sse:
+    /* IST stack is 16-byte aligned before its six-qword hardware frame. */
+    SAVE_CONTEXT 0
+    C_STATE 0
+    mov rcx, rsp
+    sub rsp, 32
+    call whp_resident_page_fault
+    add rsp, 32
+    test al, al
+    jz whp_unhandled
+    cmp qword ptr [rsp+928], -4
+    je whp_resume_in_place_sse
+    cmp qword ptr [rsp+928], -5
+    je whp_resume_in_place_sse
+    mov rcx, rsp
+    jmp whp_resume_fault_context_sse
+
 /* A timer interrupt returns in place: the context and the hardware frame stay on its IST stack,
    and nothing is written below the interrupted RSP. An interrupt lands anywhere, also where code
    keeps data below RSP (generated code may), which whp_resume_fault_context's IRET frame below
@@ -213,23 +305,42 @@ whp_resume_in_place:
     /* RSP too: the handler may redirect the return into a continuation below it. */
     mov rax, [rsp+32]
     mov [rsp+960], rax
-    fxrstor64 [rsp+160]
-    vinsertf128 ymm0, ymm0, [rsp+672], 1
-    vinsertf128 ymm1, ymm1, [rsp+688], 1
-    vinsertf128 ymm2, ymm2, [rsp+704], 1
-    vinsertf128 ymm3, ymm3, [rsp+720], 1
-    vinsertf128 ymm4, ymm4, [rsp+736], 1
-    vinsertf128 ymm5, ymm5, [rsp+752], 1
-    vinsertf128 ymm6, ymm6, [rsp+768], 1
-    vinsertf128 ymm7, ymm7, [rsp+784], 1
-    vinsertf128 ymm8, ymm8, [rsp+800], 1
-    vinsertf128 ymm9, ymm9, [rsp+816], 1
-    vinsertf128 ymm10, ymm10, [rsp+832], 1
-    vinsertf128 ymm11, ymm11, [rsp+848], 1
-    vinsertf128 ymm12, ymm12, [rsp+864], 1
-    vinsertf128 ymm13, ymm13, [rsp+880], 1
-    vinsertf128 ymm14, ymm14, [rsp+896], 1
-    vinsertf128 ymm15, ymm15, [rsp+912], 1
+    RESTORE_VECTORS rsp, 1
+    test byte ptr [rsp+624], 8
+    jz 1f
+    cmp byte ptr [rip + x86_guest_ts], 0
+    je 1f
+    mov rax, cr0
+    or rax, 8
+    mov cr0, rax
+1:
+    mov rax, [rsp+0]
+    mov rcx, [rsp+8]
+    mov rdx, [rsp+16]
+    mov rbx, [rsp+24]
+    mov rbp, [rsp+40]
+    mov rsi, [rsp+48]
+    mov rdi, [rsp+56]
+    mov r8, [rsp+64]
+    mov r9, [rsp+72]
+    mov r10, [rsp+80]
+    mov r11, [rsp+88]
+    mov r12, [rsp+96]
+    mov r13, [rsp+104]
+    mov r14, [rsp+112]
+    mov r15, [rsp+120]
+    add rsp, 936
+    iretq
+
+whp_resume_in_place_sse:
+    mov rax, [rsp+128]
+    mov [rsp+936], rax
+    mov rax, [rsp+136]
+    mov [rsp+952], rax
+    /* RSP too: the handler may redirect the return into a continuation below it. */
+    mov rax, [rsp+32]
+    mov [rsp+960], rax
+    RESTORE_VECTORS rsp, 0
     test byte ptr [rsp+624], 8
     jz 1f
     cmp byte ptr [rip + x86_guest_ts], 0
@@ -259,23 +370,44 @@ whp_resume_in_place:
 .global whp_resume_fault_context
 whp_resume_fault_context:
     mov r11, rcx
-    fxrstor64 [r11+160]
-    vinsertf128 ymm0, ymm0, [r11+672], 1
-    vinsertf128 ymm1, ymm1, [r11+688], 1
-    vinsertf128 ymm2, ymm2, [r11+704], 1
-    vinsertf128 ymm3, ymm3, [r11+720], 1
-    vinsertf128 ymm4, ymm4, [r11+736], 1
-    vinsertf128 ymm5, ymm5, [r11+752], 1
-    vinsertf128 ymm6, ymm6, [r11+768], 1
-    vinsertf128 ymm7, ymm7, [r11+784], 1
-    vinsertf128 ymm8, ymm8, [r11+800], 1
-    vinsertf128 ymm9, ymm9, [r11+816], 1
-    vinsertf128 ymm10, ymm10, [r11+832], 1
-    vinsertf128 ymm11, ymm11, [r11+848], 1
-    vinsertf128 ymm12, ymm12, [r11+864], 1
-    vinsertf128 ymm13, ymm13, [r11+880], 1
-    vinsertf128 ymm14, ymm14, [r11+896], 1
-    vinsertf128 ymm15, ymm15, [r11+912], 1
+    RESTORE_VECTORS r11, 1
+    test byte ptr [r11+624], 8
+    jz 2f
+    cmp byte ptr [rip + x86_guest_ts], 0
+    je 2f
+    mov rax, cr0
+    or rax, 8
+    mov cr0, rax
+2:
+    mov r10, [r11+32]
+    mov rsp, r10
+    /* Win64 has no red zone. Build an IRET frame below the restored stack. */
+    push 0x10
+    push r10
+    push qword ptr [r11+136]
+    push 8
+    push qword ptr [r11+128]
+    mov rax, [r11+0]
+    mov rcx, [r11+8]
+    mov rdx, [r11+16]
+    mov rbx, [r11+24]
+    mov rbp, [r11+40]
+    mov rsi, [r11+48]
+    mov rdi, [r11+56]
+    mov r8, [r11+64]
+    mov r9, [r11+72]
+    mov r10, [r11+80]
+    mov r12, [r11+96]
+    mov r13, [r11+104]
+    mov r14, [r11+112]
+    mov r15, [r11+120]
+    mov r11, [r11+88]
+    iretq
+
+.global whp_resume_fault_context_sse
+whp_resume_fault_context_sse:
+    mov r11, rcx
+    RESTORE_VECTORS r11, 0
     test byte ptr [r11+624], 8
     jz 2f
     cmp byte ptr [rip + x86_guest_ts], 0

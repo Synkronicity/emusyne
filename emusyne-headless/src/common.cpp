@@ -3,6 +3,7 @@
 
 #include "headless.h"
 #include "helpers/test_env.h"
+#include "audio_cd_folder.h"
 #include "disc_image.h"
 #include "qcow2_host.h"
 
@@ -479,7 +480,11 @@ bool build_rom_mfs(multi_file_set *mfs, const std::string &path, chd_async_owner
     if (!fs::is_regular_file(path, ec)) { printf("ROM not found: %s\n", path.c_str()); return false; }
     if (ends_with_ci(path, ".cue")) { mfs_add_playlist(mfs, path, false); return mfs->files.size() > 0; }
     if (ends_with_ci(path, ".gdi")) { mfs_add_playlist(mfs, path, true);  return mfs->files.size() > 0; }
-    if (ends_with_ci(path, ".chd")) { return mfs_add_chd_path(mfs, path.c_str(), owner); }
+    // A .chd is a CD's or a DVD's by its metadata: a DVD's is an Xbox disc.
+    if (ends_with_ci(path, ".chd")) {
+        if (chd_contents(path.c_str()) == chd_holds::dvd) return mfs_add_xiso_path(mfs, path.c_str());
+        return mfs_add_chd_path(mfs, path.c_str(), owner);
+    }
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
     u64 partition{}, partition_bytes{};
     if (ends_with_ci(path, ".xiso") || compressed_disc_name(path.c_str()) ||
@@ -723,6 +728,15 @@ bool bind_headless_resource(machine_instance &machine, const run_config &cfg, st
                                                      : file_path.extension().string() + " files") +
                       (target.resource->frontend_disk ? " (a raw Xbox hard disk is taken whatever its extension)" : "");
         }
+    } else if (std::error_code folder_error; cfg.kind == jsm::systems::XBOX && std::filesystem::is_directory(path, folder_error)) {
+        // A folder in the Xbox's DVD drive: its songs as an audio CD.
+        std::string note;
+        opened = audio_cd::from_folder(path, audio_cd::open_builtin, *backing, refusal, note);
+        if (!note.empty()) printf("audio CD %s: %s\n", path.c_str(), note.c_str());
+    } else if (ends_with_ci(path, ".chd") &&
+               !(refusal = cfg.kind == jsm::systems::XBOX ? xiso_refusal(path.c_str())
+                           : chd_contents(path.c_str()) == chd_holds::dvd ? "it is a DVD's CHD, not a CD's" : "").empty()) {
+        // The Xbox's drive reads DVDs, the other systems' drives CDs.
     } else {
         opened = build_rom_mfs(backing.get(), path, async_owner);
     }

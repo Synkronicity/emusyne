@@ -43,6 +43,8 @@ public:
     void low_priority() const {
         if (image) image->low_priority();
     }
+    bool read_ahead(u64 most_bytes) const { return image && image->read_ahead(most_bytes); }
+    [[nodiscard]] bool chd() const { return image && !std::strcmp(image->kind(), "CHD"); }
     void close() { image.reset(); }
 private:
     std::unique_ptr<disc_image> image;
@@ -198,6 +200,7 @@ private:
 constexpr u64 chunk = static_cast<u64>(8) << 20;
 constexpr u64 block = static_cast<u64>(64) << 10;
 constexpr u64 copy_check_every = static_cast<u64>(16) << 20;
+constexpr u64 decompress_ahead = static_cast<u64>(256) << 20;
 constexpr u64 none = ~static_cast<u64>(0);
 constexpr auto watch_every = std::chrono::seconds(1);
 enum : u8 { in_file = 0, in_memory = 1, empty = 2 };
@@ -449,7 +452,13 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
                      what, static_cast<f64>(size) / (1 << 30), static_cast<f64>(host_physical_memory()) / (1 << 30));
     }
     if (mode == CHD_READ_AHEAD) {
-        if (!disc->loading.open(path)) std::fprintf(stderr, "[disc] %s: read as asked\n", what);
+        const u64 spare = spare_memory(), room = std::min(spare > disc->margin ? spare - disc->margin : 0, decompress_ahead);
+        if (room && disc->file.read_ahead(room))
+            std::fprintf(stderr, "[disc] %s: %.1f GB, decompressed ahead of the reads (%.0f MB of it at most)\n", what,
+                         static_cast<f64>(size) / (1 << 30), static_cast<f64>(room) / (1 << 20));
+        else if (disc->file.chd())
+            std::fprintf(stderr, "[disc] %s: no memory to spare to decompress ahead: read as asked\n", what);
+        else if (!disc->loading.open(path)) std::fprintf(stderr, "[disc] %s: read as asked\n", what);
         else {
             disc->ahead = true;
             disc->done.assign((size + chunk - 1) / chunk, 0);

@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdio>
 #include "qcow2_host.h"
+#include "legacy_text.h"
 #include "helpers/console_diagnostics.h"
 #include <iostream>
 #include <filesystem>
@@ -28,6 +29,7 @@
 #include "build.h"
 #include "my_texture.h"
 #include "application.h"
+#include "audio_cd_songs.h"
 #include "el1_execution_mode.h"
 #include "tinyfiledialogs.h"
 #include "helpers/sys_interface.h"
@@ -59,6 +61,7 @@
 #include "emusyne_build_config.h"
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox_bus.h"
+#include "xbox_patches.h"
 #endif
 
 static std::string xbox_disc_path(const jsm_system *sys, const machine_instance *machine,
@@ -424,11 +427,21 @@ static u32 mfs_add_folder(multi_file_set *ROMs, const char *path)
     return ROMs->files.size() > 0;
 }
 
-static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, jsm::systems which)
+static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, jsm::systems which,
+                        std::string *refusal = nullptr)
 {
     namespace fs = std::filesystem;
 
     ROMs->clear();
+
+    // A folder in the Xbox's DVD drive: its songs as an audio CD.
+    if (std::error_code ec; which == jsm::systems::XBOX && fs::is_directory(path, ec)) {
+        std::string error, note;
+        const bool made = audio_cd::from_folder(path, open_song_miniaudio, *ROMs, error, note);
+        audio_cd_last_note() = made ? note : error;
+        if (!audio_cd_last_note().empty()) std::fprintf(stderr, "[xbox] audio CD %s: %s\n", path, audio_cd_last_note().c_str());
+        return made;
+    }
 
     if (is_folder || fs::is_directory(path))
         return mfs_add_folder(ROMs, path);
@@ -444,8 +457,18 @@ static u32 mfs_add_path(multi_file_set *ROMs, const char *path, bool is_folder, 
         return mfs_add_gdi_path(ROMs, path);
     if (str_ends_with_ci(path, ".cue"))
         return mfs_add_cue_path(ROMs, path);
-    if (str_ends_with_ci(path, ".chd"))
-        return mfs_add_chd_path(ROMs, path);
+    // A .chd is a CD's or a DVD's by its metadata; the Xbox's drive reads DVDs, the other systems' drives CDs.
+    if (str_ends_with_ci(path, ".chd")) {
+        const bool xbox = which == jsm::systems::XBOX;
+        std::string why = xbox ? xiso_refusal(path)
+                               : chd_contents(path) == chd_holds::dvd ? "it is a DVD's CHD, not a CD's" : "";
+        if (!why.empty()) {
+            std::fprintf(stderr, "[disc] %s: %s\n", path, why.c_str());
+            if (refusal) *refusal = std::move(why);
+            return 0;
+        }
+        return xbox ? mfs_add_xiso_path(ROMs, path) : mfs_add_chd_path(ROMs, path);
+    }
     if (str_ends_with_ci(path, ".ccd"))
         return mfs_add_ccd_path(ROMs, path);
     // An Xbox game disc shares .iso with every other disc: its XDVDFS descriptor tells them apart.
@@ -1444,6 +1467,9 @@ void full_system::load_current_ROMs()
     if (!selected && construction_request.mode->launch_resources.size() == 1) {
         selected = &construction_request.mode->launch_resources.front();
     }
+    // A folder for an Xbox is a music folder, an audio CD in its DVD drive.
+    if (std::error_code ec; !selected && sys->kind == jsm::systems::XBOX && std::filesystem::is_directory(launch_path, ec))
+        selected = catalog.find_launch_resource(*construction_request.mode, {"disc"});
     const resource_description *selected_resource = selected
         ? catalog.find_resource(selected->device_type_id, selected->resource_id)
         : nullptr;
@@ -1920,7 +1946,8 @@ u32 full_system::setup_system_from_path(
     ROMs.prefer_mmap = mode && catalog.find_core_option(*mode, {"chd_mode"}) &&
                        ROMs.chd_mode != CHD_TO_RAM;
 
-    if (!is_folder && str_ends_with_ci(path, ".chd")) {
+    if (!is_folder && str_ends_with_ci(path, ".chd") && which != jsm::systems::XBOX &&
+        chd_contents(path) != chd_holds::dvd) {
         chd_load = std::make_unique<chd_load_job>();
         if (chd_load_begin(&ROMs, path, *chd_load, &disc_async)) {
             chd_load_settings = settings;
@@ -1941,8 +1968,10 @@ u32 full_system::setup_system_from_path(
         media_refusal.clear();
         worked = add_resource_backing(ROMs, path, is_folder, which, *mapped, media_refusal, note);
         if (!note.empty()) media_notes.push_back(std::string(path) + ": " + note);
-    } else
-        worked = mfs_add_path(&ROMs, path, is_folder, which);
+    } else {
+        media_refusal.clear();
+        worked = mfs_add_path(&ROMs, path, is_folder, which, &media_refusal);
+    }
     finalize_system_load(settings);
     return worked;
 }
@@ -1952,6 +1981,11 @@ void full_system::finalize_system_load(AppSettings *settings)
     if (sys && settings)
         sys->dump_path = [this, root = (std::filesystem::path(settings->ini_folder_path()) / "inspector").string()](
                              const char *extension) { return numbered_dump_base(root, {extension}) + extension; };
+#if EMUSYNE_HAS_CORE(xbox)
+    // The patches the user keeps for the game, asked for as its disc goes in (xbox_patches.h).
+    if (sys && settings && sys->kind == jsm::systems::XBOX)
+        static_cast<XBOX::core *>(sys)->user_patches_for = xbox_patches::store(settings->saves_dir_in_use()).provider();
+#endif
     load_current_ROMs();
 #if EMUSYNE_HAS_CORE(xbox)
     // The Xbox renderer's shader pack, in the game's folder as the inspector's captures are: the renderer
@@ -2514,9 +2548,16 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     port_layout_key = compute_port_layout_key();
     if (!port_layout_key.empty())
         settings.move_game_settings(core_key, legacy_game_settings_id().c_str(), game_settings_id().c_str());
+    // An older Windows build keyed a game whose name has letters outside ASCII by those letters in the ANSI code page.
+    if (const std::string ansi_key = legacy_text::to_ansi(port_layout_key); !ansi_key.empty()) {
+        settings.move_game_settings(core_key, hash16(ansi_key).c_str(), game_settings_id().c_str());
+        settings.move_game_port_layout(sys->kind, ansi_key, port_layout_key);
+    }
     // A saved machine started with no game keeps its own last ports (its dashboard's); with a game in, the bundle's
     // ports never count. Only a layout the user chose for this game may hold a light gun.
     const std::string game_id = peripheral_profile_game_id();
+    if (const std::string ansi_id = legacy_text::to_ansi(game_id); !ansi_id.empty())
+        settings.move_game_peripheral_profile_selection(sys->kind, ansi_id, game_id);
     bool have_layout = false, users_layout = false;
     if (settings.has_game_peripheral_profile_selection(sys->kind, game_id))
         users_layout = have_layout = settings.get_peripheral_profile(sys->kind, game_id, profile);
@@ -2562,6 +2603,22 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
 
     state_save_dir = core_saves_dir;
     sram_save_dir = core_saves_dir;
+    // An older Windows build wrote a game's saved states through miniz, which takes UTF-8 names, with the game's name
+    // in the ANSI code page: a letter outside ASCII became U+FFFD in the file's name. Such a file takes its game's
+    // name now, once.
+    for (i32 slot = 0; slot < 10; ++slot) {
+        char wanted[600];
+        get_slot_path(wanted, sizeof(wanted), slot);
+        const std::string old_name = legacy_text::as_zip_writer_named(wanted);
+        if (old_name.empty()) break;
+        std::error_code rename_error;
+        const std::filesystem::path from(old_name), to(std::string{wanted});
+        if (std::filesystem::exists(from, rename_error) && !std::filesystem::exists(to, rename_error)) {
+            std::filesystem::rename(from, to, rename_error);
+            std::fprintf(stderr, "[state] %s: %s\n", wanted,
+                         rename_error ? rename_error.message().c_str() : "renamed from the name an older build gave it");
+        }
+    }
 
     if (pending_sram.valid && pending_sram.ps && !pending_sram.ps->ready_to_use) {
         std::string stem = "bios";
@@ -2804,6 +2861,8 @@ static bool jsst_hex_decode(std::string_view encoded, std::string &value)
         if (high < 0 || low < 0) return false;
         value[i] = static_cast<char>((high << 4) | low);
     }
+    // A path an older Windows build saved in the ANSI code page.
+    value = legacy_text::to_utf8(value);
     return true;
 }
 
@@ -4030,7 +4089,7 @@ static bool bind_media_interface(jsm_system &system, physical_io_device &pio, mu
 
 static bool add_resource_backing(multi_file_set &mfs, const char *path, bool is_folder, jsm::systems system,
     const resource_description &resource, std::string &refusal, std::string &note) {
-    if (!resource.map_host_file) return mfs_add_path(&mfs, path, is_folder, system);
+    if (!resource.map_host_file) return mfs_add_path(&mfs, path, is_folder, system, &refusal);
     if (is_folder) return false;
     std::filesystem::path file_path(path);
     std::error_code error;
@@ -4333,7 +4392,8 @@ bool full_system::insert_media(physical_io_device &pio, const char *path, bool i
     }
 
     multi_file_set mfs;
-    if (!mfs_add_path(&mfs, path, is_folder, sys->kind)) return false;
+    media_refusal.clear();
+    if (!mfs_add_path(&mfs, path, is_folder, sys->kind, &media_refusal)) return false;
 
     switch (pio.kind) {
         case HID_CART_PORT:
@@ -5867,6 +5927,12 @@ void full_system::reset_fps_meter()
     fps_meter = {};
 }
 
+void full_system::restart_fps_average()
+{
+    fps_meter = {};
+    fps_meter.keep_shown = true;
+}
+
 void full_system::update_fps_meter(f64 now)
 {
     if (!sys) {
@@ -5892,8 +5958,10 @@ void full_system::update_fps_meter(f64 now)
         fps_meter.history_times[0] = now;
         fps_meter.initialized = true;
         guest_mhz_available = fv.cpu_cycle_valid;
-        actual_fps = 0.0;
-        actual_guest_mhz = 0.0;
+        if (!fps_meter.keep_shown) {
+            actual_fps = 0.0;
+            actual_guest_mhz = 0.0;
+        }
         return;
     }
 
@@ -5926,6 +5994,19 @@ void full_system::update_fps_meter(f64 now)
     fps_meter.history_cpu_cycles[fps_meter.history_head] = fv.cpu_cycle;
     fps_meter.history_idle_cycles[fps_meter.history_head] = fv.cpu_idle_cycle;
     fps_meter.history_times[fps_meter.history_head] = now;
+    {
+        const u64 frame = frame_done_frame.load(std::memory_order_acquire);
+        const u64 ns = frame_done_ns.load(std::memory_order_acquire);
+        fps_meter.history_done[fps_meter.history_head] =
+            frame == fv.master_frame && frame_done_frame.load(std::memory_order_acquire) == frame ? static_cast<f64>(ns) * 1e-9 : 0.0;
+    }
+    if (fps_meter.run_from == 0.0) {
+        const u32 previous = (fps_meter.history_head + history_len - 1) % history_len;
+        if (fv.master_frame != fps_meter.history_frames[previous]) {
+            fps_meter.run_from = fps_meter.history_times[previous];
+            fps_meter.run_from_frame = fps_meter.history_frames[previous];
+        }
+    }
     if (fps_meter.history_count < history_len)
         fps_meter.history_count++;
 
@@ -5952,27 +6033,48 @@ void full_system::update_fps_meter(f64 now)
         actual_guest_mhz = 0.0;
     }
 
-    constexpr f64 window = 2.5;
-    u32 oldest = fps_meter.history_head;
-    for (u32 i = 1; i < fps_meter.history_count; i++) {
-        u32 idx = (fps_meter.history_head + history_len - i) % history_len;
+    // The window is a setting. Its default, 10 s, is long enough for several beats of a machine against the display
+    // (59.73 Hz on 60.05: one frame fewer every 3 s), which a shorter count of whole frames reads as either side of the
+    // rate; a shorter one follows a change sooner. It starts no earlier than the sample before the first frame ran
+    // (not while the game was starting). A reading needs half a second of frames, or the whole window if shorter.
+    const f64 window = fps_window > 0.0 ? fps_window : 10.0;
+    const f64 least = std::min(0.5, window);
+    if (fps_meter.run_from == 0.0)
+        return;
+    u32 oldest = fps_meter.history_head, oldest_done = history_len, newest_done = history_len;
+    for (u32 i = 0; i < fps_meter.history_count; i++) {
+        const u32 idx = (fps_meter.history_head + history_len - i) % history_len;
+        if (fps_meter.history_times[idx] < fps_meter.run_from)
+            break;
         oldest = idx;
         if ((now - fps_meter.history_times[idx]) > window)
             break;
+        if (fps_meter.history_done[idx] > 0.0 && fps_meter.history_frames[idx] != fps_meter.run_from_frame) {
+            if (newest_done == history_len) newest_done = idx;
+            oldest_done = idx;
+        }
     }
 
-    f64 elapsed = now - fps_meter.history_times[oldest];
-    if (elapsed < 0.5)
+    // Between the frames' own finishing times where they are known: whole frames over their own span.
+    if (newest_done != history_len && oldest_done != newest_done &&
+        fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done] >= least) {
+        actual_fps = static_cast<f64>(fps_meter.history_frames[newest_done] - fps_meter.history_frames[oldest_done]) /
+                     (fps_meter.history_done[newest_done] - fps_meter.history_done[oldest_done]);
         return;
-
-    u64 frames = fv.master_frame - fps_meter.history_frames[oldest];
-    actual_fps = static_cast<f64>(frames) / elapsed;
+    }
+    const f64 elapsed = now - fps_meter.history_times[oldest];
+    if (elapsed < least)
+        return;
+    actual_fps = static_cast<f64>(fv.master_frame - fps_meter.history_frames[oldest]) / elapsed;
 }
 
 void full_system::check_new_frame() {
     framevars fv;
     sys->get_framevars(fv);
     if (fv.master_frame != int_time.frames) {
+        frame_done_frame.store(~0ull, std::memory_order_release);
+        frame_done_ns.store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_release);
+        frame_done_frame.store(fv.master_frame, std::memory_order_release);
         debugger_pre_frame();
         sync_display_configuration();
     }

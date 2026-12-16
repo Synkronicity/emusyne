@@ -4,6 +4,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace XBOX {
 // A game disc's title: default.xbe in the root of its XDVDFS game partition, descriptor at
@@ -26,6 +27,16 @@ struct title_info {
 title_info read_disc_title(const u8 *partition, u64 size);
 using partition_reader = std::function<bool(u64 offset, void *out, u64 bytes)>;
 title_info read_disc_title(const partition_reader &read, u64 size);
+// default.xbe's bytes, or none.
+std::vector<u8> read_disc_xbe(const partition_reader &read, u64 size);
+
+// A patch to default.xbe the user turned on for a title (an IPS or BPS file; the frontend keeps them by title ID
+// and default.xbe's SHA-1). widescreen: it makes the title draw 16:9.
+struct user_patch {
+    std::string name;
+    std::vector<u8> bytes;
+    bool widescreen{};
+};
 
 // Written in RAM, never on the disc: the kernel checks the image as it loads it.
 struct code_site {

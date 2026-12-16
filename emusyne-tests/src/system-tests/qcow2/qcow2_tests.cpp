@@ -15,6 +15,7 @@
 //   frontend DIR  a machine's disk as the frontend attaches and makes one: read, written,
 //                 flushed, locked against other openers, read only when marked corrupt; new ones made
 //                 under a temporary name; the NVRAM file beside one written in place
+//   chd DIR       Xbox discs in CHDs made in DIR, read back byte for byte (also part of frontend)
 //   bench DIR     write and read rates on a file in DIR (not a ctest)
 // The -long modes run the exhaustive versions.
 int main(int argc, char **argv) {
@@ -32,7 +33,8 @@ int main(int argc, char **argv) {
     if (mode == "write-oracle-long") return qcow2_test::run_write_oracle(work, true);
     if (mode == "frontend") return qcow2_test::run_frontend(work, false);
     if (mode == "frontend-long") return qcow2_test::run_frontend(work, true);
+    if (mode == "chd") return qcow2_test::run_chd(work);
     if (mode == "bench") return qcow2_test::run_bench(work);
-    std::fprintf(stderr, "usage: %s fault-io | unit | write[-long] | oracle[-long] DIR | hostile[-long] DIR | write-oracle[-long] DIR | frontend[-long] DIR | bench DIR\n", argv[0]);
+    std::fprintf(stderr, "usage: %s fault-io | unit | write[-long] | oracle[-long] DIR | hostile[-long] DIR | write-oracle[-long] DIR | frontend[-long] DIR | chd DIR | bench DIR\n", argv[0]);
     return 2;
 }

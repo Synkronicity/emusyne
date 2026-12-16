@@ -5,7 +5,9 @@
 #include "helpers/stall_watch.h"
 #include "helpers/machine_nvram.h"
 #include "helpers/ram_write_log.h"
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 
 namespace XBOX {
@@ -165,7 +167,29 @@ void core::setup_media() {
         }
         const auto &file = files.files[0];
         std::string error;
-        if (files.disc_rd.read_bytes) {
+        const bool audio = !files.disc_toc.empty() && std::all_of(files.disc_toc.begin(), files.disc_toc.end(), [](const cd_track_desc &t) {
+            return t.mode == 0 && t.stored_sector_size == 2352;
+        });
+        if (audio && files.disc_rd.read_bytes) {
+            // An audio CD: its tracks from LBA 0 (FAD 150), back to back, each stored where it plays (the reader's
+            // offset is LBA * 2352). An image with pregaps or gaps between its tracks is not taken.
+            std::vector<SCSI::device::audio_track> tracks;
+            u32 at = 0;
+            for (const cd_track_desc &t : files.disc_toc) {
+                if (t.disc_fad != at + 150 || t.idx0_file_lba != at || t.idx1_file_lba != at) {
+                    std::fprintf(stderr, "Xbox DVD: an audio CD image with pregaps or gaps between its tracks is not read; a folder of songs is\n");
+                    return;
+                }
+                tracks.push_back({at, t.data_frames});
+                at += t.data_frames;
+            }
+            if (!board.ata.attach_audio_cd(std::move(tracks), files.disc_rd, files.disc_source, &read_disc_image, &board, error)) {
+                std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
+                return;
+            }
+            board.set_disc_title({});
+            std::fprintf(stderr, "[xbox] an audio CD in the drive: %zu tracks\n", files.disc_toc.size());
+        } else if (files.disc_rd.read_bytes) {
             if (files.disc_toc.size() != 1 || files.disc_toc[0].stored_sector_size != 2048) {
                 std::fprintf(stderr, "Xbox DVD: expected one 2048-byte data track\n");
                 return;
@@ -176,9 +200,12 @@ void core::setup_media() {
                 std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
                 return;
             }
-            board.set_disc_title(read_disc_title([&](u64 at, void *out, u64 bytes) {
+            const partition_reader read = [&](u64 at, void *out, u64 bytes) {
                 return reader.read_bytes(reader.ctx, at, static_cast<u8 *>(out), bytes);
-            }, reader.bytes));
+            };
+            title_info title = read_disc_title(read, reader.bytes);
+            board.prepare_user_patches(read, reader.bytes, title);
+            board.set_disc_title(title);
         } else if (file.reference_only) {
             std::fprintf(stderr, "Xbox DVD: the frontend gave no reader for the disc image\n");
             return;
@@ -188,7 +215,13 @@ void core::setup_media() {
                 return;
             }
             const auto *begin = static_cast<const u8 *>(file.buf.ptr);
-            const title_info title = read_disc_title(begin, file.buf.size);
+            title_info title = read_disc_title(begin, file.buf.size);
+            const u64 size = file.buf.size;
+            board.prepare_user_patches([&](u64 at, void *out, u64 bytes) {
+                if (at > size || bytes > size - at) return false;
+                std::memcpy(out, begin + at, bytes);
+                return true;
+            }, size, title);
             if (!board.ata.mount_disc(std::vector<u8>(begin, begin + file.buf.size), error)) {
                 std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
                 return;
@@ -202,7 +235,9 @@ void core::setup_media() {
         auto &board = *static_cast<core *>(system);
         board.ata.unmount_disc();
         board.pios.optical_drive.disc_drive.media_present = false;
-        board.set_disc_title({});
+        title_info none;
+        board.prepare_user_patches([](u64, void *, u64) { return false; }, 0, none);
+        board.set_disc_title(none);
     };
     auto &disk = pios.hard_disk;
     disk.init(HID_DISC_DRIVE, true, true, true, false);

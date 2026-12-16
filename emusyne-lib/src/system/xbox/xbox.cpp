@@ -371,6 +371,11 @@ void core::reset() {
     }
     stopped = {};
     guest_power_off = false;
+    adopt_pending_user_patches();
+    if (network_held_by_patch) { // the patched game is gone: the cable goes back as it was asked for
+        network_held_by_patch = false;
+        if (network_wanted >= 0) network_request.store(network_wanted, std::memory_order_release);
+    }
     chain_unavailable = false;
     mcpx_visible = true;
     sio_config = false;
@@ -386,6 +391,13 @@ void core::reset() {
     host_link = {};
     lpc_link = {};
     gpu_vblank_at = 0;
+    gpu_scanout_at = 0;
+    catcher_buffer = 0;
+    catcher_late_handler_field = 0;
+    catcher_announced = false;
+    catcher_disarm();
+    catcher_taken_flips = ~0ull;
+    catcher_logged_at = 0;
     gpu_renderer_poll_at = 0;
     set_frame_rate(60); // the encoder's registers clear below
     frame_event_at = loop_steps.next();
@@ -551,7 +563,8 @@ void core::update_display_aspect() {
     auto &display = pios.display.display;
     // The HD modes (720p, 1080i: 1280 columns and more) are 16:9 whatever the setting; at 480 lines
     // it is EEPROM 94h bit 16, the dashboard's Widescreen.
-    const bool widescreen = display.pixelometry.cols.visible >= 1280 ||
+    // A patch that makes the game draw 16:9 does so whatever the EEPROM says.
+    const bool widescreen = display.pixelometry.cols.visible >= 1280 || patch_widescreen.load(std::memory_order_relaxed) ||
         (smbus.eeprom.loaded && (smbus.eeprom.bytes[0x96] & 1) && disc_widescreen.load(std::memory_order_relaxed));
     const u32 width = widescreen ? 16 : 4;
     if (display.geometry.physical_aspect_ratio.width == width) return;
@@ -590,6 +603,7 @@ u32 core::finish_frame() {
     apply_sse_exact_request();
     apply_cpu_cycles_request();
     apply_gpu_timing_change();
+    take_display_sync();
     apply_network_request();
     apply_title_fixes();
     gpu.present_interval = title_loaded() ? static_cast<u32>(std::max(0, frame_limit.load(std::memory_order_relaxed))) : 0;
@@ -612,7 +626,7 @@ u32 core::finish_frame() {
             dynamic.frames_caught_up++;
             // Never more owed than half a second's frames (the clock's suspension limit): the rest are let go.
             while (master_cycles >= frame_event_at + 30 * frame_cycles) {
-                frame_event_at += loop_steps.next();
+                frame_event_at += next_frame_step();
                 dynamic.frames_let_go++;
             }
         }
@@ -620,7 +634,7 @@ u32 core::finish_frame() {
         frame_ended = false;
         run_cycles(frame_event_at - std::min(frame_event_at, master_cycles) + 30 * frame_cycles);
         frame_end_armed = false;
-        if (!frame_ended && !stopped.valid) frame_event_at += loop_steps.next();
+        if (!frame_ended && !stopped.valid) frame_event_at += next_frame_step();
         if (!stopped.valid) ++frames;
         diagnostics.start_eip_census();
         if (!skip_frame_output && frontend_shows_renderer_display.load(std::memory_order_relaxed)) {
@@ -636,13 +650,16 @@ u32 core::finish_frame() {
     if (frame_event_at <= master_cycles) frame_event_at = master_cycles + frame_cycles;
     run_cycles(frame_event_at - master_cycles);
     dsp_join();
-    frame_event_at += loop_steps.next();
+    frame_event_at += next_frame_step();
     if (!stopped.valid) ++frames;
     diagnostics.start_eip_census();
     if (!skip_frame_output) {
         const jsm::stall::scope timed("scan out");
         scan_out();
         display.active_draw_buffer ^= 1;
+    } else if (frontend_shows_renderer_display.load(std::memory_order_relaxed) && gpu.renderer_displays()) {
+        const jsm::stall::scope timed("display seal");
+        gpu.seal_display(scanned_geometry());
     }
     end_frame();
     return display.active_draw_buffer;

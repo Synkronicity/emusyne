@@ -92,7 +92,7 @@ int host_reserve(void *, void *request) noexcept {
 }
 
 bool board_diagnostics() { return console_diagnostics; }
-[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { whp_resume_fault_context(context); }
+[[noreturn, gnu::always_inline]] inline void resume_fault(const fault_context *context) { resume_fault_context(context); }
 // Stops the VM: the run loop reports a fault no one claimed.
 [[noreturn]] inline void fault_fatal(fault_context &) {
     asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
@@ -107,8 +107,6 @@ inline void note_nm_own(uint64_t) {}
 #include "x86_board.inc"
 
 namespace {
-uint64_t ram_write_log_entries{};
-
 void report_xbox_timing() {
     const auto t = get_resident_timer_stats();
     if (console_diagnostics)
@@ -164,12 +162,12 @@ struct cpu_continuation {
     if (saved.error == fault_context::device_not_available) {
         if (!x86_guest_ts || !code_memory::contains(saved.pc, 4)) {
             saved.resume_ts(false);
-            whp_resume_fault_context(&saved);
+            resume_fault_context(&saved);
         }
         (void)s->handler(s->opaque, 0, saved);
         saved.flags |= 0x100;
         saved.resume_ts(false);
-        whp_resume_fault_context(&saved);
+        resume_fault_context(&saved);
     }
     if (saved.error == fault_context::fpu_guard) {
         saved.error = fault_context::device_not_available;
@@ -184,16 +182,16 @@ struct cpu_continuation {
     if (saved.error == fault_context::debug_trap && (saved.flags & 0x100)) {
         saved.flags &= ~uint64_t{0x100};
         saved.resume_ts(true);
-        whp_resume_fault_context(&saved);
+        resume_fault_context(&saved);
     }
     const bool handled = s->handler(s->opaque, saved.address, saved);
     if (!handled && saved.error < 0x10000 && !(saved.error & 1) && fill_memory(saved.address))
-        whp_resume_fault_context(&saved);
+        resume_fault_context(&saved);
     if (!handled) {
         asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
         __builtin_unreachable();
     }
-    whp_resume_fault_context(&saved);
+    resume_fault_context(&saved);
 }
 
 bool cpu_fault(void *opaque, fault_context &context) {
@@ -240,15 +238,9 @@ bool register_xbox_media(XBOX::core &) {
     if (!ram_backing || ram_write_log_attached) return true;
     const char *setting = test_env("EMUSYNE_RAM_WRITE_LOG");
     if (setting && std::atoi(setting) == 0) return true;
-    ram_write_log_entries = 0;
     jsm::g_ram_write_log.attach(static_cast<const uint8_t *>(ram_backing), ram_backing_bytes,
         {nullptr,
-         [](void *, uint64_t *bits, size_t pages, bool *all) {
-             const uint64_t entries = entry_count();
-             *all = entries != ram_write_log_entries;
-             ram_write_log_entries = entries;
-             return X86::host_mmu::write_log_fetch(bits, pages);
-         },
+         [](void *, uint64_t *bits, size_t pages, bool *) { return X86::host_mmu::write_log_fetch(bits, pages); },
          [](void *, const uint64_t *bits, size_t pages) { return X86::host_mmu::write_log_reprotect(bits, pages); }});
     ram_write_log_attached = true;
     if (console_diagnostics) std::fprintf(stderr, "[whp] RAM write log on: %zu MB\n", ram_backing_bytes >> 20);

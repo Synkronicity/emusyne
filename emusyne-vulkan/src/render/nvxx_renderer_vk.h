@@ -474,7 +474,10 @@ private:
     std::vector<VkDescriptorPool> pixel_pools{};
     NVxx::target_blend target_blend_for(const NVxx::graphics::draw_capture_t &draw, u32 stage,
                                         const fragment_words &fragment, u32 &kind);
-    static constexpr u32 target_kind_limit = 1024;
+    // Kinds of draw reading their own target (target_blend_for), each a bit the GPU sets when one reads away from its
+    // pixel. Past the limit a kind would be drawn as no target read at all, changing pictures with a session's
+    // length: room for far more kinds than a game makes (Riddick, a hundred in its first minutes).
+    static constexpr u32 target_kind_limit = 65536;
     host_buffer far_reads{};
     std::unordered_map<u64, u32> target_kinds{};
     std::vector<bool> far_kinds{};
@@ -545,16 +548,22 @@ private:
         std::array<VkSampler, 4> samplers{};
         bool operator==(const texture_binding &) const = default;
     };
+    // The handles' own bits, mixed: libc++'s std::hash of a pointer runs CityHash over its bytes, 16 of them a draw.
     struct texture_binding_hash {
         size_t operator()(const texture_binding &b) const {
-            size_t h = 0;
-            for (VkImageView view : b.views) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
-            for (VkImageView view : b.volumes) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
-            for (VkImageView view : b.signed_views) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
-            for (VkSampler sampler : b.samplers) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkSampler>{}(sampler);
-            return h;
+            u64 h = 0;
+            const auto mix = [&h](const void *handle) { h = (h ^ reinterpret_cast<uintptr_t>(handle)) * 0x9e3779b97f4a7c15ull; };
+            for (VkImageView view : b.views) mix(view);
+            for (VkImageView view : b.volumes) mix(view);
+            for (VkImageView view : b.signed_views) mix(view);
+            for (VkSampler sampler : b.samplers) mix(sampler);
+            return static_cast<size_t>(h ^ (h >> 32));
         }
     };
+    // The last binding make_descriptor answered, and its set: consecutive draws with the same textures (a batch's
+    // descriptor sets go at its start, the last one with them).
+    texture_binding last_binding{};
+    VkDescriptorSet last_binding_set{};
     std::unordered_map<texture_binding, VkDescriptorSet, texture_binding_hash> descriptor_sets{};
     VkPipelineLayout pipeline_layout{};
     std::unordered_map<u64, VkPipeline> pipelines{};
@@ -803,6 +812,7 @@ private:
         bool over_zeta{}; // a depth_target has its offset and pitch
         bool smaller_alias{}; // a larger target lays out its offset, pitch and format alike (layout_aliases)
         bool format_alias{}; // a linear target of another format has its offset and pitch
+        bool row_inner{}; // it starts inside a larger linear target's rows, of its pitch and format (row_holder)
         bool pixel_read{};
         VkImage resolve{};
         void *resolve_allocation{};
@@ -858,11 +868,22 @@ private:
         }
     };
     gpu_surface *get_surface(const NVxx::graphics::surface_t &state);
+    // The last surface get_surface found for a key and the state's size: each command asks for its target twice,
+    // nearly always the one before's. Forgotten whenever surfaces or surface_extents change.
+    surface_key last_surface_key{};
+    u32 last_surface_width{}, last_surface_height{};
+    gpu_surface *last_surface{};
     gpu_surface *latest_alias(gpu_surface *surface);
     void take_alias_colour(VkCommandBuffer command, gpu_surface *target);
     static bool layout_aliases(const gpu_surface &a, const gpu_surface &b);
     void note_alias_sizes(u32 offset);
     void give_larger_aliases(VkCommandBuffer command, gpu_surface &drawn);
+    gpu_surface *row_holder(const gpu_surface &inner, u32 &x, u32 &y);
+    void note_row_aliases();
+    void copy_rows(VkCommandBuffer command, gpu_surface &from, u32 from_x, u32 from_y, gpu_surface &to, u32 to_x,
+                   u32 to_y, u32 width, u32 height);
+    void take_row_holder(VkCommandBuffer command, gpu_surface &inner);
+    void give_row_holder(VkCommandBuffer command, gpu_surface &inner);
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
     bool draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
                    const VkRect2D &to, u32 beta, u32 alpha);

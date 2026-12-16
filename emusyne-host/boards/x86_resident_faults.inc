@@ -27,12 +27,12 @@
         saved.resume_ts(false);
         resume_fault(&saved);
     }
-    // WHP's FPU guard page.
+    // The FPU guard page.
     if constexpr (fpu_guard_faults) {
         if (saved.error == fault_context::fpu_guard) {
             (void)X86::host_mmu::handle_resident_device_unavailable(saved.pc, saved.gpr.data(), xmm_low, &saved.flags,
                                                                     saved.fxsave.data());
-            std::fprintf(stderr, "[whp] FPU guard store at %llx: no guest FPU instruction claims it\n",
+            std::fprintf(stderr, X86_BOARD_TAG " FPU guard store at %llx: no guest FPU instruction claims it\n",
                          static_cast<unsigned long long>(saved.pc));
             std::fflush(stderr);
             fault_fatal(saved);
