@@ -99,6 +99,21 @@ struct core {
     void pfifo_pull();
     void pfifo_pull_otherwise();
     template<bool observed, bool paced> void pfifo_pull_with();
+#if EMUSYNE_TEST_ENV
+    // Test builds: what the burst verify mode (XBOX_TEST_BURST_VERIFY) has verified so far, by why each run ended
+    // (at the last word given, interrupt, context request, NOTIFY, 2D upload, a method the burst leaves, one with no
+    // owner yet, a handler declining) and by method; zeros when it is off.
+    struct burst_verify_counts {
+        u64 runs{}, words{}, unreplayed{};
+        std::array<u64, 8> stops{};
+        std::array<u64, 0x800> method_words{};
+    };
+    [[nodiscard]] burst_verify_counts burst_verify_counts_now() const;
+    // Test builds: where two cores' PGRAPH, owners of the methods a burst may take, or draw state serial differ
+    // (nullptr: nowhere).
+    static const char *state_difference(const core &a, const core &b, u64 &detail);
+    static bool burst_may_take(u32 method) { return burst_state_method(method); }
+#endif
     void observe_methods(void (*observed)(void *, u32 subchannel, u32 method, u32 parameter, bool implemented)) {
         port.method_observed = observed;
         pull_kind = (pull_kind & 2) | (observed != nullptr);

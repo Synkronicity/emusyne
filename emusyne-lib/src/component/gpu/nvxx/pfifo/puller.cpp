@@ -95,6 +95,93 @@ bool core::puller_method(u32 subchannel, u32 method, u32 parameter) {
 }
 
 #if EMUSYNE_TEST_ENV
+namespace {
+template<class T> bool same_vector(const std::vector<T> &a, const std::vector<T> &b) {
+    return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(T)));
+}
+template<class T> bool same_blocks(const graphics::shared_blocks<T> &a, const graphics::shared_blocks<T> &b) {
+    if (a.written != b.written) return false;
+    for (size_t i = 0; i < a.recent.size(); ++i) {
+        if (!a.recent[i] != !b.recent[i]) return false;
+        if (a.recent[i] && a.recent[i] != b.recent[i] && std::memcmp(a.recent[i].get(), b.recent[i].get(), sizeof(T)))
+            return false;
+    }
+    return true;
+}
+// graphics' bytes compared as bytes: all but its padding (bytes no constructor writes) and the members holding
+// pointers, which are compared by what they point at.
+struct graphics_bytes {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    size_t padding{};
+};
+const graphics_bytes &graphics_layout() {
+    static const graphics_bytes layout = [] {
+        graphics_bytes out;
+        alignas(graphics) static unsigned char zeros[sizeof(graphics)], ones[sizeof(graphics)];
+        std::memset(zeros, 0, sizeof zeros);
+        std::memset(ones, 0xff, sizeof ones);
+        auto *a = new (zeros) graphics;
+        auto *b = new (ones) graphics;
+        std::vector<bool> compared(sizeof(graphics));
+        for (size_t i = 0; i < compared.size(); ++i) compared[i] = zeros[i] == ones[i];
+        out.padding = static_cast<size_t>(std::count(compared.begin(), compared.end(), false));
+        const auto deep = [&](const auto &member) {
+            const size_t at = static_cast<size_t>(reinterpret_cast<const unsigned char *>(&member) - zeros);
+            std::fill_n(compared.begin() + static_cast<std::ptrdiff_t>(at), sizeof member, false);
+        };
+        // One added to graphics and missing here shows as a difference in its pointers.
+        deep(a->cc_kept);
+        deep(a->inline_array);
+        deep(a->inline_elements);
+        deep(a->imm_vertices);
+        deep(a->program_blocks);
+        deep(a->constant_blocks);
+        deep(a->fixed_blocks);
+        a->~graphics();
+        b->~graphics();
+        for (size_t i = 0; i < compared.size();) {
+            if (!compared[i]) { ++i; continue; }
+            size_t end = i;
+            while (end < compared.size() && compared[end]) ++end;
+            out.ranges.emplace_back(i, end);
+            i = end;
+        }
+        return out;
+    }();
+    return layout;
+}
+// Where two states differ (nullptr: nowhere), with an offset, size or method in detail; the owners of the methods
+// owner_compared names (nullptr: all).
+const char *state_difference(const graphics &a, const graphics &b, const std::array<u8, 0x800> &owners_a,
+                             const std::array<u8, 0x800> &owners_b, u64 serial_a, u64 serial_b, u64 &detail,
+                             bool (*owner_compared)(u32 method) = nullptr) {
+    const auto *x = reinterpret_cast<const unsigned char *>(&a), *y = reinterpret_cast<const unsigned char *>(&b);
+    for (const auto &[begin, end] : graphics_layout().ranges)
+        if (std::memcmp(x + begin, y + begin, end - begin))
+            for (size_t i = begin; i < end; ++i)
+                if (x[i] != y[i]) return detail = i, "PGRAPH byte at offset";
+    if (!same_vector(a.cc_kept, b.cc_kept)) return detail = a.cc_kept.size(), "PGRAPH cc_kept";
+    if (!same_vector(a.inline_array, b.inline_array)) return detail = a.inline_array.size(), "PGRAPH inline_array";
+    if (!same_vector(a.inline_elements, b.inline_elements)) return detail = a.inline_elements.size(), "PGRAPH inline_elements";
+    if (!same_vector(a.imm_vertices, b.imm_vertices)) return detail = a.imm_vertices.size(), "PGRAPH imm_vertices";
+    if (!same_blocks(a.program_blocks, b.program_blocks)) return detail = 0, "PGRAPH program_blocks";
+    if (!same_blocks(a.constant_blocks, b.constant_blocks)) return detail = 0, "PGRAPH constant_blocks";
+    if (!same_blocks(a.fixed_blocks, b.fixed_blocks)) return detail = 0, "PGRAPH fixed_blocks";
+    for (size_t i = 0; i < owners_a.size(); ++i)
+        if (owners_a[i] != owners_b[i] && (!owner_compared || owner_compared(static_cast<u32>(i * 4))))
+            return detail = i * 4, "method owner of method";
+    if (serial_a != serial_b) return detail = serial_a - serial_b, "draw state serial, first minus second";
+    return nullptr;
+}
+} // namespace
+
+// Between two cores the owners of the methods a burst may take: the one-word path's draw methods (BEGIN_END, the
+// index lists) skip pgraph_apply and leave theirs unset.
+const char *core::state_difference(const core &a, const core &b, u64 &detail) {
+    return NVxx::state_difference(a.pgraph, b.pgraph, a.method_owner, b.method_owner, a.draw_state_serial,
+                                  b.draw_state_serial, detail, &burst_state_method);
+}
+
 // XBOX_TEST_BURST_VERIFY (test builds): a run of state words puller_burst_state took, taken again from the same
 // state through the one-word path. PGRAPH is compared byte for byte: its containers and shared blocks by what they
 // hold, the rest by its bytes, padding (bytes no constructor writes) left out.
@@ -111,42 +198,10 @@ struct core::burst_verify_state {
                                                  "handler declined"};
     std::array<u64, std::size(stop_names)> stops{};
     u64 may_hold{};
-    std::vector<std::pair<size_t, size_t>> ranges; // byte ranges of graphics compared as bytes
-    size_t padding{};
     const std::array<u8, 0x800> &owners; // the core's method_owner
     burst_verify_state(u32 every_nth, const std::array<u8, 0x800> &method_owner) : every(every_nth), owners(method_owner) {
-        alignas(graphics) static unsigned char zeros[sizeof(graphics)], ones[sizeof(graphics)];
-        std::memset(zeros, 0, sizeof zeros);
-        std::memset(ones, 0xff, sizeof ones);
-        auto *a = new (zeros) graphics;
-        auto *b = new (ones) graphics;
-        std::vector<bool> compared(sizeof(graphics));
-        for (size_t i = 0; i < compared.size(); ++i) compared[i] = zeros[i] == ones[i];
-        padding = static_cast<size_t>(std::count(compared.begin(), compared.end(), false));
-        const auto deep = [&](const auto &member) {
-            const size_t at = static_cast<size_t>(reinterpret_cast<const unsigned char *>(&member) - zeros);
-            std::fill_n(compared.begin() + static_cast<std::ptrdiff_t>(at), sizeof member, false);
-        };
-        // The members holding pointers, compared by what they point at. One added to graphics and missing here
-        // shows as a difference in its pointers.
-        deep(a->cc_kept);
-        deep(a->inline_array);
-        deep(a->inline_elements);
-        deep(a->imm_vertices);
-        deep(a->program_blocks);
-        deep(a->constant_blocks);
-        deep(a->fixed_blocks);
-        a->~graphics();
-        b->~graphics();
-        for (size_t i = 0; i < compared.size();) {
-            if (!compared[i]) { ++i; continue; }
-            size_t end = i;
-            while (end < compared.size() && compared[end]) ++end;
-            ranges.emplace_back(i, end);
-            i = end;
-        }
         std::fprintf(stderr, "[burst-verify] every %u runs of state words; PGRAPH %zu bytes, %zu of them padding\n",
-                     every, sizeof(graphics), padding);
+                     every, sizeof(graphics), graphics_layout().padding);
     }
     void summary() const {
         std::fprintf(stderr, "[burst-verify] %llu runs (%llu words) verified, no difference; %llu runs (%llu words) not "
@@ -306,20 +361,6 @@ u32 core::puller_burst_state(u32 subchannel, u32 object_class, u32 method, const
 }
 
 #if EMUSYNE_TEST_ENV
-namespace {
-template<class T> bool same_vector(const std::vector<T> &a, const std::vector<T> &b) {
-    return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(T)));
-}
-template<class T> bool same_blocks(const graphics::shared_blocks<T> &a, const graphics::shared_blocks<T> &b) {
-    if (a.written != b.written) return false;
-    for (size_t i = 0; i < a.recent.size(); ++i) {
-        if (!a.recent[i] != !b.recent[i]) return false;
-        if (a.recent[i] && a.recent[i] != b.recent[i] && std::memcmp(a.recent[i].get(), b.recent[i].get(), sizeof(T)))
-            return false;
-    }
-    return true;
-}
-} // namespace
 
 u32 core::puller_burst_state_verified(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count) {
     auto &v = *burst_verify;
@@ -382,22 +423,10 @@ u32 core::puller_burst_state_verified(u32 subchannel, u32 object_class, u32 meth
                               host.pending_generation != generation))
             fail("the burst went on past a word that stops the pull", at(i));
     }
-    const auto *live = reinterpret_cast<const unsigned char *>(&pgraph);
-    const auto *burst = reinterpret_cast<const unsigned char *>(&v.burst);
-    for (const auto &[begin, end] : v.ranges)
-        if (std::memcmp(live + begin, burst + begin, end - begin))
-            for (size_t i = begin; i < end; ++i)
-                if (live[i] != burst[i]) fail("PGRAPH byte at offset", i);
-    if (!same_vector(pgraph.cc_kept, v.burst.cc_kept)) fail("PGRAPH cc_kept", pgraph.cc_kept.size());
-    if (!same_vector(pgraph.inline_array, v.burst.inline_array)) fail("PGRAPH inline_array", pgraph.inline_array.size());
-    if (!same_vector(pgraph.inline_elements, v.burst.inline_elements)) fail("PGRAPH inline_elements", pgraph.inline_elements.size());
-    if (!same_vector(pgraph.imm_vertices, v.burst.imm_vertices)) fail("PGRAPH imm_vertices", pgraph.imm_vertices.size());
-    if (!same_blocks(pgraph.program_blocks, v.burst.program_blocks)) fail("PGRAPH program_blocks", 0);
-    if (!same_blocks(pgraph.constant_blocks, v.burst.constant_blocks)) fail("PGRAPH constant_blocks", 0);
-    if (!same_blocks(pgraph.fixed_blocks, v.burst.fixed_blocks)) fail("PGRAPH fixed_blocks", 0);
-    for (size_t i = 0; i < method_owner.size(); ++i)
-        if (method_owner[i] != v.owner_burst[i]) fail("method owner of method", i * 4);
-    if (draw_state_serial != v.serial_burst) fail("draw state serial, one-word path minus burst", draw_state_serial - v.serial_burst);
+    u64 detail = 0;
+    if (const char *what = NVxx::state_difference(pgraph, v.burst, method_owner, v.owner_burst, draw_state_serial,
+                                                  v.serial_burst, detail))
+        fail(what, detail);
     // The caller adds the burst's words to the evidence.
     pgraph.evidence.methods -= taken;
     ++v.passages;
@@ -406,6 +435,17 @@ u32 core::puller_burst_state_verified(u32 subchannel, u32 object_class, u32 meth
     return taken;
 }
 
+core::burst_verify_counts core::burst_verify_counts_now() const {
+    burst_verify_counts counts;
+    if (!burst_verify) return counts;
+    const auto &v = *burst_verify;
+    counts.runs = v.passages;
+    counts.words = v.words;
+    counts.unreplayed = v.unreplayed;
+    std::copy(v.stops.begin(), v.stops.end(), counts.stops.begin());
+    counts.method_words = v.method_words;
+    return counts;
+}
 #endif
 
 thread_local bool core::on_pull_job{};
