@@ -3665,6 +3665,12 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                     if (target->sixths != scale_one) {
                         push.flags |= 32u;
+                        // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
+                        if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
+                            command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
+                            push.flags |= command.records << 18;
+                            push.line_width = static_cast<f32>(draw.vertex_base); // which only lines have
+                        }
                         // From the clip itself, not the scissor rounded to whole pixels at 5/3.
                         const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
                         const bool clipped = clip.clip_w && clip.clip_h;

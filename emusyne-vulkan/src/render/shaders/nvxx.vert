@@ -49,6 +49,7 @@ layout(push_constant) uniform Push {
     float eye_shift, convergence;
 #endif
     layout(offset = 60) float depth_rcp; // 1 / depth_scale, rounded once
+    layout(offset = 96) float edge_half; // above 1x, half the image's pixels in one of the card's
 #ifdef NVXX_CYLINDER_WRAP
     // The draw's cylinder-wrapped coordinates, 4 bits a stage (s, t, r, q), and its first index.
     layout(offset = 72) uint wrap;
@@ -61,6 +62,33 @@ layout(set=1,binding=7) readonly buffer LineSegments { uvec2 segments[]; };
 #ifdef NVXX_CYLINDER_WRAP
 layout(set=1,binding=12) readonly buffer Indices { uint indices[]; };
 #endif
+
+// A pass that draws one picture from another (a glow's, a scene's copy) above 1x. Every target has as many times the
+// pixels, so the pass is the one the title would draw at that size: its half pixel and the steps between its reads are the
+// image's own pixels and texels, not the card's. A shrink's reads, each a blend of 2x2 a texel from the next, tile 4x4 and
+// leave no gaps; and the picture does not move by half of the card's pixel with each pass.
+// (at: the vertex; xy: its place, moved to the edge or not; from: the place its coordinates go with. line_width has the
+// draw's first vertex.) Coordinates that do not run across the target from its corner, give or take a fifth of it (two or
+// three texels of the smallest pictures), are the title's, at the place the vertex has now.
+vec4 pass_coordinates(uint at, vec2 xy, vec2 from, uint stage) {
+    const uint first = uint(pc.line_width) * 9u, records = (pc.flags >> 18) & 7u;
+    const vec4 here = transformed[at + 4u + stage];
+    const vec2 p0 = transformed[first].xy, e1 = transformed[first + 9u].xy - p0;
+    const vec2 t0 = transformed[first + 4u + stage].xy, d1 = transformed[first + 9u + 4u + stage].xy - t0;
+    const float finer = 2.0 * pc.edge_half;
+    for (uint k = 2u; k < records; ++k) {
+        const vec2 e2 = transformed[first + k * 9u].xy - p0, d2 = transformed[first + k * 9u + 4u + stage].xy - t0;
+        const float area = e1.x * e2.y - e1.y * e2.x;
+        if (abs(area) < 1.0) continue;
+        const vec2 gx = (d1 * e2.y - d2 * e1.y) / area, gy = (d2 * e1.x - d1 * e2.x) / area;
+        const vec2 offset = here.xy + gx * (0.5 - from.x) + gy * (0.5 - from.y); // at the first pixel's centre
+        const vec2 across = abs(gx) * pc.surface_size.x + abs(gy) * pc.surface_size.y;
+        if (any(greaterThan(abs(offset), 0.2 * across)))
+            return vec4(here.xy + gx * (xy.x - from.x) + gy * (xy.y - from.y), here.zw);
+        return vec4(gx * (xy.x - 0.5 / finer) + gy * (xy.y - 0.5 / finer) + offset / finer, here.zw);
+    }
+    return here;
+}
 
 void main() {
     v_snap = vec2(0.0);
@@ -185,10 +213,17 @@ void main() {
     v_diffuse = transformed[at + 1u] * q;
     v_specular = transformed[at + 2u] * q;
     v_fog = transformed[at + 3u] * q;
-    v_tex0 = transformed[at + 4u] * q;
-    v_tex1 = transformed[at + 5u] * q;
-    v_tex2 = transformed[at + 6u] * q;
-    v_tex3 = transformed[at + 7u] * q;
+    if ((pc.flags & 0x1c0000u) != 0u && p.w == 1.0) {
+        v_tex0 = pass_coordinates(at, xy, xy - v_snap, 0u);
+        v_tex1 = pass_coordinates(at, xy, xy - v_snap, 1u);
+        v_tex2 = pass_coordinates(at, xy, xy - v_snap, 2u);
+        v_tex3 = pass_coordinates(at, xy, xy - v_snap, 3u);
+    } else {
+        v_tex0 = transformed[at + 4u] * q;
+        v_tex1 = transformed[at + 5u] * q;
+        v_tex2 = transformed[at + 6u] * q;
+        v_tex3 = transformed[at + 7u] * q;
+    }
 #ifdef NVXX_CYLINDER_WRAP
     {
         // SET_TEXTURE_ADDRESS's cylinder wrap: each wrapped coordinate within a half of the triangle's first corner's,

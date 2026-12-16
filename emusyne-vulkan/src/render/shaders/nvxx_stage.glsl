@@ -151,7 +151,20 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             uv=mix(uv,c,vec2(own));
         }
     }
-    if(nearest_stage(ti))uv=STAGE(nearest_uv)(PASS_AND linear?uv:uv*size,size,finer_stage(ti));
+    if(nearest_stage(ti)){
+        vec2 texel=linear?uv:uv*size;
+        if(finer_stage(ti)&&(pc.flags&0x1c0020u)==32u){
+            // A picture read texel for pixel moves by the whole texels the card moves it by, which its pixels' centres say:
+            // half a texel or a hair under an edge is none of them, or one. Read at any other size it has no such step.
+            float samples=2.0*pc.edge_half;
+            vec2 gx=dFdx(texel)*samples,gy=dFdy(texel)*samples;
+            if(all(lessThan(abs(vec4(gx.x-1.0,gy.y-1.0,gx.y,gy.x)),vec4(1.0/1024.0)))){
+                vec2 centre=texel-(fract(gl_FragCoord.xy/samples)-0.5);
+                texel+=floor(centre+1.0/1024.0)+0.5-centre;
+            }
+        }
+        uv=STAGE(nearest_uv)(PASS_AND texel,size,finer_stage(ti));
+    }
     else if(linear)uv/=size;
     STAGE_CONST uint in_stage=s<2u?0u:((stage_inputs()>>(16u+(s-2u)*4u))&15u);
     vec4 in_texel=vec4(0);
