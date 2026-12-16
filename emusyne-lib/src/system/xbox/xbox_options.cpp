@@ -3,9 +3,30 @@
 #include "helpers/work_pool.h"
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <tuple>
 #include <string>
 
 namespace XBOX {
+namespace {
+// The dashboard's console settings an option sets, and the value that leaves each as the dashboard set it.
+constexpr struct { const char *key; i32 console_settings::*field; i32 last, dashboards; } console_keys[] = {
+    {"xbox_video_mode", &console_settings::video_mode, 4, 0},
+    {"xbox_hd_modes", &console_settings::hd_modes, 4, 0},
+    {"xbox_audio_mode", &console_settings::audio_mode, 3, 0},
+    {"xbox_digital_audio", &console_settings::digital_audio, 3, 0},
+    {"xbox_time_zone", &console_settings::time_zone, 1, 0},
+    {"xbox_region", &console_settings::region, 4, 0},
+    {"xbox_pal60", &console_settings::pal60, 2, 2},
+    {"xbox_language", &console_settings::language, 9, 0}};
+static_assert(std::size(console_keys) == std::tuple_size_v<decltype(core::launch_only_settings)>);
+}
+
+void core::option_for_launch(const char *key, i32 value) {
+    for (size_t i = 0; i < std::size(console_keys); ++i)
+        if (!std::strcmp(key, console_keys[i].key) && value >= 0 && value <= console_keys[i].last) launch_only_settings[i] = value;
+}
+
 void core::option_changed(const char *key, i32 value) {
     if (std::string replacement(key); core_option_replace_deprecated(replacement, value, true, "a core option")) {
         option_changed(replacement.c_str(), value);
@@ -45,19 +66,12 @@ void core::option_changed(const char *key, i32 value) {
             cpu.configure_execution(execution);
         }
     }
-    static constexpr struct { const char *key; i32 console_settings::*field; i32 last; } settings[] = {
-        {"xbox_video_mode", &console_settings::video_mode, 4},
-        {"xbox_hd_modes", &console_settings::hd_modes, 4},
-        {"xbox_audio_mode", &console_settings::audio_mode, 3},
-        {"xbox_digital_audio", &console_settings::digital_audio, 3},
-        {"xbox_time_zone", &console_settings::time_zone, 1},
-        {"xbox_region", &console_settings::region, 4},
-        {"xbox_pal60", &console_settings::pal60, 2},
-        {"xbox_language", &console_settings::language, 9}};
     bool console_setting = false;
-    for (const auto &setting : settings)
-        if (!std::strcmp(key, setting.key) && value >= 0 && value <= setting.last) {
-            console_options.*setting.field = value;
+    for (size_t i = 0; i < std::size(console_keys); ++i)
+        if (!std::strcmp(key, console_keys[i].key) && value >= 0 && value <= console_keys[i].last) {
+            // Changed again during the launch: the user's own choice, kept like any other.
+            if (launch_only_settings[i] >= 0 && launch_only_settings[i] != value) launch_only_settings[i] = -1;
+            console_options.*console_keys[i].field = value;
             console_setting = true;
         }
     if (!std::strcmp(key, "xbox_av_pack") && value >= 0 && value <= 2) {
@@ -87,8 +101,28 @@ void core::apply_console_options() {
         const u32 allowed = disc_regions.load(std::memory_order_relaxed);
         settings.region = allowed & 1 ? 1 : allowed & 2 ? 2 : allowed & 4                               ? 3 : 0;
     }
-    if (!smbus.eeprom.loaded || !apply_console_settings(smbus.eeprom.bytes, settings, host_zone_known ? &host_zone : nullptr))
-        return;
+    if (!smbus.eeprom.loaded) return;
+    const host_time_zone *zone = host_zone_known ? &host_zone : nullptr;
+    // The settings given for this launch alone are applied over the EEPROM as it is without them: last time's
+    // launch-only bytes the guest has not written since go back first, then the kept settings, then the launch's.
+    auto &bytes = smbus.eeprom.bytes;
+    std::array<u8, 256> kept = bytes;
+    for (size_t at = 0; at < kept.size(); ++at)
+        if (eeprom_launch_byte[at] && !smbus.eeprom.written[at] && kept[at] == eeprom_launched[at]) kept[at] = eeprom_kept[at];
+    console_settings kept_settings = settings;
+    for (size_t i = 0; i < std::size(console_keys); ++i)
+        if (launch_only_settings[i] >= 0) kept_settings.*console_keys[i].field = console_keys[i].dashboards;
+    apply_console_settings(kept, kept_settings, zone);
+    std::array<u8, 256> live = kept;
+    apply_console_settings(live, settings, zone);
+    // The protected section (00h-2Fh) is sealed as a whole: its launch bytes go back together or not at all.
+    const bool sealed_changed = !std::equal(kept.begin(), kept.begin() + 0x30, live.begin());
+    for (size_t at = 0; at < live.size(); ++at) eeprom_launch_byte[at] = live[at] != kept[at] || (at < 0x30 && sealed_changed);
+    eeprom_kept = kept;
+    eeprom_launched = live;
+    smbus.eeprom.written.fill(false);
+    if (live == bytes) return;
+    bytes = live;
     smbus.eeprom.dirty = true;
     publish_eeprom();
 }

@@ -547,6 +547,7 @@ struct core final : jsm_system {
     i32 (*host_call)(i32 (*fn)(void *context), void *context){};
     std::atomic<u32> timing_generation{};
     void option_changed(const char *key, i32 value) override;
+    void option_for_launch(const char *key, i32 value) override;
     // HLE timing: the game's time is the host's, so there is no fast forward.
     std::atomic<bool> real_time_clock{};
     [[nodiscard]] bool can_fast_forward() const override { return !real_time_clock.load(std::memory_order_relaxed); }
@@ -558,6 +559,12 @@ struct core final : jsm_system {
     // The dashboard's console settings, written into the EEPROM, where the kernel reads it; the
     // SMC's AV pack code, 6 composite, 4 S-Video, 1 component HDTV.
     console_settings console_options;
+    // Console settings given for this launch alone (option_for_launch), by console_settings field (console_keys), with
+    // the value given; -1 none. The bytes of the EEPROM only they changed, as they were without them and as they are
+    // with them: the .nvram keeps the former where the guest has not written since (publish_eeprom).
+    std::array<i32, 8> launch_only_settings{-1, -1, -1, -1, -1, -1, -1, -1};
+    std::array<bool, 256> eeprom_launch_byte{};
+    std::array<u8, 256> eeprom_kept{}, eeprom_launched{};
     host_time_zone host_zone;
     bool host_zone_known{};
     u8 av_pack{6};

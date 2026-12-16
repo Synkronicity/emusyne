@@ -83,8 +83,31 @@ void core::release_machine_nvram() {
 
 void core::publish_eeprom() {
     if (!smbus.eeprom.dirty) return;
-    if (nvram_record && machine_nvram::stored(nvram_record) >= nvram_cmos)
-        std::memcpy(machine_nvram::bytes(nvram_record) + nvram_eeprom, smbus.eeprom.bytes.data(), smbus.eeprom.bytes.size());
+    if (nvram_record && machine_nvram::stored(nvram_record) >= nvram_cmos) {
+        // What the console settings given for this launch alone changed, and the guest has not written since, is kept
+        // as it was: the protected section (00h-2Fh) as a whole, and a checksum recomputed only where the guest's own
+        // writes meet the bytes put back.
+        std::array<u8, 256> keep = smbus.eeprom.bytes;
+        const auto &written = smbus.eeprom.written;
+        bool sealed_written = false;
+        for (size_t at = 0; at < 0x30; ++at) sealed_written |= eeprom_launch_byte[at] && written[at];
+        bool back_low = false, back_high = false, written_low = false, written_high = false;
+        for (size_t at = 0; at < keep.size(); ++at) {
+            if (at >= 0x34 && at < 0x60) written_low |= written[at];
+            if (at >= 0x64 && at < 0xc0) written_high |= written[at];
+            if (!eeprom_launch_byte[at] || written[at] || keep[at] != eeprom_launched[at] || (at < 0x30 && sealed_written)) continue;
+            keep[at] = eeprom_kept[at];
+            back_low |= at >= 0x34 && at < 0x60;
+            back_high |= at >= 0x64 && at < 0xc0;
+        }
+        const auto reseal = [&](size_t at, size_t from, size_t to) {
+            const u32 sum = eeprom_section_checksum(&keep[from], to - from);
+            for (u32 n = 0; n < 4; ++n) keep[at + n] = static_cast<u8>(sum >> (8 * n));
+        };
+        if (back_low && written_low) reseal(0x30, 0x34, 0x60);
+        if (back_high && written_high) reseal(0x60, 0x64, 0xc0);
+        std::memcpy(machine_nvram::bytes(nvram_record) + nvram_eeprom, keep.data(), keep.size());
+    }
     smbus.eeprom.dirty = false;
 }
 }

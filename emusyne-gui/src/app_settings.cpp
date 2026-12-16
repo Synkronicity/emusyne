@@ -1632,6 +1632,12 @@ void AppSettings::set_launch_value(const std::string &section, const std::string
     m_launch_values[id] = std::move(value);
 }
 
+bool AppSettings::is_launch_value(const std::string &section, const std::string &key) const
+{
+    const auto id = std::make_pair(section, key);
+    return m_launch_values.count(id) && m_transient_shadow.count(id);
+}
+
 void AppSettings::drop_launch_values()
 {
     for (const auto &[id, value] : m_launch_values) {

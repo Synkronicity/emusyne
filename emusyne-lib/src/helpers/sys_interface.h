@@ -196,6 +196,10 @@ public:
 
     std::vector<jsm_core_option> options{};
     virtual void option_changed(const char *key, i32 value) {}
+    // A value given for this launch alone (a command line's --option), told before option_changed applies it: what the
+    // machine keeps for later launches (the Xbox's EEPROM in its disk's .nvram) leaves it out, unless the option is
+    // changed again during the launch.
+    virtual void option_for_launch(const char *key, i32 value) {}
 
     // Called before describe_io() to configure expansion slots.
     // card_name is a stable string token (e.g. "disk2", "empty").

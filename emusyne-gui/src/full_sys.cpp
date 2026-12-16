@@ -2537,6 +2537,8 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
                     last_xbox_dsp_opt = settings.get_core_option(core_key, opt.key, -2);
                     core_value = xbox_dsp_mode(settings, core_key);
                 }
+                // A command line's --option is this launch's alone: the machine keeps nothing of it for later launches.
+                if (settings.is_launch_value(std::string("core_opts.") + core_key, opt.key)) sys->option_for_launch(opt.key, core_value);
                 sys->option_changed(opt.key, core_value);
             }
         }

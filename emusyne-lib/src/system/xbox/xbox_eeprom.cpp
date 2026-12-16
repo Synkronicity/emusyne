@@ -232,4 +232,5 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
     put32(&eeprom[0x60], eeprom_checksum(&eeprom[0x64], 0xc0 - 0x64));
     return true;
 }
+u32 eeprom_section_checksum(const u8 *data, size_t size) { return eeprom_checksum(data, size); }
 }
