@@ -173,6 +173,18 @@ void xma_decoder::stop(u32 word, u32 bits, bool clear, u8 *ram, u64 ram_size, u3
 
 void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
     now = at_time;
+    service_those(running, false, ram, ram_size, context_array);
+}
+
+void xma_decoder::serve_kicked(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
+    now = at_time;
+    std::array<u32, 10> which{};
+    which[word] = running[word] & bits;
+    if (which[word]) service_those(which, true, ram, ram_size, context_array);
+}
+
+// `alone`: on this thread, none of the machine's workers asked (the caller holds the machine's lock).
+void xma_decoder::service_those(const std::array<u32, 10> &which, bool alone, u8 *ram, u64 ram_size, u32 context_array) {
     // The running contexts in order, their words read.
     struct job {
         u32 index;
@@ -180,8 +192,8 @@ void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time)
         u32 w[16], before[16];
     };
     std::vector<job> jobs;
-    for (u32 word = 0; word < running.size(); ++word) {
-        for (u32 bits = running[word]; bits; bits &= bits - 1) {
+    for (u32 word = 0; word < which.size(); ++word) {
+        for (u32 bits = which[word]; bits; bits &= bits - 1) {
             const u32 index = word * 32 + static_cast<u32>(__builtin_ctz(bits));
             const u64 at = u64(context_array) + u64(index) * CONTEXT_BYTES;
             if (at + CONTEXT_BYTES > ram_size) {
@@ -200,7 +212,7 @@ void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time)
     // Each served on its own, reading RAM as it was before any of them (their writes held), on
     // the workers where several run: the same bytes in any order. Traced or dumping: in order.
     auto serve_one = [&](job &j) { serve(j.index, j.w, ram, ram_size); };
-    if (run_jobs && jobs.size() > 1 && !tracing() && !dump_dir) {
+    if (run_jobs && !alone && jobs.size() > 1 && !tracing() && !dump_dir) {
         std::vector<std::function<void()>> work;
         const size_t groups = std::min<size_t>(jobs.size(), 12);
         for (size_t g = 0; g < groups; ++g)

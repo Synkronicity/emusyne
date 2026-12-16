@@ -123,6 +123,15 @@ struct core {
     // The function whose enabled BAR is nearest at or below `address`: for naming an access no
     // device model claims yet.
     const function *nearest_bar(u32 address, u32 &bar, u32 &offset) const;
+    // The memory BARs set, the highest base first (of two at one, the first function's first), made at each configuration
+    // write: every device access looks its own up. None before the first such write: the functions gone through.
+    struct placed_bar {
+        u32 base{};
+        u8 function{}, bar{};
+    };
+    std::array<placed_bar, 84> placed{};
+    u32 placed_count{};
+    void place_bars();
     // The lowest memory BAR base above `base` (where nearest_bar stops choosing that one), or
     // 0xFFFFFFFF.
     u32 base_above(u32 base) const;

@@ -1143,8 +1143,12 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
                          static_cast<unsigned>(&by - threads.data()), pc, lr, writing ? static_cast<u32>(swap_lanes(value, 4)) : 0u);
     }
     if (writing && device == xma_bar && offset >= 0x140 && offset <= 0x164 && !(offset & 3)) {
-        // A kick: the contexts named run (xbox360_xma.h), served from the next millisecond.
-        xmad.kick((offset - 0x140) / 4, static_cast<u32>(swap_lanes(value, 4)));
+        // A kick: the contexts named run (xbox360_xma.h), served at once, then each millisecond. XBOX360_XMA_KICK=0: from
+        // the next millisecond, as before 2026-12-16.
+        static const bool at_once = !(test_env("XBOX360_XMA_KICK") && test_env("XBOX360_XMA_KICK")[0] == '0');
+        const u32 word = (offset - 0x140) / 4, bits = static_cast<u32>(swap_lanes(value, 4));
+        xmad.kick(word, bits);
+        if (u32 contexts; at_once && ram && xma.peek(0x0, contexts)) xmad.serve_kicked(word, bits, ram, RAM_SIZE, contexts, machine_cycles);
         ok = true;
     } else if (writing) {
         const u32 reg = static_cast<u32>(swap_lanes(value, 4));

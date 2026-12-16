@@ -20,8 +20,10 @@
 // where the first frame begins, past the header, 11-25; the packets of other streams to skip to
 // reach this stream's next, 0-7), then frames, which may run on into this stream's next packet.
 //
-// How the hardware times its work is not known: here every running context is served each
-// millisecond of machine time, between slices, so the CPU never sees one mid-decode. The decoder's
+// How the hardware times its work is not known: here a context is served as it is kicked, then with every other running one
+// each millisecond of machine time, between slices, so the CPU never sees one mid-decode. (The millisecond's alone, until
+// 2026-12-16: Rise of the Tomb Raider's render thread locks, looks at and kicks a stream until its samples are there, 36,000
+// times a second on its ridge, up to 40 ms at a time with the rest of the game waiting for it.) The decoder's
 // own state (each stream's overlap, a frame's samples not yet written) is kept here, not in the
 // context's work buffer as the hardware may.
 #include <array>
@@ -54,6 +56,9 @@ struct xma_decoder {
     // served apart, each reading RAM as it was before the service, on `run_jobs` where there are
     // several; their writes then land in context order, so the bytes never depend on threads.
     void service(u8 *ram, u64 ram_size, u32 context_array, u64 now = 0);
+    // Those a kick has just started (`bits` of `word`), served there and then, on the thread that kicked them: as many
+    // frames as their rings have room for, as at any service.
+    void serve_kicked(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 context_array, u64 now);
     // Hands jobs to the machine's workers and returns when all are done (core::run_shared);
     // unset, the contexts are served on the calling thread.
     std::function<void(std::vector<std::function<void()>> &&)> run_jobs;
@@ -114,6 +119,7 @@ struct xma_decoder {
     std::array<std::unique_ptr<context>, CONTEXTS> contexts;
 
 private:
+    void service_those(const std::array<u32, 10> &which, bool alone, u8 *ram, u64 ram_size, u32 context_array);
     // One context's work; its words read and written back by service.
     void serve(u32 index, u32 w[16], u8 *ram, u64 ram_size);
     bool next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_size);

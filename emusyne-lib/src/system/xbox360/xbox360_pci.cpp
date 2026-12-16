@@ -1,6 +1,7 @@
 #include <cstdio>
 
 #include "helpers/report_unmodelled.h"
+#include <algorithm>
 #include "xbox360_pci.h"
 
 namespace XBOX360::PCI {
@@ -169,7 +170,18 @@ bool core::config_write(u32 offset, u32 size, u32 value, char *why, size_t why_s
                       f->fn, value, reg, reason);
         return false;
     }
+    if (reg >= 0x10 && reg < 0x28) place_bars();
     return true;
+}
+
+void core::place_bars() {
+    placed_count = 0;
+    u32 n = 0;
+    for (u32 k = 0; k < functions.size(); ++k)
+        for (u32 i = 0; i < (functions[k].bridge ? 2u : 6u); ++i)
+            if (const u32 value = functions[k].bars[i]; value && !(value & 1)) placed[n++] = {value & ~0xfu, static_cast<u8>(k), static_cast<u8>(i)};
+    std::stable_sort(placed.begin(), placed.begin() + n, [](const placed_bar &a, const placed_bar &b) { return a.base > b.base; });
+    placed_count = n;
 }
 
 // A set BAR decodes whatever its function's command register says: CB_B 1942 sets the BARs (its
@@ -179,7 +191,12 @@ bool core::config_write(u32 offset, u32 size, u32 value, char *why, size_t why_s
 const function *core::nearest_bar(u32 address, u32 &bar, u32 &offset) const {
     const function *best = nullptr;
     u32 best_base = 0;
-    for (const auto &f : functions) {
+    for (u32 n = 0; n < placed_count; ++n)
+        if (placed[n].base <= address) {
+            best = &functions[placed[n].function], best_base = placed[n].base, bar = placed[n].bar;
+            break;
+        }
+    if (!placed_count) for (const auto &f : functions) {
         for (u32 i = 0; i < (f.bridge ? 2u : 6u); ++i) {
             const u32 value = f.bars[i];
             if (!value || (value & 1)) continue; // unset, or I/O space
