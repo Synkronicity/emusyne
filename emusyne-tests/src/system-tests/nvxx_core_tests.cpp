@@ -2541,22 +2541,25 @@ void burst_state_runs(const NVxx::chip &model) {
                 push(a, r, words);
             }
         }
-        // A burst starts on a passage's second word with two or more left. 0200h follows 01FCh and 1820h follows 1818h
-        // and 181Ch, which the burst leaves. 17CCh, 17D4h and 1D74h reach a burst only next to GET_REPORT (17D0h) or
-        // the semaphore's release (1D70h), so they only begin passages here; CLEAR_SURFACE (1D94h) is below.
-        const std::array<std::pair<u32, u32>, 5> spans{{{0x01fc, 0x17c4}, {0x17d4, 0x17f8}, {0x1818, 0x1d68},
-                                                        {0x1d74, 0x1d90}, {0x1d94, 0x1ffc}}};
+        // A burst starts on a passage's second word with two or more left. 0200h follows 01FCh, 17D4h follows GET_REPORT
+        // (17D0h), 1820h follows 1818h and 181Ch, and 1D74h follows the semaphore's release (1D70h), all of which the
+        // burst leaves. The report (type 1) and the release go to no DMA object, so neither writes. 17CCh only begins a
+        // passage here; CLEAR_SURFACE (1D94h) is below.
+        const std::array<std::pair<u32, u32>, 5> spans{{{0x01fc, 0x17c4}, {0x17d0, 0x17f8}, {0x1818, 0x1d68},
+                                                        {0x1d70, 0x1d90}, {0x1d94, 0x1ffc}}};
         before = a.gpu.burst_verify_counts_now();
         for (u32 value : {0u, ~0u, 0x3f800000u}) {
             words.clear();
-            for (auto [first, last] : spans) passage(words, first, (last - first) / 4 + 1, [&](u32) { return value; });
+            for (auto [first, last] : spans)
+                passage(words, first, (last - first) / 4 + 1,
+                        [&](u32 method) { return method == 0x17d0 ? 0x01000000u : method == 0x1d70 ? 0u : value; });
             push(a, r, words);
             same(a, r, "every method a burst may take, in runs");
         }
         after = a.gpu.burst_verify_counts_now();
         u32 missing = 0;
         for (u32 method = 0x0200; method < 0x2000; method += 4) {
-            if (!may_take(method) || method == 0x17cc || method == 0x17d4 || method == 0x1d74 || method == 0x1d94) continue;
+            if (!may_take(method) || method == 0x17cc || method == 0x1d94) continue;
             if (after.method_words[method >> 2] - before.method_words[method >> 2] < 3) {
                 std::fprintf(stderr, "nvxx core (%s): method %04xh was not verified in a run with each value\n", chip, method);
                 ++missing;
