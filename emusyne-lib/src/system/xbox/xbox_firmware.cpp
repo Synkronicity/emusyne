@@ -60,8 +60,11 @@ void core::bind_machine_nvram() {
     if (stored >= nvram_cmos) smbus.eeprom.load({stored_bytes + nvram_eeprom, smbus.eeprom.bytes.size()});
     else if (!smbus.eeprom.loaded) return;
     if (stored < nvram_bytes) {
+        // A new record starts from the EEPROM without the console settings given for this launch alone.
+        std::array<u8, 256> kept = smbus.eeprom.bytes;
+        smbus.eeprom.without_launch(kept);
         std::array<u8, nvram_bytes> bytes{};
-        std::copy(smbus.eeprom.bytes.begin(), smbus.eeprom.bytes.end(), bytes.begin() + nvram_eeprom);
+        std::copy(kept.begin(), kept.end(), bytes.begin() + nvram_eeprom);
         std::copy(rtc.chip.ram, rtc.chip.ram + sizeof rtc.chip.ram_internal, bytes.begin() + nvram_cmos);
         machine_nvram::store(nvram, bytes);
         std::fprintf(stderr, "Xbox machine: its EEPROM and CMOS are kept beside its disk from now on, starting from %s\n",
@@ -83,8 +86,12 @@ void core::release_machine_nvram() {
 
 void core::publish_eeprom() {
     if (!smbus.eeprom.dirty) return;
-    if (nvram_record && machine_nvram::stored(nvram_record) >= nvram_cmos)
-        std::memcpy(machine_nvram::bytes(nvram_record) + nvram_eeprom, smbus.eeprom.bytes.data(), smbus.eeprom.bytes.size());
+    if (nvram_record && machine_nvram::stored(nvram_record) >= nvram_cmos) {
+        // The console settings given for this launch alone stay out of the record.
+        std::array<u8, 256> keep = smbus.eeprom.bytes;
+        smbus.eeprom.without_launch(keep);
+        std::memcpy(machine_nvram::bytes(nvram_record) + nvram_eeprom, keep.data(), keep.size());
+    }
     smbus.eeprom.dirty = false;
 }
 }

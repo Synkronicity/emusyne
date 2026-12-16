@@ -517,6 +517,9 @@ i32 run_game(const run_config &input_config)
         printf("\n--hdd-dir is only supported by the PC cores\n");
     }
 
+    // Every --option is this run's alone: the machine keeps nothing of it for later runs (the Xbox's EEPROM in its
+    // disk's .nvram).
+    for (const auto &entry : cfg.options) sys->option_for_launch(entry.first.c_str(), entry.second);
     for (jsm_core_option &option : sys->options) {
         const bool timing_option = (cfg.kind == jsm::XBOX && !std::strcmp(option.key, "xbox_timing")) ||
                                    (jsm::pc_system(cfg.kind) && !std::strcmp(option.key, "pc_timing"));

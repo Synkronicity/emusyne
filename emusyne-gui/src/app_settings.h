@@ -85,6 +85,8 @@ public:
     void set_launch_value(const std::string &section, const std::string &key, std::optional<std::string> value);
     void drop_launch_values();
     [[nodiscard]] bool has_launch_values() const { return !m_launch_values.empty(); }
+    // Whether a setting's value is still this launch's alone (not changed by hand since).
+    [[nodiscard]] bool is_launch_value(const std::string &section, const std::string &key) const;
     void set_bios_dir_for_launch(const char *slug, const std::string &dir);
     void set_bios_file_for_launch(const char *slug, std::string_view filename, const std::string &path,
                                   const std::string &member);

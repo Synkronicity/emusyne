@@ -264,6 +264,134 @@ int eeprom_test() {
               "with no EEPROM loaded, a new record stays empty");
         none->release_machine_nvram();
     }
+    // Console settings given for one launch alone stay out of the record. The guest's own writes are kept as the 4034
+    // dashboard makes them, the changed word and its section's checksum.
+    {
+        using record_t=std::array<u8,machine_nvram::file_bytes>;
+        const auto get32=[](const u8 *e,unsigned at){return u32{e[at]}|(u32{e[at+1]}<<8)|(u32{e[at+2]}<<16)|(u32{e[at+3]}<<24);};
+        const auto sealed=[&](const u8 *e){
+            return get32(e,0x30)==XBOX::eeprom_section_checksum(e+0x34,0x2c) && get32(e,0x60)==XBOX::eeprom_section_checksum(e+0x64,0x5c);
+        };
+        const auto dashboard_write=[](XBOX::core &c,u8 at,u16 value){
+            auto &device=c.smbus.eeprom;
+            const auto write_word=[&](u8 to,u16 v){u16 d=v;device.transfer(false,3,to,d,0,0);device.advance(device.write_ticks);};
+            std::array<u8,256> after=device.bytes;after[at]=u8(value);after[at+1]=u8(value>>8);
+            const u32 sum=XBOX::eeprom_section_checksum(&after[0x64],0x5c);
+            write_word(at,value);write_word(0x60,u16(sum));write_word(0x62,u16(sum>>16));
+            c.publish_eeprom();
+        };
+        // A disk's record holding what its user chose.
+        const auto record_with=[](record_t &record,const std::array<u8,256> &eeprom){
+            std::array<u8,512> both{};std::copy(eeprom.begin(),eeprom.end(),both.begin());
+            machine_nvram::store(record.data(),both);
+        };
+        const auto reboot=[](XBOX::core &c){c.publish_eeprom();c.apply_console_options();}; // as core::reset
+        // As a launch starts: the firmware folder's EEPROM (the generated one), the options before the first frame,
+        // then the disk's record, then the reset.
+        const auto start=[&](record_t &record,const char *key,int value){
+            auto c=std::make_unique<XBOX::core>(system_config{});
+            c->smbus.eeprom.load(XBOX::default_eeprom());
+            if(key){c->option_for_launch(key,value);c->option_changed(key,value);}
+            c->nvram_record=record.data();c->bind_machine_nvram();
+            reboot(*c);
+            return c;
+        };
+        std::array<u8,256> french=XBOX::default_eeprom();
+        {XBOX::console_settings chosen{};chosen.language=4;XBOX::apply_console_settings(french,chosen,nullptr);}
+        // Another setting (Auto Off at B8h) changed beside the launch's language, which goes back with the checksum
+        // recomputed; or the language itself, chosen in the dashboard. The disk is new: its record starts without them.
+        for (const bool language_chosen : {false, true}) {
+            record_t record{};
+            auto launch=start(record,"xbox_language",4);
+            const u8 *kept=machine_nvram::bytes(record.data());
+            check(launch->smbus.eeprom.bytes[0x90]==4 && kept[0x90]==1 && sealed(kept),"a launch's language is the console's, not a new record's");
+            dashboard_write(*launch,language_chosen?0x90:0xb8,language_chosen?3:1);
+            if (language_chosen)
+                check(kept[0x90]==3 && sealed(kept),"a language chosen in the dashboard during the launch is kept");
+            else
+                check(kept[0x90]==1 && kept[0xb8]==1 && sealed(kept),"another setting changed during the launch is kept, its language goes back");
+            launch->release_machine_nvram();launch.reset();
+            auto next=start(record,nullptr,0);
+            check(next->smbus.eeprom.bytes[0x90]==(language_chosen?3:1) && next->smbus.eeprom.bytes[0xb8]==(language_chosen?0:1),
+                  "the next launch starts from what was kept");
+            next->release_machine_nvram();
+        }
+        // A record that already holds the launch's language, its user's choice: it stays, though the options were
+        // first applied over the generated EEPROM's English.
+        {
+            record_t record{};record_with(record,french);
+            auto launch=start(record,"xbox_language",4);
+            dashboard_write(*launch,0xb8,1);
+            const u8 *kept=machine_nvram::bytes(record.data());
+            check(kept[0x90]==4 && kept[0xb8]==1 && sealed(kept),"a record's own language equal to the launch's is kept");
+            launch->release_machine_nvram();
+        }
+        // A launch-only region over the generated EEPROM, then a record from another console (its own serial and HDD
+        // key) whose protected section shares bytes with the launch's: that section is the record's, untouched.
+        {
+            auto launch=std::make_unique<XBOX::core>(system_config{});
+            launch->smbus.eeprom.load(XBOX::default_eeprom());
+            launch->option_for_launch("xbox_region",3);launch->option_changed("xbox_region",3);
+            const auto &device=launch->smbus.eeprom;
+            std::array<u8,256> other{};std::array<u8,16> key{};
+            int shared=0;
+            for (u32 n=1;n<4096 && !shared;++n) {
+                other=XBOX::default_eeprom();
+                for(u32 b=0;b<16;++b)key[b]=u8(n*31+b*7);
+                XBOX::set_eeprom_hdd_key(other,key);
+                for(u32 at=0;at<0x30;++at)shared+=other[at]==device.launched[at] && device.kept[at]!=device.launched[at];
+            }
+            other[0x34]='9';
+            const u32 sum=XBOX::eeprom_section_checksum(&other[0x34],0x2c);
+            for(u32 n=0;n<4;++n)other[0x30+n]=u8(sum>>(8*n));
+            record_t record{};record_with(record,other);
+            launch->nvram_record=record.data();launch->bind_machine_nvram();
+            reboot(*launch);
+            dashboard_write(*launch,0xb8,1);
+            std::array<u8,256> kept{};std::copy_n(machine_nvram::bytes(record.data()),256,kept.begin());
+            std::array<u8,16> read{};u32 region=0,live_region=0;
+            check(shared>0 && std::equal(kept.begin(),kept.begin()+0x30,other.begin()) && XBOX::eeprom_hdd_key(kept,read) && read==key &&
+                  kept[0x34]=='9' && XBOX::eeprom_region(kept,region) && region==1 && sealed(kept.data()) && kept[0xb8]==1,
+                  "another console's protected section, serial and HDD key are kept through a launch-only region");
+            check(XBOX::eeprom_region(launch->smbus.eeprom.bytes,live_region) && live_region==4 &&
+                  XBOX::eeprom_hdd_key(launch->smbus.eeprom.bytes,read) && read==key,"the launch's region is the console's, with the record's key");
+            launch->release_machine_nvram();
+        }
+        // A disk swapped during the launch: the second record is judged on its own, not by the first one's launch.
+        {
+            record_t first{},second{};record_with(second,french);
+            auto launch=start(first,"xbox_language",4);
+            dashboard_write(*launch,0xb8,1);
+            const std::array<u8,512> first_kept=[&]{std::array<u8,512> b{};std::copy_n(machine_nvram::bytes(first.data()),512,b.begin());return b;}();
+            launch->release_machine_nvram();
+            launch->nvram_record=second.data();launch->bind_machine_nvram();
+            reboot(*launch);
+            dashboard_write(*launch,0x98,1);
+            const u8 *kept=machine_nvram::bytes(second.data());
+            check(kept[0x90]==4 && kept[0xb8]==0 && kept[0x98]==1 && sealed(kept) &&
+                  std::equal(first_kept.begin(),first_kept.end(),machine_nvram::bytes(first.data())),
+                  "a disk swapped in keeps its own language and none of the first disk's settings");
+            launch->release_machine_nvram();
+        }
+        // A reboot during the launch, after a dashboard change, then another change.
+        {
+            record_t record{};
+            auto launch=start(record,"xbox_language",4);
+            dashboard_write(*launch,0xb8,1);
+            reboot(*launch);
+            const u8 *kept=machine_nvram::bytes(record.data());
+            const auto &live=launch->smbus.eeprom.bytes;
+            check(live[0x90]==4 && live[0xb8]==1 && sealed(live.data()) && kept[0x90]==1 && kept[0xb8]==1 && sealed(kept),
+                  "rebooted, the launch's language is live again and the record keeps its own");
+            dashboard_write(*launch,0x98,1);
+            check(kept[0x90]==1 && kept[0xb8]==1 && kept[0x98]==1 && sealed(kept),"a change after the reboot is kept with the first");
+            launch->release_machine_nvram();launch.reset();
+            auto next=start(record,nullptr,0);
+            const auto &bytes=next->smbus.eeprom.bytes;
+            check(bytes[0x90]==1 && bytes[0xb8]==1 && bytes[0x98]==1 && sealed(bytes.data()),"the next launch starts from both changes");
+            next->release_machine_nvram();
+        }
+    }
     std::printf("Xbox EEPROM checks=%u failures=%u\n",checks,failures);
     return failures?1:0;
 }
