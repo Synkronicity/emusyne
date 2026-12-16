@@ -191,6 +191,17 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
     return true;
 }
 
+u64 core::soft_deadline(u64 now) const {
+    const display_hold hold(*this);
+    u64 lines = 0, first = 0, blank_start = 0;
+    if (!frame_num || !crtc_lines(lines, first, blank_start) || blank_start <= first) return now;
+    const u64 at = frame_time(now), start = first * frame_num / lines, half = (blank_start - first) * frame_num / lines / 2;
+    // The last one at or before now, until that field's hard deadline; then the next.
+    const u64 next = next_after(at, start, frame_num);
+    if (next >= frame_num && at < next - frame_num + half) return machine_time(next - frame_num);
+    return machine_time(next);
+}
+
 // The line compare's line as an offset into the frame: the desktop line (+0x6538 bits 0-12) less
 // the viewport's start, through the scaler (the viewport's height over the active lines), from the
 // first active line. False where none is set or the line is never scanned.
@@ -744,7 +755,12 @@ bool core::read(u32 offset, u32 &value, u64 now, char *why, size_t why_size) {
 }
 
 bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
-    if (is_display(offset)) return display_write(offset, value, why, why_size);
+    if (is_display(offset)) {
+        const u32 before = offset == 0x6110 ? std::byteswap(display[(0x6110 - DISPLAY_BASE) / 4]) : 0;
+        if (!display_write(offset, value, why, why_size)) return false;
+        if (offset == 0x6110 && surface_written) surface_written(machine, std::byteswap(value), std::byteswap(value) != before);
+        return true;
+    }
     if (offset >= SHADER_WINDOW && offset < SHADER_WINDOW_END && !(offset & 3)) {
         report_unmodelled("xbox360 Xenos GPU", "+0x14000-0x1FFFF written: kept, no effect (a shader instruction memory window, inferred)");
         shader_window[(offset - SHADER_WINDOW) / 4] = value;

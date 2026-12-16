@@ -174,6 +174,9 @@ struct core {
     // interrupt (the board's, `graphics_interrupt`).
     static constexpr u32 VBLANK_STATUS = 0x6534, VLINE_STATUS = 0x653c, INT_MASK = 0x6540, INT_STATUS = 0x6544;
     bool vblank_occurred{};
+    // The primary surface's address (+0x6110) written: the machine told after it, the display's lock let go (`changed`: to
+    // another address). A game's flip.
+    void (*surface_written)(void *machine, u32 address, bool changed){};
     // The display's events (display_events): the times each was last looked for, and the machine
     // time of the next (the board calls display_events when it passes).
     // display_due is read without the display's lock (the timeline asks whether it has passed).
@@ -184,6 +187,9 @@ struct core {
     u64 vblanks{}, vblank_at{}, vblanks_merged{}, vblanks_unseen{}; // unseen: raised with the last not acknowledged yet
     bool display_events(u64 now, char *why, size_t why_size);
     [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
+    // The soft deadline (active scanout's start) of the field a flip at `now` is for: the one whose hard deadline (halfway
+    // through scanout) is still to come, so before `now` where the flip is late for it.
+    [[nodiscard]] u64 soft_deadline(u64 now) const;
     [[nodiscard]] bool vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset) const;
     // The line compare (+0x6538): set when the line counter enters it, D1MODE_VLINE_STATUS
     // (+0x653C) bit 0 until bit 4 is written there; the summary at +0x6544 bit 16.

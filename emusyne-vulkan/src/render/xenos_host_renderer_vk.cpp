@@ -46,6 +46,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.snapshot = &snapshot_hook;
     cp->renderer.present = &present_hook;
     cp->renderer.take_picture = &take_picture_hook;
+    cp->renderer.show = &show_hook;
     cp->renderer.release_kept = &release_kept_hook;
     cp->renderer.take_back = &take_back_hook;
     cp->renderer.wait_finished = &wait_finished_hook;
@@ -55,8 +56,34 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         displays = {};
         newest_display = -1;
         present_sequence = published_sequence = 0;
+        flips_wanted.clear();
     }
     return true;
+}
+
+void xenos_host_renderer::flip_stats::print(const char *when) {
+    if (us.empty()) return;
+    std::vector<u32> v = us;
+    std::sort(v.begin(), v.end());
+    const auto at = [&](double p) { return v[std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size())))] / 1000.0; };
+    std::fprintf(stderr, "[xenos display] flip to picture ready%s: %llu pictures, p10 %.1f p50 %.1f p90 %.1f p99 %.1f ms, worst %.1f; flips never shown %llu\n", when,
+                 static_cast<unsigned long long>(pictures), at(0.1), at(0.5), at(0.9), at(0.99), v.back() / 1000.0, static_cast<unsigned long long>(skipped));
+}
+
+void xenos_host_renderer::note_published(u64 flips, u64 flip_at, u64 frame) {
+    if (!flips || flips <= flip_times.last) return;
+    const u64 now = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+    if (flip_times.last) {
+        flip_times.skipped += flips - flip_times.last - 1;
+        ++flip_times.pictures;
+        flip_times.us.push_back(static_cast<u32>(std::min<u64>(now > flip_at ? (now - flip_at) / 1000 : 0, 10'000'000)));
+        static const bool often = std::getenv("XBOX360_FLIP_STATS") != nullptr;
+        if (flip_times.us.size() >= 600) {
+            if (often) flip_times.print((" (to refresh " + std::to_string(frame) + ")").c_str());
+            flip_times.us.clear();
+        }
+    }
+    flip_times.last = flips;
 }
 
 void xenos_host_renderer::film_picture(i32 slot, u64 frame) {
@@ -124,16 +151,62 @@ void xenos_host_renderer::film_end() {
                  static_cast<unsigned long long>(film.missed));
 }
 
-i32 xenos_host_renderer::claim_display() {
+i32 xenos_host_renderer::claim_display(const X::present_request &r) {
     std::lock_guard guard(display_lock);
     i32 best = -1;
+    // A picture held for a flip goes last, and one a newer picture of the same buffer replaces is held no more.
+    for (auto &d : displays)
+        if (d.waiting && r.hold && d.address == r.address) d.waiting = false;
     for (i32 slot = 0; slot < static_cast<i32>(displays.size()); ++slot) {
         const display_record &d = displays[slot];
         if (d.composing || d.held || slot == newest_display) continue;
-        if (best < 0 || d.sequence < displays[best].sequence) best = slot;
+        if (best < 0 || d.waiting < displays[best].waiting || (d.waiting == displays[best].waiting && d.sequence < displays[best].sequence)) best = slot;
     }
-    if (best >= 0) displays[best].composing = true;
+    if (best < 0) return best;
+    display_record &d = displays[best];
+    d.composing = true;
+    d.waiting = false;
+    d.ticket = r.ticket;
+    d.address = r.address;
     return best;
+}
+
+void xenos_host_renderer::publish(i32 slot, const flip &f) {
+    display_record &d = displays[slot];
+    d.sequence = f.sequence;
+    d.due = f.due;
+    d.waiting = false;
+    if (newest_display < 0 || f.sequence > displays[newest_display].sequence || slot == newest_display) newest_display = slot;
+    published_sequence = std::max(published_sequence, f.sequence);
+    note_published(f.flips, f.flip_at, f.frame);
+    film_picture(slot, f.frame);
+}
+
+bool xenos_host_renderer::show_hook(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame) {
+    auto &self = *static_cast<xenos_host_renderer *>(context);
+    struct request {
+        xenos_host_renderer *self;
+        flip f;
+        bool ok;
+    } q{&self, {ticket, 0, flips, flip_at, due, frame}, false};
+    self.host(+[](void *p) {
+        auto &q = *static_cast<request *>(p);
+        xenos_host_renderer *s = q.self;
+        {
+            std::lock_guard guard(s->display_lock);
+            for (i32 slot = 0; slot < static_cast<i32>(s->displays.size()) && !q.ok; ++slot) {
+                const display_record &d = s->displays[slot];
+                if (d.ticket != q.f.ticket) continue;
+                q.f.sequence = ++s->present_sequence;
+                if (d.composing) s->flips_wanted.push_back(q.f);
+                else s->publish(slot, q.f);
+                q.ok = true;
+            }
+        }
+        if (q.ok) s->display_published.notify_all();
+        return 0;
+    }, &q);
+    return q.ok;
 }
 
 bool xenos_host_renderer::present_hook(void *context, const X::present_request &r) {
@@ -148,12 +221,12 @@ bool xenos_host_renderer::present_hook(void *context, const X::present_request &
         xenos_host_renderer *s = q.self;
         if (!s->worker) return 0;
         // Every slot composing or held: this frame's picture not composed (the last one stays shown).
-        const i32 slot = s->claim_display();
+        const i32 slot = s->claim_display(q.r);
         if (slot < 0) return 0;
         u64 sequence;
         {
             std::lock_guard guard(s->display_lock);
-            sequence = ++s->present_sequence;
+            sequence = q.r.hold ? 0 : ++s->present_sequence; // a held picture's comes with its flip
         }
         const bool share = s->share_display.load(std::memory_order_relaxed);
         // Numbered with the hand-overs (the scan-out's job queues this while the CP hands over).
@@ -162,16 +235,21 @@ bool xenos_host_renderer::present_hook(void *context, const X::present_request &
         s->worker->run([s, slot, sequence, share, r = q.r, core = s->cp](xenos_renderer &renderer) {
             renderer.memory = &core->port;
             std::string error;
-            const bool ok = renderer.present(r, static_cast<u32>(slot), share, [s, slot, sequence, &renderer, frame = r.frame] {
+            const bool ok = renderer.present(r, static_cast<u32>(slot), share, [s, slot, &renderer, hold = r.hold, f = flip{r.ticket, sequence, r.flips, r.flip_at, r.due, r.frame}] {
                 {
                     std::lock_guard guard(s->display_lock);
                     display_record &d = s->displays[slot];
                     d.composing = false;
-                    d.sequence = sequence;
                     d.image = renderer.display_info(static_cast<u32>(slot));
-                    if (s->newest_display < 0 || sequence > s->displays[s->newest_display].sequence) s->newest_display = slot;
-                    s->published_sequence = std::max(s->published_sequence, sequence);
-                    s->film_picture(slot, frame);
+                    if (!hold) s->publish(slot, f);
+                    else {
+                        const auto wanted = std::find_if(s->flips_wanted.begin(), s->flips_wanted.end(), [&](const flip &k) { return k.ticket == f.ticket; });
+                        d.waiting = wanted == s->flips_wanted.end();
+                        if (!d.waiting) {
+                            s->publish(slot, *wanted);
+                            s->flips_wanted.erase(wanted);
+                        }
+                    }
                 }
                 s->display_published.notify_all();
             }, error);
@@ -180,6 +258,8 @@ bool xenos_host_renderer::present_hook(void *context, const X::present_request &
                 if (!told) told = true, std::fprintf(stderr, "%s\n", error.c_str());
                 std::lock_guard guard(s->display_lock);
                 s->displays[slot].composing = false;
+                s->displays[slot].ticket = 0;
+                std::erase_if(s->flips_wanted, [&](const flip &k) { return k.ticket == r.ticket; });
             }
             s->presented.store(renderer.presents, std::memory_order_relaxed);
             s->presented_from_gpu.store(renderer.presents_from_gpu, std::memory_order_relaxed);
@@ -378,6 +458,7 @@ void xenos_host_renderer::detach() {
         std::fprintf(stderr, "[xenos display] %llu pictures composed on the GPU, %llu of them from the renderer's own copy of the front buffer\n",
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(presented_from_gpu.load(std::memory_order_relaxed)));
     film_end();
+    flip_times.print(" (at the end)");
     if (cp) cp->renderer = {};
     cp = nullptr;
     worker.reset();

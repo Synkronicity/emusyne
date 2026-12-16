@@ -65,6 +65,7 @@ private:
     static bool recorded_hook(void *context, u64 job);
     static bool snapshot_hook(void *context, const char *path, char *why, size_t why_size);
     static bool present_hook(void *context, const XBOX360::XENOS::present_request &r);
+    static bool show_hook(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame);
     static bool take_picture_hook(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait);
     static void take_back_hook(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for);
     static bool wait_finished_hook(void *context, u64 submission, u32 most_us);
@@ -74,6 +75,9 @@ private:
         bool composing{};
         u32 held{};
         u64 sequence{};
+        u64 ticket{}, due{}; // a picture composed before its flip (present_request::hold), and when the one shown is to be seen
+        u32 address{};
+        bool waiting{};      // composed and held: no flip to it yet
         xenos_renderer::display_image image;
     };
     std::mutex display_lock;
@@ -81,7 +85,21 @@ private:
     std::array<display_record, xenos_renderer::display_slots> displays{};
     i32 newest_display{-1};
     u64 present_sequence{}, published_sequence{};
-    i32 claim_display();
+    // From a game's flip to its picture's publishing here (ready for the window), in microseconds, and the flips whose
+    // picture never came (a newer one's did): printed at the end, and every 600 pictures where XBOX360_FLIP_STATS is set.
+    struct flip_stats {
+        u64 last{}, pictures{}, skipped{};
+        std::vector<u32> us;
+        void print(const char *when);
+    } flip_times;
+    // Flips to pictures the GPU is still making (show): published as they are done.
+    struct flip {
+        u64 ticket{}, sequence{}, flips{}, flip_at{}, due{}, frame{};
+    };
+    std::vector<flip> flips_wanted;
+    void publish(i32 slot, const flip &f); // under display_lock
+    void note_published(u64 flips, u64 flip_at, u64 frame); // under display_lock
+    i32 claim_display(const XBOX360::XENOS::present_request &r);
     // XBOX360_FILM=path,from,to,every (a debugging aid): each composed picture of scan-outs `from` to `to`, every `every`th,
     // appended to `path` as it is (a header of four words: the scan-out, width, height, 0; then the pixels), by a thread of
     // its own: neither the machine's threads nor the render worker wait, as they do for a still.

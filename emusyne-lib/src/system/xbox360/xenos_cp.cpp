@@ -2437,6 +2437,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     if (q.kept && !q.hollow) kept += q.end - q.begin;
                 keep_over_budget = kept > keep_budget;
             }
+            if (p.kept && swap_resolved && swap_resolved(swap_machine, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), p.serial)) {
+                flush_batch(5);
+                swap_compose(swap_machine);
+            }
         }
         return true;
     }

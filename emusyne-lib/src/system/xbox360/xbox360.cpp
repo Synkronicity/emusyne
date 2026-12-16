@@ -529,6 +529,11 @@ void core::reset() {
     hid6_seen = 0;
     xenos_gpu.connect(ram, RAM_SIZE);
     xenos_gpu.machine = this;
+    xenos_gpu.surface_written = [](void *m, u32 address, bool changed) { static_cast<core *>(m)->note_flip(address, changed, false); };
+    xenos_gpu.cp.swap_machine = this;
+    xenos_gpu.cp.swap_resolved = [](void *m, u32 begin, u32 end, u64 serial) { return static_cast<core *>(m)->swap_resolved(begin, end, serial); };
+    xenos_gpu.cp.swap_compose = [](void *m) { static_cast<core *>(m)->swap_compose(); };
+    swaps = {};
     xenos_gpu.graphics_interrupt = [](void *m, char *why, size_t why_size) {
         return static_cast<core *>(m)->graphics_interrupt(why, why_size);
     };
@@ -1525,6 +1530,11 @@ void core::free_stop() {
                 std::fprintf(stderr, "[xbox360] thread %u waited for the GPU's lock to %s +0x%x %llu times, %.1f ms in all, %llu over 1 ms, the longest %.1f ms\n", t,
                              offset & 1 ? "write" : "read", offset & ~1u, static_cast<unsigned long long>(w.count), 1e3 * w.ticks / host_clock.counter_hz,
                              static_cast<unsigned long long>(w.over_1ms), 1e3 * w.worst / host_clock.counter_hz);
+    std::fprintf(stderr, "[xbox360] flips within 0.2 ms of the vertical blank %llu, later but before their soft deadline %llu, after it %llu (the latest by %.2f ms)\n",
+                 static_cast<unsigned long long>(flips_by[0].load()), static_cast<unsigned long long>(flips_by[1].load()), static_cast<unsigned long long>(flips_by[2].load()),
+                 flip_latest.load() / 3.2e6);
+    std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, at a frame's end %llu\n",
+                 static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_at_end.load()));
     if (xenos_gpu.vblanks_merged) std::fprintf(stderr, "[xbox360] vertical blanks that fell together with a later one: %llu\n", static_cast<unsigned long long>(xenos_gpu.vblanks_merged));
     if (xenos_gpu.cp.keep_resolves)
     {
@@ -2804,6 +2814,145 @@ int core::gpu_loop() {
             else free_inside.notify_all();
         }
     }
+}
+
+bool core::pictures_at_flip() const {
+    static const bool off = (test_env("XBOX360_FLIP_PICTURES") && test_env("XBOX360_FLIP_PICTURES")[0] == '0') ||
+                            test_env("XBOX360_CPU_SCAN_OUT") || test_env("XBOX360_NO_SCAN_OUT");
+    const auto &r = xenos_gpu.cp.renderer;
+    return !off && real_time && r.present && r.show && free_running.load(std::memory_order_acquire);
+}
+
+// The scan-out of a surface as the renderer composes it. False where there is none, or of a depth not drawn.
+bool core::picture_request(const GPU::core::surface &s, XENOS::present_request &r) const {
+    if (!s.width || !s.height || !s.pitch || (s.control & 3) != 2) return false;
+    u32 w = s.out_width, h = s.out_height;
+    if (w < 320 || h < 240) w = s.width, h = s.height;
+    w = std::min(w, MAX_PICTURE_WIDTH), h = std::min(h, MAX_PICTURE_HEIGHT);
+    r.frame = frames;
+    r.address = s.address & (RAM_SIZE - 1);
+    r.pitch = s.pitch;
+    r.x = s.x, r.y = s.y, r.width = s.width, r.height = s.height;
+    r.view_x = s.view_x, r.view_y = s.view_y;
+    r.h_ratio = r.v_ratio = 0;
+    if (s.scaled && s.h_ratio && s.v_ratio) r.h_ratio = static_cast<float>(s.h_ratio / 16777216.0), r.v_ratio = static_cast<float>(s.v_ratio / 16777216.0);
+    r.out_width = w, r.out_height = h;
+    // The picture: the active area less the borders (none where they leave no picture); black round it.
+    r.pic_x = r.pic_y = 0, r.pic_w = w, r.pic_h = h;
+    if (s.border_left + s.border_right < w && s.border_top + s.border_bottom < h) {
+        r.pic_x = s.border_left, r.pic_y = s.border_top;
+        r.pic_w = w - s.border_left - s.border_right, r.pic_h = h - s.border_top - s.border_bottom;
+    }
+    r.format = ((s.control >> 8) & 7) == 1 ? 1u : 0u;
+    xenos_gpu.lut_copy(r.lut);
+    return true;
+}
+
+// Whether its picture is still what the surface holds: every page the renderer's copy's, none written since.
+bool core::swap_current(const swap_surface &s) const {
+    if (!s.ticket || !s.bytes || u64{s.address} + s.bytes > RAM_SIZE) return false;
+    for (u32 page = s.address >> 12; page <= (s.address + s.bytes - 1) >> 12; ++page)
+        if (!((kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1) || kept_serials[page].load(std::memory_order_relaxed) > s.serial)
+            return false;
+    return true;
+}
+
+void core::flipped(XENOS::present_request &r) {
+    const u64 now = rt_machine_at(host_clock.counter());
+    const u64 at = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    flip_at.store(at, std::memory_order_relaxed);
+    r.flips = flips.fetch_add(1, std::memory_order_acq_rel) + 1;
+    r.flip_at = at;
+    const u64 soft = xenos_gpu.soft_deadline(now);
+    r.due = soft > now ? at + (soft - now) * 5 / 16 : at;
+    if (soft < now) {
+        flips_by[2].fetch_add(1, std::memory_order_relaxed);
+        for (u64 was = flip_latest.load(std::memory_order_relaxed); now - soft > was && !flip_latest.compare_exchange_weak(was, now - soft, std::memory_order_relaxed);) {}
+    } else flips_by[now - std::min<u64>(now, xenos_gpu.vblank_at) > 640'000].fetch_add(1, std::memory_order_relaxed);
+}
+
+// On the command processor's thread, a kept resolve recorded: true where it finishes the picture of one of the game's
+// display buffers (its first and last rows both written since the last one composed: a picture made in tiles takes several).
+bool core::swap_resolved(u32 begin, u32 end, u64 serial) {
+    if (!pictures_at_flip()) {
+        if (XENOS::present_request r{}; (begin & 0x1ffff000u) == xenos_gpu.cp.front_address.load(std::memory_order_relaxed)) flipped(r); // counted alone
+        return false;
+    }
+    const std::lock_guard held(swaps_lock);
+    for (auto &s : swaps) {
+        if (!s.bytes || begin >= s.address + s.bytes || end <= s.address || u64{s.address} + s.bytes > RAM_SIZE) continue;
+        const u32 first = s.address >> 12, last = s.tail >> 12;
+        if (kept_serials[first].load(std::memory_order_relaxed) <= s.serial || kept_serials[last].load(std::memory_order_relaxed) <= s.serial) continue;
+        GPU::core::surface out{};
+        if (!xenos_gpu.scanout(out)) return false;
+        const u32 front = out.address & (RAM_SIZE - 1);
+        out.address = s.address;
+        if (!picture_request(out, s.r)) return false;
+        s.serial = serial;
+        s.ticket = ++tickets;
+        swap_next = s.r;
+        swap_next.ticket = s.ticket;
+        swap_next.hold = front != s.address;
+        return true;
+    }
+    return false;
+}
+
+void core::swap_compose() {
+    // Into the surface shown: that is the flip.
+    if (!swap_next.hold) flipped(swap_next), note_flip(swap_next.address, true, true), shown_held.fetch_add(1, std::memory_order_relaxed);
+    const auto &r = xenos_gpu.cp.renderer;
+    if (!r.present(r.context, swap_next)) {
+        const std::lock_guard held(swaps_lock);
+        for (auto &s : swaps)
+            if (s.ticket == swap_next.ticket) s.ticket = 0;
+    }
+}
+
+// The primary surface's address written (by a guest thread, its vertical blank's handler, or by the command processor), or
+// (`resolve`) a resolve into the surface shown, counted already. No wait here for the GPU, its lock or the render worker.
+void core::note_flip(u32 address, bool changed, bool resolve) {
+    static const std::array<u64, 2> log = [] {
+        unsigned long long from = 1, to = 0;
+        if (const char *e = test_env("XBOX360_FLIP_LOG")) std::sscanf(e, "%llu,%llu", &from, &to);
+        return std::array<u64, 2>{from, to};
+    }();
+    if (frames >= log[0] && frames <= log[1]) {
+        const u64 now = rt_machine_at(host_clock.counter()), blank = xenos_gpu.vblank_at;
+        std::fprintf(stderr, "[flip] frame %llu: %s %08x%s by %s%d, %.2f ms after the vertical blank\n", static_cast<unsigned long long>(frames),
+                     resolve ? "a resolve into the surface shown" : "surface", address, changed || resolve ? "" : " (the same)", tls_cpu ? "thread " : "the GPU ",
+                     tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 0, (static_cast<double>(now) - static_cast<double>(blank)) / 3.2e6);
+    }
+    if (resolve || !changed) return;
+    xenos_gpu.cp.front_address.store(address & 0x1ffff000u, std::memory_order_relaxed);
+    XENOS::present_request r{};
+    flipped(r);
+    if (!pictures_at_flip()) return;
+    GPU::core::surface s{};
+    if (!xenos_gpu.scanout(s) || !picture_request(s, r)) return;
+    u64 ticket = 0;
+    {
+        const std::lock_guard held(swaps_lock);
+        auto it = std::find_if(swaps.begin(), swaps.end(), [&](const swap_surface &k) { return k.bytes && k.address == r.address; });
+        const u32 row = ((s.pitch + 31) & ~31u) * 32 * 4, rows = (s.y + s.height + 31) / 32;
+        if (it == swaps.end()) {
+            it = std::min_element(swaps.begin(), swaps.end(), [](const swap_surface &a, const swap_surface &b) { return a.used < b.used; });
+            *it = {};
+        }
+        if (it->bytes != row * rows) it->ticket = 0;
+        it->address = r.address, it->bytes = row * rows, it->tail = r.address + row * (rows - 1);
+        it->used = ++swaps_used;
+        if (it->r.same_picture(r) && swap_current(*it)) ticket = it->ticket;
+        else it->ticket = 0;
+    }
+    const auto &port = xenos_gpu.cp.renderer;
+    if (ticket && port.show(port.context, ticket, r.flips, r.flip_at, r.due, r.frame)) {
+        shown_held.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Not composed, or not what the surface holds now: composed here, on a thread that may wait for room in the queue.
+    shown_composed.fetch_add(1, std::memory_order_relaxed);
+    submit_shared([this, r] { xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r); });
 }
 
 // The display's events due at the timeline's time (gpu_thread: on the clock's thread, as each comes, none behind the GPU).
@@ -4736,7 +4885,10 @@ void core::scan_out() {
     // scan-out of a buffer being drawn would).
     bool shown;
     {
-        const gpu_guard guard(*this);
+        // (The registers are under the display's own lock; the GPU's is held through waits for the renderer.)
+        std::optional<gpu_guard> guard;
+        if (!pictures_at_flip()) guard.emplace(*this);
+        picture_flips = flips.load(std::memory_order_acquire), picture_flip_at = flip_at.load(std::memory_order_relaxed);
         shown = ram && xenos_gpu.scanout(s) && s.width && s.height && s.pitch;
     }
     // The picture's size: the CRTC's active area once programmed (a mode of at least 320x240);
@@ -4848,17 +5000,16 @@ void core::scan_out() {
     static const bool cpu_scan = test_env("XBOX360_CPU_SCAN_OUT") != nullptr;
     if (!cpu_scan && xenos_gpu.cp.renderer.present) {
         XENOS::present_request r{};
-        r.frame = frames;
-        r.address = static_cast<u32>(base);
-        r.pitch = s.pitch;
-        r.x = s.x, r.y = s.y, r.width = s.width, r.height = s.height;
-        r.view_x = s.view_x, r.view_y = s.view_y;
-        if (s.scaled && s.h_ratio && s.v_ratio) r.h_ratio = static_cast<float>(s.h_ratio / 16777216.0), r.v_ratio = static_cast<float>(s.v_ratio / 16777216.0);
-        r.out_width = out_w, r.out_height = out_h;
-        r.pic_x = pic_x, r.pic_y = pic_y, r.pic_w = pic_w, r.pic_h = pic_h;
-        r.format = scan_format == 1 ? 1u : 0u;
-        xenos_gpu.lut_copy(r.lut);
-        if (xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
+        picture_request(s, r);
+        r.flips = picture_flips, r.flip_at = picture_flip_at;
+        // Shown at its flip already and unchanged since: nothing to compose.
+        bool there = false;
+        if (pictures_at_flip()) {
+            const std::lock_guard held(swaps_lock);
+            for (const auto &k : swaps) there |= k.bytes && k.address == r.address && k.r.same_picture(r) && swap_current(k);
+        }
+        if (!there) shown_at_end.fetch_add(1, std::memory_order_relaxed);
+        if (there || xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
             if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
                 xenos_gpu.cp.renderer.take_picture(xenos_gpu.cp.renderer.context, out, MAX_PICTURE_WIDTH, out_w, out_h,
                                                    !free_running.load(std::memory_order_acquire));

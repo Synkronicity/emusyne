@@ -170,6 +170,41 @@ struct core final : jsm_system {
     [[nodiscard]] u32 gpu_host() const { return gpu_thread ? GPUT : DEVICE; }
     int gpu_loop();
     bool clock_display();
+    // A flip: the primary surface's address written (by whom: a guest thread, or the command processor), or a resolve into
+    // the surface shown. XBOX360_FLIP_LOG=from,to (frames): each printed with its place in the display's frame.
+    void note_flip(u32 address, bool changed, bool resolve);
+    std::atomic<u64> flips{0}, flip_at{0};
+    u64 picture_flips{}, picture_flip_at{}; // scan_out's: those of the picture it takes
+    // Real time with a renderer: each picture is composed as the resolve that finishes it is recorded, ahead of the next
+    // frame's draws, and shown as the game flips to it. Composed at the frame's end, as it had been, it waited for the GPU's
+    // lock and then behind whatever the next frame had queued: 20 ms after the flip in Rise of the Tomb Raider (the
+    // median), 300 ms at worst in Dishonored. A game flips by the primary surface's address, from its vertical blank's
+    // handler, or with one buffer by a resolve into the surface shown, its command processor having waited for the blank.
+    // The frame's end still composes what neither brings (a surface the CPU draws, a lookup table faded).
+    // XBOX360_FLIP_PICTURES=0: all at the frame's end.
+    struct swap_surface {
+        u32 address{}, bytes{}, tail{}; // its first byte, its length in whole rows of tiles, the last of those rows
+        u64 serial{};                   // the resolve its picture was composed after
+        u64 ticket{};                   // that picture (renderer_port::show); 0: none
+        u64 used{};
+        XENOS::present_request r{};
+    };
+    std::array<swap_surface, 4> swaps{}; // the buffers the game has shown
+    std::mutex swaps_lock;
+    u64 tickets{}, swaps_used{};
+    XENOS::present_request swap_next{}; // swap_resolved's, for swap_compose (the command processor's thread)
+    [[nodiscard]] bool pictures_at_flip() const;
+    bool picture_request(const GPU::core::surface &s, XENOS::present_request &r) const;
+    [[nodiscard]] bool swap_current(const swap_surface &s) const;
+    bool swap_resolved(u32 begin, u32 end, u64 serial);
+    void swap_compose();
+    // A flip now: counted, and (into r) which and when, and when its picture is to be seen.
+    void flipped(XENOS::present_request &r);
+    // Flips by when they came: before their field's soft deadline, in the vertical blank's first 0.2 ms or later in it, or
+    // after it (before the hard one), how late the latest: a vertical blank's handler that runs late shows here.
+    std::array<std::atomic<u64>, 3> flips_by{};
+    std::atomic<u64> flip_latest{0};
+    std::atomic<u64> shown_held{0}, shown_composed{0}, shown_at_end{0}; // pictures held and shown, composed at the flip, at a frame's end
     // How late the clock's events went out, in machine cycles behind the host's clock: milliseconds and vertical blanks.
     struct lateness {
         u64 count{}, total{}, worst{}, over_1ms{}, over_5ms{}, worst_frame{};

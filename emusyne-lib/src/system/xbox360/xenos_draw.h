@@ -267,6 +267,20 @@ struct present_request {
     u32 out_width{}, out_height{};           // the picture (the CRTC's active area)
     u32 pic_x{}, pic_y{}, pic_w{}, pic_h{};  // the part inside the borders
     u64 frame{};                             // the scan-out's number (XBOX360_FILM)
+    // The game's flips up to the one this picture is of, and when that one was (steady clock, ns).
+    u64 flips{}, flip_at{};
+    // When it is to be seen: its field's soft deadline (active scanout's start, after its vertical blank), or a later
+    // flip's own time up to the hard deadline (halfway through scanout); after that the next field's (steady clock, ns).
+    u64 due{};
+    // A number of the machine's own for a picture composed before its flip (hold: kept back until renderer_port::show).
+    u64 ticket{};
+    bool hold{};
+    // The same picture of the same memory: where, how it is read, scaled and looked up.
+    [[nodiscard]] bool same_picture(const present_request &o) const {
+        return address == o.address && pitch == o.pitch && x == o.x && y == o.y && width == o.width && height == o.height && view_x == o.view_x &&
+               view_y == o.view_y && h_ratio == o.h_ratio && v_ratio == o.v_ratio && out_width == o.out_width && out_height == o.out_height &&
+               pic_x == o.pic_x && pic_y == o.pic_y && pic_w == o.pic_w && pic_h == o.pic_h && format == o.format && lut == o.lut;
+    }
     // The surface's 32-bit format (D1GRPH_CONTROL bits 8-10, AVIVO's): 0 ARGB8888, 1 ARGB2101010
     // (Halo 3's: red bits 20-29, green 10-19, blue 0-9 of the little-endian word).
     u32 format{};
@@ -313,6 +327,9 @@ struct renderer_port {
     // GPU's copy of the surface's memory where it holds one, else from RAM). False where it was not
     // queued (the machine draws it from RAM itself).
     bool (*present)(void *context, const present_request &r){};
+    // A picture composed and held (present_request::hold) shown now, or as soon as the GPU has made it. From any thread; it
+    // waits for nothing (neither the render worker nor room in its queue). False where that picture is not there any more.
+    bool (*show)(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame){};
     // The newest composed picture's pixels (0xAARRGGBB) into `out`, `stride` pixels a row, black past
     // it; `wait`: the one presented last, waited for. False where none is ready.
     bool (*take_picture)(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait){};

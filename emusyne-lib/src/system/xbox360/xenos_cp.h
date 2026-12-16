@@ -81,6 +81,12 @@ struct core {
     // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
     // machine at each frame's scan-out): the guest's frames, as its Present lands there.
     std::atomic<u64> draws_done{0}, resolves_done{0}, front_resolves{0};
+    // The game's display buffers (the machine's: core::swap_resolved): asked as a kept resolve into [begin, end) is recorded
+    // whether a picture is finished with it; if so the batch is handed over and swap_compose called, so the picture is
+    // composed after that resolve and ahead of the next frame's draws.
+    bool (*swap_resolved)(void *machine, u32 begin, u32 end, u64 serial){};
+    void (*swap_compose)(void *machine){};
+    void *swap_machine{};
     // For the guest profiler's report: the counter's ticks spent recording draws and resolves
     // (capture), and the bytes their copies took out of RAM.
     std::atomic<u64> capture_ticks{0}, capture_bytes{0};
