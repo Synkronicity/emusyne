@@ -1539,6 +1539,25 @@ std::string xbox_frame_limit_name(int value, double machine_fps)
     return vblanks ? "Display (" + rate(vblanks) + ")" : "Display";
 }
 
+int xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!core_key || game_id.empty()) return 0;
+    return std::clamp(settings.get_game_video_option(core_key, game_id.c_str(), "picture_shape"), 0, 2);
+}
+void set_xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id, int value)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!core_key || game_id.empty()) return;
+    if (value <= 0) settings.clear_game_video_option(core_key, game_id.c_str(), "picture_shape");
+    else settings.set_game_video_option(core_key, game_id.c_str(), "picture_shape", std::min(value, 2));
+}
+const char *xbox_picture_shape_name(int value)
+{
+    static constexpr const char *names[]{"Automatic", "4:3", "16:9"};
+    return names[std::clamp(value, 0, 2)];
+}
+
 // The game image's size as the window last drew it, in the display's own pixels for each of the
 // frame's (the Play window, or the fullscreen view): the Xbox's render scale follows it.
 static float g_play_pixels_per_frame_pixel = 1.0f;
@@ -2588,6 +2607,9 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         frame_limit = u32(std::max(0, xbox_frame_limit_vblanks(settings, xbox_game_id(fsys),
                                                                fsys->output.display ? fsys->output.display->fps : 0.0)));
         static_cast<XBOX::core *>(fsys->sys)->frame_limit.store(i32(frame_limit), std::memory_order_relaxed);
+        static_cast<XBOX::core *>(fsys->sys)->picture_shape.store(
+            static_cast<XBOX::core::picture_shapes>(xbox_picture_shape_setting(settings, xbox_game_id(fsys))),
+            std::memory_order_relaxed);
     }
 #else
     const u32 frame_limit = 0;
@@ -7044,6 +7066,21 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                       "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
                                       "Either goes a step lower while the GPU cannot keep up (on Linux it follows the window's size only).\n"
                                       "1x-8x: fixed, however the GPU copes.");
+                if (!game_id.empty()) {
+                    ImGui::SameLine();
+                    const int shape = xbox_picture_shape_setting(settings, game_id);
+                    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Automatic").x + ImGui::GetFrameHeight() * 1.5f);
+                    if (ImGui::BeginCombo("Picture shape (this game)", xbox_picture_shape_name(shape))) {
+                        for (int n = 0; n < 3; ++n)
+                            if (ImGui::Selectable(xbox_picture_shape_name(n), n == shape))
+                                set_xbox_picture_shape_setting(settings, game_id, n);
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Automatic: 16:9 where the game draws it, as far as this is known.\n"
+                                          "16:9: for a game image patched for widescreen that shows in 4:3.\n"
+                                          "It changes only the shape the picture is shown in, not what the game draws.");
+                }
             }
             if (!composite && fsys->can_hide_overscan()) {
                 ImGui::SameLine();
