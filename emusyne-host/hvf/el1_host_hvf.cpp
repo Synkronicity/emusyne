@@ -24,6 +24,7 @@
 #include <map>
 #include <unordered_map>
 #include <vector>
+#include <string>
 #include <algorithm>
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -457,15 +458,79 @@ static std::array<host_service_handler, static_cast<size_t>(host_service::count)
 // The vCPU sampler (vcpu_sampling). A row: its kind (1 in the VM: PC, LR and frames; 2 asleep;
 // 3 a system call, its number; 4 elsewhere outside the VM), then the addresses.
 namespace {
+// What it was doing, where (its PC, then the return addresses up its frames), and when (the VM's counter, the last word).
+using vcpu_sample_row = std::array<uint64_t, 21>;
 struct vcpu_sampler {
     std::atomic<bool> due{}, in_vm{};
     std::atomic<int64_t> outside{4};
     std::mutex lock;
-    std::vector<std::array<uint64_t, 20>> rows;
+    std::vector<vcpu_sample_row> rows;
 };
 vcpu_sampler vcpu_samplers[max_vcpus];
 std::atomic<bool> vcpu_sampling_on{};
 std::jthread vcpu_sampling_thread;
+
+// EL1_HOST_SAMPLE=name,...: the process's threads of those names sampled too, each tick: halted, its PC and frame chain read,
+// let go (row[0] 5 where it was running, 6 where it waited).
+struct host_sampled {
+    std::string name;
+    thread_act_t thread{};
+    uintptr_t stack_low{}, stack_high{};
+    std::vector<vcpu_sample_row> rows;
+};
+std::vector<host_sampled> host_samples;
+
+void find_host_threads() {
+    const char *const names = getenv("EL1_HOST_SAMPLE");
+    if (!names) return;
+    thread_act_array_t list{};
+    mach_msg_type_number_t count{};
+    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        const pthread_t pt = pthread_from_mach_thread_np(list[i]);
+        char name[64]{};
+        if (pt) pthread_getname_np(pt, name, sizeof name);
+        const std::string all = std::string(",") + names + ",";
+        if (name[0] && all.find(std::string(",") + name + ",") != std::string::npos) {
+            host_sampled h;
+            h.name = name;
+            h.thread = list[i];
+            h.stack_high = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pt));
+            h.stack_low = h.stack_high - pthread_get_stacksize_np(pt);
+            h.rows.reserve(1 << 16);
+            host_samples.push_back(std::move(h));
+        } else mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(list), count * sizeof *list);
+}
+
+// No allocation or lock between the halt and the release: the thread may hold the allocator's.
+void sample_host_thread(host_sampled &h) {
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(h.thread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &n) != KERN_SUCCESS) return;
+    vcpu_sample_row row{};
+    row[0] = info.run_state == TH_STATE_RUNNING ? 5 : 6;
+    if (thread_suspend(h.thread) != KERN_SUCCESS) return;
+    arm_thread_state64_t state{};
+    n = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(h.thread, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state), &n) == KERN_SUCCESS) {
+        row[1] = arm_thread_state64_get_pc(state);
+        row[2] = arm_thread_state64_get_lr(state);
+        uintptr_t fp = arm_thread_state64_get_fp(state);
+        for (size_t k = 3; k + 1 < row.size() && fp >= h.stack_low && fp + 16 <= h.stack_high && !(fp & 15); ++k) {
+            uint64_t frame[2];
+            std::memcpy(frame, reinterpret_cast<const void *>(fp), sizeof frame);
+            if (!frame[1]) break;
+            row[k] = (frame[1] & 0x7fffffffffffull) - 4;
+            if (frame[0] <= fp) break;
+            fp = frame[0];
+        }
+    }
+    row.back() = host_thread_counter();
+    thread_resume(h.thread);
+    h.rows.push_back(row);
+}
 } // namespace
 
 void vcpu_sampling(bool on) {
@@ -485,6 +550,8 @@ void vcpu_sampling(bool on) {
             sm.rows.clear();
             sm.rows.reserve(1 << 16);
         }
+        host_samples.clear();
+        find_host_threads();
         vcpu_sampling_thread = std::jthread([hz](std::stop_token stop) {
             pthread_setname_np("el1-vcpu-sampler");
             mach_timebase_info_data_t tb{};
@@ -494,6 +561,7 @@ void vcpu_sampling(bool on) {
             while (!stop.stop_requested()) {
                 mach_wait_until(next);
                 next += period;
+                for (auto &h : host_samples) sample_host_thread(h);
                 const unsigned n = vcpus_created.load(std::memory_order_acquire);
                 for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
                     if (!vcpu_records[i].live) continue;
@@ -504,10 +572,11 @@ void vcpu_sampling(bool on) {
                         hv_vcpus_exit(&v, 1);
                     } else {
                         const int64_t what = sm.outside.load(std::memory_order_relaxed);
-                        std::array<uint64_t, 20> row{};
+                        vcpu_sample_row row{};
                         row[0] = what == 1 ? 2 : what == 4 ? 4 : 3;
                         row[1] = row[0] == 3 ? static_cast<uint64_t>(what >> 8) : 0;
                         const std::lock_guard held(sm.lock);
+                        row.back() = host_thread_counter();
                         sm.rows.push_back(row);
                     }
                 }
@@ -528,7 +597,7 @@ void vcpu_sampling(bool on) {
         if (!f) { std::fprintf(stderr, "[el1] could not write %s\n", path); continue; }
         for (const auto &row : sm.rows) {
             fprintf(f, "%llu", static_cast<unsigned long long>(row[0]));
-            for (size_t k = 1; k < row.size() && (k < 2 || row[k]); ++k) {
+            for (size_t k = 1; k + 1 < row.size() && (k < 2 || row[k]); ++k) {
                 fprintf(f, ",%llx", static_cast<unsigned long long>(row[k]));
                 if (row[0] == 1) addresses.push_back(row[k]);
             }
@@ -536,7 +605,34 @@ void vcpu_sampling(bool on) {
         }
         fclose(f);
         std::fprintf(stderr, "[el1] vCPU %u: %zu samples to %s\n", i, sm.rows.size(), path);
+        // When each was, a line a row (a reader that keeps the slow pictures' alone: XBOX360_FLIP_TIMES).
+        snprintf(path, sizeof path, "%s/vcpu%u.times", dir, i);
+        if (FILE *times = fopen(path, "w")) {
+            for (const auto &row : sm.rows) fprintf(times, "%llu\n", static_cast<unsigned long long>(row.back()));
+            fclose(times);
+        }
     }
+    for (auto &h : host_samples) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/host-%s.csv", dir, h.name.c_str());
+        FILE *f = fopen(path, "w");
+        snprintf(path, sizeof path, "%s/host-%s.times", dir, h.name.c_str());
+        FILE *times = fopen(path, "w");
+        for (const auto &row : h.rows) {
+            if (f) fprintf(f, "%llu", static_cast<unsigned long long>(row[0]));
+            for (size_t k = 1; k + 1 < row.size() && row[k]; ++k) {
+                if (f) fprintf(f, ",%llx", static_cast<unsigned long long>(row[k]));
+                addresses.push_back(row[k]);
+            }
+            if (f) fputc('\n', f);
+            if (times) fprintf(times, "%llu\n", static_cast<unsigned long long>(row.back()));
+        }
+        if (f) fclose(f);
+        if (times) fclose(times);
+        std::fprintf(stderr, "[el1] thread %s: %zu samples\n", h.name.c_str(), h.rows.size());
+        mach_port_deallocate(mach_task_self(), h.thread);
+    }
+    host_samples.clear();
     std::sort(addresses.begin(), addresses.end());
     addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
     char path[600];
@@ -1810,7 +1906,7 @@ int enter(int (*fn)(void *), void *arg) {
             sampler.in_vm.store(false, std::memory_order_release);
             sampler.outside.store(4, std::memory_order_relaxed);
             if (exit_info->reason == HV_EXIT_REASON_CANCELED && sampler.due.exchange(false, std::memory_order_acq_rel)) {
-                std::array<uint64_t, 20> row{};
+                vcpu_sample_row row{};
                 row[0] = 1;
                 uint64_t fp{}, sp{};
                 EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &row[1]));
@@ -1827,6 +1923,7 @@ int enter(int (*fn)(void *), void *arg) {
                     fp = frame[0];
                 }
                 const std::lock_guard held(sampler.lock);
+                row.back() = host_thread_counter();
                 sampler.rows.push_back(row);
             }
         }

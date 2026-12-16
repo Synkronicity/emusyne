@@ -2932,6 +2932,10 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
                      resolve ? "a resolve into the surface shown" : "surface", address, changed || resolve ? "" : " (the same)", tls_cpu ? "thread " : "the GPU ",
                      tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 0, (static_cast<double>(now) - static_cast<double>(blank)) / 3.2e6);
     }
+    // XBOX360_FLIP_TIMES=1: each picture's flip by the host's counter (the vCPU sampler's clock, mach_absolute_time on macOS).
+    static const bool flip_times = test_env("XBOX360_FLIP_TIMES") != nullptr;
+    if (flip_times && (changed || resolve))
+        std::fprintf(stderr, "[flip at] %llu frame %llu\n", static_cast<unsigned long long>(host_clock.counter()), static_cast<unsigned long long>(frames));
     if (resolve || !changed) return;
     xenos_gpu.cp.front_address.store(address & 0x1ffff000u, std::memory_order_relaxed);
     XENOS::present_request r{};
