@@ -1374,9 +1374,9 @@ static void replay_mouse_poll(void *, i32 &dx, i32 &dy, i32 &dw, u32 &buttons) {
 // monitor's actual refresh rate, pace to the MONITOR's rate instead (e.g. 59.94 -> 60.00) so VSync presents
 // land 1:1 and the periodic refresh-mismatch judder disappears (the game then runs ~0.1% off-speed). Off by
 // default; falls back to the guest rate when off, no window, or the rates differ by more than 3%.
-static double snapped_pace_fps(double guest_fps, AppSettings &settings, SDL_Window *window) {
+static double snapped_pace_fps(double guest_fps, const AppSettings &settings, SDL_Window *window) {
     if (guest_fps <= 0.0) guest_fps = 60.0;
-    if (!settings.get_setting_bool("snap_refresh", false) || !window) return guest_fps;
+    if (!settings.get<setting::snap_refresh>() || !window) return guest_fps;
     double hz = 0.0;
     if (const u64 period = refresh_period_ns()) hz = 1e9 / double(period);
     else if (const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); m && m->refresh_rate > 0.0f)
@@ -4744,7 +4744,7 @@ u64 imgui_emusyne_app::xbox_display_sync_period() const
 {
 #if EMUSYNE_HAS_CORE(xbox)
     if (!fsys || !fsys->sys || which != jsm::systems::XBOX || vrr_display || benchmark_mode || replaying || rec_file ||
-        !settings.get_setting_bool("snap_refresh", false) || g_vsync_virtual.load(std::memory_order_relaxed))
+        !settings.get<setting::snap_refresh>() || g_vsync_virtual.load(std::memory_order_relaxed))
         return 0;
     const u64 period = refresh_period_ns();
     if (!period) return 0;
@@ -9175,8 +9175,8 @@ void imgui_emusyne_app::render_settings_page_general()
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", vrr_display_help);
 #endif
     {
-        bool snap = settings.get_setting_bool("snap_refresh", false);
-        if (ImGui::Checkbox("Sync to the display's refresh rate", &snap)) settings.set_setting_bool("snap_refresh", snap);
+        bool snap = settings.get<setting::snap_refresh>();
+        if (ImGui::Checkbox("Sync to the display's refresh rate", &snap)) settings.set<setting::snap_refresh>(snap);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", snap_refresh_help);
     }
 

@@ -57,6 +57,7 @@ target_sources(
         src/ui_script.h
         src/app_settings.cpp
         src/app_settings.h
+        src/settings_table.h
         src/bios_service.cpp
         src/bios_service.h
         src/emu_thread.h
