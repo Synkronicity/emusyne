@@ -93,6 +93,7 @@ struct core {
     // The counter's ticks in the renderer's hooks (handing a batch over, waiting for one, a write
     // after it): host calls at EL1.
     std::atomic<u64> renderer_ticks{0};
+    std::atomic<u64> run_ticks{0}; // the ring's runs, host counter ticks
     // XBOX360_WAIT_REASONS=1: the waits' reasons (hex numbers blanked) counted with their time;
     // printed and cleared by print_wait_reasons (the profile's end).
     static void print_wait_reasons(double seconds);

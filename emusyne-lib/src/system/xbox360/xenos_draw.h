@@ -347,6 +347,8 @@ struct renderer_port {
     // For a profiler on the host: the render worker's time drawing jobs (nanoseconds), the jobs
     // drawn, and the time hand-overs waited for room in its queue.
     void (*times)(void *context, u64 &busy_ns, u64 &jobs, u64 &queue_wait_ns){};
+    // The host GPU's time on the batches done so far (nanoseconds; counted where XBOX360_RENDER_TIMES is 4 or 5).
+    u64 (*gpu_busy)(void *context){};
     // The serial of the newest resolve whose bytes are in RAM (render_command::serial; retired in
     // order): pending resolves up to it are pending no more.
     u64 (*retired_serial)(void *context){};

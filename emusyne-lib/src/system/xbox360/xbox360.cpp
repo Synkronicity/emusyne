@@ -1941,12 +1941,14 @@ void core::run_free(u64 budget) {
             }
         }
         {
-            // XBOX360_HOST_CORES=3: a Xenon core's two threads on one host thread (core_loop).
+            // A Xenon core's two threads on one host thread (core_loop): three host cores, the default (the owner,
+            // 2026-12-16: "we should default to 3. We're on a power budget"). XBOX360_HOST_CORES=6: a host thread each.
             const char *cores = test_env("XBOX360_HOST_CORES");
+            const unsigned long asked = cores ? std::strtoul(cores, nullptr, 10) : 0;
             core_mode = false;
-            if (cores && std::strtoul(cores, nullptr, 10) == 3) {
+            if (asked != 6) {
                 if (dec_local && arm_running && device_timeline && g_cpu_workers.start) core_mode = true;
-                else
+                else if (asked == 3)
                     std::fprintf(stderr, "[xbox360] XBOX360_HOST_CORES=3 needs each vCPU's own timer (EL1, XBOX360_LOCAL_DEC and "
                                          "XBOX360_DEC_ARM_RUNNING on) and the device thread's timeline: six host threads as before\n");
             }
@@ -1966,7 +1968,7 @@ void core::run_free(u64 budget) {
         else pool.kick.notify_all();
         std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on %s%s\n",
                      static_cast<unsigned long long>(machine_cycles),
-                     core_mode ? "three host threads, a core's two on each (XBOX360_HOST_CORES=3)" : "host threads of their own",
+                     core_mode ? "three host threads, a core's two on each" : "host threads of their own (XBOX360_HOST_CORES=6)",
                      device_timeline ? ", the timeline and the GPU on a device thread" : device_thread ? ", the GPU on a device thread" : "");
     }
     PPC::core &c0 = threads[0];
@@ -4492,9 +4494,13 @@ void core::rt_hitch(u64 now) {
     hitch_still = 0;
     u64 busy = 0, jobs = 0, queue = 0;
     if (xenos_gpu.cp.renderer.times) xenos_gpu.cp.renderer.times(xenos_gpu.cp.renderer.context, busy, jobs, queue);
+    const u64 gpu = xenos_gpu.cp.renderer.gpu_busy ? xenos_gpu.cp.renderer.gpu_busy(xenos_gpu.cp.renderer.context) : 0;
+    const u64 ring = xenos_gpu.cp.run_ticks.load(std::memory_order_relaxed), ring_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
     const double hz = static_cast<double>(host_clock.counter_hz);
     const u64 gap = hitch_counter ? static_cast<u64>(static_cast<double>(now - hitch_counter) / hz * 1e9) : 0;
-    if (hitch_counter && gap >= hitch_ns && hitch_lines < 2000) {
+    // XBOX360_HITCH_FROM=frame: none before it, and 20,000 lines in place of 2,000.
+    static const u64 hitch_from = test_env("XBOX360_HITCH_FROM") ? std::strtoull(test_env("XBOX360_HITCH_FROM"), nullptr, 0) : 0;
+    if (hitch_counter && gap >= hitch_ns && frames >= hitch_from && hitch_lines < (hitch_from ? 20000u : 2000u)) {
         ++hitch_lines;
         char stamp[16];
         wall_stamp(stamp);
@@ -4510,8 +4516,12 @@ void core::rt_hitch(u64 now) {
             std::fprintf(stderr, " t%u %.0f%%/%.1f", t,
                          100.0 * static_cast<double>(perf_run_ticks[t].load(std::memory_order_relaxed) - hitch_run[t]) / hz / std::max(wall, 1e-9),
                          PPC::jit::cycle_tally ? static_cast<double>(rt_tally(t, now) - hitch_cycles[t]) / std::max(wall, 1e-9) / 1e9 : 0.0);
-        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "; GPU %.0f ms, ring %.0f ms (%.0f waiting for the renderer)\n", static_cast<double>(gpu - hitch_gpu) / 1e6,
+                     static_cast<double>(ring - hitch_ring) / hz * 1e3, static_cast<double>(ring_wait - hitch_ring_wait) / hz * 1e3);
     }
+    hitch_gpu = gpu;
+    hitch_ring = ring;
+    hitch_ring_wait = ring_wait;
     hitch_counter = now;
     hitch_pictures = pictures;
     hitch_machine = machine_cycles;

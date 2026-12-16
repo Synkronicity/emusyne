@@ -251,7 +251,8 @@ struct core final : jsm_system {
     // where its deadline differs, and leaves it armed when woken before it (a later expiry while the
     // thread runs only wakes it); disarmed when free running stops.
     std::array<u64, HOST_THREADS> timer_at{};
-    // XBOX360_HOST_CORES=3: the six guest threads on three host threads, a Xenon core's two on each (the
+    // Three host cores, the default (XBOX360_HOST_CORES=6: a host thread each): the six guest threads on three host
+    // threads, a Xenon core's two on each (the
     // machine's thread: 0 and 1; worker 1: 2 and 3; worker 2: 4 and 5; workers 3-5 only compile), in
     // place of a host thread each (6, the default). A core's host thread gives each of its threads a
     // turn in turn; the one runnable alone runs until something ends its chunk (a kick, its timer, a
@@ -1008,7 +1009,7 @@ struct core final : jsm_system {
     // time: read ahead, each thread's held at the most it saw once play put the clock back, the game's time
     // standing still for as long as the pause had been). Begun at pause() itself where the machine is between
     // frames (else at the frame's end); a frame run before play() (the frontend may run one more) runs threads 0
-    // and the devices only; the first frame after play() ends it. Not in three-core mode (XBOX360_HOST_CORES=3).
+    // and the devices only; the first frame after play() ends it. Not in three-core mode (core_mode, the default).
     std::atomic<bool> pause_asked{false}, free_hold{false};
     std::mutex hold_lock;
     std::atomic<u32> held_threads{0};
@@ -1031,6 +1032,7 @@ struct core final : jsm_system {
     // wall clock's time and what the machine did in it (the first 2000; rt_hitch).
     u64 hitch_ns{100'000'000}, hitch_counter{}, hitch_pictures{}, hitch_machine{}, hitch_wait{}, hitch_lines{}, hitch_still{};
     u64 hitch_render_busy{}, hitch_render_jobs{}, hitch_render_queue{}, hitch_holds{};
+    u64 hitch_gpu{}, hitch_ring{}, hitch_ring_wait{}; // ... the host GPU's time, the ring's and its waits for the renderer
     std::array<u64, THREADS> hitch_run{}, hitch_cycles{};
     void rt_hitch(u64 now);
     void real_time_start();

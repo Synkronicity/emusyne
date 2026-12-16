@@ -905,6 +905,17 @@ bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
 }
 
 bool core::run(char *why, size_t why_size) {
+    // For the frontend's and the slow pictures' lines: its time, what it waits for the renderer in it counted in renderer_ticks.
+    struct run_timer {
+        std::atomic<u64> &total;
+        u64 from;
+        static u64 now() {
+            u64 t;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+            return t;
+        }
+        ~run_timer() { total.fetch_add(now() - from, std::memory_order_relaxed); }
+    } timed{run_ticks, run_timer::now()};
     // A session of the RAM write log, opened by the run's first texture (texture_index::session,
     // capture): the pages written since the last folded in then, those its textures were read from
     // armed at the run's end. A run that reads no texture (a held ring's poll) opens none. Without
