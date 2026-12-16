@@ -525,6 +525,8 @@ public:
 
 private:
     mINI::INIStructure m_ini;
+    // A section in place (getters read it there; a reference stays good until the ini gains a section).
+    const mINI::INIMap<std::string> &ini_section(const std::string &name) const;
     // What a transient setter replaced, by section and key (nullopt: nothing was set): save() writes
     // these values, so a run's overrides (a benchmark's saves folder and options) never reach the ini
     // through some other setting's save. A persistent set of the same key ends its shadow.

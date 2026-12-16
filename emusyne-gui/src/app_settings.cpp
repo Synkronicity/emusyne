@@ -285,6 +285,16 @@ std::string AppSettings::ini_path() const
     return m_mode == ProfileMode::Portable ? portable_ini_path() : installed_ini_path();
 }
 
+// A section as it is kept, or an empty one where there is none. mINI's get() returns a copy of the whole section,
+// every key and value of it, for each value read; a getter reads in place. operator[] adds nothing to a section that
+// is there.
+const mINI::INIMap<std::string> &AppSettings::ini_section(const std::string &name) const
+{
+    static const mINI::INIMap<std::string> none;
+    if (!m_ini.has(name)) return none;
+    return const_cast<mINI::INIStructure &>(m_ini)[name];
+}
+
 std::string AppSettings::section_for(jsm::systems sys)
 {
     const char* cli = sys_to_cli(sys);
@@ -816,7 +826,7 @@ std::string AppSettings::get_last_dir(jsm::systems sys) const
 {
     std::string sec = section_for(sys);
     if (sec.empty() || !m_ini.has(sec)) return "";
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("last_dir")) return "";
     return s.get("last_dir");
 }
@@ -836,7 +846,7 @@ std::string AppSettings::get_bios_dir(const char* slug) const
 {
     std::string sec = std::string("bios.") + slug;
     if (!m_ini.has(sec)) return "";
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("dir")) return "";
     return s.get("dir");
 }
@@ -853,7 +863,7 @@ std::string AppSettings::get_bios_file(const char *slug, std::string_view filena
     if (member) member->clear();
     const std::string sec = std::string("bios_files.") + slug, key(filename);
     if (!m_ini.has(sec)) return "";
-    const auto &s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(key)) return "";
     if (member && s.has(key + "|member")) *member = s.get(key + "|member");
     return s.get(key);
@@ -1052,7 +1062,7 @@ void AppSettings::clear_recent()
 AppSettings::OnBootAction AppSettings::get_on_boot_action() const
 {
     if (!m_ini.has("settings")) return OnBoot_Play;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("on_boot")) return OnBoot_Play;
     try {
         int v = std::stoi(sec.get("on_boot"));
@@ -1071,7 +1081,7 @@ void AppSettings::set_on_boot_action(OnBootAction a)
 int AppSettings::get_ff_speed_global() const
 {
     if (!m_ini.has("settings")) return 800;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("ff_speed")) return 800;
     try { return std::stoi(sec.get("ff_speed")); } catch (...) { return 800; }
 }
@@ -1084,7 +1094,7 @@ void AppSettings::set_ff_speed_global(int pct)
 
 int AppSettings::get_persistent_store_sync_interval_ms() const {
     if (!m_ini.has("settings")) return 10000;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("persistent_store_sync_interval_ms")) return 10000;
     try {
         int v = std::stoi(sec.get("persistent_store_sync_interval_ms"));
@@ -1102,7 +1112,7 @@ void AppSettings::set_persistent_store_sync_interval_ms(int ms) {
 
 bool AppSettings::get_persistent_store_sync_on_pause() const {
     if (!m_ini.has("settings")) return true;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("persistent_store_sync_on_pause")) return true;
     try {
         return std::stoi(sec.get("persistent_store_sync_on_pause")) != 0;
@@ -1118,7 +1128,7 @@ void AppSettings::set_persistent_store_sync_on_pause(bool v) {
 
 std::string AppSettings::get_x87_note_publication() const {
     if (!m_ini.has("compatibility")) return "packed";
-    const auto sec = m_ini.get("compatibility");
+    const auto &sec = ini_section("compatibility");
     if (!sec.has("x87_note_publication")) return "packed";
     return sec.get("x87_note_publication");
 }
@@ -1140,7 +1150,7 @@ void AppSettings::set_x87_note_publication(const char* value) {
 bool AppSettings::get_rtc_default_user() const
 {
     if (!m_ini.has("settings")) return false;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("rtc_default_user")) return false;
     try { return std::stoi(sec.get("rtc_default_user")) != 0; } catch (...) { return false; }
 }
@@ -1156,7 +1166,7 @@ int AppSettings::get_ff_speed_core(const char* core_key) const
     if (!core_key || !core_key[0]) return 0;
     std::string sec = std::string("core.") + core_key;
     if (!m_ini.has(sec)) return 0;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("ff_speed")) return 0;
     try { return std::stoi(s.get("ff_speed")); } catch (...) { return 0; }
 }
@@ -1186,7 +1196,7 @@ int AppSettings::effective_ff_speed(const char* core_key) const
 bool AppSettings::get_fullscreen() const
 {
     if (!m_ini.has("settings")) return false;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("fullscreen")) return false;
     try { return std::stoi(sec.get("fullscreen")) != 0; } catch (...) { return false; }
 }
@@ -1200,7 +1210,7 @@ void AppSettings::set_fullscreen(bool enabled)
 u32 AppSettings::get_audio_output_rate() const
 {
     if (!m_ini.has("settings")) return 0;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("audio_output_rate")) return 0;
     try { return static_cast<u32>(std::stoul(sec.get("audio_output_rate"))); } catch (...) { return 0; }
 }
@@ -1214,7 +1224,7 @@ void AppSettings::set_audio_output_rate(u32 rate)
 int AppSettings::get_audio_prime_padding() const
 {
     if (!m_ini.has("settings")) return 1; // default: quarter-frame ramp
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("audio_prime_padding")) return 1;
     try {
         int v = std::stoi(sec.get("audio_prime_padding"));
@@ -1325,7 +1335,7 @@ void AppSettings::set_voice_device(std::string_view label, bool output, const st
 bool AppSettings::get_show_save_manager() const
 {
     if (!m_ini.has("settings")) return false;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("show_save_manager")) return false;
     try { return std::stoi(sec.get("show_save_manager")) != 0; } catch (...) { return false; }
 }
@@ -1339,7 +1349,7 @@ void AppSettings::set_show_save_manager(bool v)
 bool AppSettings::get_show_media() const
 {
     if (!m_ini.has("settings")) return true;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("show_media")) return true;
     try { return std::stoi(sec.get("show_media")) != 0; } catch (...) { return true; }
 }
@@ -1355,7 +1365,7 @@ bool AppSettings::get_debug_window_open(const char* core_key, const char* window
     if (!core_key || !core_key[0] || !window_key || !window_key[0]) return default_val;
     std::string sec = std::string("debug_windows.") + core_key;
     if (!m_ini.has(sec)) return default_val;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(window_key)) return default_val;
     return s.get(window_key) == "1";
 }
@@ -1370,7 +1380,7 @@ void AppSettings::set_debug_window_open(const char* core_key, const char* window
 float AppSettings::get_virtual_scale() const
 {
     if (!m_ini.has("settings")) return 0.70f;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("virtual_scale")) return 0.70f;
     float v = 0.70f;
     try { v = std::stof(sec.get("virtual_scale")); } catch (...) { v = 0.70f; }
@@ -1392,7 +1402,7 @@ void AppSettings::set_virtual_scale(float s)
 std::optional<bool> AppSettings::get_steel_battalion_panel_open() const
 {
     if (!m_ini.has("steel_battalion_panel")) return std::nullopt;
-    auto sec = m_ini.get("steel_battalion_panel");
+    const auto &sec = ini_section("steel_battalion_panel");
     if (!sec.has("open")) return std::nullopt;
     try { return std::stoi(sec.get("open")) != 0; } catch (...) { return std::nullopt; }
 }
@@ -1406,7 +1416,7 @@ void AppSettings::set_steel_battalion_panel_open(bool open)
 int AppSettings::get_steel_battalion_panel_lamps() const
 {
     if (!m_ini.has("steel_battalion_panel")) return 0;
-    auto sec = m_ini.get("steel_battalion_panel");
+    const auto &sec = ini_section("steel_battalion_panel");
     if (!sec.has("lamps")) return 0;
     try { return std::clamp(std::stoi(sec.get("lamps")), 0, 1); } catch (...) { return 0; }
 }
@@ -1421,7 +1431,7 @@ bool AppSettings::get_steel_battalion_panel_rect(int port, f32 rect[4]) const
 {
     const std::string key = "port" + std::to_string(port);
     if (!m_ini.has("steel_battalion_panel")) return false;
-    auto sec = m_ini.get("steel_battalion_panel");
+    const auto &sec = ini_section("steel_battalion_panel");
     if (!sec.has(key)) return false;
     f32 read[4]{};
     if (std::sscanf(sec.get(key).c_str(), "%f %f %f %f", &read[0], &read[1], &read[2], &read[3]) != 4) return false;
@@ -1443,7 +1453,7 @@ float AppSettings::get_play_window_zoom(jsm::systems sys) const
 {
     std::string sec = section_for(sys);
     if (sec.empty() || !m_ini.has(sec)) return 1.0f;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("play_window_zoom")) return 1.0f;
 
     float zoom = 1.0f;
@@ -1478,7 +1488,7 @@ u32 AppSettings::get_display_layout(jsm::systems sys) const
 {
     std::string sec = section_for(sys);
     if (sec.empty() || !m_ini.has(sec)) return 0;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("display_layout")) return 0;
     try { return static_cast<u32>(std::stoul(s.get("display_layout"))); } catch (...) { return 0; }
 }
@@ -1497,7 +1507,7 @@ u32 AppSettings::get_display_layout_fav(jsm::systems sys, u32 fav_idx) const
     std::string key = std::string("display_layout_fav") + std::to_string(fav_idx);
     u32 def = (fav_idx == 0) ? 2u : 1u; // defaults: SideBySide=2, Swapped=1
     if (sec.empty() || !m_ini.has(sec)) return def;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(key)) return def;
     try { return static_cast<u32>(std::stoul(s.get(key))); } catch (...) { return def; }
 }
@@ -1519,7 +1529,7 @@ Binding AppSettings::get_hotkey(const char* action) const
 {
     if (!action || !action[0]) return Binding{};
     if (!m_ini.has("hotkeys")) return Binding{};
-    auto sec = m_ini.get("hotkeys");
+    const auto &sec = ini_section("hotkeys");
     if (!sec.has(action)) return Binding{};
     return Binding::from_ini(sec.get(action));
 }
@@ -1591,7 +1601,7 @@ const char* AppSettings::sys_to_core_key(jsm::systems sys)
 std::string AppSettings::get_saves_dir() const
 {
     if (!m_ini.has("settings")) return {};
-    auto s = m_ini.get("settings");
+    const auto &s = ini_section("settings");
     if (!s.has("saves_dir")) return {};
     return resolved_path(s.get("saves_dir"));
 }
@@ -1708,7 +1718,7 @@ void AppSettings::shadow_transient(const std::string &section, const std::string
 bool AppSettings::get_states_in_saves_dir_global() const
 {
     if (!m_ini.has("settings")) return false;
-    auto s = m_ini.get("settings");
+    const auto &s = ini_section("settings");
     if (!s.has("states_in_saves_dir")) return false;
     return s.get("states_in_saves_dir") == "1";
 }
@@ -1721,7 +1731,7 @@ void AppSettings::set_states_in_saves_dir_global(bool v)
 bool AppSettings::get_sram_in_saves_dir_global() const
 {
     if (!m_ini.has("settings")) return false;
-    auto s = m_ini.get("settings");
+    const auto &s = ini_section("settings");
     if (!s.has("sram_in_saves_dir")) return false;
     return s.get("sram_in_saves_dir") == "1";
 }
@@ -1733,7 +1743,7 @@ void AppSettings::set_sram_in_saves_dir_global(bool v)
 
 bool AppSettings::get_restore_persistent_stores_from_state_global() const {
     if (!m_ini.has("settings")) return false;
-    auto s = m_ini.get("settings");
+    const auto &s = ini_section("settings");
     if (!s.has("restore_persistent_stores_from_state")) return false;
     return s.get("restore_persistent_stores_from_state") == "1";
 }
@@ -1766,7 +1776,7 @@ static bool core_get_bool(const mINI::INIStructure& ini,
 bool AppSettings::get_show_virtual_controller_global() const
 {
     if (!m_ini.has("settings")) return true;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("show_virtual_controller")) return true;
     try { return std::stoi(sec.get("show_virtual_controller")) != 0; } catch (...) { return true; }
 }
@@ -1779,7 +1789,7 @@ void AppSettings::set_show_virtual_controller_global(bool v)
 bool AppSettings::get_show_virtual_keyboard_global() const
 {
     if (!m_ini.has("settings")) return true;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("show_virtual_keyboard")) return true;
     try { return std::stoi(sec.get("show_virtual_keyboard")) != 0; } catch (...) { return true; }
 }
@@ -1792,7 +1802,7 @@ void AppSettings::set_show_virtual_keyboard_global(bool v)
 bool AppSettings::get_stick_as_dpad() const
 {
     if (!m_ini.has("settings")) return true;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has("stick_as_dpad")) return true; // default: on
     try { return std::stoi(sec.get("stick_as_dpad")) != 0; } catch (...) { return true; }
 }
@@ -1805,7 +1815,7 @@ void AppSettings::set_stick_as_dpad(bool v)
 std::string AppSettings::get_console_value(const char *key) const
 {
     if (!key || !m_ini.has("console")) return {};
-    auto sec = m_ini.get("console");
+    const auto &sec = ini_section("console");
     return sec.has(key) ? sec.get(key) : std::string();
 }
 void AppSettings::set_console_value(const char *key, const char *value)
@@ -1817,7 +1827,7 @@ void AppSettings::set_console_value(const char *key, const char *value)
 std::string AppSettings::get_xbox_hard_disk() const
 {
     if (!m_ini.has("xbox_hard_disk")) return {};
-    auto section = m_ini.get("xbox_hard_disk");
+    const auto &section = ini_section("xbox_hard_disk");
     return section.has("path") ? resolved_path(section.get("path")) : std::string();
 }
 void AppSettings::set_xbox_hard_disk(const std::string &path)
@@ -1832,7 +1842,7 @@ bool AppSettings::disk_listed(const char *section, const std::string &path) cons
 {
     if (path.empty() || !m_ini.has(section)) return false;
     const std::string wanted = usage_path(path.c_str());
-    for (const auto &entry : m_ini.get(section))
+    for (const auto &entry : ini_section(section))
         if (entry.second == wanted || resolved_path(entry.second) == wanted) return true;
     return false;
 }
@@ -1855,7 +1865,7 @@ void AppSettings::note_xemu_dashboard_answered(const std::string &path) { note_d
 bool AppSettings::get_setting_bool(const char* key, bool def) const
 {
     if (!key || !m_ini.has("settings")) return def;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has(key)) return def;
     try { return std::stoi(sec.get(key)) != 0; } catch (...) { return def; }
 }
@@ -1868,7 +1878,7 @@ void AppSettings::set_setting_bool(const char* key, bool v)
 int AppSettings::get_setting_int(const char* key, int def) const
 {
     if (!key || !m_ini.has("settings")) return def;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has(key)) return def;
     try { return std::stoi(sec.get(key)); } catch (...) { return def; }
 }
@@ -1882,7 +1892,7 @@ void AppSettings::set_setting_int(const char* key, int v)
 std::string AppSettings::get_setting_string(const char *key, const std::string &def) const
 {
     if (!key || !m_ini.has("settings")) return def;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     return sec.has(key) ? sec.get(key) : def;
 }
 void AppSettings::set_setting_string(const char *key, const std::string &value)
@@ -1895,7 +1905,7 @@ void AppSettings::set_setting_string(const char *key, const std::string &value)
 f32 AppSettings::get_setting_float(const char *key, f32 def) const
 {
     if (!key || !m_ini.has("settings")) return def;
-    auto sec = m_ini.get("settings");
+    const auto &sec = ini_section("settings");
     if (!sec.has(key)) return def;
     try { return std::stof(sec.get(key)); } catch (...) { return def; }
 }
@@ -2045,7 +2055,7 @@ int AppSettings::get_state_slot(const char* core_key) const
     if (!core_key || !core_key[0]) return 0;
     std::string sec = std::string("core.") + core_key;
     if (!m_ini.has(sec)) return 0;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("state_slot")) return 0;
     try { int v = std::stoi(s.get("state_slot")); return (v >= 0 && v <= 9) ? v : 0; }
     catch (...) { return 0; }
@@ -2203,7 +2213,7 @@ Binding AppSettings::get_input_axis(const char* core_key, int player, int axis_i
     std::string sec = std::string("input.") + core_key + ".p" + std::to_string(player);
     std::string key = axis_ini_key(axis_id, positive, pad);
     if (!m_ini.has(sec)) return Binding{};
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(key)) return Binding{};
     return Binding::from_ini(s.get(key));
 }
@@ -2243,7 +2253,7 @@ Binding AppSettings::get_input_control(const char* core_key, int player, std::st
 {
     const auto [sec, key] = control_ini_slot(core_key, player, device_type, control, pad);
     if (sec.empty() || !m_ini.has(sec)) return Binding{};
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(key)) return Binding{};
     return Binding::from_ini(s.get(key));
 }
@@ -2337,7 +2347,7 @@ void AppSettings::clear_generic_all()
 
 bool AppSettings::has_generic_bindings() const
 {
-    return m_ini.has(generic_section) && m_ini.get(generic_section).size() > 0;
+    return m_ini.has(generic_section) && ini_section(generic_section).size() > 0;
 }
 
 static std::string type_section(std::string_view device_type)
@@ -2387,7 +2397,7 @@ void AppSettings::clear_type_all(std::string_view device_type)
 std::string AppSettings::get_port_type(const char* core_key, int player) const
 {
     if (!core_key || !core_key[0] || player < 1 || player > 4 || !m_ini.has("input.ports")) return {};
-    auto s = m_ini.get("input.ports");
+    const auto &s = ini_section("input.ports");
     const std::string key = std::string(core_key) + ".p" + std::to_string(player);
     return s.has(key) ? s.get(key) : std::string();
 }
@@ -2411,7 +2421,7 @@ int AppSettings::get_game_video_option(const char* core_key, const char* game_id
 {
     std::string sec = game_video_section(core_key, game_id);
     if (sec.empty() || !key || !m_ini.has(sec)) return -1;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(key)) return -1;
     try { return std::stoi(s.get(key)); } catch (...) { return -1; }
 }
@@ -2458,8 +2468,8 @@ void AppSettings::move_game_settings(const char *core_key, const char *from, con
 bool AppSettings::get_game_input_flag(const char* core_key, const char* game_id, int player, const std::string &key) const
 {
     const std::string sec = game_input_section(core_key, game_id, player);
-    if (sec.empty() || !m_ini.has(sec) || !m_ini.get(sec).has(key)) return false;
-    try { return std::stoi(m_ini.get(sec).get(key)) != 0; } catch (...) { return false; }
+    if (sec.empty() || !m_ini.has(sec) || !ini_section(sec).has(key)) return false;
+    try { return std::stoi(ini_section(sec).get(key)) != 0; } catch (...) { return false; }
 }
 
 void AppSettings::set_game_input_flag(const char* core_key, const char* game_id, int player, const std::string &key, bool on)
@@ -2473,8 +2483,8 @@ void AppSettings::set_game_input_flag(const char* core_key, const char* game_id,
 int AppSettings::get_game_input_percent(const char* core_key, const char* game_id, int player, const std::string &key) const
 {
     const std::string sec = game_input_section(core_key, game_id, player);
-    if (sec.empty() || !m_ini.has(sec) || !m_ini.get(sec).has(key)) return 0;
-    try { return std::clamp(std::stoi(m_ini.get(sec).get(key)), 0, 95); } catch (...) { return 0; }
+    if (sec.empty() || !m_ini.has(sec) || !ini_section(sec).has(key)) return 0;
+    try { return std::clamp(std::stoi(ini_section(sec).get(key)), 0, 95); } catch (...) { return 0; }
 }
 
 void AppSettings::set_game_input_percent(const char* core_key, const char* game_id, int player, const std::string &key, int percent)
@@ -2489,7 +2499,7 @@ bool AppSettings::get_game_input_invert_y(const char* core_key, const char* game
 {
     std::string sec = game_input_section(core_key, game_id, player);
     if (sec.empty() || !m_ini.has(sec)) return false;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("invert_y")) return false;
     try { return std::stoi(s.get("invert_y")) != 0; } catch (...) { return false; }
 }
@@ -2506,7 +2516,7 @@ bool AppSettings::get_game_input_invert_right_y(const char* core_key, const char
 {
     std::string sec = game_input_section(core_key, game_id, player);
     if (sec.empty() || !m_ini.has(sec)) return false;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("invert_right_y")) return false;
     try { return std::stoi(s.get("invert_right_y")) != 0; } catch (...) { return false; }
 }
@@ -2523,7 +2533,7 @@ int AppSettings::get_game_input_dead_zone(const char* core_key, const char* game
 {
     std::string sec = game_input_section(core_key, game_id, player);
     if (sec.empty() || !m_ini.has(sec)) return 0;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     // dead_zone: the first, both-sticks setting, until a stick has its own.
     const char *key = right ? "dead_zone_right" : "dead_zone_left";
     if (!s.has(key)) key = "dead_zone";
@@ -2543,7 +2553,7 @@ int AppSettings::get_game_input_trigger_dead_zone(const char* core_key, const ch
 {
     std::string sec = game_input_section(core_key, game_id, player);
     if (sec.empty() || !m_ini.has(sec)) return 0;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     const char *key = right ? "trigger_dead_zone_right" : "trigger_dead_zone_left";
     if (!s.has(key)) return 0;
     try { return std::clamp(std::stoi(s.get(key)), 0, 95); } catch (...) { return 0; }
@@ -2806,7 +2816,7 @@ Binding AppSettings::get_chassis_hotkey(const char* core_key, JKEYS dbcid) const
     if (!ikey) return Binding{};
     std::string sec = std::string("chassis.") + core_key;
     if (!m_ini.has(sec)) return Binding{};
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(ikey)) return Binding{};
     return Binding::from_ini(s.get(ikey));
 }
@@ -2846,7 +2856,7 @@ i32 AppSettings::get_core_option(const char* core_key, const char* opt_key, i32 
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return default_val;
     std::string sec = std::string("core_opts.") + core_key;
     if (!m_ini.has(sec)) return default_val;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(opt_key)) return default_val;
     try { return static_cast<i32>(std::stoi(s.get(opt_key))); } catch (...) { return default_val; }
 }
@@ -2883,7 +2893,7 @@ std::string AppSettings::get_core_option_str(const char* core_key, const char* o
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return default_val ? default_val : "";
     std::string sec = std::string("core_opts.") + core_key;
     if (!m_ini.has(sec)) return default_val ? default_val : "";
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(opt_key)) return default_val ? default_val : "";
     return s.get(opt_key);
 }
@@ -2892,7 +2902,7 @@ bool AppSettings::core_option_set(const char* core_key, const char* opt_key) con
 {
     if (!core_key || !core_key[0] || !opt_key || !opt_key[0]) return false;
     const std::string sec = std::string("core_opts.") + core_key;
-    return m_ini.has(sec) && m_ini.get(sec).has(opt_key);
+    return m_ini.has(sec) && ini_section(sec).has(opt_key);
 }
 
 void AppSettings::set_core_option_str(const char* core_key, const char* opt_key, const char* value)
@@ -2967,8 +2977,8 @@ std::string AppSettings::get_resource_binding_path(jsm::systems system, const ch
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     if (!mode || !get_hardware_catalog().find_launch_resource(*mode, {slot_id})) return {};
     const std::string section = resource_section(mode->id.value);
-    if (!m_ini.has(section) || !m_ini.get(section).has(slot_id)) return {};
-    return resolved_path(m_ini.get(section).get(slot_id));
+    if (!m_ini.has(section) || !ini_section(section).has(slot_id)) return {};
+    return resolved_path(ini_section(section).get(slot_id));
 }
 
 bool AppSettings::set_resource_binding_path(jsm::systems system, const char *slot_id, const char *path) {
@@ -3070,8 +3080,8 @@ std::string AppSettings::get_selected_peripheral_profile(jsm::systems system) co
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     if (!mode) return "Default";
     const std::string section = peripheral_section(mode->id.value);
-    if (!m_ini.has(section) || !m_ini.get(section).has("selected")) return "Default";
-    const std::string selected = m_ini.get(section).get("selected");
+    if (!m_ini.has(section) || !ini_section(section).has("selected")) return "Default";
+    const std::string selected = ini_section(section).get("selected");
     return selected.empty() ? "Default" : selected;
 }
 
@@ -3081,8 +3091,8 @@ std::string AppSettings::get_selected_peripheral_profile(jsm::systems system, st
     if (!mode) return get_selected_peripheral_profile(system);
     const std::string section = peripheral_section(mode->id.value) + ".games";
     const std::string key = peripheral_game_selection_key(game_id);
-    if (!m_ini.has(section) || !m_ini.get(section).has(key)) return get_selected_peripheral_profile(system);
-    const std::string selected = m_ini.get(section).get(key);
+    if (!m_ini.has(section) || !ini_section(section).has(key)) return get_selected_peripheral_profile(system);
+    const std::string selected = ini_section(section).get(key);
     return selected.empty() ? get_selected_peripheral_profile(system) : selected;
 }
 
@@ -3091,7 +3101,7 @@ bool AppSettings::has_game_peripheral_profile_selection(jsm::systems system, std
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
     if (!mode) return false;
     const std::string section = peripheral_section(mode->id.value) + ".games";
-    return m_ini.has(section) && m_ini.get(section).has(peripheral_game_selection_key(game_id));
+    return m_ini.has(section) && ini_section(section).has(peripheral_game_selection_key(game_id));
 }
 
 bool AppSettings::get_peripheral_profile(jsm::systems system, peripheral_profile &profile) const {
@@ -3110,7 +3120,7 @@ bool AppSettings::get_peripheral_profile(jsm::systems system, const char *name, 
     if (!mode || !name || !name[0]) return false;
     const std::string section = peripheral_profile_section(mode->id.value, name);
     if (!m_ini.has(section)) return false;
-    for (const auto &value : m_ini.get(section))
+    for (const auto &value : ini_section(section))
         profile.entries.push_back({
             .port_path = value.first,
             .device_type_id = value.second == "none" ? std::string{} : value.second,
@@ -3168,7 +3178,7 @@ bool AppSettings::get_game_port_layout(jsm::systems system, std::string_view gam
     if (!mode || game_key.empty()) return false;
     const std::string section = game_port_layout_section(mode->id.value, game_key);
     if (!m_ini.has(section)) return false;
-    for (const auto &value : m_ini.get(section))
+    for (const auto &value : ini_section(section))
         profile.entries.push_back({
             .port_path = value.first,
             .device_type_id = value.second == "none" ? std::string{} : value.second,
@@ -3243,7 +3253,7 @@ bool AppSettings::get_game_microphone_removed(jsm::systems system, std::string_v
     if (!mode || game_key.empty()) return false;
     const std::string section = peripheral_section(mode->id.value) + ".game_microphone";
     const std::string key = peripheral_game_selection_key(game_key);
-    return m_ini.has(section) && m_ini.get(section).has(key) && m_ini.get(section).get(key) == "none";
+    return m_ini.has(section) && ini_section(section).has(key) && ini_section(section).get(key) == "none";
 }
 
 void AppSettings::set_game_microphone_removed(jsm::systems system, std::string_view game_key, bool removed) {
@@ -3260,8 +3270,8 @@ int AppSettings::get_game_mouse_port(jsm::systems system, std::string_view game_
     if (!mode || game_key.empty()) return -1;
     const std::string section = peripheral_section(mode->id.value) + ".game_mouse";
     const std::string key = peripheral_game_selection_key(game_key);
-    if (!m_ini.has(section) || !m_ini.get(section).has(key)) return -1;
-    const int port = atoi(m_ini.get(section).get(key).c_str());
+    if (!m_ini.has(section) || !ini_section(section).has(key)) return -1;
+    const int port = atoi(ini_section(section).get(key).c_str());
     return port >= 0 && port <= 4 ? port : -1;
 }
 
@@ -3308,7 +3318,7 @@ bool AppSettings::get_development_mode_enabled(const char *mode_id) const
 {
     if (!mode_id || !mode_id[0] || !m_ini.has("development_modes"))
         return false;
-    auto values = m_ini.get("development_modes");
+    const auto &values = ini_section("development_modes");
     if (!values.has(mode_id)) return false;
     return values.get(mode_id) == "1";
 }
@@ -3325,7 +3335,7 @@ std::optional<bool> AppSettings::get_system_choice(std::string_view family_id) c
 {
     if (family_id.empty() || !m_ini.has("systems")) return std::nullopt;
     const std::string key(family_id);
-    auto values = m_ini.get("systems");
+    const auto &values = ini_section("systems");
     if (!values.has(key)) return std::nullopt;
     return values.get(key) != "0";
 }
@@ -3347,7 +3357,7 @@ bool AppSettings::get_development_hardware_enabled(const char *hardware_id) cons
 {
     if (!hardware_id || !hardware_id[0] || !m_ini.has("development_hardware"))
         return false;
-    auto values = m_ini.get("development_hardware");
+    const auto &values = ini_section("development_hardware");
     if (!values.has(hardware_id)) return false;
     return values.get(hardware_id) == "1";
 }
@@ -3367,7 +3377,7 @@ int AppSettings::get_kbd_player(const char* core_key) const
     if (!core_key || !core_key[0]) return 1;
     std::string sec = std::string("input.") + core_key + ".devices";
     if (!m_ini.has(sec)) return 1;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("kbd_player")) return 1;
     int v = atoi(s.get("kbd_player").c_str());
     return (v >= 0 && v <= 4) ? v : 1;
@@ -3389,7 +3399,7 @@ int AppSettings::get_pad_player(const char* core_key, int pad_index) const
     std::string sec = std::string("input.") + core_key + ".devices";
     std::string key = std::string("pad") + std::to_string(pad_index) + "_player";
     if (!m_ini.has(sec)) return def;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has(key)) return def;
     int v = atoi(s.get(key).c_str());
     return (v >= 0 && v <= 4) ? v : def;
@@ -3400,7 +3410,7 @@ int AppSettings::get_mouse_port(const char* core_key) const
     if (!core_key || !core_key[0]) return -1;
     const std::string sec = std::string("input.") + core_key + ".devices";
     if (!m_ini.has(sec)) return -1;
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     if (!s.has("mouse_port")) return -1;
     const int v = atoi(s.get("mouse_port").c_str());
     return v >= 0 && v <= 4 ? v : -1;
@@ -3418,7 +3428,7 @@ bool AppSettings::has_pad_player(const char* core_key, int pad_index) const
 {
     if (!core_key || !core_key[0] || pad_index < 0) return false;
     const std::string sec = std::string("input.") + core_key + ".devices";
-    return m_ini.has(sec) && m_ini.get(sec).has(std::string("pad") + std::to_string(pad_index) + "_player");
+    return m_ini.has(sec) && ini_section(sec).has(std::string("pad") + std::to_string(pad_index) + "_player");
 }
 
 std::string AppSettings::get_player_device(const char* core_key, int player) const
@@ -3427,7 +3437,7 @@ std::string AppSettings::get_player_device(const char* core_key, int player) con
     const std::string sec = std::string("input.") + core_key + ".devices";
     const std::string key = "p" + std::to_string(player) + "_device";
     if (!m_ini.has(sec)) return {};
-    auto s = m_ini.get(sec);
+    const auto &s = ini_section(sec);
     return s.has(key) ? s.get(key) : std::string();
 }
 
