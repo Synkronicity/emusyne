@@ -30,16 +30,11 @@ constexpr f32 max_look_sensitivity = 5.0f;
 constexpr f32 max_pad_dead_zone = 0.5f;
 constexpr f64 hold_to_look_seconds = 0.3;
 
-constexpr const char *look_sensitivity_key = "fps_camera_look_sensitivity";
-constexpr const char *invert_y_key = "fps_camera_invert_y";
-constexpr const char *move_speed_key = "fps_camera_move_speed";
-constexpr const char *pad_dead_zone_key = "fps_camera_pad_dead_zone";
-
 struct options {
-    f32 look_sensitivity{1.0f};
+    f32 look_sensitivity{};
     bool invert_y{};
-    f32 move_speed{3.0f};
-    f32 pad_dead_zone{0.15f};
+    f32 move_speed{};
+    f32 pad_dead_zone{};
 };
 
 struct controls_state {
@@ -62,11 +57,10 @@ options &load_options(AppSettings &settings)
     if (cam.loaded) return cam.opt;
     cam.loaded = true;
     options &opt = cam.opt;
-    opt.look_sensitivity = std::clamp(settings.get_setting_float(look_sensitivity_key, opt.look_sensitivity),
-                                      min_look_sensitivity, max_look_sensitivity);
-    opt.invert_y = settings.get_setting_bool(invert_y_key, opt.invert_y);
-    opt.move_speed = std::clamp(settings.get_setting_float(move_speed_key, opt.move_speed), min_move_speed, max_move_speed);
-    opt.pad_dead_zone = std::clamp(settings.get_setting_float(pad_dead_zone_key, opt.pad_dead_zone), 0.0f, max_pad_dead_zone);
+    opt.look_sensitivity = std::clamp(settings.get<setting::fps_camera_look_sensitivity>(), min_look_sensitivity, max_look_sensitivity);
+    opt.invert_y = settings.get<setting::fps_camera_invert_y>();
+    opt.move_speed = std::clamp(settings.get<setting::fps_camera_move_speed>(), min_move_speed, max_move_speed);
+    opt.pad_dead_zone = std::clamp(settings.get<setting::fps_camera_pad_dead_zone>(), 0.0f, max_pad_dead_zone);
     return opt;
 }
 
@@ -145,7 +139,7 @@ f32 key_axis(bool positive, bool negative)
 
 void save_move_speed(AppSettings &settings)
 {
-    settings.set_setting_float(move_speed_key, cam.opt.move_speed);
+    settings.set<setting::fps_camera_move_speed>(cam.opt.move_speed);
 }
 
 }
@@ -336,15 +330,15 @@ void draw_controls(f32 (&pos)[3], f32 (&rot)[2], ImGuiIO &io, AppSettings &setti
         ImGui::SetNextItemWidth(width);
         ImGui::SliderFloat("Look sensitivity", &opt.look_sensitivity, min_look_sensitivity, max_look_sensitivity, "%.2fx",
                            ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemDeactivatedAfterEdit()) settings.set_setting_float(look_sensitivity_key, opt.look_sensitivity);
-        if (ImGui::Checkbox("Invert Y", &opt.invert_y)) settings.set_setting_bool(invert_y_key, opt.invert_y);
+        if (ImGui::IsItemDeactivatedAfterEdit()) settings.set<setting::fps_camera_look_sensitivity>(opt.look_sensitivity);
+        if (ImGui::Checkbox("Invert Y", &opt.invert_y)) settings.set<setting::fps_camera_invert_y>(opt.invert_y);
         ImGui::SetNextItemWidth(width);
         ImGui::SliderFloat("Move speed", &opt.move_speed, min_move_speed, max_move_speed, "%.2f units/s",
                            ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         if (ImGui::IsItemDeactivatedAfterEdit()) save_move_speed(settings);
         ImGui::SetNextItemWidth(width);
         ImGui::SliderFloat("Pad dead zone", &opt.pad_dead_zone, 0.0f, max_pad_dead_zone, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-        if (ImGui::IsItemDeactivatedAfterEdit()) settings.set_setting_float(pad_dead_zone_key, opt.pad_dead_zone);
+        if (ImGui::IsItemDeactivatedAfterEdit()) settings.set<setting::fps_camera_pad_dead_zone>(opt.pad_dead_zone);
         ImGui::TreePop();
     }
     ImGui::PopID();

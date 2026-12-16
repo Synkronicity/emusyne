@@ -772,7 +772,6 @@ bool usb_wanted(const AppSettings &settings, int port) {
     return settings.get_setting_bool(usb_key(port).c_str(), true);
 }
 
-constexpr const char *usb_raw_key = "steel_battalion_usb_raw_log";
 
 // The menu bar's Real controller menu and the USB status after it, details in its tooltip.
 void usb_menu(const panel_state &state, AppSettings &settings, const JSM_CONTROLLER &controller) {
@@ -826,9 +825,9 @@ void usb_menu(const panel_state &state, AppSettings &settings, const JSM_CONTROL
     if (ImGui::BeginMenu("Real controller")) {
         if (ImGui::MenuItem("Use a real controller on this port (USB)", nullptr, wanted, status.built))
             settings.set_setting_bool(usb_key(state.port).c_str(), !wanted);
-        const bool raw = settings.get_setting_bool(usb_raw_key, false);
+        const bool raw = settings.get<setting::steel_battalion_usb_raw_log>();
         if (ImGui::MenuItem("Log raw reports", nullptr, raw, status.built))
-            settings.set_setting_bool(usb_raw_key, !raw);
+            settings.set<setting::steel_battalion_usb_raw_log>(!raw);
         if (ImGui::MenuItem("How to plug in a real controller")) open_real_steel_battalion_guide();
         ImGui::Separator();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", line);
@@ -1001,7 +1000,7 @@ void steel_battalion_panels(full_system *fsys, AppSettings &settings, bool draw)
     std::vector<std::shared_ptr<device_report_link>> links;
     for (auto &[port, link] : usb) links.push_back(std::move(link));
     host_usb::steel_battalion_route(links);
-    if (!links.empty()) host_usb::steel_battalion_raw_log(settings.get_setting_bool(usb_raw_key, false));
+    if (!links.empty()) host_usb::steel_battalion_raw_log(settings.get<setting::steel_battalion_usb_raw_log>());
     if (raise_frames) {
         const bool used = ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right);
         raise_frames = used ? 0 : raise_frames - 1;

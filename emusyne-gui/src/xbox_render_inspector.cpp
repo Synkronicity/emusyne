@@ -442,7 +442,7 @@ void imgui_emusyne_app::render_xbox_inspector() {
     managed_window *pixel_window = register_managed_window(0x5a03, mwk_debug_image, "Pixel Program", 0);
     const bool open = window->enabled, capturing = xbox_capture.wanted != 0;
     // The memory it may keep frames in: quarters of this computer's (the inspector_memory setting, a quarter until chosen).
-    const u32 quarters = static_cast<u32>(std::clamp(settings.get_setting_int("inspector_memory", 1), 1, 3));
+    const u32 quarters = static_cast<u32>(std::clamp(settings.get<setting::inspector_memory>(), 1, 3));
     if ((open || capturing) && !xbox_host_renderer->inspecting.load(std::memory_order_relaxed))
         xbox_host_renderer->inspect_memory(host_memory_quarters(quarters));
     xbox_host_renderer->inspecting.store(open || capturing, std::memory_order_relaxed);
@@ -513,7 +513,7 @@ void imgui_emusyne_app::render_xbox_inspector() {
                     std::snprintf(label, sizeof label, "%s of memory (%.0f GB)", shares[q - 1],
                                   double(host_memory_quarters(q)) / 1073741824.0);
                     if (ImGui::Selectable(label, q == quarters)) {
-                        settings.set_setting_int("inspector_memory", static_cast<int>(q));
+                        settings.set<setting::inspector_memory>(static_cast<int>(q));
                         xbox_host_renderer->inspect_memory(host_memory_quarters(q));
                     }
                 }

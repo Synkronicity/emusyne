@@ -38,7 +38,7 @@ void store_time(AppSettings &settings, const char *key, long long when) {
 }
 
 bool notify_on(const AppSettings &settings) {
-    return settings.get_setting_bool("notify_updates_asked", false) && settings.get_setting_bool("notify_updates", true);
+    return settings.get<setting::notify_updates_asked>() && settings.get<setting::notify_updates>();
 }
 
 } // namespace
@@ -151,7 +151,7 @@ void imgui_emusyne_app::poll_update_check() {
 }
 
 void imgui_emusyne_app::render_update_ask() {
-    if (needs_first_run || !update_checks_allowed || benchmark_mode || settings.get_setting_bool("notify_updates_asked", false))
+    if (needs_first_run || !update_checks_allowed || benchmark_mode || settings.get<setting::notify_updates_asked>())
         return;
     if (console.active) {
         // The interface's panel, its answers a controller's: A the first, B the last.
@@ -161,8 +161,8 @@ void imgui_emusyne_app::render_update_ask() {
                         "Emusyne can tell you when a newer version is out. Once a day it asks GitHub for Emusyne's "
                         "releases, and tells you when you quit. Other settings turns it on or off.",
                         {"Notify me of updates to Emusyne", "Don't notify me"}, [this](int chosen) {
-                            settings.set_setting_bool("notify_updates", chosen == 0);
-                            settings.set_setting_bool("notify_updates_asked", true);
+                            settings.set<setting::notify_updates>(chosen == 0);
+                            settings.set<setting::notify_updates_asked>(true);
                             update_ask_queued = false;
                         });
         return;
@@ -179,8 +179,8 @@ void imgui_emusyne_app::render_update_ask() {
     ImGui::Spacing();
     if (ImGui::Button("OK", ImVec2(120.0f, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
         ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)) {
-        settings.set_setting_bool("notify_updates", update_ask_notify);
-        settings.set_setting_bool("notify_updates_asked", true);
+        settings.set<setting::notify_updates>(update_ask_notify);
+        settings.set<setting::notify_updates_asked>(true);
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

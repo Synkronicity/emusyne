@@ -2056,7 +2056,7 @@ void imgui_emusyne_app::render_bug_report_window()
 void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
 {
     perf_log_game &game = g_perf_game;
-    const bool wanted = settings.get_setting_int("perf_log", 1) != 0 && !benchmark_mode && !startup_benchmark_zip[0] &&
+    const bool wanted = settings.get<setting::perf_log>() != 0 && !benchmark_mode && !startup_benchmark_zip[0] &&
                         !startup_replay_path[0] && !startup_record_path[0];
     if (!wanted) {
         if (game.machine) g_perf_log.end_game("the performance log was turned off");
@@ -5986,7 +5986,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 ? &captured_mouse_poll_until : nullptr;
             mpio.mouse.poll_ctx = nullptr;
         }
-        g_cap_mouse_sens = settings.get_setting_int("capture_mouse_sens_pct", 100) / 100.0f;
+        g_cap_mouse_sens = settings.get<setting::capture_mouse_sens_pct>() / 100.0f;
     }
 
     {
@@ -6071,7 +6071,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         // while the machine runs: it is renewed every frame for a moment, so a pause or a stop ends it.
         if (padix >= 0) {
             // On a Steam Deck's own controller, as two simulated motors unless the setting says not ("deck_rumble").
-            gp::set_deck_rumble(settings.get_setting_int("deck_rumble", 1) == 1);
+            gp::set_deck_rumble(settings.get<setting::deck_rumble>() == 1);
             static u64 last_rumble_seq[5] = {};
             static bool rumble_held[5] = {};
             const auto &rumble = ctr->rumble;
@@ -6144,7 +6144,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             }
         }
         for (HID_digital_button &button : ctr->digital_buttons) button.resolve_input();
-        if (!settings.get_setting_bool("impossible_dpad_inputs", false)) {
+        if (!settings.get<setting::impossible_dpad_inputs>()) {
             if (dpad_up && dpad_down && dpad_up->state && dpad_down->state)
                 dpad_up->state = dpad_down->state = 0;
             if (dpad_left && dpad_right && dpad_left->state && dpad_right->state)
@@ -8316,7 +8316,7 @@ bool frontend_capability_available(
         return false;
     }
     if (capability.value == "frontend.async_workers") {
-        i32 configured = settings.get_setting_int("async_workers", -1);
+        i32 configured = settings.get<setting::async_workers>();
         i32 available = configured == 0 ? 0
             : configured > 0 ? configured : WorkPool::physical_cores() - 2;
         return std::min(available, WorkPool::CAP) > 1;
@@ -9144,21 +9144,21 @@ void imgui_emusyne_app::render_settings_page_general()
     }
 
     {
-        int theme = settings.get_setting_int("ui_theme", ui_theme_night);
+        int theme = settings.get<setting::ui_theme>();
         ImGui::AlignTextToFramePadding();
         ImGui::Text("Theme");
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##ui_theme", &theme, "Day (slate background)\0Night (dark background, muted accents)\0"))
-            settings.set_setting_int("ui_theme", theme);
+            settings.set<setting::ui_theme>(theme);
     }
 #if !defined(__ANDROID__)
     {
         // update_notice.cpp: once a day a question to GitHub, its answer told at quit.
-        bool notify = settings.get_setting_bool("notify_updates", true);
+        bool notify = settings.get<setting::notify_updates>();
         if (ImGui::Checkbox("Notify me of updates to Emusyne", &notify)) {
-            settings.set_setting_bool("notify_updates", notify);
-            settings.set_setting_bool("notify_updates_asked", true);
+            settings.set<setting::notify_updates>(notify);
+            settings.set<setting::notify_updates_asked>(true);
         }
     }
 #endif
@@ -9177,7 +9177,7 @@ void imgui_emusyne_app::render_settings_page_general()
     {
         // console_ui.h: perf_overlay_shown, perf_numbers, perf_graph; the overlay's hotkey turns it on or off.
         bool shown = console_ui::perf_overlay_shown(*this);
-        if (ImGui::Checkbox("Show the performance overlay", &shown)) settings.set_setting_bool("perf_overlay_shown", shown);
+        if (ImGui::Checkbox("Show the performance overlay", &shown)) settings.set<setting::perf_overlay_shown>(shown);
         if (const Binding key = settings.get_hotkey("perf_overlay"); !key.is_none()) {
             ImGui::SameLine();
             ImGui::TextDisabled("(%s)", key.display_name().c_str());
@@ -9188,13 +9188,13 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##perf_numbers", &numbers, "Off\0FPS\0FPS and CPU\0Everything\0"))
-            settings.set_setting_int("perf_numbers", numbers);
+            settings.set<setting::perf_numbers>(numbers);
         ImGui::AlignTextToFramePadding();
         ImGui::Text("Frame-time graph");
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##perf_graph", &graph, "Off\0Displayed frames\0Displayed frames, lows\0Produced frames, lows\0"))
-            settings.set_setting_int("perf_graph", graph);
+            settings.set<setting::perf_graph>(graph);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("Frame times over the last 4 seconds, with lines at the machine's full and half speed "
                               "(16.7 and 33.4 ms at 59.94 Hz). Displayed frames: when the display showed each new frame, so "
@@ -9207,7 +9207,7 @@ void imgui_emusyne_app::render_settings_page_general()
         ImGui::SameLine(180);
         ImGui::SetNextItemWidth(330);
         if (ImGui::Combo("##perf_average", &average, "1/15 second\0" "1/2 second\0" "1 second\0" "10 seconds\0"))
-            settings.set_setting_int("perf_average", average);
+            settings.set<setting::perf_average>(average);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("How long the frame rate is averaged over. Longer is steadier; shorter follows a change "
                               "sooner. It starts over when fast-forward ends or the timing or frame limit changes.");
@@ -9257,9 +9257,9 @@ void imgui_emusyne_app::render_settings_page_general()
     ImGui::Text("Multi-thread UI/emulator cores");
     ImGui::SameLine(280);
     {
-        bool mt = settings.get_setting_bool("mt_ui_split", true);
+        bool mt = settings.get<setting::mt_ui_split>();
         if (ImGui::Checkbox("##mt_ui_split", &mt))
-            settings.set_setting_bool("mt_ui_split", mt);
+            settings.set<setting::mt_ui_split>(mt);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Run the emulator on its own thread while this thread renders and presents.\n"
                               "The two overlap, so a frame costs max(emulation, render) instead of their sum.\n"
@@ -9273,11 +9273,11 @@ void imgui_emusyne_app::render_settings_page_general()
     {
         // -1 auto / 0 off / N explicit. The pool is sized once at startup (per-worker state, e.g. the SH4
         // JIT's per-worker MIR contexts, can't survive a live resize) -> changes apply on restart.
-        int aw = settings.get_setting_int("async_workers", -1);
+        int aw = settings.get<setting::async_workers>();
         int idx = aw < 0 ? 0 : (aw == 0 ? 1 : aw + 1); // 0=Auto 1=Off 2..7=1..6
         ImGui::SetNextItemWidth(120);
         if (ImGui::Combo("##async_workers", &idx, "Auto\0Off\0" "1\0" "2\0" "3\0" "4\0" "5\0" "6\0"))
-            settings.set_setting_int("async_workers", idx == 0 ? -1 : (idx == 1 ? 0 : idx - 1));
+            settings.set<setting::async_workers>(idx == 0 ? -1 : (idx == 1 ? 0 : idx - 1));
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Background worker threads (texture decode, JIT compile) on the spare CPU cores.\n"
                               "Auto = physical cores minus the dedicated emulator/UI threads (capped at 6),\n"
@@ -9307,9 +9307,9 @@ void imgui_emusyne_app::render_settings_page_general()
     ImGui::Text("Skip renders");
     ImGui::SameLine(180);
     {
-        bool ffsr = settings.get_setting_bool("ff_skip_render", false);
+        bool ffsr = settings.get<setting::ff_skip_render>();
         if (ImGui::Checkbox("##ff_skip_render", &ffsr))
-            settings.set_setting_bool("ff_skip_render", ffsr);
+            settings.set<setting::ff_skip_render>(ffsr);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Draw only the last frame of each fast-forward batch instead of every frame.\n"
                               "Faster, but the picture goes stale -- at high speeds you can fast-forward\n"
@@ -9445,17 +9445,17 @@ void imgui_emusyne_app::render_settings_page_general()
                               "require the physical D-pad.");
     }
     {
-        int winding = settings.get_setting_int("generic_button_winding", 0);
+        int winding = settings.get<setting::generic_button_winding>();
         if (ImGui::Combo("Default generic keyboard-to-controller button winding", &winding,
             "Clockwise\0Counter-clockwise\0"))
-            settings.set_setting_int("generic_button_winding", winding);
+            settings.set<setting::generic_button_winding>(winding);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Controls how the generic A/S/Z/X keyboard diamond maps to four-button controllers.");
     }
     {
-        bool impossible = settings.get_setting_bool("impossible_dpad_inputs", false);
+        bool impossible = settings.get<setting::impossible_dpad_inputs>();
         if (ImGui::Checkbox("Impossible D-pad inputs", &impossible))
-            settings.set_setting_bool("impossible_dpad_inputs", impossible);
+            settings.set<setting::impossible_dpad_inputs>(impossible);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Allow Up+Down or Left+Right to reach an emulated controller simultaneously.");
     }
@@ -9869,17 +9869,14 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
     // picture or going fullscreen; these toggles choose which ways can leave it. Each is on by default.
     ImGui::SeparatorText("Input Capture release (DC keyboard/mouse)");
     {
-        struct CapRow { const char* label; const char* key; const char* tip; };
-        static const CapRow rows[] = {
-            { "Scroll Lock key", "kbm_rel_scrolllock", "Release with the Release Input Capture hotkey (default Scroll Lock)." },
-            { "Input Mode Toggle", "kbm_rel_inputtoggle", "Toggle capture with the Input Mode Toggle hotkey." },
-            { "Lose window focus", "kbm_rel_focusloss", "Release automatically when the window loses focus." },
+        const auto row = [&]<setting id>(const char *label, const char *tip) {
+            bool v = settings.get<id>();
+            if (ImGui::Checkbox(label, &v)) settings.set<id>(v);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
         };
-        for (auto& r : rows) {
-            bool v = settings.get_setting_bool(r.key, true);
-            if (ImGui::Checkbox(r.label, &v)) settings.set_setting_bool(r.key, v);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.tip);
-        }
+        row.operator()<setting::kbm_rel_scrolllock>("Scroll Lock key", "Release with the Release Input Capture hotkey (default Scroll Lock).");
+        row.operator()<setting::kbm_rel_inputtoggle>("Input Mode Toggle", "Toggle capture with the Input Mode Toggle hotkey.");
+        row.operator()<setting::kbm_rel_focusloss>("Lose window focus", "Release automatically when the window loses focus.");
     }
 }
 
@@ -11952,8 +11949,8 @@ void imgui_emusyne_app::render_main_menu_bar()
             const std::string path = settings.saves_dir_in_use();
             if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
         }
-        if (ImGui::MenuItem("Performance Log", nullptr, settings.get_setting_int("perf_log", 1) != 0))
-            settings.set_setting_int("perf_log", settings.get_setting_int("perf_log", 1) ? 0 : 1);
+        if (ImGui::MenuItem("Performance Log", nullptr, settings.get<setting::perf_log>() != 0))
+            settings.set<setting::perf_log>(settings.get<setting::perf_log>() ? 0 : 1);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("How each game ran, written to %s.\nSend that file with a report.", perf_log_file().c_str());
         if (ImGui::MenuItem("Open Performance Log Folder")) open_perf_log_folder();
@@ -12153,9 +12150,9 @@ void imgui_emusyne_app::render_main_menu_bar()
             if (is_playing) pause_unless_online();
             else            do_play();
         }
-        bool keep_running = settings.get_setting_bool("keep_running_with_menus", false);
+        bool keep_running = settings.get<setting::keep_running_with_menus>();
         if (ImGui::MenuItem("Keep running with menus open", nullptr, &keep_running))
-            settings.set_setting_bool("keep_running_with_menus", keep_running);
+            settings.set<setting::keep_running_with_menus>(keep_running);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Menus open over the running game instead of pausing it; the game sees the controls let go.\n"
                               "Pause still pauses.");
@@ -12304,9 +12301,9 @@ void imgui_emusyne_app::render_main_menu_bar()
         if (ImGui::MenuItem("Core Options for current core", nullptr, show_core_options, fsys != nullptr))
             show_core_options = !show_core_options;
         ImGui::Separator();
-        const bool night = settings.get_setting_int("ui_theme", ui_theme_night) == ui_theme_night;
+        const bool night = settings.get<setting::ui_theme>() == ui_theme_night;
         if (ImGui::MenuItem("Night Theme", nullptr, night))
-            settings.set_setting_int("ui_theme", night ? ui_theme_day : ui_theme_night);
+            settings.set<setting::ui_theme>(night ? ui_theme_day : ui_theme_night);
         // The full GUI is this menu bar and the windows: off leaves the console interface alone (Full GUI on its
         // quick menu, or in its Other settings, brings them back).
         if (console.available && ImGui::MenuItem("Full GUI", nullptr, true)) console.set_full_gui(*this, false);
@@ -14483,7 +14480,7 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
         auto env3 = [](const char *name, bool fallback) { // tri-state env: unset -> setting, "0" -> off, else -> on
             const char *v = test_env(name); return v ? (strcmp(v, "0") != 0) : fallback;
         };
-        const bool mt_opt = settings.get_setting_bool("mt_ui_split", true);
+        const bool mt_opt = settings.get<setting::mt_ui_split>();
         // The Xbox runs on the emulation thread whatever the setting (its machine lives in the resident
         // host's VM, which that thread owns).
         gui_mt =
@@ -16944,7 +16941,7 @@ void imgui_emusyne_app::do_setup_onstart()
     }
     // "Async workers": configure the shared pool BEFORE any client lazily starts it (resizing a live pool
     // would break per-worker state like the SH4 JIT's async_ctxs). -1 auto / 0 off / N explicit.
-    g_work_pool.configure(settings.get_setting_int("async_workers", -1));
+    g_work_pool.configure(settings.get<setting::async_workers>());
     fullscreen_mode = settings.get_fullscreen();
     vrr_display = settings.get_setting_bool("vrr_display", false);
     show_save_manager = settings.get_show_save_manager();
@@ -18553,7 +18550,7 @@ void imgui_emusyne_app::wait_for_present_vblank()
 
 bool imgui_emusyne_app::menus_keep_running() const
 {
-    return online() || settings.get_setting_bool("keep_running_with_menus", false);
+    return online() || settings.get<setting::keep_running_with_menus>();
 }
 
 bool imgui_emusyne_app::pause_unless_online()
@@ -18691,8 +18688,8 @@ void imgui_emusyne_app::render_first_run_screen()
         if (m == AppSettings::ProfileMode::Portable && settings.get_saves_dir().empty())
             settings.set_saves_dir(settings.portable_saves_dir().c_str());
         if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
-        settings.set_setting_bool("notify_updates", first_run_notify_updates);
-        settings.set_setting_bool("notify_updates_asked", true);
+        settings.set<setting::notify_updates>(first_run_notify_updates);
+        settings.set<setting::notify_updates_asked>(true);
         apply_compatibility_settings(settings);
         needs_first_run = false;
         console_log::open(settings.ini_folder_path());
@@ -18935,7 +18932,7 @@ void imgui_emusyne_app::render_spatial_sound_hint() {}
 // The interface's colours: Day is Dear ImGui's dark style over a slate background; Night keeps the
 // window behind the game near black and takes the blue out of the accents, for dark games.
 void imgui_emusyne_app::apply_ui_theme() {
-    const int theme = settings.get_setting_int("ui_theme", ui_theme_night);
+    const int theme = settings.get<setting::ui_theme>();
     if (theme == applied_ui_theme) return;
     applied_ui_theme = theme;
     ImGuiStyle &style = ImGui::GetStyle();
@@ -19035,7 +19032,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // The Xbox runs on the emulation thread whatever the setting: its machine lives in the
         // resident host's VM (EL1, WHP), which that thread sets up and owns (gui_mt_start).
         bool want = fsys && !fsys->is_loading() &&
-            (xbox_want || (settings.get_setting_bool("mt_ui_split", true) && (dc_want || pc_want)));
+            (xbox_want || (settings.get<setting::mt_ui_split>() && (dc_want || pc_want)));
         if (gui_mt && !want) { gui_mt_stop(); gui_mt = false; }
         else if (!gui_mt && want) gui_mt = true;
     }
@@ -19536,7 +19533,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 // but the screen goes stale -- with a big frame_multi you can fast-forward through a
                 // whole scene having rendered almost none of it. Default to doing every render; the
                 // option is there for anyone who wants the speed back.
-                bool ff_skip = settings.get_setting_bool("ff_skip_render", false);
+                bool ff_skip = settings.get<setting::ff_skip_render>();
                 if (dc && frame_multi > 1) {
                     for (u32 i = 0; i < frame_multi; i++) {
                         // Always render the LAST frame of the batch, so leaving fast-forward lands on a
@@ -20153,10 +20150,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                                           "Turn this off to use emulator hotkeys. Virtual keys still work.");
                 }
                 if (has_live_mouse) {
-                    float sens = settings.get_setting_int("capture_mouse_sens_pct", 100) / 100.0f;
+                    float sens = settings.get<setting::capture_mouse_sens_pct>() / 100.0f;
                     ImGui::SetNextItemWidth(160);
                     if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.1f, 3.0f, "%.2fx"))
-                        settings.set_setting_int("capture_mouse_sens_pct", static_cast<int>(sens * 100.0f + 0.5f));
+                        settings.set<setting::capture_mouse_sens_pct>(static_cast<int>(sens * 100.0f + 0.5f));
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Scales relative host mouse movement sent to the guest.");
                 }
@@ -20755,7 +20752,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
 #if defined(__ANDROID__)
     // [settings] trace_log = 1: the steps, beats and watchdog in the log (app_trace.h), to find where the app stops.
-    if (app.settings.get_setting_int("trace_log", 0)) {
+    if (app.settings.get<setting::trace_log>()) {
         app_trace::begin_tracing();
         SDL_AddEventWatch(trace_event, nullptr);
         app_trace::mark("SDL is up");
@@ -20816,7 +20813,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // [settings] gpu_driver: 0 automatic, 1 the system's, 2 Turnip (which the APK carries). Automatic: Turnip on
     // every Adreno; the system's where Turnip does not start (a GPU it does not know) and on other GPUs.
     if (!vk_dispatch_driver_chosen()) {
-        const int choice = app.settings.get_setting_int("gpu_driver", 0);
+        const int choice = app.settings.get<setting::gpu_driver>();
         bool adreno = false;
         const unsigned compiler = choice == 0 ? vk_dispatch_system_qualcomm_compiler(&adreno) : 0;
         if (compiler) printf("vk: Qualcomm shader compiler E%03u.%02u\n", compiler / 100, compiler % 100);
@@ -21212,7 +21209,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                         break;
                     }
                     case SDL_EVENT_WINDOW_FOCUS_LOST:
-                        if (app.settings.get_setting_bool("kbm_rel_focusloss", true)) release_mouse_capture();
+                        if (app.settings.get<setting::kbm_rel_focusloss>()) release_mouse_capture();
                         break;
                     default: break;
                 }
@@ -21583,9 +21580,9 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
     // The stereo as last left (the strip's sliders). Convergence is in a game's own units, which differ by
     // orders of magnitude between games (Thief's interface ~650, Forza's car ~13000): each disc title keeps
     // its own (xr_convergence_<title>), the one without a title xr_convergence.
-    float depth = float(app.settings.get_setting_int("xr_depth", 350)) / 10000.0f;
-    float convergence = float(app.settings.get_setting_int("xr_convergence", 100)) / 100.0f;
-    float screen_m = float(app.settings.get_setting_int("xr_screen", 220)) / 100.0f;
+    float depth = float(app.settings.get<setting::xr_depth>()) / 10000.0f;
+    float convergence = float(app.settings.get<setting::xr_convergence>()) / 100.0f;
+    float screen_m = float(app.settings.get<setting::xr_screen>()) / 100.0f;
     u32 stereo_title = 0;
     const auto convergence_key = [](u32 title) {
         static char key[32];
@@ -21701,7 +21698,7 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
         if (title != stereo_title) {
             stereo_title = title;
             convergence = float(app.settings.get_setting_int(convergence_key(title),
-                                app.settings.get_setting_int("xr_convergence", 100))) / 100.0f;
+                                app.settings.get<setting::xr_convergence>())) / 100.0f;
         }
 #endif
 
@@ -21741,9 +21738,9 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
                 changed = true;
             }
             if (changed) {
-                app.settings.set_setting_int("xr_depth", int(std::lround(depth * 10000.0f)));
+                app.settings.set<setting::xr_depth>(int(std::lround(depth * 10000.0f)));
                 app.settings.set_setting_int(convergence_key(stereo_title), int(std::lround(convergence * 100.0f)));
-                app.settings.set_setting_int("xr_screen", int(std::lround(screen_m * 100.0f)));
+                app.settings.set<setting::xr_screen>(int(std::lround(screen_m * 100.0f)));
             }
         }
         ImGui::End();
