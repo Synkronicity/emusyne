@@ -73,6 +73,10 @@ bool set_eeprom_hdd_key(std::array<u8, 256> &eeprom, const std::array<u8, 16> &k
 struct eeprom_device {
     std::array<u8, 256> bytes{};
     std::array<bool, 256> written{}; // by the guest, since it was loaded or the console's settings were applied
+    // What console settings given for one launch alone changed (core::apply_console_options), as the bytes were
+    // without them (kept) and with them (launched). Loading other contents drops them with written.
+    std::array<bool, 256> launch_byte{};
+    std::array<u8, 256> kept{}, launched{};
     bool loaded{}, dirty{};
     u8 cursor{};
     struct { u8 offset{}, count{}; u16 data{}; u64 due{}; } program{};
@@ -83,12 +87,18 @@ struct eeprom_device {
         if (image.size() != bytes.size()) return false;
         std::copy(image.begin(), image.end(), bytes.begin());
         written.fill(false);
+        launch_byte.fill(false);
         loaded = true;
         dirty = false;
         cursor = 0;
         program = {};
         return true;
     }
+
+    // The launch's own bytes the guest has not written since put back as kept in e: the protected section (00h-2Fh)
+    // only as a whole, when the guest wrote none of it and all of it is still the launch's; each checksummed section
+    // where a byte went back resealed over what it then holds.
+    void without_launch(std::array<u8, 256> &e) const;
 
     void advance(u64 now) {
         if (!program.count || now < program.due) return;

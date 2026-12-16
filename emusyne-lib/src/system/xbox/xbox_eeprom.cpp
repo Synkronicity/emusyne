@@ -233,4 +233,21 @@ bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings 
     return true;
 }
 u32 eeprom_section_checksum(const u8 *data, size_t size) { return eeprom_checksum(data, size); }
+
+void eeprom_device::without_launch(std::array<u8, 256> &e) const {
+    const auto none_written = [&](size_t from, size_t to) {
+        return std::none_of(written.begin() + from, written.begin() + to, [](bool w) { return w; });
+    };
+    if (launch_byte[0] && none_written(0, 0x30) && std::equal(e.begin(), e.begin() + 0x30, launched.begin()))
+        std::copy(kept.begin(), kept.begin() + 0x30, e.begin());
+    bool back_low = false, back_high = false;
+    for (size_t at = 0x30; at < e.size(); ++at) {
+        if (!launch_byte[at] || written[at] || e[at] != launched[at] || e[at] == kept[at]) continue;
+        e[at] = kept[at];
+        back_low |= at < 0x60;
+        back_high |= at >= 0x60 && at < 0xc0;
+    }
+    if (back_low) put32(&e[0x30], eeprom_checksum(&e[0x34], 0x60 - 0x34));
+    if (back_high) put32(&e[0x60], eeprom_checksum(&e[0x64], 0xc0 - 0x64));
+}
 }

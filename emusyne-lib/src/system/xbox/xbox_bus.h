@@ -560,11 +560,8 @@ struct core final : jsm_system {
     // SMC's AV pack code, 6 composite, 4 S-Video, 1 component HDTV.
     console_settings console_options;
     // Console settings given for this launch alone (option_for_launch), by console_settings field (console_keys), with
-    // the value given; -1 none. The bytes of the EEPROM only they changed, as they were without them and as they are
-    // with them: the .nvram keeps the former where the guest has not written since (publish_eeprom).
+    // the value given; -1 none. The .nvram keeps the EEPROM as it is without them (eeprom_device::without_launch).
     std::array<i32, 8> launch_only_settings{-1, -1, -1, -1, -1, -1, -1, -1};
-    std::array<bool, 256> eeprom_launch_byte{};
-    std::array<u8, 256> eeprom_kept{}, eeprom_launched{};
     host_time_zone host_zone;
     bool host_zone_known{};
     u8 av_pack{6};

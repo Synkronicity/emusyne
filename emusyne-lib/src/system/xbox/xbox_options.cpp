@@ -105,10 +105,10 @@ void core::apply_console_options() {
     const host_time_zone *zone = host_zone_known ? &host_zone : nullptr;
     // The settings given for this launch alone are applied over the EEPROM as it is without them: last time's
     // launch-only bytes the guest has not written since go back first, then the kept settings, then the launch's.
-    auto &bytes = smbus.eeprom.bytes;
+    auto &eeprom = smbus.eeprom;
+    auto &bytes = eeprom.bytes;
     std::array<u8, 256> kept = bytes;
-    for (size_t at = 0; at < kept.size(); ++at)
-        if (eeprom_launch_byte[at] && !smbus.eeprom.written[at] && kept[at] == eeprom_launched[at]) kept[at] = eeprom_kept[at];
+    eeprom.without_launch(kept);
     console_settings kept_settings = settings;
     for (size_t i = 0; i < std::size(console_keys); ++i)
         if (launch_only_settings[i] >= 0) kept_settings.*console_keys[i].field = console_keys[i].dashboards;
@@ -117,13 +117,13 @@ void core::apply_console_options() {
     apply_console_settings(live, settings, zone);
     // The protected section (00h-2Fh) is sealed as a whole: its launch bytes go back together or not at all.
     const bool sealed_changed = !std::equal(kept.begin(), kept.begin() + 0x30, live.begin());
-    for (size_t at = 0; at < live.size(); ++at) eeprom_launch_byte[at] = live[at] != kept[at] || (at < 0x30 && sealed_changed);
-    eeprom_kept = kept;
-    eeprom_launched = live;
-    smbus.eeprom.written.fill(false);
+    for (size_t at = 0; at < live.size(); ++at) eeprom.launch_byte[at] = live[at] != kept[at] || (at < 0x30 && sealed_changed);
+    eeprom.kept = kept;
+    eeprom.launched = live;
+    eeprom.written.fill(false);
     if (live == bytes) return;
     bytes = live;
-    smbus.eeprom.dirty = true;
+    eeprom.dirty = true;
     publish_eeprom();
 }
 
