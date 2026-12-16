@@ -662,6 +662,7 @@ private:
     // A method a run of state words may take on its own handler (puller_burst_state): none that holds the
     // puller, traps, binds, notifies, reports, releases a semaphore, flips or ends a draw, and none the burst takes
     // otherwise (index lists, inline vertices).
+    // pull_job_takes, asked only for a run's first word, must take every method this allows (nvxx-core-tests checks).
     static bool burst_state_method(u32 method) {
         if (method < 0x200) return false; // the channel's: objects, NOP, NOTIFY, WAIT_FOR_IDLE, flips, DMA objects
         switch (method) {

@@ -2507,6 +2507,15 @@ void burst_state_runs(const NVxx::chip &model) {
     {
         board a(model, 16u << 20), r(model, 16u << 20);
         open_pair(a, r, false);
+        // On the pull job a burst asks pull_job_takes for its first word only: every method a burst may take, the job
+        // must take, on the loaded channel's 3D object with nothing pending.
+        for (u32 method = 0; method < 0x2000; method += 4)
+            for (u32 value : {0u, ~0u})
+                if (may_take(method) && !a.gpu.pull_job_takes(0, method, value, false)) {
+                    std::fprintf(stderr, "nvxx core (%s): the pull job refuses %04xh (%08xh), which a burst takes\n", chip,
+                                 method, value);
+                    require(false, chip, "the pull job takes every method a burst may take");
+                }
         // A method with no owner yet in mid-run: the burst takes 304h, stops before 308h, which the one-word path
         // takes (and learns its owner), and a new burst takes 30Ch and 310h.
         for (u32 method : {0x0304u, 0x030cu, 0x0310u}) {

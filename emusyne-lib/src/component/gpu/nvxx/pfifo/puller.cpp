@@ -481,6 +481,7 @@ bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
     else if (pgraph.notify_pending || g2d.pending) why = 3;
     else if (!cls || (is_2d_class(cls) && !pull_job_takes_2d(subchannel, cls, method))) why = 4;
     else if (is_2d_class(cls)) {} // its state, or its progress as a completion
+    // burst_state_method must leave each method refused here, since a burst asks only for its first word (nvxx-core-tests).
     else switch (method) {
         case 0: why = 5; break; // SET_OBJECT
         case 0x50: why = 6; break; // REF
