@@ -7,6 +7,18 @@ Emusyne's XBox core is LLE, which means that unlike HLE emulators such as HakuX,
 
 One note, the HLE-hybrid timing model is default, because it's fastest and has great compatibility. It takes a powerful machine to run the LLE fully without any sound breaks. However, timing is the only aspect of it that runs in any way HLE. Picture it as an xbox which has a more modern CPU that can run faster (and sometimes slower) but is in every other way still an xbox. Why HLE-hybrid uncapped or paced modes? Well, this makes CPU emulation a bit easier (and thus faster), and ALSO, makes it so there's no sound hitches. Some games like Thief 3 or Riddick also benefit from increased FPS over what the console could provide.
 
+Thanks
+------
+https://github.com/Triticum0 has gone through almost the entire XBox library, and reported compatibility issues for me to fix, that xemu then also fixed many of! Thanks!
+
+https://github.com/Synkronicity . They dumped a BUNCH of info on the APU in Discord when I was just getting started on it, which helped a lot. They also did testing and are contributing Symphony, a high-fidelity HLE DSP replacement for performance-sensitive users like on dual or triple-core CPUs.
+
+xemu project - My emulator wouldn't be where it is without this awesome trailblazer. Thanks xemu!
+
+The xbox community in general - open-source kernel replacements, BIOS, dev kits, and more provided so much helpful documentation, thank you!
+
+Thanks also to pr0phet on Discord for Android testing, and the r/emudev Discord for helping me learn emulation and being a great community.
+
 Acknowledgements
 ----------------
 These open-source projects and their authors were a great help in making the XBox core:
