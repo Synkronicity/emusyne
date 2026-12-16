@@ -422,8 +422,11 @@ struct core final : jsm_system {
     u64 catcher_logged_at{}, catcher_logged[7]{}, catcher_logged_buffer{};
     void catcher_status();
     void catcher_disarm();
+    [[nodiscard]] u64 catcher_host_ns(u64 at) const;
     u64 catcher_scanout_at{}, catcher_start_due{}, catcher_half_at{};
-    u32 catcher_taken_start{~0u};
+    // The front-buffer changes counted at the last picture: a game flipping faster than the fields returns to the
+    // same address with new contents, so a field compares the count, not the address.
+    u64 catcher_taken_flips{~0ull};
     u64 catcher_counts[7]{}; // at the flip, at the scheduled time (a change while disarmed), at halfway (changed), after the
                              // scheduled time, later flips before it (composed there), the handler's late ones, variable refresh
     void catcher_take(u64 at);

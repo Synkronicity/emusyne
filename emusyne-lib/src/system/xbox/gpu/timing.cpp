@@ -44,6 +44,10 @@ void core::advance_gpu(u64 now) {
             catcher_status();
             catcher_scanout_at = catcher_start_due = gpu_vblank_at + blank + catcher_buffer;
             catcher_half_at = gpu_vblank_at + blank + (frame_length() - blank) / 2;
+            // The fields' grid for the window: each field's scheduled time, whatever stamp its picture carries (a
+            // late flip's own time, halfway's).
+            if (gpu.host.renderer.field_due)
+                gpu.host.renderer.field_due->store(catcher_host_ns(catcher_scanout_at), std::memory_order_relaxed);
         } else if (sealed) {
             const u64 blank = vertical_blank_cycles();
             gpu_scanout_at = gpu_vblank_at + blank +
@@ -93,7 +97,7 @@ void core::advance_gpu(u64 now) {
             if (catcher_armed && catcher_pending) {
                 catcher_pending = false;
                 catcher_take(catcher_scanout_at);
-            } else if (catcher_armed && !catcher_caught && gpu.pcrtc.start != catcher_taken_start) {
+            } else if (catcher_armed && !catcher_caught && gpu.scanout_starts != catcher_taken_flips) {
                 ++catcher_counts[1];
                 catcher_caught = true;
                 catcher_take(catcher_scanout_at);
@@ -106,7 +110,7 @@ void core::advance_gpu(u64 now) {
             if (catcher_armed) {
                 catcher_armed = false;
                 if (!catcher_caught) {
-                    if (gpu.pcrtc.start != catcher_taken_start) ++catcher_counts[2];
+                    if (gpu.scanout_starts != catcher_taken_flips) ++catcher_counts[2];
                     catcher_take(at);
                 }
             }
@@ -167,16 +171,18 @@ u64 core::vertical_blank_cycles() const {
     return static_cast<u64>(static_cast<unsigned __int128>(frame_length()) * (lines - visible) / lines);
 }
 
+u64 core::catcher_host_ns(u64 at) const {
+    const u64 counter = dynamic.host.counter(), due = dynamic.clock.counter_at(at);
+    const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const i64 behind = static_cast<i64>(static_cast<__int128>(static_cast<i64>(counter) - static_cast<i64>(due)) *
+                                        1'000'000'000 / static_cast<i64>(dynamic.host.counter_hz));
+    return static_cast<u64>(std::max<i64>(now_ns - behind, 1));
+}
+
 void core::catcher_take(u64 at) {
-    if (gpu.host.renderer.seal_due) {
-        const u64 counter = dynamic.host.counter(), due = dynamic.clock.counter_at(at);
-        const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        const i64 behind = static_cast<i64>(static_cast<__int128>(static_cast<i64>(counter) - static_cast<i64>(due)) *
-                                            1'000'000'000 / static_cast<i64>(dynamic.host.counter_hz));
-        gpu.host.renderer.seal_due->store(static_cast<u64>(std::max<i64>(now_ns - behind, 1)), std::memory_order_relaxed);
-    }
-    catcher_taken_start = gpu.pcrtc.start;
+    if (gpu.host.renderer.seal_due) gpu.host.renderer.seal_due->store(catcher_host_ns(at), std::memory_order_relaxed);
+    catcher_taken_flips = gpu.scanout_starts;
     const jsm::stall::scope timed("display seal");
     gpu.seal_display(scanned_geometry());
 }

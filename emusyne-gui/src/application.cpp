@@ -2917,7 +2917,19 @@ void imgui_emusyne_app::show_host_display()
 }
 
 static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
-static u64 g_window_backlog; // image acquires that waited about a refresh: presents had queued
+static u64 g_window_backlog; // presents for a refresh another present was already for: one queued behind it
+
+// The fields' grid: the current field's scheduled time (the fixed clock: its frame's stamp).
+u64 imgui_emusyne_app::xbox_field_due() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which != jsm::systems::XBOX || !xbox_host_renderer) return 0;
+    const u64 field = xbox_host_renderer->field_due.load(std::memory_order_relaxed);
+    return field ? field : xbox_host_renderer->due_now();
+#else
+    return 0;
+#endif
+}
 
 u64 imgui_emusyne_app::xbox_stamp() const
 {
@@ -2952,7 +2964,7 @@ u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
     const u64 want = latch_lead + lag;
     if (hold.called_at && now - hold.called_at > 250'000'000) hold = {};
     hold.called_at = now;
-    const u64 stamp = xbox_stamp(), grid = xbox_frame_period_ns();
+    const u64 stamp = xbox_field_due(), grid = xbox_frame_period_ns();
     if (!stamp || !grid) return want;
     const i64 pv = i64(grid), h = 1'000'000;
     // x: from the latest capture at or before the boundary to the boundary, plus h; the band [0, 2h] is within h
@@ -20920,9 +20932,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         }
         {
             jsm::waiting w("the window's next image (vkAcquireNextImageKHR)");
-            const u64 acquire_began = SDL_GetTicksNS();
             acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
-            if (refresh_period_ns() && SDL_GetTicksNS() - acquire_began > refresh_period_ns() * 3 / 4) ++g_window_backlog;
         }
         have_image = acq >= VK_SUCCESS;
         if (have_image) {
@@ -20971,7 +20981,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
             // frame missed its refresh though presented in time. The margin grows a millisecond a
             // miss, and a late present's lateness (below), and comes back 10 us a frame.
             if (have_image && paced_refresh) {
-                if (refresh_later(paced_refresh)) gpu_margin_ns = std::min<u64>(gpu_margin_ns + 1'000'000, 12'000'000);
+                if (!g_vsync_virtual.load(std::memory_order_relaxed) && refresh_later(paced_refresh))
+                    gpu_margin_ns = std::min<u64>(gpu_margin_ns + 1'000'000, 12'000'000);
                 else gpu_margin_ns = std::max<u64>(gpu_margin_ns - 10'000, 1'000'000);
             }
         }
@@ -20990,10 +21001,13 @@ static int vulkan_main(imgui_emusyne_app &app) {
 #if !defined(__ANDROID__) // Android and the Quest follow the pictures as before: untried there
         if (paces_to_refresh && (no_refresh || !refresh_period_ns() || g_vsync_virtual.load(std::memory_order_relaxed)) &&
             app.real_time() && !test_env("EMUSYNE_TEST_NO_LATCH")) {
-            const u64 stamp = app.xbox_stamp(), period = app.xbox_frame_period_ns();
-            const u64 lag = app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p50() : 0;
+            const u64 stamp = app.xbox_field_due(), period = app.xbox_frame_period_ns();
+            // The latch a field's typical picture is ready by: its scheduled time, the publish lag's p90 (at most
+            // 4 ms), 1 ms more. Not the GPU margin: it keeps a present from missing a display's refresh, and this tick
+            // is no refresh.
+            const u64 lag = std::min<u64>(app.xbox_host_renderer ? app.xbox_host_renderer->display_due_lag_p90() : 0, 4'000'000);
             if (stamp && period) {
-                set_virtual_vsync(stamp + latch_work_ns + gpu_margin_ns + present_lead_ns + lag + 3'000'000, period);
+                set_virtual_vsync(stamp + lag + 1'000'000 + latch_work_ns + present_lead_ns, period);
                 ticks_virtually = true;
             }
         }
@@ -21028,8 +21042,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
             };
             const u64 refresh_ns = as_ns(before_refresh(paced_refresh, 0));
-            const u64 latch_lead = latch_work_ns + gpu_margin_ns + present_lead_ns;
-            const u64 theta = app.xbox_held_theta(latch_lead, refresh_ns);
+            const u64 latch_lead = latch_work_ns + present_lead_ns +
+                                   (g_vsync_virtual.load(std::memory_order_relaxed) ? 0 : gpu_margin_ns);
+            // On the console's own tick the latch already follows the fields' grid: pictures scheduled up to just
+            // before it are taken, with no hold.
+            const u64 theta = g_vsync_virtual.load(std::memory_order_relaxed) ? latch_lead + 500'000
+                                                                              : app.xbox_held_theta(latch_lead, refresh_ns);
             app.host_display_due_by = refresh_ns > theta ? refresh_ns - theta : 0;
             due_boundary = app.host_display_due_by;
             g_latch = before_refresh(paced_refresh, latch_lead);
@@ -21366,6 +21384,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
             // host's cores busy compiling) or its GPU work came late. The next frames start that
             // much earlier. The sleep's own overshoot is not counted: added every frame, it held
             // the margin a few milliseconds up, a frame's start before the machine's frame came.
+            // Two presents for one refresh: the second waits in the swapchain behind the first.
+            static std::chrono::steady_clock::time_point last_refresh{};
+            const auto this_refresh = before_refresh(paced_refresh, 0);
+            const auto apart = this_refresh > last_refresh ? this_refresh - last_refresh : last_refresh - this_refresh;
+            if (last_refresh.time_since_epoch().count() && apart < std::chrono::nanoseconds(refresh_period_ns() / 2)) ++g_window_backlog;
+            last_refresh = this_refresh;
             u64 late_ns = late_for_refresh(paced_refresh, present_lead_ns);
             const u64 slept = SDL_GetTicksNS();
             sleep_before_refresh(paced_refresh, present_lead_ns);
@@ -21375,7 +21399,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
                 late_ns += SDL_GetTicksNS() - woke;
             }
-            gpu_margin_ns = std::min<u64>(gpu_margin_ns + late_ns, 12'000'000);
+            if (!g_vsync_virtual.load(std::memory_order_relaxed)) gpu_margin_ns = std::min<u64>(gpu_margin_ns + late_ns, 12'000'000);
         } else {
             pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done[img];
         }

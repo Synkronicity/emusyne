@@ -534,6 +534,7 @@ struct imgui_emusyne_app {
     void wait_xbox_display(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
     bool xbox_frames_due() const;
     u64 xbox_stamp() const;
+    u64 xbox_field_due() const;
     u64 xbox_frame_period_ns() const;
     u64 xbox_held_theta(u64 latch_lead, u64 refresh_ns);
     void retake_host_display();

@@ -114,7 +114,11 @@ struct NVxx_host_renderer {
     void release_display(u32 slot);
     bool wait_display_since(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
     std::atomic<u64> frame_due{0}; // steady-clock ns; 0: none
-    std::atomic<u64> seal_due{0};  // real time: active scanout's start, set by the machine as it seals (steady-clock ns)
+    // Real time, steady-clock ns. seal_due: the stamp of the picture being sealed, which is its field's scheduled time,
+    // a late flip's own time, or halfway's; not the fields' grid. field_due: the current field's scheduled time, set at
+    // each vblank, the grid the window paces to.
+    std::atomic<u64> seal_due{0};
+    std::atomic<u64> field_due{0};
     [[nodiscard]] u64 due_now() const {
         const u64 due = frame_due.load(std::memory_order_relaxed);
         return due ? due : seal_due.load(std::memory_order_relaxed);
