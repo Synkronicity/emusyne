@@ -1,11 +1,13 @@
 #pragma once
 #include "helpers/int.h"
+#include "helpers/test_env.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include "ptimer.h"
@@ -97,6 +99,21 @@ struct core {
     void pfifo_pull();
     void pfifo_pull_otherwise();
     template<bool observed, bool paced> void pfifo_pull_with();
+#if EMUSYNE_TEST_ENV
+    // Test builds: what the burst verify mode (XBOX_TEST_BURST_VERIFY) has verified so far, by why each run ended
+    // (at the last word given, interrupt, context request, NOTIFY, 2D upload, a method the burst leaves, one with no
+    // owner yet, a handler declining) and by method; zeros when it is off.
+    struct burst_verify_counts {
+        u64 runs{}, words{}, unreplayed{};
+        std::array<u64, 8> stops{};
+        std::array<u64, 0x800> method_words{};
+    };
+    [[nodiscard]] burst_verify_counts burst_verify_counts_now() const;
+    // Test builds: where two cores' PGRAPH, owners of the methods a burst may take, or draw state serial differ
+    // (nullptr: nowhere).
+    static const char *state_difference(const core &a, const core &b, u64 &detail);
+    static bool burst_may_take(u32 method) { return burst_state_method(method); }
+#endif
     void observe_methods(void (*observed)(void *, u32 subchannel, u32 method, u32 parameter, bool implemented)) {
         port.method_observed = observed;
         pull_kind = (pull_kind & 2) | (observed != nullptr);
@@ -634,6 +651,25 @@ private:
     // False: the method stays where it is (PGRAPH raised CONTEXT_SWITCH for it).
     template<bool observed> bool puller_method(u32 subchannel, u32 method, u32 parameter);
     u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 word_count);
+    u32 puller_burst_state(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count);
+#if EMUSYNE_TEST_ENV
+    // Test builds, XBOX_TEST_BURST_VERIFY=N: every Nth run of state words is taken again word by word
+    // (puller_method) from the state it started on, and the two results compared byte for byte (PGRAPH, the methods'
+    // owners, the draw state serial) with the words taken; the first difference aborts.
+    struct burst_verify_state;
+    u32 puller_burst_state_verified(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count);
+#endif
+    // A method a run of state words may take on its own handler (puller_burst_state): none that holds the
+    // puller, traps, binds, notifies, reports, releases a semaphore, flips or ends a draw, and none the burst takes
+    // otherwise (index lists, inline vertices).
+    // pull_job_takes, asked only for a run's first word, must take every method this allows (nvxx-core-tests checks).
+    static bool burst_state_method(u32 method) {
+        if (method < 0x200) return false; // the channel's: objects, NOP, NOTIFY, WAIT_FOR_IDLE, flips, DMA objects
+        switch (method) {
+            case 0x17c8: case 0x17d0: case 0x17fc: case 0x1d6c: case 0x1d70: return false;
+            default: return method < 0x1800 || method >= 0x1820;
+        }
+    }
     void software_method(u32 subchannel, u32 method, u32 parameter);
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
     bool renderer_holds(u32 subchannel, u32 method);
@@ -797,6 +833,9 @@ private:
     bool pgraph_apply(u32 subchannel, u32 method, u32 parameter);
     std::array<u8, 0x800> method_owner{};
     u64 draw_state_serial{1};
+#if EMUSYNE_TEST_ENV
+    std::shared_ptr<burst_verify_state> burst_verify; // after method_owner, which it reads as it ends
+#endif
     // The Kelvin methods that carry vertices or begin and end a draw, and NOP: SET_BEGIN_END,
     // ARRAY_ELEMENT16/32, DRAW_ARRAYS, INLINE_ARRAY. The SET_VERTEX_DATA forms are not among them:
     // the current values they set are the constants of attributes the arrays leave out.

@@ -1,11 +1,13 @@
 #include "../nvxx.h"
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace NVxx {
@@ -92,6 +94,145 @@ bool core::puller_method(u32 subchannel, u32 method, u32 parameter) {
     return true;
 }
 
+#if EMUSYNE_TEST_ENV
+namespace {
+template<class T> bool same_vector(const std::vector<T> &a, const std::vector<T> &b) {
+    return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(T)));
+}
+template<class T> bool same_blocks(const graphics::shared_blocks<T> &a, const graphics::shared_blocks<T> &b) {
+    if (a.written != b.written) return false;
+    for (size_t i = 0; i < a.recent.size(); ++i) {
+        if (!a.recent[i] != !b.recent[i]) return false;
+        if (a.recent[i] && a.recent[i] != b.recent[i] && std::memcmp(a.recent[i].get(), b.recent[i].get(), sizeof(T)))
+            return false;
+    }
+    return true;
+}
+// graphics' bytes compared as bytes: all but its padding (bytes no constructor writes) and the members holding
+// pointers, which are compared by what they point at.
+struct graphics_bytes {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    size_t padding{};
+};
+const graphics_bytes &graphics_layout() {
+    static const graphics_bytes layout = [] {
+        graphics_bytes out;
+        alignas(graphics) static unsigned char zeros[sizeof(graphics)], ones[sizeof(graphics)];
+        std::memset(zeros, 0, sizeof zeros);
+        std::memset(ones, 0xff, sizeof ones);
+        auto *a = new (zeros) graphics;
+        auto *b = new (ones) graphics;
+        std::vector<bool> compared(sizeof(graphics));
+        for (size_t i = 0; i < compared.size(); ++i) compared[i] = zeros[i] == ones[i];
+        out.padding = static_cast<size_t>(std::count(compared.begin(), compared.end(), false));
+        const auto deep = [&](const auto &member) {
+            const size_t at = static_cast<size_t>(reinterpret_cast<const unsigned char *>(&member) - zeros);
+            std::fill_n(compared.begin() + static_cast<std::ptrdiff_t>(at), sizeof member, false);
+        };
+        // One added to graphics and missing here shows as a difference in its pointers.
+        deep(a->cc_kept);
+        deep(a->inline_array);
+        deep(a->inline_elements);
+        deep(a->imm_vertices);
+        deep(a->program_blocks);
+        deep(a->constant_blocks);
+        deep(a->fixed_blocks);
+        a->~graphics();
+        b->~graphics();
+        for (size_t i = 0; i < compared.size();) {
+            if (!compared[i]) { ++i; continue; }
+            size_t end = i;
+            while (end < compared.size() && compared[end]) ++end;
+            out.ranges.emplace_back(i, end);
+            i = end;
+        }
+        return out;
+    }();
+    return layout;
+}
+// Where two states differ (nullptr: nowhere), with an offset, size or method in detail; the owners of the methods
+// owner_compared names (nullptr: all).
+const char *state_difference(const graphics &a, const graphics &b, const std::array<u8, 0x800> &owners_a,
+                             const std::array<u8, 0x800> &owners_b, u64 serial_a, u64 serial_b, u64 &detail,
+                             bool (*owner_compared)(u32 method) = nullptr) {
+    const auto *x = reinterpret_cast<const unsigned char *>(&a), *y = reinterpret_cast<const unsigned char *>(&b);
+    for (const auto &[begin, end] : graphics_layout().ranges)
+        if (std::memcmp(x + begin, y + begin, end - begin))
+            for (size_t i = begin; i < end; ++i)
+                if (x[i] != y[i]) return detail = i, "PGRAPH byte at offset";
+    if (!same_vector(a.cc_kept, b.cc_kept)) return detail = a.cc_kept.size(), "PGRAPH cc_kept";
+    if (!same_vector(a.inline_array, b.inline_array)) return detail = a.inline_array.size(), "PGRAPH inline_array";
+    if (!same_vector(a.inline_elements, b.inline_elements)) return detail = a.inline_elements.size(), "PGRAPH inline_elements";
+    if (!same_vector(a.imm_vertices, b.imm_vertices)) return detail = a.imm_vertices.size(), "PGRAPH imm_vertices";
+    if (!same_blocks(a.program_blocks, b.program_blocks)) return detail = 0, "PGRAPH program_blocks";
+    if (!same_blocks(a.constant_blocks, b.constant_blocks)) return detail = 0, "PGRAPH constant_blocks";
+    if (!same_blocks(a.fixed_blocks, b.fixed_blocks)) return detail = 0, "PGRAPH fixed_blocks";
+    for (size_t i = 0; i < owners_a.size(); ++i)
+        if (owners_a[i] != owners_b[i] && (!owner_compared || owner_compared(static_cast<u32>(i * 4))))
+            return detail = i * 4, "method owner of method";
+    if (serial_a != serial_b) return detail = serial_a - serial_b, "draw state serial, first minus second";
+    return nullptr;
+}
+} // namespace
+
+// Between two cores the owners of the methods a burst may take: the one-word path's draw methods (BEGIN_END, the
+// index lists) skip pgraph_apply and leave theirs unset.
+const char *core::state_difference(const core &a, const core &b, u64 &detail) {
+    return NVxx::state_difference(a.pgraph, b.pgraph, a.method_owner, b.method_owner, a.draw_state_serial,
+                                  b.draw_state_serial, detail, &burst_state_method);
+}
+
+// XBOX_TEST_BURST_VERIFY (test builds): a run of state words puller_burst_state took, taken again from the same
+// state through the one-word path. PGRAPH is compared byte for byte: its containers and shared blocks by what they
+// hold, the rest by its bytes, padding (bytes no constructor writes) left out.
+struct core::burst_verify_state {
+    u32 every{1};
+    u64 seen{}, passages{}, words{}, unreplayed{}, unreplayed_words{};
+    graphics before, burst;
+    std::array<u8, 0x800> owner_before{}, owner_burst{};
+    u64 serial_before{}, serial_burst{};
+    // Verified words by method; why verified runs ended (stop_names); words the renderer might have held before.
+    std::array<u64, 0x800> method_words{};
+    static constexpr const char *stop_names[] = {"at the last word given", "interrupt", "context request", "NOTIFY",
+                                                 "2D upload", "method the burst leaves", "method with no owner yet",
+                                                 "handler declined"};
+    std::array<u64, std::size(stop_names)> stops{};
+    u64 may_hold{};
+    const std::array<u8, 0x800> &owners; // the core's method_owner
+    burst_verify_state(u32 every_nth, const std::array<u8, 0x800> &method_owner) : every(every_nth), owners(method_owner) {
+        std::fprintf(stderr, "[burst-verify] every %u runs of state words; PGRAPH %zu bytes, %zu of them padding\n",
+                     every, sizeof(graphics), graphics_layout().padding);
+    }
+    void summary() const {
+        std::fprintf(stderr, "[burst-verify] %llu runs (%llu words) verified, no difference; %llu runs (%llu words) not "
+                     "replayed (they reached the host's recording)\n", static_cast<unsigned long long>(passages),
+                     static_cast<unsigned long long>(words), static_cast<unsigned long long>(unreplayed),
+                     static_cast<unsigned long long>(unreplayed_words));
+    }
+    ~burst_verify_state() {
+        summary();
+        std::fprintf(stderr, "[burst-verify] verified runs ended:");
+        for (size_t i = 0; i < stops.size(); ++i)
+            std::fprintf(stderr, "%s %s %llu", i ? "," : "", stop_names[i], static_cast<unsigned long long>(stops[i]));
+        std::fprintf(stderr, "; the renderer might hold before %llu words\n[burst-verify] words by method/owner:",
+                     static_cast<unsigned long long>(may_hold));
+        for (size_t i = 0; i < method_words.size(); ++i)
+            if (method_words[i])
+                std::fprintf(stderr, " %04zx/%u:%llu", i * 4, owners[i], static_cast<unsigned long long>(method_words[i]));
+        // Methods a burst may take that ran here (they have an owner) and were never verified in one.
+        std::fprintf(stderr, "\n[burst-verify] run but never verified in a burst, method/owner:");
+        for (size_t i = 0; i < method_words.size(); ++i) {
+            const u8 owner = owners[i];
+            if (!method_words[i] && burst_state_method(static_cast<u32>(i * 4)) &&
+                (owner == 1 || owner == 2 || owner == 3 || owner == 5))
+                std::fprintf(stderr, " %04zx/%u", i * 4, owner);
+        }
+        std::fprintf(stderr, "\n");
+    }
+};
+
+#endif
+
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.
 u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 word_count) {
@@ -154,6 +295,18 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
             if (slot % 4 == 3) ++pgraph.transform_constant_load;
         }
         pgraph.constant_blocks.written = true;
+    } else if (increments) {
+#if EMUSYNE_TEST_ENV
+        static const u32 verify_every = [] {
+            const char *every = test_env("XBOX_TEST_BURST_VERIFY");
+            return every ? static_cast<u32>(std::max(1l, std::strtol(every, nullptr, 10))) : 0u;
+        }();
+        if (verify_every && !burst_verify) burst_verify = std::make_shared<burst_verify_state>(verify_every, method_owner);
+        taken = burst_verify ? puller_burst_state_verified(subchannel, object_class, method, bytes, word_count)
+                             : puller_burst_state(subchannel, object_class, method, bytes, word_count);
+#else
+        taken = puller_burst_state(subchannel, object_class, method, bytes, word_count);
+#endif
     }
     if (taken) {
         pgraph.evidence.methods += taken;
@@ -161,6 +314,139 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
     }
     return taken;
 }
+
+// A run of state methods (Direct3D's matrices, lights, vertex array formats, texture stages, render states, the
+// per-draw words DOA2's and other fixed-function games send in passages): each word goes to the handler its
+// method has had (method_owner), as pgraph_method_as would send it, without the per-word dispatch. The run ends
+// before a method it may not take (burst_state_method) or one not run yet (no owner), and after a word that left
+// what the puller checks between methods changed: an interrupt or a context request, a NOTIFY or a 2D upload
+// pending, or a recorded write (the pushbuffer page's cleanliness).
+u32 core::puller_burst_state(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count) {
+    const u64 generation = host.pending_generation;
+    pgraph.load_object(subchannel);
+    u32 taken = 0;
+    while (taken < word_count) {
+        const u32 at = (method + taken * 4) & 0x1ffc;
+        if (!burst_state_method(at)) break;
+        const u8 owner = method_owner[(at >> 2) & 0x7ff];
+        if (owner != 1 && owner != 2 && owner != 3 && owner != 5) break;
+        u32 parameter;
+        std::memcpy(&parameter, bytes + static_cast<size_t>(taken) * 4, 4);
+        bool implemented;
+        if (owner == 5) {
+            implemented = apply_fixed_function(pgraph.fixed_function, at, parameter,
+                                               {pgraph.transform_constants, pgraph.constant_blocks.written});
+            if (implemented) pgraph.fixed_blocks.written = true;
+            else {
+                pgraph.evidence.last_method = at;
+                pgraph.evidence.last_subchannel = subchannel;
+            }
+        } else {
+            const method_outcome outcome = owner == 1 ? draw_method(at, parameter)
+                                         : owner == 2 ? transform_method(at, parameter)
+                                                      : raster_method(at, parameter);
+            if (outcome == method_outcome::not_mine) break; // no longer its owner's: pgraph_apply finds the new one
+            implemented = outcome == method_outcome::applied;
+        }
+        ++taken;
+        if (!vertex_method(at)) ++draw_state_serial;
+        if (!implemented)
+            report_unmodelled(model.name, "PGRAPH method or its parameter not modelled (class << 16 | method)",
+                              static_cast<u64>(object_class) << 16 | at);
+        if (!pgraph.accepting() || pfifo.requested || pgraph.notify_pending || g2d.pending ||
+            host.pending_generation != generation)
+            break;
+    }
+    return taken;
+}
+
+#if EMUSYNE_TEST_ENV
+
+u32 core::puller_burst_state_verified(u32 subchannel, u32 object_class, u32 method, const u8 *bytes, u32 word_count) {
+    auto &v = *burst_verify;
+    if (v.seen++ % v.every) return puller_burst_state(subchannel, object_class, method, bytes, word_count);
+    const auto word = [bytes](u32 i) {
+        u32 w;
+        std::memcpy(&w, bytes + static_cast<size_t>(i) * 4, 4);
+        return w;
+    };
+    const auto at = [method](u32 i) { return (method + i * 4) & 0x1ffc; };
+    v.before = pgraph;
+    v.owner_before = method_owner;
+    v.serial_before = draw_state_serial;
+    const size_t commands = host.render_commands.size();
+    const u64 generation = host.pending_generation;
+    const u32 taken = puller_burst_state(subchannel, object_class, method, bytes, word_count);
+    if (!taken) return 0;
+    // A word the host's recording saw (CLEAR_SURFACE records a clear and may hand the recording over) is not taken
+    // twice.
+    bool clears = false;
+    for (u32 i = 0; i < taken; ++i) clears |= at(i) == 0x1d94;
+    if (clears || host.render_commands.size() != commands || host.pending_generation != generation) {
+        ++v.unreplayed;
+        v.unreplayed_words += taken;
+        return taken;
+    }
+    {
+        size_t why = 0;
+        if (taken < word_count) {
+            const u32 next = at(taken);
+            const u8 owner = method_owner[(next >> 2) & 0x7ff];
+            why = !pgraph.accepting() ? 1 : pfifo.requested ? 2 : pgraph.notify_pending ? 3 : g2d.pending ? 4
+                : !burst_state_method(next) ? 5 : owner != 1 && owner != 2 && owner != 3 && owner != 5 ? 6 : 7;
+        }
+        ++v.stops[why];
+    }
+    for (u32 i = 0; i < taken; ++i) ++v.method_words[(at(i) >> 2) & 0x7ff];
+    // As puller_burst's caller ends a burst, then as the one-word path takes the same words.
+    pgraph.evidence.methods += taken;
+    pgraph.load_object(subchannel);
+    v.burst = pgraph;
+    v.owner_burst = method_owner;
+    v.serial_burst = draw_state_serial;
+    pgraph = v.before;
+    method_owner = v.owner_before;
+    draw_state_serial = v.serial_before;
+    const auto fail = [&](const char *what, u64 detail) {
+        std::fprintf(stderr, "[burst-verify] DIFFERENCE: %s (%llx), class %03x, passage from method %04x, %u of %u words "
+                     "taken; after %llu runs verified\n", what, static_cast<unsigned long long>(detail), object_class, method,
+                     taken, word_count, static_cast<unsigned long long>(v.passages));
+        std::abort();
+    };
+    for (u32 i = 0; i < taken; ++i) {
+        const bool may_hold = renderer_may_hold(subchannel, at(i));
+        v.may_hold += may_hold;
+        if (may_hold && host.renderer.finished && renderer_holds(subchannel, at(i)))
+            fail("the one-word path holds before this word", at(i));
+        if (!puller_method<false>(subchannel, at(i), word(i))) fail("the one-word path did not take this word", at(i));
+        if (i + 1 < taken && (!pgraph.accepting() || pfifo.requested || pgraph.notify_pending || g2d.pending ||
+                              host.pending_generation != generation))
+            fail("the burst went on past a word that stops the pull", at(i));
+    }
+    u64 detail = 0;
+    if (const char *what = NVxx::state_difference(pgraph, v.burst, method_owner, v.owner_burst, draw_state_serial,
+                                                  v.serial_burst, detail))
+        fail(what, detail);
+    // The caller adds the burst's words to the evidence.
+    pgraph.evidence.methods -= taken;
+    ++v.passages;
+    v.words += taken;
+    if (!(v.passages & 0xfffff)) v.summary();
+    return taken;
+}
+
+core::burst_verify_counts core::burst_verify_counts_now() const {
+    burst_verify_counts counts;
+    if (!burst_verify) return counts;
+    const auto &v = *burst_verify;
+    counts.runs = v.passages;
+    counts.words = v.words;
+    counts.unreplayed = v.unreplayed;
+    std::copy(v.stops.begin(), v.stops.end(), counts.stops.begin());
+    counts.method_words = v.method_words;
+    return counts;
+}
+#endif
 
 thread_local bool core::on_pull_job{};
 void core::pull_job_fence_tripwire() const {
@@ -195,6 +481,7 @@ bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
     else if (pgraph.notify_pending || g2d.pending) why = 3;
     else if (!cls || (is_2d_class(cls) && !pull_job_takes_2d(subchannel, cls, method))) why = 4;
     else if (is_2d_class(cls)) {} // its state, or its progress as a completion
+    // burst_state_method must leave each method refused here, since a burst asks only for its first word (nvxx-core-tests).
     else switch (method) {
         case 0: why = 5; break; // SET_OBJECT
         case 0x50: why = 6; break; // REF
