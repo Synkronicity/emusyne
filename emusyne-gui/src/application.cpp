@@ -1529,6 +1529,15 @@ int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, 
     const int choice = xbox_frame_limit_setting(settings, game_id);
     return choice == 0 ? xbox_display_frame_limit(machine_fps) : choice == 3 ? 0 : choice;
 }
+std::string xbox_frame_limit_name(int value, double machine_fps)
+{
+    if (machine_fps <= 0.0) machine_fps = 60.0;
+    const auto rate = [&](int vblanks) { return std::to_string(int(machine_fps / vblanks + 0.5)) + " fps"; };
+    if (value >= 3) return "Off";
+    if (value > 0) return rate(value);
+    const int vblanks = xbox_display_frame_limit(machine_fps);
+    return vblanks ? "Display (" + rate(vblanks) + ")" : "Display";
+}
 
 // The game image's size as the window last drew it, in the display's own pixels for each of the
 // frame's (the Play window, or the fullscreen view): the Xbox's render scale follows it.

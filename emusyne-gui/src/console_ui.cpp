@@ -5561,15 +5561,9 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             static constexpr const char *names[]{"Sharp bilinear", "Bilinear", "Nearest neighbour"};
             value = names[std::clamp(xbox_scaling_setting(app.settings), 0, 2)];
         }
-        else if (action == frame_limit) {
-            static constexpr const char *names[]{"Display", "60 fps", "30 fps", "Off"};
-            const int choice = std::clamp(xbox_frame_limit_setting(app.settings, game_id), 0, 3);
-            value = names[choice];
-            // The display's limit while it holds the game: the rate that comes to.
-            const double machine_fps = app.fsys && app.fsys->output.display && app.fsys->output.display->fps > 0.0 ? app.fsys->output.display->fps : 60.0;
-            if (const int vblanks = choice ? 0 : xbox_display_frame_limit(machine_fps))
-                value = "Display (" + std::to_string(int(machine_fps / vblanks + 0.5)) + " fps)";
-        }
+        else if (action == frame_limit)
+            value = xbox_frame_limit_name(xbox_frame_limit_setting(app.settings, game_id),
+                                          app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0);
         else if (action == game_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, game_id));
         else if (action == render_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, every_game));
         else if (action == quick_option) value = setting_value(app, quick_row(items[i]), nullptr, live_options, core_key);
