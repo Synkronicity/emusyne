@@ -413,9 +413,9 @@ struct core final : jsm_system {
     // had no picture, with its own. Unchanged by halfway through scanout, the picture there is taken and it disarms;
     // a change while disarmed is the next field's picture, taken at its scheduled time.
     bool catcher_armed{}, catcher_caught{}, catcher_pending{};
-    // The field's scheduled time is active scanout's start + catcher_buffer. A late flip of the game's vblank handler,
-    // twice within 60 fields, grows it 1 ms (to halfway at most, where flips are no longer caught); it never shrinks
-    // while a game runs (a reset or a video mode change sets it back to 0).
+    // The soft deadline is active scanout's start + catcher_buffer. A late flip of the game's vblank handler, twice
+    // within 60 fields, pushes it back 1 ms (to the hard deadline, halfway, at most); it returns to the start of scanout
+    // when the game's flips stop coming mostly from its handler, and at a reset or a video mode change.
     u64 catcher_buffer{}, catcher_late_handler_field{};
     // The vblank-pending bit of the game's last 64 flips (a bit a flip): the soft deadline is pushed back only for a
     // game whose flips mostly come from its vblank handler; an unsynced game's flips meet a pending vblank by chance.
