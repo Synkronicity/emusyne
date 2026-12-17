@@ -2,7 +2,8 @@
 // layout is marked, each session registers what a machine would (a backing, a window over it, a resident
 // fault handler and a host service), runs a payload in the VM that faults its window in and reads the
 // session's own bytes there, allocates on the heap and calls the host service, then shuts down, and the
-// machine's memory goes. The next session must be able to register the same anew and see its own bytes.
+// machine's memory goes. The next session must be able to register the same anew and see its own bytes. The first also arms
+// a hardware watchpoint, which a store in its payload hits; no later session may find it armed.
 #include "el1_host.h"
 #include "pc_el1.h"
 #include <cstdint>
@@ -21,7 +22,9 @@ struct session {
     uint8_t seen{};
     int service{};
     size_t allocated{};
+    unsigned watch_hits{};
 };
+alignas(8) uint64_t watched;
 
 // A fault in the window maps its page to the backing's and retries the access.
 bool fault(void *opaque, uint64_t address, uint64_t, el1::fault_context &) {
@@ -40,6 +43,7 @@ int payload(void *opaque) {
     std::vector<int> made(4096, int(s.number));
     s.allocated = made.size();
     el1::host_call_request request{+[](void *context) { return 40 + int(static_cast<session *>(context)->number); }, &s};
+    *const_cast<volatile uint64_t *>(&watched) = s.number;
     s.service = el1::call_host_service(el1::host_service::host_call, &request);
     return 0;
 }
@@ -60,6 +64,9 @@ bool run(unsigned number) {
                            el1::add_resident_memory_window(s.window, window_bytes) &&
                            el1::set_resident_memory_backend(&backend) &&
                            el1::set_host_service(el1::host_service::host_call, service);
+    const bool watches = el1::watchpoint_count() != 0;
+    el1::set_watch_handler([](void *context, unsigned, uint64_t, uint64_t, bool) { ++static_cast<session *>(context)->watch_hits; }, &s);
+    if (watches && number == 1) el1::set_watchpoint(0, reinterpret_cast<uint64_t>(&watched), 8, false, true);
     const int rc = installed ? el1::enter(payload, &s) : -2;
     const bool closed = el1::shutdown();
     const bool again = el1::restartable();
@@ -67,9 +74,9 @@ bool run(unsigned number) {
     munmap(s.backing, backing_bytes);
     munmap(s.window, window_bytes);
     const bool ok = installed && rc == 0 && closed && again && s.seen == uint8_t(0x10 + number) && s.faults >= 1 &&
-                    s.service == int(40 + number) && s.allocated == 4096;
-    std::fprintf(stderr, "EL1-RESTART session %u: installed=%d payload=%d closed=%d restartable=%d seen=%02x faults=%u service=%d %s\n",
-                 number, installed, rc, closed, again, s.seen, s.faults, s.service, ok ? "ok" : "FAILED");
+                    s.service == int(40 + number) && s.allocated == 4096 && s.watch_hits == (watches && number == 1 ? 1u : 0u);
+    std::fprintf(stderr, "EL1-RESTART session %u: installed=%d payload=%d closed=%d restartable=%d seen=%02x faults=%u service=%d watch-hits=%u %s\n",
+                 number, installed, rc, closed, again, s.seen, s.faults, s.service, s.watch_hits, ok ? "ok" : "FAILED");
     return ok;
 }
 }
