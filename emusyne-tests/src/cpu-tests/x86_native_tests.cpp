@@ -32831,6 +32831,7 @@ void run_all() {
     if (scenario_filter && strcmp(scenario_filter, "para-maskmovq") == 0) {run_para_maskmovq_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-host-simd") == 0) {run_para_host_simd_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-host-simd-special") == 0) {run_para_host_simd_contract(true);return;}
+    if (scenario_filter && strcmp(scenario_filter, "para-estimates") == 0) {run_para_estimates_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-optional-stats") == 0) {run_para_stats_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "mmx-emms-top") == 0) {run_mmx_emms_top_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-memory") == 0) {
