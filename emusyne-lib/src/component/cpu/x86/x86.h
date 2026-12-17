@@ -58,6 +58,7 @@
 #include "x86_region.h"
 #include "x86_dispatch_sources.h"
 #include "x86_code_hash.h"
+#include "x86_sse_estimates.h"
 #include "x87.h"
 
 
@@ -4225,6 +4226,8 @@ public:
     u32 native_f32_scratch{};
     u64 native_f64_scratch{};
     bool native_real_mode_raw{true};
+    // RCP's and RSQRT's estimates, where generated code reaches them from its core pointer.
+    std::array<std::array<u16, 2048>, 2> native_estimates{{x86_sse_estimates::reciprocal, x86_sse_estimates::reciprocal_root}};
 #if defined(EMUSYNE_X64_PARA)
     bool native_para_first_execution{}; // Both images are aligned for FXSAVE64/FXRSTOR64.
     alignas(16) u8 native_host_x87_guest[512]{};

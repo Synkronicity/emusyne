@@ -348,6 +348,7 @@ struct x86_mir_layout {
     i64 fst_raw{}, fnative_precision{};
     i64 fwide{};
     i64 fst_d{}, fst_f{};
+    i64 estimates{}; // [RCP, RSQRT][2048] halfwords
 #if defined(EMUSYNE_X64_PARA)
     i64 host_x87_guest{}, host_x87_ambient{}, host_x87_enabled{}, host_x87_dirty{};
     i64 estimate_one{}, estimate_mxcsr{}, estimate_saved_mxcsr{};

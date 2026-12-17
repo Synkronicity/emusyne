@@ -72355,374 +72355,408 @@
         a64_cross_link{128, 96, false},
     }};
     static const a64_fragment sse_sqrt_ss_mem{sse_sqrt_ss_mem_words, sse_sqrt_ss_mem_patches, sse_sqrt_ss_mem_recovery, 96, sse_sqrt_ss_mem_links, &sse_sqrt_ss_mem_warm, &sse_sqrt_ss_mem_hot};
-    static const std::array<u32, 25> sse_rcp_ps_reg_rcp_warm_words{{
-        0xd53b4410u, 0xb5000270u, 0x3dc00261u, 0x4f215423u, 0x4f006426u, 0x4f0767c7u,
-        0x6ea68463u, 0x6ea334e3u, 0x6eb1a863u, 0x1e260069u, 0x34000149u, 0x4f03f604u,
-        0x6e21fc82u, 0x4f046405u, 0x4e251c46u, 0x4f215447u, 0x4f006424u, 0x6ea73487u,
+    static const std::array<u32, 43> sse_rcp_ps_reg_rcp_warm_words{{
+        0x3dc00261u, 0x9e660030u, 0x4e183c2bu, 0x4f215424u, 0x4f006426u, 0x6ea68483u,
+        0x4f0767c7u, 0x6ea334e7u, 0x6eb1a8e7u, 0x1e2600e9u, 0x34000389u, 0x9140027eu,
+        0x910003deu, 0xd34c5a09u, 0xd36cda10u, 0x78697bc9u, 0x78707bd0u, 0xaa108129u,
+        0x9e670122u, 0xd34c5969u, 0xd36cd96bu, 0x78697bc9u, 0x786b7bcbu, 0xaa0b8129u,
+        0x4e181d22u, 0x4f2b5442u, 0x52afd010u, 0x4e040e06u, 0x4ea68442u, 0x6f290423u,
+        0x4f375463u, 0x6ea38442u, 0x4f046405u, 0x4e251c26u, 0x4f0767a7u, 0x6ea73c87u,
         0x6ea71cc2u, 0x3d800262u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
         0x17fffffcu,
     }};
-    static const std::array<native_ci::patch, 4> sse_rcp_ps_reg_rcp_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 8, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 76, baseline_template_library::P_SIMD_DST, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 88, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 92, native_ci::no_parameter, 0, 0, 0},
+    static const std::array<native_ci::patch, 6> sse_rcp_ps_reg_rcp_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 0, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 44, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 48, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 148, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 160, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 164, native_ci::no_parameter, 0, 0, 0},
     }};
     static const std::array<native_ci::recovery_site, 0> sse_rcp_ps_reg_rcp_warm_recovery{};
-    static const std::array<a64_cross_link, 3> sse_rcp_ps_reg_rcp_warm_links{{
-        a64_cross_link{4, 80, true},
-        a64_cross_link{40, 80, true},
-        a64_cross_link{96, 80, false},
+    static const std::array<a64_cross_link, 2> sse_rcp_ps_reg_rcp_warm_links{{
+        a64_cross_link{40, 152, true},
+        a64_cross_link{168, 152, false},
     }};
-    static const a64_fragment sse_rcp_ps_reg_rcp_warm{sse_rcp_ps_reg_rcp_warm_words, sse_rcp_ps_reg_rcp_warm_patches, sse_rcp_ps_reg_rcp_warm_recovery, 80, sse_rcp_ps_reg_rcp_warm_links};
-    static const std::array<u32, 28> sse_rcp_ps_reg_rcp_words{{
-        0x37e002f6u, 0xb940026bu, 0x364802abu, 0xd53b4410u, 0xb5000270u, 0x3dc00261u,
-        0x4f215423u, 0x4f006426u, 0x4f0767c7u, 0x6ea68463u, 0x6ea334e3u, 0x6eb1a863u,
-        0x1e260069u, 0x34000149u, 0x4f03f604u, 0x6e21fc82u, 0x4f046405u, 0x4e251c46u,
-        0x4f215447u, 0x4f006424u, 0x6ea73487u, 0x6ea71cc2u, 0x3d800262u, 0xa9bf7fffu,
+    static const a64_fragment sse_rcp_ps_reg_rcp_warm{sse_rcp_ps_reg_rcp_warm_words, sse_rcp_ps_reg_rcp_warm_patches, sse_rcp_ps_reg_rcp_warm_recovery, 152, sse_rcp_ps_reg_rcp_warm_links};
+    static const std::array<u32, 46> sse_rcp_ps_reg_rcp_words{{
+        0x37e00536u, 0xb940026bu, 0x364804ebu, 0x3dc00261u, 0x9e660030u, 0x4e183c2bu,
+        0x4f215424u, 0x4f006426u, 0x6ea68483u, 0x4f0767c7u, 0x6ea334e7u, 0x6eb1a8e7u,
+        0x1e2600e9u, 0x34000389u, 0x9140027eu, 0x910003deu, 0xd34c5a09u, 0xd36cda10u,
+        0x78697bc9u, 0x78707bd0u, 0xaa108129u, 0x9e670122u, 0xd34c5969u, 0xd36cd96bu,
+        0x78697bc9u, 0x786b7bcbu, 0xaa0b8129u, 0x4e181d22u, 0x4f2b5442u, 0x52afd010u,
+        0x4e040e06u, 0x4ea68442u, 0x6f290423u, 0x4f375463u, 0x6ea38442u, 0x4f046405u,
+        0x4e251c26u, 0x4f0767a7u, 0x6ea73c87u, 0x6ea71cc2u, 0x3d800262u, 0xa9bf7fffu,
         0x52800010u, 0x5280000au, 0x94000000u, 0x17fffffcu,
     }};
-    static const std::array<native_ci::patch, 6> sse_rcp_ps_reg_rcp_patches{{
+    static const std::array<native_ci::patch, 8> sse_rcp_ps_reg_rcp_patches{{
         native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
         native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 20, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 88, baseline_template_library::P_SIMD_DST, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 100, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 104, native_ci::no_parameter, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 12, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 56, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 60, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 160, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 172, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 176, native_ci::no_parameter, 0, 0, 0},
     }};
     static const std::array<native_ci::recovery_site, 0> sse_rcp_ps_reg_rcp_recovery{};
-    static const std::array<a64_cross_link, 5> sse_rcp_ps_reg_rcp_links{{
-        a64_cross_link{0, 92, true},
-        a64_cross_link{8, 92, true},
-        a64_cross_link{16, 92, true},
-        a64_cross_link{52, 92, true},
-        a64_cross_link{108, 92, false},
+    static const std::array<a64_cross_link, 4> sse_rcp_ps_reg_rcp_links{{
+        a64_cross_link{0, 164, true},
+        a64_cross_link{8, 164, true},
+        a64_cross_link{52, 164, true},
+        a64_cross_link{180, 164, false},
     }};
-    static const a64_fragment sse_rcp_ps_reg_rcp{sse_rcp_ps_reg_rcp_words, sse_rcp_ps_reg_rcp_patches, sse_rcp_ps_reg_rcp_recovery, 92, sse_rcp_ps_reg_rcp_links, &sse_rcp_ps_reg_rcp_warm, nullptr};
-    static const std::array<u32, 26> sse_rcp_ps_reg_rsqrt_warm_words{{
-        0xd53b4410u, 0xb5000290u, 0x3dc00261u, 0x4ea11c23u, 0x4f044406u, 0x4f0367e7u,
-        0x6ea68463u, 0x6ea334e3u, 0x6eb1a863u, 0x1e260069u, 0x34000169u, 0x4f03f604u,
-        0x6ea1f823u, 0x6e23fc82u, 0x4f046405u, 0x4e251c46u, 0x4f215447u, 0x4f006424u,
-        0x6ea73487u, 0x6ea71cc2u, 0x3d800262u, 0xa9bf7fffu, 0x52800010u, 0x5280000au,
-        0x94000000u, 0x17fffffcu,
+    static const a64_fragment sse_rcp_ps_reg_rcp{sse_rcp_ps_reg_rcp_words, sse_rcp_ps_reg_rcp_patches, sse_rcp_ps_reg_rcp_recovery, 164, sse_rcp_ps_reg_rcp_links, &sse_rcp_ps_reg_rcp_warm, nullptr};
+    static const std::array<u32, 37> sse_rcp_ps_reg_rsqrt_warm_words{{
+        0x3dc00261u, 0x9e660030u, 0x4e183c2bu, 0x4f044406u, 0x6ea68423u, 0x4f0367e7u,
+        0x6ea334e7u, 0x6eb1a8e7u, 0x1e2600e9u, 0x340002e9u, 0x9140027eu, 0x910003deu,
+        0xd34d5e09u, 0xd36dde10u, 0x78697bc9u, 0x78707bd0u, 0xaa108129u, 0x9e670122u,
+        0xd34d5d69u, 0xd36ddd6bu, 0x78697bc9u, 0x786b7bcbu, 0xaa0b8129u, 0x4e181d22u,
+        0x4f2b5442u, 0x52abd010u, 0x4e040e06u, 0x4ea68442u, 0x6f280463u, 0x4f375463u,
+        0x6ea38442u, 0x3d800262u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
+        0x17fffffcu,
     }};
-    static const std::array<native_ci::patch, 4> sse_rcp_ps_reg_rsqrt_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 8, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 80, baseline_template_library::P_SIMD_DST, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 92, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 96, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 0> sse_rcp_ps_reg_rsqrt_warm_recovery{};
-    static const std::array<a64_cross_link, 3> sse_rcp_ps_reg_rsqrt_warm_links{{
-        a64_cross_link{4, 84, true},
-        a64_cross_link{40, 84, true},
-        a64_cross_link{100, 84, false},
-    }};
-    static const a64_fragment sse_rcp_ps_reg_rsqrt_warm{sse_rcp_ps_reg_rsqrt_warm_words, sse_rcp_ps_reg_rsqrt_warm_patches, sse_rcp_ps_reg_rsqrt_warm_recovery, 84, sse_rcp_ps_reg_rsqrt_warm_links};
-    static const std::array<u32, 29> sse_rcp_ps_reg_rsqrt_words{{
-        0x37e00316u, 0xb940026bu, 0x364802cbu, 0xd53b4410u, 0xb5000290u, 0x3dc00261u,
-        0x4ea11c23u, 0x4f044406u, 0x4f0367e7u, 0x6ea68463u, 0x6ea334e3u, 0x6eb1a863u,
-        0x1e260069u, 0x34000169u, 0x4f03f604u, 0x6ea1f823u, 0x6e23fc82u, 0x4f046405u,
-        0x4e251c46u, 0x4f215447u, 0x4f006424u, 0x6ea73487u, 0x6ea71cc2u, 0x3d800262u,
-        0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u, 0x17fffffcu,
-    }};
-    static const std::array<native_ci::patch, 6> sse_rcp_ps_reg_rsqrt_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 20, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 92, baseline_template_library::P_SIMD_DST, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 104, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 108, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 0> sse_rcp_ps_reg_rsqrt_recovery{};
-    static const std::array<a64_cross_link, 5> sse_rcp_ps_reg_rsqrt_links{{
-        a64_cross_link{0, 96, true},
-        a64_cross_link{8, 96, true},
-        a64_cross_link{16, 96, true},
-        a64_cross_link{52, 96, true},
-        a64_cross_link{112, 96, false},
-    }};
-    static const a64_fragment sse_rcp_ps_reg_rsqrt{sse_rcp_ps_reg_rsqrt_words, sse_rcp_ps_reg_rsqrt_patches, sse_rcp_ps_reg_rsqrt_recovery, 96, sse_rcp_ps_reg_rsqrt_links, &sse_rcp_ps_reg_rsqrt_warm, nullptr};
-    static const std::array<u32, 33> sse_rcp_ps_mem_rcp_warm_words{{
-        0xd53b4410u, 0xb5000370u, 0x72000d3fu, 0x54000321u, 0xa9402d50u, 0x9e670201u,
-        0x4e181d61u, 0x4f215423u, 0x4f006426u, 0x4f0767c7u, 0x6ea68463u, 0x6ea334e3u,
-        0x6eb1a863u, 0x1e260069u, 0x34000149u, 0x4f03f604u, 0x6e21fc82u, 0x4f046405u,
-        0x4e251c46u, 0x4f215447u, 0x4f006424u, 0x6ea73487u, 0x6ea71cc2u, 0x3d800262u,
-        0x14000001u, 0xa9bf2ff0u, 0x52800210u, 0x14000003u, 0xa9bf7fffu, 0x52800010u,
-        0x5280000au, 0x94000000u, 0x17fffff8u,
-    }};
-    static const std::array<native_ci::patch, 3> sse_rcp_ps_mem_rcp_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 92, baseline_template_library::P_SIMD_DST, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 120, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 124, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rcp_warm_recovery{{
-        native_ci::recovery_site{16, 92, 16, native_ci::fault_access::load, {.base = {10}}},
-    }};
-    static const std::array<a64_cross_link, 4> sse_rcp_ps_mem_rcp_warm_links{{
-        a64_cross_link{4, 112, true},
-        a64_cross_link{12, 112, true},
-        a64_cross_link{56, 96, true},
-        a64_cross_link{128, 96, false},
-    }};
-    static const a64_fragment sse_rcp_ps_mem_rcp_warm{sse_rcp_ps_mem_rcp_warm_words, sse_rcp_ps_mem_rcp_warm_patches, sse_rcp_ps_mem_rcp_warm_recovery, 96, sse_rcp_ps_mem_rcp_warm_links};
-    static const std::array<u32, 36> sse_rcp_ps_mem_rcp_words{{
-        0x37e003f6u, 0xb940026bu, 0x364803abu, 0xd53b4410u, 0xb5000370u, 0x72000d3fu,
-        0x54000321u, 0xa9402d50u, 0x9e670201u, 0x4e181d61u, 0x4f215423u, 0x4f006426u,
-        0x4f0767c7u, 0x6ea68463u, 0x6ea334e3u, 0x6eb1a863u, 0x1e260069u, 0x34000149u,
-        0x4f03f604u, 0x6e21fc82u, 0x4f046405u, 0x4e251c46u, 0x4f215447u, 0x4f006424u,
-        0x6ea73487u, 0x6ea71cc2u, 0x3d800262u, 0x14000001u, 0xa9bf2ff0u, 0x52800210u,
-        0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
-    }};
-    static const std::array<native_ci::patch, 5> sse_rcp_ps_mem_rcp_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 104, baseline_template_library::P_SIMD_DST, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 132, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 136, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rcp_recovery{{
-        native_ci::recovery_site{28, 104, 16, native_ci::fault_access::load, {.base = {10}}},
-    }};
-    static const std::array<a64_cross_link, 6> sse_rcp_ps_mem_rcp_links{{
-        a64_cross_link{0, 124, true},
-        a64_cross_link{8, 124, true},
-        a64_cross_link{16, 124, true},
-        a64_cross_link{24, 124, true},
-        a64_cross_link{68, 108, true},
-        a64_cross_link{140, 108, false},
-    }};
-    static const a64_fragment sse_rcp_ps_mem_rcp{sse_rcp_ps_mem_rcp_words, sse_rcp_ps_mem_rcp_patches, sse_rcp_ps_mem_rcp_recovery, 108, sse_rcp_ps_mem_rcp_links, &sse_rcp_ps_mem_rcp_warm, nullptr};
-    static const std::array<u32, 34> sse_rcp_ps_mem_rsqrt_warm_words{{
-        0xd53b4410u, 0xb5000390u, 0x72000d3fu, 0x54000341u, 0xa9402d50u, 0x9e670201u,
-        0x4e181d61u, 0x4ea11c23u, 0x4f044406u, 0x4f0367e7u, 0x6ea68463u, 0x6ea334e3u,
-        0x6eb1a863u, 0x1e260069u, 0x34000169u, 0x4f03f604u, 0x6ea1f823u, 0x6e23fc82u,
-        0x4f046405u, 0x4e251c46u, 0x4f215447u, 0x4f006424u, 0x6ea73487u, 0x6ea71cc2u,
-        0x3d800262u, 0x14000001u, 0xa9bf2ff0u, 0x52800210u, 0x14000003u, 0xa9bf7fffu,
-        0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
-    }};
-    static const std::array<native_ci::patch, 3> sse_rcp_ps_mem_rsqrt_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 96, baseline_template_library::P_SIMD_DST, 0, 0, 4},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 124, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 128, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rsqrt_warm_recovery{{
-        native_ci::recovery_site{16, 96, 16, native_ci::fault_access::load, {.base = {10}}},
-    }};
-    static const std::array<a64_cross_link, 4> sse_rcp_ps_mem_rsqrt_warm_links{{
-        a64_cross_link{4, 116, true},
-        a64_cross_link{12, 116, true},
-        a64_cross_link{56, 100, true},
-        a64_cross_link{132, 100, false},
-    }};
-    static const a64_fragment sse_rcp_ps_mem_rsqrt_warm{sse_rcp_ps_mem_rsqrt_warm_words, sse_rcp_ps_mem_rsqrt_warm_patches, sse_rcp_ps_mem_rsqrt_warm_recovery, 100, sse_rcp_ps_mem_rsqrt_warm_links};
-    static const std::array<u32, 37> sse_rcp_ps_mem_rsqrt_words{{
-        0x37e00416u, 0xb940026bu, 0x364803cbu, 0xd53b4410u, 0xb5000390u, 0x72000d3fu,
-        0x54000341u, 0xa9402d50u, 0x9e670201u, 0x4e181d61u, 0x4ea11c23u, 0x4f044406u,
-        0x4f0367e7u, 0x6ea68463u, 0x6ea334e3u, 0x6eb1a863u, 0x1e260069u, 0x34000169u,
-        0x4f03f604u, 0x6ea1f823u, 0x6e23fc82u, 0x4f046405u, 0x4e251c46u, 0x4f215447u,
-        0x4f006424u, 0x6ea73487u, 0x6ea71cc2u, 0x3d800262u, 0x14000001u, 0xa9bf2ff0u,
-        0x52800210u, 0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
-        0x17fffff8u,
-    }};
-    static const std::array<native_ci::patch, 5> sse_rcp_ps_mem_rsqrt_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 108, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+    static const std::array<native_ci::patch, 6> sse_rcp_ps_reg_rsqrt_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 0, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 40, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 44, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 124, baseline_template_library::P_SIMD_DST, 0, 0, 4},
         native_ci::patch{native_ci::patch_kind::a64_imm16, 136, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
         native_ci::patch{native_ci::patch_kind::service_link, 140, native_ci::no_parameter, 0, 0, 0},
     }};
-    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rsqrt_recovery{{
-        native_ci::recovery_site{28, 108, 16, native_ci::fault_access::load, {.base = {10}}},
+    static const std::array<native_ci::recovery_site, 0> sse_rcp_ps_reg_rsqrt_warm_recovery{};
+    static const std::array<a64_cross_link, 2> sse_rcp_ps_reg_rsqrt_warm_links{{
+        a64_cross_link{36, 128, true},
+        a64_cross_link{144, 128, false},
     }};
-    static const std::array<a64_cross_link, 6> sse_rcp_ps_mem_rsqrt_links{{
-        a64_cross_link{0, 128, true},
-        a64_cross_link{8, 128, true},
-        a64_cross_link{16, 128, true},
-        a64_cross_link{24, 128, true},
-        a64_cross_link{68, 112, true},
-        a64_cross_link{144, 112, false},
-    }};
-    static const a64_fragment sse_rcp_ps_mem_rsqrt{sse_rcp_ps_mem_rsqrt_words, sse_rcp_ps_mem_rsqrt_patches, sse_rcp_ps_mem_rsqrt_recovery, 112, sse_rcp_ps_mem_rsqrt_links, &sse_rcp_ps_mem_rsqrt_warm, nullptr};
-    static const std::array<u32, 23> sse_rcp_ss_reg_rcp_warm_words{{
-        0xd53b4410u, 0xb5000230u, 0xbd400261u, 0x1e260029u, 0x531f7929u, 0x52a0201eu,
-        0x4b1e0129u, 0x52bfc01eu, 0x6b1e013fu, 0x54000122u, 0x1e2e1004u, 0x1e211882u,
-        0x1e260049u, 0x72091d3fu, 0x54000061u, 0x12010129u, 0x1e270122u, 0xbd000262u,
-        0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u, 0x17fffffcu,
-    }};
-    static const std::array<native_ci::patch, 4> sse_rcp_ss_reg_rcp_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 8, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 68, baseline_template_library::P_SIMD_DST, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 80, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 84, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rcp_warm_recovery{};
-    static const std::array<a64_cross_link, 3> sse_rcp_ss_reg_rcp_warm_links{{
-        a64_cross_link{4, 72, true},
-        a64_cross_link{36, 72, true},
-        a64_cross_link{88, 72, false},
-    }};
-    static const a64_fragment sse_rcp_ss_reg_rcp_warm{sse_rcp_ss_reg_rcp_warm_words, sse_rcp_ss_reg_rcp_warm_patches, sse_rcp_ss_reg_rcp_warm_recovery, 72, sse_rcp_ss_reg_rcp_warm_links};
-    static const std::array<u32, 26> sse_rcp_ss_reg_rcp_words{{
-        0x37e002b6u, 0xb940026bu, 0x3648026bu, 0xd53b4410u, 0xb5000230u, 0xbd400261u,
-        0x1e260029u, 0x531f7929u, 0x52a0201eu, 0x4b1e0129u, 0x52bfc01eu, 0x6b1e013fu,
-        0x54000122u, 0x1e2e1004u, 0x1e211882u, 0x1e260049u, 0x72091d3fu, 0x54000061u,
-        0x12010129u, 0x1e270122u, 0xbd000262u, 0xa9bf7fffu, 0x52800010u, 0x5280000au,
-        0x94000000u, 0x17fffffcu,
-    }};
-    static const std::array<native_ci::patch, 6> sse_rcp_ss_reg_rcp_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 20, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 80, baseline_template_library::P_SIMD_DST, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 92, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 96, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rcp_recovery{};
-    static const std::array<a64_cross_link, 5> sse_rcp_ss_reg_rcp_links{{
-        a64_cross_link{0, 84, true},
-        a64_cross_link{8, 84, true},
-        a64_cross_link{16, 84, true},
-        a64_cross_link{48, 84, true},
-        a64_cross_link{100, 84, false},
-    }};
-    static const a64_fragment sse_rcp_ss_reg_rcp{sse_rcp_ss_reg_rcp_words, sse_rcp_ss_reg_rcp_patches, sse_rcp_ss_reg_rcp_recovery, 84, sse_rcp_ss_reg_rcp_links, &sse_rcp_ss_reg_rcp_warm, nullptr};
-    static const std::array<u32, 22> sse_rcp_ss_reg_rsqrt_warm_words{{
-        0xd53b4410u, 0xb5000210u, 0xbd400261u, 0x1e260029u, 0x51600129u, 0x52afe01eu,
-        0x6b1e013fu, 0x54000142u, 0x1e2e1004u, 0x1e21c023u, 0x1e231882u, 0x1e260049u,
-        0x72091d3fu, 0x54000061u, 0x12010129u, 0x1e270122u, 0xbd000262u, 0xa9bf7fffu,
+    static const a64_fragment sse_rcp_ps_reg_rsqrt_warm{sse_rcp_ps_reg_rsqrt_warm_words, sse_rcp_ps_reg_rsqrt_warm_patches, sse_rcp_ps_reg_rsqrt_warm_recovery, 128, sse_rcp_ps_reg_rsqrt_warm_links};
+    static const std::array<u32, 40> sse_rcp_ps_reg_rsqrt_words{{
+        0x37e00476u, 0xb940026bu, 0x3648042bu, 0x3dc00261u, 0x9e660030u, 0x4e183c2bu,
+        0x4f044406u, 0x6ea68423u, 0x4f0367e7u, 0x6ea334e7u, 0x6eb1a8e7u, 0x1e2600e9u,
+        0x340002e9u, 0x9140027eu, 0x910003deu, 0xd34d5e09u, 0xd36dde10u, 0x78697bc9u,
+        0x78707bd0u, 0xaa108129u, 0x9e670122u, 0xd34d5d69u, 0xd36ddd6bu, 0x78697bc9u,
+        0x786b7bcbu, 0xaa0b8129u, 0x4e181d22u, 0x4f2b5442u, 0x52abd010u, 0x4e040e06u,
+        0x4ea68442u, 0x6f280463u, 0x4f375463u, 0x6ea38442u, 0x3d800262u, 0xa9bf7fffu,
         0x52800010u, 0x5280000au, 0x94000000u, 0x17fffffcu,
     }};
-    static const std::array<native_ci::patch, 4> sse_rcp_ss_reg_rsqrt_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 8, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 64, baseline_template_library::P_SIMD_DST, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 76, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 80, native_ci::no_parameter, 0, 0, 0},
-    }};
-    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rsqrt_warm_recovery{};
-    static const std::array<a64_cross_link, 3> sse_rcp_ss_reg_rsqrt_warm_links{{
-        a64_cross_link{4, 68, true},
-        a64_cross_link{28, 68, true},
-        a64_cross_link{84, 68, false},
-    }};
-    static const a64_fragment sse_rcp_ss_reg_rsqrt_warm{sse_rcp_ss_reg_rsqrt_warm_words, sse_rcp_ss_reg_rsqrt_warm_patches, sse_rcp_ss_reg_rsqrt_warm_recovery, 68, sse_rcp_ss_reg_rsqrt_warm_links};
-    static const std::array<u32, 25> sse_rcp_ss_reg_rsqrt_words{{
-        0x37e00296u, 0xb940026bu, 0x3648024bu, 0xd53b4410u, 0xb5000210u, 0xbd400261u,
-        0x1e260029u, 0x51600129u, 0x52afe01eu, 0x6b1e013fu, 0x54000142u, 0x1e2e1004u,
-        0x1e21c023u, 0x1e231882u, 0x1e260049u, 0x72091d3fu, 0x54000061u, 0x12010129u,
-        0x1e270122u, 0xbd000262u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
-        0x17fffffcu,
-    }};
-    static const std::array<native_ci::patch, 6> sse_rcp_ss_reg_rsqrt_patches{{
+    static const std::array<native_ci::patch, 8> sse_rcp_ps_reg_rsqrt_patches{{
         native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
         native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 20, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 12, baseline_template_library::P_SIMD_SRC, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 52, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 56, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 136, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 148, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 152, native_ci::no_parameter, 0, 0, 0},
+    }};
+    static const std::array<native_ci::recovery_site, 0> sse_rcp_ps_reg_rsqrt_recovery{};
+    static const std::array<a64_cross_link, 4> sse_rcp_ps_reg_rsqrt_links{{
+        a64_cross_link{0, 140, true},
+        a64_cross_link{8, 140, true},
+        a64_cross_link{48, 140, true},
+        a64_cross_link{156, 140, false},
+    }};
+    static const a64_fragment sse_rcp_ps_reg_rsqrt{sse_rcp_ps_reg_rsqrt_words, sse_rcp_ps_reg_rsqrt_patches, sse_rcp_ps_reg_rsqrt_recovery, 140, sse_rcp_ps_reg_rsqrt_links, &sse_rcp_ps_reg_rsqrt_warm, nullptr};
+    static const std::array<u32, 49> sse_rcp_ps_mem_rcp_warm_words{{
+        0x72000d3fu, 0x54000561u, 0xa9402d50u, 0x9e670201u, 0x4e181d61u, 0x4f215424u,
+        0x4f006426u, 0x6ea68483u, 0x4f0767c7u, 0x6ea334e7u, 0x6eb1a8e7u, 0x1e2600e9u,
+        0x34000389u, 0x9140027eu, 0x910003deu, 0xd34c5a09u, 0xd36cda10u, 0x78697bc9u,
+        0x78707bd0u, 0xaa108129u, 0x9e670122u, 0xd34c5969u, 0xd36cd96bu, 0x78697bc9u,
+        0x786b7bcbu, 0xaa0b8129u, 0x4e181d22u, 0x4f2b5442u, 0x52afd010u, 0x4e040e06u,
+        0x4ea68442u, 0x6f290423u, 0x4f375463u, 0x6ea38442u, 0x4f046405u, 0x4e251c26u,
+        0x4f0767a7u, 0x6ea73c87u, 0x6ea71cc2u, 0x3d800262u, 0x14000001u, 0xa9bf2ff0u,
+        0x52800210u, 0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
+        0x17fffff8u,
+    }};
+    static const std::array<native_ci::patch, 5> sse_rcp_ps_mem_rcp_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 52, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 56, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 156, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 184, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 188, native_ci::no_parameter, 0, 0, 0},
+    }};
+    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rcp_warm_recovery{{
+        native_ci::recovery_site{8, 156, 16, native_ci::fault_access::load, {.base = {10}}},
+    }};
+    static const std::array<a64_cross_link, 3> sse_rcp_ps_mem_rcp_warm_links{{
+        a64_cross_link{4, 176, true},
+        a64_cross_link{48, 160, true},
+        a64_cross_link{192, 160, false},
+    }};
+    static const a64_fragment sse_rcp_ps_mem_rcp_warm{sse_rcp_ps_mem_rcp_warm_words, sse_rcp_ps_mem_rcp_warm_patches, sse_rcp_ps_mem_rcp_warm_recovery, 160, sse_rcp_ps_mem_rcp_warm_links};
+    static const std::array<u32, 52> sse_rcp_ps_mem_rcp_words{{
+        0x37e005f6u, 0xb940026bu, 0x364805abu, 0x72000d3fu, 0x54000561u, 0xa9402d50u,
+        0x9e670201u, 0x4e181d61u, 0x4f215424u, 0x4f006426u, 0x6ea68483u, 0x4f0767c7u,
+        0x6ea334e7u, 0x6eb1a8e7u, 0x1e2600e9u, 0x34000389u, 0x9140027eu, 0x910003deu,
+        0xd34c5a09u, 0xd36cda10u, 0x78697bc9u, 0x78707bd0u, 0xaa108129u, 0x9e670122u,
+        0xd34c5969u, 0xd36cd96bu, 0x78697bc9u, 0x786b7bcbu, 0xaa0b8129u, 0x4e181d22u,
+        0x4f2b5442u, 0x52afd010u, 0x4e040e06u, 0x4ea68442u, 0x6f290423u, 0x4f375463u,
+        0x6ea38442u, 0x4f046405u, 0x4e251c26u, 0x4f0767a7u, 0x6ea73c87u, 0x6ea71cc2u,
+        0x3d800262u, 0x14000001u, 0xa9bf2ff0u, 0x52800210u, 0x14000003u, 0xa9bf7fffu,
+        0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
+    }};
+    static const std::array<native_ci::patch, 7> sse_rcp_ps_mem_rcp_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 64, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 68, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 168, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 196, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 200, native_ci::no_parameter, 0, 0, 0},
+    }};
+    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rcp_recovery{{
+        native_ci::recovery_site{20, 168, 16, native_ci::fault_access::load, {.base = {10}}},
+    }};
+    static const std::array<a64_cross_link, 5> sse_rcp_ps_mem_rcp_links{{
+        a64_cross_link{0, 188, true},
+        a64_cross_link{8, 188, true},
+        a64_cross_link{16, 188, true},
+        a64_cross_link{60, 172, true},
+        a64_cross_link{204, 172, false},
+    }};
+    static const a64_fragment sse_rcp_ps_mem_rcp{sse_rcp_ps_mem_rcp_words, sse_rcp_ps_mem_rcp_patches, sse_rcp_ps_mem_rcp_recovery, 172, sse_rcp_ps_mem_rcp_links, &sse_rcp_ps_mem_rcp_warm, nullptr};
+    static const std::array<u32, 43> sse_rcp_ps_mem_rsqrt_warm_words{{
+        0x72000d3fu, 0x540004a1u, 0xa9402d50u, 0x9e670201u, 0x4e181d61u, 0x4f044406u,
+        0x6ea68423u, 0x4f0367e7u, 0x6ea334e7u, 0x6eb1a8e7u, 0x1e2600e9u, 0x340002e9u,
+        0x9140027eu, 0x910003deu, 0xd34d5e09u, 0xd36dde10u, 0x78697bc9u, 0x78707bd0u,
+        0xaa108129u, 0x9e670122u, 0xd34d5d69u, 0xd36ddd6bu, 0x78697bc9u, 0x786b7bcbu,
+        0xaa0b8129u, 0x4e181d22u, 0x4f2b5442u, 0x52abd010u, 0x4e040e06u, 0x4ea68442u,
+        0x6f280463u, 0x4f375463u, 0x6ea38442u, 0x3d800262u, 0x14000001u, 0xa9bf2ff0u,
+        0x52800210u, 0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
+        0x17fffff8u,
+    }};
+    static const std::array<native_ci::patch, 5> sse_rcp_ps_mem_rsqrt_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 48, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 52, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 132, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 160, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 164, native_ci::no_parameter, 0, 0, 0},
+    }};
+    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rsqrt_warm_recovery{{
+        native_ci::recovery_site{8, 132, 16, native_ci::fault_access::load, {.base = {10}}},
+    }};
+    static const std::array<a64_cross_link, 3> sse_rcp_ps_mem_rsqrt_warm_links{{
+        a64_cross_link{4, 152, true},
+        a64_cross_link{44, 136, true},
+        a64_cross_link{168, 136, false},
+    }};
+    static const a64_fragment sse_rcp_ps_mem_rsqrt_warm{sse_rcp_ps_mem_rsqrt_warm_words, sse_rcp_ps_mem_rsqrt_warm_patches, sse_rcp_ps_mem_rsqrt_warm_recovery, 136, sse_rcp_ps_mem_rsqrt_warm_links};
+    static const std::array<u32, 46> sse_rcp_ps_mem_rsqrt_words{{
+        0x37e00536u, 0xb940026bu, 0x364804ebu, 0x72000d3fu, 0x540004a1u, 0xa9402d50u,
+        0x9e670201u, 0x4e181d61u, 0x4f044406u, 0x6ea68423u, 0x4f0367e7u, 0x6ea334e7u,
+        0x6eb1a8e7u, 0x1e2600e9u, 0x340002e9u, 0x9140027eu, 0x910003deu, 0xd34d5e09u,
+        0xd36dde10u, 0x78697bc9u, 0x78707bd0u, 0xaa108129u, 0x9e670122u, 0xd34d5d69u,
+        0xd36ddd6bu, 0x78697bc9u, 0x786b7bcbu, 0xaa0b8129u, 0x4e181d22u, 0x4f2b5442u,
+        0x52abd010u, 0x4e040e06u, 0x4ea68442u, 0x6f280463u, 0x4f375463u, 0x6ea38442u,
+        0x3d800262u, 0x14000001u, 0xa9bf2ff0u, 0x52800210u, 0x14000003u, 0xa9bf7fffu,
+        0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
+    }};
+    static const std::array<native_ci::patch, 7> sse_rcp_ps_mem_rsqrt_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 60, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 64, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 144, baseline_template_library::P_SIMD_DST, 0, 0, 4},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 172, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 176, native_ci::no_parameter, 0, 0, 0},
+    }};
+    static const std::array<native_ci::recovery_site, 1> sse_rcp_ps_mem_rsqrt_recovery{{
+        native_ci::recovery_site{20, 144, 16, native_ci::fault_access::load, {.base = {10}}},
+    }};
+    static const std::array<a64_cross_link, 5> sse_rcp_ps_mem_rsqrt_links{{
+        a64_cross_link{0, 164, true},
+        a64_cross_link{8, 164, true},
+        a64_cross_link{16, 164, true},
+        a64_cross_link{56, 148, true},
+        a64_cross_link{180, 148, false},
+    }};
+    static const a64_fragment sse_rcp_ps_mem_rsqrt{sse_rcp_ps_mem_rsqrt_words, sse_rcp_ps_mem_rsqrt_patches, sse_rcp_ps_mem_rsqrt_recovery, 148, sse_rcp_ps_mem_rsqrt_links, &sse_rcp_ps_mem_rsqrt_warm, nullptr};
+    static const std::array<u32, 25> sse_rcp_ss_reg_rcp_warm_words{{
+        0xb9400270u, 0x531f7a09u, 0x52a0201eu, 0x4b1e0129u, 0x52bfc01eu, 0x6b1e013fu,
+        0x540001c2u, 0x9140027eu, 0x910003deu, 0xd34c5a0bu, 0x786b7bcbu, 0x52afd01eu,
+        0x0b0b2fcbu, 0x53177e1eu, 0x4b1e5d6bu, 0x12010210u, 0x52bf801eu, 0x6b1e013fu,
+        0x1a90316bu, 0xb900026bu, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
+        0x17fffffcu,
+    }};
+    static const std::array<native_ci::patch, 6> sse_rcp_ss_reg_rcp_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 0, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 28, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 32, baseline_template_library::P_ESTIMATES, 0, 0, 0},
         native_ci::patch{native_ci::patch_kind::a64_uimm12, 76, baseline_template_library::P_SIMD_DST, 0, 0, 2},
         native_ci::patch{native_ci::patch_kind::a64_imm16, 88, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
         native_ci::patch{native_ci::patch_kind::service_link, 92, native_ci::no_parameter, 0, 0, 0},
     }};
-    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rsqrt_recovery{};
-    static const std::array<a64_cross_link, 5> sse_rcp_ss_reg_rsqrt_links{{
-        a64_cross_link{0, 80, true},
-        a64_cross_link{8, 80, true},
-        a64_cross_link{16, 80, true},
-        a64_cross_link{40, 80, true},
+    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rcp_warm_recovery{};
+    static const std::array<a64_cross_link, 2> sse_rcp_ss_reg_rcp_warm_links{{
+        a64_cross_link{24, 80, true},
         a64_cross_link{96, 80, false},
     }};
-    static const a64_fragment sse_rcp_ss_reg_rsqrt{sse_rcp_ss_reg_rsqrt_words, sse_rcp_ss_reg_rsqrt_patches, sse_rcp_ss_reg_rsqrt_recovery, 80, sse_rcp_ss_reg_rsqrt_links, &sse_rcp_ss_reg_rsqrt_warm, nullptr};
-    static const std::array<u32, 28> sse_rcp_ss_mem_rcp_warm_words{{
-        0xd53b4410u, 0xb50002d0u, 0xb9400150u, 0x1e270201u, 0x1e260029u, 0x531f7929u,
-        0x52a0201eu, 0x4b1e0129u, 0x52bfc01eu, 0x6b1e013fu, 0x54000122u, 0x1e2e1004u,
-        0x1e211882u, 0x1e260049u, 0x72091d3fu, 0x54000061u, 0x12010129u, 0x1e270122u,
-        0xbd000262u, 0x14000001u, 0xa9bf7ff0u, 0x52800090u, 0x14000003u, 0xa9bf7fffu,
-        0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
+    static const a64_fragment sse_rcp_ss_reg_rcp_warm{sse_rcp_ss_reg_rcp_warm_words, sse_rcp_ss_reg_rcp_warm_patches, sse_rcp_ss_reg_rcp_warm_recovery, 80, sse_rcp_ss_reg_rcp_warm_links};
+    static const std::array<u32, 28> sse_rcp_ss_reg_rcp_words{{
+        0x37e002f6u, 0xb940026bu, 0x364802abu, 0xb9400270u, 0x531f7a09u, 0x52a0201eu,
+        0x4b1e0129u, 0x52bfc01eu, 0x6b1e013fu, 0x540001c2u, 0x9140027eu, 0x910003deu,
+        0xd34c5a0bu, 0x786b7bcbu, 0x52afd01eu, 0x0b0b2fcbu, 0x53177e1eu, 0x4b1e5d6bu,
+        0x12010210u, 0x52bf801eu, 0x6b1e013fu, 0x1a90316bu, 0xb900026bu, 0xa9bf7fffu,
+        0x52800010u, 0x5280000au, 0x94000000u, 0x17fffffcu,
     }};
-    static const std::array<native_ci::patch, 3> sse_rcp_ss_mem_rcp_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 72, baseline_template_library::P_SIMD_DST, 0, 0, 2},
+    static const std::array<native_ci::patch, 8> sse_rcp_ss_reg_rcp_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 12, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 40, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 44, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 88, baseline_template_library::P_SIMD_DST, 0, 0, 2},
         native_ci::patch{native_ci::patch_kind::a64_imm16, 100, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
         native_ci::patch{native_ci::patch_kind::service_link, 104, native_ci::no_parameter, 0, 0, 0},
     }};
-    static const std::array<native_ci::recovery_site, 1> sse_rcp_ss_mem_rcp_warm_recovery{{
-        native_ci::recovery_site{8, 72, 4, native_ci::fault_access::load, {.base = {10}}},
+    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rcp_recovery{};
+    static const std::array<a64_cross_link, 4> sse_rcp_ss_reg_rcp_links{{
+        a64_cross_link{0, 92, true},
+        a64_cross_link{8, 92, true},
+        a64_cross_link{36, 92, true},
+        a64_cross_link{108, 92, false},
     }};
-    static const std::array<a64_cross_link, 3> sse_rcp_ss_mem_rcp_warm_links{{
-        a64_cross_link{4, 92, true},
-        a64_cross_link{40, 76, true},
-        a64_cross_link{108, 76, false},
+    static const a64_fragment sse_rcp_ss_reg_rcp{sse_rcp_ss_reg_rcp_words, sse_rcp_ss_reg_rcp_patches, sse_rcp_ss_reg_rcp_recovery, 92, sse_rcp_ss_reg_rcp_links, &sse_rcp_ss_reg_rcp_warm, nullptr};
+    static const std::array<u32, 19> sse_rcp_ss_reg_rsqrt_warm_words{{
+        0xb9400270u, 0x51600209u, 0x52afe01eu, 0x6b1e013fu, 0x54000142u, 0x9140027eu,
+        0x910003deu, 0xd34d5e0bu, 0x786b7bcbu, 0x52abd01eu, 0x0b0b2fcbu, 0x53187d3eu,
+        0x4b1e5d6bu, 0xb900026bu, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
+        0x17fffffcu,
     }};
-    static const a64_fragment sse_rcp_ss_mem_rcp_warm{sse_rcp_ss_mem_rcp_warm_words, sse_rcp_ss_mem_rcp_warm_patches, sse_rcp_ss_mem_rcp_warm_recovery, 76, sse_rcp_ss_mem_rcp_warm_links};
-    static const std::array<u32, 31> sse_rcp_ss_mem_rcp_words{{
-        0x37e00356u, 0xb940026bu, 0x3648030bu, 0xd53b4410u, 0xb50002d0u, 0xb9400150u,
-        0x1e270201u, 0x1e260029u, 0x531f7929u, 0x52a0201eu, 0x4b1e0129u, 0x52bfc01eu,
-        0x6b1e013fu, 0x54000122u, 0x1e2e1004u, 0x1e211882u, 0x1e260049u, 0x72091d3fu,
-        0x54000061u, 0x12010129u, 0x1e270122u, 0xbd000262u, 0x14000001u, 0xa9bf7ff0u,
-        0x52800090u, 0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u,
-        0x17fffff8u,
+    static const std::array<native_ci::patch, 6> sse_rcp_ss_reg_rsqrt_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 0, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 20, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 24, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 52, baseline_template_library::P_SIMD_DST, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 64, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 68, native_ci::no_parameter, 0, 0, 0},
     }};
-    static const std::array<native_ci::patch, 5> sse_rcp_ss_mem_rcp_patches{{
+    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rsqrt_warm_recovery{};
+    static const std::array<a64_cross_link, 2> sse_rcp_ss_reg_rsqrt_warm_links{{
+        a64_cross_link{16, 56, true},
+        a64_cross_link{72, 56, false},
+    }};
+    static const a64_fragment sse_rcp_ss_reg_rsqrt_warm{sse_rcp_ss_reg_rsqrt_warm_words, sse_rcp_ss_reg_rsqrt_warm_patches, sse_rcp_ss_reg_rsqrt_warm_recovery, 56, sse_rcp_ss_reg_rsqrt_warm_links};
+    static const std::array<u32, 22> sse_rcp_ss_reg_rsqrt_words{{
+        0x37e00236u, 0xb940026bu, 0x364801ebu, 0xb9400270u, 0x51600209u, 0x52afe01eu,
+        0x6b1e013fu, 0x54000142u, 0x9140027eu, 0x910003deu, 0xd34d5e0bu, 0x786b7bcbu,
+        0x52abd01eu, 0x0b0b2fcbu, 0x53187d3eu, 0x4b1e5d6bu, 0xb900026bu, 0xa9bf7fffu,
+        0x52800010u, 0x5280000au, 0x94000000u, 0x17fffffcu,
+    }};
+    static const std::array<native_ci::patch, 8> sse_rcp_ss_reg_rsqrt_patches{{
         native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
         native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 84, baseline_template_library::P_SIMD_DST, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 112, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 116, native_ci::no_parameter, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 12, baseline_template_library::P_SIMD_SRC, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 32, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 36, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 64, baseline_template_library::P_SIMD_DST, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 76, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 80, native_ci::no_parameter, 0, 0, 0},
+    }};
+    static const std::array<native_ci::recovery_site, 0> sse_rcp_ss_reg_rsqrt_recovery{};
+    static const std::array<a64_cross_link, 4> sse_rcp_ss_reg_rsqrt_links{{
+        a64_cross_link{0, 68, true},
+        a64_cross_link{8, 68, true},
+        a64_cross_link{28, 68, true},
+        a64_cross_link{84, 68, false},
+    }};
+    static const a64_fragment sse_rcp_ss_reg_rsqrt{sse_rcp_ss_reg_rsqrt_words, sse_rcp_ss_reg_rsqrt_patches, sse_rcp_ss_reg_rsqrt_recovery, 68, sse_rcp_ss_reg_rsqrt_links, &sse_rcp_ss_reg_rsqrt_warm, nullptr};
+    static const std::array<u32, 29> sse_rcp_ss_mem_rcp_warm_words{{
+        0xb9400150u, 0x531f7a09u, 0x52a0201eu, 0x4b1e0129u, 0x52bfc01eu, 0x6b1e013fu,
+        0x540001c2u, 0x9140027eu, 0x910003deu, 0xd34c5a0bu, 0x786b7bcbu, 0x52afd01eu,
+        0x0b0b2fcbu, 0x53177e1eu, 0x4b1e5d6bu, 0x12010210u, 0x52bf801eu, 0x6b1e013fu,
+        0x1a90316bu, 0xb900026bu, 0x14000001u, 0xa9bf7ff0u, 0x52800090u, 0x14000003u,
+        0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
+    }};
+    static const std::array<native_ci::patch, 5> sse_rcp_ss_mem_rcp_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 28, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 32, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 76, baseline_template_library::P_SIMD_DST, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 104, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 108, native_ci::no_parameter, 0, 0, 0},
+    }};
+    static const std::array<native_ci::recovery_site, 1> sse_rcp_ss_mem_rcp_warm_recovery{{
+        native_ci::recovery_site{0, 76, 4, native_ci::fault_access::load, {.base = {10}}},
+    }};
+    static const std::array<a64_cross_link, 2> sse_rcp_ss_mem_rcp_warm_links{{
+        a64_cross_link{24, 80, true},
+        a64_cross_link{112, 80, false},
+    }};
+    static const a64_fragment sse_rcp_ss_mem_rcp_warm{sse_rcp_ss_mem_rcp_warm_words, sse_rcp_ss_mem_rcp_warm_patches, sse_rcp_ss_mem_rcp_warm_recovery, 80, sse_rcp_ss_mem_rcp_warm_links};
+    static const std::array<u32, 32> sse_rcp_ss_mem_rcp_words{{
+        0x37e00376u, 0xb940026bu, 0x3648032bu, 0xb9400150u, 0x531f7a09u, 0x52a0201eu,
+        0x4b1e0129u, 0x52bfc01eu, 0x6b1e013fu, 0x540001c2u, 0x9140027eu, 0x910003deu,
+        0xd34c5a0bu, 0x786b7bcbu, 0x52afd01eu, 0x0b0b2fcbu, 0x53177e1eu, 0x4b1e5d6bu,
+        0x12010210u, 0x52bf801eu, 0x6b1e013fu, 0x1a90316bu, 0xb900026bu, 0x14000001u,
+        0xa9bf7ff0u, 0x52800090u, 0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au,
+        0x94000000u, 0x17fffff8u,
+    }};
+    static const std::array<native_ci::patch, 7> sse_rcp_ss_mem_rcp_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 40, baseline_template_library::P_ESTIMATES_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 44, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 88, baseline_template_library::P_SIMD_DST, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 116, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 120, native_ci::no_parameter, 0, 0, 0},
     }};
     static const std::array<native_ci::recovery_site, 1> sse_rcp_ss_mem_rcp_recovery{{
-        native_ci::recovery_site{20, 84, 4, native_ci::fault_access::load, {.base = {10}}},
+        native_ci::recovery_site{12, 88, 4, native_ci::fault_access::load, {.base = {10}}},
     }};
-    static const std::array<a64_cross_link, 5> sse_rcp_ss_mem_rcp_links{{
-        a64_cross_link{0, 104, true},
-        a64_cross_link{8, 104, true},
-        a64_cross_link{16, 104, true},
-        a64_cross_link{52, 88, true},
-        a64_cross_link{120, 88, false},
+    static const std::array<a64_cross_link, 4> sse_rcp_ss_mem_rcp_links{{
+        a64_cross_link{0, 108, true},
+        a64_cross_link{8, 108, true},
+        a64_cross_link{36, 92, true},
+        a64_cross_link{124, 92, false},
     }};
-    static const a64_fragment sse_rcp_ss_mem_rcp{sse_rcp_ss_mem_rcp_words, sse_rcp_ss_mem_rcp_patches, sse_rcp_ss_mem_rcp_recovery, 88, sse_rcp_ss_mem_rcp_links, &sse_rcp_ss_mem_rcp_warm, nullptr};
-    static const std::array<u32, 27> sse_rcp_ss_mem_rsqrt_warm_words{{
-        0xd53b4410u, 0xb50002b0u, 0xb9400150u, 0x1e270201u, 0x1e260029u, 0x51600129u,
-        0x52afe01eu, 0x6b1e013fu, 0x54000142u, 0x1e2e1004u, 0x1e21c023u, 0x1e231882u,
-        0x1e260049u, 0x72091d3fu, 0x54000061u, 0x12010129u, 0x1e270122u, 0xbd000262u,
-        0x14000001u, 0xa9bf7ff0u, 0x52800090u, 0x14000003u, 0xa9bf7fffu, 0x52800010u,
-        0x5280000au, 0x94000000u, 0x17fffff8u,
+    static const a64_fragment sse_rcp_ss_mem_rcp{sse_rcp_ss_mem_rcp_words, sse_rcp_ss_mem_rcp_patches, sse_rcp_ss_mem_rcp_recovery, 92, sse_rcp_ss_mem_rcp_links, &sse_rcp_ss_mem_rcp_warm, nullptr};
+    static const std::array<u32, 23> sse_rcp_ss_mem_rsqrt_warm_words{{
+        0xb9400150u, 0x51600209u, 0x52afe01eu, 0x6b1e013fu, 0x54000142u, 0x9140027eu,
+        0x910003deu, 0xd34d5e0bu, 0x786b7bcbu, 0x52abd01eu, 0x0b0b2fcbu, 0x53187d3eu,
+        0x4b1e5d6bu, 0xb900026bu, 0x14000001u, 0xa9bf7ff0u, 0x52800090u, 0x14000003u,
+        0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
     }};
-    static const std::array<native_ci::patch, 3> sse_rcp_ss_mem_rsqrt_warm_patches{{
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 68, baseline_template_library::P_SIMD_DST, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 96, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 100, native_ci::no_parameter, 0, 0, 0},
+    static const std::array<native_ci::patch, 5> sse_rcp_ss_mem_rsqrt_warm_patches{{
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 20, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 24, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 52, baseline_template_library::P_SIMD_DST, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 80, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 84, native_ci::no_parameter, 0, 0, 0},
     }};
     static const std::array<native_ci::recovery_site, 1> sse_rcp_ss_mem_rsqrt_warm_recovery{{
-        native_ci::recovery_site{8, 68, 4, native_ci::fault_access::load, {.base = {10}}},
+        native_ci::recovery_site{0, 52, 4, native_ci::fault_access::load, {.base = {10}}},
     }};
-    static const std::array<a64_cross_link, 3> sse_rcp_ss_mem_rsqrt_warm_links{{
-        a64_cross_link{4, 88, true},
-        a64_cross_link{32, 72, true},
-        a64_cross_link{104, 72, false},
+    static const std::array<a64_cross_link, 2> sse_rcp_ss_mem_rsqrt_warm_links{{
+        a64_cross_link{16, 56, true},
+        a64_cross_link{88, 56, false},
     }};
-    static const a64_fragment sse_rcp_ss_mem_rsqrt_warm{sse_rcp_ss_mem_rsqrt_warm_words, sse_rcp_ss_mem_rsqrt_warm_patches, sse_rcp_ss_mem_rsqrt_warm_recovery, 72, sse_rcp_ss_mem_rsqrt_warm_links};
-    static const std::array<u32, 30> sse_rcp_ss_mem_rsqrt_words{{
-        0x37e00336u, 0xb940026bu, 0x364802ebu, 0xd53b4410u, 0xb50002b0u, 0xb9400150u,
-        0x1e270201u, 0x1e260029u, 0x51600129u, 0x52afe01eu, 0x6b1e013fu, 0x54000142u,
-        0x1e2e1004u, 0x1e21c023u, 0x1e231882u, 0x1e260049u, 0x72091d3fu, 0x54000061u,
-        0x12010129u, 0x1e270122u, 0xbd000262u, 0x14000001u, 0xa9bf7ff0u, 0x52800090u,
-        0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au, 0x94000000u, 0x17fffff8u,
+    static const a64_fragment sse_rcp_ss_mem_rsqrt_warm{sse_rcp_ss_mem_rsqrt_warm_words, sse_rcp_ss_mem_rsqrt_warm_patches, sse_rcp_ss_mem_rsqrt_warm_recovery, 56, sse_rcp_ss_mem_rsqrt_warm_links};
+    static const std::array<u32, 26> sse_rcp_ss_mem_rsqrt_words{{
+        0x37e002b6u, 0xb940026bu, 0x3648026bu, 0xb9400150u, 0x51600209u, 0x52afe01eu,
+        0x6b1e013fu, 0x54000142u, 0x9140027eu, 0x910003deu, 0xd34d5e0bu, 0x786b7bcbu,
+        0x52abd01eu, 0x0b0b2fcbu, 0x53187d3eu, 0x4b1e5d6bu, 0xb900026bu, 0x14000001u,
+        0xa9bf7ff0u, 0x52800090u, 0x14000003u, 0xa9bf7fffu, 0x52800010u, 0x5280000au,
+        0x94000000u, 0x17fffff8u,
     }};
-    static const std::array<native_ci::patch, 5> sse_rcp_ss_mem_rsqrt_patches{{
+    static const std::array<native_ci::patch, 7> sse_rcp_ss_mem_rsqrt_patches{{
         native_ci::patch{native_ci::patch_kind::a64_rd, 0, baseline_template_library::P_MASK_REG, 22, 0, 0},
         native_ci::patch{native_ci::patch_kind::a64_uimm12, 4, baseline_template_library::P_CR4, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_uimm12, 80, baseline_template_library::P_SIMD_DST, 0, 0, 2},
-        native_ci::patch{native_ci::patch_kind::a64_imm16, 108, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
-        native_ci::patch{native_ci::patch_kind::service_link, 112, native_ci::no_parameter, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 32, baseline_template_library::P_ESTIMATES_ROOT_PAGE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 36, baseline_template_library::P_ESTIMATES, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::a64_uimm12, 64, baseline_template_library::P_SIMD_DST, 0, 0, 2},
+        native_ci::patch{native_ci::patch_kind::a64_imm16, 92, baseline_template_library::P_SERVICE_SITE, 0, 0, 0},
+        native_ci::patch{native_ci::patch_kind::service_link, 96, native_ci::no_parameter, 0, 0, 0},
     }};
     static const std::array<native_ci::recovery_site, 1> sse_rcp_ss_mem_rsqrt_recovery{{
-        native_ci::recovery_site{20, 80, 4, native_ci::fault_access::load, {.base = {10}}},
+        native_ci::recovery_site{12, 64, 4, native_ci::fault_access::load, {.base = {10}}},
     }};
-    static const std::array<a64_cross_link, 5> sse_rcp_ss_mem_rsqrt_links{{
-        a64_cross_link{0, 100, true},
-        a64_cross_link{8, 100, true},
-        a64_cross_link{16, 100, true},
-        a64_cross_link{44, 84, true},
-        a64_cross_link{116, 84, false},
+    static const std::array<a64_cross_link, 4> sse_rcp_ss_mem_rsqrt_links{{
+        a64_cross_link{0, 84, true},
+        a64_cross_link{8, 84, true},
+        a64_cross_link{28, 68, true},
+        a64_cross_link{100, 68, false},
     }};
-    static const a64_fragment sse_rcp_ss_mem_rsqrt{sse_rcp_ss_mem_rsqrt_words, sse_rcp_ss_mem_rsqrt_patches, sse_rcp_ss_mem_rsqrt_recovery, 84, sse_rcp_ss_mem_rsqrt_links, &sse_rcp_ss_mem_rsqrt_warm, nullptr};
+    static const a64_fragment sse_rcp_ss_mem_rsqrt{sse_rcp_ss_mem_rsqrt_words, sse_rcp_ss_mem_rsqrt_patches, sse_rcp_ss_mem_rsqrt_recovery, 68, sse_rcp_ss_mem_rsqrt_links, &sse_rcp_ss_mem_rsqrt_warm, nullptr};
     static const std::array<u32, 33> sse_cvtss2si_reg_round_warm_words{{
         0xb940026bu, 0x530d3570u, 0x530e397eu, 0x331f021eu, 0xd53b4410u, 0xeb1e5a1fu,
         0x540002c1u, 0xbd400260u, 0x1e274001u, 0x52a9e009u, 0x1e270122u, 0x1e222020u,

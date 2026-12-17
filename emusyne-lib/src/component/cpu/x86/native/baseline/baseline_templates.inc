@@ -536,6 +536,8 @@
         static constexpr u64 P_SIMD_INDEX_LO = 184;
         static constexpr u64 P_SIMD_INDEX_HI = 185;
         static constexpr u64 P_SERVICE_SITE = 186;
+        static constexpr u64 P_ESTIMATES = 230, P_ESTIMATES_PAGE = 231, // native_estimates, below and above bit 12
+                             P_ESTIMATES_ROOT_PAGE = 232; // and RSQRT's, 4096 bytes on
         static constexpr u64 P_SERVICE_ARTIFACT = 187;
         static constexpr u64 P_FHOST_VALID = 188;
         static constexpr u64 P_FHOST_APPLIED = 189;
