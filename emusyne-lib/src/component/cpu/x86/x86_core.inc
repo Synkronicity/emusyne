@@ -134,6 +134,7 @@ core<V>::~core() {
         if (!native_state && host_dispatch_reset) host_dispatch_reset(bus_ptr);
     native_destroy();
     if constexpr (hot_slow) native_host_dispatch_destroy();
+    region::forget_wait_sites();
 }
 
 

@@ -25,12 +25,27 @@ namespace X86::region {
 // The cycles of each lap a wait around a call may take (decode/wait_calls.inc), cheapest first, up to four; a lap of
 // any of them is one of its pure paths. None: all 0.
 using wait_costs = std::array<uint32_t, 4>;
+// The sites told so far. Their nodes are made on a machine's compile threads, so the core forgets them when it goes
+// (forget_wait_sites): kept, a few in each heap segment those threads left would keep it from the next machine.
+struct wait_sites_told {
+    std::mutex lock;
+    std::set<std::tuple<std::string, uint32_t, uint32_t, std::string>> seen;
+};
+inline wait_sites_told &wait_sites() {
+    static wait_sites_told told;
+    return told;
+}
+inline void forget_wait_sites() {
+    decltype(wait_sites_told::seen) gone;
+    wait_sites_told &told = wait_sites();
+    const std::lock_guard held(told.lock);
+    gone.swap(told.seen);
+}
 inline void note_wait_site(const char *kind, uint32_t head, uint32_t close, uint64_t cost, uint32_t calls,
                            const char *tier, const char *reason = nullptr, const wait_costs *costs = nullptr) {
-    static std::mutex lock;
-    static std::set<std::tuple<std::string, uint32_t, uint32_t, std::string>> seen;
-    const std::lock_guard held(lock);
-    if (!seen.emplace(reason ? std::string(kind) + "-rejected" : kind, head, close, tier).second) return;
+    wait_sites_told &told = wait_sites();
+    const std::lock_guard held(told.lock);
+    if (!told.seen.emplace(reason ? std::string(kind) + "-rejected" : kind, head, close, tier).second) return;
     if (reason)
         std::fprintf(stderr, "[x86-wait] %s-rejected head=%08x close=%08x reason=%s tier=%s\n", kind, head, close,
                      reason, tier);
