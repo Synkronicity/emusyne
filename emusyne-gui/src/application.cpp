@@ -21070,6 +21070,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
     u32 present_id = 0;
     ImU32 presented_ui = 0; // the hash of the UI's vertices and indices as last drawn
     u32 frames_held = 0;    // the window's frames in a row with nothing to present
+    // The hold below is for the Windows compositor's queue; elsewhere the paced window presents each refresh.
+#ifdef _WIN32
+    constexpr bool holds_repeats = true;
+#else
+    constexpr bool holds_repeats = false;
+#endif
     // The paced window's last present: its picture, its UI apart from the overlay (the foreground list), the overlay;
     // its refreshes held in a row, and in all.
     u64 paced_picture = 0;
@@ -21358,7 +21364,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         ImGui::Render();
         ImDrawData *draw_data = ImGui::GetDrawData();
         ImU32 ui_drawn = 0, overlay_drawn = 0;
-        if (paced_refresh) {
+        if (holds_repeats && paced_refresh) {
             const ImDrawList *overlay = ImGui::GetForegroundDrawList();
             for (const ImDrawList *list : draw_data->CmdLists) {
                 ImU32 &into = list == overlay ? overlay_drawn : ui_drawn;
@@ -21419,11 +21425,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
             app.retake_host_display();
             latch_began_ns = SDL_GetTicksNS();
         }
-        // Paced, with no new picture and the UI as it was drawn: no present this refresh. Under FIFO a present the
+        // Windows, paced, with no new picture and the UI as it was drawn: no present this refresh. Under FIFO a present the
         // compositor took a pass late keeps every later present late while one comes each refresh; a refresh without
         // one lets it catch up. A change in the overlay alone still presents four times a second at 60 Hz. The loop
         // runs each refresh all the same: input is read, and a menu, a pause or a hover presents at once.
-        if (paced_refresh && app.host_display_source_sequence == paced_picture && ui_drawn == paced_ui &&
+        if (holds_repeats && paced_refresh && app.host_display_source_sequence == paced_picture && ui_drawn == paced_ui &&
             paced_held < (overlay_drawn == paced_overlay ? 30u : 15u) && ui.shot().empty()) {
             vkEndCommandBuffer(cb);
             vkQueueSubmit(vk.queue, 0, nullptr, in_flight[frame]); // the slot's fence, reset above, for its next frame
