@@ -108,6 +108,7 @@ std::vector<slot> slots(PS1::core &s)
     result.push_back(with_flag(s.scheduler, s.spu.FIFO.sch_id, s.spu.FIFO.still_sch));
     result.push_back(with_flag(s.scheduler, s.cdrom.read.sched_id, s.cdrom.read.still_sched));
     result.push_back(with_flag(s.scheduler, s.cdrom.CMD.sched_id, s.cdrom.CMD.still_sched));
+    result.push_back(with_flag(s.scheduler, s.cdrom.pending.sched_id, s.cdrom.pending.still_sched));
     result.push_back(with_flag(s.scheduler, s.sio0.sch_id, s.sio0.still_sched));
     return result;
 }
@@ -218,10 +219,10 @@ void ps1_test()
     std::reverse(b.sys->scheduler.reg_funcs.begin(), b.sys->scheduler.reg_funcs.end());
     std::reverse(b.sys->scheduler.reg_cancellations.begin(), b.sys->scheduler.reg_cancellations.end());
     roundtrip(a.sys->scheduler, b.sys->scheduler, a_slots, b_slots, true);
-    // CD command start/end/third-step callbacks all reuse one independent handle.
+    // A pending CD response's end and third step share a handle, apart from the command's start.
     for (u32 callback_id : {PS1::PSCB_cdrom_command_end, PS1::PSCB_cdrom_command_step_3}) {
         for (auto &o : a_slots) {
-            if (o.id != &a.sys->cdrom.CMD.sched_id) continue;
+            if (o.id != &a.sys->cdrom.pending.sched_id) continue;
             for (const auto &r : a.sys->scheduler.reg_funcs)
                 if (r.identity.callback_id == callback_id) o.binding = r;
         }

@@ -41,25 +41,25 @@ template<class Check> bool gpu_irq_tests(XBOX::core &b,Check check) {
     if(!check(!b.stopped.valid && b.gpu.pcrtc.enable==0 &&
               b.read_memory(0xfd600140,1)==0))return false;
     b.reset();if(!check(!b.gpu.irq() && !b.gpu.interrupt_status() && !b.lpc.device_irqs.IF))return false;
-    // Free-running vblank producer: one latch per 60 Hz frame, delivered on
+    // Free-running vblank producer: one latch per NTSC frame (60000/1001 Hz), delivered on
     // the PCRTC line once enabled, without masking the latch itself.
-    constexpr u64 frame=XBOX::core::timing_hz/60;
+    const auto frame=[](u64 n){return XBOX::core::timing_hz*1001*n/60000;};
     b.reset();if(!check(!b.gpu_vblank_at))return false;
     config(0xf018,0x10100);config(0xf020,0xfdf0fd00);config(0x10010,0xfd000000);
     config(0xf004,2);config(0x10004,2);config(0x868,5u<<16);
-    b.advance_devices(frame-1);
-    if(!check(b.gpu_vblank_at==frame && !b.gpu.pcrtc.pending))return false;
-    b.advance_devices(frame);
-    if(!check(b.gpu_vblank_at==2*frame && b.gpu.pcrtc.pending==1 && !b.gpu.irq()))return false;
+    b.advance_devices(frame(1)-1);
+    if(!check(b.gpu_vblank_at==frame(1) && !b.gpu.pcrtc.pending))return false;
+    b.advance_devices(frame(1));
+    if(!check(b.gpu_vblank_at==frame(2) && b.gpu.pcrtc.pending==1 && !b.gpu.irq()))return false;
     write(0x140,1);
-    b.gpu.pcrtc.enable=1;b.advance_gpu(frame);
+    b.gpu.pcrtc.enable=1;b.advance_gpu(frame(1));
     if(!check(b.gpu.irq() && (b.lpc.device_irqs.IF&1)))return false;
     write(0x600100,1);
     if(!check(!b.gpu.pcrtc.pending && !b.gpu.irq()))return false;
-    b.advance_devices(2*frame);
+    b.advance_devices(frame(2));
     if(!check(b.gpu.pcrtc.pending==1 && b.gpu.irq()))return false;
-    b.gpu.pcrtc.enable=0;b.advance_gpu(2*frame);
-    if(!check(b.gpu.pcrtc.pending==1 && !b.gpu.irq() && b.gpu_vblank_at==3*frame))return false;
+    b.gpu.pcrtc.enable=0;b.advance_gpu(frame(2));
+    if(!check(b.gpu.pcrtc.pending==1 && !b.gpu.irq() && b.gpu_vblank_at==frame(3)))return false;
     b.reset();if(!check(!b.gpu_vblank_at && !b.gpu.pcrtc.pending))return false;
     return true;
     return true;
