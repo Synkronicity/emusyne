@@ -22,10 +22,7 @@ void *arena{};
 size_t arena_bytes{};
 bool visit(void *p, size_t bytes) { return add_object(p, bytes); }
 void output(const char *message, void *) { if (message) std::fputs(message, stderr); }
-// Said once, without allocating: the heap has nothing left to give.
-void out_of_memory(int error, void *) {
-    static std::atomic<bool> said{false};
-    if (error != ENOMEM || said.exchange(true)) return;
+int report_out_of_memory(void *) {
     const arena_use now = use();
     MEMORYSTATUSEX system{};
     system.dwLength = sizeof(system);
@@ -40,6 +37,14 @@ void out_of_memory(int error, void *) {
                   static_cast<unsigned long long>(system.ullTotalPageFile >> 20), now.last_commit_error);
     std::fputs(line, stderr);
     std::fflush(stderr);
+    return 0;
+}
+// Said once, without allocating: the heap has nothing left to give. Resident code cannot call Windows (a system call
+// in the VM is an invalid opcode), so the report is made outside the VM.
+void out_of_memory(int error, void *) {
+    static std::atomic<bool> said{false};
+    if (error != ENOMEM || said.exchange(true)) return;
+    run_on_host(&report_out_of_memory, nullptr);
 }
 }
 
