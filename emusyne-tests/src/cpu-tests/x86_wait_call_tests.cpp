@@ -15,7 +15,7 @@ template<variants V> struct x86_region_test_access {
         typename core<V>::wait_code code;
         u32 calls = 0;
         const char *reason = nullptr;
-        const u32 found = cpu.wait_call_cost({head, closing, back ? entry : 0, back, back != 0}, code, calls, reason);
+        const u32 found = cpu.wait_call_cost({head, closing, back ? entry : 0, back, back != 0}, code, calls, reason)[0];
         if (why) *why = reason;
         return found;
     }
