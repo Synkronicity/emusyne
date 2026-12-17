@@ -21605,6 +21605,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
         frame = (frame + 1) % FIF;
     }
     g_leaving_in_order.store(true, std::memory_order_release);
+#if defined(_WIN32)
+    // Gone at once: the teardown below waits for the driver's pipeline compiles already running, which a
+    // driver cannot stop (several seconds each on a first start with an empty cache).
+    SDL_HideWindow(window);
+#endif
 
     // Join the shared JIT-compile / texture-decode / decode worker pool BEFORE any teardown. Its worker
     // threads were otherwise stopped only at ~WorkPool (static-destructor time), so they outlived the core

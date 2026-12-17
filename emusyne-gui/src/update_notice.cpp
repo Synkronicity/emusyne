@@ -198,7 +198,14 @@ void imgui_emusyne_app::tell_update_at_quit(SDL_Window *window) {
         buttons.push_back({flags, static_cast<int>(i), news.answers[i].c_str()});
     }
     const Uint32 kind = news.kind == update_news::urgent ? SDL_MESSAGEBOX_WARNING : SDL_MESSAGEBOX_INFORMATION;
-    const SDL_MessageBoxData data{kind | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT, window, news.title.c_str(),
+#if defined(_WIN32)
+    // No owner: the window is hidden by now (vulkan_main), and a box owned by a hidden window can stay hidden.
+    SDL_Window *const owner = nullptr;
+    (void)window;
+#else
+    SDL_Window *const owner = window;
+#endif
+    const SDL_MessageBoxData data{kind | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT, owner, news.title.c_str(),
                                   news.text.c_str(), static_cast<int>(buttons.size()), buttons.data(), nullptr};
     int pressed = -1;
     if (!SDL_ShowMessageBox(&data, &pressed) || pressed < 0) pressed = static_cast<int>(news.answers.size()) - 1;
