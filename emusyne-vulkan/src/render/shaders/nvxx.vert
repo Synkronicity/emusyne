@@ -123,6 +123,24 @@ screen_pass find_pass() {
     return p;
 }
 
+// The card rounds each pixel's depth down to a whole unit and then adds the polygon offset; the host's buffer keeps the
+// fraction. A face all of one depth is rounded at its corners, which is the same: Dead to Rights II puts its text a tenth
+// of a unit behind the layer it lies on, a tie on the card. Such a corner's depth is in the two records after it, the two
+// before it or one each side, at other places: a mesh repeats a corner for its next face's normal. Only faces drawn without
+// perspective, w 1, are looked at: the rest, nearly every corner there is, would pay for reading its neighbors.
+bool flat_with(uint record, vec4 p) {
+    const vec4 other = transformed[record * 9u];
+    return other.z == p.z && other.xy != p.xy;
+}
+bool flat_face(uint record, vec4 p) {
+    const uint end = uint(transformed.length()) / 9u;
+    const bool next = record + 1u < end && flat_with(record + 1u, p);
+    const bool last = record >= 1u && flat_with(record - 1u, p);
+    if (next && last) return true;
+    if (next) return record + 2u < end && flat_with(record + 2u, p);
+    return last && record >= 2u && flat_with(record - 2u, p);
+}
+
 void main() {
     v_snap = vec2(0.0);
     const bool widened = (pc.flags & 64u) != 0u;
@@ -192,8 +210,11 @@ void main() {
     // The depth in the buffer's units over its whole range, rounded once: Vulkan lets a driver divide
     // to 2.5 ulps (a reciprocal times p.z), and in the top half of a 24-bit buffer one ulp is a whole
     // unit. The product's remainder, exact with a fused fma, corrects the quotient to the rounded one.
-    precise float quotient = p.z * pc.depth_rcp;
-    precise float remainder = fma(-quotient, pc.depth_scale, p.z);
+    const bool whole = pc.depth_scale >= 65535.0 && pc.depth_scale <= 16777215.0 && p.w == 1.0 &&
+                       flat_face(pc.vertex_base + record, p);
+    const float depth = whole ? floor(p.z) : p.z;
+    precise float quotient = depth * pc.depth_rcp;
+    precise float remainder = fma(-quotient, pc.depth_scale, depth);
     quotient = fma(remainder, pc.depth_rcp, quotient);
     float z = quotient + pc.depth_bias;
     // The clip range culls give or take a unit, and over the buffer's whole range the rasteriser's
