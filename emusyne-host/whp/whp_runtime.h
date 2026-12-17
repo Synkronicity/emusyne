@@ -45,6 +45,9 @@ uint32_t commit_memory(void *address, size_t bytes);
 size_t release_memory(void *address, size_t bytes);
 uint32_t commit_host_memory(void *address, size_t bytes);
 bool resident();
+// fn(context) outside the VM, where Windows can be called: from resident code through a host service, otherwise at
+// once. -1 when the service cannot run it.
+int run_on_host(int (*fn)(void *), void *context);
 bool set_environment(const char *name, const char *value);
 // CR4.FSGSBASE is on in the VP: code may WRFSBASE.
 bool fsgsbase();

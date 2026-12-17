@@ -1116,6 +1116,26 @@ uint32_t commit_host_memory(void *address, size_t bytes) {
 }
 
 extern "C" uint32_t whp_commit_host_memory(void *address, size_t bytes) { return commit_host_memory(address, bytes); }
+
+namespace {
+constexpr unsigned host_function_service = host_memory::service_id::host_function;
+struct host_function_request {
+    int (*fn)(void *);
+    void *context;
+    int result;
+};
+int host_function(void *, void *request) noexcept {
+    auto &q = *static_cast<host_function_request *>(request);
+    q.result = q.fn(q.context);
+    return 0;
+}
+}
+
+int run_on_host(int (*fn)(void *), void *context) {
+    if (!resident()) return fn(context);
+    host_function_request request{fn, context, -1};
+    return whp_host_call(host_function_service, &request) == 0 ? request.result : -1;
+}
 bool add_module(const void *symbol) {
     if (state.running) return false;
     HMODULE module{};
@@ -1348,7 +1368,8 @@ bool initialize() {
     }
     if (!set_host_service(fill_service, {nullptr, sizeof(fill_request), &host_fill}) ||
         !set_host_service(commit_service, {nullptr, sizeof(commit_request), &host_commit}) ||
-        !set_host_service(host_commit_service, {nullptr, sizeof(commit_request), &host_commit_mapped})) { shutdown(); return false; }
+        !set_host_service(host_commit_service, {nullptr, sizeof(commit_request), &host_commit_mapped}) ||
+        !set_host_service(host_function_service, {nullptr, sizeof(host_function_request), &host_function})) { shutdown(); return false; }
     ++vm_generation;
     state.initialized = true;
     if (console_diagnostics)
