@@ -3041,8 +3041,10 @@ struct emitter {
         checked = checked && !sen;
         MIR_label_t slow{}, done{};
         if (!sen) {
-            slow = label();
-            done = label();
+            if (!checked) {
+                slow = label();
+                done = label();
+            }
             const MIR_reg_t sp = mov(mem32(o_sp));
             const MIR_reg_t p = compute(MIR_AND, reg_op(sp), int_op(15));
             if (!checked) branch(MIR_UBLT, slow, reg_op(p), int_op(2));
@@ -3467,8 +3469,10 @@ struct emitter {
         checked = checked && !sen;
         MIR_label_t slow{}, done{};
         if (!sen) {
-            slow = label();
-            done = label();
+            if (!checked) {
+                slow = label();
+                done = label();
+            }
             const MIR_reg_t sp = mov(mem32(o_sp));
             const MIR_reg_t p = compute(MIR_AND, reg_op(sp), int_op(15));
             if (!checked) branch(MIR_BEQ, slow, reg_op(p), int_op(15));
