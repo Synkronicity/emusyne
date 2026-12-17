@@ -4232,10 +4232,16 @@ public:
     bool native_para_first_execution{}; // Both images are aligned for FXSAVE64/FXRSTOR64.
     alignas(16) u8 native_host_x87_guest[512]{};
     alignas(16) u8 native_host_x87_ambient[512]{};
-    u32 native_estimate_one[4]{0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u};
-    // Round to nearest, every exception masked, denormal inputs taken as zero, tiny results flushed to zero.
-    u32 native_estimate_mxcsr{0x9FC0};
-    u32 native_estimate_saved_mxcsr{};
+    // The recompiler's RCP and RSQRT: their constants, each in four lanes (layout estimate_k, by index), and five
+    // 16-byte slots of scratch (estimate_t).
+    alignas(16) std::array<u32, 48> native_estimate_k{
+        0x000007ffu, 0x000007ffu, 0x000007ffu, 0x000007ffu, 0x7e800000u, 0x7e800000u, 0x7e800000u, 0x7e800000u,
+        0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u, 0x00800000u, 0x00800000u, 0x00800000u, 0x00800000u,
+        0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u, 0x00400000u, 0x00400000u, 0x00400000u, 0x00400000u,
+        0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x007fffffu, 0x007fffffu, 0x007fffffu, 0x007fffffu,
+        0x5e800000u, 0x5e800000u, 0x5e800000u, 0x5e800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u,
+        0xffc00000u, 0xffc00000u, 0xffc00000u, 0xffc00000u, 0u, 0u, 0u, 0u};
+    alignas(16) std::array<u32, 20> native_estimate_t{};
     bool native_host_x87_enabled{};
     bool native_host_x87_dirty{};
     bool native_fault_x87_resume_live{};

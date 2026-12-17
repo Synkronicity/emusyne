@@ -1694,6 +1694,102 @@ host_simd_done:
 #endif
 }
 
+// Every entry of RCP's and RSQRT's tables (at a middle exponent and at another), and the special operands, through the
+// x86-64 recompiler alone, against x86_sse_estimates.h: packed and scalar, register and memory operands, under an MXCSR
+// the estimates must ignore. A loop runs each operand through the instruction and stores the result.
+static void run_para_estimates_contract() {
+#if defined(EMUSYNE_X64_PARA)
+    scoped_rotate_ci_fixture ci_seams;
+    std::vector<u32> inputs[2]; // RCP's, RSQRT's
+    static constexpr u32 rcp_exponents[]{1, 64, 126, 200, 252, 253, 254};
+    static constexpr u32 root_exponents[]{2, 64, 126, 200, 252};
+    for (u32 i = 0; i < 2048; ++i) {
+        const u32 low = (i * 2654435761u) >> 20;
+        inputs[0].push_back((127u << 23) | (i << 12) | (low & 0xfffu));
+        inputs[0].push_back(((i & 1) ? 0x80000000u : 0u) | (rcp_exponents[i % 7] << 23) | (i << 12) | (low & 0xfffu));
+        inputs[1].push_back(((126u | (i >> 10)) << 23) | ((i & 1023u) << 13) | (low & 0x1fffu));
+        inputs[1].push_back(((root_exponents[i % 5] | (i >> 10)) << 23) | ((i & 1023u) << 13) | (low & 0x1fffu));
+    }
+    static constexpr u32 specials[]{0, 0x80000000, 1, 0x807fffff, 0x00400000, 0x80000001, 0x7f800000, 0xff800000,
+        0x7fc00000, 0xffc12345, 0x7f812345, 0x00800000, 0x80800000, 0x7f7fffff, 0xff7fffff, 0x7e800000, 0x7f000000,
+        0x3f800000, 0xbf800000, 0x40000000, 0xc0800000};
+    for (auto &list : inputs) list.insert(list.end(), std::begin(specials), std::end(specials));
+    constexpr u32 marker = 0x8000, source = 0x20000, results = 0x100000;
+    for (unsigned op : {0x53u, 0x52u})
+        for (bool scalar : {false, true})
+            for (bool memory : {false, true}) {
+                const std::vector<u32> &list = inputs[op == 0x52];
+                const u32 vectors = scalar ? static_cast<u32>(list.size()) : static_cast<u32>((list.size() + 3) / 4);
+                std::vector<u8> code{0xbe}; for (unsigned n = 0; n < 4; ++n) code.push_back(source >> (8 * n)); // mov esi
+                code.push_back(0xbf); for (unsigned n = 0; n < 4; ++n) code.push_back(results >> (8 * n));    // mov edi
+                code.push_back(0xb9); for (unsigned n = 0; n < 4; ++n) code.push_back(vectors >> (8 * n));    // mov ecx
+                code.push_back(0xbb); for (unsigned n = 0; n < 4; ++n) code.push_back(marker >> (8 * n));     // mov ebx
+                const size_t loop = code.size();
+                code.insert(code.end(), {0x0f, 0x28, 0x03}); // movaps xmm0,[ebx]
+                if (!memory) code.insert(code.end(), {0x0f, 0x28, 0x0e}); // movaps xmm1,[esi]
+                if (scalar) code.push_back(0xf3);
+                code.insert(code.end(), {0x0f, static_cast<u8>(op), static_cast<u8>(memory ? 0x06 : 0xc1)});
+                code.insert(code.end(), {0x0f, 0x29, 0x07, 0x83, 0xc6, 0x10, 0x83, 0xc7, 0x10, 0x49, 0x75}); // store; next
+                code.push_back(static_cast<u8>(loop - (code.size() + 1)));
+                const u32 halt = 0x100 + static_cast<u32>(code.size());
+                code.insert(code.end(), {0xeb, 0xfe});
+                x86_test::execution.native = true;
+                setenv("PC_CI_PARA", "1", 1);
+                x86_test::execution.asynchronous = false; x86_test::execution.hot_threshold = 0;
+                x86_test::execution.tiered_compilation = false;
+                simd_core_bench<v80686_p3> m;
+                m.prime(code.data(), code.size()); m.cpu.set_x87_mode(X87::core::DIRECT_HARDWARE);
+                m.cpu.set_native_enabled(true);
+                static constexpr u32 marks[4]{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+                std::memcpy(m.mem + marker, marks, sizeof marks);
+                for (u32 v = 0; v < vectors; ++v)
+                    for (u32 lane = 0; lane < 4; ++lane) {
+                        const u32 at = scalar ? (lane ? 0x3f800000u : list[v]) : (4 * v + lane < list.size() ? list[4 * v + lane] : 0x3f800000u);
+                        std::memcpy(m.mem + source + 16 * v + 4 * lane, &at, 4);
+                    }
+                bool reached = false;
+                for (unsigned pass = 0; pass < 2; ++pass) {
+                    std::memset(m.mem + results, 0, 16 * vectors);
+                    auto &r = m.cpu.regs; r.EIP = 0x100; r.ESP = 0x2000; r.CR4 |= (1u << 9) | (1u << 10);
+                    m.cpu.mxcsr = 0xff80; // flush to zero, chop, all masked: none of it may matter
+                    m.cpu.fpu.init(); m.cpu.cycles = 0; m.cpu.native_mask_refresh();
+                    u64 master = 0; const i64 deadline = 1ll << 24;
+                    for (unsigned spin = 0; spin < 100000 && m.cpu.regs.EIP != halt; ++spin) {
+                        const u64 before = master; m.cpu.begin_virtual_block();
+                        m.cpu.run_virtual_block(&master, &deadline, 1u << 24, 4096); m.cpu.end_virtual_block();
+                        if (master == before) break;
+                    }
+                    reached = m.cpu.regs.EIP == halt;
+                }
+                ++checks;
+                const auto d = m.cpu.native_debug();
+                if (!reached || d.para_compiles < 1 || !d.para_entries || m.cpu.mxcsr != 0xff80) {
+                    ++failures;
+                    printf("FAIL para estimates op=%02x scalar=%u memory=%u: reached=%u para=%llu entries=%llu mxcsr=%x\n", op, scalar,
+                           memory, reached, (unsigned long long)d.para_compiles, (unsigned long long)d.para_entries, m.cpu.mxcsr);
+                    continue;
+                }
+                unsigned wrong = 0;
+                for (u32 v = 0; v < vectors; ++v)
+                    for (u32 lane = 0; lane < 4; ++lane) {
+                        u32 got, in; std::memcpy(&got, m.mem + results + 16 * v + 4 * lane, 4);
+                        std::memcpy(&in, m.mem + source + 16 * v + 4 * lane, 4);
+                        const u32 want = scalar && lane ? marks[lane]
+                                       : op == 0x53 ? x86_sse_estimates::rcp(in) : x86_sse_estimates::rsqrt(in);
+                        ++checks;
+                        if (got != want) {
+                            ++failures;
+                            if (++wrong <= 4) printf("FAIL para estimates op=%02x scalar=%u memory=%u in=%08x lane=%u got=%08x want=%08x\n",
+                                                     op, scalar, memory, in, lane, got, want);
+                        }
+                    }
+            }
+    x86_test::execution = {}; unsetenv("PC_CI_PARA");
+#else
+    ++skipped;
+#endif
+}
+
 // Exhaust every byte mask and register alias against an independent byte-store
 // oracle. Reuse each immutable compiled owner while varying live hardware state.
 static void run_para_maskmovq_contract() {
