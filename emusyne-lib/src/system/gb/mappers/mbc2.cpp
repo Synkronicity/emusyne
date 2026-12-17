@@ -5,6 +5,7 @@
 // Created on 1/27/2024.
 //
 
+#include <algorithm>
 #include <cstdlib>
 #include <cassert>
 #include "stdio.h"
@@ -83,7 +84,7 @@ void MBC2_reset(base* parent)
     SELF;
     self->ROM_bank_hi_offset = 16384;
 
-    self->num_ROM_banks = 0;
+    // The bank count is the cartridge's (MBC2_set_cart): a reset keeps it.
     self->regs.ROMB = 1;
     self->regs.ext_RAM_enable = 0;
     MBC2_update_banks(self);
@@ -155,7 +156,8 @@ void MBC2_set_cart(base* parent, CART* cart)
 
     self->RAM_mask = 0x1FF;
 
-    self->num_ROM_banks = cart->header.ROM_size / 16384;
+    self->num_ROM_banks = std::max(cart->header.ROM_size / 16384, 1u);
     printf("\nNUMBER OF ROM BANKS %d", self->num_ROM_banks);
+    MBC2_update_banks(self);
 }
 }
