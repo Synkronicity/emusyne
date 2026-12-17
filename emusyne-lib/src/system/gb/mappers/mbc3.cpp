@@ -5,6 +5,7 @@
 // Created on 1/27/2024.
 //
 
+#include <algorithm>
 #include <cstdlib>
 #include <cassert>
 #include "stdio.h"
@@ -211,7 +212,7 @@ void MBC3_set_cart(base* parent, CART* cart)
 
     self->has_RAM = self->cart->header.RAM_size > 0;
 
-    self->num_RAM_banks = self->cart->header.RAM_size / 8192;
+    self->num_RAM_banks = std::max(self->cart->header.RAM_size / 8192, 1u); // 2 KB of RAM, or none, is one bank
     self->num_ROM_banks = cart->header.ROM_size >> 14;
 }
 }
