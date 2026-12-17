@@ -5,6 +5,7 @@
 // Created on 1/27/2024.
 //
 
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <cassert>
@@ -169,7 +170,7 @@ void MBC5_set_cart(base* parent, CART* cart)
     self->ROM = static_cast<u8 *>(malloc(cart->header.ROM_size));
     memcpy(self->ROM, cart->ROM, cart->header.ROM_size);
 
-    self->num_RAM_banks = self->cart->header.RAM_size / 8192;
+    self->num_RAM_banks = std::max(self->cart->header.RAM_size / 8192, 1u); // none is one bank, never read
     self->RAM_mask = cart->header.RAM_mask;
 
     self->num_ROM_banks = cart->header.ROM_size / 16384;
