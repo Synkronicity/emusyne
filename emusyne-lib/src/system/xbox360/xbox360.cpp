@@ -642,6 +642,7 @@ int core::worker_loop(unsigned index) {
             auto &m = *static_cast<core *>(self);
             m.gpu_host_thread = std::thread([&m] {
                 g_cpu_workers.host_thread_setup();
+                tls_gpu_host = true;
                 name_host_thread("Xenos command processor");
                 m.gpu_loop();
                 m.gpu_host_done.store(true, std::memory_order_release);
@@ -649,7 +650,19 @@ int core::worker_loop(unsigned index) {
             });
             return 0;
         }, this);
-        while (!gpu_host_done.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
+        // Its errands (in_gpu_vcpu) run here, inside the VM, between its sleeps.
+        while (!gpu_host_done.load(std::memory_order_acquire)) {
+            if (gpu_errand.posted.exchange(false, std::memory_order_acq_rel)) {
+                gpu_errand.result = gpu_errand.fn(gpu_errand.args);
+                {
+                    const std::lock_guard held(free_bells[GPUT].lock);
+                    gpu_errand.done.store(true, std::memory_order_release);
+                }
+                free_bells[GPUT].cv.notify_all();
+                continue;
+            }
+            g_cpu_workers.sleep(g_cpu_workers.host);
+        }
         host_call(+[](void *self) {
             static_cast<core *>(self)->gpu_host_thread.join();
             return 0;
@@ -818,6 +831,25 @@ void core::wake_workers() {
         else
             for (unsigned k = 1; k < THREADS; ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
     } else pool.kick.notify_all();
+}
+
+// On the command processor's host thread: `fn` run by its vCPU inside the VM, waited for (gpu_vm_errand). Anywhere
+// else, run here.
+bool core::in_gpu_vcpu(bool (*fn)(const u64 *args), u64 a0, u64 a1, u64 a2, u64 a3) {
+    // XBOX360_GPU_ERRAND=0 (a test switch): run here even on the host thread, as before (it corrupts memory).
+    static const bool errands = !(test_env("XBOX360_GPU_ERRAND") && test_env("XBOX360_GPU_ERRAND")[0] == '0');
+    if (!errands || !tls_gpu_host || !gpu_on_host.load(std::memory_order_acquire)) {
+        const u64 args[4]{a0, a1, a2, a3};
+        return fn(args);
+    }
+    gpu_errand.fn = fn;
+    gpu_errand.args[0] = a0, gpu_errand.args[1] = a1, gpu_errand.args[2] = a2, gpu_errand.args[3] = a3;
+    gpu_errand.done.store(false, std::memory_order_relaxed);
+    gpu_errand.posted.store(true, std::memory_order_release);
+    g_cpu_workers.wake(g_cpu_workers.host, GPUT);
+    std::unique_lock held(free_bells[GPUT].lock);
+    free_bells[GPUT].cv.wait(held, [&] { return gpu_errand.done.load(std::memory_order_acquire); });
+    return gpu_errand.result;
 }
 
 // The helper's loop: the shared jobs as they come, asleep between them, until the workers stop.
@@ -2194,14 +2226,19 @@ bool core::take_ram_into_layer() {
     const char *log_setting = test_env("XBOX360_RAM_WRITE_LOG");
     if (!(log_setting && log_setting[0] == '0') && !jsm::g_ram_write_log.active()) {
         jsm::g_ram_write_log.attach(ram, RAM_SIZE,
-            {nullptr,
+            {this,
              [](void *, uint64_t *bits, size_t pages, bool *all) {
                  // Another thread's stores to an armed page are folded in as written, page by page.
                  (void)PPC::host_mmu::write_log_take_foreign();
                  *all = false;
                  return PPC::host_mmu::write_log_fetch(bits, pages);
              },
-             [](void *, const uint64_t *bits, size_t pages) { return PPC::host_mmu::write_log_reprotect(bits, pages); },
+             // Its re-arm edits the VM's page tables: from the command processor's host thread, by its vCPU (in_gpu_vcpu).
+             [](void *self, const uint64_t *bits, size_t pages) {
+                 return static_cast<core *>(self)->in_gpu_vcpu(+[](const u64 *a) {
+                     return PPC::host_mmu::write_log_reprotect(reinterpret_cast<const uint64_t *>(a[0]), static_cast<size_t>(a[1]));
+                 }, reinterpret_cast<u64>(bits), pages);
+             },
              true}); // armed marks: a page trusted only while armed (in effect on every vCPU) and unwritten
     }
     return true;

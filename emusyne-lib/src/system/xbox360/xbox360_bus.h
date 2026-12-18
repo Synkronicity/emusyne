@@ -231,6 +231,20 @@ struct core final : jsm_system {
     // The command processor's thread on the host, outside the VM (worker_loop's GPUT; XBOX360_GPU_HOST=0: none): its
     // waits and wakes by its bell's condition variable. Joined by its vCPU's worker before that returns.
     std::atomic<bool> gpu_on_host{}, gpu_host_done{};
+    // The command processor on the host: work its own vCPU (idle there) does for it inside the VM, handed over and waited
+    // for. Page-table edits made outside the VM reach each vCPU only at its next entry, and the RAM write log's re-arm,
+    // made from the host thread, corrupted memory (Red Dead: JIT code in libdispatch's timers, a vector's store faulting
+    // at one address run after run; three runs of three clean with the log off). Inside the VM they invalidate at once.
+    // The errand is the machine's (memory the VM has), its arguments by value: the host thread's stack is not the VM's
+    // (its first try, there, faulted at once).
+    struct vm_errand {
+        bool (*fn)(const u64 *args){};
+        u64 args[4]{};
+        bool result{};
+        std::atomic<bool> posted{}, done{};
+    } gpu_errand;
+    static inline thread_local bool tls_gpu_host{};
+    bool in_gpu_vcpu(bool (*fn)(const u64 *args), u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0);
     std::thread gpu_host_thread;
     std::atomic<u64> free_steps{0}, free_watch_steps{0}, free_watch_at{0}, free_until0{0};
     void free_watchdog();
