@@ -244,7 +244,11 @@ struct core final : jsm_system {
         std::atomic<bool> posted{}, done{};
     } gpu_errand;
     static inline thread_local bool tls_gpu_host{};
+    // On the command processor's host thread, with errands on: what edits the VM's tables goes to its vCPU.
+    bool gpu_errands_now() const;
     bool in_gpu_vcpu(bool (*fn)(const u64 *args), u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0);
+    // Pages marked kept by an errand (keep_pages' `taken`, whose vector is on the host thread's stack), copied out after.
+    std::vector<u32> errand_taken;
     std::thread gpu_host_thread;
     std::atomic<u64> free_steps{0}, free_watch_steps{0}, free_watch_at{0}, free_until0{0};
     void free_watchdog();

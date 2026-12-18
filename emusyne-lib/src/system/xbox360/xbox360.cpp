@@ -547,9 +547,28 @@ void core::reset() {
     xenos_gpu.interrupt = [](void *m, u32 mask, char *why, size_t why_size) {
         return static_cast<core *>(m)->gpu_interrupt(mask, why, why_size);
     };
-    xenos_gpu.kept_pages = [](void *m, u32 begin, u32 end, bool on) { static_cast<core *>(m)->mark_kept(begin, end, on); };
+    // Marking pages kept revokes them from the CPUs' mappings (the VM's tables): from the command processor's host
+    // thread, an errand (in_gpu_vcpu); unmarking only clears bits.
+    xenos_gpu.kept_pages = [](void *m, u32 begin, u32 end, bool on) {
+        auto &k = *static_cast<core *>(m);
+        if (!on || !k.gpu_errands_now()) return k.mark_kept(begin, end, on);
+        k.in_gpu_vcpu(+[](const u64 *a) {
+            reinterpret_cast<core *>(a[0])->mark_kept(static_cast<u32>(a[1]), static_cast<u32>(a[2]), true);
+            return true;
+        }, reinterpret_cast<u64>(&k), begin, end);
+    };
     xenos_gpu.kept_page = [](void *m, u32 physical) { return static_cast<core *>(m)->kept_page(physical); };
-    xenos_gpu.keep_pages = [](void *m, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) { static_cast<core *>(m)->mark_kept(begin, end, true, serial, taken); };
+    xenos_gpu.keep_pages = [](void *m, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) {
+        auto &k = *static_cast<core *>(m);
+        if (!k.gpu_errands_now()) return k.mark_kept(begin, end, true, serial, taken);
+        k.errand_taken.clear();
+        k.in_gpu_vcpu(+[](const u64 *a) {
+            auto *c = reinterpret_cast<core *>(a[0]);
+            c->mark_kept(static_cast<u32>(a[1]), static_cast<u32>(a[1] >> 32), true, a[2], a[3] ? &c->errand_taken : nullptr);
+            return true;
+        }, reinterpret_cast<u64>(&k), begin | (u64{end} << 32), serial, taken != nullptr);
+        if (taken) taken->insert(taken->end(), k.errand_taken.begin(), k.errand_taken.end());
+    };
     xenos_gpu.take_back = [](void *m, u32 begin, u32 end) { return static_cast<core *>(m)->take_back(begin, end); };
     xenos_gpu.cp.port.kept_bits = kept_bits.data();
     xenos_gpu.cp.port.kept_serials = kept_serials.data();
@@ -835,10 +854,14 @@ void core::wake_workers() {
 
 // On the command processor's host thread: `fn` run by its vCPU inside the VM, waited for (gpu_vm_errand). Anywhere
 // else, run here.
-bool core::in_gpu_vcpu(bool (*fn)(const u64 *args), u64 a0, u64 a1, u64 a2, u64 a3) {
+bool core::gpu_errands_now() const {
     // XBOX360_GPU_ERRAND=0 (a test switch): run here even on the host thread, as before (it corrupts memory).
     static const bool errands = !(test_env("XBOX360_GPU_ERRAND") && test_env("XBOX360_GPU_ERRAND")[0] == '0');
-    if (!errands || !tls_gpu_host || !gpu_on_host.load(std::memory_order_acquire)) {
+    return errands && tls_gpu_host && gpu_on_host.load(std::memory_order_acquire);
+}
+
+bool core::in_gpu_vcpu(bool (*fn)(const u64 *args), u64 a0, u64 a1, u64 a2, u64 a3) {
+    if (!gpu_errands_now()) {
         const u64 args[4]{a0, a1, a2, a3};
         return fn(args);
     }
