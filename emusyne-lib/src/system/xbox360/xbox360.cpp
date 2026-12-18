@@ -1674,12 +1674,20 @@ void core::free_stop() {
         }
     }
     // XBOX360_END_DUMP=address:bytes[,...] (as thread 0 translates, a fetch where a read does not:
-    // code pages; *address: at the word there): each word and its disassembly, for reading a stuck
+    // code pages; *address: at the word there; paddress: the physical address, RAM's, as the
+    // hypervisor's real-mode code is reached): each word and its disassembly, for reading a stuck
     // driver's code and data.
     if (const char *list = test_env("XBOX360_END_DUMP")) {
         PPC::core *const was = tls_cpu;
         tls_cpu = &threads[0];
+        bool physical = false;
         const auto word_at = [&](u64 ea, u32 &op) {
+            if (physical) {
+                if (ea + 4 > RAM_SIZE) return false;
+                const u8 *w = ram + ea;
+                op = u32{w[0]} << 24 | u32{w[1]} << 16 | u32{w[2]} << 8 | w[3];
+                return true;
+            }
             translation tr = translate(ea, access::read);
             if (tr.what != translation::kind::ram) tr = translate(ea, access::fetch);
             if (tr.what != translation::kind::ram) return false;
@@ -1688,9 +1696,18 @@ void core::free_stop() {
             return true;
         };
         for (const char *p = list; *p;) {
-            const bool indirect = *p == '*';
+            // tN:address: as thread N translates, each word's physical address printed too.
+            u32 as = 0;
+            const bool as_thread = p[0] == 't' && p[1] >= '0' && p[1] <= '5' && p[2] == ':';
+            if (as_thread) {
+                as = static_cast<u32>(p[1] - '0');
+                p += 3;
+            }
+            tls_cpu = &threads[as];
+            physical = *p == 'p';
+            const bool indirect = !physical && *p == '*';
             char *end{};
-            u64 from = std::strtoull(p + indirect, &end, 0);
+            u64 from = std::strtoull(p + (indirect || physical), &end, 0);
             const u64 bytes = *end == ':' ? std::strtoull(end + 1, &end, 0) : 0x40;
             if (u32 v{}; indirect) from = word_at(from, v) ? v : 0;
             for (u64 ea = from & ~3ull; ea < from + bytes; ea += 4) {
@@ -1701,7 +1718,11 @@ void core::free_stop() {
                 }
                 char text[80];
                 PPC::disassemble(op, ea, text, sizeof text);
-                std::fprintf(stderr, "[xbox360 end] %08llx %08x %s\n", static_cast<unsigned long long>(ea), op, text);
+                if (as_thread) {
+                    translation tr = translate(ea, access::read);
+                    std::fprintf(stderr, "[xbox360 end] t%u %08llx (physical %llx) %08x %s\n", as, static_cast<unsigned long long>(ea),
+                                 static_cast<unsigned long long>(tr.what == translation::kind::ram ? tr.physical : ~0ull), op, text);
+                } else std::fprintf(stderr, "[xbox360 end] %08llx %08x %s\n", static_cast<unsigned long long>(ea), op, text);
             }
             if (*end != ',') break;
             p = end + 1;
@@ -1720,8 +1741,14 @@ void core::free_stop() {
                      static_cast<unsigned long long>(c.regs.msr), (c.regs.msr & PPC::MSR_EE) ? 1 : 0, c.suspended ? " suspended" : "",
                      idle_top_of(c.regs.pc) ? " in the idle loop" : "", b.pending, b.fresh, b.in_service_count,
                      static_cast<unsigned long long>(IIC::priority(b)), iic.deliverable(t));
-        // One that is not idle: its code about pc and lr, and its stack's back chain.
+        // One that is not idle: its registers, its code about pc and lr, and its stack's back chain.
         if (!idle_top_of(c.regs.pc) && !c.suspended) {
+            for (u32 r = 0; r < 32; r += 8)
+                std::fprintf(stderr, "[xbox360]   r%-2u %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n", r,
+                             static_cast<unsigned long long>(c.regs.gpr[r]), static_cast<unsigned long long>(c.regs.gpr[r + 1]),
+                             static_cast<unsigned long long>(c.regs.gpr[r + 2]), static_cast<unsigned long long>(c.regs.gpr[r + 3]),
+                             static_cast<unsigned long long>(c.regs.gpr[r + 4]), static_cast<unsigned long long>(c.regs.gpr[r + 5]),
+                             static_cast<unsigned long long>(c.regs.gpr[r + 6]), static_cast<unsigned long long>(c.regs.gpr[r + 7]));
             PPC::core *const was = tls_cpu;
             tls_cpu = &threads[t];
             for (const u64 at : {c.regs.pc, c.regs.lr}) {
