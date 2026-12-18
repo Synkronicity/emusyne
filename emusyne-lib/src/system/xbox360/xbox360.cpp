@@ -4299,7 +4299,11 @@ void core::profile_begin() {
         for (u32 v = 0; v <= 32; ++v) irq_taken_printed[t][v] = irq_taken[t][v].load(std::memory_order_relaxed);
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
-    for (u32 k = 0; k < 4; ++k) profile_capture_parts[k] = xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed);
+    for (u32 k = 0; k < 8; ++k) profile_capture_parts[k] = xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed);
+    {
+        const auto &ti = xenos_gpu.cp.texture_counts();
+        profile_keys = {ti.key_calls, ti.key_chunks, ti.key_ticks};
+    }
     profile_write_wait = gpu_write_wait_ticks.load(std::memory_order_relaxed);
     profile_write = gpu_write_ticks.load(std::memory_order_relaxed);
     profile_renderer_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
@@ -4377,11 +4381,19 @@ void core::profile_end() {
         const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
         std::fprintf(stderr, "[xbox360 profile] %.1f s: the command processor's recording %.1f ms a second, copying %.1f MB a second\n",
                      secs, 1000.0 * ticks / hz / secs, bytes / 1e6 / secs);
-        std::array<double, 4> part{};
-        for (u32 k = 0; k < 4; ++k)
+        std::array<double, 8> part{};
+        for (u32 k = 0; k < 8; ++k)
             part[k] = 1000.0 * static_cast<double>(xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed) - profile_capture_parts[k]) / hz / secs;
         std::fprintf(stderr, "[xbox360 profile]   of it, ms a second: vertex buffers %.1f, textures %.1f, index buffers %.1f, resolves' destinations %.1f\n",
                      part[0], part[1], part[2], part[3]);
+        std::fprintf(stderr, "[xbox360 profile]   set-up %.1f, constants %.1f, draws whole %.1f (the rest of them %.1f), resolves whole %.1f\n", part[4],
+                     part[5], part[6], part[6] - part[0] - part[1], part[7]);
+        {
+            const auto &ti = xenos_gpu.cp.texture_counts();
+            std::fprintf(stderr, "[xbox360 profile]   keys (textures' and vertex buffers'): %.0f a second, %.0f chunks, %.1f ms a second\n",
+                         static_cast<double>(ti.key_calls - profile_keys[0]) / secs, static_cast<double>(ti.key_chunks - profile_keys[1]) / secs,
+                         1000.0 * static_cast<double>(ti.key_ticks - profile_keys[2]) / hz / secs);
+        }
         std::fprintf(stderr, "[xbox360 profile] GPU register writes: %.1f ms a second waiting for the GPU's lock, %.1f ms inside; "
                              "the renderer's hooks %.1f ms a second\n",
                      1000.0 * (gpu_write_wait_ticks.load(std::memory_order_relaxed) - profile_write_wait) / hz / secs,

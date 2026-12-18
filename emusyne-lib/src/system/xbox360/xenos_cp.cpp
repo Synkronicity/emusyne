@@ -2506,7 +2506,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         u64 bytes = 0;
         for (const auto &m : c.memory) bytes += m.bytes.size();
         capture_bytes.fetch_add(bytes, std::memory_order_relaxed);
-        for (u32 k = 0; k < 4; ++k) capture_part_ticks[k].fetch_add(c.capture_parts[k], std::memory_order_relaxed);
+        for (u32 k = 0; k < 8; ++k) capture_part_ticks[k].fetch_add(c.capture_parts[k], std::memory_order_relaxed);
     }
     if (c.needs_settle) {
         // It reads a pending resolve's bytes: once they are in RAM, recorded again.

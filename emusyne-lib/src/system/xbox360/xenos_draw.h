@@ -243,8 +243,9 @@ struct command_fields {
     // The bytes it wanted (the CP releases the kept resolves there first: core::keep_resolves).
     u32 needs_settle_begin{}, needs_settle_end{};
     // Its capture's time (the counter's ticks) by part, for the profile: vertex buffers, textures, the index buffer, a
-    // resolve's destination.
-    std::array<u32, 4> capture_parts{};
+    // resolve's destination; the command's set-up (registers, fetch constants); the shaders' constants; a draw's
+    // capture whole (its vertex buffers and textures within it); a resolve's capture whole.
+    std::array<u32, 8> capture_parts{};
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
@@ -590,6 +591,8 @@ struct texture_index {
     bool session_open{};
     // Textures hashed, kept by the log, and kept by it wrongly (XBOX360_VERIFY_WRITE_LOG).
     u64 hashed{}, log_kept{}, log_missed{};
+    // kept_region_key's calls, their chunks (a large region's 64 KB pieces) and its time (the counter's ticks), for the profile.
+    u64 key_calls{}, key_chunks{}, key_ticks{};
     // Dropped since the last command recorded: carried by the next one.
     std::vector<u64> dropped;
     // Counted as held by the capture in progress (its bytes in its copy): taken back where that

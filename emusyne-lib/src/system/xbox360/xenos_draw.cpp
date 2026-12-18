@@ -517,6 +517,21 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
 
 u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::seen_key> &run, size_t run_limit, const u8 *ram,
                     u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
+    struct timed {
+        texture_index &idx;
+        u64 from;
+        ~timed() {
+            u64 t;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+            idx.key_ticks += t - from;
+        }
+    } timing{idx, [] {
+        u64 t;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+        return t;
+    }()};
+    ++idx.key_calls;
+    idx.key_chunks += (n + 65535) / 65536;
     note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
     auto &log = jsm::g_ram_write_log;
     if (log.active() && !idx.session_open) {
@@ -1901,6 +1916,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
              bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending, texture_index *textures) {
     recorded = false;
+    const u64 setup_from = part_ticks();
     out.reset();
     unsettled = pending;
     note_unkept();
@@ -1921,6 +1937,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
     type_texture_constants(out.fetch.data(), vs, file);
     type_texture_constants(out.fetch.data(), ps, file);
+    out.capture_parts[4] += static_cast<u32>(part_ticks() - setup_from);
     // XBOX360_DEBUG_ONE_TEXTURE=address[,address...] (a debugging aid): a texture whose base is one
     // of these (dword 1 bits 12-31) reads 1 in every component (its swizzle's selectors all 5).
     static const std::vector<u32> one_textures = [] {
@@ -2049,7 +2066,10 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         for (const u16 n : ps->colour_steps)
             if (const auto &st = ps->program.steps[n]; UCODE::runs(st, out.ps_met)) written |= 0xfu << (4 * st.op.vector_dest);
         out.reg_of(CTX::RB_COLOR_MASK) &= written;
-        out.take_constants(file, vs->constants, ps->constants);
+        {
+            const part_timer timed{out.capture_parts[5]};
+            out.take_constants(file, vs->constants, ps->constants);
+        }
         if (source == SOURCE_DMA) {
             // Indices from memory (Xenia's reading of VGT_DMA_BASE and VGT_DMA_SIZE): the count
             // the initiator gives, at 16 or 32 bits (bit 11), swapped by VGT_DMA_SIZE's bits 30-31.
@@ -2068,6 +2088,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))
                 return false;
         }
+        const part_timer timed{out.capture_parts[6]};
         return capture_draw(ram, ram_size, out, recorded, why, why_size);
     }
     if (mode == MODE_COPY) {

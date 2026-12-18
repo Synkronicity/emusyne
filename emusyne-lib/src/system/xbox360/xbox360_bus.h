@@ -1091,7 +1091,8 @@ struct core final : jsm_system {
     void profile_begin();
     void profile_end();
     u64 profile_capture_ticks{}, profile_capture_bytes{};
-    std::array<u64, 4> profile_capture_parts{};
+    std::array<u64, 8> profile_capture_parts{};
+    std::array<u64, 3> profile_keys{}; // the texture index's key calls, chunks and ticks at the profile's start
     std::array<u64, 8> profile_tlb_events{};
     std::array<u64, 48> profile_thread_calls{};
     std::array<u64, 3> profile_fold_gate{};
