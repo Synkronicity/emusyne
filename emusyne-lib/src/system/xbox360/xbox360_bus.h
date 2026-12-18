@@ -228,6 +228,10 @@ struct core final : jsm_system {
     std::array<std::atomic<u32>, HOST_THREADS> free_where{};
     // free_where's for a thread of three-core mode between its turns while the other thread of its core has the core.
     static constexpr u32 WHERE_SIBLING = 9;
+    // The command processor's thread on the host, outside the VM (worker_loop's GPUT; XBOX360_GPU_HOST=0: none): its
+    // waits and wakes by its bell's condition variable. Joined by its vCPU's worker before that returns.
+    std::atomic<bool> gpu_on_host{}, gpu_host_done{};
+    std::thread gpu_host_thread;
     std::atomic<u64> free_steps{0}, free_watch_steps{0}, free_watch_at{0}, free_until0{0};
     void free_watchdog();
     void free_debug(u64 end);

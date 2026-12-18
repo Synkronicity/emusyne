@@ -268,6 +268,19 @@ void wake_worker(void *, unsigned index) {
     if (index <= WORKERS) wake(workers.vcpu_of[index].load(std::memory_order_acquire));
 }
 
+// A host thread the machine runs outside the VM (the command processor's): set up as a worker's is before it enters
+// (its allocator heap registered with the VM, so the vCPUs can read what it allocates, and the exception path), in the
+// performance cores' class.
+void host_thread_setup() {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    std::free(std::malloc(16));
+    try {
+        throw 0;
+    } catch (int) {
+    }
+    if (!heap_memory::register_current_allocations()) std::fprintf(stderr, "[el1-x360] a host thread's heap could not be registered with the VM\n");
+}
+
 void kick_worker(void *, unsigned index) {
     if (index <= WORKERS) kick(workers.vcpu_of[index].load(std::memory_order_acquire));
 }
@@ -362,6 +375,7 @@ void prepare_workers() {
     g_cpu_workers.kick = &kick_worker;
     g_cpu_workers.name = &name_worker;
     g_cpu_workers.lax_sleep = [](void *, bool lax) { set_lax_sleep(lax); };
+    g_cpu_workers.host_thread_setup = &host_thread_setup;
     g_guest_abandoned = &abandoned_reason;
     // The host CPU's watchpoints, for the machine's debugging switches (helpers/host_debug.h).
     g_host_debug.watchpoints = &watchpoint_count;

@@ -628,6 +628,33 @@ int core::worker_loop(unsigned index) {
         name_host_thread(gpu_thread ? "360 devices (clock, audio, disc)" : "360 devices and Xenos command processor");
         return device_loop();
     }
+    if (index == GPUT && gpu_thread && g_cpu_workers.host_thread_setup && !(test_env("XBOX360_GPU_HOST") && test_env("XBOX360_GPU_HOST")[0] == '0')) {
+        // The command processor on a host thread of its own, outside the VM (XBOX360_GPU_HOST=0: on this vCPU, as
+        // before): its capture reads megabytes of guest memory and its own tables a picture, and in the VM every access
+        // goes through two levels of 4 KB pages (Red Dead Redemption's town: ~21 us a draw against ~5 us natively).
+        // This vCPU waits for it, so the machine's workers end as before.
+        name_host_thread("360 GPU vCPU (its command processor on the host)");
+        gpu_host_done.store(false, std::memory_order_relaxed);
+        gpu_on_host.store(true, std::memory_order_release);
+        host_call(+[](void *self) {
+            auto &m = *static_cast<core *>(self);
+            m.gpu_host_thread = std::thread([&m] {
+                g_cpu_workers.host_thread_setup();
+                name_host_thread("Xenos command processor");
+                m.gpu_loop();
+                m.gpu_host_done.store(true, std::memory_order_release);
+                g_cpu_workers.wake(g_cpu_workers.host, GPUT);
+            });
+            return 0;
+        }, this);
+        while (!gpu_host_done.load(std::memory_order_acquire)) g_cpu_workers.sleep(g_cpu_workers.host);
+        host_call(+[](void *self) {
+            static_cast<core *>(self)->gpu_host_thread.join();
+            return 0;
+        }, this);
+        gpu_on_host.store(false, std::memory_order_release);
+        return 0;
+    }
     if (index == GPUT) {
         if (gpu_thread) name_host_thread("Xenos command processor");
         // Its timed waits are the held ring's polls and the millisecond's retry: late by the host timer's tens of
@@ -1377,6 +1404,12 @@ u64 core::live_time_base(PPC::core &c) {
 void core::free_wake(u32 t) {
     free_bell &b = free_bells[t];
     b.rung.store(1, std::memory_order_seq_cst);
+    // The command processor's thread on the host (gpu_on_host): its condition variable.
+    if (t == GPUT && gpu_on_host.load(std::memory_order_acquire)) {
+        { const std::lock_guard held(b.lock); }
+        b.cv.notify_one();
+        return;
+    }
     const bool asleep = b.sleeping.load(std::memory_order_seq_cst);
     if (t < THREADS) late_wake[t].store(host_clock.counter() << 1 | (asleep ? 1 : 0), std::memory_order_relaxed);
     if (core_mode && t < THREADS) {
@@ -1430,6 +1463,25 @@ void core::free_wait(u32 t, u64 until) {
     if (!t) {
         free_until0.store(until, std::memory_order_relaxed);
         free_where[0].store(3, std::memory_order_relaxed);
+    }
+    // The command processor's thread on the host (gpu_on_host): a condition variable, its deadline in the VM's counter
+    // (host_clock.counter() converts it there) waited for as so long from now; no WFI, no vCPU timer.
+    if (t == GPUT && gpu_on_host.load(std::memory_order_acquire)) {
+        std::unique_lock held(b.lock);
+        b.sleeping.store(1, std::memory_order_seq_cst);
+        while (!done()) {
+            if (!until) {
+                b.cv.wait_for(held, std::chrono::milliseconds(1));
+                continue;
+            }
+            const u64 now = host_clock.counter();
+            if (now >= until) break;
+            const auto ns = static_cast<i64>(static_cast<double>(until - now) * 1e9 / static_cast<double>(host_clock.counter_hz));
+            b.cv.wait_for(held, std::chrono::nanoseconds(std::max<i64>(ns, 1000)));
+        }
+        b.sleeping.store(0, std::memory_order_relaxed);
+        b.rung.store(0, std::memory_order_release);
+        return;
     }
     if (g_cpu_workers.start) {
         // A vCPU's WFI: a wake (free_wake, a queued compile's) ends it, and the service timer
@@ -2847,14 +2899,18 @@ int core::device_loop() {
 // The GPU's thread (GPUT): the command processor's work as it comes (device_turn): the ring's posted write pointer, the
 // millisecond's retry of what it holds back, a held ring's polls. It may wait for the renderer; nothing waits for it.
 int core::gpu_loop() {
-    const bool el1 = g_cpu_workers.start != nullptr;
+    // On the host (gpu_on_host): no vCPU to sleep or arm a timer on; its waits are the bell's condition variable.
+    const bool el1 = g_cpu_workers.start != nullptr && !gpu_on_host.load(std::memory_order_acquire);
     bool bound = false;
     for (;;) {
         while (!pool.quit && !free_running.load(std::memory_order_acquire)) {
             const u32 k = pool.kick.load(std::memory_order_acquire);
             if (pool.quit || free_running.load(std::memory_order_acquire)) break;
             if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
-            else pool.kick.wait(k, std::memory_order_acquire);
+            else if (gpu_on_host.load(std::memory_order_acquire)) {
+                std::unique_lock held(free_bells[GPUT].lock);
+                free_bells[GPUT].cv.wait_for(held, std::chrono::milliseconds(1));
+            } else pool.kick.wait(k, std::memory_order_acquire);
         }
         if (pool.quit) return 0;
         if (!bound) {

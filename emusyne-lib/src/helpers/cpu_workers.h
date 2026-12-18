@@ -25,6 +25,9 @@ struct cpu_workers {
     // The calling thread's timed waits may end late (its deadlines are polls, not timers): the host need not spin to
     // meet them. Optional.
     void (*lax_sleep)(void *host, bool lax){};
+    // Sets up a thread the machine starts on the host, outside the VM (started from a host call), for the VM: its heap
+    // registered, so the vCPUs can read what it allocates. Optional; where it is set, the machine may run work there.
+    void (*host_thread_setup)(){};
     // Set by the machine: asks its workers to return. The host calls it before the run ends.
     void (*stop)(void *arg){};
     void *stop_arg{};
