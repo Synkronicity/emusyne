@@ -23,7 +23,6 @@
 #include <cstring>
 #include <map>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -44,203 +43,31 @@
 namespace el1 {
 
 static constexpr uint64_t EL1_COMMPAGE = 0x0000000FFFFFC000ull;
-static constexpr size_t stage1_root_bytes = 16384, stage1_pool_bytes = 32u << 20, guest_stack_bytes = 8 << 20;
-static constexpr unsigned max_vcpus = 16, max_watch_slots = 16;
-
+static void *commpage_copy;
+static linear_memory_backend linear_backend{};
+static resident_memory_backend resident_backend{};
+static resident_memory_stats resident_stats{};
 struct resident_backing { uintptr_t host; size_t bytes; uint64_t ipa; }; // ipa: given as the VM is made
+static std::vector<resident_backing> resident_backings;
 struct resident_window { uint64_t address; size_t bytes; };
-struct deferred_identity_span { uint64_t address, bytes; };
-// Anonymous memory of the VM's own, given back with its owner.
-struct own_pages {
-    void *address{};
-    size_t bytes{};
-    own_pages() = default;
-    own_pages(void *at, size_t size) : address(at), bytes(size) {}
-    own_pages(own_pages &&from) noexcept : address(std::exchange(from.address, nullptr)), bytes(from.bytes) {}
-    own_pages &operator=(own_pages &&from) noexcept {
-        std::swap(address, from.address);
-        std::swap(bytes, from.bytes);
-        return *this;
-    }
-    ~own_pages() { if (address) munmap(address, bytes); }
-    explicit operator bool() const { return address != nullptr; }
-};
-// Each thread that enters the VM runs on a vCPU of its own, made on that thread.
-struct vcpu_record {
-    hv_vcpu_t vcpu{};
-    hv_vcpu_exit_t *exit_info{};
-    pthread_t owner{};
-    bool live{};
-    own_pages stack;
-    uint64_t stack_top{};
-    // The watchpoint slots' generation this vCPU armed (0: none yet), and whether it is stepping
-    // past a hit (its watchpoints off until the step's exit).
-    uint64_t watch_applied{};
-    bool watch_stepping{};
-};
-// A vCPU's guard pages. TPIDR_EL1 points at its record; the TLBI stub reads its first words, the
-// VPNs to invalidate, listed as pages are armed in one stop (a count of 0: all of EL1, where one
-// stop armed more than the list holds).
-struct guard_state {
-    uint64_t page{};
-    checkpoint_handler handler{};
-    void *opaque{};
-    std::atomic<bool> armed{};
-};
-struct vcpu_guards {
-    uint64_t tlbi_count{};
-    uint64_t tlbi_vpns[4]{};
-    guard_state pages[guard_pages];
-};
-static_assert(offsetof(vcpu_guards, tlbi_count) == 0 && offsetof(vcpu_guards, tlbi_vpns) == 8);
-// What other threads signal to a vCPU (kept up above one vCPU only).
-struct vcpu_signals {
-    // A kick its handler has not yet taken; a kick held while the vCPU was in an asm stub.
-    std::atomic<bool> kicked{}, rekick_queued{};
-    // A wake not yet taken by a WFI; the queue's user event only rings it.
-    std::atomic<bool> woken{};
-    // A table edit made outside the VM, its invalidation still to run in the vCPU (request_flush), and that
-    // invalidation's retry, queued while the vCPU stood in an asm stub.
-    std::atomic<bool> flush{}, reflush_queued{};
-    // In guest code, or about to enter it without looking at `flush` again (settle_resident_edits waits on those).
-    // Set before `flush` is looked at, cleared as hv_vcpu_run returns: with request_flush's store, each sees the other.
-    std::atomic<bool> in_guest{};
-    // Its WFI sleeps here: the user event (a wake) or a critical timer (its deadline).
-    int queue{-1};
-    ~vcpu_signals() { if (queue >= 0) close(queue); }
-};
-struct watch_slot {
-    uint64_t value{}, control{};
-};
-// The vCPU sampler (vcpu_sampling). A row: its kind (1 in the VM: PC, LR and frames; 2 asleep;
-// 3 a system call, its number; 4 elsewhere outside the VM), then the addresses: its PC, then the return
-// addresses up its frames; the last word when (the VM's counter).
-using vcpu_sample_row = std::array<uint64_t, 21>;
-struct vcpu_sampler {
-    std::atomic<bool> due{}, in_vm{};
-    std::atomic<int64_t> outside{4};
-    std::mutex lock;
-    std::vector<vcpu_sample_row> rows;
-};
-// EL1_HOST_SAMPLE=name,...: the process's threads of those names sampled too, each tick: halted, its PC and frame chain read,
-// let go (row[0] 5 where it was running, 6 where it waited).
-struct host_sampled {
-    std::string name;
-    thread_act_t thread{};
-    uintptr_t stack_low{}, stack_high{};
-    std::vector<vcpu_sample_row> rows;
-};
-
-// What is the process's, not a session's.
+static std::vector<resident_window> resident_windows;
+static uint64_t resident_backing_bytes{};
+static uint64_t linear_backing_ipa{}; // the linear backend's 4 GB of guest-physical memory
+static bool vm_ever_created{};
+static constexpr size_t stage1_root_bytes = 16384, stage1_pool_bytes = 32u << 20, guest_stack_bytes = 8 << 20;
+static void *stage1_root{}, *stage1_pool{};
+struct identity_copy { void *address; size_t bytes; };
+static std::vector<identity_copy> identity_copies;
 static struct {
-    // What was registered before any machine (mark_process_layout): every session starts with it.
     bool marked{};
-    std::vector<resident_window> windows;
-    std::vector<resident_backing> backings;
+    size_t windows{}, backings{};
+    uint64_t backing_bytes{};
     std::vector<identity_memory::span> identity;
-    // Its VM is up: any thread that gives memory back asks (forget_memory), between sessions too.
-    std::atomic<bool> vm_live{};
-    // A guest left mid-run: why, set once. It holds what it held, libc's locks among them, whatever became of its
-    // session: no later one runs, and the process goes through leave().
-    std::atomic<bool> guest_abandoned{};
-    std::once_flag abandoned_once;
-    char abandon_reason[384]{};
-} process;
-static thread_local vcpu_record *this_vcpu{};
-
-// One VM's life: what a machine registers for it, the VM and its vCPUs, and all that is kept while it runs. Ended by
-// shutdown, its destructor giving back what it holds, and the next begun from the process's layout alone. (Until 2026-12-16
-// these were the file's statics, and a list kept by hand set about half of them back between machines.)
-struct vm_session {
-    bool created{};
-    std::atomic<bool> ready{};
-    std::mutex making;
-    // Registered before the VM is made.
-    linear_memory_backend linear_backend{};
-    resident_memory_backend resident_backend{};
-    std::vector<resident_backing> resident_backings{process.backings};
-    std::vector<resident_window> resident_windows{process.windows};
-    uint64_t resident_backing_bytes{};
-    uint64_t linear_backing_ipa{}; // the linear backend's 4 GB of guest-physical memory
-    std::array<host_service_handler, static_cast<size_t>(host_service::count)> host_services{};
-    int requested_tso{-1};
-    timer_handler service_timer_handler{};
-    void *service_timer_opaque{};
-    in_place_service in_place_handler{};
-    void *in_place_opaque{};
-    kick_handler kick_hook{};
-    void *kick_opaque{};
-    // Its stage-1 tables, and memory it copied for the VM.
-    own_pages commpage_copy, stage1_root, stage1_pool;
-    std::vector<own_pages> identity_copies;
-    std::vector<deferred_identity_span> deferred_identity_spans;
-    stage1_tables resident_tables;
-    bool tables_ready{};
-    std::unordered_map<uint32_t, void *> linear_stage2_pages;
-    // Each vCPU's translation, on before its first instruction: with it off an address is a guest-physical one, which is
-    // not where the process's memory is.
-    struct { uint64_t ttbr0, tcr, mair; } translation{};
-    // Its vCPUs.
-    unsigned vcpu_count{1};
-    vcpu_record vcpu_records[max_vcpus];
-    std::atomic<unsigned> vcpus_created{};
-    std::atomic<uint64_t> vcpu_vtimer_offset{};
-    vcpu_guards guards[max_vcpus];
-    vcpu_signals signals[max_vcpus];
-    // Requests on their way by another thread, each using its vCPU's handle: shutdown waits for them.
-    std::atomic<unsigned> requests_queued{};
-    // Above one vCPU: stage-1 edits and the run loop's shared state, one thread at a time. A spin
-    // lock, recursive by thread: guest code takes it inside the VM, and the run loop between exits,
-    // on the same threads. A pthread mutex there would mix the guest's forwarded kernel waits, left
-    // half done at an exit, with the run loop's own on the same mutex.
-    struct {
-        std::atomic<uintptr_t> owner{};
-        unsigned depth{};
-    } runtime_lock;
-    // Threads outside the VM edit the tables too (the GPU's pull job, the DSP worker: allow_host_thread_edits).
-    std::atomic<bool> host_thread_edits{};
-    // Apple's permission registers as guest code last wrote them; the other registers it read, each told once.
-    std::map<uint32_t, uint64_t> sysreg_shadow, sysreg_reads;
-    // Hardware watchpoints.
-    std::mutex watch_mutex;
-    watch_slot watch_slots[max_watch_slots];
-    std::atomic<uint64_t> watch_generation{1};
-    watch_handler watch_callback{};
-    void *watch_opaque{};
-    std::atomic<uint64_t> watch_vcpus{~0ull};
-    std::atomic<unsigned> watch_slot_count{};
-    // Counted, for its report (shutdown) and the logs. Kicks taken; kicks that found the vCPU inside an asm stub and were
-    // sent again.
-    resident_memory_stats resident_stats{};
-    std::atomic<uint64_t> timer_exits{}, timer_sleeps{}, demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{},
-        adopted_pages{}, forgotten_bytes{}, payload_returns{}, host_service_calls{}, kicks_taken{}, kick_retries{}, watch_hits{}, trace_seen{};
-    uint64_t deferred_identity_fills{}, identity_copied_bytes{}, demand_races{}, census_calls{}, census_at{};
-    std::map<int64_t, uint64_t> svc_census, census_last;
-    std::map<uint64_t, uint64_t> sysreg_sites;
-    std::array<std::atomic<uint64_t>, max_vcpus> run_started{};
-    std::atomic<uint64_t> test_abandon_due{};
-    vcpu_sampler vcpu_samplers[max_vcpus];
-    std::vector<host_sampled> host_samples;
-    std::atomic<bool> vcpu_sampling_on{};
-    std::jthread vcpu_sampling_thread; // last: it reads the rest
-
-    vm_session() {
-        for (const auto &backing : resident_backings) resident_backing_bytes += backing.bytes;
-        if (process.marked) identity_memory::restore(process.identity);
-    }
-    ~vm_session() {
-        this_vcpu = nullptr;
-        stage1_tables::broadcast = false;
-        mapping_audit::reset();
-        physical_memory::reset();
-    }
-    vm_session(const vm_session &) = delete;
-    vm_session &operator=(const vm_session &) = delete;
-};
-// The one there is: Hypervisor.framework gives a process one VM, and the asm stubs, the abort handler and other threads'
-// signals reach it with no argument to carry it. In the process's own data, which the VM always maps. Not destroyed as the
-// process ends (exit() may come with a machine running, its vCPUs in this memory): the kernel takes it all then.
-[[clang::no_destroy]] static std::optional<vm_session> vm{std::in_place};
+} process_layout;
+static int requested_tso{-1};
+static timer_handler service_timer_handler{};
+static void *service_timer_opaque{};
+static std::atomic<uint64_t> timer_exits{}, timer_sleeps{};
 // Ordinary timed sleeps wake up to ~1.5 ms late: host timer slack, whatever the QoS. A
 // time-constraint policy wakes within microseconds; hold it only across the sleep itself, so a
 // continuously busy emulation thread never meets the real-time fail-safe.
@@ -264,6 +91,7 @@ static void precise_wait_until(uint64_t deadline) {
 // Above one vCPU a WFI sleeps until its timer's deadline (0: none) or a wake. A wake that came
 // while the vCPU ran ends this sleep at once; a ring left over from a wake already taken ends one
 // sleep early.
+struct vcpu_signals;
 static void sleep_until_wake(vcpu_signals &s, uint64_t deadline);
 
 // TLB invalidation must run in the guest. It borrows x9-x11 below the Darwin red zone, and leaves
@@ -335,8 +163,8 @@ void timer_registers::set(unsigned n, uint64_t value) const {
 }
 
 void set_timer_handler(timer_handler handler, void *opaque) {
-    vm->service_timer_handler = handler;
-    vm->service_timer_opaque = opaque;
+    service_timer_handler = handler;
+    service_timer_opaque = opaque;
 }
 
 uint64_t guest_counter() {
@@ -353,8 +181,9 @@ uint64_t guest_counter_frequency() {
 
 // The VM's virtual counter is mach_absolute_time() minus the vCPU's offset. A thread outside the VM
 // reads the host's own cntvct_el0, which goes on counting through the Mac's sleeps (mach_continuous_time).
+static std::atomic<uint64_t> vcpu_vtimer_offset{};
 uint64_t host_thread_counter() {
-    return mach_absolute_time() - vm->vcpu_vtimer_offset.load(std::memory_order_relaxed);
+    return mach_absolute_time() - vcpu_vtimer_offset.load(std::memory_order_relaxed);
 }
 
 // EL1 only: the virtual timer's registers are not writable from the host process.
@@ -368,29 +197,60 @@ void unschedule_service_timer() {
 }
 
 bool set_tso_memory_model(bool enabled) {
-    if (vm->created) return false;
-    vm->requested_tso = enabled ? 1 : 0;
+    if (vm_ever_created) return false;
+    requested_tso = enabled ? 1 : 0;
     return true;
 }
 
+static std::atomic<bool> vm_ready{};
+static bool vm_live{};
+// One VM; each thread that enters it runs on a vCPU of its own, made on that thread.
+struct vcpu_record {
+    hv_vcpu_t vcpu{};
+    hv_vcpu_exit_t *exit_info{};
+    pthread_t owner{};
+    bool live{};
+    void *stack{};
+    uint64_t stack_top{};
+    // The watchpoint slots' generation this vCPU armed (0: none yet), and whether it is stepping
+    // past a hit (its watchpoints off until the step's exit).
+    uint64_t watch_applied{};
+    bool watch_stepping{};
+};
+static constexpr unsigned max_vcpus = 16;
+static unsigned vcpu_count = 1;
+static vcpu_record vcpu_records[max_vcpus];
+static std::atomic<unsigned> vcpus_created{};
+static thread_local vcpu_record *this_vcpu{};
+static std::mutex vm_mutex;
+// Above one vCPU: stage-1 edits and the run loop's shared state, one thread at a time. A spin
+// lock, recursive by thread: guest code takes it inside the VM, and the run loop between exits,
+// on the same threads. A pthread mutex there would mix the guest's forwarded kernel waits, left
+// half done at an exit, with the run loop's own on the same mutex.
+static struct {
+    std::atomic<uintptr_t> owner{};
+    unsigned depth{};
+} runtime_lock;
+// Threads outside the VM edit the tables too (the GPU's pull job, the DSP worker: allow_host_thread_edits).
+static std::atomic<bool> host_thread_edits{};
 struct runtime_guard {
     const bool held;
-    runtime_guard() : held(vm->vcpu_count > 1 || vm->host_thread_edits.load(std::memory_order_relaxed)) {
+    runtime_guard() : held(vcpu_count > 1 || host_thread_edits.load(std::memory_order_relaxed)) {
         if (!held) return;
         const auto self = reinterpret_cast<uintptr_t>(pthread_self());
-        if (vm->runtime_lock.owner.load(std::memory_order_relaxed) == self) {
-            vm->runtime_lock.depth++;
+        if (runtime_lock.owner.load(std::memory_order_relaxed) == self) {
+            runtime_lock.depth++;
             return;
         }
         for (uintptr_t free = 0;
-             !vm->runtime_lock.owner.compare_exchange_weak(free, self, std::memory_order_acquire,
+             !runtime_lock.owner.compare_exchange_weak(free, self, std::memory_order_acquire,
                                                        std::memory_order_relaxed);
              free = 0)
             __builtin_arm_yield();
-        vm->runtime_lock.depth = 1;
+        runtime_lock.depth = 1;
     }
     ~runtime_guard() {
-        if (held && --vm->runtime_lock.depth == 0) vm->runtime_lock.owner.store(0, std::memory_order_release);
+        if (held && --runtime_lock.depth == 0) runtime_lock.owner.store(0, std::memory_order_release);
     }
     runtime_guard(const runtime_guard &) = delete;
     runtime_guard &operator=(const runtime_guard &) = delete;
@@ -399,28 +259,62 @@ struct runtime_guard {
 struct vcpu_lease {
     ~vcpu_lease() {
         vcpu_record *const self = this_vcpu;
-        if (!self || self == &vm->vcpu_records[0] || !self->live) return;
+        if (!self || self == &vcpu_records[0] || !self->live) return;
         hv_vcpu_destroy(self->vcpu);
         self->live = false;
     }
 };
 static thread_local vcpu_lease lease;
 
+// A vCPU's guard pages. TPIDR_EL1 points at its record; the TLBI stub reads its first words, the
+// VPNs to invalidate, listed as pages are armed in one stop (a count of 0: all of EL1, where one
+// stop armed more than the list holds).
+struct guard_state {
+    uint64_t page{};
+    checkpoint_handler handler{};
+    void *opaque{};
+    std::atomic<bool> armed{};
+};
+struct vcpu_guards {
+    uint64_t tlbi_count{};
+    uint64_t tlbi_vpns[4]{};
+    guard_state pages[guard_pages];
+};
+static_assert(offsetof(vcpu_guards, tlbi_count) == 0 && offsetof(vcpu_guards, tlbi_vpns) == 8);
+static vcpu_guards guards[max_vcpus];
+
 // The calling vCPU's registered guard page, or none.
 static guard_state *own_guard(unsigned index) {
     if (!this_vcpu || index >= guard_pages) return nullptr;
-    guard_state &guard = vm->guards[this_vcpu - vm->vcpu_records].pages[index];
+    guard_state &guard = guards[this_vcpu - vcpu_records].pages[index];
     return guard.page ? &guard : nullptr;
 }
+// What other threads signal to a vCPU (kept up above one vCPU only).
+struct vcpu_signals {
+    // A kick its handler has not yet taken; a kick held while the vCPU was in an asm stub.
+    std::atomic<bool> kicked{}, rekick_queued{};
+    // A wake not yet taken by a WFI; the queue's user event only rings it.
+    std::atomic<bool> woken{};
+    // A table edit made outside the VM, its invalidation still to run in the vCPU (request_flush), and that
+    // invalidation's retry, queued while the vCPU stood in an asm stub.
+    std::atomic<bool> flush{}, reflush_queued{};
+    // In guest code, or about to enter it without looking at `flush` again (settle_resident_edits waits on those).
+    // Set before `flush` is looked at, cleared as hv_vcpu_run returns: with request_flush's store, each sees the other.
+    std::atomic<bool> in_guest{};
+    // Its WFI sleeps here: the user event (a wake) or a critical timer (its deadline).
+    int queue{-1};
+};
+static vcpu_signals signals[max_vcpus];
+
 unsigned current_vcpu() {
-    return this_vcpu ? static_cast<unsigned>(this_vcpu - vm->vcpu_records) : ~0u;
+    return this_vcpu ? static_cast<unsigned>(this_vcpu - vcpu_records) : ~0u;
 }
 
 // Guest code runs on the vCPU's own stack; its run loop, between exits, on the thread's.
 static bool running_guest_code() {
     if (!this_vcpu || !this_vcpu->stack) return false;
     const auto frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    const auto stack = reinterpret_cast<uintptr_t>(this_vcpu->stack.address);
+    const auto stack = reinterpret_cast<uintptr_t>(this_vcpu->stack);
     return frame - stack < guest_stack_bytes;
 }
 
@@ -431,10 +325,10 @@ bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handle
     if (vcpu >= max_vcpus || index >= guard_pages || (reinterpret_cast<uintptr_t>(page) & 4095))
         return false;
     // Once the VM exists its abort entry is fixed; guard pages need the resident one.
-    if (vm->created && el1_abort_handler != &el1_resident_abort_entry) return false;
+    if (vm_ever_created && el1_abort_handler != &el1_resident_abort_entry) return false;
     const runtime_guard held;
     if (!prepare_guard_leaf(reinterpret_cast<uintptr_t>(page))) return false;
-    guard_state &guard = vm->guards[vcpu].pages[index];
+    guard_state &guard = guards[vcpu].pages[index];
     guard.page = reinterpret_cast<uintptr_t>(page);
     guard.handler = handler;
     guard.opaque = opaque;
@@ -451,8 +345,8 @@ bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
 }
 
 void wake(unsigned vcpu) {
-    if (vcpu >= vm->vcpus_created) return;
-    vcpu_signals &s = vm->signals[vcpu];
+    if (vcpu >= vcpus_created) return;
+    vcpu_signals &s = signals[vcpu];
     if (!s.woken.exchange(true)) {
         struct kevent64_s ring{};
         EV_SET64(&ring, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, 0, 0);
@@ -493,7 +387,7 @@ static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
         return;
     }
     if (deadline && deadline <= mach_absolute_time()) return;
-    ++vm->timer_sleeps;
+    ++timer_sleeps;
     const uint64_t wake_at = deadline ? deadline - spin_margin_ticks() : 0;
     if (!deadline || wake_at > mach_absolute_time()) {
         struct kevent64_s timer{};
@@ -519,14 +413,14 @@ static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
 }
 
 bool set_vcpu_count(unsigned count) {
-    if (vm->created || !count || count > max_vcpus) return false;
-    vm->vcpu_count = count;
+    if (vm_ever_created || !count || count > max_vcpus) return false;
+    vcpu_count = count;
     stage1_tables::broadcast = count > 1;
     return true;
 }
 
 void poll_profile() {
-    const vcpu_record &first = vm->vcpu_records[0];
+    const vcpu_record &first = vcpu_records[0];
     if (first.live && pthread_equal(first.owner, pthread_self())) pc_profile::session.poll(first.vcpu);
 }
 
@@ -534,12 +428,13 @@ void poll_profile() {
 // with no message. A vCPU's guest code calls it too (kick), and may leave the VM in the middle: a request its own thread
 // then makes in the run loop, or a handler's, goes by way of another thread.
 static thread_local volatile bool asking_exit{};
-// A request on its way by another thread.
+// Requests on their way by another thread, each using its vCPU's handle: shutdown waits for them.
+static std::atomic<unsigned> requests_queued{};
 struct queued_request {
-    ~queued_request() { vm->requests_queued.fetch_sub(1, std::memory_order_release); }
+    ~queued_request() { requests_queued.fetch_sub(1, std::memory_order_release); }
 };
 static void request_again(unsigned index, dispatch_function_t again, int64_t delay_ns) {
-    vm->requests_queued.fetch_add(1, std::memory_order_relaxed);
+    requests_queued.fetch_add(1, std::memory_order_relaxed);
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay_ns), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                      reinterpret_cast<void *>(static_cast<uintptr_t>(index)), again);
 }
@@ -548,7 +443,7 @@ static bool ask_exit(unsigned index, std::atomic<bool> &queued, dispatch_functio
         if (!queued.exchange(true)) request_again(index, again, 0);
         return true;
     }
-    hv_vcpu_t target = vm->vcpu_records[index].vcpu;
+    hv_vcpu_t target = vcpu_records[index].vcpu;
     asking_exit = true;
     const bool asked = hv_vcpus_exit(&target, 1) == HV_SUCCESS;
     asking_exit = false;
@@ -557,24 +452,63 @@ static bool ask_exit(unsigned index, std::atomic<bool> &queued, dispatch_functio
 static void kick_again(void *context);
 static void flush_again(void *context);
 
+static std::map<int64_t, uint64_t> svc_census;
+static std::map<uint64_t, uint64_t> sysreg_sites;
+static std::atomic<uint64_t> demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
+static std::atomic<uint64_t> adopted_pages{}, forgotten_bytes{};
+// A guest left mid-run: why, set once.
+static std::atomic<bool> guest_abandoned{};
+static char abandon_reason[384];
 // Every vCPU then leaves the VM at its next exit, those asleep woken, so the run that waits for the
 // one left (a frame that needs its worker) ends with the reason rather than running on for ever: a
 // 360 device worker's fault had left the emulation thread inside a frame that never ended, and the
 // GUI's close waiting on it (2026-12-12).
 static void note_abandoned(const char *reason) {
-    std::call_once(process.abandoned_once, [&] {
-        std::snprintf(process.abandon_reason, sizeof process.abandon_reason, "%s", reason);
-        process.guest_abandoned.store(true, std::memory_order_release);
-        const unsigned n = vm->vcpus_created.load(std::memory_order_acquire);
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
+        guest_abandoned.store(true, std::memory_order_release);
+        const unsigned n = vcpus_created.load(std::memory_order_acquire);
         for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
-            if (!vm->vcpu_records[i].live) continue;
-            vm->signals[i].kicked.store(true, std::memory_order_release);
-            ask_exit(i, vm->signals[i].rekick_queued, &kick_again);
+            if (!vcpu_records[i].live) continue;
+            signals[i].kicked.store(true, std::memory_order_release);
+            ask_exit(i, signals[i].rekick_queued, &kick_again);
             wake(i);
         }
     });
 }
+static std::atomic<uint64_t> payload_returns{}, host_service_calls{};
+struct deferred_identity_span { uint64_t address, bytes; };
+static std::vector<deferred_identity_span> deferred_identity_spans;
+static uint64_t deferred_identity_fills{}, identity_copied_bytes{}, demand_races{};
+// Kicks taken; kicks that found the vCPU inside an asm stub and were sent again.
+static std::atomic<uint64_t> kicks_taken{}, kick_retries{};
+static std::array<host_service_handler, static_cast<size_t>(host_service::count)> host_services{};
+// The vCPU sampler (vcpu_sampling). A row: its kind (1 in the VM: PC, LR and frames; 2 asleep;
+// 3 a system call, its number; 4 elsewhere outside the VM), then the addresses.
 namespace {
+// What it was doing, where (its PC, then the return addresses up its frames), and when (the VM's counter, the last word).
+using vcpu_sample_row = std::array<uint64_t, 21>;
+struct vcpu_sampler {
+    std::atomic<bool> due{}, in_vm{};
+    std::atomic<int64_t> outside{4};
+    std::mutex lock;
+    std::vector<vcpu_sample_row> rows;
+};
+vcpu_sampler vcpu_samplers[max_vcpus];
+std::atomic<bool> vcpu_sampling_on{};
+std::jthread vcpu_sampling_thread;
+
+// EL1_HOST_SAMPLE=name,...: the process's threads of those names sampled too, each tick: halted, its PC and frame chain read,
+// let go (row[0] 5 where it was running, 6 where it waited).
+struct host_sampled {
+    std::string name;
+    thread_act_t thread{};
+    uintptr_t stack_low{}, stack_high{};
+    std::vector<vcpu_sample_row> rows;
+};
+std::vector<host_sampled> host_samples;
+
 void find_host_threads() {
     const char *const names = getenv("EL1_HOST_SAMPLE");
     if (!names) return;
@@ -593,7 +527,7 @@ void find_host_threads() {
             h.stack_high = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pt));
             h.stack_low = h.stack_high - pthread_get_stacksize_np(pt);
             h.rows.reserve(1 << 16);
-            vm->host_samples.push_back(std::move(h));
+            host_samples.push_back(std::move(h));
         } else mach_port_deallocate(mach_task_self(), list[i]);
     }
     vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(list), count * sizeof *list);
@@ -639,15 +573,15 @@ void vcpu_sampling(bool on) {
         return;
     }
     if (on) {
-        if (vm->vcpu_sampling_on.exchange(true)) return;
-        for (auto &sm : vm->vcpu_samplers) {
+        if (vcpu_sampling_on.exchange(true)) return;
+        for (auto &sm : vcpu_samplers) {
             const std::lock_guard held(sm.lock);
             sm.rows.clear();
             sm.rows.reserve(1 << 16);
         }
-        vm->host_samples.clear();
+        host_samples.clear();
         find_host_threads();
-        vm->vcpu_sampling_thread = std::jthread([hz](std::stop_token stop) {
+        vcpu_sampling_thread = std::jthread([hz](std::stop_token stop) {
             pthread_setname_np("el1-vcpu-sampler");
             mach_timebase_info_data_t tb{};
             mach_timebase_info(&tb);
@@ -656,14 +590,14 @@ void vcpu_sampling(bool on) {
             while (!stop.stop_requested()) {
                 mach_wait_until(next);
                 next += period;
-                for (auto &h : vm->host_samples) sample_host_thread(h);
-                const unsigned n = vm->vcpus_created.load(std::memory_order_acquire);
+                for (auto &h : host_samples) sample_host_thread(h);
+                const unsigned n = vcpus_created.load(std::memory_order_acquire);
                 for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
-                    if (!vm->vcpu_records[i].live) continue;
-                    vcpu_sampler &sm = vm->vcpu_samplers[i];
+                    if (!vcpu_records[i].live) continue;
+                    vcpu_sampler &sm = vcpu_samplers[i];
                     if (sm.in_vm.load(std::memory_order_acquire)) {
                         sm.due.store(true, std::memory_order_release);
-                        hv_vcpu_t v = vm->vcpu_records[i].vcpu;
+                        hv_vcpu_t v = vcpu_records[i].vcpu;
                         hv_vcpus_exit(&v, 1);
                     } else {
                         const int64_t what = sm.outside.load(std::memory_order_relaxed);
@@ -679,11 +613,11 @@ void vcpu_sampling(bool on) {
         });
         return;
     }
-    if (!vm->vcpu_sampling_on.exchange(false)) return;
-    vm->vcpu_sampling_thread = {};
+    if (!vcpu_sampling_on.exchange(false)) return;
+    vcpu_sampling_thread = {};
     std::vector<uint64_t> addresses;
     for (unsigned i = 0; i < max_vcpus; ++i) {
-        vcpu_sampler &sm = vm->vcpu_samplers[i];
+        vcpu_sampler &sm = vcpu_samplers[i];
         const std::lock_guard held(sm.lock);
         if (sm.rows.empty()) continue;
         char path[600];
@@ -707,7 +641,7 @@ void vcpu_sampling(bool on) {
             fclose(times);
         }
     }
-    for (auto &h : vm->host_samples) {
+    for (auto &h : host_samples) {
         char path[600];
         snprintf(path, sizeof path, "%s/host-%s.csv", dir, h.name.c_str());
         FILE *f = fopen(path, "w");
@@ -727,7 +661,7 @@ void vcpu_sampling(bool on) {
         std::fprintf(stderr, "[el1] thread %s: %zu samples\n", h.name.c_str(), h.rows.size());
         mach_port_deallocate(mach_task_self(), h.thread);
     }
-    vm->host_samples.clear();
+    host_samples.clear();
     std::sort(addresses.begin(), addresses.end());
     addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
     char path[600];
@@ -745,9 +679,9 @@ void vcpu_sampling(bool on) {
 
 bool set_host_service(host_service service, host_service_handler handler) {
     const auto index = static_cast<size_t>(service);
-    if (vm->created || index >= vm->host_services.size() || !handler.invoke ||
-        !handler.request_bytes || handler.request_bytes > (1u << 20) || vm->host_services[index].invoke) return false;
-    vm->host_services[index] = handler;
+    if (vm_ever_created || index >= host_services.size() || !handler.invoke ||
+        !handler.request_bytes || handler.request_bytes > (1u << 20) || host_services[index].invoke) return false;
+    host_services[index] = handler;
     return true;
 }
 
@@ -756,9 +690,9 @@ int call_host_service(host_service service, void *request) {
     // HVC would be an undefined instruction at EL0.
     if (!this_vcpu) {
         const auto index = static_cast<size_t>(service);
-        if (index >= vm->host_services.size() || !vm->host_services[index].invoke) return -1;
-        ++vm->host_service_calls;
-        return vm->host_services[index].invoke(vm->host_services[index].opaque, request);
+        if (index >= host_services.size() || !host_services[index].invoke) return -1;
+        ++host_service_calls;
+        return host_services[index].invoke(host_services[index].opaque, request);
     }
     register uint64_t operation asm("x0") = static_cast<uint64_t>(service);
     register void *payload asm("x1") = request;
@@ -766,6 +700,8 @@ int call_host_service(host_service service, void *request) {
     return static_cast<int>(operation);
 }
 
+static stage1_tables resident_tables;
+static bool tables_ready{};
 unsigned stage1_va_bits() {
     return 48;
 }
@@ -781,38 +717,40 @@ const host_memory::capabilities &host_capabilities() {
     return capabilities;
 }
 
+static std::unordered_map<uint32_t, void *> linear_stage2_pages;
+
 bool set_linear_memory_backend(const linear_memory_backend *backend) {
-    if (vm->created || vm->resident_backend.fault) return false;
-    vm->linear_backend = backend ? *backend : linear_memory_backend{};
+    if (vm_ever_created || resident_backend.fault) return false;
+    linear_backend = backend ? *backend : linear_memory_backend{};
     return true;
 }
 
 bool set_resident_memory_backend(const resident_memory_backend *backend) {
-    if (vm->created || vm->linear_backend.fault) return false;
-    vm->resident_backend = backend ? *backend : resident_memory_backend{};
+    if (vm_ever_created || linear_backend.fault) return false;
+    resident_backend = backend ? *backend : resident_memory_backend{};
     return true;
 }
 
 bool add_resident_memory_backing(void *host, size_t bytes) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(host);
     const size_t granule = static_cast<size_t>(getpagesize());
-    if (vm->created || !host || !bytes || granule < 4096 ||
+    if (vm_ever_created || !host || !bytes || granule < 4096 ||
         (granule & (granule - 1)) || ((base | bytes) & (granule - 1)) ||
-        base + bytes < base || bytes > (1ull << 32) - vm->resident_backing_bytes)
+        base + bytes < base || bytes > (1ull << 32) - resident_backing_bytes)
         return false;
-    for (const auto &span : vm->resident_backings)
+    for (const auto &span : resident_backings)
         if (base < span.host + span.bytes && span.host < base + bytes) return false;
     if (!identity_memory::add(host, bytes)) return false;
-    vm->resident_backings.push_back({base, bytes, 0});
-    vm->resident_backing_bytes += bytes;
+    resident_backings.push_back({base, bytes, 0});
+    resident_backing_bytes += bytes;
     return true;
 }
 
 bool add_resident_memory_window(void *pointer, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
-    if (vm->created || !bytes || ((address | bytes) & 4095) ||
+    if (vm_ever_created || !bytes || ((address | bytes) & 4095) ||
         address >= (1ull << 48) || bytes > (1ull << 48) - address) return false;
-    vm->resident_windows.push_back({address, bytes});
+    resident_windows.push_back({address, bytes});
     return true;
 }
 
@@ -824,15 +762,15 @@ static void request_flush();
 bool map_resident_memory(uint64_t address, const void *backing_page, size_t bytes,
                          bool writable) {
     const uintptr_t backing = reinterpret_cast<uintptr_t>(backing_page);
-    if (!vm->tables_ready || ((address | backing | bytes) & 4095) || !bytes) return false;
+    if (!tables_ready || ((address | backing | bytes) & 4095) || !bytes) return false;
     const bool inside = running_guest_code();
     const runtime_guard held;
-    for (const auto &span : vm->resident_backings) {
+    for (const auto &span : resident_backings) {
         if (backing < span.host || backing - span.host >= span.bytes ||
             bytes > span.bytes - (backing - span.host)) continue;
-        if (!vm->resident_tables.map(address, span.ipa + backing - span.host, bytes, writable, inside))
+        if (!resident_tables.map(address, span.ipa + backing - span.host, bytes, writable, inside))
             return false;
-        vm->resident_stats.mappings += bytes / 4096;
+        resident_stats.mappings += bytes / 4096;
         if (!inside) request_flush();
         return true;
     }
@@ -846,7 +784,7 @@ bool map_resident_linear_page(uint32_t linear, const void *backing, bool writabl
 bool protect_resident_memory(uint64_t address, size_t bytes, bool readable, bool writable) {
     const bool inside = running_guest_code();
     const runtime_guard held;
-    if (!vm->tables_ready || !vm->resident_tables.protect(address, bytes, readable, writable, inside)) return false;
+    if (!tables_ready || !resident_tables.protect(address, bytes, readable, writable, inside)) return false;
     if (!inside) request_flush();
     return true;
 }
@@ -854,19 +792,21 @@ bool protect_resident_memory(uint64_t address, size_t bytes, bool readable, bool
 bool unmap_resident_memory(uint64_t address, size_t bytes) {
     const bool inside = running_guest_code();
     const runtime_guard held;
-    if (!vm->tables_ready || !vm->resident_tables.unmap(address, bytes, inside)) return false;
+    if (!tables_ready || !resident_tables.unmap(address, bytes, inside)) return false;
     if (!inside) request_flush();
     return true;
 }
 
-void allow_host_thread_edits() { vm->host_thread_edits.store(true, std::memory_order_seq_cst); }
+void allow_host_thread_edits() { host_thread_edits.store(true, std::memory_order_seq_cst); }
 
 static bool in_exception_stub(uint64_t pc);
 extern "C" void el1_in_place_entry();
 extern "C" void el1_in_place_stubs_end();
+static in_place_service in_place_handler{};
+static void *in_place_opaque{};
 void set_in_place_service(in_place_service service, void *opaque) {
-    vm->in_place_handler = service;
-    vm->in_place_opaque = opaque;
+    in_place_handler = service;
+    in_place_opaque = opaque;
 }
 
 // Hardware watchpoints (el1_host.h). The slots as every vCPU arms them: a vCPU loads them into its
@@ -874,25 +814,37 @@ void set_in_place_service(in_place_service service, void *opaque) {
 // exceptions trapped out to the run loop (hv_vcpu_set_trap_debug_exceptions). A watchpoint's exit
 // (EC 0x34, before the access) calls the handler, then the vCPU steps that one instruction with
 // its watchpoints off (MDSCR_EL1.SS and PSTATE.SS); the step's exit (EC 0x32) arms them again.
+struct watch_slot {
+    uint64_t value{}, control{};
+};
+static constexpr unsigned max_watch_slots = 16;
+static std::mutex watch_mutex;
+static watch_slot watch_slots[max_watch_slots];
+static std::atomic<uint64_t> watch_generation{1};
+static watch_handler watch_callback{};
+static void *watch_opaque{};
+static std::atomic<uint64_t> watch_hits{};
+static std::atomic<uint64_t> watch_vcpus{~0ull};
 // MDSCR_EL1: SS (software step) bit 0, MDE (breakpoints and watchpoints) bit 15. PSTATE.SS: bit 21.
 static constexpr uint64_t MDSCR_SS = 1, MDSCR_MDE = 1u << 15, PSTATE_SS = 1u << 21;
 
 // Read as the VM is made, outside it (a Hypervisor call from guest code is not one the VM forwards).
+static std::atomic<unsigned> watch_slot_count{};
 static void read_watchpoint_count() {
     hv_vcpu_config_t config = hv_vcpu_config_create();
     uint64_t dfr0{};
     const bool ok = config && hv_vcpu_config_get_feature_reg(config, HV_FEATURE_REG_ID_AA64DFR0_EL1, &dfr0) == HV_SUCCESS;
     if (config) os_release(config);
     // ID_AA64DFR0_EL1.WRPs (bits 20-23): watchpoints less one.
-    vm->watch_slot_count.store(ok ? std::min(static_cast<unsigned>((dfr0 >> 20) & 0xF) + 1, max_watch_slots) : 0u,
+    watch_slot_count.store(ok ? std::min(static_cast<unsigned>((dfr0 >> 20) & 0xF) + 1, max_watch_slots) : 0u,
                            std::memory_order_release);
 }
 
 static bool running_guest_code();
 unsigned watchpoint_count() {
     // Asked outside the VM before it was made: read now (inside it, only what the VM's making read).
-    if (!vm->watch_slot_count.load(std::memory_order_acquire) && !running_guest_code()) read_watchpoint_count();
-    return vm->watch_slot_count.load(std::memory_order_acquire);
+    if (!watch_slot_count.load(std::memory_order_acquire) && !running_guest_code()) read_watchpoint_count();
+    return watch_slot_count.load(std::memory_order_acquire);
 }
 
 bool set_watchpoint(unsigned slot, uint64_t address, uint64_t bytes, bool read, bool write) {
@@ -911,29 +863,29 @@ bool set_watchpoint(unsigned slot, uint64_t address, uint64_t bytes, bool read, 
     }
     const uint64_t control = 1 | (3u << 1) | ((read ? 1u : 0u) << 3) | ((write ? 1u : 0u) << 4) | (bas << 5) | (mask << 24);
     {
-        const std::lock_guard held(vm->watch_mutex);
-        vm->watch_slots[slot] = {value, control};
+        const std::lock_guard held(watch_mutex);
+        watch_slots[slot] = {value, control};
     }
-    vm->watch_generation.fetch_add(1, std::memory_order_acq_rel);
+    watch_generation.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
 
 void clear_watchpoint(unsigned slot) {
     if (slot >= max_watch_slots) return;
     {
-        const std::lock_guard held(vm->watch_mutex);
-        vm->watch_slots[slot] = {};
+        const std::lock_guard held(watch_mutex);
+        watch_slots[slot] = {};
     }
-    vm->watch_generation.fetch_add(1, std::memory_order_acq_rel);
+    watch_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void set_watch_handler(watch_handler handler, void *opaque) {
-    vm->watch_opaque = opaque;
-    vm->watch_callback = handler;
+    watch_opaque = opaque;
+    watch_callback = handler;
 }
 
 void set_watch_vcpus(uint64_t mask) {
-    if (vm->watch_vcpus.exchange(mask, std::memory_order_acq_rel) != mask) vm->watch_generation.fetch_add(1, std::memory_order_acq_rel);
+    if (watch_vcpus.exchange(mask, std::memory_order_acq_rel) != mask) watch_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // The slots into this vCPU's debug registers (armed, or each off while it steps past a hit), and
@@ -942,12 +894,12 @@ static bool apply_watchpoints(hv_vcpu_t vcpu, unsigned index, uint64_t &applied,
     watch_slot slots[max_watch_slots];
     uint64_t generation;
     {
-        const std::lock_guard held(vm->watch_mutex);
-        std::copy(std::begin(vm->watch_slots), std::end(vm->watch_slots), slots);
-        generation = vm->watch_generation.load(std::memory_order_acquire);
+        const std::lock_guard held(watch_mutex);
+        std::copy(std::begin(watch_slots), std::end(watch_slots), slots);
+        generation = watch_generation.load(std::memory_order_acquire);
     }
     // A vCPU left out (set_watch_vcpus) arms none.
-    if (index >= 64 || !((vm->watch_vcpus.load(std::memory_order_acquire) >> index) & 1))
+    if (index >= 64 || !((watch_vcpus.load(std::memory_order_acquire) >> index) & 1))
         for (watch_slot &slot : slots) slot = {};
     bool any = false;
     const unsigned count = watchpoint_count();
@@ -967,7 +919,7 @@ static bool apply_watchpoints(hv_vcpu_t vcpu, unsigned index, uint64_t &applied,
 }
 
 extern "C" void el1_in_place_service(const fault_context *context) {
-    if (vm->in_place_handler) (*vm->in_place_handler)(vm->in_place_opaque, *context);
+    if (in_place_handler) in_place_handler(in_place_opaque, *context);
 }
 
 void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
@@ -982,7 +934,7 @@ void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &count
 }
 
 bool timer_registers::enter_in_place() const {
-    if (!vm->in_place_handler) return false;
+    if (!in_place_handler) return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
     uint64_t pc{}, pstate{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
@@ -999,7 +951,7 @@ static void redirect_to_checkpoint_tlbi(hv_vcpu_t cpu, uint64_t pc) {
     hv_vcpu_get_reg(cpu, HV_REG_CPSR, &pstate);
     hv_vcpu_set_sys_reg(cpu, HV_SYS_REG_ELR_EL1, pc);
     hv_vcpu_set_sys_reg(cpu, HV_SYS_REG_SPSR_EL1, pstate);
-    hv_vcpu_set_reg(cpu, HV_REG_PC, vm->vcpu_count > 1 ? reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is)
+    hv_vcpu_set_reg(cpu, HV_REG_PC, vcpu_count > 1 ? reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is)
                                                    : reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi));
 }
 
@@ -1008,11 +960,11 @@ static void redirect_to_checkpoint_tlbi(hv_vcpu_t cpu, uint64_t pc) {
 // the stub already on its way and joins its list (four; past that, all of EL1).
 bool timer_registers::protect_guard(unsigned index) const {
     guard_state *const guard = own_guard(index);
-    if (!guard || !vm->tables_ready) return false;
+    if (!guard || !tables_ready) return false;
     // The vCPU stopped while its guest code held the runtime's lock (arming or disarming a page of
     // its own): this thread's guard would nest into the guest's unseen and race its depth. Refused:
     // the caller tries again shortly.
-    if (vm->vcpu_count > 1 && vm->runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self()))
+    if (vcpu_count > 1 && runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self()))
         return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
     uint64_t pc{};
@@ -1022,10 +974,10 @@ bool timer_registers::protect_guard(unsigned index) const {
     if (!redirected && in_exception_stub(pc)) return false;
     const runtime_guard held;
     if (!guard->armed.load(std::memory_order_relaxed) &&
-        !vm->resident_tables.protect(guard->page, 4096, true, false, false))
+        !resident_tables.protect(guard->page, 4096, true, false, false))
         return false;
     guard->armed.store(true, std::memory_order_relaxed);
-    vcpu_guards &own = vm->guards[this_vcpu - vm->vcpu_records];
+    vcpu_guards &own = guards[this_vcpu - vcpu_records];
     if (redirected) {
         if (own.tlbi_count && own.tlbi_count < 4) own.tlbi_vpns[own.tlbi_count++] = guard->page >> 12;
         else own.tlbi_count = 0;
@@ -1041,18 +993,18 @@ bool timer_registers::protect_checkpoint() const { return protect_guard(0); }
 
 // A page registered once the VM exists, above one vCPU, gets its own leaf at once (see enter()).
 static bool prepare_guard_leaf(uint64_t page) {
-    return !vm->tables_ready || vm->vcpu_count < 2 || vm->resident_tables.prepare_leaf(page, running_guest_code());
+    return !tables_ready || vcpu_count < 2 || resident_tables.prepare_leaf(page, running_guest_code());
 }
 
 // From guest code, one of the calling vCPU's own pages: the edit and its invalidation, done on
 // return.
 bool protect_guard(unsigned index) {
-    if (!running_guest_code() || !vm->tables_ready) return false;
+    if (!running_guest_code() || !tables_ready) return false;
     guard_state *const guard = own_guard(index);
     if (!guard) return false;
     const runtime_guard held;
     if (!guard->armed.load(std::memory_order_relaxed) &&
-        !vm->resident_tables.protect(guard->page, 4096, true, false, true))
+        !resident_tables.protect(guard->page, 4096, true, false, true))
         return false;
     guard->armed.store(true, std::memory_order_relaxed);
     return true;
@@ -1060,9 +1012,11 @@ bool protect_guard(unsigned index) {
 
 bool protect_checkpoint() { return protect_guard(0); }
 
+static kick_handler kick_hook{};
+static void *kick_opaque{};
 void set_kick_handler(kick_handler handler, void *opaque) {
-    vm->kick_hook = handler;
-    vm->kick_opaque = opaque;
+    kick_hook = handler;
+    kick_opaque = opaque;
 }
 
 // hv_vcpus_exit on a vCPU out of hv_vcpu_run is kept: its next run exits at once (measured), so
@@ -1077,28 +1031,29 @@ static const uint64_t late_log_ticks = [] {
     const char *const asked = getenv("EL1_LATE_LOG");
     return asked ? static_cast<uint64_t>(strtod(asked, nullptr) / late_ms(1)) : 0;
 }();
+static std::array<std::atomic<uint64_t>, max_vcpus> run_started{};
 void woke() {
     if (!late_log_ticks) return;
     const unsigned v = current_vcpu();
     uint64_t now;
     asm volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
-    const uint64_t from = v < max_vcpus ? vm->run_started[v].load(std::memory_order_relaxed) : 0;
+    const uint64_t from = v < max_vcpus ? run_started[v].load(std::memory_order_relaxed) : 0;
     if (from && now > from && now - from > late_log_ticks)
         fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: its entry took %.2f ms to reach guest code\n", v, late_ms(now), late_ms(now - from));
 }
 
 bool kick(unsigned vcpu) {
-    if (vm->vcpu_count < 2 || vcpu >= vm->vcpus_created) return false;
-    vm->signals[vcpu].kicked.store(true, std::memory_order_release);
-    return ask_exit(vcpu, vm->signals[vcpu].rekick_queued, &kick_again);
+    if (vcpu_count < 2 || vcpu >= vcpus_created) return false;
+    signals[vcpu].kicked.store(true, std::memory_order_release);
+    return ask_exit(vcpu, signals[vcpu].rekick_queued, &kick_again);
 }
 
 static void kick_again(void *context) {
     const queued_request request;
     const auto index = static_cast<unsigned>(reinterpret_cast<uintptr_t>(context));
-    vm->signals[index].rekick_queued.store(false);
-    if (process.vm_live && vm->signals[index].kicked.load()) {
-        hv_vcpu_t target = vm->vcpu_records[index].vcpu;
+    signals[index].rekick_queued.store(false);
+    if (vm_live && signals[index].kicked.load()) {
+        hv_vcpu_t target = vcpu_records[index].vcpu;
         hv_vcpus_exit(&target, 1);
     }
 }
@@ -1106,19 +1061,19 @@ static void kick_again(void *context) {
 // A table edited outside the VM: every vCPU invalidates all of EL1 before it next runs guest code. hv_vcpus_exit
 // stops one in the VM, and on one out of hv_vcpu_run it is kept (kick), so the run loop always sees the flag first.
 static void request_flush() {
-    const unsigned created = vm->vcpus_created.load(std::memory_order_acquire);
+    const unsigned created = vcpus_created.load(std::memory_order_acquire);
     for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
-        vm->signals[index].flush.store(true, std::memory_order_seq_cst);
-        ask_exit(index, vm->signals[index].reflush_queued, &flush_again);
+        signals[index].flush.store(true, std::memory_order_seq_cst);
+        ask_exit(index, signals[index].reflush_queued, &flush_again);
     }
 }
 
 void settle_resident_edits() {
-    const unsigned created = vm->vcpus_created.load(std::memory_order_acquire);
+    const unsigned created = vcpus_created.load(std::memory_order_acquire);
     uint64_t start = 0;
     for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
-        if (this_vcpu == &vm->vcpu_records[index]) continue; // its own: it is outside guest code, here
-        vcpu_signals &s = vm->signals[index];
+        if (this_vcpu == &vcpu_records[index]) continue; // its own: it is outside guest code, here
+        vcpu_signals &s = signals[index];
         while (s.flush.load(std::memory_order_seq_cst) && s.in_guest.load(std::memory_order_seq_cst)) {
             if (!start) start = mach_absolute_time();
             else if (mach_absolute_time() - start > 2400000) { // ~100 ms at 24 MHz
@@ -1136,9 +1091,9 @@ void settle_resident_edits() {
 static void flush_again(void *context) {
     const queued_request request;
     const auto index = static_cast<unsigned>(reinterpret_cast<uintptr_t>(context));
-    vm->signals[index].reflush_queued.store(false);
-    if (process.vm_live && vm->signals[index].flush.load()) {
-        hv_vcpu_t target = vm->vcpu_records[index].vcpu;
+    signals[index].reflush_queued.store(false);
+    if (vm_live && signals[index].flush.load()) {
+        hv_vcpu_t target = vcpu_records[index].vcpu;
         hv_vcpus_exit(&target, 1);
     }
 }
@@ -1147,7 +1102,7 @@ static void flush_again(void *context) {
 // TLBI stub with all of EL1, or widened to it where the vCPU is already on its way there. Not while the vCPU stands
 // inside one of the runtime's asm stubs (ELR/SPSR live there): then it comes again shortly, as a kick does.
 static void take_flush(hv_vcpu_t &cpu, unsigned index) {
-    vcpu_signals &s = vm->signals[index];
+    vcpu_signals &s = signals[index];
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
     const bool redirected = pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
@@ -1157,7 +1112,7 @@ static void take_flush(hv_vcpu_t &cpu, unsigned index) {
         return;
     }
     if (!s.flush.exchange(false, std::memory_order_acquire)) return;
-    vm->guards[index].tlbi_count = 0; // the whole TLB (none listed)
+    guards[index].tlbi_count = 0; // the whole TLB (none listed)
     if (!redirected) redirect_to_checkpoint_tlbi(cpu, pc);
 }
 
@@ -1165,45 +1120,45 @@ static void take_flush(hv_vcpu_t &cpu, unsigned index) {
 // runtime's asm stubs (ELR/SPSR live there, so its handler could not redirect it); then the kick
 // waits and comes again shortly.
 static void take_kick(hv_vcpu_t &cpu, unsigned index) {
-    vcpu_signals &s = vm->signals[index];
+    vcpu_signals &s = signals[index];
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
     // Guest code stopped inside the runtime's lock (a guard page armed or disarmed from guest code)
     // holds it as this thread: the handler's own guard would nest into it unseen by the guest's,
     // whose depth it races. Likewise later.
     const bool in_runtime_lock =
-        vm->vcpu_count > 1 && vm->runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self());
+        vcpu_count > 1 && runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self());
     if (in_runtime_lock || in_exception_stub(pc)) {
         if (!s.rekick_queued.exchange(true)) {
-            ++vm->kick_retries;
+            ++kick_retries;
             request_again(index, &kick_again, 5 * NSEC_PER_USEC);
         }
         return;
     }
     if (!s.kicked.exchange(false, std::memory_order_acquire)) return;
-    ++vm->kicks_taken;
-    if (vm->kick_hook) (*vm->kick_hook)(vm->kick_opaque, pc, timer_registers{&cpu});
+    ++kicks_taken;
+    if (kick_hook) kick_hook(kick_opaque, pc, timer_registers{&cpu});
 }
 
 void unprotect_guard(unsigned index) {
     guard_state *const guard = own_guard(index);
     if (!guard || !guard->armed.load(std::memory_order_relaxed)) return;
     const runtime_guard held;
-    if (!vm->resident_tables.protect(guard->page, 4096, true, true, true)) __builtin_trap();
+    if (!resident_tables.protect(guard->page, 4096, true, true, true)) __builtin_trap();
     guard->armed.store(false, std::memory_order_relaxed);
 }
 
 void unprotect_checkpoint() { unprotect_guard(0); }
 
 resident_memory_stats get_resident_memory_stats() {
-    auto stats = vm->resident_stats;
-    stats.table_bytes = vm->resident_tables.used_bytes();
+    auto stats = resident_stats;
+    stats.table_bytes = resident_tables.used_bytes();
     return stats;
 }
 
 extern "C" bool el1_resident_data_abort(fault_context *context, uint64_t address,
                                        uint64_t syndrome) {
-    __atomic_fetch_add(&vm->resident_stats.faults, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&resident_stats.faults, 1, __ATOMIC_RELAXED);
     const vcpu_guards *own;
     asm volatile("mrs %0, TPIDR_EL1" : "=r"(own));
     for (const guard_state &guard : own->pages)
@@ -1212,19 +1167,19 @@ extern "C" bool el1_resident_data_abort(fault_context *context, uint64_t address
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             return guard.handler(guard.opaque, address, *context) && context->sp && !(context->sp & 15);
         }
-    return vm->resident_backend.fault &&
-           vm->resident_backend.fault(vm->resident_backend.opaque, address, syndrome, *context) &&
+    return resident_backend.fault &&
+           resident_backend.fault(resident_backend.opaque, address, syndrome, *context) &&
            context->sp && !(context->sp & 15);
 }
 
 void flush_linear_memory() {
     const runtime_guard held;
-    if (vm->tables_ready && !vm->resident_tables.unmap(0, 1ull << 32, true)) __builtin_trap();
+    if (tables_ready && !resident_tables.unmap(0, 1ull << 32, true)) __builtin_trap();
 }
 
 void invalidate_linear_memory(uint32_t linear) {
     const runtime_guard held;
-    if (vm->tables_ready && !vm->resident_tables.unmap(linear & ~4095u, 4096, true)) __builtin_trap();
+    if (tables_ready && !resident_tables.unmap(linear & ~4095u, 4096, true)) __builtin_trap();
 }
 
 static inline void commpage_refresh() {
@@ -1232,9 +1187,12 @@ static inline void commpage_refresh() {
         const char *v = test_env("EL1_COMMPAGE_FREEZE");
         return v && strtoull(v, nullptr, 10) != 0;
     }();
-    if (!freeze && vm->commpage_copy) memcpy(vm->commpage_copy.address, reinterpret_cast<const void *>(EL1_COMMPAGE), 4096);
+    if (!freeze && commpage_copy) memcpy(commpage_copy, reinterpret_cast<const void *>(EL1_COMMPAGE), 4096);
 }
 
+// Each vCPU's translation, on before its first instruction: with it off an address is a guest-physical one, which is
+// not where the process's memory is.
+static struct { uint64_t ttbr0, tcr, mair; } translation;
 
 #define EL1_CHECK(call)                                                                  \
     do {                                                                                 \
@@ -1389,7 +1347,7 @@ static hv_return_t map_for_process(void *host, uint64_t address, size_t bytes, h
     const runtime_guard held;
     const uint64_t used = physical_memory::used_bytes();
     if (!physical_memory::place(address, bytes)) return HV_NO_RESOURCES;
-    if (vm->tables_ready && physical_memory::used_bytes() != used) vm->resident_tables.placed(address, bytes);
+    if (tables_ready && physical_memory::used_bytes() != used) resident_tables.placed(address, bytes);
     for (size_t done = 0; done < bytes;) {
         const size_t length = physical_memory::run(address + done, bytes - done);
         const hv_return_t rc = mapping_audit::map(static_cast<uint8_t *>(host) + done, address + done,
@@ -1408,7 +1366,7 @@ static hv_return_t map_for_process(void *host, uint64_t address, size_t bytes, h
 // change.
 static bool defer(uint64_t address, uint64_t bytes, uint64_t &deferred) {
     if (!physical_memory::place(address, bytes)) return false;
-    vm->deferred_identity_spans.push_back({address, bytes});
+    deferred_identity_spans.push_back({address, bytes});
     deferred += bytes;
     return true;
 }
@@ -1437,7 +1395,7 @@ static bool map_process_region(uint64_t addr, uint64_t size, int prot, uint64_t 
         const hv_return_t erc = map_for_process(copy, addr, size, efl, "process-exec-copy");
         if (erc != HV_SUCCESS) munmap(copy, size);
         else {
-            vm->identity_copies.push_back({copy, size});
+            identity_copies.push_back({copy, size});
             if (copied) *copied += size;
         }
         return erc == HV_SUCCESS;
@@ -1458,7 +1416,7 @@ static bool map_process_region(uint64_t addr, uint64_t size, int prot, uint64_t 
             rc = map_for_process(copy, addr, size, fl, "process-copy");
             if (rc != HV_SUCCESS) munmap(copy, size);
             else {
-                vm->identity_copies.push_back({copy, size});
+                identity_copies.push_back({copy, size});
                 if (copied) *copied += size;
             }
         }
@@ -1472,14 +1430,15 @@ bool available() {
 }
 
 void mark_process_layout() {
-    if (vm->created) return;
-    process.marked = true;
-    process.windows = vm->resident_windows;
-    process.backings = vm->resident_backings;
-    process.identity = identity_memory::snapshot();
+    if (vm_ever_created) return;
+    process_layout.marked = true;
+    process_layout.windows = resident_windows.size();
+    process_layout.backings = resident_backings.size();
+    process_layout.backing_bytes = resident_backing_bytes;
+    process_layout.identity = identity_memory::snapshot();
 }
 
-bool restartable() { return process.marked && !process.vm_live && !vm->created; }
+bool restartable() { return process_layout.marked && !vm_live && !vm_ever_created; }
 void note_progress() {}
 
 void forget_memory(void *pointer, size_t bytes) {
@@ -1490,13 +1449,13 @@ void forget_memory(void *pointer, size_t bytes) {
     const auto granule = static_cast<uint64_t>(getpagesize());
     const uint64_t address = reinterpret_cast<uint64_t>(pointer) & ~(granule - 1);
     const uint64_t end = (reinterpret_cast<uint64_t>(pointer) + bytes + granule - 1) & ~(granule - 1);
-    if (identity_memory::forget(address, end - address) && process.vm_live)
-        vm->forgotten_bytes += mapping_audit::unmap_process_memory(address, end - address);
+    if (identity_memory::forget(address, end - address) && vm_live)
+        forgotten_bytes += mapping_audit::unmap_process_memory(address, end - address);
     forgetting = false;
 }
 
 const char *abandoned_reason() {
-    return process.guest_abandoned.load(std::memory_order_acquire) ? process.abandon_reason : nullptr;
+    return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
 }
 
 void abandon_guest(const char *reason) { note_abandoned(reason); }
@@ -1510,38 +1469,75 @@ void abandon_guest(const char *reason) { note_abandoned(reason); }
     _exit(status);
 }
 
-// This session over and the next begun. A process that marked no layout (a run of one machine) has no next.
-static void end_session() {
-    if (!process.marked) return;
-    vm.reset();
-    vm.emplace();
+static void release_session() {
+    if (!process_layout.marked) return;
+    if (stage1_root) munmap(stage1_root, stage1_root_bytes);
+    if (stage1_pool) munmap(stage1_pool, stage1_pool_bytes);
+    for (vcpu_record &record : vcpu_records)
+        if (record.stack) munmap(record.stack, guest_stack_bytes);
+    if (commpage_copy) munmap(commpage_copy, 16384);
+    stage1_root = stage1_pool = commpage_copy = nullptr;
+    for (vcpu_record &record : vcpu_records) record = {};
+    vcpus_created = 0;
+    this_vcpu = nullptr;
+    vcpu_count = 1;
+    stage1_tables::broadcast = false;
+    for (const auto &copy : identity_copies) munmap(copy.address, copy.bytes);
+    identity_copies.clear();
+    resident_tables = stage1_tables{};
+    tables_ready = false;
+    deferred_identity_spans.clear();
+    linear_stage2_pages.clear();
+    mapping_audit::reset();
+    physical_memory::reset();
+    linear_backing_ipa = 0;
+    resident_windows.resize(std::min(resident_windows.size(), process_layout.windows));
+    resident_backings.resize(std::min(resident_backings.size(), process_layout.backings));
+    resident_backing_bytes = process_layout.backing_bytes;
+    identity_memory::restore(process_layout.identity);
+    host_services = {};
+    linear_backend = {};
+    resident_backend = {};
+    service_timer_handler = nullptr;
+    service_timer_opaque = nullptr;
+    in_place_handler = nullptr;
+    in_place_opaque = nullptr;
+    for (vcpu_guards &own : guards) {
+        own.tlbi_count = 0;
+        for (guard_state &guard : own.pages) {
+            guard.page = 0;
+            guard.handler = nullptr;
+            guard.opaque = nullptr;
+            guard.armed = false;
+        }
+    }
+    for (vcpu_signals &s : signals) {
+        s.kicked = false;
+        s.rekick_queued = false;
+        s.woken = false;
+    }
+    kick_hook = nullptr;
+    kick_opaque = nullptr;
+    resident_stats = {};
+    vm_ever_created = false;
 }
 
 bool shutdown() {
-    if (!process.vm_live) {
-        if (!vm->created) {
-            // A machine stopped before its VM was made (its thread never ran): what it registered goes with the session.
-            if (vm->vcpu_count != 1 || vm->resident_windows.size() != process.windows.size() ||
-                vm->resident_backings.size() != process.backings.size())
-                std::fprintf(stderr, "[el1] shutdown with no VM made: what a machine registered for one (%u vCPUs, %zu windows and "
-                                     "%zu backings of its own) let go of\n", vm->vcpu_count,
-                             vm->resident_windows.size() - std::min(vm->resident_windows.size(), process.windows.size()),
-                             vm->resident_backings.size() - std::min(vm->resident_backings.size(), process.backings.size()));
-            end_session();
-        }
+    if (!vm_live) {
+        if (!vm_ever_created) release_session();
         return true;
     }
-    vcpu_record &first = vm->vcpu_records[0];
+    vcpu_record &first = vcpu_records[0];
     if (!pthread_equal(first.owner, pthread_self())) {
         std::fprintf(stderr, "[el1] shutdown must run on the vCPU owner thread\n");
         return false;
     }
-    for (unsigned n = 1; n < vm->vcpus_created; n++)
-        if (vm->vcpu_records[n].live) {
+    for (unsigned n = 1; n < vcpus_created; n++)
+        if (vcpu_records[n].live) {
             std::fprintf(stderr, "[el1] shutdown waits for every other vCPU's thread to end\n");
             return false;
         }
-    for (const uint64_t from = mach_absolute_time(); vm->requests_queued.load(std::memory_order_acquire);) {
+    for (const uint64_t from = mach_absolute_time(); requests_queued.load(std::memory_order_acquire);) {
         if (mach_absolute_time() - from > 24000000) { // a second at 24 MHz
             std::fprintf(stderr, "[el1] shutdown: a request to a vCPU, sent by way of another thread, has not ended\n");
             return false;
@@ -1556,36 +1552,37 @@ bool shutdown() {
             return false;
         }
         first.live = false;
-        vm->ready = false;
+        vm_ready = false;
     }
     const auto rc = hv_vm_destroy();
     if (rc != HV_SUCCESS) {
         std::fprintf(stderr, "[el1] VM destroy failed: %#x\n", rc);
         return false;
     }
-    process.vm_live = false;
+    vm_live = false;
+    release_session();
     std::fprintf(stderr, "[el1] VM destroyed on owner; payloads=%llu host-services=%llu "
         "demand-maps=%llu (adopted %llu, forgotten %llu KiB) linear-fills=%llu linear-reflects=%llu sysreg-traps=%llu forced-exits=%llu "
         "deferred-identity-fills=%llu identity-copy-bytes=%llu; census:",
-        static_cast<unsigned long long>(vm->payload_returns), static_cast<unsigned long long>(vm->host_service_calls),
-        static_cast<unsigned long long>(vm->demand_maps), static_cast<unsigned long long>(vm->adopted_pages),
-        static_cast<unsigned long long>(vm->forgotten_bytes >> 10), static_cast<unsigned long long>(vm->linear_fills),
-        static_cast<unsigned long long>(vm->linear_reflects), static_cast<unsigned long long>(vm->sysreg_traps),
-        static_cast<unsigned long long>(vm->forced_exits), static_cast<unsigned long long>(vm->deferred_identity_fills),
-        static_cast<unsigned long long>(vm->identity_copied_bytes));
-    for (auto &[nr, count] : vm->svc_census)
+        static_cast<unsigned long long>(payload_returns), static_cast<unsigned long long>(host_service_calls),
+        static_cast<unsigned long long>(demand_maps), static_cast<unsigned long long>(adopted_pages),
+        static_cast<unsigned long long>(forgotten_bytes >> 10), static_cast<unsigned long long>(linear_fills),
+        static_cast<unsigned long long>(linear_reflects), static_cast<unsigned long long>(sysreg_traps),
+        static_cast<unsigned long long>(forced_exits), static_cast<unsigned long long>(deferred_identity_fills),
+        static_cast<unsigned long long>(identity_copied_bytes));
+    for (auto &[nr, count] : svc_census)
         std::fprintf(stderr, " %lld:%llu", static_cast<long long>(nr), static_cast<unsigned long long>(count));
     std::fputc('\n', stderr);
-    if (vm->demand_races)
-        std::fprintf(stderr, "[el1] vCPU demand races: %llu\n", static_cast<unsigned long long>(vm->demand_races));
-    if (vm->kicks_taken || vm->kick_retries)
+    if (demand_races)
+        std::fprintf(stderr, "[el1] vCPU demand races: %llu\n", static_cast<unsigned long long>(demand_races));
+    if (kicks_taken || kick_retries)
         std::fprintf(stderr, "[el1] kicks: taken=%llu held-in-a-stub=%llu\n",
-                     static_cast<unsigned long long>(vm->kicks_taken.load()),
-                     static_cast<unsigned long long>(vm->kick_retries.load()));
-    if (vm->timer_exits || vm->timer_sleeps)
+                     static_cast<unsigned long long>(kicks_taken.load()),
+                     static_cast<unsigned long long>(kick_retries.load()));
+    if (timer_exits || timer_sleeps)
         std::fprintf(stderr, "[el1] service timer: exits=%llu sleeps=%llu\n",
-                     static_cast<unsigned long long>(vm->timer_exits), static_cast<unsigned long long>(vm->timer_sleeps));
-    std::vector<std::pair<uint64_t, uint64_t>> top(vm->sysreg_sites.begin(), vm->sysreg_sites.end());
+                     static_cast<unsigned long long>(timer_exits), static_cast<unsigned long long>(timer_sleeps));
+    std::vector<std::pair<uint64_t, uint64_t>> top(sysreg_sites.begin(), sysreg_sites.end());
     std::sort(top.begin(), top.end(), [](auto a, auto b) { return a.second > b.second; });
     for (size_t n = 0; n < top.size() && n < 8; ++n) {
         Dl_info si{};
@@ -1596,7 +1593,6 @@ bool shutdown() {
             static_cast<unsigned long long>(top[n].first - reinterpret_cast<uint64_t>(si.dli_saddr)),
             si.dli_fname ? si.dli_fname : "?");
     }
-    end_session();
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
     if (!mapping_audit::checkpoint("vm-destroyed")) return false;
 #endif
@@ -1610,17 +1606,17 @@ int enter(int (*fn)(void *), void *arg) {
         fp_boundary() { asm volatile("mrs %0, fpcr\n mrs %1, fpsr" : "=r"(fpcr), "=r"(fpsr)); }
         ~fp_boundary() { asm volatile("msr fpcr, %0\n msr fpsr, %1" ::"r"(fpcr), "r"(fpsr)); }
     } fp;
-    if (vm->created && !vm->ready) {
+    if (vm_ever_created && !vm_ready) {
         std::fprintf(stderr, "[el1] failed or closed session cannot be restarted\n");
         return -1;
     }
-    if (!this_vcpu && vm->ready && vm->vcpus_created >= vm->vcpu_count) {
+    if (!this_vcpu && vm_ready && vcpus_created >= vcpu_count) {
         std::fprintf(stderr, "[el1] vCPU owner thread changed; refusing entry\n");
         return -1;
     }
-    if (!vm->ready) {
-        const std::lock_guard creating(vm->making);
-        if (!vm->ready) {
+    if (!vm_ready) {
+        const std::lock_guard creating(vm_mutex);
+        if (!vm_ready) {
         if (!identity_memory::capture_startup() || !heap_memory::initialize() ||
             !heap_memory::register_current_allocations() ||
             !identity_memory::capture_thread() || !identity_memory::capture_images_and_files() ||
@@ -1631,16 +1627,16 @@ int enter(int (*fn)(void *), void *arg) {
         const unsigned va_bits = stage1_va_bits();
         if (!va_bits) { std::fprintf(stderr, "[el1] no supported stage-1 VA layout is available\n"); return -1; }
         if (!mapping_audit::begin() || !mapping_audit::inventory()) return -1;
-        for (auto &span : vm->resident_backings)
+        for (auto &span : resident_backings)
             if (!(span.ipa = physical_memory::take(span.bytes))) return -1;
-        if (vm->linear_backend.fault && !(vm->linear_backing_ipa = physical_memory::take(1ull << 32))) return -1;
+        if (linear_backend.fault && !(linear_backing_ipa = physical_memory::take(1ull << 32))) return -1;
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
-        for (const auto &span : vm->resident_backings)
+        for (const auto &span : resident_backings)
             if (!mapping_audit::record("registered-backing", span.host, span.ipa, span.bytes, 0)) return -1;
-        for (const auto &window : vm->resident_windows)
+        for (const auto &window : resident_windows)
             if (!mapping_audit::record("reserved-window", window.address, 0, window.bytes, 0)) return -1;
 #endif
-        for (const auto &window : vm->resident_windows) {
+        for (const auto &window : resident_windows) {
             if (window.address >= (1ull << va_bits) || window.bytes > (1ull << va_bits) - window.address) {
                 std::fprintf(stderr, "[el1] window exceeds %u-bit stage-1 range; VM not created\n", va_bits);
                 return -1;
@@ -1657,15 +1653,15 @@ int enter(int (*fn)(void *), void *arg) {
         if (!mapping_audit::inventory_safe_for_vm()) return -1;
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
         if (!mapping_audit::record("VM-configuration-VA-bits-IPA-bits-granule", va_bits, physical_memory::address_bits,
-                                   (vm->linear_backend.fault || vm->resident_backend.fault) ? 4096 : getpagesize(), 0))
+                                   (linear_backend.fault || resident_backend.fault) ? 4096 : getpagesize(), 0))
             return -1;
         if (!mapping_audit::checkpoint("before-vm-create")) return -1;
 #endif
-        const bool memory_backend = vm->linear_backend.fault || vm->resident_backend.fault;
+        const bool memory_backend = linear_backend.fault || resident_backend.fault;
         bool any_guard = false;
-        for (const vcpu_guards &own : vm->guards)
+        for (const vcpu_guards &own : guards)
             for (const guard_state &guard : own.pages) any_guard |= guard.handler != nullptr;
-        el1_abort_handler = vm->resident_backend.fault || any_guard ? &el1_resident_abort_entry
+        el1_abort_handler = resident_backend.fault || any_guard ? &el1_resident_abort_entry
                                                                 : &el1_host_abort_entry;
         // The process's own file mappings told as they go (helpers/simplebuf.cpp); the guest's
         // unmaps are seen as its system calls.
@@ -1674,16 +1670,16 @@ int enter(int (*fn)(void *), void *arg) {
         EL1_CHECK(hv_vm_config_set_ipa_size(cfg, physical_memory::address_bits));
         if (memory_backend)
             EL1_CHECK(hv_vm_config_set_ipa_granule(cfg, HV_IPA_GRANULE_4KB));
-        vm->created = true;
+        vm_ever_created = true;
         EL1_CHECK(hv_vm_create(cfg));
-        process.vm_live = true;
+        vm_live = true;
         os_release(cfg);
         read_watchpoint_count();
-        for (const auto &span : vm->resident_backings)
+        for (const auto &span : resident_backings)
             EL1_CHECK(mapping_audit::map(reinterpret_cast<void *>(span.host), mapping_audit::no_address, span.ipa,
                                 span.bytes, HV_MEMORY_READ | HV_MEMORY_WRITE, "registered-backing"));
         uint64_t mapped = 0, deferred = 0, regions = 0;
-        uint64_t &copied = vm->identity_copied_bytes;
+        uint64_t &copied = identity_copied_bytes;
         {
             mach_vm_address_t addr = 0;
             mach_vm_size_t size = 0;
@@ -1727,63 +1723,61 @@ int enter(int (*fn)(void *), void *arg) {
             if (cpc != MAP_FAILED) {
                 memcpy(cpc, reinterpret_cast<const void *>(EL1_COMMPAGE), 16384);
                 EL1_CHECK(map_for_process(cpc, EL1_COMMPAGE, 16384, HV_MEMORY_READ, "commpage"));
-                vm->commpage_copy = own_pages{cpc, 16384};
+                commpage_copy = cpc;
             }
         }
         uint64_t *l1 = static_cast<uint64_t *>(mmap(nullptr, stage1_root_bytes, PROT_READ | PROT_WRITE,
                                         MAP_ANON | MAP_PRIVATE, -1, 0));
         if (l1 == MAP_FAILED) { perror("[el1] l1"); return -1; }
-        vm->stage1_root = own_pages{l1, stage1_root_bytes};
+        stage1_root = l1;
         constexpr size_t TABLE_POOL_BYTES = stage1_pool_bytes;
         // Its chunks are its own, no other memory's (stage1_tables::initialize).
         mach_vm_address_t pool_address = 0;
         void *table_pool = nullptr;
         if (mach_vm_map(mach_task_self(), &pool_address, TABLE_POOL_BYTES, physical_memory::chunk - 1, VM_FLAGS_ANYWHERE,
                         MEMORY_OBJECT_NULL, 0, false, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL,
-                        VM_INHERIT_COPY) == KERN_SUCCESS) {
-            table_pool = reinterpret_cast<void *>(pool_address);
-            vm->stage1_pool = own_pages{table_pool, TABLE_POOL_BYTES};
-        }
-        if (!table_pool || !vm->resident_tables.initialize(l1, table_pool, TABLE_POOL_BYTES, va_bits)) {
+                        VM_INHERIT_COPY) == KERN_SUCCESS)
+            stage1_pool = table_pool = reinterpret_cast<void *>(pool_address);
+        if (!table_pool || !resident_tables.initialize(l1, table_pool, TABLE_POOL_BYTES, va_bits)) {
             fprintf(stderr, "[el1] cannot initialize the resident stage-1 table pool\n");
             return -1;
         }
-        if (memory_backend && !vm->resident_tables.unmap(0, 1ull << 32, false)) return -1;
-        for (const auto &window : vm->resident_windows)
-            if (!vm->resident_tables.unmap(window.address, window.bytes, false)) return -1;
+        if (memory_backend && !resident_tables.unmap(0, 1ull << 32, false)) return -1;
+        for (const auto &window : resident_windows)
+            if (!resident_tables.unmap(window.address, window.bytes, false)) return -1;
         EL1_CHECK(map_for_process(table_pool, reinterpret_cast<uint64_t>(table_pool), TABLE_POOL_BYTES,
                             HV_MEMORY_READ | HV_MEMORY_WRITE, "stage1-table-pool"));
-        vm->tables_ready = true;
+        tables_ready = true;
         // Above one vCPU each guard page gets its own leaf now: arming it is then one entry's
         // permission, never a split while other vCPUs run.
-        if (vm->vcpu_count > 1)
-            for (const vcpu_guards &own : vm->guards)
+        if (vcpu_count > 1)
+            for (const vcpu_guards &own : guards)
                 for (const guard_state &guard : own.pages)
-                    if (guard.page && !vm->resident_tables.prepare_leaf(guard.page, false)) return -1;
+                    if (guard.page && !resident_tables.prepare_leaf(guard.page, false)) return -1;
         fprintf(stderr, "[el1] 4K stage-1: %zu windows, %zu KiB tables used / 32 MiB reserved\n",
-                vm->resident_windows.size(), vm->resident_tables.used_bytes() / 1024);
+                resident_windows.size(), resident_tables.used_bytes() / 1024);
         EL1_CHECK(map_for_process(l1, (uint64_t)l1, 16384, HV_MEMORY_READ | HV_MEMORY_WRITE, "stage1-root"));
-        vm->translation.ttbr0 = vm->resident_tables.root_physical();
+        translation.ttbr0 = resident_tables.root_physical();
         static_assert(physical_memory::address_bits == 36, "TCR_EL1.IPS below: 1 is 36 bits");
-        vm->translation.tcr = (64 - va_bits) | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) |
+        translation.tcr = (64 - va_bits) | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) |
                           (1ull << 32);
-        vm->translation.mair = 0xFF;
+        translation.mair = 0xFF;
         fprintf(stderr, "[el1] process memory: %llu regions, %.2f GB mapped (%.2f GB copies), %.2f GB deferred; "
                         "%.2f of the VM's %llu GB used\n",
                 static_cast<unsigned long long>(regions), mapped / 1073741824.0,
                 copied / 1073741824.0, deferred / 1073741824.0, physical_memory::used_bytes() / 1073741824.0,
                 static_cast<unsigned long long>(physical_memory::limit >> 30));
-        vm->ready = true;
+        vm_ready = true;
         }
     }
     if (!this_vcpu) {
-        const std::lock_guard creating(vm->making);
-        const unsigned index = vm->vcpus_created;
-        if (index >= vm->vcpu_count) {
+        const std::lock_guard creating(vm_mutex);
+        const unsigned index = vcpus_created;
+        if (index >= vcpu_count) {
             std::fprintf(stderr, "[el1] vCPU owner thread changed; refusing entry\n");
             return -1;
         }
-        vcpu_record &self = vm->vcpu_records[index];
+        vcpu_record &self = vcpu_records[index];
         // The VM's first thread was captured with the VM; a later one brings its own stack,
         // pthread record and TLS, which the runtime touches inside the VM.
         if (index) {
@@ -1802,13 +1796,13 @@ int enter(int (*fn)(void *), void *arg) {
         void *gstack =
             mmap(stack_hint, guest_stack_bytes, PROT_READ | PROT_WRITE, stack_flags, -1, 0);
         if (gstack == MAP_FAILED) { perror("[el1] stack"); return -1; }
-        self.stack = own_pages{gstack, guest_stack_bytes};
+        self.stack = gstack;
         if (!identity_memory::add(gstack, 8 << 20)) return -1;
         EL1_CHECK(map_for_process(gstack, (uint64_t)gstack, 8 << 20,
                             HV_MEMORY_READ | HV_MEMORY_WRITE, "resident-stack"));
         {
             const runtime_guard held;
-            if (!vm->resident_tables.prepare_process_memory(reinterpret_cast<uint64_t>(gstack), 8 << 20)) return -1;
+            if (!resident_tables.prepare_process_memory(reinterpret_cast<uint64_t>(gstack), 8 << 20)) return -1;
         }
         self.stack_top = (reinterpret_cast<uint64_t>(gstack) + (8 << 20)) & ~15ull;
         if (index == 0) pc_profile::session.set_stack(reinterpret_cast<uint64_t>(gstack), 8 << 20);
@@ -1817,34 +1811,34 @@ int enter(int (*fn)(void *), void *arg) {
         if (index == 0) {
             uint64_t offset{};
             EL1_CHECK(hv_vcpu_get_vtimer_offset(self.vcpu, &offset));
-            vm->vcpu_vtimer_offset.store(offset, std::memory_order_relaxed);
+            vcpu_vtimer_offset.store(offset, std::memory_order_relaxed);
         } else {
-            EL1_CHECK(hv_vcpu_set_vtimer_offset(self.vcpu, vm->vcpu_vtimer_offset.load(std::memory_order_relaxed)));
+            EL1_CHECK(hv_vcpu_set_vtimer_offset(self.vcpu, vcpu_vtimer_offset.load(std::memory_order_relaxed)));
         }
         EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TPIDR_EL1,
-                                      reinterpret_cast<uint64_t>(&vm->guards[index])));
+                                      reinterpret_cast<uint64_t>(&guards[index])));
         uint64_t sctlr{};
-        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_MAIR_EL1, vm->translation.mair));
-        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TCR_EL1, vm->translation.tcr));
-        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TTBR0_EL1, vm->translation.ttbr0));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_MAIR_EL1, translation.mair));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TCR_EL1, translation.tcr));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TTBR0_EL1, translation.ttbr0));
         EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_VBAR_EL1, reinterpret_cast<uint64_t>(&el1_guest_vectors)));
         EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_CPACR_EL1, 3 << 20)); // FP and SIMD on
         EL1_CHECK(hv_vcpu_get_sys_reg(self.vcpu, HV_SYS_REG_SCTLR_EL1, &sctlr));
         EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_SCTLR_EL1, sctlr | 1 | 1 << 2 | 1 << 12)); // the MMU and the caches
-        if (vm->signals[index].queue < 0 && (vm->signals[index].queue = make_wake_queue()) < 0) return -1;
+        if (signals[index].queue < 0 && (signals[index].queue = make_wake_queue()) < 0) return -1;
         self.owner = pthread_self();
         self.live = true;
         this_vcpu = &self;
-        vm->vcpus_created = index + 1;
+        vcpus_created = index + 1;
         if (index) (void)&lease;
-        if (vm->requested_tso >= 0) {
+        if (requested_tso >= 0) {
             if (__builtin_available(macOS 15.0, *)) {
-                const uint64_t requested = static_cast<uint64_t>(vm->requested_tso) << 1;
+                const uint64_t requested = static_cast<uint64_t>(requested_tso) << 1;
                 uint64_t actual{};
                 EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_ACTLR_EL1, requested));
                 EL1_CHECK(hv_vcpu_get_sys_reg(self.vcpu, HV_SYS_REG_ACTLR_EL1, &actual));
                 std::fprintf(stderr, "[el1] TSO requested=%d ACTLR_EL1=%#llx\n",
-                             vm->requested_tso, static_cast<unsigned long long>(actual));
+                             requested_tso, static_cast<unsigned long long>(actual));
                 if ((actual & 2) != requested) return -1;
             } else {
                 std::fprintf(stderr, "[el1] explicit TSO selection requires macOS 15\n");
@@ -1858,13 +1852,13 @@ int enter(int (*fn)(void *), void *arg) {
     }
     hv_vcpu_t &vcpu = this_vcpu->vcpu;
     hv_vcpu_exit_t *&exit_info = this_vcpu->exit_info;
-    const bool first_vcpu = this_vcpu == &vm->vcpu_records[0];
-    const auto vcpu_index = static_cast<unsigned>(this_vcpu - vm->vcpu_records);
-    vcpu_signals &signal = vm->signals[vcpu_index];
-    const bool several = vm->vcpu_count > 1;
+    const bool first_vcpu = this_vcpu == &vcpu_records[0];
+    const auto vcpu_index = static_cast<unsigned>(this_vcpu - vcpu_records);
+    vcpu_signals &signal = signals[vcpu_index];
+    const bool several = vcpu_count > 1;
 
     std::optional<pc_profile::frame_scope> profile_frame;
-    if (first_vcpu) profile_frame.emplace(vcpu, vm->payload_returns);
+    if (first_vcpu) profile_frame.emplace(vcpu, payload_returns);
     static const uint64_t stress_us = [] {
         const char *v = test_env("EL1_EXIT_STRESS");
         return v ? strtoull(v, nullptr, 10) : 0ull;
@@ -1898,7 +1892,7 @@ int enter(int (*fn)(void *), void *arg) {
     EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, (uint64_t)&el1_guest_entry));
     if (!mapping_audit::before_run()) return -1;
     // The service timer's expiry must reach the handler; HVF leaves it masked after each exit.
-    if (vm->service_timer_handler) EL1_CHECK(hv_vcpu_set_vtimer_mask(vcpu, false));
+    if (service_timer_handler) EL1_CHECK(hv_vcpu_set_vtimer_mask(vcpu, false));
     // From here a failure leaves the guest mid-run, with whatever it held.
     struct abandon_on_failure {
         bool returned{};
@@ -1911,33 +1905,34 @@ int enter(int (*fn)(void *), void *arg) {
         const char *v = getenv("EL1_TEST_ABANDON_MS");
         return v ? strtoull(v, nullptr, 10) : 0ull;
     }();
-    if (test_abandon_ms && vcpu_index == 1 && !vm->test_abandon_due.load(std::memory_order_relaxed)) {
+    static std::atomic<uint64_t> test_abandon_due{0};
+    if (test_abandon_ms && vcpu_index == 1 && !test_abandon_due.load(std::memory_order_relaxed)) {
         mach_timebase_info_data_t tb{};
         mach_timebase_info(&tb);
-        vm->test_abandon_due.store(mach_absolute_time() + test_abandon_ms * 1000000ull * tb.denom / tb.numer, std::memory_order_relaxed);
+        test_abandon_due.store(mach_absolute_time() + test_abandon_ms * 1000000ull * tb.denom / tb.numer, std::memory_order_relaxed);
     }
     uint64_t exit_at = 0, exit_x16 = 0, exit_x0 = 0, exit_x1 = 0;
     bool exit_slept = false;
-    const uint64_t test_abandon_at = vcpu_index == 1 ? vm->test_abandon_due.load(std::memory_order_relaxed) : 0;
+    const uint64_t test_abandon_at = vcpu_index == 1 ? test_abandon_due.load(std::memory_order_relaxed) : 0;
     for (;;) {
         // Another vCPU was left mid-run (note_abandoned): this one leaves too, the guest with it.
-        if (process.guest_abandoned.load(std::memory_order_acquire)) return -1;
+        if (guest_abandoned.load(std::memory_order_acquire)) return -1;
         if (test_abandon_at && mach_absolute_time() >= test_abandon_at) {
             note_abandoned("a test's (EL1_TEST_ABANDON_MS): vCPU 1 left as if it had faulted");
             return -1;
         }
         if (first_vcpu) pc_profile::session.before_run(vcpu);
-        if (!this_vcpu->watch_stepping && this_vcpu->watch_applied != vm->watch_generation.load(std::memory_order_acquire))
+        if (!this_vcpu->watch_stepping && this_vcpu->watch_applied != watch_generation.load(std::memory_order_acquire))
             EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
         if (several && signal.kicked.load(std::memory_order_relaxed)) take_kick(vcpu, vcpu_index);
         signal.in_guest.store(true, std::memory_order_seq_cst);
         if (signal.flush.load(std::memory_order_seq_cst)) take_flush(vcpu, vcpu_index);
-        vcpu_sampler &sampler = vm->vcpu_samplers[vcpu_index];
-        const bool sampling_now = vm->vcpu_sampling_on.load(std::memory_order_relaxed);
+        vcpu_sampler &sampler = vcpu_samplers[vcpu_index];
+        const bool sampling_now = vcpu_sampling_on.load(std::memory_order_relaxed);
         if (sampling_now) sampler.in_vm.store(true, std::memory_order_release);
         if (late_log_ticks) {
             const uint64_t now = mach_absolute_time();
-            vm->run_started[vcpu_index].store(now, std::memory_order_relaxed);
+            run_started[vcpu_index].store(now, std::memory_order_relaxed);
             if (exit_at && now - exit_at > late_log_ticks && !exit_slept)
             {
                 // What it asked for: a system call (hvc 4) by its number, a host service (hvc 6) by the function it names.
@@ -2002,13 +1997,13 @@ int enter(int (*fn)(void *), void *arg) {
             }
         }
         if (profile_interrupt) continue;
-        if (exit_info->reason == HV_EXIT_REASON_VTIMER_ACTIVATED && vm->service_timer_handler) {
-            ++vm->timer_exits;
+        if (exit_info->reason == HV_EXIT_REASON_VTIMER_ACTIVATED && service_timer_handler) {
+            ++timer_exits;
             uint64_t exit_pc{}, offset{};
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &exit_pc));
             EL1_CHECK(hv_vcpu_get_vtimer_offset(vcpu, &offset));
             const timer_registers registers{&vcpu};
-            const uint64_t next = (*vm->service_timer_handler)(vm->service_timer_opaque, exit_pc,
+            const uint64_t next = service_timer_handler(service_timer_opaque, exit_pc,
                                                         mach_absolute_time() - offset, registers);
             if (next) {
                 EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, next));
@@ -2020,7 +2015,7 @@ int enter(int (*fn)(void *), void *arg) {
             continue;
         }
         if (exit_info->reason == HV_EXIT_REASON_CANCELED) {
-            vm->forced_exits++;
+            forced_exits++;
             continue;
         }
         const uint64_t syn = exit_info->exception.syndrome;
@@ -2028,11 +2023,11 @@ int enter(int (*fn)(void *), void *arg) {
         // A watchpoint (from EL1, taken to EL2: EC 0x34), before the access: the handler, then a step
         // past it with the watchpoints off; the step's exit (EC 0x32) arms them again.
         if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x34) {
-            ++vm->watch_hits;
+            ++watch_hits;
             uint64_t pc{}, mdscr{}, cpsr{};
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc));
-            if (vm->watch_callback)
-                (*vm->watch_callback)(vm->watch_opaque, vcpu_index, pc, exit_info->exception.virtual_address, (syn & (1u << 6)) != 0);
+            if (watch_callback)
+                watch_callback(watch_opaque, vcpu_index, pc, exit_info->exception.virtual_address, (syn & (1u << 6)) != 0);
             EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, false) ? HV_SUCCESS : HV_ERROR);
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, &mdscr));
             EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr | MDSCR_SS));
@@ -2049,25 +2044,25 @@ int enter(int (*fn)(void *), void *arg) {
             EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
             continue;
         }
-        if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x01 && (vm->service_timer_handler || several)) {
+        if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x01 && (service_timer_handler || several)) {
             // WFI/WFE: guest virtual counter + offset = host absolute time.
             uint64_t ctl{}, compare{}, offset{};
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, &ctl));
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, &compare));
             EL1_CHECK(hv_vcpu_get_vtimer_offset(vcpu, &offset));
             if (several) {
-                vm->vcpu_samplers[vcpu_index].outside.store(1, std::memory_order_relaxed);
+                vcpu_samplers[vcpu_index].outside.store(1, std::memory_order_relaxed);
                 const uint64_t until = (ctl & 1) && !(ctl & 2) ? compare + offset : 0;
                 sleep_until_wake(signal, until);
                 exit_slept = true;
                 if (late_log_ticks && until)
                     if (const uint64_t now = mach_absolute_time(); now > until && now - until > late_log_ticks)
                         fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: its sleep ended %.2f ms late (asked %.2f ms before its end)\n", vcpu_index, late_ms(now), late_ms(now - until), until > exit_at ? late_ms(until - exit_at) : -late_ms(exit_at - until));
-                vm->vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
+                vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
             } else if ((ctl & 1) && !(ctl & 2)) {
                 const uint64_t target = compare + offset;
                 if (target > mach_absolute_time()) {
-                    ++vm->timer_sleeps;
+                    ++timer_sleeps;
                     precise_wait_until(target);
                 }
             }
@@ -2087,7 +2082,7 @@ int enter(int (*fn)(void *), void *arg) {
                                                  (ec == 0x20 ? HV_MEMORY_EXEC : 0);
                 const uint64_t granule = getpagesize();
                 if (mapping_audit::bound(fva & ~(granule - 1), granule, needed)) {
-                    vm->demand_races++;
+                    demand_races++;
                     if (exit_info->exception.physical_address < physical_memory::chunk) signal.flush.store(true);
                     static thread_local uint64_t again_at{}, again{};
                     again = again_at == fva ? again + 1 : 0;
@@ -2095,7 +2090,7 @@ int enter(int (*fn)(void *), void *arg) {
                     if (again < 100000) continue;
                     uint64_t at{}, entry{}, stuck_pc{};
                     hv_vcpu_get_reg(vcpu, HV_REG_PC, &stuck_pc);
-                    const bool known = vm->resident_tables.translate(fva, at, entry);
+                    const bool known = resident_tables.translate(fva, at, entry);
                     std::fprintf(stderr, "[el1] the VM has %#llx and faults at it again and again: pc=%#llx ESR=%#llx, the "
                                  "fault's place %#llx, its own %#llx, the tables' %#llx (%d, entry %#llx)\n",
                                  static_cast<unsigned long long>(fva), static_cast<unsigned long long>(stuck_pc),
@@ -2133,14 +2128,14 @@ int enter(int (*fn)(void *), void *arg) {
                 (!write || (info.protection & VM_PROT_WRITE)) &&
                 (!execute || (info.protection & VM_PROT_EXECUTE) || code_memory::contains(page, page_bytes)) &&
                 (identity_memory::contains(page, page_bytes) ||
-                 (identity_memory::adopt(page) && (vm->adopted_pages++, true))) &&
-                map_process_region(page, page_bytes, info.protection, &vm->identity_copied_bytes)) {
-                vm->demand_maps++;
+                 (identity_memory::adopt(page) && (adopted_pages++, true))) &&
+                map_process_region(page, page_bytes, info.protection, &identity_copied_bytes)) {
+                demand_maps++;
                 if (!(info.protection & VM_PROT_WRITE)) {
-                    for (const auto &span : vm->deferred_identity_spans) {
+                    for (const auto &span : deferred_identity_spans) {
                         if (page >= span.address && page - span.address < span.bytes &&
                             page_bytes <= span.bytes - (page - span.address)) {
-                            vm->deferred_identity_fills++;
+                            deferred_identity_fills++;
                             break;
                         }
                     }
@@ -2197,7 +2192,7 @@ int enter(int (*fn)(void *), void *arg) {
                 fp = nfp;
             }
             {
-                char reason[sizeof process.abandon_reason];
+                char reason[sizeof abandon_reason];
                 std::snprintf(reason, sizeof reason, "a %s at %#llx, host memory the VM does not have, in %s (%s)",
                               execute ? "jump" : write ? "write" : "read", static_cast<unsigned long long>(fva),
                               di.dli_sname ? di.dli_sname : "?",
@@ -2223,21 +2218,23 @@ int enter(int (*fn)(void *), void *arg) {
                 op0 == 3 && crn == 15 &&
                 ((op1 == 6 && crm == 1 && op2 == 5) ||
                  (op1 == 4 && crm == 2 && op2 == 7));
+            static std::map<uint32_t, uint64_t> sysreg_shadow;
             if (!read && jit_permission) {
                 uint64_t val = 0;
                 if (rt != 31)
                     EL1_CHECK(hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + rt), &val));
-                vm->sysreg_shadow[key] = val;
+                sysreg_shadow[key] = val;
             } else if (read) {
                 uint64_t val = 0;
                 if (op0 == 3 && op1 == 4 && crn == 15 && crm == 10 && op2 == 6)
                     asm volatile("mrs %0, cntvct_el0" : "=r"(val)); // Apple time alias
                 else if (jit_permission) {
-                    const auto it = vm->sysreg_shadow.find(key);
-                    if (it != vm->sysreg_shadow.end()) val = it->second;
+                    const auto it = sysreg_shadow.find(key);
+                    if (it != sysreg_shadow.end()) val = it->second;
                 }
                 else {
-                    if (vm->sysreg_reads[key]++ == 0) {
+                    static std::map<uint32_t, uint64_t> seen;
+                    if (seen[key]++ == 0) {
                         uint64_t spc = 0, slr = 0;
                         hv_vcpu_get_reg(vcpu, HV_REG_PC, &spc);
                         hv_vcpu_get_reg(vcpu, HV_REG_LR, &slr);
@@ -2265,7 +2262,7 @@ int enter(int (*fn)(void *), void *arg) {
             uint64_t pc;
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc));
             EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, pc + 4));
-            vm->sysreg_traps++;
+            sysreg_traps++;
             static const bool trace_sysreg = [] {
                 const char *v = getenv("EL1_TRACE_SYSREG");
                 return v && strtoull(v, nullptr, 10) != 0;
@@ -2273,7 +2270,7 @@ int enter(int (*fn)(void *), void *arg) {
             if (trace_sysreg) {
                 uint64_t tlr;
                 EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_LR, &tlr));
-                vm->sysreg_sites[tlr]++;
+                sysreg_sites[tlr]++;
             }
             commpage_refresh();
             continue;
@@ -2289,10 +2286,10 @@ int enter(int (*fn)(void *), void *arg) {
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X0, &operation));
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X1, &request));
             int result = -1;
-            if (operation < vm->host_services.size()) {
-                const auto &handler = vm->host_services[operation];
+            if (operation < host_services.size()) {
+                const auto &handler = host_services[operation];
                 if (handler.invoke && mapping_audit::shared_process_range(request, handler.request_bytes, true)) {
-                    ++vm->host_service_calls;
+                    ++host_service_calls;
                     uint64_t host_fpcr, host_fpsr;
                     asm volatile("mrs %0, fpcr\n mrs %1, fpsr" : "=r"(host_fpcr), "=r"(host_fpsr));
                     result = handler.invoke(handler.opaque, reinterpret_cast<void *>(request));
@@ -2306,7 +2303,7 @@ int enter(int (*fn)(void *), void *arg) {
         if (imm == 1) {
             uint64_t r;
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X0, &r));
-            ++vm->payload_returns;
+            ++payload_returns;
             fp.fpcr = g_fpcr;
             fp.fpsr = g_fpsr;
             running.returned = true;
@@ -2327,21 +2324,23 @@ int enter(int (*fn)(void *), void *arg) {
             }();
             {
                 const runtime_guard held;
-                vm->svc_census[static_cast<int64_t>(f.x16)]++;
-                if (census_ticks && !(++vm->census_calls & 1023)) {
+                svc_census[static_cast<int64_t>(f.x16)]++;
+                static uint64_t calls, census_at;
+                static std::map<int64_t, uint64_t> census_last;
+                if (census_ticks && !(++calls & 1023)) {
                     const uint64_t now = mach_absolute_time();
-                    if (!vm->census_at) vm->census_at = now;
-                    if (now - vm->census_at >= census_ticks) {
+                    if (!census_at) census_at = now;
+                    if (now - census_at >= census_ticks) {
                         std::fprintf(stderr, "[el1] svc census (%.1f s):",
-                                     static_cast<double>(now - vm->census_at) / census_ticks *
+                                     static_cast<double>(now - census_at) / census_ticks *
                                          strtod(getenv("EL1_SVC_CENSUS"), nullptr));
-                        for (auto &[nr, count] : vm->svc_census)
-                            if (count != vm->census_last[nr])
+                        for (auto &[nr, count] : svc_census)
+                            if (count != census_last[nr])
                                 std::fprintf(stderr, " %lld:%llu", static_cast<long long>(nr),
-                                             static_cast<unsigned long long>(count - vm->census_last[nr]));
+                                             static_cast<unsigned long long>(count - census_last[nr]));
                         std::fputc('\n', stderr);
-                        vm->census_last = vm->svc_census;
-                        vm->census_at = now;
+                        census_last = svc_census;
+                        census_at = now;
                     }
                 }
             }
@@ -2357,7 +2356,8 @@ int enter(int (*fn)(void *), void *arg) {
                 return true;
             }();
             (void)trace_parsed;
-            if (static_cast<int64_t>(f.x16) == trace_svc && vm->trace_seen++ % trace_every == 0) {
+            static std::atomic<uint64_t> trace_seen{};
+            if (static_cast<int64_t>(f.x16) == trace_svc && trace_seen++ % trace_every == 0) {
                 uint64_t bfp = 0, blr = 0;
                 hv_vcpu_get_reg(vcpu, HV_REG_FP, &bfp);
                 hv_vcpu_get_reg(vcpu, HV_REG_LR, &blr);
@@ -2380,9 +2380,9 @@ int enter(int (*fn)(void *), void *arg) {
                     bfp = nfp;
                 }
             }
-            vm->vcpu_samplers[vcpu_index].outside.store(2 | (static_cast<int64_t>(f.x16) << 8), std::memory_order_relaxed);
+            vcpu_samplers[vcpu_index].outside.store(2 | (static_cast<int64_t>(f.x16) << 8), std::memory_order_relaxed);
             el1_do_svc(&f);
-            vm->vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
+            vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
             // The guest's own unmaps, and mappings made over memory: what left the process leaves the VM.
             if (static_cast<int64_t>(f.x16) == SYS_munmap && !f.carry)
                 forget_memory(reinterpret_cast<void *>(f.x[0]), f.x[1]);
@@ -2407,7 +2407,7 @@ int enter(int (*fn)(void *), void *arg) {
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &aelr));
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, &afar));
             const bool write = (aesr & (1u << 6)) != 0;
-            if (!vm->linear_backend.fault || !vm->tables_ready || afar >= (1ull << 32)) {
+            if (!linear_backend.fault || !tables_ready || afar >= (1ull << 32)) {
                 fprintf(stderr,
                         "[el1] unowned data-abort HVC: ESR=%#llx ELR=%#llx FAR=%#llx\n",
                         static_cast<unsigned long long>(aesr), static_cast<unsigned long long>(aelr),
@@ -2432,7 +2432,7 @@ int enter(int (*fn)(void *), void *arg) {
             }
             const uint32_t linear = static_cast<uint32_t>(afar);
             const linear_fault_result fill =
-                vm->linear_backend.fault(vm->linear_backend.opaque, linear, write, context);
+                linear_backend.fault(linear_backend.opaque, linear, write, context);
             if (fill.action == linear_fault_action::map_read) {
                 if (write || !fill.host_page || (fill.physical_page & 0xFFFu) ||
                     (reinterpret_cast<uintptr_t>(fill.host_page) & 0xFFFu)) {
@@ -2449,8 +2449,8 @@ int enter(int (*fn)(void *), void *arg) {
                     fill.physical_page & ~static_cast<uint32_t>(host_granule - 1);
                 auto *const host_page = static_cast<uint8_t *>(fill.host_page) -
                                         (fill.physical_page - host_phys);
-                const uint64_t host_ipa = vm->linear_backing_ipa + host_phys;
-                const uint64_t ipa = vm->linear_backing_ipa + fill.physical_page;
+                const uint64_t host_ipa = linear_backing_ipa + host_phys;
+                const uint64_t ipa = linear_backing_ipa + fill.physical_page;
                 if (host_granule < 4096 || (host_granule & (host_granule - 1)) ||
                     (reinterpret_cast<uintptr_t>(host_page) & (host_granule - 1)) ||
                     (host_ipa & (host_granule - 1))) {
@@ -2461,7 +2461,7 @@ int enter(int (*fn)(void *), void *arg) {
                             static_cast<unsigned long long>(host_granule));
                     return -1;
                 }
-                auto [it, inserted] = vm->linear_stage2_pages.emplace(host_phys, host_page);
+                auto [it, inserted] = linear_stage2_pages.emplace(host_phys, host_page);
                 if (inserted) {
                     EL1_CHECK(mapping_audit::map(host_page, mapping_audit::no_address, host_ipa, host_granule,
                                         HV_MEMORY_READ | HV_MEMORY_WRITE, "legacy-read-backing"));
@@ -2472,26 +2472,26 @@ int enter(int (*fn)(void *), void *arg) {
                             host_phys, it->second, host_page);
                     return -1;
                 }
-                if (!vm->resident_tables.map(linear & ~4095u, ipa, 4096, false, false)) return -1;
+                if (!resident_tables.map(linear & ~4095u, ipa, 4096, false, false)) return -1;
                 std::atomic_thread_fence(std::memory_order_release);
-                if (vm->linear_backend.resume) vm->linear_backend.resume(vm->linear_backend.opaque);
-                vm->linear_fills++;
+                if (linear_backend.resume) linear_backend.resume(linear_backend.opaque);
+                linear_fills++;
                 continue;
             }
             if (fill.action == linear_fault_action::reflect &&
-                vm->linear_backend.reflect_entry) {
+                linear_backend.reflect_entry) {
                 uint64_t interrupted_pstate = 0;
                 EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1,
                                               &interrupted_pstate));
                 EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, interrupted_pstate));
                 EL1_CHECK(hv_vcpu_set_reg(
                     vcpu, HV_REG_PC,
-                    reinterpret_cast<uint64_t>(vm->linear_backend.reflect_entry)));
+                    reinterpret_cast<uint64_t>(linear_backend.reflect_entry)));
                 EL1_CHECK(hv_vcpu_set_reg(
-                    vcpu, HV_REG_X0, reinterpret_cast<uint64_t>(vm->linear_backend.opaque)));
+                    vcpu, HV_REG_X0, reinterpret_cast<uint64_t>(linear_backend.opaque)));
                 EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X1, linear));
                 EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X2, fill.fault_error));
-                vm->linear_reflects++;
+                linear_reflects++;
                 continue;
             }
             fprintf(stderr,
@@ -2514,7 +2514,7 @@ int enter(int (*fn)(void *), void *arg) {
                 ei.dli_fname && strrchr(ei.dli_fname, '/')
                     ? strrchr(ei.dli_fname, '/') + 1 : "?");
         // What the frontend can tell its user: a fault no handler claimed, where, and in what.
-        char reason[sizeof process.abandon_reason];
+        char reason[sizeof abandon_reason];
         std::snprintf(reason, sizeof reason, "an exception no handler claims (ESR_EL1 %#llx) at %#llx, in %s+%#llx (%s)",
                       static_cast<unsigned long long>(esr), static_cast<unsigned long long>(far),
                       ei.dli_sname ? ei.dli_sname : "?",
