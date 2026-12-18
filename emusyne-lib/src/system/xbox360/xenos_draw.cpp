@@ -1536,9 +1536,19 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // A multisampled depth target: one sample of each pixel (select 0-3, below its count), read
         // by the renderer's compute pass (xenos_depth_sample.comp); Mirror's Edge, Mass Effect 2 and Halo
         // 3 resolve sample 0. The guest's sample numbering taken as the host's.
+        // Depth is not averaged (Xenia's notes): a select that averages takes the first sample of its set, 4 (samples 0
+        // and 1) and 6 (all) sample 0, 5 (2 and 3) sample 2 on a 4x target; Crackdown resolves its 4x depth with 6. The
+        // command's own select put to that sample, as the renderer reads it.
         if (depth_source && msaa) {
-            if (select >= (msaa == 1 ? 2u : 4u)) return fail(why, why_size, "resolving a multisampled depth target's samples averaged", control);
-            report_unmodelled("xenos draw", "a multisampled depth target's resolve: one sample, the host's of that number", select);
+            u32 sample = select;
+            if (select == 4 || select == 6 || (select == 5 && msaa == 1)) sample = 0;
+            else if (select == 5) sample = 2;
+            if (sample >= (msaa == 1 ? 2u : 4u)) return fail(why, why_size, "a multisampled depth target's resolve of a sample past its count", control);
+            if (sample != select) {
+                report_unmodelled("xenos draw", "a multisampled depth target's resolve averaging samples: the set's first sample, depth not averaged (Xenia's notes), by select", select);
+                out.reg_of(CTX::RB_COPY_CONTROL) = (control & ~0x70u) | sample << 4;
+            }
+            report_unmodelled("xenos draw", "a multisampled depth target's resolve: one sample, the host's of that number", sample);
         }
         // One sample of a multisampled colour target (select 0-3, below its count; Just Cause's 2x
         // targets resolve sample 0): read by the renderer's compute pass (xenos_colour_sample.comp),
