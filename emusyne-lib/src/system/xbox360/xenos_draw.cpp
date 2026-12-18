@@ -799,6 +799,21 @@ void rectangle_cover(const std::vector<float> &xs, const std::vector<float> &ys,
 long extent_draw = 0;
 // XBOX360_TARGET_DUMP's draws counted from here (dump_draws_from: a dump's first draw, as its replay counts them).
 long target_dump_base = 0;
+// A constant a texture fetch that runs reads, a texture's in all but its type (UCODE::fetched_as_texture's type 0), typed
+// as one in the command: capture, its debugging aids and the renderer take it as the texture it is.
+void type_texture_constants(u32 *fetch, const std::shared_ptr<const shader> &s, const u32 *file) {
+    if (!s || !s->parsed) return;
+    const u64 met = UCODE::guards_met(s->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+    for (const auto &st : s->program.steps) {
+        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met)) continue;
+        u32 *const c = fetch + 6 * st.tfetch.slot;
+        if ((c[0] & 3) != 0 || !UCODE::fetched_as_texture(c)) continue;
+        c[0] |= 2;
+        report_unmodelled("xenos draw", "a texture fetch's constant of type 0, a texture's in all else: taken as a texture (Mass "
+                                        "Effect 3's films, in colour on the console; the chip's own rule has no source)", 0);
+    }
+}
+
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &st : s.program.steps) {
@@ -1869,6 +1884,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         }
     }
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    type_texture_constants(out.fetch.data(), vs, file);
+    type_texture_constants(out.fetch.data(), ps, file);
     // XBOX360_DEBUG_ONE_TEXTURE=address[,address...] (a debugging aid): a texture whose base is one
     // of these (dword 1 bits 12-31) reads 1 in every component (its swizzle's selectors all 5).
     static const std::vector<u32> one_textures = [] {

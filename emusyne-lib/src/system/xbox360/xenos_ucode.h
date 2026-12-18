@@ -185,6 +185,15 @@ constexpr void apply_fetch_filters(u32 *c, u16 filters) {
     if (vol_mag != 3) c[4] = (c[4] & ~1u) | (vol_mag & 1);
     if (vol_min != 3) c[4] = (c[4] & ~2u) | ((vol_min & 1) << 1);
 }
+// Whether a texture fetch takes a fetch constant (its six dwords) as a texture's. Type 2 is a texture's. Type 0 is taken
+// too where the rest is a texture's (dword 0's other fields and the base address set): Mass Effect 3's films fetch their
+// second colour plane through one (06004800 1592a002: the first plane's constant, 06004802 15972002, but for its address
+// and type) and play in colour on the console. An empty slot (zeros) is not, nor a vertex buffer's (3): BioShock
+// Infinite's first draws after its logos fetch from one.
+constexpr bool fetched_as_texture(const u32 *c) {
+    const u32 type = c[0] & 3;
+    return type == 2 || (type == 0 && (c[0] >> 2) && (c[1] >> 12));
+}
 
 constexpr u32 BOOL_BASE = 0x4900, BOOL_COUNT = 8;
 // The loop constants (SHADER_CONSTANT_LOOP_00-31): count in bits 0-7, aL's start in 8-15, its step
