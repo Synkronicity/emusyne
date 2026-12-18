@@ -1955,7 +1955,12 @@ void core::run_free(u64 budget) {
             const char *slice = test_env("XBOX360_CORE_SLICE_US");
             core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : 100) / 1'000'000;
             core_timer_at = core_slice_end = {};
-            core_runnable = {};
+            // Every thread taken as runnable until its first turn: a core's first turn ended only at its slice. Taken
+            // as idle, that turn had no end but a kick or its timer, and where free running began inside a rendezvous
+            // (the kernel's time-base barrier between POST 66 and 69, each thread spinning on its byte of a word the
+            // others set theirs in), a core's first thread spun for its partner, which could not run, until its
+            // decrementer, up to 43 s: no picture by 15 s (a build whose timing had moved hung 1 boot in 3 so).
+            core_runnable.fill(true);
             park_until = park_began = {};
         }
         for (u32 t = 0; t < THREADS; ++t) free_cycles_from[t] = threads[t].cycles;
