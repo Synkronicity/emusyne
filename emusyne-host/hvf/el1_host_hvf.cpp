@@ -940,6 +940,33 @@ static bool host_range_file_backed(uint64_t addr, uint64_t size) {
     return false;
 }
 
+// Any of the range TPRO: memory the OS writes only while its thread allows it, read-only to any other code. The VM
+// may not map it (the mapping audit refuses it), and could write it there unchecked.
+static bool host_range_tpro(uint64_t addr, uint64_t size) {
+    const uint64_t end = addr + size;
+    if (!size || end <= addr) return false;
+    while (addr < end) {
+        mach_vm_address_t a;
+        mach_vm_size_t s = 0;
+        uint32_t depth = 0;
+        vm_region_submap_short_info_data_64_t info{};
+        for (;;) {
+            a = addr;
+            mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+            if (mach_vm_region_recurse(mach_task_self(), &a, &s, &depth,
+                                       reinterpret_cast<vm_region_recurse_info_t>(&info), &count) != KERN_SUCCESS)
+                return false;
+            if (info.is_submap) { ++depth; continue; }
+            break;
+        }
+        // A hole is the mapping's own failure to report, not a copy's.
+        if (a > addr || !s || a + s <= addr) return false;
+        if (info.flags & VM_REGION_FLAG_TPRO_ENABLED) return true;
+        addr = std::min<uint64_t>(end, a + s);
+    }
+    return false;
+}
+
 // Host memory into the VM for the process address `address`: the memory there, or a copy of it. Each stretch at
 // consecutive places is one mapping. A vCPU that still has the memory nowhere faults there and invalidates for itself
 // (enter): none is made to exit for it here, where this thread's guest code may be inside hv_vcpus_exit, with its lock.
@@ -985,15 +1012,21 @@ static bool map_process_region(uint64_t addr, uint64_t size, int prot, uint64_t 
         return map_process_region(addr, next - addr, prot, copied, deferred) &&
                map_process_region(next, end - next, prot, copied, deferred);
     // File-backed executable pages must never reach hv_vm_map: SPTM panics with
-    // VIOLATION_ILLEGAL_MAPPING_TYPE instead of returning an error.
-    if ((prot & VM_PROT_EXECUTE) && host_range_file_backed(addr, size)) {
+    // VIOLATION_ILLEGAL_MAPPING_TYPE instead of returning an error. macOS's own read-only pages come as copies too,
+    // made at the VM's first touch: a copy is ordinary memory, whatever type a macOS gives the page (macOS 27.3 made a
+    // shared-cache region TPRO, which the VM may not map, issue 123), and so does TPRO memory anywhere. Other writable
+    // memory stays live: the host shares it.
+    const bool executable_file = (prot & VM_PROT_EXECUTE) && host_range_file_backed(addr, size), tpro = host_range_tpro(addr, size);
+    if (executable_file || tpro || (!(prot & VM_PROT_WRITE) && identity_memory::in_shared_cache(addr, size))) {
         if (deferred) return defer(addr, size, *deferred);
         void *copy = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (copy == MAP_FAILED) return false;
         memcpy(copy, reinterpret_cast<const void *>(addr), size);
-        hv_memory_flags_t efl = HV_MEMORY_READ | HV_MEMORY_EXEC;
-        if (prot & VM_PROT_WRITE) efl |= HV_MEMORY_WRITE;
-        const hv_return_t erc = map_for_process(copy, addr, size, efl, "process-exec-copy");
+        hv_memory_flags_t efl = HV_MEMORY_READ;
+        if (prot & VM_PROT_EXECUTE) efl |= HV_MEMORY_EXEC;
+        // TPRO memory may report itself writable; its copy is read-only (a write there is refused at the fault).
+        if ((prot & VM_PROT_WRITE) && !tpro) efl |= HV_MEMORY_WRITE;
+        const hv_return_t erc = map_for_process(copy, addr, size, efl, executable_file ? "process-exec-copy" : "process-system-copy");
         if (erc != HV_SUCCESS) munmap(copy, size);
         else {
             identity_copies.push_back({copy, size});
@@ -1614,7 +1647,7 @@ int enter(int (*fn)(void *), void *arg) {
             const bool write = ec == 0x24 && (syn & (1u << 6));
             const bool execute = ec == 0x20;
             if (leaf && (info.protection & VM_PROT_READ) &&
-                (!write || (info.protection & VM_PROT_WRITE)) &&
+                (!write || ((info.protection & VM_PROT_WRITE) && !host_range_tpro(page, getpagesize()))) &&
                 (!execute || (info.protection & VM_PROT_EXECUTE) || code_memory::contains(page, page_bytes)) &&
                 (identity_memory::contains(page, page_bytes) ||
                  (identity_memory::adopt(page) && (adopted_pages++, true))) &&
