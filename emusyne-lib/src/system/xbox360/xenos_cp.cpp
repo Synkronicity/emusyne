@@ -593,9 +593,9 @@ bool core::prompt_interrupts() const {
 bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool now) {
     u32 at = 0;
     if (!physical(address, at, why, why_size)) return false;
-    if (keep_resolves)
+    if (keep_resolves && any_page_kept(at, u64{at} + 4))
         for (const auto &p : pending)
-            if (p.kept && at < p.end && at + 4 > p.begin && any_page_kept(at, u64{at} + 4)) {
+            if (p.kept && at < p.end && at + 4 > p.begin) {
                 if (!release_kept(at & ~0xfffu, (at & ~0xfffu) + 0x1000, why, why_size, 4)) return false;
                 break;
             }
@@ -669,6 +669,12 @@ bool core::write_register(u32 index, u32 value, char *why, size_t why_size) {
     if (index >= REG::REGISTER_COUNT) {
         std::snprintf(why, why_size, "Xenos CP: a packet writes register %04x (%08x), past the register file", index, value);
         return false;
+    }
+    // The context and the constants (most of a ring's writes): kept, once each has been reported (below).
+    static const bool watched = test_env("XBOX360_REG_WATCH") != nullptr;
+    if (index >= render_command::CONTEXT_BASE && !watched && written_reported[index]) {
+        file[index] = value;
+        return true;
     }
     // XBOX360_REG_WATCH=first,last[,from frame] (hex register indices): each write into that range, with
     // the frame and the packet writing it (its opcode; 0x100 a type-0 register write), the first 4,000.
@@ -1012,9 +1018,51 @@ bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
         std::snprintf(why, why_size, "Xenos CP: a packet runs past the %s's end", s.ring ? "ring's write pointer" : "indirect buffer");
         return false;
     }
-    if (!ram_read(s.base + 4 * s.at, word, why, why_size)) return false;
+    if (const u32 at = s.base + 4 * s.at; !(at & 3) && port.ram && u64{at} + 4 <= port.ram_size) std::memcpy(&word, port.ram + at, 4);
+    else if (!ram_read(at, word, why, why_size)) return false;
     word = gpu_swap(word, s.swap); // ram_read left it as stored; the stream's swap applies
     s.at = s.ring ? (s.at + 1) % s.size : s.at + 1;
+    return true;
+}
+
+// The next `count` words of a stream as they lie in RAM, where they do in one piece; nullptr where not.
+const u8 *core::in_place(const stream &s, u32 count) const {
+    const u32 at = s.base + 4 * s.at;
+    if ((s.ring && s.at + count > s.size) || left(s) < count || (at & 3) || !port.ram || u64{at} + 4ull * count > port.ram_size) return nullptr;
+    return port.ram + at;
+}
+
+// Registers from `index` on written with the next `count` words (constants, hundreds at a time).
+bool core::write_registers(stream &s, u32 index, u32 count, char *why, size_t why_size) {
+    static const bool watched = test_env("XBOX360_REG_WATCH") != nullptr;
+    const u8 *from = index >= render_command::CONTEXT_BASE && u64{index} + count <= REG::REGISTER_COUNT && !watched ? in_place(s, count) : nullptr;
+    if (from)
+        for (u32 n = 0; n < count && from; ++n)
+            if (!written_reported[index + n]) from = nullptr;
+    if (!from) {
+        for (u32 n = 0; n < count; ++n) {
+            u32 v = 0;
+            if (!read(s, v, why, why_size) || !write_register(index + n, v, why, why_size)) return false;
+        }
+        return true;
+    }
+    u32 *const to = file.data() + index;
+    const auto take = [&]<u32 SWAP>() {
+        for (u32 n = 0; n < count; ++n) {
+            u32 v;
+            std::memcpy(&v, from + 4 * n, 4);
+            to[n] = gpu_swap(v, SWAP);
+        }
+    };
+    if ((s.swap & 3) == 2) take.template operator()<2>();
+    else if ((s.swap & 3) == 1) take.template operator()<1>();
+    else if ((s.swap & 3) == 3) take.template operator()<3>();
+    else take.template operator()<0>();
+    // As write_register: a constant written here is no longer one still coming from memory.
+    if (constants_coming)
+        for (u32 n = 0; n < count; ++n)
+            if (index + n - 0x4000u < 0x800u) constant_written(index + n - 0x4000u);
+    s.at = s.ring ? (s.at + count) % s.size : s.at + count;
     return true;
 }
 
@@ -1129,9 +1177,10 @@ bool core::packet(stream &s, bool &held, char *why, size_t why_size) {
                 std::snprintf(why, why_size, "Xenos CP: a type-0 packet (%08x) of %u words with %u left", header, count, left(s));
                 return false;
             }
+            if (!one) return write_registers(s, base, count, why, why_size);
             for (u32 n = 0; n < count; ++n) {
                 u32 v = 0;
-                if (!read(s, v, why, why_size) || !write_register(one ? base : base + n, v, why, why_size)) return false;
+                if (!read(s, v, why, why_size) || !write_register(base, v, why, why_size)) return false;
             }
             return true;
         }
@@ -1530,13 +1579,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 return false;
             }
             u32 index = base + (first & 0x7ff);
-            if (opcode == SET_CONSTANT) {
-                for (u32 n = 1; n < count; ++n, ++index) {
-                    u32 v = 0;
-                    if (!word(v) || !write_register(index, v, why, why_size)) return false;
-                }
-                return true;
-            }
+            if (opcode == SET_CONSTANT) return write_registers(s, index, count - 1, why, why_size);
             if (base == 0x4000 && load_coming(address, index - base, dwords & 0xfff)) return skip_rest();
             if (!land_pending(address, 4 * (dwords & 0xfff), "constants loaded from memory", why, why_size)) return false;
             for (u32 n = 0; n < (dwords & 0xfff); ++n, ++index) {
@@ -1549,12 +1592,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         case SET_SHADER_CONSTANTS: {
             u32 first = 0;
             if (!word(first)) return false;
-            u32 index = first & 0xffff;
-            for (u32 n = 1; n < count; ++n, ++index) {
-                u32 v = 0;
-                if (!word(v) || !write_register(index, v, why, why_size)) return false;
-            }
-            return true;
+            return write_registers(s, first & 0xffff, count - 1, why, why_size);
         }
         case IM_LOAD:
         case IM_LOAD_IMMEDIATE: {
@@ -1572,8 +1610,33 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                 std::snprintf(why, why_size, "Xenos CP: IM_LOAD_IMMEDIATE of %u words in a packet of %u", start_size & 0xffff, count);
                 return false;
             }
-            std::vector<u32> words(start_size & 0xffff);
-            if (opcode == IM_LOAD && !land_pending(first & ~3u, 4 * (start_size & 0xffff), "a shader loaded from memory", why, why_size)) return false;
+            // One met before, its words still those: that one, not copied, hashed and looked for again (each draw loads two).
+            const u32 length_words = start_size & 0xffff, from = first & ~3u;
+            if (opcode == IM_LOAD && !land_pending(from, 4 * length_words, "a shader loaded from memory", why, why_size)) return false;
+            const u8 *lies = opcode == IM_LOAD_IMMEDIATE ? in_place(s, length_words)
+                             : port.ram && u64{from} + 4ull * length_words <= port.ram_size ? port.ram + from : nullptr;
+            const u32 swap_as = opcode == IM_LOAD_IMMEDIATE ? s.swap & 3 : 2;
+            if (swap_as != 2 || !length_words) lies = nullptr;
+            met_shader &met = met_shaders[lies ? ((static_cast<u64>(lies - port.ram) >> 2) * 0x9E3779B97F4A7C15ull ^ type) >> 54 : 0];
+            if (lies && met.shader && met.lies == lies && met.type == type && met.shader->words.size() == length_words) {
+                bool same = true;
+                for (u32 n = 0; n < length_words && same; n += 64) {
+                    const u32 some = std::min(64u, length_words - n);
+                    u32 differ = 0;
+                    for (u32 k = 0; k < some; ++k) {
+                        u32 v;
+                        std::memcpy(&v, lies + 4 * (n + k), 4);
+                        differ |= gpu_swap(v, 2) ^ met.shader->words[n + k];
+                    }
+                    same = !differ;
+                }
+                if (same) {
+                    loaded[type] = met.shader;
+                    if (opcode == IM_LOAD_IMMEDIATE) s.at = s.ring ? (s.at + length_words) % s.size : s.at + length_words;
+                    return skip_rest();
+                }
+            }
+            std::vector<u32> words(length_words);
             for (u32 &w : words) {
                 if (opcode == IM_LOAD_IMMEDIATE) {
                     if (!word(w)) return false;
@@ -1586,6 +1649,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             for (size_t i = 0; i < head.size() && i < words.size(); ++i) head[i] = words[i];
             const size_t length = words.size();
             loaded[type] = load_shader(type == 1, std::move(words));
+            if (lies) met = {lies, type, loaded[type]};
             // A shader that does not parse: where it came from, said at its load (the draw that meets it stops the
             // machine later). Far Cry 3 now and then loads one of zeros or garbage words.
             if (loaded[type] && !loaded[type]->parsed) {
@@ -2377,7 +2441,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             }
         }
     }
-    render_command c;
+    render_command &c = commands.next_place(); // pushed at the end where it is recorded; captured into again where not
     bool recorded = false;
     u64 t0;
     asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
@@ -2762,7 +2826,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 }
             }
         }
-        commands.push_back(std::move(c));
+        commands.push_next();
         batch_resolves = true;
         if (++resolves_held >= per_batch || batch_full()) flush_batch(5);
         jobs_unsettled = true;
@@ -2834,7 +2898,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     }
     // Waited for: nothing reads its destination before it is in RAM (no GPU copy of it kept).
     c.gpu_memory = c.chain = false;
-    commands.push_back(std::move(c));
+    commands.push_next();
     if (resolve) return hand_over(true, why, why_size);
     return !batch_full() || hand_over(false, why, why_size);
 }

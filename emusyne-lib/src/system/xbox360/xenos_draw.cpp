@@ -555,13 +555,15 @@ u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::s
 bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
                    size_t why_size) {
     u32 lo = 0, hi = 0;
-    const bool ranged = fetches_by_vertex_index(s.program, met) && index_range(out, lo, hi);
+    if (s.by_index < 0 || s.by_index_met != met) s.by_index = fetches_by_vertex_index(s.program, met), s.by_index_met = met;
+    const bool ranged = s.by_index && index_range(out, lo, hi);
     std::array<u64, 96> first, end;
     first.fill(~0ull);
     end.fill(0);
     std::array<bool, 96> used{}, whole{};
-    for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::vertex_fetch || !UCODE::runs(st, met)) continue;
+    for (const u16 n : s.vertex_steps) {
+        const auto &st = s.program.steps[n];
+        if (!UCODE::runs(st, met)) continue;
         const auto &f = st.vfetch;
         if (!vertex_format_known(f.format)) return fail(why, why_size, "a vertex fetch's format", f.format);
         if (f.exp_adjust) return fail(why, why_size, "a vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
@@ -570,8 +572,9 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         end[f.slot] = std::max(end[f.slot], u64{hi} * f.stride + f.offset + 4);
     }
     if (ps)
-        for (const auto &st : ps->program.steps) {
-            if (st.what != UCODE::step::kind::vertex_fetch || !UCODE::runs(st, ps_met)) continue;
+        for (const u16 n : ps->vertex_steps) {
+            const auto &st = ps->program.steps[n];
+            if (!UCODE::runs(st, ps_met)) continue;
             const auto &f = st.vfetch;
             if (!vertex_format_known(f.format)) return fail(why, why_size, "a pixel shader's vertex fetch's format", f.format);
             if (f.exp_adjust) return fail(why, why_size, "a pixel shader's vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
@@ -816,9 +819,11 @@ void type_texture_constants(u32 *fetch, const std::shared_ptr<const shader> &s, 
 
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
-    for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met) || st.tfetch.query >= 3) continue;
+    for (const u16 n : s.texture_steps) {
+        const auto &st = s.program.steps[n];
+        if (!UCODE::runs(st, met) || st.tfetch.query >= 3) continue;
         const u32 slot = st.tfetch.slot;
+        out.texture_slots |= 1u << slot;
         if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot]) continue;
         u32 *const c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) {
@@ -1405,7 +1410,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
             return e && std::sscanf(e, "%ld-%ld:%ld", &zf_a, &zf_b, &zf_f) == 3;
         }();
         if (zf && extent_draw >= zf_a && extent_draw <= zf_b && (out.reg(CTX::RB_DEPTHCONTROL) & 2)) {
-            u32 &dc = out.context[CTX::RB_DEPTHCONTROL - render_command::CONTEXT_BASE];
+            u32 &dc = out.reg_of(CTX::RB_DEPTHCONTROL);
             dc = (dc & ~0x70u) | (static_cast<u32>(zf_f & 7) << 4);
         }
         if (extent_log > 0) {
@@ -1565,13 +1570,13 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             // put Rise of the Tomb Raider's LUT slices 4-7 of each eight out of place, its menus green).
             const u32 df = (info >> 7) & 0x3f, sfmt = (out.reg(CTX::color_info(out.resolve_source())) >> 16) & 0xf;
             if (!depth_source && (sfmt == 0 || sfmt == 1 || sfmt == 0xe) && (df == 6 || df == 36) && (dest_pitch & 0x3fff) == 32 && ((dest_pitch >> 16) & 0x3fff) <= 32) {
-                out.context[CTX::RB_COPY_DEST_BASE - render_command::CONTEXT_BASE] = out.reg(CTX::RB_COPY_DEST_BASE) + (slice >> 2) * 16384;
-                out.context[CTX::RB_COPY_DEST_INFO - render_command::CONTEXT_BASE] = (info & ~0x78u) | 8u | slice << 4;
+                out.reg_of(CTX::RB_COPY_DEST_BASE) = out.reg(CTX::RB_COPY_DEST_BASE) + (slice >> 2) * 16384;
+                out.reg_of(CTX::RB_COPY_DEST_INFO) = (info & ~0x78u) | 8u | slice << 4;
                 report_unmodelled("xenos draw", "a resolve into a 3D texture's slice (32-bit texels, 32x32 slices): by the 3D layout, by slice", slice);
             } else {
             const u32 offset = slice ? slice_stride((info >> 7) & 0x3f, dest_pitch & 0x3fff, (dest_pitch >> 16) & 0x3fff, true) * slice : 0;
-            out.context[CTX::RB_COPY_DEST_BASE - render_command::CONTEXT_BASE] = out.reg(CTX::RB_COPY_DEST_BASE) + offset;
-            out.context[CTX::RB_COPY_DEST_INFO - render_command::CONTEXT_BASE] = info & ~0x78u;
+            out.reg_of(CTX::RB_COPY_DEST_BASE) = out.reg(CTX::RB_COPY_DEST_BASE) + offset;
+            out.reg_of(CTX::RB_COPY_DEST_INFO) = info & ~0x78u;
             report_unmodelled("xenos draw",
                               "a resolve into an array or 3D texture's slice: a 2D tiled surface at the slice's stride (the XDK's 3D tiling not modelled), by slice",
                               slice);
@@ -1798,7 +1803,11 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
     s->hash = shader_hash(pixel, s->words);
     s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
     if (s->parsed)
-        for (const auto &st : s->program.steps) {
+        for (size_t n = 0; n < s->program.steps.size(); ++n) {
+            const auto &st = s->program.steps[n];
+            if (st.what == UCODE::step::kind::vertex_fetch) s->vertex_steps.push_back(static_cast<u16>(n));
+            if (st.what == UCODE::step::kind::texture_fetch) s->texture_steps.push_back(static_cast<u16>(n));
+            if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask)) s->colour_steps.push_back(static_cast<u16>(n));
             if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.query == 0 && st.tfetch.slot < 32) s->fetch_slots |= 1u << st.tfetch.slot;
             else if (st.what == UCODE::step::kind::alu) {
                 s->kills |= UCODE::vector_kills(st.op.vector_op) || UCODE::scalar_kills(st.op.scalar_op);
@@ -1828,19 +1837,16 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
 bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
                     u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
                     std::span<const pending_surface> pending) {
-    out = {};
+    out.reset();
     unsettled = pending;
     note_unkept();
     held_textures = nullptr;
     out.what = render_command::kind::memory_export;
     out.initiator = initiator;
-    out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
+    out.take_context(file);
     out.take_constants(file, vs->constants, 0);
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
-    out.vertices.fill(-1);
-    out.textures.fill(-1);
-    out.texture_mips.fill(-1);
     if (!shader_usable(vs, "vertex", why, why_size)) return false;
     out.vs = vs;
     out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
@@ -1866,18 +1872,18 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
              bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending, texture_index *textures) {
     recorded = false;
-    out = {};
+    out.reset();
     unsettled = pending;
     note_unkept();
     held_textures = textures;
     if (textures) textures->added.clear(), textures->buffers_added.clear();
     out.initiator = initiator;
-    out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
+    out.take_context(file);
     // A colour target in format 0xA (Xenia's k_2_10_10_10_AS_10_10_10_10: 2:10:10:10 unsigned
     // normalised, the same bits, filtered at 10 bits; Halo 3's): kept as format 2 in the command, so
     // the renderer and resolves take it as that target. A shared EDRAM's bits are the same.
     for (u32 i = 0; i < 4; ++i) {
-        u32 &info = out.context[CTX::color_info(i) - render_command::CONTEXT_BASE];
+        u32 &info = out.reg_of(CTX::color_info(i));
         if (((info >> 16) & 0xf) == 0xa) {
             report_unmodelled("xenos draw", "a 2:10:10:10 \"as 10:10:10:10\" target (0xA): taken as 2:10:10:10 (2)", info);
             info = (info & ~(0xfu << 16)) | (2u << 16);
@@ -1978,14 +1984,6 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
                                             "filtered value rounded to a byte (its other components filtered at 16 bits)", (c[0] >> 2) & 0xff);
     }
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
-    out.vertices.fill(-1);
-    out.textures.fill(-1);
-    out.texture_mips.fill(-1);
-    // Captured again after a wait: what linked to a pending resolve then is in RAM now.
-    out.texture_links.fill(0);
-    out.texture_pending.fill(0);
-    out.texture_overlay_begin.fill(0);
-    out.texture_overlay_end.fill(0);
     const u32 mode = out.reg(CTX::RB_MODECONTROL) & 7;
     const u32 source = (initiator >> 6) & 3;
     if (source != SOURCE_AUTO_INDEX && source != SOURCE_DMA) return fail(why, why_size, "a draw's indices from the packet", initiator);
@@ -1999,8 +1997,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         // its colour, -0.0 words, would fail everywhere (inferred: its scene draws test against
         // that clear; Xenia keeps no pixel shader in this mode unless it writes depth).
         if (mode == MODE_DEPTH) {
-            out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] = 0;
-            out.context[CTX::RB_COLORCONTROL - render_command::CONTEXT_BASE] &= ~0x8u;
+            out.reg_of(CTX::RB_COLOR_MASK) = 0;
+            out.reg_of(CTX::RB_COLORCONTROL) &= ~0x8u;
         }
         if (!(out.reg(CTX::RB_COLOR_MASK) & 0xffff) && !(out.reg(CTX::RB_DEPTHCONTROL) & 3)) return true; // nothing written
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
@@ -2019,10 +2017,9 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
         // The command keeps the normalised mask in RB_COLOR_MASK's place.
         u32 written = 0;
-        for (const auto &st : ps->program.steps)
-            if (st.what == UCODE::step::kind::alu && UCODE::runs(st, out.ps_met) && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask))
-                written |= 0xfu << (4 * st.op.vector_dest);
-        out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] &= written;
+        for (const u16 n : ps->colour_steps)
+            if (const auto &st = ps->program.steps[n]; UCODE::runs(st, out.ps_met)) written |= 0xfu << (4 * st.op.vector_dest);
+        out.reg_of(CTX::RB_COLOR_MASK) &= written;
         out.take_constants(file, vs->constants, ps->constants);
         if (source == SOURCE_DMA) {
             // Indices from memory (Xenia's reading of VGT_DMA_BASE and VGT_DMA_SIZE): the count

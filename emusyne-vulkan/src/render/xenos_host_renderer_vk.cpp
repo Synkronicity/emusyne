@@ -471,13 +471,13 @@ void xenos_host_renderer::detach() {
     results.clear();
 }
 
-u64 xenos_host_renderer::flush_hook(void *context, std::vector<X::render_command> &commands) {
+u64 xenos_host_renderer::flush_hook(void *context, X::command_list &commands) {
     auto &self = *static_cast<xenos_host_renderer *>(context);
     struct request {
         xenos_host_renderer *self;
-        std::shared_ptr<std::vector<X::render_command>> batch;
+        std::shared_ptr<X::command_list> batch;
         u64 job;
-    } r{&self, std::make_shared<std::vector<X::render_command>>(std::move(commands)), 0};
+    } r{&self, std::make_shared<X::command_list>(std::move(commands)), 0};
     commands.clear();
     self.host(+[](void *p) {
         auto &q = *static_cast<request *>(p);

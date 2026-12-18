@@ -58,7 +58,7 @@ struct xenos_renderer {
     // Until the saved driver caches are in (read by threads of their own): before the first draw.
     void wait_pack();
     // A batch drawn; its resolves' bytes for RAM, in order. False with `error` where it failed.
-    bool draw(std::vector<XBOX360::XENOS::render_command> &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
+    bool draw(XBOX360::XENOS::command_list &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
               std::string &error);
 
     // render_worker's interface: batches in flight; those whose fences passed retired (all of

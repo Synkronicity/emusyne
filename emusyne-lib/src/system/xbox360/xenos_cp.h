@@ -404,7 +404,7 @@ private:
     // The last IM_LOAD of each shader type (vertex, pixel).
     std::array<std::shared_ptr<const shader>, 2> loaded{};
     // Draws and resolves recorded, not handed to the renderer yet; a settle's bytes for RAM.
-    std::vector<render_command> commands;
+    command_list commands;
     // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
     // resolves into RAM (a resolve's, before the CP goes on: the fixed clock's order).
     bool hand_over(bool settle, char *why, size_t why_size);
@@ -426,6 +426,15 @@ private:
     // Runs an indirect buffer's stream to its end or a held wait (`held`, the stream kept).
     bool run_indirect(stream &s, bool &held, char *why, size_t why_size);
     bool read(stream &s, u32 &word, char *why, size_t why_size);
+    [[nodiscard]] const u8 *in_place(const stream &s, u32 count) const;
+    bool write_registers(stream &s, u32 index, u32 count, char *why, size_t why_size);
+    // The shaders last loaded from each place in RAM (by its address's hash): known again by comparing the words there.
+    struct met_shader {
+        const u8 *lies{};
+        u32 type{};
+        std::shared_ptr<const XENOS::shader> shader;
+    };
+    std::array<met_shader, 1024> met_shaders{};
     [[nodiscard]] u32 left(const stream &s) const;
     // One packet: false with `why` set where the machine stops; `held` where a WAIT_REG_MEM waits.
     bool packet(stream &s, bool &held, char *why, size_t why_size);

@@ -4519,7 +4519,7 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
     complete(false);
 }
 
-bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<X::ram_store> &stores, std::string &error) {
+bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &stores, std::string &error) {
     render_jitter();
     stores.clear();
     if (!deferred_error.empty()) {
@@ -4549,10 +4549,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
                 continue;
             }
             if (c.count) ++counted;
-            if (kept != n) commands[kept] = std::move(c);
+            if (kept != n) commands.swap_places(kept, n);
             ++kept;
         }
-        commands.resize(kept);
+        commands.cut(kept);
     }
     const auto t0 = job_times::clock::now();
     if (commands.size() > MAX_COMMANDS) {
@@ -4835,7 +4835,10 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
         u32 used = 0;
         // Two rounds: the slots with bytes (and links) first, then those that only name a key, which
         // may be one an earlier slot of this draw brought.
-        for (u32 round = 0, slot = 0; round < 2; slot = (slot + 1) % 32, round += slot == 0) {
+        for (u32 round = 0, left = c.texture_slots; round < 2; left = left ? left : ++round < 2 ? c.texture_slots : 0) {
+            if (!left) break;
+            const u32 slot = static_cast<u32>(std::countr_zero(left));
+            left &= left - 1;
             const bool key_only = c.textures[slot] < 0 && c.texture_keys[slot] && !c.texture_links[slot];
             if (key_only != (round == 1)) continue;
             if (c.texture_pending[slot] && used < TEXTURE_BINDINGS) {
@@ -6424,7 +6427,7 @@ bool xenos_renderer::draw(std::vector<X::render_command> &commands, std::vector<
     };
     struct drops_after {
         const decltype(drop_kept) &drop;
-        const std::vector<X::render_command> &commands;
+        const X::command_list &commands;
         size_t n{};
         ~drops_after() {
             if (n) drop(commands[n - 1]);

@@ -1,14 +1,17 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <list>
 #include <unordered_map>
 #include <unordered_set>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "helpers/int.h"
@@ -49,6 +52,12 @@ struct shader {
     bool kills{};
     // The float constants it reads of its 256: those before this one (all where it indexes them by a register).
     u32 constants{};
+    // The steps (by their place in the program) that fetch vertices, fetch textures, and export a colour: the capture asks for
+    // each at every draw, and a shader has a few of them among tens of steps.
+    std::vector<u16> vertex_steps, texture_steps, colour_steps;
+    // fetches_by_vertex_index's last answer, and the guards met it was for (the command processor's thread's alone).
+    mutable u64 by_index_met{};
+    mutable i8 by_index{-1};
     u64 hash{};
 };
 // The machine's: parsed once, kept and shared (xenos_draw.cpp). parse_shader: a parse of one's own,
@@ -85,77 +94,22 @@ struct memory_copy {
     std::vector<u8> bytes;
 };
 
-struct render_command {
-    // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
-    // (renderer_port::counts_samples); it draws nothing.
-    // encode: the kept copies from export_begin on for export_bytes given their put-off conversions with this batch (a
-    // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
-    enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
-    std::shared_ptr<const shader> vs, ps;
-    // The registers at the command: the context (0x2000-0x23FF), the float constants
-    // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
-    // constants (0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two).
-    static constexpr u32 CONTEXT_BASE = 0x2000, CONTEXT_COUNT = 0x400, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
-                         FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
-    std::vector<u32> context;
-    // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
-    // (All 8 KB copied for each draw, twice, had been a tenth of the command processor's time in Red Dead Redemption's town.)
-    std::vector<u32> alu;
-    u32 alu_vs{};
-    void take_constants(const u32 *file, u32 vs_constants, u32 ps_constants) {
-        alu_vs = 4 * vs_constants;
-        alu.resize(size_t{4} * (vs_constants + ps_constants));
-        std::copy_n(file + ALU_BASE, alu_vs, alu.begin());
-        std::copy_n(file + ALU_BASE + ALU_COUNT / 2, 4 * ps_constants, alu.begin() + alu_vs);
+// A command as the capture leaves it, in four parts, so that its next use clears no more than its last one set
+// (render_command::reset): there are thousands a picture, of ~5 KB.
+//
+// By fetch slot, empty but at the slots marked used (vertex_slots, texture_slots), which are marked before anything is put there.
+struct command_slots {
+    template <size_t N>
+    static constexpr std::array<i32, N> none_of() {
+        std::array<i32, N> a{};
+        a.fill(-1);
+        return a;
     }
-    // Into 512 of four words each, the vertex shader's first (those neither reads left as they are there).
-    void put_constants(void *to) const {
-        std::memcpy(to, alu.data(), size_t{4} * alu_vs);
-        std::memcpy(static_cast<u8 *>(to) + 2 * size_t{ALU_COUNT}, alu.data() + alu_vs, 4 * (alu.size() - alu_vs));
-    }
-    std::array<u32, FETCH_COUNT> fetch{};
-    // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
-    u64 vs_met{}, ps_met{};
-    // The loop constants (UCODE::LOOP_BASE), which both shaders' loops read.
-    std::array<u32, 32> loops{};
-    [[nodiscard]] u32 reg(u32 index) const { return context[index - CONTEXT_BASE]; }
-    // The colour targets it uses, bit i for target i: a draw's target 0 and each its colour mask
-    // writes; a resolve's source (RB_COPY_CONTROL bits 0-2).
-    [[nodiscard]] u32 color_targets() const {
-        if (what == kind::resolve) return resolve_source() < 4 ? 1u << resolve_source() : 0u;
-        u32 used = 1;
-        for (u32 i = 1; i < 4; ++i)
-            if ((reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf) used |= 1u << i;
-        return used;
-    }
-    // A resolve's source (RB_COPY_CONTROL bits 0-2): colour targets 0-3, or 4 the depth target (its
-    // raw words: depth in bits 8-31, stencil 0-7). The capture refused the rest.
-    [[nodiscard]] u32 resolve_source() const { return reg(CTX::RB_COPY_CONTROL) & 7; }
-    [[nodiscard]] bool depth_resolve() const { return what == kind::resolve && resolve_source() == 4; }
-    u32 initiator{};
-    // A draw: its vertex buffers and textures, by fetch slot (an index into `memory`, -1 none).
-    std::vector<memory_copy> memory;
-    std::array<i32, 96> vertices{};
+    // The draw's vertex buffers (an index into `memory`, -1 none).
+    std::array<i32, 96> vertices = none_of<96>();
     // A vertex slot's words left out before its copy's first (the draw reaches only part of the
     // buffer): the renderer moves the slot's base back by them.
     std::array<u32, 96> vertex_skip{};
-    // A screen-space draw under Direct3D's unbounded window scissor: the pixels its positions reach,
-    // x and y from 0 (exclusive; 0 where none was found: the scissor bounds it). screen_extent.
-    u32 extent_x1{}, extent_y1{};
-    // A draw of one upright rectangle in screen space: the pixels it covers whole, every sample, [x0, x1) by [y0, y1) (empty
-    // where it is no such draw, or could not be read). Direct3D's clears: what they write over need not be carried over.
-    i32 cover_x0{}, cover_y0{}, cover_x1{}, cover_y1{};
-    // XBOX360_TARGET_DUMP: the draw's order + 1 where its targets are read back before it draws.
-    u32 dump{};
-    std::array<i32, 32> textures{};
-    // A texture's mip levels stored on their own (xenos_texture.h mip_levels), their bytes from the
-    // mip address: its memory entry (-1 none: the base level alone).
-    std::array<i32, 32> texture_mips{};
-    // A texture's cache key (its layout and an XXH3 hash of its bytes, texture_index): with no copy
-    // (textures -1) the renderer has it already.
-    std::array<u64, 32> texture_keys{};
-    // Textures the renderer drops once this command's batch is recorded (texture_index's choice).
-    std::vector<u64> drop_textures;
     // A vertex slot's kept buffer (texture_index's held_buffers; 0 none): an XXH3 hash of its bytes
     // and length. With no copy (vertices -1) the renderer has those bytes already; with one, it keeps
     // them under the key from this command on. Its copy's length in bytes, kept or not (screen_extent
@@ -164,6 +118,101 @@ struct render_command {
     std::array<u32, 96> vertex_bytes{};
     // The slots the draw's shaders fetch from, a bit each: the renderer looks at no others.
     std::array<u32, 3> vertex_slots{};
+    // The texture slots its shaders fetch from; its textures (an index into `memory`, -1 none).
+    u32 texture_slots{};
+    std::array<i32, 32> textures = none_of<32>();
+    // A texture's mip levels stored on their own (xenos_texture.h mip_levels), their bytes from the
+    // mip address: its memory entry (-1 none: the base level alone).
+    std::array<i32, 32> texture_mips = none_of<32>();
+    // A texture's cache key (its layout and an XXH3 hash of its bytes, texture_index): with no copy
+    // (textures -1) the renderer has it already.
+    std::array<u64, 32> texture_keys{};
+    // A texture read from a resolve not yet in RAM (pending_surface): its destination's address +
+    // 1 (0 none). The renderer binds the picture it keeps of that resolve.
+    std::array<u32, 32> texture_links{};
+    // With a link: the texels the texture reads from the picture's origin (bits 0-13 its width, 14-27 its height; the
+    // picture is the destination surface's whole size, so a smaller texture is cut from it) and bit 31 its bytes
+    // read in the other order of 32 (8in32 against the resolve's none, or the reverse: the components reversed).
+    std::array<u32, 32> texture_link_view{};
+    // A texture whose bytes lie in a pending resolve's destination, which the renderer keeps a copy
+    // of in GPU memory (gpu_memory): its address + 1 (0 none). Decoded there, not waited for.
+    std::array<u32, 32> texture_pending{};
+    // Where such a texture runs past the range its region's pending resolves span: its bytes copied
+    // as any texture's (textures[slot]), and [texture_overlay_begin, _end) the addresses within it
+    // whose bytes the renderer takes from its GPU copy instead (0, 0: all of them from the copy).
+    std::array<u32, 32> texture_overlay_begin{}, texture_overlay_end{};
+    void clear_slots() {
+        for (u32 w = 0; w < 3; ++w)
+            for (u32 left = std::exchange(vertex_slots[w], 0); left; left &= left - 1) {
+                const u32 n = 32 * w + static_cast<u32>(std::countr_zero(left));
+                vertices[n] = -1, vertex_skip[n] = 0, vertex_keys[n] = 0, vertex_bytes[n] = 0;
+            }
+        for (u32 left = std::exchange(texture_slots, 0); left; left &= left - 1) {
+            const u32 n = static_cast<u32>(std::countr_zero(left));
+            textures[n] = texture_mips[n] = -1, texture_keys[n] = 0;
+            texture_links[n] = texture_link_view[n] = texture_pending[n] = texture_overlay_begin[n] = texture_overlay_end[n] = 0;
+        }
+    }
+};
+
+// The registers at the command, written whole by each capture that has any.
+struct command_registers {
+    // The registers at the command: the context (0x2000-0x23FF), the float constants
+    // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
+    // constants (0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two).
+    static constexpr u32 CONTEXT_BASE = 0x2000, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
+                         FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
+    // (Of each 128 registers of the context only the first 64 are the chip's: those kept.)
+    static constexpr u32 context_at(u32 index) { return ((index >> 7) & 7) << 6 | (index & 63); }
+    std::array<u32, 512> context{};
+    void take_context(const u32 *file) {
+        for (u32 b = 0; b < 8; ++b) std::copy_n(file + CONTEXT_BASE + 128 * b, 64, context.begin() + 64 * b);
+    }
+    std::array<u32, FETCH_COUNT> fetch{};
+    // The loop constants (UCODE::LOOP_BASE), which both shaders' loops read.
+    std::array<u32, 32> loops{};
+    [[nodiscard]] u32 reg(u32 index) const { return context[context_at(index)]; }
+    [[nodiscard]] u32 &reg_of(u32 index) { return context[context_at(index)]; }
+};
+
+// The rest, put back to these values for each use.
+struct command_fields {
+    // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
+    // (renderer_port::counts_samples); it draws nothing.
+    // encode: the kept copies from export_begin on for export_bytes given their put-off conversions with this batch (a
+    // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
+    enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
+    std::shared_ptr<const shader> vs, ps;
+    // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
+    // (All 8 KB copied for each draw, twice, had been a tenth of the command processor's time in Red Dead Redemption's town.)
+    std::vector<u32> alu;
+    u32 alu_vs{};
+    void take_constants(const u32 *file, u32 vs_constants, u32 ps_constants) {
+        alu_vs = 4 * vs_constants;
+        alu.resize(size_t{4} * (vs_constants + ps_constants));
+        std::copy_n(file + command_registers::ALU_BASE, alu_vs, alu.begin());
+        std::copy_n(file + command_registers::ALU_BASE + command_registers::ALU_COUNT / 2, 4 * ps_constants, alu.begin() + alu_vs);
+    }
+    // Into 512 of four words each, the vertex shader's first (those neither reads left as they are there).
+    void put_constants(void *to) const {
+        std::memcpy(to, alu.data(), size_t{4} * alu_vs);
+        std::memcpy(static_cast<u8 *>(to) + 2 * size_t{command_registers::ALU_COUNT}, alu.data() + alu_vs, 4 * (alu.size() - alu_vs));
+    }
+    // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
+    u64 vs_met{}, ps_met{};
+    u32 initiator{};
+    // A draw: its vertex buffers and textures, by fetch slot (an index into `memory`, -1 none).
+    std::vector<memory_copy> memory;
+    // A screen-space draw under Direct3D's unbounded window scissor: the pixels its positions reach,
+    // x and y from 0 (exclusive; 0 where none was found: the scissor bounds it). screen_extent.
+    u32 extent_x1{}, extent_y1{};
+    // A draw of one upright rectangle in screen space: the pixels it covers whole, every sample, [x0, x1) by [y0, y1) (empty
+    // where it is no such draw, or could not be read). Direct3D's clears: what they write over need not be carried over.
+    i32 cover_x0{}, cover_y0{}, cover_x1{}, cover_y1{};
+    // XBOX360_TARGET_DUMP: the draw's order + 1 where its targets are read back before it draws.
+    u32 dump{};
+    // Textures the renderer drops once this command's batch is recorded (texture_index's choice).
+    std::vector<u64> drop_textures;
     // Kept buffers the renderer lets go once this command is recorded (texture_index's choice).
     std::vector<u64> drop_buffers;
     // Ranges (first address, one past the last) whose kept copies nothing needs any more, every page of them RAM's again
@@ -187,13 +236,6 @@ struct render_command {
     // Recorded while the CP's traces were on (XBOX360_GPU_TRACE_FRAMES): the renderer writes a
     // traced resolve's picture where XBOX360_RESOLVE_DUMP names a folder.
     bool traced{};
-    // A texture read from a resolve not yet in RAM (pending_surface): its destination's address +
-    // 1 (0 none). The renderer binds the picture it keeps of that resolve.
-    std::array<u32, 32> texture_links{};
-    // With a link: the texels the texture reads from the picture's origin (bits 0-13 its width, 14-27 its height; the
-    // picture is the destination surface's whole size, so a smaller texture is cut from it) and bit 31 its bytes
-    // read in the other order of 32 (8in32 against the resolve's none, or the reverse: the components reversed).
-    std::array<u32, 32> texture_link_view{};
     // Memory the command reads overlaps a pending resolve it cannot read from the renderer's
     // picture: the CP waits for the resolves and records it again.
     bool needs_settle{};
@@ -203,13 +245,6 @@ struct render_command {
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
-    // A texture whose bytes lie in a pending resolve's destination, which the renderer keeps a copy
-    // of in GPU memory (gpu_memory): its address + 1 (0 none). Decoded there, not waited for.
-    std::array<u32, 32> texture_pending{};
-    // Where such a texture runs past the range its region's pending resolves span: its bytes copied
-    // as any texture's (textures[slot]), and [texture_overlay_begin, _end) the addresses within it
-    // whose bytes the renderer takes from its GPU copy instead (0, 0: all of them from the copy).
-    std::array<u32, 32> texture_overlay_begin{}, texture_overlay_end{};
     // A resolve that also writes its rectangle into the renderer's GPU copy of its destination
     // (memory[0]'s address and extent), as its retirement writes RAM; `chain`: its destination
     // overlaps pending resolves' (all GPU-kept), whose copies it joins into one region over their
@@ -277,6 +312,123 @@ struct render_command {
     // last write that the renderer did not count (every query they are in ends visible); the
     // frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
     u32 zpd_at{}, zpd_endian{}, zpd_extra{}, zpd_frame{};
+};
+
+struct render_command : command_slots, command_registers, command_fields {
+    // The colour targets it uses, bit i for target i: a draw's target 0 and each its colour mask
+    // writes; a resolve's source (RB_COPY_CONTROL bits 0-2).
+    [[nodiscard]] u32 color_targets() const {
+        if (what == kind::resolve) return resolve_source() < 4 ? 1u << resolve_source() : 0u;
+        u32 used = 1;
+        for (u32 i = 1; i < 4; ++i)
+            if ((reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf) used |= 1u << i;
+        return used;
+    }
+    // A resolve's source (RB_COPY_CONTROL bits 0-2): colour targets 0-3, or 4 the depth target (its
+    // raw words: depth in bits 8-31, stencil 0-7). The capture refused the rest.
+    [[nodiscard]] u32 resolve_source() const { return reg(CTX::RB_COPY_CONTROL) & 7; }
+    [[nodiscard]] bool depth_resolve() const { return what == kind::resolve && resolve_source() == 4; }
+    // As new but for the registers, the memory of its lists kept.
+    void reset() {
+        clear_slots();
+        auto constants = std::move(alu);
+        auto copies = std::move(memory);
+        static_cast<command_fields &>(*this) = {};
+        constants.clear(), copies.clear();
+        alu = std::move(constants), memory = std::move(copies);
+    }
+    render_command *next_spare{}; // command_list's
+};
+
+// Commands in order, each in a place of its own that it is captured into and never moved from; places are used again once
+// whoever took the list (the renderer) is done with them.
+class command_list {
+    // The places given back, linked by next_spare; any thread gives, the capturing one takes them all.
+    struct given {
+        std::atomic<render_command *> first{};
+        ~given() { free_all(first.exchange(nullptr)); }
+        static void free_all(render_command *c) {
+            while (c) delete std::exchange(c, c->next_spare);
+        }
+    };
+    std::shared_ptr<given> back_of;
+    std::vector<render_command *> list;
+    render_command *spares{}, *next{};
+
+    render_command *take() {
+        if (!back_of) back_of = std::make_shared<given>();
+        if (!spares) spares = back_of->first.exchange(nullptr, std::memory_order_acquire);
+        if (!spares) return new render_command;
+        render_command *c = spares;
+        spares = std::exchange(c->next_spare, nullptr);
+        return c;
+    }
+    void give_back(size_t from) {
+        if (from >= list.size()) return;
+        render_command *first = nullptr, *last = list[from];
+        for (size_t n = from; n < list.size(); ++n) list[n]->reset(), list[n]->next_spare = first, first = list[n];
+        list.resize(from);
+        render_command *old = back_of->first.load(std::memory_order_relaxed);
+        do last->next_spare = old;
+        while (!back_of->first.compare_exchange_weak(old, first, std::memory_order_release, std::memory_order_relaxed));
+    }
+    template <typename T, typename P>
+    struct place {
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type = render_command;
+        using difference_type = std::ptrdiff_t;
+        using pointer = T *;
+        using reference = T &;
+        P at{};
+        T &operator*() const { return **at; }
+        T *operator->() const { return *at; }
+        place &operator++() { return ++at, *this; }
+        place operator++(int) { return {at++}; }
+        place &operator--() { return --at, *this; }
+        place operator--(int) { return {at--}; }
+        bool operator==(const place &) const = default;
+    };
+
+public:
+    using iterator = place<render_command, render_command *const *>;
+    using const_iterator = place<const render_command, render_command *const *>;
+    command_list() = default;
+    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)) { from.list.clear(); }
+    command_list &operator=(command_list &&) = delete;
+    ~command_list() {
+        clear();
+        given::free_all(spares);
+        delete next;
+    }
+    [[nodiscard]] size_t size() const { return list.size(); }
+    [[nodiscard]] bool empty() const { return list.empty(); }
+    render_command &operator[](size_t n) { return *list[n]; }
+    const render_command &operator[](size_t n) const { return *list[n]; }
+    render_command &back() { return *list.back(); }
+    iterator begin() { return {list.data()}; }
+    iterator end() { return {list.data() + list.size()}; }
+    const_iterator begin() const { return {list.data()}; }
+    const_iterator end() const { return {list.data() + list.size()}; }
+    auto rbegin() { return std::reverse_iterator(end()); }
+    auto rend() { return std::reverse_iterator(begin()); }
+    // The place the next command is captured into, as new; push_next puts it at the end.
+    render_command &next_place() {
+        if (!next) next = take();
+        return *next;
+    }
+    void push_next() {
+        if (!list.capacity()) list.reserve(256);
+        list.push_back(std::exchange(next, nullptr));
+    }
+    void push_back(render_command &&c) {
+        render_command *const to = take();
+        *to = std::move(c);
+        to->next_spare = nullptr;
+        list.push_back(to);
+    }
+    void swap_places(size_t a, size_t b) { std::swap(list[a], list[b]); }
+    void cut(size_t size) { give_back(size); } // those from `size` on given back
+    void clear() { give_back(0); }
 };
 
 // A resolve handed to the renderer and not waited for (real time): the bytes its store will write,
@@ -359,7 +511,7 @@ struct present_request {
 struct renderer_port {
     void *context{};
     // The recorded commands handed over (taken from the vector): the job's number.
-    u64 (*flush)(void *context, std::vector<render_command> &commands){};
+    u64 (*flush)(void *context, command_list &commands){};
     // Waits for a job and writes its resolves' bytes into RAM (on the renderer's side: nothing it
     // allocates reaches the machine's thread, which on EL1 cannot free it). False with `why`
     // where the renderer failed.

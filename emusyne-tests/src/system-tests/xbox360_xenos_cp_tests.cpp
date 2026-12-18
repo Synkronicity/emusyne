@@ -105,7 +105,7 @@ int main() {
     {
         static u64 jobs = 0, gpu_done = 0;
         auto &r = cp.renderer;
-        r.flush = [](void *, std::vector<XBOX360::XENOS::render_command> &commands) { commands.clear(); return ++jobs; };
+        r.flush = [](void *, XBOX360::XENOS::command_list &commands) { commands.clear(); return ++jobs; };
         r.finished = [](void *, u64 job) { return job <= gpu_done; };
         r.settle = [](void *, u64, u8 *, u64, char *, size_t) { gpu_done = jobs; return true; };
         r.counts_samples = true;
