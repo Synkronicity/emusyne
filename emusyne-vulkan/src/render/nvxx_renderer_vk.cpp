@@ -3529,8 +3529,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     const NVxx::texture_layout layout = NVxx::layout_of(read);
                     if (region_stale(*source, x, y, layout.width, layout.height)) end_pass();
                     if (const VkImageView view = region_copy_view(command_buffer, *source, x, y, layout.width,
-                                                                  layout.height, layout.color))
+                                                                  layout.height, layout.color)) {
                         views[stage] = view;
+                        set_drawn_scale(states[draw.state_index].tex_info[stage], source->sixths);
+                    }
                 }
             }
             samplers[stage] = get_sampler(command.stages[stage]);
