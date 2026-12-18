@@ -1,6 +1,8 @@
 #include "render/xenos_replay_vk.h"
 
 #ifdef JSM_VULKAN
+#include <chrono>
+#include <ctime>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -259,6 +261,24 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     // still rising: its draws' times varied 4x run to run). Each event restores what it read as ever.
     static const u32 repeat = std::max<u32>(1, std::getenv("XBOX360_REPLAY_REPEAT") ? static_cast<u32>(std::strtoul(std::getenv("XBOX360_REPLAY_REPEAT"), nullptr, 10)) : 1);
     if (repeat > 1) xenos_render_times_quiet();
+    // The command processor's own time in each pass's draws (capture and hand-over, the machine's command thread's work
+    // for them): its thread's CPU time, said once a pass.
+    u64 draw_ns = 0, draws_timed = 0;
+    const auto thread_ns = []() -> u64 {
+#if defined(_WIN32)
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#else
+        timespec t{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return static_cast<u64>(t.tv_sec) * 1'000'000'000ull + static_cast<u64>(t.tv_nsec);
+#endif
+    };
+    const auto say_draw_time = [&](u32 pass) {
+        std::fprintf(stderr, "xenos-replay: pass %u: the command processor's draws took %.1f ms of its thread (%llu draws, %.1f us each)\n",
+                     pass, static_cast<double>(draw_ns) / 1e6, static_cast<unsigned long long>(draws_timed),
+                     draws_timed ? static_cast<double>(draw_ns) / 1e3 / static_cast<double>(draws_timed) : 0.0);
+        draw_ns = draws_timed = 0;
+    };
     for (u32 pass = 0; pass < repeat; ++pass)
     for (size_t n = 0; n < dump.events.size() && (!event_limit || n < event_limit); ++n) {
         if (o.cancel && o.cancel->load(std::memory_order_relaxed)) break;
@@ -269,6 +289,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 break;
             }
             xenos_render_times_pass(pass - 1);
+            say_draw_time(pass - 1);
         }
         if (guard) guard->event.store(static_cast<long>(n), std::memory_order_relaxed);
         if (hold_pending) g_live_retired.count = cp->serial_now() > hold_pending ? cp->serial_now() - hold_pending : 0;
@@ -432,7 +453,10 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 for (u32 k = 0; k < 4; ++k) cp->file[X::render_command::ALU_BASE + 4 * (256 + i) + k] = std::bit_cast<u32>(f[k]);
         }
         const long draws_before = X::captured_draws();
+        const u64 draw_from = thread_ns();
         const bool ran = cp->draw(e.initiator, e.dma_base, e.dma_size, why, sizeof why);
+        draw_ns += thread_ns() - draw_from;
+        ++draws_timed;
         if (!ran) {
             const bool same = !e.ran && e.why == why;
             if (o.results)
@@ -493,6 +517,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         error = why;
         status = 1;
     }
+    say_draw_time(repeat - 1);
     frame_done();
     renderer.detach();
     if (guard) {
