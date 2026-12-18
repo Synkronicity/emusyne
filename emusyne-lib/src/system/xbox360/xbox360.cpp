@@ -554,7 +554,10 @@ void core::reset() {
     xenos_gpu.cp.port.kept_bits = kept_bits.data();
     xenos_gpu.cp.port.kept_serials = kept_serials.data();
     XENOS::set_kept_bits(kept_bits.data());
-    xenos_gpu.memory_written = [](void *m) { static_cast<core *>(m)->note_event(); };
+    xenos_gpu.memory_written = [](void *m) {
+        static_cast<core *>(m)->park_event_sources[0].fetch_add(1, std::memory_order_relaxed);
+        static_cast<core *>(m)->note_event();
+    };
     boot_stand_in();
 }
 
@@ -612,9 +615,24 @@ bool core::threads_may_split() const {
 // threads 1-5, each `slice` instructions at once with the others (the plain interpreter in this
 // phase), then all meet here again. At EL1 the workers are the host adapter's (helpers/
 // cpu_workers.h: vCPUs of their own, asleep in WFI between quanta); elsewhere std::threads.
+// Host threads' names (name_host_thread) in Microsoft's numbering: hardware threads 0-5, core n holding threads 2n and
+// 2n+1. A host thread's own index (worker_loop's) is not a hardware thread's past core 0's.
+static constexpr std::array<const char *, 3> CORE_NAMES{"Xenon core 0 (hardware threads 0-1)", "Xenon core 1 (hardware threads 2-3)",
+                                                       "Xenon core 2 (hardware threads 4-5)"};
+static constexpr std::array<const char *, 6> HW_THREAD_NAMES{"Xenon hardware thread 0 (core 0)", "Xenon hardware thread 1 (core 0)",
+                                                            "Xenon hardware thread 2 (core 1)", "Xenon hardware thread 3 (core 1)",
+                                                            "Xenon hardware thread 4 (core 2)", "Xenon hardware thread 5 (core 2)"};
+
 int core::worker_loop(unsigned index) {
-    if (index == DEVICE) return device_loop();
-    if (index == GPUT) return gpu_thread ? gpu_loop() : 0;
+    if (index == DEVICE) {
+        name_host_thread(gpu_thread ? "360 devices (clock, audio, disc)" : "360 devices and Xenos command processor");
+        return device_loop();
+    }
+    if (index == GPUT) {
+        if (gpu_thread) name_host_thread("Xenos command processor");
+        return gpu_thread ? gpu_loop() : 0;
+    }
+    if (index == HELPER && helper_thread) name_host_thread("360 helper (shared jobs)");
     // The helper, or a host vCPU past what the machine asked for: returns at once.
     if (index >= HELPER) return index == HELPER && helper_thread ? helper_loop() : 0;
     u32 seen = 0;
@@ -640,7 +658,10 @@ int core::worker_loop(unsigned index) {
             bound = true;
         }
         // Three cores: workers past the cores' only compile (the loop above, until the next start).
-        if (free_running.load(std::memory_order_acquire) && core_mode && index >= CORES) continue;
+        if (free_running.load(std::memory_order_acquire) && core_mode && index >= CORES) {
+            name_host_thread("PowerPC JIT compiles");
+            continue;
+        }
         if (free_running.load(std::memory_order_acquire) && core_mode) {
             free_inside.fetch_add(1, std::memory_order_acq_rel);
             core_loop(index, 0);
@@ -656,6 +677,7 @@ int core::worker_loop(unsigned index) {
             free_inside.fetch_add(1, std::memory_order_acq_rel);
             PPC::core &c = threads[index];
             tls_cpu = &c;
+            name_host_thread(HW_THREAD_NAMES[index]);
             bool was_held = false;
             while (free_running.load(std::memory_order_acquire) && !pool.quit) {
                 // The frontend's pause: nothing run (begin_hold); its timer armed again after.
@@ -2793,7 +2815,7 @@ int core::device_loop() {
                 free_wait(DEVICE, failed ? 0 : until);
                 continue;
             }
-            if (!failed && !device_turn()) failed = true;
+            if (!failed && !device_turn(DEVICE)) failed = true;
             free_where[DEVICE].store(3, std::memory_order_relaxed);
             if (!failed && xenos_gpu.cp.held()) until = until ? std::min(until, device_poll_at) : device_poll_at;
             // A turn the GPU's lock put off (device_turn): tried again in 0.1 ms (or a poll's time, if longer).
@@ -2837,7 +2859,7 @@ int core::gpu_loop() {
         while (free_running.load(std::memory_order_acquire) && !pool.quit) {
             u64 until = 0;
             if (jitter_permille) jitter(GPUT);
-            if (!failed && !device_turn()) failed = true;
+            if (!failed && !device_turn(GPUT)) failed = true;
             free_where[GPUT].store(3, std::memory_order_relaxed);
             if (!failed && xenos_gpu.cp.held()) until = device_poll_at;
             if (device_retry_soon) {
@@ -3131,7 +3153,7 @@ void core::late_interrupts() {
 // The device thread's turn, under the GPU's lock: the timeline's owed steps (the millisecond's tick,
 // the display's events at the timeline's time), the ring's posted write pointer run, and a held ring
 // polled where its poll is due on the host's clock (device_poll_ticks).
-bool core::device_turn() {
+bool core::device_turn(u32 me) {
     const u64 now = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
     const bool tick = gpu_tick_owed.exchange(false, std::memory_order_acq_rel);
     const bool display = !gpu_thread && now >= xenos_gpu.display_due;
@@ -3185,7 +3207,7 @@ bool core::device_turn() {
         locked_at = host_clock.counter();
         bool tried = false;
         if (tick || display) {
-            free_where[DEVICE].store(13, std::memory_order_relaxed);
+            free_where[me].store(13, std::memory_order_relaxed);
             device_steps.fetch_add(1, std::memory_order_relaxed);
             // The tick looks at the display's events and tries a held ring again.
             if (tick) {
@@ -3196,7 +3218,7 @@ bool core::device_turn() {
         }
         steps_at = host_clock.counter();
         if (ok && xenos_gpu.cp.has_posted()) {
-            free_where[DEVICE].store(12, std::memory_order_relaxed);
+            free_where[me].store(12, std::memory_order_relaxed);
             device_runs.fetch_add(1, std::memory_order_relaxed);
             if (!gpu_thread) xenos_gpu.clock = now;
             run_at = host_clock.counter();
@@ -3205,7 +3227,7 @@ bool core::device_turn() {
             tried = true;
         }
         if (ok && poll && !tried && xenos_gpu.cp.held()) {
-            free_where[DEVICE].store(14, std::memory_order_relaxed);
+            free_where[me].store(14, std::memory_order_relaxed);
             device_polls.fetch_add(1, std::memory_order_relaxed);
             ok = xenos_gpu.poll(now, why, sizeof why);
         }
@@ -3638,6 +3660,7 @@ struct loaded_bytes final : sha_bytes {
 void core::core_loop(u32 w, u64 end) {
     const u32 a = 2 * w, b = a + 1;
     tls_core = static_cast<int>(w);
+    name_host_thread(CORE_NAMES[w]);
     while (free_running.load(std::memory_order_acquire) && !pool.quit) {
         if (end && (std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end || stopped_thread())) break;
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
@@ -3660,6 +3683,8 @@ void core::core_loop(u32 w, u64 end) {
             // a spin hint itself (two spinning would trade the core at every round of their loops).
             std::atomic_ref<u8>(threads[t].spin_yield).store(core_runnable[t ^ 1] && !core_spun[t ^ 1] ? 1 : 0, std::memory_order_relaxed);
             core_runnable[t] = free_turn(threads[t]);
+            // Its time to its next turn (the guest profile's): the other thread's turn where it has work, else parked.
+            free_where[t].store(core_runnable[t] ? WHERE_SIBLING : 3, std::memory_order_relaxed);
             core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
             ran = ran || core_runnable[t];
         }
@@ -3668,6 +3693,7 @@ void core::core_loop(u32 w, u64 end) {
         free_where[a].store(6, std::memory_order_relaxed);
         if ((!helper_thread && work_one()) || ci.work_one()) continue;
         free_where[a].store(3, std::memory_order_relaxed);
+        free_where[b].store(3, std::memory_order_relaxed);
         const u64 now = host_clock.counter();
         core_wait(w, idle_poll_ticks && (free_parked[a] || free_parked[b]) ? now + idle_poll_ticks : 0);
         if (end) {
@@ -4262,6 +4288,7 @@ void core::profile_begin() {
     for (u32 i = 0; i < 16; ++i) irq_hist_printed[i] = irq_hist[i].load(std::memory_order_relaxed);
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
+    for (u32 k = 0; k < 4; ++k) profile_capture_parts[k] = xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed);
     profile_write_wait = gpu_write_wait_ticks.load(std::memory_order_relaxed);
     profile_write = gpu_write_ticks.load(std::memory_order_relaxed);
     profile_renderer_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
@@ -4339,6 +4366,11 @@ void core::profile_end() {
         const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
         std::fprintf(stderr, "[xbox360 profile] %.1f s: the command processor's recording %.1f ms a second, copying %.1f MB a second\n",
                      secs, 1000.0 * ticks / hz / secs, bytes / 1e6 / secs);
+        std::array<double, 4> part{};
+        for (u32 k = 0; k < 4; ++k)
+            part[k] = 1000.0 * static_cast<double>(xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed) - profile_capture_parts[k]) / hz / secs;
+        std::fprintf(stderr, "[xbox360 profile]   of it, ms a second: vertex buffers %.1f, textures %.1f, index buffers %.1f, resolves' destinations %.1f\n",
+                     part[0], part[1], part[2], part[3]);
         std::fprintf(stderr, "[xbox360 profile] GPU register writes: %.1f ms a second waiting for the GPU's lock, %.1f ms inside; "
                              "the renderer's hooks %.1f ms a second\n",
                      1000.0 * (gpu_write_wait_ticks.load(std::memory_order_relaxed) - profile_write_wait) / hz / secs,
@@ -4375,7 +4407,7 @@ void core::profile_end() {
             // only with XBOX360_JIT_CENSUS), its exits to the interpreter, its context switches.
             for (u32 t = 0; t < THREADS; ++t) {
                 const auto r = [&](u32 k, u64 v) { return static_cast<double>(v - profile_thread_calls[t * 6 + k]) / secs; };
-                std::fprintf(stderr, "[xbox360 profile]   thread %u a second: calls into C: device %.0f, time base %.0f, interpreter %.0f, "
+                std::fprintf(stderr, "[xbox360 profile]   hardware thread %u a second: calls into C: device %.0f, time base %.0f, interpreter %.0f, "
                                      "host call %.0f; exits to the interpreter %.0f; context switches %.0f\n",
                              t, r(0, s.calls_by_thread[t][0]), r(1, s.calls_by_thread[t][1]), r(2, s.calls_by_thread[t][2]),
                              r(3, s.calls_by_thread[t][3]), r(4, s.exits_by_thread[t]), r(5, s.switches_by_thread[t]));
@@ -4384,7 +4416,7 @@ void core::profile_end() {
             // external vector it took.
             for (u32 t = 0; t < THREADS; ++t) {
                 char line[400];
-                int at = std::snprintf(line, sizeof line, "[xbox360 profile]   thread %u interrupts a second: decrementer %.0f;", t,
+                int at = std::snprintf(line, sizeof line, "[xbox360 profile]   hardware thread %u interrupts a second: decrementer %.0f;", t,
                                        static_cast<double>(irq_taken[t][32].load(std::memory_order_relaxed) - irq_taken_printed[t][32]) / secs);
                 irq_taken_printed[t][32] = irq_taken[t][32].load(std::memory_order_relaxed);
                 for (u32 v = 0; v < 32; ++v) {
@@ -4448,7 +4480,7 @@ void core::profile_end() {
     // free_where's values: thread 0's timeline is 4 (advancing the machine's events), 10 (the GPU's
     // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).
     static const char *const STATES[16] = {"none", "turn", "guest", "waiting", "timeline events", "timeline collect+wait",
-                                           "compiling", "interrupts", "interrupts'", "9", "timeline GPU steps", "timeline audio",
+                                           "compiling", "interrupts", "interrupts'", "its core's other thread's turn", "timeline GPU steps", "timeline audio",
                                            "command processor", "GPU steps", "held ring's poll", "15"};
     std::vector<std::pair<u64, u32>> hottest; // (samples, block) over all threads
     std::unordered_map<u32, u64> all;
@@ -4464,8 +4496,10 @@ void core::profile_end() {
         for (u64 n : p.states) total += n;
         if (!total) continue;
         if (t == HELPER) continue;
+        // Microsoft's numbering: hardware thread t of core t/2.
         if (t == DEVICE) std::fprintf(stderr, "[xbox360 profile] the device thread: %llu samples:", static_cast<unsigned long long>(total));
-        else std::fprintf(stderr, "[xbox360 profile] thread %u: %llu samples:", t, static_cast<unsigned long long>(total));
+        else if (t == GPUT) std::fprintf(stderr, "[xbox360 profile] the command processor's thread: %llu samples:", static_cast<unsigned long long>(total));
+        else std::fprintf(stderr, "[xbox360 profile] hardware thread %u (core %u): %llu samples:", t, t / 2, static_cast<unsigned long long>(total));
         for (u32 s = 0; s < 16; ++s)
             if (p.states[s]) std::fprintf(stderr, " %s %.1f%%", STATES[s], 100.0 * p.states[s] / total);
         std::fprintf(stderr, "\n");
@@ -4809,7 +4843,15 @@ u32 core::finish_frame() {
                         quick_seen[t] = park_quick[t];
                         out_seen[t] = park_timeouts[t];
                     }
-                    std::fprintf(stderr, " (%llu events)\n", static_cast<unsigned long long>(park_events.load(std::memory_order_relaxed)));
+                    std::fprintf(stderr, " (GPU writes: %llu read pointer, %llu packets', %llu late)",
+                                 static_cast<unsigned long long>(xenos_gpu.cp.written_counts[0].load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(xenos_gpu.cp.written_counts[1].load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(xenos_gpu.cp.written_counts[2].load(std::memory_order_relaxed)));
+                    std::fprintf(stderr, " (%llu events: %llu the GPU's memory writes, %llu ends of interrupt, %llu interrupts raised)\n",
+                                 static_cast<unsigned long long>(park_events.load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(park_event_sources[0].load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(park_event_sources[1].load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(park_event_sources[2].load(std::memory_order_relaxed)));
                 }
             }
         }

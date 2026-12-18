@@ -242,6 +242,9 @@ struct command_fields {
     const char *needs_settle_why{""};
     // The bytes it wanted (the CP releases the kept resolves there first: core::keep_resolves).
     u32 needs_settle_begin{}, needs_settle_end{};
+    // Its capture's time (the counter's ticks) by part, for the profile: vertex buffers, textures, the index buffer, a
+    // resolve's destination.
+    std::array<u32, 4> capture_parts{};
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};

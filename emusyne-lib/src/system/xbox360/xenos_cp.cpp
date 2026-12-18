@@ -651,6 +651,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
     const u32 v = gpu_swap(value, address);
     u8 *p = port.ram + at;
     for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(v >> (8 * i));
+    written_counts[address == rb_rptr_addr ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
     if (port.memory_written) port.memory_written(port.context);
     return true;
 }
@@ -967,6 +968,7 @@ void core::apply_late_writes(bool all) {
     // answered for one the CP or the CPU had written since: a WAIT_REG_MEM passed on it ran the ring ahead of the game
     // (Batman: Arkham City hung after its logos, every time), and one it did not pass waited for the whole renderer.
     if (any && late_writes.empty() && !renderer_writes_later) deferred_writes.clear(), deferred_overflow = false;
+    if (any) written_counts[2].fetch_add(1, std::memory_order_relaxed);
     if (any && port.memory_written) port.memory_written(port.context);
 }
 
@@ -2496,6 +2498,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         u64 bytes = 0;
         for (const auto &m : c.memory) bytes += m.bytes.size();
         capture_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        for (u32 k = 0; k < 4; ++k) capture_part_ticks[k].fetch_add(c.capture_parts[k], std::memory_order_relaxed);
     }
     if (c.needs_settle) {
         // It reads a pending resolve's bytes: once they are in RAM, recorded again.

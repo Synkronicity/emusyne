@@ -90,6 +90,10 @@ struct core {
     // For the guest profiler's report: the counter's ticks spent recording draws and resolves
     // (capture), and the bytes their copies took out of RAM.
     std::atomic<u64> capture_ticks{0}, capture_bytes{0};
+    // The CPU-visible writes it reports (port.memory_written): the read pointer's write-backs, the packets' own made at
+    // once, and the late ones made after the renderer's jobs.
+    std::array<std::atomic<u64>, 3> written_counts{};
+    std::array<std::atomic<u64>, 4> capture_part_ticks{}; // render_command::capture_parts, summed
     // The counter's ticks in the renderer's hooks (handing a batch over, waiting for one, a write
     // after it): host calls at EL1.
     std::atomic<u64> renderer_ticks{0};

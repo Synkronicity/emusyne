@@ -226,6 +226,8 @@ struct core final : jsm_system {
     // 5 collecting, 6 compiling; the device thread's 12 the command processor, 13 the GPU's steps,
     // 14 a held ring's poll), the timeline's steps, and a watchdog's report when they stop.
     std::array<std::atomic<u32>, HOST_THREADS> free_where{};
+    // free_where's for a thread of three-core mode between its turns while the other thread of its core has the core.
+    static constexpr u32 WHERE_SIBLING = 9;
     std::atomic<u64> free_steps{0}, free_watch_steps{0}, free_watch_at{0}, free_until0{0};
     void free_watchdog();
     void free_debug(u64 end);
@@ -399,6 +401,8 @@ struct core final : jsm_system {
     // count each thread last looked at: a park returns at once where an event came since.
     u64 park_most{};
     std::atomic<u64> park_events{0};
+    // park_events by source (the parked line's): the GPU's memory writes, ends of interrupt, interrupts raised.
+    std::array<std::atomic<u64>, 3> park_event_sources{};
     std::atomic<u32> parked{0};
     std::array<u64, THREADS> park_seen{}, park_sleeps{}, park_quick{}, park_timeouts{}, park_ticks{};
     // Three cores (core_mode): a park leaves the chain and the thread's turns pass it by until an
@@ -480,7 +484,8 @@ struct core final : jsm_system {
     int device_loop();
     // Its turn: the GPU's owed steps, the ring's posted write pointer, a held ring's poll. False
     // where the machine stops.
-    bool device_turn();
+    // `me`: the calling host thread's index (DEVICE, or GPUT where the GPU has its own), for its profile state.
+    bool device_turn(u32 me);
     // A held ring's poll on the device thread every this many host counter ticks
     // (XBOX360_DEVICE_POLL_US, default 20); due at device_poll_at.
     u64 device_poll_ticks{}, device_poll_at{};
@@ -1086,6 +1091,7 @@ struct core final : jsm_system {
     void profile_begin();
     void profile_end();
     u64 profile_capture_ticks{}, profile_capture_bytes{};
+    std::array<u64, 4> profile_capture_parts{};
     std::array<u64, 8> profile_tlb_events{};
     std::array<u64, 48> profile_thread_calls{};
     std::array<u64, 3> profile_fold_gate{};

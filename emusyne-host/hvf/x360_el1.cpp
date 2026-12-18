@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <map>
 #include <algorithm>
 #include <chrono>
@@ -271,6 +272,23 @@ void kick_worker(void *, unsigned index) {
     if (index <= WORKERS) kick(workers.vcpu_of[index].load(std::memory_order_acquire));
 }
 
+// Each vCPU's thread's name (cpu_workers::name), for the sampler's labels: a vCPU's number is the order the threads
+// entered the VM in, nothing about what it runs.
+std::array<std::array<char, 64>, 16> vcpu_names{};
+void name_worker(void *, const char *name) {
+    if (const unsigned v = current_vcpu(); v < vcpu_names.size()) {
+        std::snprintf(vcpu_names[v].data(), vcpu_names[v].size(), "%s", name);
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    // The thread's own name for macOS's tools: set on the host, on this thread (the service runs on the vCPU's thread).
+    host_call_request request{+[](void *n) {
+                                  pthread_setname_np(static_cast<const char *>(n));
+                                  return 0;
+                              },
+                              const_cast<char *>(name)};
+    call_host_service(host_service::host_call, &request);
+}
+
 // The machine's clock (the device thread, where the GPU has a thread of its own): some tens of microseconds of work each
 // millisecond, and every guest thread's time behind it when it is late. Under macOS's ordinary priorities it woke up to 76
 // ms late where the guest and the renderer kept every core busy. XBOX360_CLOCK_RT=0: as the others.
@@ -342,6 +360,7 @@ void prepare_workers() {
     g_cpu_workers.sleep = &sleep_worker;
     g_cpu_workers.wake = &wake_worker;
     g_cpu_workers.kick = &kick_worker;
+    g_cpu_workers.name = &name_worker;
     g_guest_abandoned = &abandoned_reason;
     // The host CPU's watchpoints, for the machine's debugging switches (helpers/host_debug.h).
     g_host_debug.watchpoints = &watchpoint_count;
@@ -434,18 +453,27 @@ void x360_wait_until(uint64_t counter) {
 // EMUSYNE_PC_SAMPLE_US=n: a profile of the guest's EL1 (which the host's sampler cannot see into):
 // a thread kicks every vCPU each n microseconds and the kick handler keeps the pc it stopped at, in
 // a ring per vCPU; every 10 s the rings' pcs by symbol (dladdr; the JIT's pool as one).
+// With each pc its link register: the caller where the pc is in a leaf function (a clock read, a lock), else the
+// function's own last call's return (printed as "callers", which only a leaf's are).
 struct pc_ring {
-    std::array<uint64_t, 1 << 16> pc{};
+    std::array<uint64_t, 1 << 16> pc{}, lr{};
     std::atomic<uint32_t> next{};
 };
 std::array<pc_ring, WORKERS + 1> pc_rings;
 std::atomic<bool> pc_sampling{};
-void note_pc(uint64_t pc) {
+void note_pc(uint64_t pc, uint64_t lr) {
     if (!pc_sampling.load(std::memory_order_relaxed)) return;
     const unsigned v = current_vcpu();
     if (v > WORKERS) return;
     pc_ring &r = pc_rings[v];
-    r.pc[r.next.fetch_add(1, std::memory_order_relaxed) & (r.pc.size() - 1)] = pc;
+    const uint32_t at = r.next.fetch_add(1, std::memory_order_relaxed) & (r.pc.size() - 1);
+    r.pc[at] = pc, r.lr[at] = lr;
+}
+// A code address's name: the JIT's pool as one, else its symbol.
+std::string code_name(uint64_t pc) {
+    if (code_memory::contains(pc, 4)) return "[JIT code]";
+    Dl_info info{};
+    return dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : "[unknown]";
 }
 void print_pc_profile_of(unsigned only);
 void print_pc_profile() {
@@ -480,10 +508,35 @@ void print_pc_profile_of(unsigned only) {
     for (auto &[k, n] : by) top.push_back({n, k});
     std::sort(top.rbegin(), top.rend());
     if (only == ~0u) std::fprintf(stderr, "[pc-sample] %llu samples:\n", static_cast<unsigned long long>(total));
+    else if (only < vcpu_names.size() && vcpu_names[only][0])
+        std::fprintf(stderr, "[pc-sample] %llu samples (vCPU %u, %s):\n", static_cast<unsigned long long>(total), only, vcpu_names[only].data());
     else std::fprintf(stderr, "[pc-sample] %llu samples (vCPU %u):\n", static_cast<unsigned long long>(total), only);
     for (size_t i = 0; i < top.size() && i < 30; ++i)
         std::fprintf(stderr, "[pc-sample] %5.1f%% %s\n", 100.0 * static_cast<double>(top[i].first) / static_cast<double>(total ? total : 1),
                      top[i].second.substr(0, 150).c_str());
+    // One vCPU's: the top three's callers by the link register (exact for a leaf function).
+    for (size_t i = 0; only != ~0u && i < top.size() && i < 3; ++i) {
+        if (top[i].second == "[JIT code]") continue;
+        std::map<std::string, uint64_t> callers;
+        const pc_ring &r = pc_rings[only];
+        const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
+        uint64_t of = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+            Dl_info info{};
+            const bool here = !code_memory::contains(r.pc[k], 4) && dladdr(reinterpret_cast<void *>(r.pc[k]), &info) && info.dli_sname &&
+                              top[i].second == info.dli_sname;
+            if (!here) continue;
+            ++of;
+            ++callers[code_name(r.lr[k])];
+        }
+        std::vector<std::pair<uint64_t, std::string>> by;
+        for (auto &[k, c] : callers) by.push_back({c, k});
+        std::sort(by.rbegin(), by.rend());
+        std::fprintf(stderr, "[pc-sample]   %s's callers:", top[i].second.substr(0, 40).c_str());
+        for (size_t k = 0; k < by.size() && k < 5; ++k)
+            std::fprintf(stderr, " %s %.0f%%;", by[k].second.substr(0, 70).c_str(), 100.0 * static_cast<double>(by[k].first) / static_cast<double>(of ? of : 1));
+        std::fprintf(stderr, "\n");
+    }
     // The hottest offsets in the top four symbols (the image's own addresses, for a disassembler).
     for (size_t i = 0; only == ~0u && i < top.size() && i < 4; ++i) {
         std::map<uint64_t, uint64_t> at;
@@ -612,7 +665,7 @@ uint64_t x360_timer(void *, uint64_t pc, uint64_t counter, const timer_registers
 // one page's invalidation; stopped anywhere else, all of them (the next chain's context is not
 // known).
 void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
-    note_pc(pc);
+    note_pc(pc, pc_sampling.load(std::memory_order_relaxed) ? registers.get(30) : 0); // (a register read only while sampling)
     // Through the machine (an arm refused here is not: the kick waited out the runtime's lock and
     // its stubs before this handler).
     if (g_jit_guards.kick_budget) {

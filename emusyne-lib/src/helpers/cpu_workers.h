@@ -19,11 +19,21 @@ struct cpu_workers {
     // handler arms its JIT event pages (jit_guards.h), so its next native block entry leaves for
     // its loop. Optional; it does not end a sleep (wake does).
     void (*kick)(void *host, unsigned index){};
+    // Names the calling thread by what it runs, for the host's tools (sample, Instruments, a debugger) and its own
+    // sampler: the 360's in Microsoft's numbering ("Xenon core 1 (hardware threads 2-3)"). Optional; at most 63 bytes.
+    void (*name)(void *host, const char *name){};
     // Set by the machine: asks its workers to return. The host calls it before the run ends.
     void (*stop)(void *arg){};
     void *stop_arg{};
 };
 inline cpu_workers g_cpu_workers{};
+// The calling thread named (cpu_workers::name) where the host can, once for each change of name.
+inline void name_host_thread(const char *name) {
+    static thread_local const char *named = nullptr;
+    if (!g_cpu_workers.name || named == name) return;
+    named = name;
+    g_cpu_workers.name(g_cpu_workers.host, name);
+}
 // The host's VM left its guest mid-run (a fault it cannot follow, or a stop whose frame could not end):
 // why, else null. The threads that were inside never return, so nothing waits for them. Set by the
 // host adapter once and never cleared (the hooks above are, as its VM ends).

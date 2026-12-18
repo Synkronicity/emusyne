@@ -552,6 +552,18 @@ u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::s
 // the words the draw's index range reaches (from the least index's fetch to the greatest's, four
 // words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer. A pixel
 // shader's fetches (`ps`, by indices it computes) take their buffers whole.
+// The counter's ticks now, for a capture's parts (render_command::capture_parts).
+inline u64 part_ticks() {
+    u64 t;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+struct part_timer {
+    u32 &into;
+    u64 from = part_ticks();
+    ~part_timer() { into += static_cast<u32>(part_ticks() - from); }
+};
+
 bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
                    size_t why_size) {
     u32 lo = 0, hi = 0;
@@ -1360,7 +1372,10 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (prim == 13 && (out.initiator >> 16) % 4) return fail(why, why_size, "a quad list of a partial quad", out.initiator);
     if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
-    if (!copy_vertices(*out.vs, out.vs_met, out.ps.get(), out.ps_met, ram, ram_size, out, why, why_size)) return false;
+    {
+        const part_timer timed{out.capture_parts[0]};
+        if (!copy_vertices(*out.vs, out.vs_met, out.ps.get(), out.ps_met, ram, ram_size, out, why, why_size)) return false;
+    }
     if (!out.needs_settle) {
         static const bool off = test_env("XBOX360_NO_SCREEN_EXTENT") != nullptr;
         u32 x1 = 0, y1 = 0;
@@ -1425,8 +1440,11 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
         }
         ++extent_draw;
     }
-    if (!out.needs_settle && !copy_textures(*out.ps, out.ps_met, ram, ram_size, out, why, why_size)) return false;
-    if (!out.needs_settle && !copy_textures(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    {
+        const part_timer timed{out.capture_parts[1]};
+        if (!out.needs_settle && !copy_textures(*out.ps, out.ps_met, ram, ram_size, out, why, why_size)) return false;
+        if (!out.needs_settle && !copy_textures(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    }
     if (out.needs_settle) return true;
     out.what = render_command::kind::draw;
     recorded = true;
@@ -1770,6 +1788,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         out.dest_extent = dest_bytes;
         const bool covers = !slice3d && !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
                             (out.rect_h >= height || !(out.rect_h & 31)) && u64{dest} + dest_bytes <= ram_size;
+        const part_timer timed_dest{out.capture_parts[3]};
         if (covers) out.memory.push_back({dest, {}});
         else if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
                               why_size)) {
@@ -2045,6 +2064,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
                 out.needs_settle_begin = dma_base & ~(out.index_32 ? 3u : 1u), out.needs_settle_end = out.needs_settle_begin + bytes;
                 return true;
             }
+            const part_timer timed{out.capture_parts[2]};
             if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))
                 return false;
         }
