@@ -451,6 +451,11 @@ void print_pc_profile_of(unsigned only);
 void print_pc_profile() {
     print_pc_profile_of(~0u);
     print_pc_profile_of(0);
+    // EMUSYNE_PC_SAMPLE_VCPU=n: that vCPU's too; =each: every vCPU's past the first, one by one.
+    static const char *also = std::getenv("EMUSYNE_PC_SAMPLE_VCPU");
+    if (also && !std::strcmp(also, "each"))
+        for (unsigned v = 1; v <= WORKERS; ++v) print_pc_profile_of(v);
+    else if (also && std::strtoul(also, nullptr, 10) != 0) print_pc_profile_of(static_cast<unsigned>(std::strtoul(also, nullptr, 10)));
 }
 void print_pc_profile_of(unsigned only) {
     std::map<std::string, uint64_t> by;
@@ -474,7 +479,8 @@ void print_pc_profile_of(unsigned only) {
     std::vector<std::pair<uint64_t, std::string>> top;
     for (auto &[k, n] : by) top.push_back({n, k});
     std::sort(top.rbegin(), top.rend());
-    std::fprintf(stderr, "[pc-sample] %llu samples%s:\n", static_cast<unsigned long long>(total), only == ~0u ? "" : " (vCPU 0)");
+    if (only == ~0u) std::fprintf(stderr, "[pc-sample] %llu samples:\n", static_cast<unsigned long long>(total));
+    else std::fprintf(stderr, "[pc-sample] %llu samples (vCPU %u):\n", static_cast<unsigned long long>(total), only);
     for (size_t i = 0; i < top.size() && i < 30; ++i)
         std::fprintf(stderr, "[pc-sample] %5.1f%% %s\n", 100.0 * static_cast<double>(top[i].first) / static_cast<double>(total ? total : 1),
                      top[i].second.substr(0, 150).c_str());
