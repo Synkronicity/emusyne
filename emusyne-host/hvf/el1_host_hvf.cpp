@@ -2197,6 +2197,7 @@ int enter(int (*fn)(void *), void *arg) {
                         ri.protection, ri.max_protection, ri.external_pager,
                         identity_memory::contains(pg, pb) ? 1 : 0,
                         file[0] ? file : "<anonymous-or-unidentified>");
+                if (identity_memory::contains(pg, pb)) identity_memory::describe(fva);
             }
             uint64_t fp = 0;
             hv_vcpu_get_reg(vcpu, HV_REG_FP, &fp);

@@ -6,6 +6,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <libproc.h>
+#include <dlfcn.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
 #include <crt_externs.h>
@@ -26,6 +27,13 @@ namespace {
 std::mutex owned_lock;
 std::vector<span> owned;
 bool started{};
+// Each range added, with the code that added it (its caller and that caller's), for describe(): which registration made a
+// page the VM's when the host has since put something else there.
+struct added_range {
+    uint64_t address, bytes;
+    const void *by, *by_caller;
+};
+std::vector<added_range> added_log;
 template<class Visit> bool regions(Visit visit) {
     mach_vm_address_t cursor = 0;
     while (true) {
@@ -117,6 +125,7 @@ bool add(void *pointer, size_t bytes) {
     const auto end = (address + bytes + granule - 1) & ~(granule - 1);
     if (end > (1ull << 40)) return false;
     std::lock_guard lock(owned_lock);
+    added_log.push_back({begin, end - begin, __builtin_return_address(0), __builtin_return_address(1)});
     owned.push_back({begin, end - begin});
     std::sort(owned.begin(), owned.end(), [](auto a, auto b) { return a.address < b.address; });
     size_t out = 0;
@@ -308,6 +317,23 @@ bool contains(uint64_t address, size_t bytes) {
     return false;
 }
 
+void describe(uint64_t address) {
+    std::lock_guard lock(owned_lock);
+    for (const auto &s : owned)
+        if (address - s.address < s.bytes)
+            std::fprintf(stderr, "[el1-identity]   %#llx in the VM's span %#llx + %#llx\n", static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(s.address), static_cast<unsigned long long>(s.bytes));
+    for (const auto &a : added_log) {
+        if (address - a.address >= a.bytes) continue;
+        Dl_info by{}, caller{};
+        dladdr(a.by, &by);
+        dladdr(a.by_caller, &caller);
+        std::fprintf(stderr, "[el1-identity]   added as %#llx + %#llx by %s (from %s)\n", static_cast<unsigned long long>(a.address),
+                     static_cast<unsigned long long>(a.bytes), by.dli_sname ? by.dli_sname : "?",
+                     caller.dli_sname ? caller.dli_sname : "?");
+    }
+}
+
 std::vector<span> snapshot() {
     std::lock_guard lock(owned_lock);
     return owned;
@@ -330,6 +356,7 @@ bool adopt(uint64_t) { return false; }
 bool forget(uint64_t, size_t) { return false; }
 void *reserve(size_t, uint64_t) { return nullptr; }
 std::vector<span> snapshot() { return {}; }
+void describe(uint64_t) {}
 void restore(std::vector<span>) {}
 std::vector<span> intersections(uint64_t, size_t) { return {}; }
 bool contains(uint64_t, size_t) { return false; }
