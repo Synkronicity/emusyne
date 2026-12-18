@@ -167,7 +167,12 @@ void set_timer_handler(timer_handler handler, void *opaque) {
     service_timer_opaque = opaque;
 }
 
+static bool running_guest_code();
+uint64_t host_thread_counter();
 uint64_t guest_counter() {
+    // Code outside the VM (a host thread, as the 360's command processor; a vCPU's thread between its exits) reads the
+    // VM's counter as the host converts it: the host's own cntvct_el0 has another offset.
+    if (!running_guest_code()) return host_thread_counter();
     uint64_t value;
     asm volatile("isb\n mrs %0, cntvct_el0" : "=r"(value)::"memory");
     return value;
@@ -770,17 +775,24 @@ bool map_resident_memory(uint64_t address, const void *backing_page, size_t byte
     const uintptr_t backing = reinterpret_cast<uintptr_t>(backing_page);
     if (!tables_ready || ((address | backing | bytes) & 4095) || !bytes) return false;
     const bool inside = running_guest_code();
-    const runtime_guard held;
-    for (const auto &span : resident_backings) {
-        if (backing < span.host || backing - span.host >= span.bytes ||
-            bytes > span.bytes - (backing - span.host)) continue;
-        if (!resident_tables.map(address, span.ipa + backing - span.host, bytes, writable, inside))
-            return false;
-        resident_stats.mappings += bytes / 4096;
-        if (!inside) request_flush();
-        return true;
+    bool mapped = false;
+    {
+        const runtime_guard held;
+        for (const auto &span : resident_backings) {
+            if (backing < span.host || backing - span.host >= span.bytes ||
+                bytes > span.bytes - (backing - span.host)) continue;
+            if (!resident_tables.map(address, span.ipa + backing - span.host, bytes, writable, inside))
+                return false;
+            resident_stats.mappings += bytes / 4096;
+            mapped = true;
+            break;
+        }
     }
-    return false;
+    // The flush asked for with the runtime's lock let go (here and below): it asks each vCPU to exit (hv_vcpus_exit takes
+    // the framework's lock), and a vCPU's thread between its exits may be waiting for the runtime's lock. A host thread
+    // (the 360's command processor re-arming the RAM write log's pages) had held one waiting for the other.
+    if (mapped && !inside) request_flush();
+    return mapped;
 }
 
 bool map_resident_linear_page(uint32_t linear, const void *backing, bool writable) {
@@ -789,16 +801,20 @@ bool map_resident_linear_page(uint32_t linear, const void *backing, bool writabl
 
 bool protect_resident_memory(uint64_t address, size_t bytes, bool readable, bool writable) {
     const bool inside = running_guest_code();
-    const runtime_guard held;
-    if (!tables_ready || !resident_tables.protect(address, bytes, readable, writable, inside)) return false;
+    {
+        const runtime_guard held;
+        if (!tables_ready || !resident_tables.protect(address, bytes, readable, writable, inside)) return false;
+    }
     if (!inside) request_flush();
     return true;
 }
 
 bool unmap_resident_memory(uint64_t address, size_t bytes) {
     const bool inside = running_guest_code();
-    const runtime_guard held;
-    if (!tables_ready || !resident_tables.unmap(address, bytes, inside)) return false;
+    {
+        const runtime_guard held;
+        if (!tables_ready || !resident_tables.unmap(address, bytes, inside)) return false;
+    }
     if (!inside) request_flush();
     return true;
 }
