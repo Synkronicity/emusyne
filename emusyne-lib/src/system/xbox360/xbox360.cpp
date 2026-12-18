@@ -4286,6 +4286,10 @@ void core::profile_begin() {
     if (g_vcpu_sampling) g_vcpu_sampling(true);
     for (auto &p : profile_samples) p = {};
     for (u32 i = 0; i < 16; ++i) irq_hist_printed[i] = irq_hist[i].load(std::memory_order_relaxed);
+    // Each thread's interrupts by vector from here (the profile's rates had divided every one since the machine
+    // started by the profile's seconds: Red Dead's town showed ~8 times the interrupts it took).
+    for (u32 t = 0; t < THREADS; ++t)
+        for (u32 v = 0; v <= 32; ++v) irq_taken_printed[t][v] = irq_taken[t][v].load(std::memory_order_relaxed);
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
     for (u32 k = 0; k < 4; ++k) profile_capture_parts[k] = xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed);
