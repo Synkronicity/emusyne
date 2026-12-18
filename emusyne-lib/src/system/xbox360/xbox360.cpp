@@ -647,13 +647,12 @@ int core::worker_loop(unsigned index) {
         name_host_thread(gpu_thread ? "360 devices (clock, audio, disc)" : "360 devices and Xenos command processor");
         return device_loop();
     }
-    if (index == GPUT && gpu_thread && g_cpu_workers.host_thread_setup && test_env("XBOX360_GPU_HOST") && test_env("XBOX360_GPU_HOST")[0] == '1') {
-        // XBOX360_GPU_HOST=1 (not yet the default): the command processor on a host thread of its own, outside the VM. Red
-        // Dead Redemption's town 21-23 pictures a second against 19-20, its renderer calls direct and its waits a
-        // condition variable's. Not the default: of four town runs (after the fix for its last-out wake, below) three
-        // ended early: two crashes (a fault at 0x18; one silent) and a VM thread's fault on memory that had become a Metal
-        // file mapping (the helper adding to the machine's shared jobs), what a host thread allocates not kept for the
-        // VM as its workers' heaps are. This vCPU waits for it, so the machine's workers end as before.
+    if (index == GPUT && gpu_thread && g_cpu_workers.host_thread_setup && !(test_env("XBOX360_GPU_HOST") && test_env("XBOX360_GPU_HOST")[0] == '0')) {
+        // The command processor on a host thread of its own, outside the VM (XBOX360_GPU_HOST=0: on this vCPU, as before).
+        // Red Dead Redemption's town 21.2 pictures a second against 19.6 (four runs each, alternating, a quiet window), its
+        // renderer calls direct and its waits a condition variable's; its capture costs the same either way. What edits the
+        // VM's page tables (the RAM write log's re-arm, kept pages) is this vCPU's errand (in_gpu_vcpu), inside the VM: from
+        // the host thread it corrupted memory. This vCPU waits for it, so the machine's workers end as before.
         name_host_thread("360 GPU vCPU (its command processor on the host)");
         gpu_host_done.store(false, std::memory_order_relaxed);
         gpu_on_host.store(true, std::memory_order_release);
