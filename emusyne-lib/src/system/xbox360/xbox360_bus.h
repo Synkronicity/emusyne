@@ -267,6 +267,9 @@ struct core final : jsm_system {
     std::array<u64, CORES> core_timer_at{}, core_slice_end{};
     // Whether each thread ran at its last turn (its sibling's chunks end at the slice while it does).
     std::array<bool, THREADS> core_runnable{};
+    // Whether each thread's last turn ended at a spin hint (PPC::core::spin_yield): its sibling's hint does not hand the
+    // core back to it.
+    std::array<bool, THREADS> core_spun{};
     // The host thread a guest thread's bell wakes and kicks.
     u32 worker_of(u32 t) const { return core_mode && t < THREADS ? t / 2 : t; }
     // The calling host thread's core (-1: none), while it runs a core's loop.

@@ -1078,6 +1078,27 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const auto next_address = [&](u64 v) { return sf ? v : (v & 0xffffffffull); };
 
+    // or r31,r31,r31, the very-low-priority hint at the top of the kernel's spin loops (its spin lock at 0x80070178, its
+    // rendezvous' waits): where the machine says this thread's sibling on its host thread has work (core::spin_yield),
+    // out after it with the chunk ended (an event exit), 2 noted for the machine, so the sibling runs rather than this
+    // spinning out its slice. Else nothing: the hint is a no-op.
+    if (op == 0x7ffffb78u) {
+        if (L.spin_yield) {
+            a.ldr_off(T1, CPU, L.spin_yield, 1);
+            const u32 stay = a.cbz(T1);
+            write_back();
+            refund(index);
+            a.movz(T1, 2, 0, false);
+            a.str_off(T1, CPU, L.spin_yield, 1);
+            a.mov_imm(T0, next_address(cia + 4));
+            a.str_off(T0, CPU, L.pc, 8);
+            a.mov_imm(T0, L.exit_event);
+            a.str_off(T0, RS, L.rs_exit, 1);
+            leave();
+            a.bind(stay, a.pos());
+        }
+        return result::done;
+    }
     if (id == op_id::addi || id == op_id::addis) {
         if (!room({rd, ra})) return result::end_before;
         const i64 imm = id == op_id::addi ? f_simm(op) : static_cast<i64>(f_simm(op)) * 65536;

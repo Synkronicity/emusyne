@@ -69,12 +69,14 @@ struct layout {
     u32 profile_pc{};
     // core::irq_hint: native mtmsrd that sets EE leaves only while it is set (0: always leaves).
     u32 irq_hint{};
+    // core::spin_yield: native or r31,r31,r31 leaves while it is set (0: never).
+    u32 spin_yield{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
     // Free running's count of cycles emulated (run_state::count): x15 counts native code's
     // instructions down from 0 at each entry and is added there at every way out and before a
     // call. device_cycles: what one device access costs in it (XBOX360_DEVICE_CYCLES; at most 4095).
     u32 rs_count{}, device_cycles{};
-    u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{};
+    u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{}, exit_event{};
     bool ready{};
     // A device's access from native code (rule 3: an I/O instruction stays in native code): the
     // CI's I/O cell's work, called as u32 io_access(core *, run_state *, u64 shape) with the guest

@@ -56,7 +56,7 @@ struct alignas(16) cell {
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
 
-enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee, event, mode };
+enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee, event, mode, yield };
 
 struct run_state {
     i64 budget{};
@@ -173,7 +173,7 @@ struct counters {
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
-        native_stale{}, native_published{}, guard_exits{}, event_exits{}, fp_off_entries{}, native_run{};
+        native_stale{}, native_published{}, guard_exits{}, event_exits{}, yield_exits{}, fp_off_entries{}, native_run{};
     // Native code's calls into C by kind (census): device, time base, interpreter, host call.
     u64 native_calls[4]{};
     // The same by thread (PIR), with each thread's exits to the interpreter and context switches.

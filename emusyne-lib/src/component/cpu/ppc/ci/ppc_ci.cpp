@@ -2160,10 +2160,14 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.irq_hint = at(&c.irq_hint);
     // XBOX360_JIT_EE_EXIT=1: native mtmsrd leaves at every EE set, as before the hint.
     if (L.irq_hint >= 4096 || std::getenv("XBOX360_JIT_EE_EXIT")) L.irq_hint = 0;
+    // XBOX360_NO_SPIN_YIELD=1: native code never leaves at the spin hint.
+    L.spin_yield = at(&c.spin_yield);
+    if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
     L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
     L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
     L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
+    L.exit_event = static_cast<u8>(exit_kind::yield);
     L.exit_mode = static_cast<u8>(exit_kind::mode);
     L.io_access = reinterpret_cast<void *>(&jit_io_access);
     L.read_tb = reinterpret_cast<void *>(&jit_read_tb);
@@ -2416,6 +2420,11 @@ u64 engine::run(core &c, u64 budget) {
                 // Native mtmsrd set EE: the machine asked for a pending interrupt, as core::run asks.
                 if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
                 break;
+            case exit_kind::yield:
+                // Native code at a spin hint, its sibling on this host thread waiting (core::spin_yield): the chunk
+                // ends after it, for the sibling's turn.
+                ++stats.yield_exits;
+                return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
             case exit_kind::event:
                 // A kick armed this thread's event pages (free running: an interrupt for it): the
                 // chunk ends at this block's entry, nothing of it run, for the thread to take it.
@@ -2831,6 +2840,7 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.side_tails), static_cast<unsigned long long>(jit::side_tails_compiled.load()));
     std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
     std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-jit] spin hints that handed the core to its other thread %llu\n", static_cast<unsigned long long>(s.yield_exits));
     std::fprintf(stderr, "[ppc-jit] guard exits %llu, event exits %llu (at back edges %llu); chains entered in the FP-off context %llu, VEC-off %llu, both %llu; with FPSCR[RN] not nearest %llu\n",
                  static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.event_exits),
                  static_cast<unsigned long long>(s.back_edge_events),

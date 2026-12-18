@@ -1988,6 +1988,7 @@ void core::run_free(u64 budget) {
             // others set theirs in), a core's first thread spun for its partner, which could not run, until its
             // decrementer, up to 43 s: no picture by 15 s (a build whose timing had moved hung 1 boot in 3 so).
             core_runnable.fill(true);
+            core_spun = {};
             park_until = park_began = {};
         }
         for (u32 t = 0; t < THREADS; ++t) free_cycles_from[t] = threads[t].cycles;
@@ -3649,11 +3650,17 @@ void core::core_loop(u32 w, u64 end) {
             // thread, with work of its own by then, had run first and with no end to its chunk but its own timers, the
             // other's interrupt waiting 50 ms and more, or, where this one spun for the other, up to its decrementer's
             // 43 s (2026-12-16: a game started after another, its boot standing 40 s at a time).
+            // A quarter slice after its sibling handed the core over at a spin hint: the sibling looks at what it spins on
+            // again soon (it may wait on another core's thread, a few microseconds away).
             core_slice_end[w] = core_runnable[t ^ 1] || free_bells[t ^ 1].rung.load(std::memory_order_seq_cst)
-                                    ? host_clock.counter() + core_slice_ticks
+                                    ? host_clock.counter() + (core_spun[t ^ 1] ? core_slice_ticks / 4 : core_slice_ticks)
                                     : 0;
             tls_cpu = &threads[t];
+            // Its spin hint hands the core over where the other had work at its last turn and did not end that turn at
+            // a spin hint itself (two spinning would trade the core at every round of their loops).
+            std::atomic_ref<u8>(threads[t].spin_yield).store(core_runnable[t ^ 1] && !core_spun[t ^ 1] ? 1 : 0, std::memory_order_relaxed);
             core_runnable[t] = free_turn(threads[t]);
+            core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
             ran = ran || core_runnable[t];
         }
         core_slice_end[w] = 0;

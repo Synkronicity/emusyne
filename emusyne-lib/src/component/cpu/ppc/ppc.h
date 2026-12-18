@@ -413,6 +413,11 @@ struct core {
     // looks and finds none (its external_check). Native mtmsrd that sets EE leaves for the loop to
     // take one only while this is set; 1 (look) until the machine has looked.
     u8 irq_hint{1};
+    // A Xenon core's two threads on one host thread (the machine's three-core mode): 1 for a turn where this thread's
+    // sibling had work at its last, and native code then leaves at a spin loop's very-low-priority hint (or
+    // r31,r31,r31, the kernel's spin locks and rendezvous), its chunk ended so the sibling runs, as the core gives the
+    // other thread the issue slots; native code sets 2 as it leaves so. 0: never.
+    u8 spin_yield{};
     // While core::run executes one instruction: an access may abandon it (interrupt_taken thrown, as for a page fault) and
     // have it run again. Never in native code or a block's cells, nor in a host call's own accesses.
     bool abandonable{};
