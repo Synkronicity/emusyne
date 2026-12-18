@@ -633,6 +633,8 @@ struct core final : jsm_system {
     static bool title_hypercall(void *context, u8 fn);
     static bool title_hypercall_plan(u8 fn, X86::native_hypercall_plan &plan);
     bool title_runs(u32 title_id, bool watched);
+    u32 title_image_size{}; // the title's image, at 10000h, by its header: 0 while there is none
+    void apply_fixes_before_entry();
     bool title_loaded();
     bool linear_physical(u32 linear, u32 &physical);
     void set_disc_title(const title_info &title);

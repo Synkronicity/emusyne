@@ -679,10 +679,12 @@ bool core::title_runs(u32 title_id, bool watched) {
     if (!word(image, magic) || magic != 0x48454258u /* XBEH */ || !word(image + 0x104, base) || base != image ||
         !word(image + 0x10c, size) || !word(image + 0x118, certificate) || !word(certificate + 8, id) ||
         id != title_id) {
+        title_image_size = 0;
         title_entered = false;
         title_eip_watch = watched ? 0 : ram_size;
         return false;
     }
+    title_image_size = size;
     if (!title_entered && cpu.regs.EIP >= base && cpu.regs.EIP - base < size) enter_title(watched);
     title_eip_watch = title_entered ? 0 : size;
     return title_entered;
@@ -763,6 +765,7 @@ void core::apply_title_fixes() {
         }
     }
     if (title_fixes.empty() || !title_runs(title, false)) {
+        if (!title_fixes.empty() && title_image_size) apply_fixes_before_entry();
         patch_widescreen.store(false, std::memory_order_relaxed);
         return;
     }
@@ -839,6 +842,48 @@ void core::apply_title_fixes() {
     bool wide = false;
     for (const title_fix_state &fix : title_fixes) wide |= fix.user && fix.widescreen && fix.applied && !fix.refused;
     patch_widescreen.store(wide, std::memory_order_relaxed);
+}
+
+// Between the image's load and the title's first instruction. Where a frame's work runs inside one of the CPU's longer
+// runs, the title's start can come and go between two looks, and a fix found only later is left out. So a fix whose
+// sites all lie in the title's image is written as soon as every site holds the bytes it was made for: code the title has
+// not run yet cannot be caught halfway. A site still being loaded (not mapped, or other bytes) is looked at again next
+// time; nothing is refused here. Fixes with a site outside the image (the kernel's) wait for the start, as before.
+void core::apply_fixes_before_entry() {
+    constexpr u32 image = 0x10000u;
+    const u32 eip = cpu.regs.EIP;
+    for (title_fix_state &fix : title_fixes) {
+        if (fix.refused || fix.sites.empty()) continue;
+        bool ready = true;
+        for (const auto &site : fix.sites) {
+            const u32 bytes = static_cast<u32>(site.was.size());
+            if (site.address < image || site.address - image > title_image_size || title_image_size - (site.address - image) < bytes ||
+                (eip >= site.address && eip - site.address < bytes)) {
+                ready = false;
+                break;
+            }
+            for (u32 n = 0; ready && n < bytes;) {
+                const u32 linear = site.address + n, run = std::min<u32>(bytes - n, 0x1000u - (linear & 0xfffu));
+                u32 physical;
+                ready = linear_physical(linear, physical) && !std::memcmp(ram_at(physical), site.was.data() + n, run);
+                n += run;
+            }
+            if (!ready) break;
+        }
+        if (!ready) continue;
+        for (const auto &site : fix.sites)
+            for (u32 n = 0; n < site.now.size();) {
+                const u32 linear = site.address + n, run = std::min<u32>(static_cast<u32>(site.now.size()) - n, 0x1000u - (linear & 0xfffu));
+                u32 physical;
+                (void)linear_physical(linear, physical);
+                X86::host_mmu::device_write(*this, physical, site.now.data() + n, run);
+                n += run;
+            }
+        std::fprintf(stderr, "[xbox] title fix applied before the title started: %s (%zu sites, frame %llu)%s\n", fix.what.c_str(),
+                     fix.sites.size(), static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
+        fix.applied = true;
+        if (fix.user) network_held_by_patch = true;
+    }
 }
 
 // 0F FF 01, ahead of a HLT a title's fix put in a loop that polls with nothing to wait on: the HLT wakes after the next
