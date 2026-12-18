@@ -93,6 +93,8 @@ struct core {
     // The CPU-visible writes it reports (port.memory_written): the read pointer's write-backs, the packets' own made at
     // once, and the late ones made after the renderer's jobs.
     std::array<std::atomic<u64>, 3> written_counts{};
+    // ram_write's writes not told as CPU-visible events (port.memory_written): the extents' constants.
+    bool quiet_writes{};
     std::array<std::atomic<u64>, 4> capture_part_ticks{}; // render_command::capture_parts, summed
     // The counter's ticks in the renderer's hooks (handing a batch over, waiting for one, a write
     // after it): host calls at EL1.

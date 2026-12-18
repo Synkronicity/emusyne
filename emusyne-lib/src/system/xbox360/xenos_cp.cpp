@@ -652,7 +652,7 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
     u8 *p = port.ram + at;
     for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(v >> (8 * i));
     written_counts[address == rb_rptr_addr ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
-    if (port.memory_written) port.memory_written(port.context);
+    if (port.memory_written && !quiet_writes) port.memory_written(port.context);
     return true;
 }
 
@@ -1442,8 +1442,16 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             report_unmodelled("xenos CP", "EVENT_WRITE_EXT: the screen extents written as the whole range (no draw's pixels tracked; Xenia's)");
             const u32 mode = address & 3, at = address & ~3u;
             static constexpr u16 EXTENTS[6] = {0, 8192 >> 3, 0, 8192 >> 3, 0, 1};
+            // Not told to the machine as a write a parked thread may wait on (port.memory_written): no CPU waits on a
+            // draw's extents, and Red Dead Redemption's ~50,000 a second (three words each) ended its D3D wait's park
+            // ~150,000 times a second, its core never asleep.
+            quiet_writes = true;
             for (u32 n = 0; n < 3; ++n)
-                if (!ram_write((at + 4 * n) | mode, u32{EXTENTS[2 * n]} | u32{EXTENTS[2 * n + 1]} << 16, why, why_size, true)) return false;
+                if (!ram_write((at + 4 * n) | mode, u32{EXTENTS[2 * n]} | u32{EXTENTS[2 * n + 1]} << 16, why, why_size, true)) {
+                    quiet_writes = false;
+                    return false;
+                }
+            quiet_writes = false;
             return write_register(REG::VGT_EVENT_INITIATOR, initiator & 0x3f, why, why_size);
         }
         case EVENT_WRITE_ZPD: {
