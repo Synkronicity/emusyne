@@ -92,6 +92,21 @@ constexpr u8 knights_name_was[] = {0x0f, 0xbe, 0xd1}, knights_name_now[] = {0x0f
 constexpr code_site knights_sites[] = {{0x8002a92c, knights_name_was, knights_name_now}};
 constexpr title_fix knights_fixes[] = {{"kernel 4627's FATX name check reads characters unsigned", knights_sites}};
 
+// Xbox Music Mixer, USA; title 4D53005A. At its start and on each tray change it looks at the disc: one with a
+// default.xbe is an Xbox game disc, and XAPI's check at 000D0284 must find it authentic or the title hands it to the
+// dashboard (XLaunchNewImage with no image). The check reads the drive's authentication page (MODE SENSE 3Eh) for a
+// disc authenticated in its Xbox partition, then the disc's security sector (READ DVD STRUCTURE, layer FEh), and
+// verifies the sector's certificate timestamp, SHA-1 and RSA signature. A disc image has no security sector and the
+// drive cannot authenticate it, so the title went back to the dashboard on every start. The check returns success
+// here; its other caller, XAPI's start, ignores the result. So another game's disc put in while the title runs is
+// taken as its own, not handed to the dashboard.
+constexpr u8 music_mixer_check_was[] = {0x55, 0x8b, 0xec, 0x81, 0xec, 0xcc, 0x06, 0x00,
+                                        0x00, 0xa1, 0x18, 0x01, 0x01, 0x00, 0x53, 0x33},
+             music_mixer_check_now[] = {0x33, 0xc0, 0xc3, 0x81, 0xec, 0xcc, 0x06, 0x00,
+                                        0x00, 0xa1, 0x18, 0x01, 0x01, 0x00, 0x53, 0x33};
+constexpr code_site music_mixer_sites[] = {{0x000d0284, music_mixer_check_was, music_mixer_check_now}};
+constexpr title_fix music_mixer_fixes[] = {{"its disc authenticity check passes", music_mixer_sites}};
+
 // Dead or Alive Ultimate's two discs share a title ID and default.xbe, a loader: the widescreen is
 // Dead or Alive 2 Ultimate's, the second disc's game, whose data is in DOA2/.
 struct title_entry { u32 id; title_quirks quirks; };
@@ -349,6 +364,7 @@ constexpr title_entry titles[] = {
     {0x5451000d, {.widescreen = true}}, // WWE Raw 2
     {0x4156001e, {.widescreen = true}}, // X-Men Legends
     {0x41560047, {.widescreen = true}}, // X-Men Legends 2: Rise of Apocalypse
+    {0x4d53005a, {.fixes = music_mixer_fixes}}, // Xbox Music Mixer
     {0x4b4e0038, {.drive_timing = 2}}, // Xiaolin Showdown
 };
 constexpr bool title_ids_unique() {
