@@ -264,6 +264,12 @@ struct buffer {
     void rev32_8h(u32 vd, u32 vn) { put(0x6E600800u | vn << 5 | vd); }
     // Widen with sign: the low (or, 2, high) half's elements to twice their size.
     void sxtl_4s(u32 vd, u32 vn) { put(0x0F10A400u | vn << 5 | vd); }
+    void uxtl_4s(u32 vd, u32 vn) { put(0x2F10A400u | vn << 5 | vd); }
+    // UQXTN/UQXTN2: unsigned saturating narrows (words to halfwords, halfwords to bytes).
+    void uqxtn_4h(u32 vd, u32 vn) { put(0x2E614800u | vn << 5 | vd); }
+    void uqxtn2_8h(u32 vd, u32 vn) { put(0x6E614800u | vn << 5 | vd); }
+    void uqxtn_8b(u32 vd, u32 vn) { put(0x2E214800u | vn << 5 | vd); }
+    void uqxtn2_16b(u32 vd, u32 vn) { put(0x6E214800u | vn << 5 | vd); }
     void sxtl2_4s(u32 vd, u32 vn) { put(0x4F10A400u | vn << 5 | vd); }
     void sxtl_8h(u32 vd, u32 vn) { put(0x0F08A400u | vn << 5 | vd); }
     void sxtl2_8h(u32 vd, u32 vn) { put(0x4F08A400u | vn << 5 | vd); }

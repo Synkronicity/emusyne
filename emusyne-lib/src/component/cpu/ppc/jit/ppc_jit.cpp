@@ -2629,6 +2629,44 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         }
         return result::done;
     }
+    // vcmpbfp (and vcmpbfp128): each word's bit 31 when vA > vB (not within), bit 30 when vA < -vB, a
+    // NaN setting both (the interpreter's cmpbfp_), the inputs flushed as fcmp's; the record form's
+    // CR6 bit 1 (EQ's place) when every word was within bounds. Native, not a call into C: Rise of
+    // the Tomb Raider's culling ran it some 220,000 times a second through the interpreter.
+    if (bid == op_id::vcmpbfp) {
+        uses_vec = true;
+        vbase();
+        a.mov_imm(T0, 0x7f800000u);
+        a.dup_4s_w(30, T0);
+        a.mov_imm(T0, 0x80000000u);
+        a.dup_4s_w(31, T0);
+        for (u32 r = 0; r < 2; ++r) {
+            vld(r, r == 0 ? va : vb);
+            a.and_16b(29, r, 30);
+            a.cmeq0_4s(29, 29);
+            a.and_16b(28, r, 31);
+            a.bsl_16b(29, 28, r);
+            a.orr_16b(r, 29, 29);
+        }
+        a.fcmge_4s(2, 1, 0);    // a <= b
+        a.fneg_4s(28, 1);       // -b
+        a.fcmge_4s(3, 0, 28);   // a >= -b
+        a.bic_16b(2, 31, 2);    // 0x80000000 where not a <= b
+        a.mov_imm(T0, 0x40000000u);
+        a.dup_4s_w(30, T0);
+        a.bic_16b(3, 30, 3);    // 0x40000000 where not a >= -b
+        a.orr_16b(2, 2, 3);
+        vst(2, d);
+        if (op & (v128 ? 0x40u : 0x400u)) {
+            a.umaxv_16b(3, 2);
+            a.fmov_w_s(T1, 3);
+            a.cmp_imm(T1, 0, false);
+            a.cset(T1, EQ, false);
+            a.lsl_imm(T1, T1, 1, false);
+            a.str_off(T1, CPU, L.crf + 6, 1);
+        }
+        return result::done;
+    }
     // vsel: vA's bits where vC's are clear, vB's where set (a bsl with vC as the mask); vsel128's
     // mask is vD's old value.
     if (bid == op_id::vsel) {
@@ -3317,6 +3355,46 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             a.bind(skip, a.pos());
         }
         for (u32 at : done) a.bind(at, a.pos());
+        return result::done;
+    }
+    // vpkuwus and vpkuhus (and their 128 forms): unsigned words to halfwords, or halfwords to bytes,
+    // with unsigned saturation, vA's then vB's (the interpreter's pack<.., true>); VSCR[SAT] where a
+    // narrowed value widened back differs from its element. Native, not calls into C (Rise of the
+    // Tomb Raider: some 3,000 a second between them).
+    if (bid == op_id::vpkuwus || bid == op_id::vpkuhus) {
+        if (!L.vscr) return result::end_before;
+        uses_vec = true;
+        vbase();
+        vld(0, va);
+        vld(1, vb);
+        if (bid == op_id::vpkuwus) {
+            a.uqxtn_4h(2, 0);
+            a.uqxtn2_8h(2, 1);
+            a.uxtl_4s(3, 2);
+            a.uxtl2_4s(4, 2);
+            a.v3(buffer::V_CMEQ, 2, 3, 3, 0);
+            a.v3(buffer::V_CMEQ, 2, 4, 4, 1);
+        } else {
+            a.rev32_8h(0, 0);
+            a.rev32_8h(1, 1);
+            a.uqxtn_8b(2, 0);
+            a.uqxtn2_16b(2, 1);
+            a.uxtl_8h(3, 2);
+            a.uxtl2_8h(4, 2);
+            a.cmeq_8h(3, 3, 0);
+            a.cmeq_8h(4, 4, 1);
+        }
+        a.and_16b(3, 3, 4);
+        a.uminv_16b(3, 3);
+        a.fmov_w_s(T0, 3);
+        a.cmp_imm(T0, 0xff, false);
+        a.cset(T0, NE, false);
+        a.ldr_off(T1, CPU, L.vscr, 4);
+        a.orr(T1, T1, T0, false);
+        a.str_off(T1, CPU, L.vscr, 4);
+        if (bid == op_id::vpkuwus) a.rev32_8h(2, 2);
+        else a.rev32_16b(2, 2);
+        vst(2, d);
         return result::done;
     }
     // vpkswss: words to halfwords with signed saturation, vA's then vB's (element i at lane i ^ 1);
