@@ -152,9 +152,11 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 // coordinates just under an edge means the texel below (Knights of the Old Republic's text, a 1/8 of the card's
 // 1/256 step under).
 vec2 nearest_texel(vec2 t){return floor(t+1.0/8192.0)+0.5;}
-// Above 1x (tex_info bit 25) the image may have more texels than the console's texture: a scene drawn at the render
-// scale, read back by the console's texels, would be blocks of one color (Splinter Cell: Double Agent draws its so).
-#define finer_stage(ti) (((ti).z&0x2000000u)!=0u)
+// Above 1x (tex_info bits 25-31, the scale the image was drawn at, in sixths) the image may have more texels than the
+// console's texture: a scene drawn at the render scale, read back by the console's texels, would be blocks of one color
+// (Splinter Cell: Double Agent draws its so).
+#define finer_stage(ti) (((ti).z>>25u)!=0u)
+#define drawn_scale(ti) (float((ti).z>>25u)/6.0)
 vec4 ptex(uint s) {
     if(s==0u)return v_tex0;if(s==1u)return v_tex1;
     if(s==2u)return v_tex2;
