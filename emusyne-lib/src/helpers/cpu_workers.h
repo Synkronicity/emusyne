@@ -22,6 +22,9 @@ struct cpu_workers {
     // Names the calling thread by what it runs, for the host's tools (sample, Instruments, a debugger) and its own
     // sampler: the 360's in Microsoft's numbering ("Xenon core 1 (hardware threads 2-3)"). Optional; at most 63 bytes.
     void (*name)(void *host, const char *name){};
+    // The calling thread's timed waits may end late (its deadlines are polls, not timers): the host need not spin to
+    // meet them. Optional.
+    void (*lax_sleep)(void *host, bool lax){};
     // Set by the machine: asks its workers to return. The host calls it before the run ends.
     void (*stop)(void *arg){};
     void *stop_arg{};

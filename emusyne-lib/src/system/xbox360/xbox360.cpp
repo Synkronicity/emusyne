@@ -630,7 +630,14 @@ int core::worker_loop(unsigned index) {
     }
     if (index == GPUT) {
         if (gpu_thread) name_host_thread("Xenos command processor");
-        return gpu_thread ? gpu_loop() : 0;
+        // Its timed waits are the held ring's polls and the millisecond's retry: late by the host timer's tens of
+        // microseconds is no matter, and spinning to them kept its host thread at a whole core (Red Dead's town: ~10,000
+        // polls a second, each wait's last 60 us spun). XBOX360_GPU_PRECISE_SLEEP=1: as before.
+        const bool lax = gpu_thread && g_cpu_workers.lax_sleep && !test_env("XBOX360_GPU_PRECISE_SLEEP");
+        if (lax) g_cpu_workers.lax_sleep(g_cpu_workers.host, true);
+        const int rc = gpu_thread ? gpu_loop() : 0;
+        if (lax) g_cpu_workers.lax_sleep(g_cpu_workers.host, false); // the vCPU's next role precise again
+        return rc;
     }
     if (index == HELPER && helper_thread) name_host_thread("360 helper (shared jobs)");
     // The helper, or a host vCPU past what the machine asked for: returns at once.

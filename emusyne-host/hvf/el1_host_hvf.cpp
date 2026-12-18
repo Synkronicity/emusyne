@@ -303,11 +303,17 @@ struct vcpu_signals {
     std::atomic<bool> in_guest{};
     // Its WFI sleeps here: the user event (a wake) or a critical timer (its deadline).
     int queue{-1};
+    // Its timed sleeps may end late (set_lax_sleep): the whole wait on the timer, no spin before the deadline.
+    std::atomic<bool> lax{};
 };
 static vcpu_signals signals[max_vcpus];
 
 unsigned current_vcpu() {
     return this_vcpu ? static_cast<unsigned>(this_vcpu - vcpu_records) : ~0u;
+}
+
+void set_lax_sleep(bool lax) {
+    if (const unsigned v = current_vcpu(); v < max_vcpus) signals[v].lax.store(lax, std::memory_order_relaxed);
 }
 
 // Guest code runs on the vCPU's own stack; its run loop, between exits, on the thread's.
@@ -388,7 +394,7 @@ static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
     }
     if (deadline && deadline <= mach_absolute_time()) return;
     ++timer_sleeps;
-    const uint64_t wake_at = deadline ? deadline - spin_margin_ticks() : 0;
+    const uint64_t wake_at = deadline ? deadline - (s.lax.load(std::memory_order_relaxed) ? 0 : spin_margin_ticks()) : 0;
     if (!deadline || wake_at > mach_absolute_time()) {
         struct kevent64_s timer{};
         if (deadline)

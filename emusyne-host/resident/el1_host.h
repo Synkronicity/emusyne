@@ -158,6 +158,9 @@ void woke();
 // The calling thread's vCPU: 0 for the VM's first thread, then in the order threads first
 // entered; ~0u for a thread with none. WHP and KVM: 0.
 unsigned current_vcpu();
+// The calling vCPU's timed sleeps (a WFI with its timer armed) may end late, by the host timer's ~20-30 us: slept
+// whole, not ended 60 us early and spun to the deadline. For a thread whose deadlines are polls, not timers.
+void set_lax_sleep(bool lax);
 // Ends the vCPU's WFI sleep, from any thread. A wake that comes while it runs is kept and ends
 // its next WFI at once; wakes before it sleeps again are one wake.
 void wake(unsigned vcpu);
