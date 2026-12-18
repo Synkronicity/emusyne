@@ -1583,6 +1583,7 @@ bool shutdown() {
     }
     vm_live = false;
     release_session();
+    identity_memory::audit("at the end");
     std::fprintf(stderr, "[el1] VM destroyed on owner; payloads=%llu host-services=%llu "
         "demand-maps=%llu (adopted %llu, forgotten %llu KiB) linear-fills=%llu linear-reflects=%llu sysreg-traps=%llu forced-exits=%llu "
         "deferred-identity-fills=%llu identity-copy-bytes=%llu; census:",
@@ -2198,6 +2199,7 @@ int enter(int (*fn)(void *), void *arg) {
                         identity_memory::contains(pg, pb) ? 1 : 0,
                         file[0] ? file : "<anonymous-or-unidentified>");
                 if (identity_memory::contains(pg, pb)) identity_memory::describe(fva);
+                identity_memory::audit("at the abort");
             }
             uint64_t fp = 0;
             hv_vcpu_get_reg(vcpu, HV_REG_FP, &fp);

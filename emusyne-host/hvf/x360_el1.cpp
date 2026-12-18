@@ -602,6 +602,20 @@ void start_stall_watch() {
 
 void start_pc_sampler() {
     start_stall_watch();
+    // EMUSYNE_IDENTITY_AUDIT_MS=n (a test switch): every n ms, the ranges the VM counts as its own checked against the host's
+    // mappings (identity_memory::audit), so a range the host has taken back is named before anything faults on it.
+    if (const char *ms = std::getenv("EMUSYNE_IDENTITY_AUDIT_MS")) {
+        static std::atomic<bool> auditing{};
+        if (!auditing.exchange(true)) {
+            const long period = std::max(100l, std::strtol(ms, nullptr, 10));
+            std::thread([period] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(period));
+                    identity_memory::audit("mid-run");
+                }
+            }).detach();
+        }
+    }
     const char *us = std::getenv("EMUSYNE_PC_SAMPLE_US");
     if (!us || pc_sampling.exchange(true)) return;
     const unsigned period = static_cast<unsigned>(std::max(50l, std::strtol(us, nullptr, 10)));

@@ -29,9 +29,41 @@ std::vector<span> owned;
 bool started{};
 // Each range added, with the code that added it (its caller and that caller's), for describe(): which registration made a
 // page the VM's when the host has since put something else there.
+// What the host had there when it was added (its region's tag and file), for audit(): a range the host has since unmapped
+// and put something else in is still the VM's, where the host does not hold it.
+struct host_region {
+    bool mapped;
+    unsigned tag;
+    char file[128];
+};
+host_region region_at(uint64_t address) {
+    host_region r{};
+    mach_vm_address_t q = address;
+    mach_vm_size_t size = 0;
+    uint32_t depth = 0;
+    for (;;) {
+        vm_region_submap_short_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        q = address;
+        if (mach_vm_region_recurse(mach_task_self(), &q, &size, &depth, reinterpret_cast<vm_region_recurse_info_t>(&info),
+                                   &count) != KERN_SUCCESS || q > address || address - q >= size)
+            return r;
+        if (info.is_submap) {
+            ++depth;
+            continue;
+        }
+        r.mapped = true;
+        r.tag = info.user_tag;
+        break;
+    }
+    proc_regionfilename(getpid(), address, r.file, sizeof r.file);
+    return r;
+}
 struct added_range {
     uint64_t address, bytes;
     const void *by, *by_caller;
+    host_region was;
+    bool reported;
 };
 std::vector<added_range> added_log;
 template<class Visit> bool regions(Visit visit) {
@@ -125,7 +157,7 @@ bool add(void *pointer, size_t bytes) {
     const auto end = (address + bytes + granule - 1) & ~(granule - 1);
     if (end > (1ull << 40)) return false;
     std::lock_guard lock(owned_lock);
-    added_log.push_back({begin, end - begin, __builtin_return_address(0), __builtin_return_address(1)});
+    added_log.push_back({begin, end - begin, __builtin_return_address(0), __builtin_return_address(1), region_at(begin), false});
     owned.push_back({begin, end - begin});
     std::sort(owned.begin(), owned.end(), [](auto a, auto b) { return a.address < b.address; });
     size_t out = 0;
@@ -334,6 +366,27 @@ void describe(uint64_t address) {
     }
 }
 
+size_t audit(const char *when) {
+    std::lock_guard lock(owned_lock);
+    size_t changed = 0;
+    for (auto &a : added_log) {
+        if (a.reported) continue;
+        const host_region now = region_at(a.address);
+        if (now.mapped == a.was.mapped && now.tag == a.was.tag && !std::strcmp(now.file, a.was.file)) continue;
+        a.reported = true;
+        ++changed;
+        Dl_info by{}, caller{};
+        dladdr(a.by, &by);
+        dladdr(a.by_caller, &caller);
+        std::fprintf(stderr, "[el1-identity] %s: the VM's %#llx + %#llx (added by %s from %s) was the host's %s tag %u %s, now %s tag %u %s\n",
+                     when, static_cast<unsigned long long>(a.address), static_cast<unsigned long long>(a.bytes),
+                     by.dli_sname ? by.dli_sname : "?", caller.dli_sname ? caller.dli_sname : "?",
+                     a.was.mapped ? "mapped" : "unmapped", a.was.tag, a.was.file[0] ? a.was.file : "(anonymous)",
+                     now.mapped ? "mapped" : "unmapped", now.tag, now.file[0] ? now.file : "(anonymous)");
+    }
+    return changed;
+}
+
 std::vector<span> snapshot() {
     std::lock_guard lock(owned_lock);
     return owned;
@@ -357,6 +410,7 @@ bool forget(uint64_t, size_t) { return false; }
 void *reserve(size_t, uint64_t) { return nullptr; }
 std::vector<span> snapshot() { return {}; }
 void describe(uint64_t) {}
+size_t audit(const char *) { return 0; }
 void restore(std::vector<span>) {}
 std::vector<span> intersections(uint64_t, size_t) { return {}; }
 bool contains(uint64_t, size_t) { return false; }
