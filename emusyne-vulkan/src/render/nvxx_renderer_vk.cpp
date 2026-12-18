@@ -3694,7 +3694,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                 if (((sampled >> stage) & 1) && (command.stages[stage].control0 & (1u << 30)) &&
                                     !compares_reads(command, stage)) {
                                     const auto &info = states[draw.state_index].tex_info[stage];
-                                    push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31;
+                                    push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
                                 }
                         }
                         // From the clip itself, not the scissor rounded to whole pixels at 5/3.

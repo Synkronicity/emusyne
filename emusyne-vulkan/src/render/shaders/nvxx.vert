@@ -94,6 +94,17 @@ vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
         const vec2 across = abs(gx) * pc.surface_size.x + abs(gy) * pc.surface_size.y;
         const bvec2 whole = lessThan(abs(across / (unit * texels) - 1.0), vec2(0.005));
         const bvec2 near = lessThanEqual(abs(step / unit), min(vec2(8.0), 0.25 * texels));
+        // A nearest read of one texel past the whole picture, from its corner: the card's pixel centres still pick each
+        // its own texel, so the read is the whole picture's. Silent Hill 2's pause copies its last frame each frame with
+        // coordinates 0 to 641 and 481 over 640x480; at a finer size the extra texel moved the picture a pixel up and
+        // left each frame. Other reads keep their own slope, as the card's do: a rectangle half a pixel short of the
+        // picture (0.5 to 640 reading 0 to 640: King Kong, Beyond Good & Evil) skips a texel partway across, a read
+        // short of the picture (Marvel vs. Capcom 2's 639 across 640) moves it a texel, and a filtered read blends.
+        const bool nearest = (size & 0x8000u) != 0u;
+        const vec2 over = across / unit - texels;
+        const bvec2 within = bvec2(nearest && whole.x && abs(over.x - 1.0) <= 1.0 / 64.0 && abs(step.x / unit.x) <= 1.0 / 64.0,
+                                   nearest && whole.y && abs(over.y - 1.0) <= 1.0 / 64.0 && abs(step.y / unit.y) <= 1.0 / 64.0);
+        t = mix(t, step + (t - step) * (unit * texels) / max(across, vec2(1e-30)), within);
         t -= mix(vec2(0.0), step * (1.0 - 0.5 / pc.edge_half), bvec2(whole.x && near.x, whole.y && near.y));
     }
     return vec4(t, here.zw);
