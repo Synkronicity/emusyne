@@ -628,11 +628,13 @@ int core::worker_loop(unsigned index) {
         name_host_thread(gpu_thread ? "360 devices (clock, audio, disc)" : "360 devices and Xenos command processor");
         return device_loop();
     }
-    if (index == GPUT && gpu_thread && g_cpu_workers.host_thread_setup && !(test_env("XBOX360_GPU_HOST") && test_env("XBOX360_GPU_HOST")[0] == '0')) {
-        // The command processor on a host thread of its own, outside the VM (XBOX360_GPU_HOST=0: on this vCPU, as
-        // before): its capture reads megabytes of guest memory and its own tables a picture, and in the VM every access
-        // goes through two levels of 4 KB pages (Red Dead Redemption's town: ~21 us a draw against ~5 us natively).
-        // This vCPU waits for it, so the machine's workers end as before.
+    if (index == GPUT && gpu_thread && g_cpu_workers.host_thread_setup && test_env("XBOX360_GPU_HOST") && test_env("XBOX360_GPU_HOST")[0] == '1') {
+        // XBOX360_GPU_HOST=1 (not yet the default): the command processor on a host thread of its own, outside the VM. Red
+        // Dead Redemption's town 21-23 pictures a second against 19-20, its renderer calls direct and its waits a
+        // condition variable's. Not the default: of four town runs (after the fix for its last-out wake, below) three
+        // ended early: two crashes (a fault at 0x18; one silent) and a VM thread's fault on memory that had become a Metal
+        // file mapping (the helper adding to the machine's shared jobs), what a host thread allocates not kept for the
+        // VM as its workers' heaps are. This vCPU waits for it, so the machine's workers end as before.
         name_host_thread("360 GPU vCPU (its command processor on the host)");
         gpu_host_done.store(false, std::memory_order_relaxed);
         gpu_on_host.store(true, std::memory_order_release);
@@ -2899,8 +2901,11 @@ int core::device_loop() {
 // The GPU's thread (GPUT): the command processor's work as it comes (device_turn): the ring's posted write pointer, the
 // millisecond's retry of what it holds back, a held ring's polls. It may wait for the renderer; nothing waits for it.
 int core::gpu_loop() {
-    // On the host (gpu_on_host): no vCPU to sleep or arm a timer on; its waits are the bell's condition variable.
-    const bool el1 = g_cpu_workers.start != nullptr && !gpu_on_host.load(std::memory_order_acquire);
+    // On the host (gpu_on_host): no vCPU to sleep or arm a timer on; its waits are the bell's condition variable. The
+    // machine's own threads are still the VM's (`vm`): the last out of free running wakes the machine's vCPU, not a
+    // waiter on the atomic (on the host the machine thread had waited for ever in free_stop: its stall at a load).
+    const bool vm = g_cpu_workers.start != nullptr;
+    const bool el1 = vm && !gpu_on_host.load(std::memory_order_acquire);
     bool bound = false;
     for (;;) {
         while (!pool.quit && !free_running.load(std::memory_order_acquire)) {
@@ -2937,7 +2942,7 @@ int core::gpu_loop() {
             timer_at[GPUT] = 0;
         }
         if (free_inside.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (el1) g_cpu_workers.wake(g_cpu_workers.host, 0);
+            if (vm) g_cpu_workers.wake(g_cpu_workers.host, 0);
             else free_inside.notify_all();
         }
     }
