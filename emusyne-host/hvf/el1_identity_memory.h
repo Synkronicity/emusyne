@@ -28,6 +28,8 @@ void describe(uint64_t address);
 // To stderr: each range the VM counts as its own whose host region (its tag, its file, mapped at all) has changed since
 // it was added, once each. The count of those newly found.
 size_t audit(const char *when);
+// In macOS's shared libraries (dyld's shared cache).
+bool in_shared_cache(uint64_t address, size_t bytes);
 std::vector<span> snapshot();
 void restore(std::vector<span> inventory);
 }
