@@ -395,6 +395,11 @@ private:
         u32 bytes{};
     };
     std::unordered_map<u64, kept_buffer> kept_buffers;
+    // Index buffers kept the same way (render_command::index_key): the draw's indices as the host draws them (32 bits each,
+    // swapped, the reset index made Vulkan's), made once from the command that brings their bytes and bound by every draw
+    // that names them. Those made, draws bound to one, and draws that named one it lacked.
+    std::unordered_map<u64, kept_buffer> kept_index_buffers;
+    u64 index_made{}, index_binds{}, index_missing{};
     // Draws bound to a kept buffer as it is, and those whose streams were put in a buffer of their own
     // (several buffers, or none kept); kept buffers made, and draws that named one it lacked.
     u64 kept_binds{}, kept_gathered{}, kept_made{}, kept_missing{};

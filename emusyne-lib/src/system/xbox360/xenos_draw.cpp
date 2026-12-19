@@ -366,14 +366,26 @@ bool fetches_by_vertex_index(const UCODE::program &p, u64 met) {
 // The vertex indices a draw reaches, VGT_INDX_OFFSET added (xenos.vert adds it to every index):
 // its indices' least and greatest, decoded as the renderer decodes them (24 bits, a reset index
 // left out where restart is on), or those it generates. False where it reaches none.
+// Its captured indices' least and greatest as stored (no offset added); least over greatest where it has none.
+void index_extent(const render_command &out, u32 &least_out, u32 &most_out);
 bool index_range(const render_command &out, u32 &lo, u32 &hi) {
     const u32 count = out.initiator >> 16, base = out.reg(CTX::VGT_INDX_OFFSET);
     if (!count) return false;
-    if (out.indices < 0) {
+    if (out.indices < 0 && !out.index_key) {
         lo = base;
         hi = base + count - 1;
         return hi >= lo;
     }
+    u32 least = out.index_least, most = out.index_most; // kept indices: their extent came with the key
+    if (out.indices >= 0) index_extent(out, least, most);
+    if (least > most) return false;
+    lo = least + base;
+    hi = most + base;
+    return hi >= lo;
+}
+
+void index_extent(const render_command &out, u32 &least_out, u32 &most_out) {
+    const u32 count = out.initiator >> 16;
     const auto &bytes = out.memory[static_cast<size_t>(out.indices)].bytes;
     const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
     const u32 reset = out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
@@ -584,6 +596,35 @@ struct part_timer {
     ~part_timer() { into += static_cast<u32>(part_ticks() - from); }
 };
 
+// A buffer's key seen before (then no longer counted as seen once: it is about to be held); a first sight is noted.
+bool seen_before(texture_index &idx, u64 key) {
+    if (idx.buffers_seen_once.size() > (size_t{1} << 20)) idx.buffers_seen_once.clear();
+    if (idx.buffers_seen_once.insert(key).second) return false;
+    idx.buffers_seen_once.erase(key);
+    return true;
+}
+
+// A buffer the renderer keeps from this draw on (its bytes ride with the draw's command); the least recently used dropped
+// past the limit. Its entry.
+texture_index::buffer_entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
+    idx.buffer_order.push_back(key);
+    auto &entry = idx.held_buffers[key] = {bytes, std::prev(idx.buffer_order.end())};
+    idx.held_buffer_bytes += bytes;
+    idx.buffers_added.push_back(key);
+    if (!idx.buffers_dropped.empty())
+        if (const auto again = std::find(idx.buffers_dropped.begin(), idx.buffers_dropped.end(), key); again != idx.buffers_dropped.end())
+            idx.buffers_dropped.erase(again);
+    while (idx.held_buffer_bytes > texture_index::BUFFER_LIMIT && idx.buffer_order.size() > 1 && idx.buffer_order.front() != key) {
+        const u64 oldest = idx.buffer_order.front();
+        idx.buffer_order.pop_front();
+        const auto it = idx.held_buffers.find(oldest);
+        idx.held_buffer_bytes -= it->second.bytes;
+        idx.held_buffers.erase(it);
+        idx.buffers_dropped.push_back(oldest);
+    }
+    return entry;
+}
+
 bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
                    size_t why_size) {
     u32 lo = 0, hi = 0;
@@ -664,26 +705,9 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
             }
             if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
             // First seen: copied, not kept (most never come back).
-            if (idx->buffers_seen_once.size() > (size_t{1} << 20)) idx->buffers_seen_once.clear();
-            if (idx->buffers_seen_once.insert(key).second) continue;
-            idx->buffers_seen_once.erase(key);
+            if (!seen_before(*idx, key)) continue;
             out.vertex_keys[slot] = key;
-            // The renderer's from this draw on; the least recently used dropped past the limit.
-            idx->buffer_order.push_back(key);
-            idx->held_buffers[key] = {bytes, std::prev(idx->buffer_order.end())};
-            idx->held_buffer_bytes += bytes;
-            idx->buffers_added.push_back(key);
-            if (!idx->buffers_dropped.empty())
-                if (const auto again = std::find(idx->buffers_dropped.begin(), idx->buffers_dropped.end(), key); again != idx->buffers_dropped.end())
-                    idx->buffers_dropped.erase(again);
-            while (idx->held_buffer_bytes > texture_index::BUFFER_LIMIT && idx->buffer_order.size() > 1 && idx->buffer_order.front() != key) {
-                const u64 oldest = idx->buffer_order.front();
-                idx->buffer_order.pop_front();
-                const auto it = idx->held_buffers.find(oldest);
-                idx->held_buffer_bytes -= it->second.bytes;
-                idx->held_buffers.erase(it);
-                idx->buffers_dropped.push_back(oldest);
-            }
+            hold_buffer(*idx, key, bytes);
             continue;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
@@ -740,7 +764,7 @@ bool screen_positions(const shader &s, u64 met, const render_command &out, const
     if ((m < 0 && !out.vertex_keys[f->slot]) || !index_range(out, lo, hi) || hi - lo > 65536) return false;
     // Rectangles (a list of three corners each) not generated in order: their fourth corner is not
     // among the vertices.
-    if (prim == 8 && out.indices >= 0) return false;
+    if (prim == 8 && (out.indices >= 0 || out.index_key)) return false;
     // Its copy's bytes, or a kept buffer's as RAM holds them now (the bytes its key was made from).
     std::span<const u8> bytes;
     if (m >= 0) bytes = out.memory[static_cast<size_t>(m)].bytes;
@@ -2101,7 +2125,31 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
                 return true;
             }
             const part_timer timed{out.capture_parts[2]};
-            if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))
+            const u32 at = dma_base & ~(out.index_32 ? 3u : 1u);
+            // Kept by the renderer as vertex buffers are (texture_index's held_buffers): copied only where it lacks
+            // them, from their second sight. Not a quad list's (the renderer makes its triangles' indices of them).
+            // XBOX360_KEEP_INDICES=0: copied for every draw, as before 2026-12-19.
+            static const bool keep_indices = !(test_env("XBOX360_KEEP_INDICES") && test_env("XBOX360_KEEP_INDICES")[0] == '0');
+            if (texture_index *idx = held_textures; keep_indices && idx && bytes && (initiator & 0x3f) != 13 && u64{at} + bytes <= ram_size) {
+                const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
+                const u32 how[4] = {bytes, out.index_32, out.index_endian & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
+                const u64 seed = XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
+                const u64 key = kept_region_key(*idx, idx->buffer_run, texture_index::BUFFER_RUN_LIMIT, ram, ram_size, at, bytes, seed, "an index buffer",
+                                                idx->buffers_kept, idx->buffers_hashed);
+                if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
+                    out.index_key = key;
+                    out.index_least = have->second.least, out.index_most = have->second.most;
+                    idx->touch_buffer(have->second);
+                } else {
+                    if (!copy_memory(ram, ram_size, at, bytes, out, out.indices, "an index buffer", why, why_size)) return false;
+                    if (seen_before(*idx, key)) {
+                        index_extent(out, out.index_least, out.index_most);
+                        out.index_key = key;
+                        auto &entry = hold_buffer(*idx, key, bytes);
+                        entry.least = out.index_least, entry.most = out.index_most;
+                    }
+                }
+            } else if (!copy_memory(ram, ram_size, at, bytes, out, out.indices, "an index buffer", why, why_size))
                 return false;
         }
         const part_timer timed{out.capture_parts[6]};

@@ -226,6 +226,14 @@ struct command_fields {
     i32 indices{-1};
     bool index_32{};
     u32 index_endian{};
+    // Indices the renderer keeps, as a kept vertex buffer (texture_index's held_buffers; 0: none): a hash of their bytes
+    // and of how they are read (their count's bytes, 16 or 32 bits, byte order, reset index). With their copy in `memory`
+    // (indices >= 0) the renderer makes its buffer of them; without it, it has them. Their least and greatest index (a
+    // reset index left out; least over greatest: none), kept with the key for index_range.
+    // (Red Dead Redemption's town: ~170,000 index buffers copied a second, 305 MB of each GB the command processor
+    // copied, of 1,400 distinct ones; each copied again, converted, into a buffer of its own by the render worker.)
+    u64 index_key{};
+    u32 index_least{~0u}, index_most{};
     // A resolve: the rectangle of the render target it copies (whole pixels), and the destination's
     // memory as it was (memory[0]), which the renderer writes the rectangle into. Its extent in
     // bytes from memory[0]'s address: memory[0]'s bytes hold it as it was, or are left out (empty)
@@ -763,6 +771,7 @@ struct texture_index {
     struct buffer_entry {
         u64 bytes{};
         std::list<u64>::iterator at;
+        u32 least{~0u}, most{}; // an index buffer's least and greatest index (render_command::index_least)
     };
     std::unordered_map<u64, buffer_entry> held_buffers;
     std::list<u64> buffer_order; // least recently used first

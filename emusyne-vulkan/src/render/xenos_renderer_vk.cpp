@@ -1184,6 +1184,10 @@ void xenos_renderer::teardown() {
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
                      static_cast<unsigned long long>(kept_made), kept_buffers.size(), static_cast<unsigned long long>(kept_binds),
                      static_cast<unsigned long long>(kept_gathered), static_cast<unsigned long long>(kept_missing));
+    if (index_made)
+        std::fprintf(stderr, "[xenos renderer] kept index buffers: %llu made, %zu held at the end; draws bound to one %llu; one missing %llu times\n",
+                     static_cast<unsigned long long>(index_made), kept_index_buffers.size(), static_cast<unsigned long long>(index_binds),
+                     static_cast<unsigned long long>(index_missing));
     close_pack();
     destroy_displays();
     for (auto &[key, f] : framebuffers) vkDestroyFramebuffer(device, f, nullptr);
@@ -1202,6 +1206,8 @@ void xenos_renderer::teardown() {
     decode_cache_bytes = 0;
     for (auto &[key, k] : kept_buffers) free_buffer(k.b);
     kept_buffers.clear();
+    for (auto &[key, k] : kept_index_buffers) free_buffer(k.b);
+    kept_index_buffers.clear();
     if (links_cropped || links_reversed)
         std::fprintf(stderr, "[xenos renderer] linked textures cut from their pictures %llu, their components reversed %llu\n",
                      static_cast<unsigned long long>(links_cropped), static_cast<unsigned long long>(links_reversed));
@@ -2331,7 +2337,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
             }
     // Primitive restart: indices from memory, PA_SU_SC_MODE_CNTL's multi_prim_ib_ena (bit 21), a
     // strip or fan (Vulkan restarts no lists).
-    r.restart = c.indices >= 0 && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (r.prim == 3 || r.prim == 5 || r.prim == 6);
+    r.restart = (c.indices >= 0 || c.index_key) && ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) && (r.prim == 3 || r.prim == 5 || r.prim == 6);
     // The inspector's wireframe: triangles over more than six vertices as their edges (a screen's
     // quad or triangle, post-processing's, stays whole).
     r.wire = wireframe && (r.prim == 4 || r.prim == 5 || r.prim == 6 || r.prim == 13) && (c.initiator >> 16) > 6;
@@ -6420,6 +6426,22 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         return true;
     };
     if (!gather_draws(0)) return fail("xenos renderer: a draw's vertex buffer over a memory export's result");
+    // A draw's indices from memory as the host draws them: swapped as VGT_DMA_SIZE says, 24 bits used (VGT_INDX_OFFSET is
+    // added in xenos.vert); the reset index (VGT_MULTI_PRIM_IB_RESET_INDX, compared as stored) restarts the strip where
+    // enabled: Vulkan's all-ones index.
+    const auto converted_indices = [](const X::render_command &c, u32 *out) {
+        const auto &bytes = c.memory[static_cast<size_t>(c.indices)].bytes;
+        const u32 count = c.initiator >> 16;
+        const bool restart = ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) != 0;
+        const u32 reset = c.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
+        const u32 reset_as = restart ? reset : 0xffffffffu;
+        switch (c.index_endian & 3) {
+            case 1: convert_indices<1>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
+            case 2: convert_indices<2>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
+            case 3: convert_indices<3>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
+            default: convert_indices<0>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
+        }
+    };
     // The kept buffers the command processor dropped with a command, once that command is recorded
     // (a later one naming the key again brought its bytes): freed when the batch retires.
     const auto drop_kept = [&](const X::render_command &c) {
@@ -6427,6 +6449,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (const auto it = kept_buffers.find(key); it != kept_buffers.end()) {
                 made.buffers.push_back(it->second.b);
                 kept_buffers.erase(it);
+            } else if (const auto index = kept_index_buffers.find(key); index != kept_index_buffers.end()) {
+                made.buffers.push_back(index->second.b);
+                kept_index_buffers.erase(index);
             }
     };
     struct drops_after {
@@ -6884,6 +6909,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             vmaFlushAllocation(vk->allocator, k.b.allocation, 0, VK_WHOLE_SIZE);
             kept_buffers.emplace(key, k);
             ++kept_made;
+        }
+        // And the kept indices it brings the bytes of (index_key with a copy), as early: a draw left out below (its
+        // pipeline not built yet) must still leave them for the draws that name them after. A draw's own buffer of
+        // them, converted each time, had been ~170,000 buffers a second in Red Dead Redemption's town.
+        if (c.index_key && c.indices >= 0 && !kept_index_buffers.count(c.index_key)) {
+            kept_buffer k;
+            k.bytes = (c.initiator >> 16) * 4;
+            if (!make_buffer(std::max<VkDeviceSize>(k.bytes, 4), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, k.b))
+                return fail("xenos renderer: a kept index buffer could not be made");
+            converted_indices(c, static_cast<u32 *>(k.b.mapped));
+            vmaFlushAllocation(vk->allocator, k.b.allocation, 0, VK_WHOLE_SIZE);
+            kept_index_buffers.emplace(c.index_key, k);
+            ++index_made;
         }
         // Its shaders, its pipeline: one not built yet (async_pipelines) queued, the draw left out.
         u32 interpolators, param_gen;
@@ -7456,25 +7494,24 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             vkCmdDrawIndexed(cb, n / 4 * 6, 1, 0, 0, 0);
             return true;
         };
-        if (c.indices >= 0) {
-            // Indices from memory, swapped as VGT_DMA_SIZE says, 24 bits used; VGT_INDX_OFFSET is
-            // added in xenos.vert. The reset index (VGT_MULTI_PRIM_IB_RESET_INDX, compared as
-            // stored) restarts the strip where enabled: Vulkan's all-ones index.
-            const auto &bytes = c.memory[static_cast<size_t>(c.indices)].bytes;
+        // Kept indices (index_key): their buffer (made above, from the command that brought their bytes) bound.
+        const auto kept_indices = c.index_key ? kept_index_buffers.find(c.index_key) : kept_index_buffers.end();
+        if (kept_indices != kept_index_buffers.end()) {
+            ++index_binds;
+            vkCmdBindIndexBuffer(cb, kept_indices->second.b.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cb, count, 1, 0, 0, 0);
+        } else if (c.index_key && c.indices < 0) {
+            // The command processor counts them held and this cache lacks them: never expected. Not drawn.
+            if (index_missing++ < 8)
+                std::fprintf(stderr, "xenos renderer: a draw named kept index buffer %016llx, which the renderer lacks: not drawn\n",
+                             static_cast<unsigned long long>(c.index_key));
+        } else if (c.indices >= 0) {
             buffer indices;
             if (!make_buffer(VkDeviceSize{count} * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices))
                 return fail("xenos renderer: a draw's index buffer could not be made");
             made.buffers.push_back(indices);
-            const bool restart = ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1) != 0;
-            const u32 reset = c.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
             auto *out = static_cast<u32 *>(indices.mapped);
-            const u32 reset_as = restart ? reset : 0xffffffffu;
-            switch (c.index_endian & 3) {
-                case 1: convert_indices<1>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
-                case 2: convert_indices<2>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
-                case 3: convert_indices<3>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
-                default: convert_indices<0>(bytes.data(), bytes.size(), c.index_32, count, reset_as, out); break;
-            }
+            converted_indices(c, out);
             if (quads) {
                 if (!quad_indices(out, count)) return fail("xenos renderer: a quad list's index buffer could not be made");
                 continue;
