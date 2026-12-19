@@ -727,6 +727,20 @@ void xenos_renderer::drain_pools() {
 bool xenos_renderer::setup(vk_context *context) {
     vk = context;
     device = vk->device;
+    {
+        // A barrier over all memory to the host stage. MoltenVK applies it to every buffer and image the device holds, under
+        // the lock their creation and destruction take (MVKDevice::applyMemoryBarrier), to have Metal synchronise the
+        // managed-storage ones; on a GPU sharing the host's memory (every Apple Silicon Mac: its device type integrated)
+        // each visit changes nothing (needsHostReadSync), and the walk was a quarter of the submit thread's busy time in
+        // Red Dead Redemption's town with ~4,000 resources held. Left out there: the host reads a batch's results only
+        // once its fence has signalled. Every other driver gets the barrier. XBOX360_HOST_BARRIERS=1 keeps it.
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(vk->phys, &properties);
+        const char *keep = std::getenv("XBOX360_HOST_BARRIERS");
+        host_barriers = (keep && keep[0] == '1') || driver.driverID != VK_DRIVER_ID_MOLTENVK ||
+                        properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    }
     vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false);
     pixel_generator.emplace(std::span<const u32>(xenos_fs_spv), true);
     depth_pixel_generator.emplace(std::span<const u32>(xenos_fs_depth_spv), true);
@@ -1184,6 +1198,9 @@ void xenos_renderer::teardown() {
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
                      static_cast<unsigned long long>(kept_made), kept_buffers.size(), static_cast<unsigned long long>(kept_binds),
                      static_cast<unsigned long long>(kept_gathered), static_cast<unsigned long long>(kept_missing));
+    if (host_barriers_left)
+        std::fprintf(stderr, "[xenos renderer] barriers to the host stage left out (this driver's work for one a walk of every resource, changing nothing): %llu\n",
+                     static_cast<unsigned long long>(host_barriers_left));
     if (dest_left_in_place || dest_left_read)
         std::fprintf(stderr, "[xenos renderer] resolves whose destination's old bytes were left to the copy they carry on: %llu written in place, "
                              "%llu into a new copy (read from RAM)\n",
@@ -4432,10 +4449,13 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
         bool flushed = true;
         for (auto &[base, m] : memories)
             if (m.kept && base < end && u64{base} + m.size > begin) flushed &= flush_encodes(cb, slot.pool, slot.made, m, false);
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        if (host_barriers) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        } else
+            ++host_barriers_left;
         vk->end_oneshot(cb);
         for (auto &b : slot.made.buffers) free_buffer(b);
         slot.made.buffers.clear();
@@ -5640,6 +5660,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // Writes the host reads once the batch is done (exports into RAM, depth resolves' readbacks, occlusion results):
     // made visible to it by one barrier at the batch's end. MoltenVK applies a barrier to the host stage to every
     // resource the device holds; one each had cost the submit thread ~a third of its encoding (Red Dead Redemption).
+    // (Where that walk is all the driver does for it, none: host_barriers, in setup.)
     bool host_reads = false;
     // A compute pass's descriptor set: its storage buffers at bindings 0 on.
     const auto compute_set = [&](VkDescriptorSetLayout set_layout_of, std::initializer_list<VkBuffer> buffers) -> VkDescriptorSet {
@@ -7672,9 +7693,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, static_cast<u32>(phase_notes.size()) + 1);
     } else if (queries && times.whole)
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, static_cast<u32>(commands.size()) + 1);
-    if (host_reads)
+    if (host_reads && host_barriers)
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    else if (host_reads)
+        ++host_barriers_left;
     vkEndCommandBuffer(cb);
     {
         // The copies whose every resolve the command processor counted retired when it recorded

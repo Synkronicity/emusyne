@@ -406,6 +406,10 @@ private:
     // Resolves whose destination's old bytes the command processor left to the copy they carry on (render_command::
     // dest_left): written in place as it expected, and those that made a new copy after all, its bytes read from RAM.
     u64 dest_left_in_place{}, dest_left_read{};
+    // Whether a batch's writes the host reads get a barrier to the host stage (setup: not where the driver's only work for
+    // it is a walk of every resource that changes nothing), and how many were left out.
+    bool host_barriers{true};
+    u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
     static constexpr u64 TEXTURE_IDLE = 4096;
