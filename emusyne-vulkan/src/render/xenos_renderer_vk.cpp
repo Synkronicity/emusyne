@@ -4716,6 +4716,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     std::vector<bound_textures> textures(commands.size());
     // The batch's texture sets, by what they hold.
     std::vector<std::pair<std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS>, VkDescriptorSet>> texture_sets;
+    // Each set's index there, by a hash of what it holds (each draw had looked through them all, newest first, for one
+    // holding its textures: ~3% of the render worker's thread in Red Dead Redemption's town).
+    std::unordered_map<u64, size_t> texture_set_at;
+    texture_set_at.rehash(256);
+    const auto images_key = [](const std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> &images) {
+        u64 words[3 * TEXTURE_BINDINGS];
+        for (u32 i = 0; i < TEXTURE_BINDINGS; ++i) {
+            words[3 * i] = reinterpret_cast<u64>(images[i].sampler);
+            words[3 * i + 1] = reinterpret_cast<u64>(images[i].imageView);
+            words[3 * i + 2] = images[i].imageLayout;
+        }
+        return XXH3_64bits(words, sizeof words);
+    };
     VkSampler dummy_sampler = vk->sampler_nearest;
     // The textures the command processor dropped with a command, once that command's are bound
     // (a later one naming the key again brought its bytes): freed when the batch retires.
@@ -4777,6 +4790,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // that of it, so a search for one walks back from the address only so far.)
     u64 walked_reach = 0;
     for (const auto &[base, m] : memories) walked[base] = {m.size, m.written}, walked_reach = std::max<u64>(walked_reach, m.size);
+    // The newest copy holding an address, as last found, until `walked` next changes (walked_version): the same pending
+    // textures are looked for by draw after draw between resolves.
+    struct walked_hit {
+        u32 from{};
+        u64 version = ~0ull;
+        const walked_memory *home{};
+        u32 base{};
+    };
+    std::array<walked_hit, 64> walked_hits{};
+    u64 walked_version = 0;
     u64 walked_writes = memory_writes;
     std::vector<std::pair<u32, walked_memory>> walked_joined;
     // Decoded already this batch: by the copy, its write, the address and the layout.
@@ -4828,8 +4851,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         const auto &c = commands[n];
         for (const auto &[from, to] : c.drop_kept)
-            std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; });
+            if (std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; })) ++walked_version;
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
+            ++walked_version;
             const auto [lo, hi] = place_resolve(walked, c.memory[0].address, c.dest_extent, c.chain, walked_joined);
             walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
             walked_reach = std::max<u64>(walked_reach, hi - lo);
@@ -4840,8 +4864,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             else note_range_write(static_cast<u32>(lo), static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), walked_writes);
         }
         // (A memory export's that takes over the copies within its destination: run_export frees them.)
-        if (!c.export_over.empty())
-            std::erase_if(walked, [&](const auto &w) { return w.first >= c.export_begin && u64{w.first} + w.second.size <= u64{c.export_begin} + c.export_bytes; });
+        if (!c.export_over.empty() &&
+            std::erase_if(walked, [&](const auto &w) { return w.first >= c.export_begin && u64{w.first} + w.second.size <= u64{c.export_begin} + c.export_bytes; }))
+            ++walked_version;
         if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
@@ -4886,11 +4911,17 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // The newest copy holding `from`: back from the first that begins past it, as far as one could reach it (every
                 // copy from the first had been walked for each such texture of each draw: 6.5% of the render worker's
                 // thread in Red Dead Redemption's town).
-                for (auto it = walked.upper_bound(from); it != walked.begin();) {
-                    --it;
-                    const auto &[b, m] = *it;
-                    if (u64{b} + walked_reach <= from) break;
-                    if (u64{from} < u64{b} + m.size && (!home || m.written > home->written)) home = &m, home_base = b;
+                walked_hit &hit = walked_hits[(from ^ from >> 12) & 63];
+                if (hit.version == walked_version && hit.from == from) {
+                    home = hit.home, home_base = hit.base;
+                } else {
+                    for (auto it = walked.upper_bound(from); it != walked.begin();) {
+                        --it;
+                        const auto &[b, m] = *it;
+                        if (u64{b} + walked_reach <= from) break;
+                        if (u64{from} < u64{b} + m.size && (!home || m.written > home->written)) home = &m, home_base = b;
+                    }
+                    hit = {from, walked_version, home, home_base};
                 }
                 if (!home) {
                     report_unmodelled("xenos renderer", "a texture read from a resolve's GPU copy the renderer does not hold: black", address);
@@ -7169,16 +7200,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     return false;
             return true;
         };
-        // (The newest first: a draw's textures are most often the last one's.)
-        for (auto it = texture_sets.rbegin(); it != texture_sets.rend(); ++it)
-            if (same(it->first)) {
-                sets[1] = it->second;
-                break;
-            }
+        const u64 images_hash = images_key(images);
+        if (const auto at = texture_set_at.find(images_hash); at != texture_set_at.end() && same(texture_sets[at->second].first))
+            sets[1] = texture_sets[at->second].second;
         if (!sets[1]) {
             dai.pSetLayouts = &texture_set_layout;
             if (vkAllocateDescriptorSets(device, &dai, &sets[1]) != VK_SUCCESS)
                 return fail("xenos renderer: a draw's texture descriptor set");
+            texture_set_at[images_hash] = texture_sets.size();
             texture_sets.emplace_back(images, sets[1]);
             writes[2].dstSet = sets[1];
             writes[2].dstBinding = 0;
