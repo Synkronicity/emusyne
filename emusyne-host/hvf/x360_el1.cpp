@@ -273,6 +273,18 @@ void wake_worker(void *, unsigned index) {
 // performance cores' class.
 void host_thread_setup() {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    // XBOX360_GPU_IMPORTANCE=n (a test switch, 0 by default): this thread's precedence raised by n within its class, over the
+    // Xenon cores' threads. Red Dead's town: the command processor, every picture's bottleneck, ran 56% of its time on the
+    // efficiency cores, at the cores' priority (31: processes started from a shell are held to the default class).
+    if (const char *e = std::getenv("XBOX360_GPU_IMPORTANCE")) {
+        thread_precedence_policy_data_t precedence{static_cast<integer_t>(std::strtol(e, nullptr, 10))};
+        const thread_act_t self = mach_thread_self();
+        const kern_return_t rc = thread_policy_set(self, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&precedence),
+                                                   THREAD_PRECEDENCE_POLICY_COUNT);
+        mach_port_deallocate(mach_task_self(), self);
+        std::fprintf(stderr, "[el1-x360] the command processor's thread: precedence %d (%s)\n", precedence.importance,
+                     rc == KERN_SUCCESS ? "set" : "refused");
+    }
     std::free(std::malloc(16));
     try {
         throw 0;
