@@ -31,6 +31,9 @@ struct cp_port;
 }
 struct VmaAllocation_T;
 using VmaAllocation = VmaAllocation_T *;
+struct VmaVirtualBlock_T;
+using VmaVirtualBlock = VmaVirtualBlock_T *;
+VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation) // as vk_mem_alloc.h defines it
 
 // A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count).
 struct xenos_shader_progress {
@@ -153,6 +156,8 @@ private:
     // What a batch made for itself, released once it is done.
     struct batch_resources {
         std::vector<buffer> buffers;
+        // Kept vertex buffers' slices of the vertex arenas, let go with the batch (as `buffers` are): (arena, slice).
+        std::vector<std::pair<u32, VmaVirtualAllocation>> slices;
         std::vector<image> images;
         std::vector<VkImageView> views;
         // A grown target's old framebuffers (target_for), which the batch being recorded may use.
@@ -393,7 +398,28 @@ private:
     struct kept_buffer {
         buffer b;
         u32 bytes{};
+        // A vertex buffer's slice of a vertex arena: `b` is the arena's buffer seen from `offset` (its handle the arena's,
+        // its mapped pointer the slice's; never freed as a buffer). arena -1: a buffer of its own (index buffers, and
+        // vertex buffers too large for an arena), offset 0.
+        i32 arena = -1;
+        u32 offset{};
+        VmaVirtualAllocation slice{};
     };
+    // The vertex arenas: kept vertex buffers as slices of a few large buffers, so a draw binds its arena with the slice's
+    // place folded into its vertex bases, and the draws of a batch share a set (vertices, constants) instead of each
+    // writing its own (a batch's draws seldom share a kept buffer: a third of them did). MoltenVK holds a few buffers
+    // for them, not tens of thousands. A slice's space from a VMA virtual block over the arena.
+    struct vertex_arena {
+        buffer b;
+        VmaVirtualBlock block{};
+    };
+    std::vector<vertex_arena> vertex_arenas;
+    static constexpr VkDeviceSize ARENA_BYTES = VkDeviceSize{64} << 20, ARENA_LARGEST = VkDeviceSize{4} << 20;
+    // A slice of `bytes` for a kept vertex buffer (false where it is too large for one, or no arena can be made).
+    bool make_slice(u32 bytes, kept_buffer &k);
+    // A batch's slices let go (with its buffers).
+    void free_slices(batch_resources &r);
+    u64 slices_made{};
     std::unordered_map<u64, kept_buffer> kept_buffers;
     // Index buffers kept the same way (render_command::index_key): the draw's indices as the host draws them (32 bits each,
     // swapped, the reset index made Vulkan's), made once from the command that brings their bytes and bound by every draw

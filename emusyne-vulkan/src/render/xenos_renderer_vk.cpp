@@ -727,6 +727,44 @@ void xenos_renderer::drain_pools() {
     pooled_bytes = 0;
 }
 
+bool xenos_renderer::make_slice(u32 bytes, kept_buffer &k) {
+    if (bytes > ARENA_LARGEST) return false;
+    VmaVirtualAllocationCreateInfo ai{};
+    ai.size = bytes;
+    ai.alignment = 16;
+    for (u32 pass = 0; pass < 2; ++pass) {
+        for (u32 a = 0; a < vertex_arenas.size(); ++a) {
+            VkDeviceSize offset = 0;
+            VmaVirtualAllocation slice{};
+            if (vmaVirtualAllocate(vertex_arenas[a].block, &ai, &slice, &offset) != VK_SUCCESS) continue;
+            const buffer &arena = vertex_arenas[a].b;
+            k.b = {arena.handle, arena.allocation, static_cast<u8 *>(arena.mapped) + offset, bytes, 0, 0};
+            k.arena = static_cast<i32>(a);
+            k.offset = static_cast<u32>(offset);
+            k.slice = slice;
+            ++slices_made;
+            return true;
+        }
+        if (pass) break;
+        // None has room: another arena.
+        vertex_arena arena;
+        if (!make_buffer(ARENA_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, arena.b)) return false;
+        VmaVirtualBlockCreateInfo bi{};
+        bi.size = ARENA_BYTES;
+        if (vmaCreateVirtualBlock(&bi, &arena.block) != VK_SUCCESS) {
+            free_buffer(arena.b);
+            return false;
+        }
+        vertex_arenas.push_back(arena);
+    }
+    return false;
+}
+
+void xenos_renderer::free_slices(batch_resources &r) {
+    for (const auto &[a, slice] : r.slices) vmaVirtualFree(vertex_arenas[a].block, slice);
+    r.slices.clear();
+}
+
 bool xenos_renderer::setup(vk_context *context) {
     vk = context;
     device = vk->device;
@@ -1203,6 +1241,9 @@ void xenos_renderer::teardown() {
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
                      static_cast<unsigned long long>(kept_made), kept_buffers.size(), static_cast<unsigned long long>(kept_binds),
                      static_cast<unsigned long long>(kept_gathered), static_cast<unsigned long long>(kept_missing));
+    if (slices_made)
+        std::fprintf(stderr, "[xenos renderer] vertex arenas: %zu of %llu MB; kept vertex buffers made as slices of them %llu\n", vertex_arenas.size(),
+                     static_cast<unsigned long long>(ARENA_BYTES >> 20), static_cast<unsigned long long>(slices_made));
     if (draw_sets_made)
         std::fprintf(stderr, "[xenos renderer] draws' sets (vertices, constants): %llu made, %llu draws bound one an earlier draw made\n",
                      static_cast<unsigned long long>(draw_sets_made), static_cast<unsigned long long>(draw_sets_reused));
@@ -1233,8 +1274,15 @@ void xenos_renderer::teardown() {
     for (auto &[key, d] : decode_cache) free_image(d.img);
     decode_cache.clear();
     decode_cache_bytes = 0;
-    for (auto &[key, k] : kept_buffers) free_buffer(k.b);
+    for (auto &[key, k] : kept_buffers)
+        if (k.arena < 0) free_buffer(k.b);
     kept_buffers.clear();
+    for (auto &a : vertex_arenas) {
+        vmaClearVirtualBlock(a.block);
+        vmaDestroyVirtualBlock(a.block);
+        free_buffer(a.b);
+    }
+    vertex_arenas.clear();
     for (auto &[key, k] : kept_index_buffers) free_buffer(k.b);
     kept_index_buffers.clear();
     if (links_cropped || links_reversed)
@@ -3269,6 +3317,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         for (VkImageView v : slot.made.views) vkDestroyImageView(device, v, nullptr);
         for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
         for (auto &b : slot.made.buffers) free_buffer(b);
+        free_slices(slot.made);
         for (auto &i : slot.made.images) free_image(i);
         slot.made = {};
         vkResetDescriptorPool(device, slot.pool, 0);
@@ -3989,6 +4038,7 @@ void xenos_renderer::retire(in_flight &slot) {
     for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
     slot.made.framebuffers.clear();
     for (auto &b : slot.made.buffers) free_buffer(b);
+    free_slices(slot.made);
     for (auto &i : slot.made.images) free_image(i);
     slot.made.views.clear();
     slot.made.buffers.clear();
@@ -4466,6 +4516,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
             ++host_barriers_left;
         vk->end_oneshot(cb);
         for (auto &b : slot.made.buffers) free_buffer(b);
+        free_slices(slot.made);
         slot.made.buffers.clear();
         vkResetDescriptorPool(device, slot.pool, 0);
         if (!flushed && error.empty()) error = "xenos renderer: a kept resolve's put-off encode could not be recorded";
@@ -4651,6 +4702,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         for (VkFramebuffer f : made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
         made.framebuffers.clear();
         for (auto &b : made.buffers) free_buffer(b);
+        free_slices(made);
         for (auto &i : made.images) free_image(i);
         made.buffers.clear();
         made.images.clear();
@@ -6544,7 +6596,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     const auto drop_kept = [&](const X::render_command &c) {
         for (u64 key : c.drop_buffers)
             if (const auto it = kept_buffers.find(key); it != kept_buffers.end()) {
-                made.buffers.push_back(it->second.b);
+                if (it->second.arena >= 0) made.slices.emplace_back(static_cast<u32>(it->second.arena), it->second.slice);
+                else made.buffers.push_back(it->second.b);
                 kept_buffers.erase(it);
             } else if (const auto index = kept_index_buffers.find(key); index != kept_index_buffers.end()) {
                 made.buffers.push_back(index->second.b);
@@ -7000,10 +7053,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const auto &bytes = c.memory[static_cast<size_t>(m)].bytes;
             kept_buffer k;
             k.bytes = static_cast<u32>(bytes.size() & ~size_t{3});
-            if (!make_buffer(std::max<VkDeviceSize>(k.bytes, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, k.b))
+            if (!make_slice(std::max<u32>(k.bytes, 4), k) && !make_buffer(std::max<VkDeviceSize>(k.bytes, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, k.b))
                 return fail("xenos renderer: a kept vertex buffer could not be made");
             std::memcpy(k.b.mapped, bytes.data(), k.bytes);
-            vmaFlushAllocation(vk->allocator, k.b.allocation, 0, VK_WHOLE_SIZE);
+            vmaFlushAllocation(vk->allocator, k.b.allocation, k.offset, k.arena >= 0 ? VkDeviceSize{k.bytes} : VK_WHOLE_SIZE);
             kept_buffers.emplace(key, k);
             ++kept_made;
         }
@@ -7087,8 +7140,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             vertex_base = g->second.base;
         } else if (kept_one != kept_buffers.end()) {
             vertices = kept_one->second.b;
+            // (Its place in its arena: 0 for a buffer of its own.)
+            const u32 at = kept_one->second.offset / 4;
             for (u32 s = 0; s < stream_count; ++s)
-                if (const u32 slot = streams[s]; c.vertex_keys[slot]) vertex_base[slot] = 0u - c.vertex_skip[slot];
+                if (const u32 slot = streams[s]; c.vertex_keys[slot]) vertex_base[slot] = at - c.vertex_skip[slot];
             ++kept_binds;
         } else if (any_stream) {
             // Each stream's bytes: its copy, or a kept buffer's (which the batch's earlier commands made).
