@@ -467,6 +467,115 @@ struct pending_surface {
     u64 frame{}; // the machine's frame as it was recorded (XBOX360_KEPT_CENSUS)
 };
 
+// The command processor's pending resolves, in the order they were recorded. Read freely (its entries are const); every
+// change goes through change, push_back, erase_if or clear, so what is worked out from the list (below) is made again
+// before its next use and cannot fall behind it. Each texture, stream and constant load of each draw asked what was
+// pending over it by walking all of it, ~100 entries of 144 bytes a walk: ten such walks were ~30% of the command
+// processor's thread in Red Dead Redemption's town (a line-level sample, 2026-12-19).
+class pending_list {
+public:
+    // The fields the walks test, 24 bytes an entry, in the list's order (the same index).
+    struct slim {
+        u32 begin, end, region;
+        bool kept, gpu, exported;
+        u64 serial;
+    };
+    using const_iterator = std::vector<pending_surface>::const_iterator;
+    [[nodiscard]] const_iterator begin() const { return list.begin(); }
+    [[nodiscard]] const_iterator end() const { return list.end(); }
+    [[nodiscard]] bool empty() const { return list.empty(); }
+    [[nodiscard]] size_t size() const { return list.size(); }
+    [[nodiscard]] const pending_surface &operator[](size_t i) const { return list[i]; }
+    [[nodiscard]] std::span<const pending_surface> all() const { return list; }
+    // The list itself, to change in `f`: what is derived is stale from before `f` until after it.
+    template<class F>
+    decltype(auto) change(F &&f) {
+        struct after {
+            bool &stale;
+            ~after() { stale = true; }
+        } mark{stale};
+        stale = true;
+        return f(list);
+    }
+    void push_back(const pending_surface &p) {
+        list.push_back(p);
+        stale = true;
+    }
+    template<class P>
+    size_t erase_if(P &&gone) {
+        const size_t n = std::erase_if(list, [&](const pending_surface &p) { return gone(p); });
+        if (n) stale = true;
+        return n;
+    }
+    void clear() {
+        list.clear();
+        stale = true;
+    }
+    // Derived. The slim copies:
+    [[nodiscard]] const std::vector<slim> &slims() const {
+        if (stale) derive();
+        return slims_;
+    }
+    // Whether an entry may reach into [from, to): by 64 KB granule, so false is exact (none does).
+    [[nodiscard]] bool covers(u64 from, u64 to) const {
+        if (stale) derive();
+        if (to <= from || from >= (u64{1} << 32) || first_word > last_word) return false;
+        const u64 a = from >> 16, b = (std::min<u64>(to, u64{1} << 32) - 1) >> 16;
+        for (u64 w = std::max<u64>(a >> 6, first_word); w <= std::min<u64>(b >> 6, last_word); ++w) {
+            u64 bits = covered[w];
+            if (w == a >> 6) bits &= ~u64{0} << (a & 63);
+            if (w == b >> 6) bits &= ~u64{0} >> (63 - (b & 63));
+            if (bits) return true;
+        }
+        return false;
+    }
+    // Those not kept on the GPU (their bytes are RAM's once their job retires): whether any, the range they span, and the
+    // least serial among them (~0: none): none has retired while the renderer's retired serial is below it.
+    [[nodiscard]] bool any_unkept() const {
+        if (stale) derive();
+        return unkept;
+    }
+    [[nodiscard]] u64 unkept_from() const { return any_unkept() ? unkept_lo : ~0ull; }
+    [[nodiscard]] u64 unkept_to() const { return any_unkept() ? unkept_hi : 0; }
+    [[nodiscard]] u64 least_unkept_serial() const {
+        if (stale) derive();
+        return least_serial;
+    }
+
+private:
+    std::vector<pending_surface> list;
+    mutable bool stale{true};
+    mutable std::vector<slim> slims_;
+    mutable std::array<u64, 1024> covered{}; // a bit a 64 KB granule of the 4 GB an address can name
+    mutable u64 first_word{1}, last_word{0};  // the words of `covered` with bits set (first > last: none)
+    mutable bool unkept{};
+    mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
+    void derive() const {
+        for (u64 w = first_word; w <= last_word; ++w) covered[w] = 0;
+        first_word = 1, last_word = 0;
+        slims_.clear();
+        unkept = false, unkept_lo = ~0ull, unkept_hi = 0, least_serial = ~0ull;
+        for (const auto &p : list) {
+            slims_.push_back({p.begin, p.end, p.region, p.kept, p.gpu, p.exported, p.serial});
+            if (!p.kept) {
+                unkept = true, unkept_lo = std::min<u64>(unkept_lo, p.begin), unkept_hi = std::max<u64>(unkept_hi, p.end);
+                if (p.serial) least_serial = std::min(least_serial, p.serial);
+            }
+            if (p.end <= p.begin) continue;
+            const u64 a = p.begin >> 16, b = (u64{p.end} - 1) >> 16;
+            for (u64 w = a >> 6; w <= b >> 6; ++w) {
+                u64 bits = ~u64{0};
+                if (w == a >> 6) bits &= ~u64{0} << (a & 63);
+                if (w == b >> 6) bits &= ~u64{0} >> (63 - (b & 63));
+                covered[w] |= bits;
+            }
+            first_word = first_word > last_word ? a >> 6 : std::min(first_word, a >> 6);
+            last_word = std::max(last_word, b >> 6);
+        }
+        stale = false;
+    }
+};
+
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
 struct ram_store {
     u32 address{};
@@ -661,13 +770,13 @@ struct texture_index {
 void dump_draws_from(long draw);
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending = {},
+             bool &recorded, char *why, size_t why_size, const pending_list *pending = nullptr,
              texture_index *textures = nullptr);
 // A memory export for the GPU (render_command::kind::memory_export): the vertex shader's state and
 // vertex streams as a draw's, the destination's bytes from `begin` (`bytes` long), the vertices
 // `indices`. needs_settle where a stream or the destination is in a pending resolve.
 bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
                     u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
-                    std::span<const pending_surface> pending = {});
+                    const pending_list *pending = nullptr);
 
 } // namespace XBOX360::XENOS

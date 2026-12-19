@@ -105,6 +105,12 @@ void index_bounds(const u8 *p, size_t size, bool index_32, u32 count, u32 reset,
 // The resolves not in RAM yet that this capture sees, and the renderer's textures as counted
 // (capture sets them).
 std::span<const pending_surface> unsettled;
+// The same list with what is worked out from it (pending_list: its slim copies, the granules it covers); null: none pending.
+const pending_list *unsettled_list{};
+const std::vector<pending_list::slim> no_slims;
+const std::vector<pending_list::slim> &slims() { return unsettled_list ? unsettled_list->slims() : no_slims; }
+// False: nothing pending reaches into [from, to) (exact); true: something may.
+bool pending_covers(u64 from, u64 to) { return unsettled_list && unsettled_list->covers(from, to); }
 bool unsettled_unkept{}; // any of them not kept on the GPU
 u64 unkept_lo{}, unkept_hi{}; // the span of those
 const std::atomic<u64> *kept_bitmap{};
@@ -187,9 +193,10 @@ bool gpu_memory_on() {
 // Bytes a pending resolve holds the newest of: a kept one only where its pages are still the copy's.
 // (Asked for every stream and texture of every draw: where every pending resolve is kept, the pages' own bits say no at once.)
 bool overlaps_pending(u32 address, u32 bytes) {
-    if (unsettled.empty() || ((!unsettled_unkept || address >= unkept_hi || u64{address} + bytes <= unkept_lo) && !any_page_kept(address, u64{address} + bytes)))
+    if (!pending_covers(address, u64{address} + bytes) ||
+        ((!unsettled_unkept || address >= unkept_hi || u64{address} + bytes <= unkept_lo) && !any_page_kept(address, u64{address} + bytes)))
         return false;
-    for (const auto &p : unsettled)
+    for (const auto &p : slims())
         if (u64{address} < p.end && u64{address} + bytes > p.begin &&
             (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
             return true;
@@ -197,9 +204,8 @@ bool overlaps_pending(u32 address, u32 bytes) {
 }
 
 void note_unkept() {
-    unsettled_unkept = false, unkept_lo = ~0ull, unkept_hi = 0;
-    for (const auto &p : unsettled)
-        if (!p.kept) unsettled_unkept = true, unkept_lo = std::min<u64>(unkept_lo, p.begin), unkept_hi = std::max<u64>(unkept_hi, p.end);
+    unsettled_unkept = unsettled_list && unsettled_list->any_unkept();
+    unkept_lo = unsettled_unkept ? unsettled_list->unkept_from() : ~0ull, unkept_hi = unsettled_unkept ? unsettled_list->unkept_to() : 0;
 }
 
 // Where everything pending over [address, + bytes) is memory exports' (pending_surface::exported), what they write there noted
@@ -210,19 +216,20 @@ void note_unkept() {
 bool note_export_reads(u32 address, u32 bytes, i32 slot, render_command &out) {
     static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
     if (off || !bytes || (address & 3)) return false;
-    for (const auto &p : unsettled)
+    const auto &pending = slims();
+    for (const auto &p : pending)
         if (u64{address} < p.end && u64{address} + bytes > p.begin && !p.exported &&
             (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
             return false;
     // The newest alone where it wrote over all of it: its copy began from those before it (an export's own destination).
-    for (size_t n = unsettled.size(); n-- > 0;) {
-        const auto &p = unsettled[n];
+    for (size_t n = pending.size(); n-- > 0;) {
+        const auto &p = pending[n];
         if (!p.exported || u64{address} >= p.end || u64{address} + bytes <= p.begin) continue;
         if (p.begin > address || u64{address} + bytes > p.end) break;
         out.export_reads.push_back({slot, address, 0, bytes, p.serial});
         return true;
     }
-    for (const auto &p : unsettled) {
+    for (const auto &p : pending) {
         if (!p.exported) continue;
         const u32 b = std::max(address, p.begin), e = static_cast<u32>(std::min<u64>(u64{address} + bytes, p.end));
         if (b < e) out.export_reads.push_back({slot, b, b - address, e - b, p.serial});
@@ -232,8 +239,8 @@ bool note_export_reads(u32 address, u32 bytes, i32 slot, render_command &out) {
 
 // Pages of pending kept resolves there the CPU has taken back: RAM's, among the copy's.
 bool partly_taken(u32 address, u32 bytes) {
-    if (!kept_bitmap) return false;
-    for (const auto &p : unsettled)
+    if (!kept_bitmap || !pending_covers(address, u64{address} + bytes)) return false;
+    for (const auto &p : slims())
         if (p.kept && u64{address} < p.end && u64{address} + bytes > p.begin) {
             const u64 b = std::max<u64>(address, p.begin) >> 12, e = (std::min<u64>(u64{address} + bytes, p.end) - 1) >> 12;
             for (u64 page = b; page <= e;) {
@@ -249,14 +256,15 @@ bool partly_taken(u32 address, u32 bytes) {
 // taken back by the CPU.
 bool in_one_copy(u32 address, u32 bytes) {
     u32 region = 0;
-    for (const auto &p : unsettled)
+    const auto &pending = slims();
+    for (const auto &p : pending)
         if (u64{address} < p.end && u64{address} + bytes > p.begin) {
             if (!p.kept || !p.gpu || !p.region || (region && p.region != region)) return false;
             region = p.region;
         }
     if (!region || partly_taken(address, bytes)) return false;
     u64 lo = ~0ull, hi = 0;
-    for (const auto &p : unsettled)
+    for (const auto &p : pending)
         if (p.region == region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
     return lo <= address && u64{address} + bytes <= hi;
 }
@@ -615,7 +623,8 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         for (u32 slot = 0; slot < used.size() && !reads_exports; ++slot) {
             if (!used[slot]) continue;
             const u64 at = out.fetch[2 * slot] & ~3u, to = at + (out.fetch[2 * slot + 1] & 0x3fffffcu);
-            for (const auto &p : unsettled) reads_exports |= p.exported && at < p.end && to > p.begin;
+            if (!pending_covers(at, to)) continue;
+            for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
         }
     for (u32 slot = 0; slot < used.size(); ++slot) {
         if (!used[slot]) continue;
@@ -994,10 +1003,12 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // size and byte order, from its origin): the renderer's picture of it. Else the bytes,
             // once the resolves are in RAM.
             const pending_surface *link = nullptr;
-            for (const auto &p : unsettled)
-                if (p.begin == address && p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled &&
-                    pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
-                    link = &p;
+            const auto &pending = slims(); // (the same order and indices as unsettled's)
+            for (size_t i = 0; i < pending.size(); ++i)
+                if (pending[i].begin == address)
+                    if (const auto &p = unsettled[i]; p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked &&
+                        tiled && pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
+                        link = &p;
             // Composed (XBOX360_COMPOSED_LINKS=0: none): the newest resolve into this address holds a picture of the whole
             // surface, and the rectangles it stands for cover the texture's texels from the origin (the same pitch, tiled,
             // 2D); its bytes in the same order of 32, or an 8:8:8:8 texture's in the other (8in32 against none).
@@ -1008,8 +1019,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             }();
             if (!link && composed_links && dimension == 1 && !stacked && tiled) {
                 const pending_surface *q = nullptr;
-                for (const auto &p : unsettled)
-                    if (p.begin == address) q = &p;
+                for (size_t i = pending.size(); i-- > 0 && !q;)
+                    if (pending[i].begin == address) q = &unsettled[i];
                 const u32 texture_endian = (c[1] >> 6) & 3;
                 // XBOX360_REVERSED_LINKS=1: also an 8:8:8:8 texture reading the bytes in the other order of 32 (its view's
                 // components reversed). Off: no game seen needing it, the reversal not checked against a decode.
@@ -1103,14 +1114,14 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 // there from what the resolves wrote.
                 u32 region = 0;
                 bool one = true;
-                for (const auto &p : unsettled)
+                for (const auto &p : pending)
                     if (u64{address} < p.end && u64{address} + bytes > p.begin) {
                         one &= p.gpu && p.region && (!region || p.region == region);
                         region = p.region;
                     }
                 u64 lo = ~0ull, hi = 0;
                 if (one && region)
-                    for (const auto &p : unsettled)
+                    for (const auto &p : pending)
                         if (p.region == region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
                 if (one && region && texture_gpu_kind(format) >= 0) {
                     out.texture_pending[slot] = address + 1;
@@ -1142,7 +1153,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                         const u64 seed = XXH3_64bits(layout_words, sizeof layout_words) ^ 0x6f7665726c6179ull;
                         u64 key = kept_region_key(*idx, idx->run, 65536, ram, ram_size, address, bytes, seed, "an overlaid texture", idx->log_kept,
                                                   idx->hashed);
-                        for (const auto &p : unsettled)
+                        for (const auto &p : pending)
                             if (u64{address} < p.end && u64{address} + bytes > p.begin) {
                                 const u64 w[3] = {key, p.serial, u64{p.begin} << 32 | p.end};
                                 key = XXH3_64bits(w, sizeof w);
@@ -1880,9 +1891,11 @@ std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
 
 bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
                     u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
-                    std::span<const pending_surface> pending) {
+                    const pending_list *pending) {
     out.reset();
-    unsettled = pending;
+    unsettled_list = pending;
+    unsettled = pending ? pending->all() : std::span<const pending_surface>{};
+    note_unkept(); // (it had read the last draw capture's: stale where a resolve was recorded since)
     note_unkept();
     held_textures = nullptr;
     out.what = render_command::kind::memory_export;
@@ -1914,11 +1927,12 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
 
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size, std::span<const pending_surface> pending, texture_index *textures) {
+             bool &recorded, char *why, size_t why_size, const pending_list *pending, texture_index *textures) {
     recorded = false;
     const u64 setup_from = part_ticks();
     out.reset();
-    unsettled = pending;
+    unsettled_list = pending;
+    unsettled = pending ? pending->all() : std::span<const pending_surface>{};
     note_unkept();
     held_textures = textures;
     if (textures) textures->added.clear(), textures->buffers_added.clear();

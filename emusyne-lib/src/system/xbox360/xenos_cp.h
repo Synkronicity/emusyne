@@ -283,7 +283,7 @@ public:
     // Kept resolves whose destination's bytes the CPU had changed between their capture and their pages' trapping.
     std::atomic<u64> captures_renewed{0};
 private:
-    std::vector<pending_surface> pending;
+    pending_list pending;
     // RAM the command processor is about to read for itself (constants, a shader): whatever is pending there put there first.
     bool land_pending(u32 address, u32 bytes, const char *reason, char *why, size_t why_size);
     // The float constants (words from 0x4000) loaded from memory an export of the GPU's has still to write: where from (a RAM

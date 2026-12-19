@@ -316,7 +316,7 @@ bool core::leave_to_export(u64 begin, u64 end, std::vector<std::pair<u32, u32>> 
     for (const auto &s : regions)
         for (u64 page = s.lo >> 12; page <= (s.hi - 1) >> 12; ++page)
             if (!((port.kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1)) return false;
-    std::erase_if(pending, [&](const pending_surface &p) {
+    pending.erase_if([&](const pending_surface &p) {
         return std::any_of(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; });
     });
     for (const auto &s : regions) {
@@ -375,7 +375,7 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
                 if (p.end - p.begin <= 0x40000 && std::find(regions.begin(), regions.end(), p.region) != regions.end())
                     for (u32 g = p.begin >> 16; g <= (p.end - 1) >> 16 && g < taken_back.size(); ++g)
                         if (taken_back[g] < 255) ++taken_back[g];
-        std::erase_if(pending, [&](const pending_surface &p) { return std::find(regions.begin(), regions.end(), p.region) != regions.end(); });
+        pending.erase_if([&](const pending_surface &p) { return std::find(regions.begin(), regions.end(), p.region) != regions.end(); });
         kept_releases.fetch_add(1, std::memory_order_relaxed);
         kept_release_causes[std::min<u32>(cause, 5)].fetch_add(1, std::memory_order_relaxed);
     }
@@ -392,16 +392,18 @@ bool core::tidy_pending(render_command &next, char *why, size_t why_size) {
         bool live;
     };
     std::vector<span> regions;
-    for (auto &p : pending) {
-        if (!p.kept || p.end <= p.begin) continue;
-        bool live = false, own = false;
-        for (u64 page = p.begin >> 12; page <= (u64{p.end} - 1) >> 12 && !own; ++page)
-            if (kept(page)) live = true, own = port.kept_serials[page].load(std::memory_order_relaxed) <= p.serial;
-        if (!own) p.hollow = true, p.picture = false, p.rects_n = 0;
-        const auto r = std::find_if(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; });
-        if (r == regions.end()) regions.push_back({p.region, p.begin, p.end, live});
-        else r->lo = std::min<u64>(r->lo, p.begin), r->hi = std::max<u64>(r->hi, p.end), r->live |= live;
-    }
+    pending.change([&](std::vector<pending_surface> &list) {
+        for (auto &p : list) {
+            if (!p.kept || p.end <= p.begin) continue;
+            bool live = false, own = false;
+            for (u64 page = p.begin >> 12; page <= (u64{p.end} - 1) >> 12 && !own; ++page)
+                if (kept(page)) live = true, own = port.kept_serials[page].load(std::memory_order_relaxed) <= p.serial;
+            if (!own) p.hollow = true, p.picture = false, p.rects_n = 0;
+            const auto r = std::find_if(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; });
+            if (r == regions.end()) regions.push_back({p.region, p.begin, p.end, live});
+            else r->lo = std::min<u64>(r->lo, p.begin), r->hi = std::max<u64>(r->hi, p.end), r->live |= live;
+        }
+    });
     for (const auto &r : regions) {
         // None of its pages kept: its copy let go (nothing to put into RAM), by the renderer as it comes to the next command.
         // (Released as any other until 2026-12-16, every batch up to the copy's last waited for: 10-18 ms a time, ~1,000 times
@@ -409,23 +411,27 @@ bool core::tidy_pending(render_command &next, char *why, size_t why_size) {
         static const bool waits = test_env("XBOX360_TIDY_WAIT") != nullptr;
         if (!r.live && !waits) {
             next.drop_kept.emplace_back(static_cast<u32>(r.lo), static_cast<u32>(std::min<u64>(r.hi, 0xffffffffu)));
-            for (auto &p : pending)
-                if (p.region == r.region) p.hollow = true, p.end = p.begin;
+            pending.change([&](std::vector<pending_surface> &list) {
+                for (auto &p : list)
+                    if (p.region == r.region) p.hollow = true, p.end = p.begin;
+            });
             continue;
         }
         if (!r.live) {
             if (!release_kept(static_cast<u32>(r.lo), static_cast<u32>(std::min<u64>(r.hi, 0xffffffffu)), why, why_size, RELEASE_WHOLE)) return false;
             continue;
         }
-        pending_surface *first = nullptr;
-        for (auto &p : pending)
-            if (p.hollow && p.region == r.region) {
-                if (!first) first = &p;
-                else first->begin = std::min(first->begin, p.begin), first->end = std::max(first->end, p.end),
-                     first->serial = std::max(first->serial, p.serial), p.end = p.begin;
-            }
+        pending.change([&](std::vector<pending_surface> &list) {
+            pending_surface *first = nullptr;
+            for (auto &p : list)
+                if (p.hollow && p.region == r.region) {
+                    if (!first) first = &p;
+                    else first->begin = std::min(first->begin, p.begin), first->end = std::max(first->end, p.end),
+                         first->serial = std::max(first->serial, p.serial), p.end = p.begin;
+                }
+        });
     }
-    std::erase_if(pending, [](const pending_surface &p) { return p.hollow && p.end <= p.begin; });
+    pending.erase_if([](const pending_surface &p) { return p.hollow && p.end <= p.begin; });
     return true;
 }
 
@@ -452,7 +458,7 @@ bool census_on(u64 f) {
 bool core::load_coming(u32 address, u32 first, u32 words) {
     static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
     const u64 b = address & 0x1ffffffcu, e = b + 4ull * words;
-    if (off || pending.empty() || !words || first + words > 0x800 || e > port.ram_size) return false;
+    if (off || pending.empty() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
     const pending_surface *home = nullptr;
     for (size_t n = pending.size(); n-- > 0 && !home;)
         if (b < pending[n].end && e > pending[n].begin) home = &pending[n];
@@ -525,10 +531,11 @@ bool core::constants_here(const shader *vs, const char *reason, char *why, size_
 bool core::land_pending(u32 address, u32 bytes, const char *reason, char *why, size_t why_size) {
     if (pending.empty() || !bytes) return true;
     const u64 b = address & 0x1ffffffcu, e = b + bytes;
+    if (!pending.covers(b, e)) return true; // nothing pending there
     const auto over = [&](const pending_surface &p) { return b < p.end && e > p.begin; };
     if (renderer.retired_serial && std::any_of(pending.begin(), pending.end(), [&](const pending_surface &p) { return !p.kept && over(p); })) {
         const u64 retired = renderer.retired_serial(renderer.context);
-        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
+        pending.erase_if([&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
         retired_seen = std::max(retired_seen, retired);
         constants_landed(retired);
     }
@@ -556,7 +563,7 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     jobs_unsettled = renderer_writes_later = false;
     // (Resolves kept on the GPU stay pending: their bytes go into RAM only when something else
     // reaches them, release_kept.)
-    std::erase_if(pending, [](const pending_surface &p) { return !p.kept; });
+    pending.erase_if([](const pending_surface &p) { return !p.kept; });
     u64 t0, t1;
     asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
     const bool ok = renderer.settle(renderer.context, pending_job, port.ram, port.ram_size, why, why_size);
@@ -1871,7 +1878,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         // bytes are RAM's, dumped. Without this a dump's first packet left out all that finish_commands had just settled.
         if (!pending.empty() && renderer.retired_serial) {
             const u64 retired = renderer.retired_serial(renderer.context);
-            std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
+            pending.erase_if([&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
             retired_seen = std::max(retired_seen, retired);
             constants_landed(retired);
         }
@@ -2045,7 +2052,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     std::vector<std::pair<u32, u32>> over;
     for (u32 round = 0;; ++round) {
         if (!capture_export(file.data(), port.ram, port.ram_size, loaded[0], initiator, static_cast<u32>(begin), static_cast<u32>(bytes), indices, ec,
-                            why, why_size, pending))
+                            why, why_size, &pending))
             return false;
         if (!ec.needs_settle) break;
         // A stream or the destination in a pending resolve: put into RAM (kept ones released, others
@@ -2485,8 +2492,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // Pending resolves whose bytes the renderer has put in RAM since: pending no more.
     if (!pending.empty() && renderer.retired_serial) {
         const u64 retired = renderer.retired_serial(renderer.context);
-        // (One kept on the GPU stays: its bytes are not in RAM.)
-        std::erase_if(pending, [&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
+        // (One kept on the GPU stays: its bytes are not in RAM.) Walked only where one has retired: every draw had
+        // walked the whole list, 6.5% of the command processor's thread in Red Dead's town.
+        if (pending.least_unkept_serial() <= retired)
+            pending.erase_if([&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
         retired_seen = std::max(retired_seen, retired);
         constants_landed(retired);
     }
@@ -2497,7 +2506,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     }
     texture_census_now.store(census_on(frame.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
-                 why_size, pending, &textures))
+                 why_size, &pending, &textures))
         return stopping();
     {
         u64 t1;
@@ -2547,7 +2556,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 if (unkept && !settle_pending(c.needs_settle_why, why, why_size)) return false;
                 if (!jsm::g_ram_write_log.active()) textures.forget_reads();
                 if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
-                             why, why_size, round < 8 ? std::span<const pending_surface>(pending) : std::span<const pending_surface>{}, &textures))
+                             why, why_size, round < 8 ? &pending : nullptr, &textures))
                     return stopping();
                 if (c.needs_settle) textures.take_back();
                 if (round >= 8) break;
@@ -2555,7 +2564,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         } else {
             if (!settle_pending(c.needs_settle_why, why, why_size)) return false;
             if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
-                         why, why_size, {}, &textures))
+                         why, why_size, nullptr, &textures))
                 return stopping();
         }
     }
@@ -2849,8 +2858,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 std::vector<u32> joined;
                 for (const auto &q : pending)
                     if (q.gpu && q.begin <= p.end && q.end >= p.begin) joined.push_back(q.region); // touching too (capture's chain)
-                for (auto &q : pending)
-                    if (std::find(joined.begin(), joined.end(), q.region) != joined.end()) q.region = p.region;
+                pending.change([&](std::vector<pending_surface> &list) {
+                    for (auto &q : list)
+                        if (std::find(joined.begin(), joined.end(), q.region) != joined.end()) q.region = p.region;
+                });
             }
             // One entry a destination where carried on: the resolve into one pending already stands
             // for both until it retires. Else its own entry (a whole surface over a pending one not
@@ -2873,10 +2884,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                            q.is_float == p.is_float && q.swap == p.swap;
                 };
                 const pending_surface *prior = nullptr;
-                for (auto &q : pending) {
-                    if (q.begin == p.begin) prior = &q;
-                    if (q.begin < p.end && q.end > p.begin && !one_picture(q)) q.rects_n = 0;
-                }
+                pending.change([&](std::vector<pending_surface> &list) {
+                    for (auto &q : list) {
+                        if (q.begin == p.begin) prior = &q;
+                        if (q.begin < p.end && q.end > p.begin && !one_picture(q)) q.rects_n = 0;
+                    }
+                });
                 p.rects_n = 0;
                 if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n;
                 if (p.picture) {
@@ -2892,7 +2905,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             else {
                 p.end = std::max(p.end, same->end);
                 if (!chain_pictures) p.picture = false;
-                *same = p;
+                pending.change([&](std::vector<pending_surface> &list) { list[static_cast<size_t>(same - pending.begin())] = p; });
             }
             if (keep_resolves && !keep_over_budget) {
                 u64 kept = 0;
