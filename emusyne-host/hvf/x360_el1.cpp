@@ -360,7 +360,13 @@ void prepare_workers() {
             index = k;
             // The guest's threads run here free running, as the machine's own thread does: the
             // performance cores' class (a default-class thread may be put on an efficiency core).
-            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            // XBOX360_EFFICIENCY_THREADS=1,3,5 (a test switch, with XBOX360_HOST_CORES=6): those workers (a hardware
+            // thread each there) in the utility class, which macOS keeps on the efficiency cores: a Xenon core's second
+            // thread on a core of its own without taking a performance core.
+            bool efficiency = false;
+            if (const char *list = std::getenv("XBOX360_EFFICIENCY_THREADS"))
+                for (const char *c = list; *c; ++c) efficiency |= *c >= '0' && *c <= '9' && static_cast<unsigned>(*c - '0') == k;
+            pthread_set_qos_class_self_np(efficiency ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);
             std::free(std::malloc(16));
             try {
                 throw 0;
