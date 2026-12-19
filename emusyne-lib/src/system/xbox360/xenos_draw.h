@@ -69,6 +69,9 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words);
 // The machine's bitmap of the RAM pages kept copies hold the newest bytes of (a bit a 4 KB page): a pending kept resolve
 // stands only for the pages of its range still set there, the CPU having taken the others back.
 void set_kept_bits(const std::atomic<u64> *bits);
+// Whether the resolves captured next will be kept on the GPU (the command processor's keep_resolves, not paused): a
+// resolve's capture may then leave its destination's old bytes to the renderer's copy (render_command::dest_left).
+void resolves_will_be_kept(bool kept);
 // Whether a kept copy holds the newest bytes of any page of [begin, end).
 bool any_page_kept(u64 begin, u64 end);
 
@@ -240,6 +243,13 @@ struct command_fields {
     // where the rectangle covers every texel of it (nothing of the old surface is kept).
     u32 rect_x{}, rect_y{}, rect_w{}, rect_h{};
     u32 dest_extent{};
+    // memory[0]'s bytes left out though the rectangle does not cover them: the renderer's one copy of the pending resolves
+    // it carries on (chain) already holds its whole extent, so it is written into that copy in place and the old bytes
+    // are the copy's. Should the renderer find otherwise (a new copy to make), it reads them from RAM then: the
+    // destination's pages are kept from the CPU until the copy is let go. (Red Dead Redemption resolves its picture in
+    // tiles: four 5 MB surfaces copied whole a picture, 697 MB of each GB the command processor copied, and compared
+    // again once their pages were taken; none of it read by the renderer.)
+    bool dest_left{};
     // A resolve's copy (copy command 3 makes none), and its clears of the rectangle afterwards:
     // colour (RB_COLOR_CLEAR, the target's own bits) and depth and stencil (RB_DEPTH_CLEAR, D24S8:
     // depth in bits 8-31, stencil in 0-7), as Xenia's resolve clears write them.

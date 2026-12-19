@@ -1184,6 +1184,10 @@ void xenos_renderer::teardown() {
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
                      static_cast<unsigned long long>(kept_made), kept_buffers.size(), static_cast<unsigned long long>(kept_binds),
                      static_cast<unsigned long long>(kept_gathered), static_cast<unsigned long long>(kept_missing));
+    if (dest_left_in_place || dest_left_read)
+        std::fprintf(stderr, "[xenos renderer] resolves whose destination's old bytes were left to the copy they carry on: %llu written in place, "
+                             "%llu into a new copy (read from RAM)\n",
+                     static_cast<unsigned long long>(dest_left_in_place), static_cast<unsigned long long>(dest_left_read));
     if (index_made)
         std::fprintf(stderr, "[xenos renderer] kept index buffers: %llu made, %zu held at the end; draws bound to one %llu; one missing %llu times\n",
                      static_cast<unsigned long long>(index_made), kept_index_buffers.size(), static_cast<unsigned long long>(index_binds),
@@ -5688,6 +5692,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (old.recorded && (!m.recorded || old.recorded < m.recorded)) m.recorded = old.recorded;
         if (c.chain && joined.size() == 1 && joined[0].first == base && joined[0].second.size == size) {
             // Within the one copy it carries on: written in place.
+            dest_left_in_place += c.dest_left;
             m.bytes = joined[0].second.bytes;
             m.serial = std::max(m.serial, joined[0].second.serial);
             m.kept |= joined[0].second.kept;
@@ -5703,6 +5708,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // captured where the rectangle covers it all.
             if (c.memory[0].bytes.size() == need) {
                 std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (dest - base), c.memory[0].bytes.data(), need);
+                vmaFlushAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
+            } else if (c.dest_left && memory && memory->ram && u64{dest} + need <= memory->ram_size) {
+                // Left by the command processor for an in-place write, and this is a new copy: RAM's bytes now (the
+                // destination's pages are kept from the CPU). Not expected often: said, and counted.
+                if (dest_left_read++ < 8)
+                    std::fprintf(stderr, "xenos renderer: a resolve into %08x+%x was left to its copy and makes a new one (%08x+%x of %zu joined): its "
+                                         "old bytes read from RAM\n", dest, need, base, static_cast<u32>(size), joined.size());
+                std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (dest - base), memory->ram + dest, need);
                 vmaFlushAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
             }
             // The joined copies' put-off encodes run first (their bytes are copied below). Carried on (chain): all their

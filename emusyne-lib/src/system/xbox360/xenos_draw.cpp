@@ -116,6 +116,8 @@ u64 unkept_lo{}, unkept_hi{}; // the span of those
 const std::atomic<u64> *kept_bitmap{};
 } // namespace
 void set_kept_bits(const std::atomic<u64> *bits) { kept_bitmap = bits; }
+bool resolves_kept{};
+void resolves_will_be_kept(bool kept) { resolves_kept = kept; }
 bool any_page_kept(u64 begin, u64 end) {
     if (!kept_bitmap || end <= begin) return true;
     for (u64 page = begin >> 12; page <= (end - 1) >> 12;) {
@@ -1812,12 +1814,17 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // (Dishonored reads it every frame) finds it in one copy (2026-12-09).
         const u32 dest = out.reg(CTX::RB_COPY_DEST_BASE);
         bool overlapped = false, reached = false, same = true;
+        // (And whether every one it reaches is kept, of one region: one copy of the renderer's.)
+        bool one = true;
+        u32 one_region = 0;
         for (const auto &p : unsettled) {
             const bool over = u64{dest} < p.end && u64{dest} + dest_bytes > p.begin;
             if (over || u64{dest} == p.end || u64{dest} + dest_bytes == p.begin) {
                 overlapped |= over;
                 reached = true;
                 same &= p.gpu;
+                one &= p.kept && p.gpu && p.region && (!one_region || p.region == one_region);
+                one_region = p.region;
             }
         }
         out.gpu_memory = gpu_memory_on();
@@ -1841,9 +1848,23 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         const bool covers = !slice3d && !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
                             (out.rect_h >= height || !(out.rect_h & 31)) && u64{dest} + dest_bytes <= ram_size;
         const part_timer timed_dest{out.capture_parts[3]};
+        // Carried on in place (dest_left): the one copy it reaches spans its whole extent already. XBOX360_DEST_LEFT=0:
+        // its old bytes captured whatever the renderer will do, as before 2026-12-19.
+        static const bool leave = !(test_env("XBOX360_DEST_LEFT") && test_env("XBOX360_DEST_LEFT")[0] == '0');
+        bool in_place = false;
+        if (leave && !covers && !slice3d && resolves_kept && out.chain && one && one_region && u64{dest} + dest_bytes <= ram_size) {
+            u64 lo = ~0ull, hi = 0;
+            for (const auto &p : unsettled)
+                if (p.region == one_region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
+            in_place = lo <= dest && u64{dest} + dest_bytes <= hi;
+        }
         if (covers) out.memory.push_back({dest, {}});
-        else if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
-                              why_size)) {
+        else if (in_place) {
+            note_read(dest, dest_bytes); // (a dump's copy of it, as the capture's would have been)
+            out.memory.push_back({dest, {}});
+            out.dest_left = true;
+        } else if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
+                                why_size)) {
             const size_t used = std::strlen(why);
             std::snprintf(why + used, why_size - used, " (pitch %u, height %u, rectangle %u,%u %ux%u, info %08x)", pitch, height,
                           out.rect_x, out.rect_y, out.rect_w, out.rect_h, info);

@@ -2510,6 +2510,8 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         keep_over_budget = false;
         if (!release_kept(0, ~0u, why, why_size, 3)) return stopping();
     }
+    // (A resolve captured below is kept where these hold and it is a copy into the renderer's memory: c.keep.)
+    resolves_will_be_kept(keep_resolves && !keep_paused && async_resolves.load(std::memory_order_relaxed) && port.keep_pages != nullptr);
     texture_census_now.store(census_on(frame.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, &pending, &textures))
