@@ -4753,7 +4753,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         size_t made_at = SIZE_MAX; // the resolve of this batch that last wrote it
     };
     std::map<u32, walked_memory> walked;
-    for (const auto &[base, m] : memories) walked[base] = {m.size, m.written};
+    // (walked_reach: the largest copy's size, never less than any in `walked`: a copy holding an address begins within
+    // that of it, so a search for one walks back from the address only so far.)
+    u64 walked_reach = 0;
+    for (const auto &[base, m] : memories) walked[base] = {m.size, m.written}, walked_reach = std::max<u64>(walked_reach, m.size);
     u64 walked_writes = memory_writes;
     std::vector<std::pair<u32, walked_memory>> walked_joined;
     // Decoded already this batch: by the copy, its write, the address and the layout.
@@ -4809,6 +4812,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
             const auto [lo, hi] = place_resolve(walked, c.memory[0].address, c.dest_extent, c.chain, walked_joined);
             walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
+            walked_reach = std::max<u64>(walked_reach, hi - lo);
             // Its write over the copy: its own range where it goes on in place, else the whole copy (made from the
             // captured bytes and the joined copies').
             const bool in_place = c.chain && walked_joined.size() == 1 && walked_joined[0].first == lo && walked_joined[0].second.size == hi - lo;
@@ -4859,8 +4863,13 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u32 from = overlay ? c.texture_overlay_begin[slot] : address;
                 const walked_memory *home = nullptr;
                 u32 home_base = 0;
-                for (const auto &[b, m] : walked) {
-                    if (b > from) break;
+                // The newest copy holding `from`: back from the first that begins past it, as far as one could reach it (every
+                // copy from the first had been walked for each such texture of each draw: 6.5% of the render worker's
+                // thread in Red Dead Redemption's town).
+                for (auto it = walked.upper_bound(from); it != walked.begin();) {
+                    --it;
+                    const auto &[b, m] = *it;
+                    if (u64{b} + walked_reach <= from) break;
                     if (u64{from} < u64{b} + m.size && (!home || m.written > home->written)) home = &m, home_base = b;
                 }
                 if (!home) {
