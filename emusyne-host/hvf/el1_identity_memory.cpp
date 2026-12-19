@@ -232,6 +232,13 @@ bool forget(uint64_t address, size_t bytes) {
     return any;
 }
 
+bool in_shared_cache(uint64_t address, size_t bytes) {
+    size_t cache_bytes = 0;
+    const auto begin = reinterpret_cast<uint64_t>(
+        _dyld_get_shared_cache_range ? _dyld_get_shared_cache_range(&cache_bytes) : nullptr);
+    return begin && bytes <= cache_bytes && address >= begin && address - begin <= cache_bytes - bytes;
+}
+
 bool capture_startup() {
     if (started) return true;
     const bool ok = capture_thread() && capture_images_and_files();

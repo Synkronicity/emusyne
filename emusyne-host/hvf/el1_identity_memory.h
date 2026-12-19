@@ -23,6 +23,8 @@ bool forget(uint64_t address, size_t bytes);
 void *reserve(size_t bytes, uint64_t preferred);
 std::vector<span> intersections(uint64_t address, size_t bytes);
 bool contains(uint64_t address, size_t bytes);
+// In macOS's shared libraries (dyld's shared cache).
+bool in_shared_cache(uint64_t address, size_t bytes);
 std::vector<span> snapshot();
 void restore(std::vector<span> inventory);
 }
