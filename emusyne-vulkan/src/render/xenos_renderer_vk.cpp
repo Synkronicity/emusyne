@@ -5618,6 +5618,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         mb.dstAccessMask = to_access;
         vkCmdPipelineBarrier(cb, from, to, 0, 1, &mb, 0, nullptr, 0, nullptr);
     };
+    // Writes the host reads once the batch is done (exports into RAM, depth resolves' readbacks, occlusion results):
+    // made visible to it by one barrier at the batch's end. MoltenVK applies a barrier to the host stage to every
+    // resource the device holds; one each had cost the submit thread ~a third of its encoding (Red Dead Redemption).
+    bool host_reads = false;
     // A compute pass's descriptor set: its storage buffers at bindings 0 on.
     const auto compute_set = [&](VkDescriptorSetLayout set_layout_of, std::initializer_list<VkBuffer> buffers) -> VkDescriptorSet {
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -6302,7 +6306,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, export_layout, 0, 2, sets, 0, nullptr);
         vkCmdPushConstants(cb, export_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         vkCmdDispatch(cb, (push.count + 63) / 64, 1, 1);
-        memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        host_reads = true;
         if (!c.export_verify) export_outputs.push_back({c.serial, c.export_begin, c.export_bytes, dest});
         return true;
     };
@@ -6584,8 +6588,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     depth_barrier(cb, zt->img.handle, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                                   ds_access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds_stages);
                     memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+                    host_reads = true;
                     phase(PHASE_ENCODE);
                     const bool encoded = !c.gpu_memory || encode_resolve(c, r, true);
                     resolves.push_back(r);
@@ -7598,7 +7603,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, zpd_layout, 0, 1, &set, 0, nullptr);
             vkCmdPushConstants(cb, zpd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
             vkCmdDispatch(cb, 1, 1, 1);
-            memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+            host_reads = true;
             slot.zpd_on_gpu = true;
         }
     }
@@ -7608,6 +7613,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, static_cast<u32>(phase_notes.size()) + 1);
     } else if (queries && times.whole)
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, static_cast<u32>(commands.size()) + 1);
+    if (host_reads)
+        memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     vkEndCommandBuffer(cb);
     {
         // The copies whose every resolve the command processor counted retired when it recorded
