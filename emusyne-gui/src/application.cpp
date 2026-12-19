@@ -2711,6 +2711,8 @@ void imgui_emusyne_app::follow_xbox_render_scale()
             }
         }
     }
+    xbox_host_renderer->tiny_targets_scaled.store(mode_option_value(settings, jsm::systems::XBOX, "tiny_blur_targets") == 1,
+                                                  std::memory_order_relaxed);
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
     if (wanted != xbox_scale_pending) {

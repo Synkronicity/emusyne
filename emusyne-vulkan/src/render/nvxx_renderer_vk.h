@@ -200,6 +200,8 @@ struct NVxx_renderer {
 
     static constexpr u32 scale_one = scales::one, scale_most = scales::most;
     void set_render_scale(u32 sixths) { requested_sixths = std::clamp<u32>(sixths, scale_one, scale_most); }
+    // Above 1x, tiny targets (tiny_target) at the render scale (on) or the console's size (off), from the next batch.
+    void set_tiny_targets_scaled(bool on) { requested_tiny_scaled = on; }
     void set_pool_targets(bool on);
     static constexpr u32 scaled(u32 samples, u32 sixths) { return scales::scaled(samples, sixths); }
     // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
@@ -828,6 +830,13 @@ private:
         VkDescriptorPool pixel_pool{};
         depth_target *depth{};
         u64 drawn{};
+        // The console-size picture a shrinking read of it takes (wide_view), and the halving steps between.
+        VkImage wide{}, wide_steps{};
+        void *wide_allocation{}, *wide_steps_allocation{};
+        VkImageLayout wide_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u32 wide_step_count{};
+        u64 wide_drawn{};
+        std::array<VkImageView, 5> wide_views{};
         static constexpr u32 every_channel = 0x01010101;
         u32 channels{}; // written, as SET_COLOR_MASK has them, since it last held a zeta buffer's words
         bool over_zeta{}; // a depth_target has its offset and pitch
@@ -924,6 +933,25 @@ private:
                                  size_t through);
     gpu_surface *region_surface(const NVxx::graphics::tex_stage_t &stage, u32 &x, u32 &y);
     bool region_stale(const gpu_surface &surface, u32 x, u32 y, u32 width, u32 height) const;
+    // A glow's, a bloom's or a blur's small target: no zeta buffer and at most 320x256 pixels. A full frame, or a
+    // larger one a game shrinks to 640x480, is never one.
+    static bool tiny_target(u32 width, u32 height, u32 zeta_offset) {
+        return !zeta_offset && static_cast<u64>(width) * height <= 320u * 256u;
+    }
+    u32 sixths_for(u32 width, u32 height, u32 zeta_offset) const {
+        return !tiny_scaled && tiny_target(width, height, zeta_offset) ? scale_one : render_sixths;
+    }
+    // A linear read of a target above 1x into a tiny target at least 1.9 times smaller across or down: the console
+    // weighs whole texels of its own size, so the read takes the target's picture at that size (wide_view).
+    bool reads_wide(const gpu_surface &source, const gpu_surface &target, const NVxx::graphics::tex_stage_t &stage) const {
+        const u32 minify = stage.filter >> 16 & 0x3f;
+        return source.sixths != scale_one && (minify == 2 || minify == 4 || minify == 6) &&
+               tiny_target(target.width, target.height, target.zeta_offset) &&
+               (static_cast<u64>(source.width) * 10 >= static_cast<u64>(target.width) * 19 ||
+                static_cast<u64>(source.height) * 10 >= static_cast<u64>(target.height) * 19);
+    }
+    static bool wide_stale(const gpu_surface &surface) { return !surface.wide || surface.wide_drawn != surface.drawn; }
+    VkImageView wide_view(VkCommandBuffer command, gpu_surface &surface, u32 color);
     VkImageView region_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 x, u32 y, u32 width, u32 height,
                                  u32 color);
     void destroy_sample_copy(gpu_surface &surface);
@@ -979,6 +1007,7 @@ private:
     bool fits_device(VkExtent3D extent) const;
     bool make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths);
     u32 render_sixths{scale_one}, requested_sixths{scale_one};
+    bool tiny_scaled{}, requested_tiny_scaled{};
     void render_scale_now();
     // maxImageDimension2D: 16384 on Apple's GPUs, 32768 on desktop NVIDIA and AMD ones.
     u32 fit_sixths{scale_most};

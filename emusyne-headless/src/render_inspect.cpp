@@ -340,6 +340,9 @@ i32 inspect_replay(i32 argc, char **argv) {
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay: the renderer could not start\n"); return 1; }
     // INSPECT_SCALE=s (tests): the frame at a render scale, 2, 1.5 or 3/2 as the frontend takes it.
     if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
+    // INSPECT_TINY_TARGETS=scale (tests): tiny targets at the render scale, as "Scaling tiny blur targets" Scale.
+    if (const char *tiny = test_env("INSPECT_TINY_TARGETS"); tiny && !std::strcmp(tiny, "scale"))
+        inspector.renderer.set_tiny_targets_scaled(true);
     // Replays until one leaves no pipeline to build, so every draw has its own pipeline: the images and timings
     // are then the same run to run, not stand-ins for some draws in one run and not in the next. NVXX_SPECIALIZE=0
     // gives the frame with no specialized pipelines at all.
@@ -440,6 +443,8 @@ i32 inspect_replay_many(i32, char **) {
     NVxx_inspector inspector;
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay-many: the renderer could not start\n"); return 1; }
     if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
+    if (const char *tiny = test_env("INSPECT_TINY_TARGETS"); tiny && !std::strcmp(tiny, "scale"))
+        inspector.renderer.set_tiny_targets_scaled(true);
     const NVxx_inspector::options everything;
     std::string line;
     char buffer[4096];

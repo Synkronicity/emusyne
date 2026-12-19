@@ -244,6 +244,9 @@ CT_OPTION_CHOICES(scaling_choices,
 CT_OPTION_CHOICES(rendering_choices,
     CT_CHOICE("fast", "Fast", 0),
     CT_CHOICE("accurate", "Accurate", 1));
+CT_OPTION_CHOICES(tiny_blur_target_choices,
+    CT_CHOICE("stay_tiny", "Stay tiny", 0),
+    CT_CHOICE("scale", "Scale", 1));
 CT_OPTION_CHOICES(ssaa_choices,
     CT_CHOICE("off", "Off", 1),
     CT_CHOICE("2x2", "4x (2x2)", 2),
@@ -411,6 +414,13 @@ CT_OPTIONS(options,
                        "the edges of what a game draws sampled as at 1x, so no line of stray colour "
                        "along them. About 10% more GPU time. Blinx 2 gets the edges under Fast too. "
                        "Applies when Emusyne next starts.")),
+    CT_FRONTEND_OPTION_CHOICE("tiny_blur_targets", "Scaling tiny blur targets", 0, tiny_blur_target_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("The small pictures a game shrinks its scene into for glows, blooms and blurs. Stay tiny: "
+                       "they keep the Xbox's size above 1x, so a glow or a blur is as soft as on the console. "
+                       "Scale: they are drawn at the render scale like everything else, so glows and blurs come "
+                       "out sharper and narrower than the game intended. Either way, shrinking the scene reads it "
+                       "as the Xbox's resolution, so a glow does not flicker. Switches live.")),
     CT_FRONTEND_OPTION_CHOICE("surround_51", "5.1 surround sound", 1, surround_51_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("On: the console says Dolby Digital and the game's 5.1 plays: as 5.1 on an output "

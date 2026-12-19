@@ -1310,8 +1310,17 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         for (u32 k = 0; k < 6; ++k) state.shader[8 + stage * 6 + k] = draw.stages[stage].bump[k];
     // Window clipping, the rectangles' inclusive pixel bounds.
     const auto &raster = draw.raster;
-    const u32 across = NVxx::samples_across(draw.surface_state.format) * render_sixths;
-    const u32 down = NVxx::samples_down(draw.surface_state.format) * render_sixths;
+    const u32 width = draw.surface_state.clip_w ? draw.surface_state.clip_x + draw.surface_state.clip_w : 640;
+    const u32 height = draw.surface_state.clip_h ? draw.surface_state.clip_y + draw.surface_state.clip_h : 480;
+    const bool keeps_all = (raster.window_clip_horizontal[0] & 0xfff) == 0 && (raster.window_clip_vertical[0] & 0xfff) == 0 &&
+                           ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
+                           ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
+    state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
+    // In the target's pixels: a tiny one may be at the console's size (sixths_for).
+    const gpu_surface *clipped = state.window[0] ? get_surface(draw.surface_state) : nullptr;
+    const u32 target_sixths = clipped ? clipped->sixths : render_sixths;
+    const u32 across = NVxx::samples_across(draw.surface_state.format) * target_sixths;
+    const u32 down = NVxx::samples_down(draw.surface_state.format) * target_sixths;
     const auto range = [](u32 bounds, u32 sixths) {
         const u32 low = bounds & 0xfff, high = ((bounds >> 16) & 0xfff) + 1;
         return std::min(scaled(low, sixths), 0xffffu) | std::min(scaled(high, sixths), 0xffffu) << 16;
@@ -1320,12 +1329,6 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         state.window[1 + r * 2] = range(raster.window_clip_horizontal[r], across);
         state.window[2 + r * 2] = range(raster.window_clip_vertical[r], down);
     }
-    const u32 width = draw.surface_state.clip_w ? draw.surface_state.clip_x + draw.surface_state.clip_w : 640;
-    const u32 height = draw.surface_state.clip_h ? draw.surface_state.clip_y + draw.surface_state.clip_h : 480;
-    const bool keeps_all = (raster.window_clip_horizontal[0] & 0xfff) == 0 && (raster.window_clip_vertical[0] & 0xfff) == 0 &&
-                           ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
-                           ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
-    state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
     // Colour keys and alpha kill (TEX_CONTROL0 bits 1:0 and 2) of the enabled stages that read a texture: a
     // program of NONE, PASS_THROUGH, CLIP_PLANE, DOT_ZW or DOT_PRODUCT fetches no texel to test.
     for (u32 stage = 0; stage < 4; ++stage) {
@@ -3513,9 +3516,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     // first 320x240 pixels of a 512x256 target and blurs the next frame with it at coordinates up to
                     // 320/512; the target's own image, read so, stretched the scene 512/320 times across (issue 84).
                     if (source != target && texture->image == source->color && views[stage] == texture->view &&
-                        !(read.filter >> 28) && !NVxx::linear_format((read.format >> 8) & 0xff)) {
+                        !(read.filter >> 28)) {
                         const NVxx::texture_layout layout = NVxx::layout_of(read);
-                        if (layout.width > source->width || layout.height > source->height) [[unlikely]] {
+                        if (!NVxx::linear_format((read.format >> 8) & 0xff) &&
+                            (layout.width > source->width || layout.height > source->height)) [[unlikely]] {
                             if (region_stale(*source, 0, 0, layout.width, layout.height)) end_pass();
                             if (const VkImageView view = region_copy_view(command_buffer, *source, 0, 0, layout.width,
                                                                           layout.height, layout.color)) {
@@ -3523,6 +3527,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                 states[draw.state_index].tex_info[stage][0] = layout.width;
                                 states[draw.state_index].tex_info[stage][1] = layout.height;
                             }
+                        } else if (reads_wide(*source, *target, read)) {
+                            if (wide_stale(*source)) end_pass();
+                            if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
                         }
                     }
                 } else if ((source = region_surface(read, x, y))) {
