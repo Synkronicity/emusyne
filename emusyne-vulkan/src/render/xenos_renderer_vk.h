@@ -406,6 +406,8 @@ private:
     // Resolves whose destination's old bytes the command processor left to the copy they carry on (render_command::
     // dest_left): written in place as it expected, and those that made a new copy after all, its bytes read from RAM.
     u64 dest_left_in_place{}, dest_left_read{};
+    // Draws' sets (vertices, constants) made, and draws that bound one an earlier draw of the batch had made.
+    u64 draw_sets_made{}, draw_sets_reused{};
     // Whether a batch's writes the host reads get a barrier to the host stage (setup: not where the driver's only work for
     // it is a walk of every resource that changes nothing), and how many were left out.
     bool host_barriers{true};

@@ -156,6 +156,9 @@ constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH
               WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, GUARDS_HI_AT = CLAMP_AT + 4, FETCH_FAST_AT = (GUARDS_HI_AT + 8 + 15) & ~15u,
               CONSTANT_BYTES = FETCH_FAST_AT + 32 * 16;
 constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 1024;
+// Draws' constants blocks this far apart in a buffer of many: a multiple of any device's minStorageBufferOffsetAlignment
+// (at most 256 by Vulkan's limits), for their dynamic offsets.
+constexpr u32 BLOCK_STRIDE = (CONSTANT_BYTES + 255) & ~255u;
 // The compute passes' descriptor sets a batch may take besides its draws': a resolve's encode into
 // its destination's GPU copy, a pending texture's decode (xenos_resolve.comp, xenos_untile.comp).
 constexpr u32 COMPUTE_SETS = 4096;
@@ -757,7 +760,8 @@ bool xenos_renderer::setup(vk_context *context) {
     VkDescriptorSetLayoutBinding bindings[2]{};
     // The vertex memory: a pixel shader's vertex fetches read it too.
     bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    // The constants block: a dynamic offset into a buffer of many draws' blocks (draw_set_of, in draw).
+    bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = 2;
     li.pBindings = bindings;
@@ -1010,12 +1014,13 @@ bool xenos_renderer::setup(vk_context *context) {
         if (!pass_for(TARGET_FORMAT, msaa)) return false;
 
     // (A memory export's set holds four buffers, a draw's two.)
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * MAX_COMMANDS + 3 * COMPUTE_SETS + COPY_SETS},
+    VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * MAX_COMMANDS + 3 * COMPUTE_SETS + COPY_SETS},
                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS * MAX_COMMANDS + 2 * COPY_SETS + 2 * MAX_COMMANDS},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, COMPUTE_SETS}};
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, COMPUTE_SETS},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, MAX_COMMANDS}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 2 * MAX_COMMANDS + COMPUTE_SETS + COPY_SETS;
-    dpi.poolSizeCount = 3;
+    dpi.poolSizeCount = 4;
     dpi.pPoolSizes = sizes;
     {
         // The fixed-point targets' host format (color_format): 32-bit floats where they blend and take
@@ -1198,6 +1203,9 @@ void xenos_renderer::teardown() {
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
                      static_cast<unsigned long long>(kept_made), kept_buffers.size(), static_cast<unsigned long long>(kept_binds),
                      static_cast<unsigned long long>(kept_gathered), static_cast<unsigned long long>(kept_missing));
+    if (draw_sets_made)
+        std::fprintf(stderr, "[xenos renderer] draws' sets (vertices, constants): %llu made, %llu draws bound one an earlier draw made\n",
+                     static_cast<unsigned long long>(draw_sets_made), static_cast<unsigned long long>(draw_sets_reused));
     if (host_barriers_left)
         std::fprintf(stderr, "[xenos renderer] barriers to the host stage left out (this driver's work for one a walk of every resource, changing nothing): %llu\n",
                      static_cast<unsigned long long>(host_barriers_left));
@@ -4720,6 +4728,21 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // holding its textures: ~3% of the render worker's thread in Red Dead Redemption's town).
     std::unordered_map<u64, size_t> texture_set_at;
     texture_set_at.rehash(256);
+    // The draws' constants blocks, BLOCK_STRIDE apart in one buffer for the batch's draws (each draw's had been a buffer
+    // of its own), bound by a dynamic offset; and the draws' sets (the vertex buffer, the constants' buffer) kept by that
+    // pair, so a draw whose vertices are a kept buffer an earlier draw bound binds that draw's set (each draw had allocated
+    // and written its own: ~6% of the render worker's thread in Red Dead Redemption's town, MoltenVK's). The buffer's
+    // blocks a power of two (the buffer pool's sizes), at least the batch's draws.
+    const u32 chunk_blocks = std::bit_ceil(std::max<u32>(
+        1, static_cast<u32>(std::ranges::count_if(commands, [](const auto &c) { return c.what == X::render_command::kind::draw; }))));
+    buffer constants_chunk{};
+    u32 chunk_used = chunk_blocks;
+    struct draw_set {
+        VkBuffer vertices{}, constants{};
+        VkDescriptorSet set{};
+    };
+    std::unordered_map<u64, draw_set> draw_sets;
+    draw_sets.rehash(256);
     const auto images_key = [](const std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> &images) {
         u64 words[3 * TEXTURE_BINDINGS];
         for (u32 i = 0; i < TEXTURE_BINDINGS; ++i) {
@@ -6421,7 +6444,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
     }
     const auto lay_constants = [&](const std::vector<size_t> &draws) -> bool {
-        constexpr VkDeviceSize STRIDE = (VkDeviceSize{CONSTANT_BYTES} + 255) & ~VkDeviceSize{255};
+        constexpr VkDeviceSize STRIDE = BLOCK_STRIDE;
         struct entry {
             u64 serial;
             u32 from, to, words;
@@ -7125,9 +7148,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             constants = b->second.blocks;
             constants_at = b->second.at;
         } else {
-            if (!make_buffer(CONSTANT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, constants))
-                return fail("xenos renderer: a draw's constants buffer could not be made");
-            made.buffers.push_back(constants);
+            if (chunk_used == chunk_blocks) {
+                if (!make_buffer(VkDeviceSize{BLOCK_STRIDE} * chunk_blocks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, constants_chunk))
+                    return fail("xenos renderer: a buffer of draws' constants could not be made");
+                made.buffers.push_back(constants_chunk);
+                chunk_used = 0;
+            }
+            constants = constants_chunk;
+            constants_at = VkDeviceSize{BLOCK_STRIDE} * chunk_used++;
         }
         auto *k = static_cast<u8 *>(constants.mapped) + constants_at;
         c.put_constants(k);
@@ -7169,15 +7197,21 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             std::memcpy(k + CLAMP_AT, &clamped, 4);
         }
-        vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
+        vmaFlushAllocation(vk->allocator, constants.allocation, constants_at, CONSTANT_BYTES);
 
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = slot.pool;
         dai.descriptorSetCount = 1;
         dai.pSetLayouts = &set_layout;
         VkDescriptorSet sets[2]{};
-        if (vkAllocateDescriptorSets(device, &dai, &sets[0]) != VK_SUCCESS) return fail("xenos renderer: a draw's descriptor set");
-        const VkDescriptorBufferInfo vertex_info{vertices.handle, 0, VK_WHOLE_SIZE}, constant_info{constants.handle, constants_at, CONSTANT_BYTES};
+        const u32 constants_offset = static_cast<u32>(constants_at);
+        const u64 set_key = (reinterpret_cast<u64>(vertices.handle) * 0x9e3779b97f4a7c15ull) ^ reinterpret_cast<u64>(constants.handle);
+        const auto known = draw_sets.find(set_key);
+        const bool set_known = known != draw_sets.end() && known->second.vertices == vertices.handle && known->second.constants == constants.handle;
+        if (set_known) sets[0] = known->second.set, ++draw_sets_reused;
+        else if (vkAllocateDescriptorSets(device, &dai, &sets[0]) != VK_SUCCESS) return fail("xenos renderer: a draw's descriptor set");
+        else draw_sets[set_key] = {vertices.handle, constants.handle, sets[0]}, ++draw_sets_made;
+        const VkDescriptorBufferInfo vertex_info{vertices.handle, 0, VK_WHOLE_SIZE}, constant_info{constants.handle, 0, CONSTANT_BYTES};
         VkWriteDescriptorSet writes[3]{};
         for (auto &w : writes) {
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -7189,7 +7223,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         writes[0].pBufferInfo = &vertex_info;
         writes[1].dstBinding = 1;
         writes[1].descriptorCount = 1;
-        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         writes[1].pBufferInfo = &constant_info;
         u32 write_count = 2;
         const auto &images = textures[n].images;
@@ -7216,7 +7250,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             writes[2].pImageInfo = images.data();
             write_count = 3;
         }
-        vkUpdateDescriptorSets(device, write_count, writes, 0, nullptr);
+        // A known set's two writes left out: the texture set's alone where it is new.
+        if (const u32 skip = set_known ? 2u : 0u; write_count > skip) vkUpdateDescriptorSets(device, write_count - skip, writes + skip, 0, nullptr);
 
         {
             // The pixels it may write (the window scissor, moved by the window offset unless its bit
@@ -7409,10 +7444,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         if (interpreted) {
             // The interpreter's layout: the draw's two sets, the steps (set 2).
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 0, 2, sets, 0, nullptr);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 0, 2, sets, 1, &constants_offset);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);
         } else {
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 1, &constants_offset);
         }
         if (phase_now.kind == PHASE_PASS) ++phase_now.count;
         // The window transform's inputs (xenos.vert's main).
