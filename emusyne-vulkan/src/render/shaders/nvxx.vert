@@ -91,10 +91,7 @@ vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
         const vec2 unit = (size & 0x80000000u) != 0u ? vec2(1.0) : 1.0 / texels;
         const vec2 to_corner = p.corner - trunc(transformed[first].xy * 16.0) / 16.0;
         const vec2 step = t0 + gx * to_corner.x + gy * to_corner.y;
-        // Across the target's own pixels: at a fractional scale surface_size is its whole image over the scale, 1387 x 6/13
-        // = 640.15 for 640, and a copy of 641 over 640 measured 1.24 texels over.
-        const vec2 console = round(pc.surface_size);
-        const vec2 across = abs(gx) * console.x + abs(gy) * console.y;
+        const vec2 across = abs(gx) * pc.surface_size.x + abs(gy) * pc.surface_size.y;
         const bvec2 whole = lessThan(abs(across / (unit * texels) - 1.0), vec2(0.005));
         const bvec2 near = lessThanEqual(abs(step / unit), min(vec2(8.0), 0.25 * texels));
         // A nearest read of one texel past the whole picture, from its corner: the card's pixel centres still pick each
@@ -104,10 +101,13 @@ vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
         // picture (0.5 to 640 reading 0 to 640: King Kong, Beyond Good & Evil) skips a texel partway across, a read
         // short of the picture (Marvel vs. Capcom 2's 639 across 640) moves it a texel, and a filtered read blends.
         const bool nearest = (size & 0x8000u) != 0u;
-        const vec2 over = across / unit - texels;
+        // Past the picture across the target's own pixels: at a fractional scale surface_size is its whole image over the
+        // scale, 1387 x 6/13 = 640.15 for 640, and a copy of 641 over 640 measured 1.24 texels over.
+        const vec2 console = round(pc.surface_size), across_console = abs(gx) * console.x + abs(gy) * console.y;
+        const vec2 over = across_console / unit - texels;
         const bvec2 within = bvec2(nearest && whole.x && abs(over.x - 1.0) <= 1.0 / 64.0 && abs(step.x / unit.x) <= 1.0 / 64.0,
                                    nearest && whole.y && abs(over.y - 1.0) <= 1.0 / 64.0 && abs(step.y / unit.y) <= 1.0 / 64.0);
-        t = mix(t, step + (t - step) * (unit * texels) / max(across, vec2(1e-30)), within);
+        t = mix(t, step + (t - step) * (unit * texels) / max(across_console, vec2(1e-30)), within);
         t -= mix(vec2(0.0), step * (1.0 - 0.5 / pc.edge_half), bvec2(whole.x && near.x, whole.y && near.y));
     }
     return vec4(t, here.zw);
