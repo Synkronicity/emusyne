@@ -386,10 +386,7 @@ bool index_range(const render_command &out, u32 &lo, u32 &hi) {
         case 3: index_bounds<3>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
         default: index_bounds<0>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
     }
-    if (least > most) return false;
-    lo = least + base;
-    hi = most + base;
-    return hi >= lo;
+    least_out = least, most_out = most;
 }
 
 // A region's key in the index (`run`, cleared past `run_limit`: texture_index's run or buffer_run):
@@ -1004,11 +1001,20 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // once the resolves are in RAM.
             const pending_surface *link = nullptr;
             const auto &pending = slims(); // (the same order and indices as unsettled's)
-            for (size_t i = 0; i < pending.size(); ++i)
-                if (pending[i].begin == address)
-                    if (const auto &p = unsettled[i]; p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked &&
-                        tiled && pitch == p.pitch && !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian)
-                        link = &p;
+            // What the list answers about this texture's range (pending_list::about: kept between draws). By value: a
+            // later ask may take its place.
+            const pending_list::answer here = unsettled_list->about(address, bytes);
+            const auto links = [&](const pending_surface &p) {
+                return p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                       !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian;
+            };
+            if (!here.more) {
+                for (u32 k = 0; k < here.starts_n; ++k)
+                    if (links(unsettled[here.starts[k]])) link = &unsettled[here.starts[k]];
+            } else {
+                for (size_t i = 0; i < pending.size(); ++i)
+                    if (pending[i].begin == address && links(unsettled[i])) link = &unsettled[i];
+            }
             // Composed (XBOX360_COMPOSED_LINKS=0: none): the newest resolve into this address holds a picture of the whole
             // surface, and the rectangles it stands for cover the texture's texels from the origin (the same pitch, tiled,
             // 2D); its bytes in the same order of 32, or an 8:8:8:8 texture's in the other (8in32 against none).
@@ -1019,8 +1025,12 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             }();
             if (!link && composed_links && dimension == 1 && !stacked && tiled) {
                 const pending_surface *q = nullptr;
-                for (size_t i = pending.size(); i-- > 0 && !q;)
-                    if (pending[i].begin == address) q = &unsettled[i];
+                if (!here.more) {
+                    if (here.starts_n) q = &unsettled[here.starts[here.starts_n - 1]];
+                } else {
+                    for (size_t i = pending.size(); i-- > 0 && !q;)
+                        if (pending[i].begin == address) q = &unsettled[i];
+                }
                 const u32 texture_endian = (c[1] >> 6) & 3;
                 // XBOX360_REVERSED_LINKS=1: also an 8:8:8:8 texture reading the bytes in the other order of 32 (its view's
                 // components reversed). Off: no game seen needing it, the reversal not checked against a decode.
@@ -1112,17 +1122,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 // Every pending resolve it overlaps kept in one of the renderer's GPU copies (one
                 // region), its bytes within the range that region's pending resolves span: decoded
                 // there from what the resolves wrote.
-                u32 region = 0;
-                bool one = true;
-                for (const auto &p : pending)
-                    if (u64{address} < p.end && u64{address} + bytes > p.begin) {
-                        one &= p.gpu && p.region && (!region || p.region == region);
-                        region = p.region;
-                    }
-                u64 lo = ~0ull, hi = 0;
-                if (one && region)
-                    for (const auto &p : pending)
-                        if (p.region == region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
+                const u32 region = here.region;
+                const bool one = here.one;
+                const u64 lo = here.lo, hi = here.hi;
                 if (one && region && texture_gpu_kind(format) >= 0) {
                     out.texture_pending[slot] = address + 1;
                     if (lo <= address && u64{address} + bytes <= hi) {

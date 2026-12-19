@@ -516,11 +516,11 @@ public:
         if (stale) derive();
         return slims_;
     }
-    // Whether an entry may reach into [from, to): by 64 KB granule, so false is exact (none does).
+    // Whether an entry may reach into [from, to): by 4 KB page, so false is exact (none does).
     [[nodiscard]] bool covers(u64 from, u64 to) const {
         if (stale) derive();
         if (to <= from || from >= (u64{1} << 32) || first_word > last_word) return false;
-        const u64 a = from >> 16, b = (std::min<u64>(to, u64{1} << 32) - 1) >> 16;
+        const u64 a = from >> 12, b = (std::min<u64>(to, u64{1} << 32) - 1) >> 12;
         for (u64 w = std::max<u64>(a >> 6, first_word); w <= std::min<u64>(b >> 6, last_word); ++w) {
             u64 bits = covered[w];
             if (w == a >> 6) bits &= ~u64{0} << (a & 63);
@@ -528,6 +528,42 @@ public:
             if (bits) return true;
         }
         return false;
+    }
+    // What the capture asks about a texture among pending resolves' destinations, kept until the list next changes (a
+    // scene's few render targets are read by draw after draw; each read had walked the list four times): the entries
+    // that begin at `address` (their indices, in the list's order; `more`: over 8 of them, not all listed), whether
+    // every entry reaching into [address, address + bytes) is of one region of the renderer's copies (`one` and
+    // `region`, 0 where none reaches), and that region's span.
+    struct answer {
+        u32 address{}, bytes{}, version{};
+        u32 region{};
+        bool one{}, more{};
+        u8 starts_n{};
+        std::array<u32, 8> starts{};
+        u64 lo{}, hi{};
+    };
+    [[nodiscard]] const answer &about(u32 address, u32 bytes) const {
+        if (stale) derive();
+        answer &a = answers[((address >> 12) * 0x9E3779B1u) >> 26];
+        if (a.version == version && a.address == address && a.bytes == bytes) return a;
+        a = {};
+        a.address = address, a.bytes = bytes, a.version = version, a.one = true;
+        for (u32 i = 0; i < slims_.size(); ++i) {
+            const slim &p = slims_[i];
+            if (p.begin == address) {
+                if (a.starts_n < a.starts.size()) a.starts[a.starts_n++] = i;
+                else a.more = true;
+            }
+            if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+                a.one &= p.gpu && p.region && (!a.region || p.region == a.region);
+                a.region = p.region;
+            }
+        }
+        a.lo = ~0ull, a.hi = 0;
+        if (a.one && a.region)
+            for (const slim &p : slims_)
+                if (p.region == a.region) a.lo = std::min<u64>(a.lo, p.begin), a.hi = std::max<u64>(a.hi, p.end);
+        return a;
     }
     // Those not kept on the GPU (their bytes are RAM's once their job retires): whether any, the range they span, and the
     // least serial among them (~0: none): none has retired while the renderer's retired serial is below it.
@@ -546,11 +582,17 @@ private:
     std::vector<pending_surface> list;
     mutable bool stale{true};
     mutable std::vector<slim> slims_;
-    mutable std::array<u64, 1024> covered{}; // a bit a 64 KB granule of the 4 GB an address can name
+    mutable std::array<u64, 16384> covered{}; // a bit a 4 KB page of the 4 GB an address can name (RAM's: the first 2,048 words)
     mutable u64 first_word{1}, last_word{0};  // the words of `covered` with bits set (first > last: none)
     mutable bool unkept{};
     mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
+    mutable u32 version{}; // counted up as the list's derived things are made again: an answer is of one version
+    mutable std::array<answer, 64> answers{};
     void derive() const {
+        if (!++version) {
+            for (auto &a : answers) a = {};
+            version = 1;
+        }
         for (u64 w = first_word; w <= last_word; ++w) covered[w] = 0;
         first_word = 1, last_word = 0;
         slims_.clear();
@@ -562,7 +604,7 @@ private:
                 if (p.serial) least_serial = std::min(least_serial, p.serial);
             }
             if (p.end <= p.begin) continue;
-            const u64 a = p.begin >> 16, b = (u64{p.end} - 1) >> 16;
+            const u64 a = p.begin >> 12, b = (u64{p.end} - 1) >> 12;
             for (u64 w = a >> 6; w <= b >> 6; ++w) {
                 u64 bits = ~u64{0};
                 if (w == a >> 6) bits &= ~u64{0} << (a & 63);

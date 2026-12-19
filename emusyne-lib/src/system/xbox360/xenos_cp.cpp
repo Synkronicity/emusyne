@@ -460,8 +460,9 @@ bool core::load_coming(u32 address, u32 first, u32 words) {
     const u64 b = address & 0x1ffffffcu, e = b + 4ull * words;
     if (off || pending.empty() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
     const pending_surface *home = nullptr;
-    for (size_t n = pending.size(); n-- > 0 && !home;)
-        if (b < pending[n].end && e > pending[n].begin) home = &pending[n];
+    const auto &slim = pending.slims();
+    for (size_t n = slim.size(); n-- > 0 && !home;)
+        if (b < slim[n].end && e > slim[n].begin) home = &pending[n];
     if (!home || !home->exported || home->begin > b || home->end < e) return false;
     if (renderer.retired_serial && home->serial <= renderer.retired_serial(renderer.context)) return false; // in RAM (land_pending lets it go)
     for (u32 n = 0; n < words; ++n) {
@@ -532,22 +533,27 @@ bool core::land_pending(u32 address, u32 bytes, const char *reason, char *why, s
     if (pending.empty() || !bytes) return true;
     const u64 b = address & 0x1ffffffcu, e = b + bytes;
     if (!pending.covers(b, e)) return true; // nothing pending there
-    const auto over = [&](const pending_surface &p) { return b < p.end && e > p.begin; };
-    if (renderer.retired_serial && std::any_of(pending.begin(), pending.end(), [&](const pending_surface &p) { return !p.kept && over(p); })) {
+    const auto over = [&](const pending_list::slim &p) { return b < p.end && e > p.begin; };
+    if (const auto &slim = pending.slims();
+        renderer.retired_serial && std::any_of(slim.begin(), slim.end(), [&](const pending_list::slim &p) { return !p.kept && over(p); })) {
         const u64 retired = renderer.retired_serial(renderer.context);
         pending.erase_if([&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
         retired_seen = std::max(retired_seen, retired);
         constants_landed(retired);
     }
     bool wait = false, kept = false;
-    for (const auto &p : pending) {
+    const auto &slim = pending.slims(); // (as the list is now, the retired gone)
+    for (size_t i = 0; i < slim.size(); ++i) {
+        const auto &p = slim[i];
         if (!over(p)) continue;
         if (p.kept) {
             kept |= any_page_kept(std::max<u64>(b, p.begin), std::min<u64>(e, p.end));
             continue;
         }
         wait = true;
-        if (p.exported && std::find(exports_read_here.begin(), exports_read_here.end(), p.exporter) == exports_read_here.end()) exports_read_here.push_back(p.exporter);
+        if (const u64 exporter = pending[i].exporter;
+            p.exported && std::find(exports_read_here.begin(), exports_read_here.end(), exporter) == exports_read_here.end())
+            exports_read_here.push_back(exporter);
     }
     if (kept && !release_kept(static_cast<u32>(b) & ~0xfffu, static_cast<u32>(std::min<u64>((e + 0xfff) & ~u64{0xfff}, 0xffffffffu)), why, why_size, 4)) return false;
     return !wait || settle_pending(reason, why, why_size);
