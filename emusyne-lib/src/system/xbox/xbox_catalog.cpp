@@ -419,8 +419,8 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("The small pictures a game shrinks its scene into for glows, blooms and blurs. Stay tiny: "
                        "they keep the Xbox's size above 1x, so a glow or a blur is as soft as on the console. "
                        "Scale: they are drawn at the render scale like everything else, so glows and blurs come "
-                       "out sharper and narrower than the game intended. Either way, shrinking the scene reads it "
-                       "as the Xbox's resolution, so a glow does not flicker. Switches live.")),
+                       "out sharper and narrower than on the console. Either way, shrinking the scene reads it "
+                       "at the Xbox's resolution. Switches live.")),
     CT_FRONTEND_OPTION_CHOICE("surround_51", "5.1 surround sound", 1, surround_51_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("On: the console says Dolby Digital and the game's 5.1 plays: as 5.1 on an output "
