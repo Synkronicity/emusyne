@@ -2714,10 +2714,11 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
     if (!xbox_scale_pending) {
-        // The renderer's first scale: set before the game makes its targets, with no wait for the window to settle.
+        // The renderer's first scale. A fixed one is set at once, before the game makes its targets; an Auto one
+        // still waits for the window to hold it, as any change does.
         xbox_scale_pending = wanted;
-        xbox_scale_held = 6;
-        xbox_host_renderer->render_sixths.store(wanted, std::memory_order_relaxed);
+        xbox_scale_held = fixed ? 6 : 0;
+        if (fixed) xbox_host_renderer->render_sixths.store(wanted, std::memory_order_relaxed);
     } else if (wanted != xbox_scale_pending) {
         xbox_scale_pending = wanted;
         xbox_scale_held = 0;
