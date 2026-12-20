@@ -262,7 +262,8 @@ int main() {
         target_include_directories(emusyne-pc-whp PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_CURRENT_SOURCE_DIR}/boards)
         target_compile_definitions(emusyne-el1-runtime PUBLIC EMUSYNE_HAS_WHP=1)
         target_compile_definitions(emusyne-lib PUBLIC NVXX_KEPT_VERTICES=1)
-        target_link_libraries(emusyne-el1-runtime PUBLIC emusyne-whp-runtime emusyne-whp-heap)
+        # el1_host's code memory is WHP's on every board, not only the PC's.
+        target_link_libraries(emusyne-el1-runtime PUBLIC emusyne-whp-runtime emusyne-whp-heap emusyne-whp-code-memory)
         if(EMUSYNE_X86_MACHINES)
             target_link_libraries(emusyne-pc-el1 PUBLIC emusyne-pc-whp)
         endif()
