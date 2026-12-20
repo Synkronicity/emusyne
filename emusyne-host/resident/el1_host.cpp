@@ -51,6 +51,7 @@ void unprotect_guard(unsigned) {}
 void set_kick_handler(kick_handler, void *) {}
 bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
+void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
@@ -180,6 +181,7 @@ void unprotect_guard(unsigned) {}
 void set_kick_handler(kick_handler, void *) {}
 bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
+void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
@@ -300,6 +302,7 @@ void unprotect_guard(unsigned) {}
 void set_kick_handler(kick_handler, void *) {}
 bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
+void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
