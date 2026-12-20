@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "helpers/test_env.h"
+
 namespace X86::region {
 
 // Every wait a compiler finds, and every loop around a call the follower turns down, once per site, at compile time, on
@@ -43,6 +45,10 @@ inline void forget_wait_sites() {
 }
 inline void note_wait_site(const char *kind, uint32_t head, uint32_t close, uint64_t cost, uint32_t calls,
                            const char *tier, const char *reason = nullptr, const wait_costs *costs = nullptr) {
+    // A development note: test builds print it when X86_WAIT_LOG is set. Released builds never do, since a busy
+    // game finds new sites for as long as it compiles code and each line costs a console write.
+    static const bool wanted = test_env("X86_WAIT_LOG") != nullptr;
+    if (!wanted) return;
     wait_sites_told &told = wait_sites();
     const std::lock_guard held(told.lock);
     if (!told.seen.emplace(reason ? std::string(kind) + "-rejected" : kind, head, close, tier).second) return;
