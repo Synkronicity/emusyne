@@ -1008,6 +1008,19 @@ struct core final : jsm_system {
     translation translate(u64 ea, access a);
     // The running thread's stack, caller by caller, from a frame (its r1).
     void print_back_chain(u64 frame);
+    // XBOX360_TRAP=frame,address[,address...] (a debugging aid): from that frame on, each guest virtual address, once it
+    // translates to a non-zero word (looked for at each frame's end, armed again where a load wrote over it), has its word displaced by a host call (TRAP_CALL_BASE + n) that prints the thread's registers and
+    // back chain (its first 16 entries), then runs the displaced instruction. For finding who calls a function.
+    static constexpr u32 TRAP_CALL_BASE = 0x200000, TRAPS = 8;
+    struct trap_site {
+        u64 ea{}, physical{};
+        u32 displaced{}, hits{};
+        bool armed{};
+    };
+    std::array<trap_site, TRAPS> trap_sites{};
+    u32 trap_count{};
+    u64 trap_from{}, trap_hit_frame{~0ull};
+    void arm_traps();
     void print_stack_code_words(u64 sp);
     u64 mapping_changes{};
     // HID6 as last spread to every core (mapping_changed).

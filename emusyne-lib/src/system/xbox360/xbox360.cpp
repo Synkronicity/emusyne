@@ -3747,6 +3747,33 @@ void core::apply_guest_patches() {
     for (size_t n = 0; n < list.size(); ++n) {
         if (guest_patched >> n & 1) continue;
         const guest_patch &p = list[n];
+        if (p.virtual_addresses) {
+            // Translated as thread 0's code sees them; tried again later where any does not translate yet.
+            PPC::core *was = running;
+            if (!tls_cpu) running = &threads[0];
+            guest_patch at = p;
+            bool mapped = true;
+            for (auto *side : {&at.expect, &at.write})
+                for (auto &[a, value] : *side) {
+                    const translation t = translate(a, access::fetch);
+                    if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE) mapped = false;
+                    else a = static_cast<u32>(t.physical);
+                }
+            running = was;
+            if (!mapped) continue;
+            bool holds = true;
+            for (const auto &[a, value] : at.expect) holds = holds && word(a) == value;
+            if (!holds) continue;
+            for (const auto &[a, value] : at.write)
+                for (u32 i = 0; i < 4; ++i) ram[a + i] = static_cast<u8>(value >> (24 - 8 * i));
+            for (const auto &[a, value] : at.write) {
+                ci.invalidate_page(a >> 12);
+                if (ram_in_layer) PPC::host_mmu::invalidate_code(a >> 12);
+            }
+            guest_patched |= u64{1} << n;
+            report_unmodelled(p.component, p.report);
+            continue;
+        }
         if (host_calls_off && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return (w.second >> 26) == (PPC::HOST_CALL >> 26); }))
             continue;
         // The yield's patch only where it can act: real time, XBOX360_YIELD_US set or the poll park on.
@@ -4250,8 +4277,76 @@ bool core::poll_call(PPC::core &c, u32 n, u64 &cycles) {
     return true;
 }
 
+void core::arm_traps() {
+    if (!trap_count) {
+        const char *e = test_env("XBOX360_TRAP");
+        trap_from = std::strtoull(e, nullptr, 0);
+        for (const char *p = std::strchr(e, ','); p && trap_count < TRAPS; p = std::strchr(p + 1, ','))
+            trap_sites[trap_count++].ea = std::strtoull(p + 1, nullptr, 16);
+    }
+    if (frames < trap_from) return;
+    PPC::core *was = running;
+    if (!tls_cpu) running = &threads[0];
+    for (u32 n = 0; n < trap_count; ++n) {
+        trap_site &s = trap_sites[n];
+        const u32 call = PPC::HOST_CALL | (TRAP_CALL_BASE + n);
+        if (s.armed) {
+            // Still ours? A load may have written the image over it.
+            const u8 *q = ram + s.physical;
+            if ((u32{q[0]} << 24 | u32{q[1]} << 16 | u32{q[2]} << 8 | q[3]) == call) continue;
+            s.armed = false;
+        }
+        const translation t = translate(s.ea, access::fetch);
+        if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE) continue;
+        u8 *p = ram + t.physical;
+        s.displaced = u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3];
+        if (!s.displaced) continue;
+        s.physical = t.physical;
+        __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(call), __ATOMIC_RELEASE);
+        ci.invalidate_page(static_cast<u32>(t.physical >> 12));
+        if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
+        s.armed = true;
+        char text[64];
+        PPC::disassemble(s.displaced, s.ea, text, sizeof text);
+        std::fprintf(stderr, "[xbox360] trap %u armed at %08llx (physical %08llx, displaced: %s) frame %llu\n", n, static_cast<unsigned long long>(s.ea),
+                     static_cast<unsigned long long>(t.physical), text, static_cast<unsigned long long>(frames));
+    }
+    running = was;
+}
+
 bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     if (n >= POLL_CALL_BASE && n < POLL_CALL_BASE + POLL_SITES) return poll_call(c, n - POLL_CALL_BASE, cycles);
+    if (n >= TRAP_CALL_BASE && n < TRAP_CALL_BASE + TRAPS) {
+        trap_site &s = trap_sites[n - TRAP_CALL_BASE];
+        cycles = 0;
+        // XBOX360_TRAP_IF=rN=value: report only hits where that register holds the value (low 32 bits).
+        static const char *cond = test_env("XBOX360_TRAP_IF");
+        static const u32 cond_reg = cond && cond[0] == 'r' ? static_cast<u32>(std::strtoul(cond + 1, nullptr, 10)) & 31 : 0;
+        static const u32 cond_value = cond && std::strchr(cond, '=') ? static_cast<u32>(std::strtoull(std::strchr(cond, '=') + 1, nullptr, 16)) : 0;
+        const bool wanted = !cond || static_cast<u32>(c.regs.gpr[cond_reg]) == cond_value;
+        if (wanted && trap_hit_frame == ~0ull) trap_hit_frame = frames;
+        if (wanted && s.hits++ < 64) {
+            const auto &r = c.regs;
+            std::fprintf(stderr, "[xbox360] trap at %08llx: thread %u, lr %08llx, ctr %llx, r3 %llx r4 %llx r5 %llx r6 %llx r7 %llx r8 %llx r11 %llx (frame %llu)\n",
+                         static_cast<unsigned long long>(s.ea), static_cast<unsigned>(r.pir), static_cast<unsigned long long>(r.lr),
+                         static_cast<unsigned long long>(r.ctr), static_cast<unsigned long long>(r.gpr[3]), static_cast<unsigned long long>(r.gpr[4]),
+                         static_cast<unsigned long long>(r.gpr[5]), static_cast<unsigned long long>(r.gpr[6]), static_cast<unsigned long long>(r.gpr[7]),
+                         static_cast<unsigned long long>(r.gpr[8]), static_cast<unsigned long long>(r.gpr[11]), static_cast<unsigned long long>(frames));
+            print_back_chain(r.gpr[1]);
+            // XBOX360_TRAP_DUMP=path: RAM written there at the first hit of any trap (the code that called it resident).
+            static bool dumped = false;
+            if (const char *path = test_env("XBOX360_TRAP_DUMP"); path && !dumped && ram) {
+                dumped = true;
+                if (FILE *f = std::fopen(path, "wb")) {
+                    const size_t written = std::fwrite(ram, 1, RAM_SIZE, f);
+                    std::fclose(f);
+                    std::fprintf(stderr, "[xbox360] trap: RAM written to %s (%zu bytes)\n", path, written);
+                }
+            }
+        }
+        PPC::decode(s.displaced)->exec(c, s.displaced);
+        return true;
+    }
     const auto call = static_cast<native_call>(n);
     if (call == native_call::gpu_wait_park) {
         // Its time asleep credited at the wall clock's rate, as a turn's idle park is (the host call's
@@ -4836,6 +4931,55 @@ u32 core::finish_frame() {
                     std::fprintf(stderr, "[xbox360] frame %llu: RAM written to %s (%zu bytes)\n", static_cast<unsigned long long>(frames), out.c_str(), written);
                 }
             }
+    }
+    if (test_env("XBOX360_TRAP")) arm_traps();
+    // XBOX360_PEEK=frame,address:bytes[,address:bytes...] (a debugging aid): at that frame's end each range of guest virtual
+    // memory, translated as thread 0 sees it, written to XBOX360_PEEK_DIR (or the working folder) as <address>.bin, to read
+    // the code a back chain names (big-endian words, as RAM holds them). A word that does not translate is written as zero
+    // (offsets kept). A frame of "trap" peeks at the end of the frame in which XBOX360_TRAP's first reported hit came.
+    if (static const char *peek = test_env("XBOX360_PEEK"); peek && ram) {
+        static bool done = false;
+        static const u64 at = std::strtoull(peek, nullptr, 0);
+        if (!done && frames >= (peek[0] == 't' ? trap_hit_frame : at)) {
+            done = true;
+            const char *dir = test_env("XBOX360_PEEK_DIR");
+            PPC::core *was = running;
+            if (!tls_cpu) running = &threads[0];
+            for (const char *p = std::strchr(peek, ','); p; p = std::strchr(p + 1, ',')) {
+                char *end{};
+                const u64 ea = std::strtoull(p + 1, &end, 16);
+                const u64 bytes = end && *end == ':' ? std::strtoull(end + 1, nullptr, 0) : 0x400;
+                std::vector<u8> out;
+                u64 missing = 0;
+                for (u64 a = ea; a < ea + bytes; a += 4) {
+                    // Through the page table as the guest's code sees it (its MSR's IR, which a frame's end finds set
+                    // more often than DR), then the data side's page walk for pages that refuse a fetch (no-execute data).
+                    translation tr = translate(a, access::fetch);
+                    if (tr.what == translation::kind::fault) {
+                        PPC::core::segment seg;
+                        PPC::core::tlb_hit hit;
+                        if (cpu().segment_lookup(a, false, seg) && cpu().tlb_translate(seg.vsid, a, seg.shift, false, hit))
+                            tr.what = translation::kind::ram, tr.physical = hit.physical;
+                    }
+                    if (tr.what != translation::kind::ram || tr.physical + 4 > RAM_SIZE) {
+                        out.insert(out.end(), 4, u8{0});
+                        missing += 4;
+                        continue;
+                    }
+                    out.insert(out.end(), ram + tr.physical, ram + tr.physical + 4);
+                }
+                if (missing == out.size()) out.clear();
+                char path[600];
+                std::snprintf(path, sizeof path, "%s%s%08llx.bin", dir ? dir : "", dir ? "/" : "", static_cast<unsigned long long>(ea));
+                if (FILE *f = std::fopen(path, "wb")) {
+                    std::fwrite(out.data(), 1, out.size(), f);
+                    std::fclose(f);
+                }
+                std::fprintf(stderr, "[xbox360] frame %llu: peeked %zu bytes at %08llx (%llu not mapped)\n", static_cast<unsigned long long>(frames),
+                             out.size(), static_cast<unsigned long long>(ea), static_cast<unsigned long long>(missing));
+            }
+            running = was;
+        }
     }
     if (!profile_trigger.empty() && profile_from == ~0ull - 1)
         if (FILE *f = std::fopen(profile_trigger.c_str(), "rb")) {

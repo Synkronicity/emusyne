@@ -725,12 +725,18 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
                 // Format 0, the physical format information (MMC; ECMA-267's layer descriptor): a
                 // pressed dual-layer DVD-ROM read through opposite track paths, as a game disc. The
                 // 1888 kernel checks the layer type (byte 2's low nibble, 1: embossed) and the layer
-                // count (0x800628B0). Its sector numbers are inferred: the data area from PSN 30000h,
-                // the drive's sectors split evenly between the layers.
-                report_unmodelled("SCSI device", "READ DVD STRUCTURE's physical format: a dual-layer pressed disc, its sector "
-                                                 "numbers inferred from the disc's size");
+                // count (0x800628B0). The data area from PSN 30000h. Layer 0 holds the format's layer break:
+                // XGD2's 1,913,760 sectors and XGD3's 2,133,520 for images of their sizes (3,827,488 and
+                // 4,267,015 sectors; burning guides' values for each format). A game may check it: Dragon's
+                // Dogma (XGD3) reads this structure at start and showed "This disc is unreadable" when the
+                // layers were split evenly (its break 12 sectors short). Other sizes: split evenly, inferred.
                 const u32 sectors = static_cast<u32>(size_bytes / 2048);
-                const u32 layer0 = (sectors + 1) / 2;
+                u32 layer0 = (sectors + 1) / 2;
+                if (sectors == 3827488) layer0 = 1913760;
+                else if (sectors == 4267015) layer0 = 2133520;
+                else
+                    report_unmodelled("SCSI device", "READ DVD STRUCTURE's physical format: a disc of no known Xbox 360 format's size, "
+                                                     "its layers split evenly (inferred)", sectors);
                 const u32 end0 = 0x030000 + layer0 - 1, end = ((~end0) & 0xffffff) + (sectors - layer0) - 1;
                 data_in.assign(4 + 2048, 0);
                 data_in[0] = 0x08, data_in[1] = 0x02; // 2050 bytes follow the length

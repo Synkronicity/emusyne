@@ -25,6 +25,10 @@ struct guest_patch {
     // The writes are code: the cached interpreter's blocks and the host layer's code on those pages
     // are dropped.
     bool code{};
+    // The addresses are guest virtual ones, translated through the page table as the guest's code sees
+    // them when the patch is tried (XAM's: its pages are placed where the loader finds room, so their
+    // physical addresses are no fixed fact). Tried only once every address translates.
+    bool virtual_addresses{};
 };
 
 const std::vector<guest_patch> &guest_patches();

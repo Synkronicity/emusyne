@@ -191,6 +191,23 @@ std::vector<guest_patch> make() {
                     {{0x10c028, NOP}},
                     true});
 
+    // XGD3 media verification in the 17559 XAM: a disc's 32 KB blocks hashed against the table near its
+    // end, which XAM finds through the kernel's IOCTL 0x24090 (0x800986C0). The kernel answers that from
+    // the disc's security sector, once the hypervisor has authenticated it (0x8010AE48); a dump has no
+    // security sector, so it answers STATUS_TOO_MANY_SECRETS, the verification context records failure
+    // (its flag 8, status 1381), and XAM's 0x81855C90 marks the disc's verification failed (flag 0x10),
+    // which XamMediaVerificationFailedBlocks (export 0x9BE) reports as ERROR_FILE_CORRUPT: Dragon's
+    // Dogma then shows "This disc is unreadable" seconds after its start. The branch at 0x81855CD4 taken
+    // always, so a disc that cannot authenticate counts no failed blocks: what a console reports for a
+    // pressed disc whose blocks match their hashes (the dump's do: its table checked against its blocks).
+    list.push_back({"XGD3 media verification (17559)", "xbox360 XAM",
+                    "XAM's XGD3 media verification (17559: 0x81855CD4) reports no failed blocks where the disc cannot "
+                    "authenticate: no security sector in the dump (the owner's decision pending)",
+                    run(0x81855cc4, std::array<u32, 8>{0x807f0010, 0x81630000, 0x83c3007c, 0x556b0739, 0x41820010, 0x817f000c,
+                                                       0x616b0010, 0x917f000c}),
+                    {{0x81855cd4, 0x48000010}},
+                    true, true});
+
     // A yield repeated in a loop sleeps the host thread a little first (native_call::delay_yield; the
     // owner, 2026-12-12: look for idle loops to eliminate, the host is a fanless MacBook Air). The 17559
     // kernel's KeDelayExecutionThread at 0x80072B58; applied in real time with XBOX360_YIELD_US set
