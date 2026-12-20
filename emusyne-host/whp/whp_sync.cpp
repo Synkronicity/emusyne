@@ -8,7 +8,9 @@
 #include "whp_imports.h"
 namespace {
 constexpr unsigned sync_service = host_memory::service_id::sync;
-enum class operation : unsigned { acquire, release, try_acquire, sleep, wake, wake_all };
+// Critical sections too (std::recursive_mutex's): Windows keeps their wait and debug state where the VM does not map.
+enum class operation : unsigned { acquire, release, try_acquire, sleep, wake, wake_all, cs_enter, cs_leave, cs_try_enter,
+                                  cs_initialize, cs_delete };
 struct request {
     operation op;
     PSRWLOCK lock{};
@@ -17,6 +19,7 @@ struct request {
     ULONG flags{};
     BOOL result{};
     DWORD error{};
+    LPCRITICAL_SECTION section{};
 };
 template<class T> T resolve(const char *name) {
     return reinterpret_cast<T>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name));
@@ -29,6 +32,11 @@ struct api {
     decltype(&SleepConditionVariableSRW) sleep = resolve<decltype(sleep)>("SleepConditionVariableSRW");
     decltype(&WakeConditionVariable) wake = resolve<decltype(wake)>("WakeConditionVariable");
     decltype(&WakeAllConditionVariable) wake_all = resolve<decltype(wake_all)>("WakeAllConditionVariable");
+    decltype(&EnterCriticalSection) cs_enter = resolve<decltype(cs_enter)>("EnterCriticalSection");
+    decltype(&LeaveCriticalSection) cs_leave = resolve<decltype(cs_leave)>("LeaveCriticalSection");
+    decltype(&TryEnterCriticalSection) cs_try_enter = resolve<decltype(cs_try_enter)>("TryEnterCriticalSection");
+    decltype(&InitializeCriticalSection) cs_initialize = resolve<decltype(cs_initialize)>("InitializeCriticalSection");
+    decltype(&DeleteCriticalSection) cs_delete = resolve<decltype(cs_delete)>("DeleteCriticalSection");
 };
 api &native() { static api functions; return functions; }
 
@@ -45,6 +53,11 @@ int invoke(void *, void *opaque) noexcept {
             break;
         case operation::wake: a.wake(r.cv); break;
         case operation::wake_all: a.wake_all(r.cv); break;
+        case operation::cs_enter: a.cs_enter(r.section); break;
+        case operation::cs_leave: a.cs_leave(r.section); break;
+        case operation::cs_try_enter: r.result = a.cs_try_enter(r.section); break;
+        case operation::cs_initialize: a.cs_initialize(r.section); break;
+        case operation::cs_delete: a.cs_delete(r.section); break;
         default: return -1;
     }
     return 0;
@@ -72,6 +85,16 @@ BOOL WINAPI sleep_cv(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD milliseconds, 
 void WINAPI wake(PCONDITION_VARIABLE cv) { request r{operation::wake, nullptr, cv}; dispatch(r); }
 void WINAPI wake_all(PCONDITION_VARIABLE cv) { request r{operation::wake_all, nullptr, cv}; dispatch(r); }
 void WINAPI initialize_lock(PSRWLOCK lock) { lock->Ptr = nullptr; }
+void WINAPI enter_section(LPCRITICAL_SECTION s) { request r{operation::cs_enter}; r.section = s; dispatch(r); }
+void WINAPI leave_section(LPCRITICAL_SECTION s) { request r{operation::cs_leave}; r.section = s; dispatch(r); }
+BOOL WINAPI try_enter_section(LPCRITICAL_SECTION s) {
+    request r{operation::cs_try_enter};
+    r.section = s;
+    dispatch(r);
+    return r.result;
+}
+void WINAPI initialize_section(LPCRITICAL_SECTION s) { request r{operation::cs_initialize}; r.section = s; dispatch(r); }
+void WINAPI delete_section(LPCRITICAL_SECTION s) { request r{operation::cs_delete}; r.section = s; dispatch(r); }
 // Windows x64 TEB LastErrorValue.
 DWORD WINAPI get_last_error() { return __readgsdword(0x68); }
 void WINAPI set_last_error(DWORD error) { __writegsdword(0x68, error); }
@@ -80,7 +103,8 @@ void WINAPI set_last_error(DWORD error) { __writegsdword(0x68, error); }
 namespace whp {
 bool install_sync_service() {
     const auto &a = native();
-    if (!a.acquire || !a.release || !a.try_acquire || !a.sleep || !a.wake || !a.wake_all ||
+    if (!a.acquire || !a.release || !a.try_acquire || !a.sleep || !a.wake || !a.wake_all || !a.cs_enter || !a.cs_leave ||
+        !a.cs_try_enter || !a.cs_initialize || !a.cs_delete ||
         !set_host_service(sync_service, {nullptr, sizeof(request), &invoke})) return false;
     return redirect_import("AcquireSRWLockExclusive", reinterpret_cast<void *>(&acquire)) &&
         redirect_import("ReleaseSRWLockExclusive", reinterpret_cast<void *>(&release)) &&
@@ -89,6 +113,11 @@ bool install_sync_service() {
         redirect_import("WakeConditionVariable", reinterpret_cast<void *>(&wake)) &&
         redirect_import("WakeAllConditionVariable", reinterpret_cast<void *>(&wake_all)) &&
         redirect_import("InitializeSRWLock", reinterpret_cast<void *>(&initialize_lock)) &&
+        redirect_import("EnterCriticalSection", reinterpret_cast<void *>(&enter_section)) &&
+        redirect_import("LeaveCriticalSection", reinterpret_cast<void *>(&leave_section)) &&
+        redirect_import("TryEnterCriticalSection", reinterpret_cast<void *>(&try_enter_section)) &&
+        redirect_import("InitializeCriticalSection", reinterpret_cast<void *>(&initialize_section)) &&
+        redirect_import("DeleteCriticalSection", reinterpret_cast<void *>(&delete_section)) &&
         redirect_import("GetLastError", reinterpret_cast<void *>(&get_last_error)) &&
         redirect_import("SetLastError", reinterpret_cast<void *>(&set_last_error));
 }
