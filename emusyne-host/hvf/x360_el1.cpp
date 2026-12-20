@@ -12,11 +12,20 @@
 #include "x86_resident.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <map>
+#include <algorithm>
+#include <chrono>
+#include <string>
+#include <thread>
 #include <span>
 #include <vector>
 #include <sys/mman.h>
@@ -24,14 +33,34 @@
 #include <unistd.h>
 #include <mach/mach_vm.h>
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
+#include "component/timing/dynamic_host.h"
+#include "system/xbox360/xbox360.h"
+#include "helpers/cpu_workers.h"
+#include "helpers/host_debug.h"
+#include "helpers/mir_code_allocator.h"
+#include "helpers/jit_guards.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <pthread/qos.h>
 
 namespace el1 {
 namespace {
+// A fault being handled, one per vCPU: the fault arrives on the faulting vCPU's own thread, and
+// several may be handled at once (the 360's threads on vCPUs of their own).
+struct pending_fault {
+    fault_context context{};
+    uint64_t address{};
+    uint64_t syndrome{};
+};
+constexpr unsigned MAX_VCPUS = 16;
 struct adapter {
-    fault_context pending{};
-    uint64_t pending_address{};
-    uint64_t pending_syndrome{};
+    std::array<pending_fault, MAX_VCPUS> pending{};
     jsm_system *machine{};
+    pending_fault &mine() {
+        const unsigned v = current_vcpu();
+        return pending[v < MAX_VCPUS ? v : 0];
+    }
 } state;
 
 // The layer's mapping verbs: x86_resident's generic ones over this host's, except the aperture's
@@ -163,42 +192,559 @@ bool ensure_common() {
 }
 
 [[noreturn]] void fault_continuation(adapter *adapter_state) {
-    fault_context saved = adapter_state->pending;
+    const pending_fault &fault = adapter_state->mine();
+    fault_context saved = fault.context;
     // A fault in the layer's windows or aperture: its direction is the syndrome's WnR.
     if (PPC::host_mmu::active() &&
-        PPC::host_mmu::handle_resident_fault(adapter_state->pending_address, saved.gpr.data(), saved.pc, &saved.pc,
-                                             ((adapter_state->pending_syndrome >> 6) & 1) << 1))
+        PPC::host_mmu::handle_resident_fault(fault.address, saved.gpr.data(), saved.pc, &saved.pc,
+                                             ((fault.syndrome >> 6) & 1) << 1, saved.simd_low.data()))
         el1_resume_fault_context(&saved);
     Dl_info symbol_info{};
     dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);
     const char *file = symbol_info.dli_fname && std::strrchr(symbol_info.dli_fname, '/')
         ? std::strrchr(symbol_info.dli_fname, '/') + 1 : "?";
-    std::fprintf(stderr, "[el1-x360] unowned fault address=%llx syndrome=%llx pc=%llx (%s+%#llx in %s)\n",
-                 static_cast<unsigned long long>(adapter_state->pending_address),
-                 static_cast<unsigned long long>(adapter_state->pending_syndrome),
+    std::fprintf(stderr, "[el1-x360] unowned fault on vCPU %u: address=%llx syndrome=%llx pc=%llx (%s+%#llx in %s)\n",
+                 current_vcpu(),
+                 static_cast<unsigned long long>(fault.address),
+                 static_cast<unsigned long long>(fault.syndrome),
                  static_cast<unsigned long long>(saved.pc),
                  symbol_info.dli_sname ? symbol_info.dli_sname : "?",
                  static_cast<unsigned long long>(saved.pc - reinterpret_cast<uint64_t>(symbol_info.dli_saddr)),
                  file);
+    if (PPC::host_mmu::active()) PPC::host_mmu::describe_unowned(fault.address);
     std::abort();
 }
 
 bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &context) {
     auto &adapter_state = *static_cast<adapter *>(opaque);
-    adapter_state.pending = context;
-    adapter_state.pending_address = address;
-    adapter_state.pending_syndrome = syndrome;
+    pending_fault &mine = adapter_state.mine();
+    mine.context = context;
+    mine.address = address;
+    mine.syndrome = syndrome;
     resume_in_c(context, &adapter_state, &fault_continuation);
     return true;
 }
 } // namespace
 
-bool prepare_x360_memory() {
-    return ensure_common() && PPC::host_mmu::prepare_resident_layout(&reserve_window);
+namespace {
+// The machine's CPU workers (helpers/cpu_workers.h): XBOX360_THREADED asks for them. The VM gets a
+// vCPU for each of the 360's threads, one for the machine's device thread, one for its helper
+// (the shared jobs) and one for its GPU, before it exists, and eight host threads wait outside it until the machine,
+// from inside, starts them; each then enters on its own vCPU and runs its worker (1-5 the guest's
+// threads, 6 the device thread, 7 the helper, 8 the GPU; one the machine does not use returns at once). A
+// worker sleeps in WFI and is woken by el1::wake.
+constexpr unsigned WORKERS = 8;
+struct worker_hosts {
+    std::array<std::thread, WORKERS> threads;
+    std::atomic<bool> go{}, abandon{}, started{};
+    int (*worker)(void *, unsigned){};
+    void *arg{};
+    std::array<std::atomic<unsigned>, WORKERS + 1> vcpu_of{};
+    // Workers whose worker function has returned (each then leaves the VM).
+    std::atomic<unsigned> left{};
+} workers;
+
+bool start_workers(void *, unsigned count, int (*worker)(void *, unsigned), void *arg) {
+    // Fewer than the host has (the machine without its device thread): the others enter too, and
+    // their worker, past the machine's count, returns at once.
+    if (count > WORKERS || count == 0 || workers.go.load()) return false;
+    workers.worker = worker;
+    workers.arg = arg;
+    workers.go.store(true, std::memory_order_release);
+    // Each has entered and named its vCPU before any is woken. A bounded spin: reading a clock
+    // here would leave the VM.
+    for (unsigned k = 1; k <= WORKERS; ++k)
+        for (uint64_t n = 0; !workers.vcpu_of[k].load(std::memory_order_acquire); ++n)
+            if (n == (1ull << 36)) return false;
+    return true;
 }
+
+void sleep_worker(void *) {
+    __asm__ volatile("wfi" ::: "memory");
+    woke();
+}
+
+void wake_worker(void *, unsigned index) {
+    if (index <= WORKERS) wake(workers.vcpu_of[index].load(std::memory_order_acquire));
+}
+
+// A host thread the machine runs outside the VM (the command processor's): set up as a worker's is before it enters
+// (its allocator heap registered with the VM, so the vCPUs can read what it allocates, and the exception path), in the
+// performance cores' class.
+void host_thread_setup() {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    // XBOX360_GPU_IMPORTANCE=n (a test switch, 0 by default): this thread's precedence raised by n within its class, over the
+    // Xenon cores' threads. Red Dead's town: the command processor, every picture's bottleneck, ran 56% of its time on the
+    // efficiency cores, at the cores' priority (31: processes started from a shell are held to the default class).
+    if (const char *e = std::getenv("XBOX360_GPU_IMPORTANCE")) {
+        thread_precedence_policy_data_t precedence{static_cast<integer_t>(std::strtol(e, nullptr, 10))};
+        const thread_act_t self = mach_thread_self();
+        const kern_return_t rc = thread_policy_set(self, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&precedence),
+                                                   THREAD_PRECEDENCE_POLICY_COUNT);
+        mach_port_deallocate(mach_task_self(), self);
+        std::fprintf(stderr, "[el1-x360] the command processor's thread: precedence %d (%s)\n", precedence.importance,
+                     rc == KERN_SUCCESS ? "set" : "refused");
+    }
+    std::free(std::malloc(16));
+    try {
+        throw 0;
+    } catch (int) {
+    }
+    if (!heap_memory::register_current_allocations()) std::fprintf(stderr, "[el1-x360] a host thread's heap could not be registered with the VM\n");
+}
+
+void kick_worker(void *, unsigned index) {
+    if (index <= WORKERS) kick(workers.vcpu_of[index].load(std::memory_order_acquire));
+}
+
+// Each vCPU's thread's name (cpu_workers::name), for the sampler's labels: a vCPU's number is the order the threads
+// entered the VM in, nothing about what it runs.
+std::array<std::array<char, 64>, 16> vcpu_names{};
+void name_worker(void *, const char *name) {
+    if (const unsigned v = current_vcpu(); v < vcpu_names.size()) {
+        std::snprintf(vcpu_names[v].data(), vcpu_names[v].size(), "%s", name);
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    // The thread's own name for macOS's tools: set on the host, on this thread (the service runs on the vCPU's thread).
+    host_call_request request{+[](void *n) {
+                                  pthread_setname_np(static_cast<const char *>(n));
+                                  return 0;
+                              },
+                              const_cast<char *>(name)};
+    call_host_service(host_service::host_call, &request);
+}
+
+// The machine's clock (the device thread, where the GPU has a thread of its own): some tens of microseconds of work each
+// millisecond, and every guest thread's time behind it when it is late. Under macOS's ordinary priorities it woke up to 76
+// ms late where the guest and the renderer kept every core busy. XBOX360_CLOCK_RT=0: as the others.
+constexpr unsigned CLOCK_WORKER = 6;
+void clock_priority() {
+    const char *const asked = std::getenv("XBOX360_CLOCK_RT"), *const gpu = std::getenv("XBOX360_GPU_THREAD");
+    if ((asked && asked[0] == '0') || (gpu && gpu[0] == '0')) return;
+    mach_timebase_info_data_t base{};
+    if (mach_timebase_info(&base) != KERN_SUCCESS || !base.numer) return;
+    const auto us = [&](uint64_t n) { return static_cast<uint32_t>(n * 1000 * base.denom / base.numer); };
+    thread_time_constraint_policy_data_t policy{us(1000), us(150), us(500), 1};
+    if (const kern_return_t rc = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                                                   THREAD_TIME_CONSTRAINT_POLICY_COUNT))
+        std::fprintf(stderr, "[el1-x360] the clock's thread is not real time (thread_policy_set %d): it may wake late\n", rc);
+}
+
+void prepare_workers() {
+    // For the threads free running (real time, the default), the fixed clock's threaded mode, and
+    // the JIT's async compiles (the workers take its queue): unless XBOX360_THREADED=0 with no
+    // async compiles.
+    const bool jit_async = !std::getenv("XBOX360_NO_JIT") && !std::getenv("XBOX360_NO_CI") && !std::getenv("XBOX360_JIT_SYNC");
+    const char *threaded = std::getenv("XBOX360_THREADED");
+    const bool threads_off = threaded && !std::strcmp(threaded, "0");
+    if ((threads_off && !jit_async) || !set_vcpu_count(WORKERS + 1)) return;
+    // A machine before this one (the GUI runs one after another) left its workers' state behind.
+    workers.go.store(false);
+    workers.abandon.store(false);
+    workers.started.store(false);
+    workers.left.store(0);
+    for (auto &v : workers.vcpu_of) v.store(0);
+    for (unsigned k = 1; k <= WORKERS; ++k)
+        workers.threads[k - 1] = std::thread([k] {
+            // Outside the VM until the machine starts the workers from inside it.
+            while (!workers.go.load(std::memory_order_acquire)) {
+                if (workers.abandon.load(std::memory_order_acquire)) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            // Set up outside the VM what the worker would otherwise first set up inside it: this
+            // thread's TLS block (index), its allocator heap and the exception path (the interpreter
+            // raises guest interrupts as C++ exceptions). The heap is the thread's own mimalloc heap
+            // and TLD, from the OS outside the VM's arena: registered with the VM, as the first
+            // thread's are by heap_memory::initialize and the other machines' worker threads'.
+            static thread_local unsigned index;
+            index = k;
+            // The guest's threads run here free running, as the machine's own thread does: the
+            // performance cores' class (a default-class thread may be put on an efficiency core).
+            // XBOX360_EFFICIENCY_THREADS=1,3,5 (a test switch, with XBOX360_HOST_CORES=6): those workers (a hardware
+            // thread each there) in the utility class, which macOS keeps on the efficiency cores: a Xenon core's second
+            // thread on a core of its own without taking a performance core.
+            bool efficiency = false;
+            if (const char *list = std::getenv("XBOX360_EFFICIENCY_THREADS"))
+                for (const char *c = list; *c; ++c) efficiency |= *c >= '0' && *c <= '9' && static_cast<unsigned>(*c - '0') == k;
+            pthread_set_qos_class_self_np(efficiency ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);
+            std::free(std::malloc(16));
+            try {
+                throw 0;
+            } catch (int) {
+            }
+            if (!heap_memory::register_current_allocations()) {
+                std::fprintf(stderr, "[el1-x360] worker %u: its heap could not be registered with the VM\n", k);
+                return;
+            }
+            if (k == CLOCK_WORKER) clock_priority();
+            enter([](void *) -> int {
+                workers.vcpu_of[index].store(current_vcpu(), std::memory_order_release);
+                workers.started.store(true, std::memory_order_release);
+                const int rc = workers.worker(workers.arg, index);
+                workers.left.fetch_add(1, std::memory_order_release);
+                return rc;
+            }, nullptr);
+        });
+    g_cpu_workers.host = &workers;
+    g_cpu_workers.available = WORKERS;
+    g_cpu_workers.start = &start_workers;
+    g_cpu_workers.sleep = &sleep_worker;
+    g_cpu_workers.wake = &wake_worker;
+    g_cpu_workers.kick = &kick_worker;
+    g_cpu_workers.name = &name_worker;
+    g_cpu_workers.lax_sleep = [](void *, bool lax) { set_lax_sleep(lax); };
+    g_cpu_workers.host_thread_setup = &host_thread_setup;
+    g_guest_abandoned = &abandoned_reason;
+    // The host CPU's watchpoints, for the machine's debugging switches (helpers/host_debug.h).
+    g_host_debug.watchpoints = &watchpoint_count;
+    g_host_debug.set_watchpoint = &set_watchpoint;
+    g_host_debug.clear_watchpoint = &clear_watchpoint;
+    g_host_debug.set_watch_handler = &set_watch_handler;
+    g_host_debug.set_watch_vcpus = &set_watch_vcpus;
+    g_host_debug.current_vcpu = &current_vcpu;
+    std::fprintf(stderr, "[el1-x360] %u vCPUs: the 360's threads may run on vCPUs of their own\n", WORKERS + 1);
+}
+} // namespace
+
+// From inside the VM, on the machine's own vCPU, before it leaves: the workers asked out and waited
+// for, so every vCPU has left before the VM closes.
+void leave_x360_workers() {
+    if (!g_cpu_workers.start || !workers.go.load() || !g_cpu_workers.stop) return;
+    g_cpu_workers.stop(g_cpu_workers.stop_arg);
+    for (uint64_t n = 0; workers.left.load(std::memory_order_acquire) < WORKERS; ++n)
+        if (n == (1ull << 36)) {
+            std::fprintf(stderr, "[el1-x360] the CPU workers did not leave the VM\n");
+            return;
+        }
+}
+
+void stop_x360_workers() {
+    if (!g_cpu_workers.start) return;
+    workers.abandon.store(true, std::memory_order_release);
+    for (auto &t : workers.threads)
+        if (t.joinable()) t.join();
+    g_cpu_workers = {};
+}
+
+// The PowerPC JIT's guard pages: each vCPU's four, set from that vCPU (inside the VM), its handler
+// the lib's, given the fault context to redirect.
+struct guard_owner {
+    jit_guards::handler on_fault{};
+    void *opaque{};
+};
+std::array<guard_owner, MAX_VCPUS> guard_owners{};
+bool guard_fault(void *opaque, uint64_t address, fault_context &context) {
+    const auto *owner = static_cast<const guard_owner *>(opaque);
+    return owner->on_fault && owner->on_fault(owner->opaque, address, context);
+}
+// Each vCPU's guard pages' addresses, by index (a kick arms the one its context's run state has).
+std::array<std::array<uint64_t, guard_pages>, MAX_VCPUS> guard_addresses{};
+
+bool attach_guards(void *const *pages, unsigned count, jit_guards::handler on_fault, void *opaque) {
+    const unsigned v = current_vcpu();
+    if (v >= MAX_VCPUS || count > guard_pages) return false;
+    guard_owners[v] = {on_fault, opaque};
+    for (unsigned i = 0; i < count; ++i) guard_addresses[v][i] = reinterpret_cast<uint64_t>(pages[i]);
+    for (unsigned i = 0; i < count; ++i)
+        if (!set_guard_page(v, i, pages[i], &guard_fault, &guard_owners[v])) return false;
+    return true;
+}
+
+bool prepare_x360_layout() {
+    static bool prepared = false;
+    if (prepared) return true;
+    if (!ensure_common() || !PPC::host_mmu::prepare_resident_layout(&reserve_window)) return false;
+    prepared = true;
+    return true;
+}
+
+bool prepare_x360_machine() {
+    if (!prepare_x360_layout()) return false;
+    // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT).
+    jsm::mir_code::select_allocator(code_memory::allocator());
+    g_jit_guards.attach = &attach_guards;
+    g_jit_guards.protect = [](unsigned index) { return protect_guard(index); };
+    g_jit_guards.unprotect = [](unsigned index) { unprotect_guard(index); };
+    g_jit_guards.code_writable = true;
+    prepare_workers();
+    return true;
+}
+
+bool prepare_x360_memory() { return prepare_x360_layout() && prepare_x360_machine(); }
+
+namespace {
+void x360_wait_until(uint64_t counter) {
+    schedule_service_timer(counter);
+    while (guest_counter() < counter) asm volatile("wfi" ::: "memory");
+    unschedule_service_timer();
+}
+// The service timer's handler: the 360 arms the timer only in its waits (above, and the free
+// running machine's), so an expiry while code runs disarms it. With a handler the runtime takes WFI
+// as a sleep until the armed deadline (without one a WFI is an exit it does not expect). An expiry
+// between a wait's last look at the clock and its WFI would leave that WFI with no deadline: the
+// handler also wakes its own vCPU, so that WFI ends at once and the wait looks again.
+// EMUSYNE_PC_SAMPLE_US=n: a profile of the guest's EL1 (which the host's sampler cannot see into):
+// a thread kicks every vCPU each n microseconds and the kick handler keeps the pc it stopped at, in
+// a ring per vCPU; every 10 s the rings' pcs by symbol (dladdr; the JIT's pool as one).
+// With each pc its link register: the caller where the pc is in a leaf function (a clock read, a lock), else the
+// function's own last call's return (printed as "callers", which only a leaf's are).
+struct pc_ring {
+    std::array<uint64_t, 1 << 16> pc{}, lr{};
+    std::atomic<uint32_t> next{};
+};
+std::array<pc_ring, WORKERS + 1> pc_rings;
+std::atomic<bool> pc_sampling{};
+void note_pc(uint64_t pc, uint64_t lr) {
+    if (!pc_sampling.load(std::memory_order_relaxed)) return;
+    const unsigned v = current_vcpu();
+    if (v > WORKERS) return;
+    pc_ring &r = pc_rings[v];
+    const uint32_t at = r.next.fetch_add(1, std::memory_order_relaxed) & (r.pc.size() - 1);
+    r.pc[at] = pc, r.lr[at] = lr;
+}
+// A code address's name: the JIT's pool as one, else its symbol.
+std::string code_name(uint64_t pc) {
+    if (code_memory::contains(pc, 4)) return "[JIT code]";
+    Dl_info info{};
+    return dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : "[unknown]";
+}
+void print_pc_profile_of(unsigned only);
+void print_pc_profile() {
+    print_pc_profile_of(~0u);
+    print_pc_profile_of(0);
+    // EMUSYNE_PC_SAMPLE_VCPU=n: that vCPU's too; =each: every vCPU's past the first, one by one.
+    static const char *also = std::getenv("EMUSYNE_PC_SAMPLE_VCPU");
+    if (also && !std::strcmp(also, "each"))
+        for (unsigned v = 1; v <= WORKERS; ++v) print_pc_profile_of(v);
+    else if (also && std::strtoul(also, nullptr, 10) != 0) print_pc_profile_of(static_cast<unsigned>(std::strtoul(also, nullptr, 10)));
+}
+void print_pc_profile_of(unsigned only) {
+    std::map<std::string, uint64_t> by;
+    uint64_t total = 0;
+    for (unsigned v = 0; v <= WORKERS; ++v) {
+        if (only != ~0u && v != only) continue;
+        const pc_ring &r = pc_rings[v];
+        const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t pc = r.pc[i];
+            std::string name;
+            if (code_memory::contains(pc, 4)) name = "[JIT code]";
+            else {
+                Dl_info info{};
+                name = dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : "[unknown]";
+            }
+            ++by[name];
+            ++total;
+        }
+    }
+    std::vector<std::pair<uint64_t, std::string>> top;
+    for (auto &[k, n] : by) top.push_back({n, k});
+    std::sort(top.rbegin(), top.rend());
+    if (only == ~0u) std::fprintf(stderr, "[pc-sample] %llu samples:\n", static_cast<unsigned long long>(total));
+    else if (only < vcpu_names.size() && vcpu_names[only][0])
+        std::fprintf(stderr, "[pc-sample] %llu samples (vCPU %u, %s):\n", static_cast<unsigned long long>(total), only, vcpu_names[only].data());
+    else std::fprintf(stderr, "[pc-sample] %llu samples (vCPU %u):\n", static_cast<unsigned long long>(total), only);
+    for (size_t i = 0; i < top.size() && i < 30; ++i)
+        std::fprintf(stderr, "[pc-sample] %5.1f%% %s\n", 100.0 * static_cast<double>(top[i].first) / static_cast<double>(total ? total : 1),
+                     top[i].second.substr(0, 150).c_str());
+    // One vCPU's: the top three's callers by the link register (exact for a leaf function).
+    for (size_t i = 0; only != ~0u && i < top.size() && i < 3; ++i) {
+        if (top[i].second == "[JIT code]") continue;
+        std::map<std::string, uint64_t> callers;
+        const pc_ring &r = pc_rings[only];
+        const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
+        uint64_t of = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+            Dl_info info{};
+            const bool here = !code_memory::contains(r.pc[k], 4) && dladdr(reinterpret_cast<void *>(r.pc[k]), &info) && info.dli_sname &&
+                              top[i].second == info.dli_sname;
+            if (!here) continue;
+            ++of;
+            ++callers[code_name(r.lr[k])];
+        }
+        std::vector<std::pair<uint64_t, std::string>> by;
+        for (auto &[k, c] : callers) by.push_back({c, k});
+        std::sort(by.rbegin(), by.rend());
+        std::fprintf(stderr, "[pc-sample]   %s's callers:", top[i].second.substr(0, 40).c_str());
+        for (size_t k = 0; k < by.size() && k < 5; ++k)
+            std::fprintf(stderr, " %s %.0f%%;", by[k].second.substr(0, 70).c_str(), 100.0 * static_cast<double>(by[k].first) / static_cast<double>(of ? of : 1));
+        std::fprintf(stderr, "\n");
+    }
+    // The hottest offsets in the top four symbols (the image's own addresses, for a disassembler).
+    for (size_t i = 0; only == ~0u && i < top.size() && i < 4; ++i) {
+        std::map<uint64_t, uint64_t> at;
+        for (unsigned v = 0; v <= WORKERS; ++v) {
+            const pc_ring &r = pc_rings[v];
+            const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
+            for (uint32_t k = 0; k < n; ++k) {
+                Dl_info info{};
+                if (!code_memory::contains(r.pc[k], 4) && dladdr(reinterpret_cast<void *>(r.pc[k]), &info) && info.dli_sname &&
+                    top[i].second == info.dli_sname)
+                    ++at[r.pc[k] - reinterpret_cast<uint64_t>(info.dli_fbase) + 0x100000000ull];
+            }
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> hot;
+        for (auto &[pc, n] : at) hot.push_back({n, pc});
+        std::sort(hot.rbegin(), hot.rend());
+        std::fprintf(stderr, "[pc-sample]   in %s:", top[i].second.substr(0, 40).c_str());
+        for (size_t k = 0; k < hot.size() && k < 8; ++k) std::fprintf(stderr, " %llx(%llu)", static_cast<unsigned long long>(hot[k].second), static_cast<unsigned long long>(hot[k].first));
+        std::fprintf(stderr, "\n");
+    }
+}
+// EMUSYNE_STALL_WATCH=1: a vCPU whose turns (free running) have not moved for a second is kicked
+// once, its kick printing where it was (stall_probe).
+std::atomic<int> stall_probe[MAX_VCPUS]{};
+void start_stall_watch() {
+    if (!std::getenv("EMUSYNE_STALL_WATCH")) return;
+    g_jit_guards.count_turns = true;
+    std::thread([] {
+        uint64_t last[MAX_VCPUS]{};
+        unsigned still[MAX_VCPUS]{};
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            for (unsigned v = 0; v <= WORKERS && v < 8; ++v) {
+                const uint64_t now = __atomic_load_n(&g_jit_guards.turns[v], __ATOMIC_RELAXED);
+                if (now != last[v] || !now) {
+                    last[v] = now, still[v] = 0;
+                    continue;
+                }
+                if (++still[v] == 10) {
+                    std::fprintf(stderr, "[stall] vCPU %u: no turn for 1 s; kicked\n", v);
+                    stall_probe[v] = 1;
+                    kick(v);
+                }
+            }
+        }
+    }).detach();
+}
+
+void start_pc_sampler() {
+    start_stall_watch();
+    // EMUSYNE_IDENTITY_AUDIT_MS=n (a test switch): every n ms, the ranges the VM counts as its own checked against the host's
+    // mappings (identity_memory::audit), so a range the host has taken back is named before anything faults on it.
+    if (const char *ms = std::getenv("EMUSYNE_IDENTITY_AUDIT_MS")) {
+        static std::atomic<bool> auditing{};
+        if (!auditing.exchange(true)) {
+            const long period = std::max(100l, std::strtol(ms, nullptr, 10));
+            std::thread([period] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(period));
+                    identity_memory::audit("mid-run");
+                }
+            }).detach();
+        }
+    }
+    const char *us = std::getenv("EMUSYNE_PC_SAMPLE_US");
+    if (!us || pc_sampling.exchange(true)) return;
+    const unsigned period = static_cast<unsigned>(std::max(50l, std::strtol(us, nullptr, 10)));
+    std::thread([period] {
+        auto last = std::chrono::steady_clock::now();
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::microseconds(period));
+            for (unsigned v = 0; v <= WORKERS; ++v) kick(v);
+            if (std::chrono::steady_clock::now() - last > std::chrono::seconds(10)) {
+                last = std::chrono::steady_clock::now();
+                print_pc_profile();
+            }
+        }
+    }).detach();
+}
+
+// A kick's work through the machine (jit_guards::kick_budget): the chain's budget taken. The exact
+// layout: x15 set to 0 where the vCPU stopped in native code (the JIT's pool), so the chain leaves
+// at its next charge, no page table edited. Free running's: the chain's context's event pages
+// armed (those in its four slots), so it leaves at its next guard store. False where the hook is
+// not set, or an arm was refused (the caller tries again).
+bool kick_by_budget(uint64_t pc, const timer_registers &registers) {
+    if (!g_jit_guards.kick_budget) return false;
+    const bool native = code_memory::contains(pc, 4);
+    // x15 holds the budget past a block's entry, not at the load that fills it (ldr x15, [x22, #n]):
+    // there the run state's is the live one.
+    const bool live = native && (*reinterpret_cast<const uint32_t *>(pc) & 0xFFC003FFu) != (0xF9400000u | 22u << 5 | 15u);
+    const uint64_t context = g_jit_guards.kick_budget(live ? registers.get(15) : 0, live, native ? registers.get(22) : 0);
+    if (const unsigned v = current_vcpu(); v < MAX_VCPUS && stall_probe[v].exchange(0)) {
+        std::fprintf(stderr, "[stall] vCPU %u at pc %#llx%s, x22 %#llx, context %#llx\n", v, static_cast<unsigned long long>(pc),
+                     native ? " [JIT code]" : "", static_cast<unsigned long long>(registers.get(22)),
+                     static_cast<unsigned long long>(context));
+        uint64_t ctl{}, cval{}, counter{};
+        bool masked{};
+        registers.timer_state(ctl, cval, counter, masked);
+        std::fprintf(stderr, "[stall]   its timer: CTL %llx, CVAL %lld us from now, hypervisor mask %d\n",
+                     static_cast<unsigned long long>(ctl), static_cast<long long>((static_cast<int64_t>(cval - counter)) * 1'000'000 /
+                                                                                   static_cast<int64_t>(guest_counter_frequency())),
+                     masked);
+        if (g_jit_guards.describe) g_jit_guards.describe(pc);
+    }
+    if (!context) {
+        if (native) registers.set(15, 0);
+        return true;
+    }
+    // Native code to the exit context: its next guard store leaves, no page edited.
+    if (context & 1) {
+        registers.set(22, context & ~uint64_t{1});
+        return true;
+    }
+    const unsigned v = current_vcpu();
+    if (v >= MAX_VCPUS) return false;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) {
+        const unsigned index = g_jit_guards.event_first + i;
+        if (guard_addresses[v][index] - (context + 4096) < 4 * 4096 && !registers.protect_guard(index)) return false;
+    }
+    return true;
+}
+uint64_t x360_timer(void *, uint64_t pc, uint64_t counter, const timer_registers &registers) {
+    wake(current_vcpu());
+    // Free running, the timer is also the thread's decrementer (rule 5): taken as a kick is (through
+    // the machine, else its event pages armed), so native code leaves for the chunk loop to take
+    // it. Where an arm is refused (the vCPU stopped inside the runtime's lock or a stub), the timer
+    // comes again in 5 us.
+    if (!g_jit_guards.timer_events) return 0;
+    const uint64_t again = counter + guest_counter_frequency() / 200000;
+    if (g_jit_guards.kick_budget) return kick_by_budget(pc, registers) ? 0 : again;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
+        if (!registers.protect_guard(g_jit_guards.event_first + i)) return again;
+    return 0;
+}
+// A kick (free running: an interrupt for the thread this vCPU runs), on its own thread: through the
+// machine (kick_by_budget), which ends the chain at its next charge or, free running's layout, at
+// its next guard store (its context's pages armed). Without that hook, the JIT event page armed:
+// native code's context is in x22 (its run state; the event page 4 KB after it), only that page,
+// one page's invalidation; stopped anywhere else, all of them (the next chain's context is not
+// known).
+void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
+    note_pc(pc, pc_sampling.load(std::memory_order_relaxed) ? registers.get(30) : 0); // (a register read only while sampling)
+    // Through the machine (an arm refused here is not: the kick waited out the runtime's lock and
+    // its stubs before this handler).
+    if (g_jit_guards.kick_budget) {
+        kick_by_budget(pc, registers);
+        return;
+    }
+    const unsigned v = current_vcpu();
+    const uint64_t page = registers.get(22) + 4096;
+    if (v < MAX_VCPUS)
+        for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
+            if (guard_addresses[v][g_jit_guards.event_first + i] == page) {
+                registers.protect_guard(g_jit_guards.event_first + i);
+                return;
+            }
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) registers.protect_guard(g_jit_guards.event_first + i);
+}
+} // namespace
 
 bool install_x360_memory(jsm_system &machine) {
     state.machine = &machine;
+    // This machine's own mappings: what the last machine in this process registered went with its VM
+    // (a game switch in the GUI). Its RAM file's spans were kept, and the next machine's RAM file
+    // opens on the same descriptor: the lookup (x86_resident.h mappings::map) took the old span,
+    // whose host memory the new VM does not hold, so the first dispatch fault in the aperture mapped
+    // nothing and aborted as unowned (2026-12-11, every second game). Its slot pages' pool freed too.
+    mapping.files.clear();
+    mapping.slot_pages.clear();
+    mapping.aliases_used = 0;
+    if (mapping.slot_pool) {
+        ::munmap(mapping.slot_pool, slot_page_bytes * slot_page_capacity);
+        mapping.slot_pool = nullptr;
+    }
     if (PPC::host_mmu::active()) {
         void *pool = ::mmap(nullptr, slot_page_bytes * slot_page_capacity, PROT_READ | PROT_WRITE,
                             MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -210,7 +756,8 @@ bool install_x360_memory(jsm_system &machine) {
         mapping.free_slot_pages.clear();
         for (size_t n = slot_page_capacity; n-- > 0;) mapping.free_slot_pages.push_back(static_cast<uint16_t>(n));
         const host_memory::mapping_backend verbs{&mapping, &mapper::backing, &mapper::window, &map_verb,
-                                                 &mapper::protect, &unmap_verb, nullptr};
+                                                 &mapper::protect, &unmap_verb, nullptr,
+                                                 [](void *) { settle_resident_edits(); }};
         if (!PPC::host_mmu::install_mapping_backend(verbs)) {
             std::fprintf(stderr, "[el1-x360] the host memory layer refused the mapping verbs\n");
             return false;
@@ -220,11 +767,31 @@ bool install_x360_memory(jsm_system &machine) {
     }
     const resident_memory_backend memory{&state, &fault};
     if (!set_resident_memory_backend(&memory)) return false;
+    // Real-time timing's clock and wait (as the Xbox board's el1_host_timer): the VM's counter, and a
+    // wait that arms the service timer and sleeps in WFI until the counter passes.
+    if (const uint64_t hz = guest_counter_frequency()) {
+        DYNAMIC::host_timer timer;
+        timer.counter = &guest_counter;
+        timer.counter_is_cntvct = true; // el1_host_hvf.cpp: isb; mrs cntvct_el0
+        timer.thread_counter = &host_thread_counter;
+        timer.counter_hz = hz;
+        timer.arm = &schedule_service_timer;
+        timer.disarm = &unschedule_service_timer;
+        timer.wait_until = &x360_wait_until;
+        // M4: a sleep wakes 5-10 us late, rarely 50 (the Xbox board's figure).
+        timer.hold_spin_ticks = hz * 50 / 1'000'000;
+        set_timer_handler(&x360_timer, nullptr);
+        set_kick_handler(&x360_kick, nullptr);
+        start_pc_sampler();
+        xbox360_set_host_timer(&machine, timer);
+    }
     std::fprintf(stderr, "[el1-x360] resident backend installed\n");
     return true;
 }
 
 void remove_x360_memory() {
+    set_timer_handler(nullptr, nullptr);
+    set_kick_handler(nullptr, nullptr);
     if (PPC::host_mmu::active()) {
         PPC::host_mmu::print_counters();
         PPC::host_mmu::remove_mapping_backend();
@@ -239,7 +806,11 @@ void remove_x360_memory() {
 } // namespace el1
 #else
 namespace el1 {
+void stop_x360_workers() {}
+void leave_x360_workers() {}
 bool prepare_x360_memory() { return false; }
+bool prepare_x360_layout() { return false; }
+bool prepare_x360_machine() { return false; }
 bool install_x360_memory(jsm_system &) { return false; }
 void remove_x360_memory() {}
 }

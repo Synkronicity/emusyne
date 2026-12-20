@@ -1,0 +1,375 @@
+#pragma once
+// The PowerPC JIT (X360_PPC_JIT_DESIGN.md): a CI block's instructions as AArch64 code, entered and
+// left exactly as a CI block is. Its P record's [P-8] is the code itself, called as the CI calls
+// a handler (clang's preserve_none: x20 the CPU, x21 the cell, x22 the run state), and every exit
+// to another block is the CI's own dispatch through the aperture. Native code covers the block's
+// instructions from its start to the first it has no emitter for, and leaves there.
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "helpers/int.h"
+
+namespace PPC {
+struct core;
+}
+
+namespace PPC::jit {
+
+// The cycle tally: free running counts cycles emulated into core::cycles (native code's
+// instructions in x15, each device access at its cost, time asleep at the wall clock's rate), for
+// each thread's speed against the Xenon's (a frontend's on-screen CPU speed, the report's GHz).
+// Process-wide and set once, before any code is compiled (the 360's construction:
+// XBOX360_CYCLE_TALLY, on unless 0): every block's layout depends on it. Off, native code counts
+// nothing and the C paths' checks of it are all that is left.
+inline bool cycle_tally = true;
+
+// mftb ends native code (its CI cell reads the machine's live time base, bus::time_base): set
+// once a machine keeps its time base live, before the blocks are built again.
+inline bool live_time_base{};
+// Free running's live time base computed by native mftb itself, with no call (point 22: it was ~197k
+// C calls a second at the dashboard), where the machine's host clock is the VM's virtual counter
+// (cntvct_el0): bus::live_time_base's sources, set by the machine as it starts free running.
+// anchor: the real-time anchor, its host counter then its machine cycles (two adjacent u64s);
+// timeline: the machine's cycles; mc_per_tick_q32: machine cycles a counter tick, 32.32 fixed point
+// (bus::live_time_base uses the same rate). Null anchor: native mftb calls read_tb.
+struct live_tb_source {
+    const u64 *anchor{}, *timeline{};
+    u64 mc_per_tick_q32{};
+};
+inline live_tb_source live_tb{};
+
+// Where things live, filled in once from a real core and the CI's run state.
+struct layout {
+    u32 gpr{}, pc{}, lr{}, ctr{}, msr{}, crf{}, xer{}, shared{}, tb{}, fpr{}, fpscr{}, vr{}, vscr{};
+    // core::tb_seen: the live time base this thread read last (never read below it).
+    u32 tb_seen{};
+    // The reservation, and the SPRs without side effects (0: none).
+    u32 reserve_ea{}, reserve_value{}, reserved{};
+    u32 dsisr{}, dar{}, dec{}, srr0{}, srr1{}, sprg{}, pvr{}, hsprg{}, hsrr0{}, hsrr1{};
+    // core_shared's hrmor_staged, from the core's shared pointer (isync; ~0: none).
+    u32 hrmor_staged{~0u};
+    // The PPE's TLB access registers (SPR 946-951, regs.tlb_access), and core_shared's HIDs, LPCR,
+    // LPIDR, TSCR and TTR (from the shared pointer) for their reads (0 / ~0: none).
+    u32 tlb_access{}, sh_hid{~0u}, sh_lpcr{~0u}, sh_lpidr{~0u}, sh_tscr{~0u}, sh_ttr{~0u};
+    // Guard pages the host can arm: FP and VMX are emitted only then (a block's guard is G_FP,
+    // G_VEC or G_FP_VEC by what it uses).
+    bool guards{};
+    // XBOX360_JIT_CENSUS: each native block's entry adds its instruction count at rs_native and
+    // counts its own executions (native_block::executions), to weigh where native code ends.
+    bool census{};
+    u32 rs_native{};
+    // The census's count of native code's calls into C, by kind (run_state::calls).
+    u32 rs_calls{};
+    // XBOX360_GUEST_PROFILE: each trace's entry, segment entry and loop round stores its guest
+    // address at core::profile_pc (offset profile_pc).
+    bool profile{};
+    u32 profile_pc{};
+    // core::irq_hint: native mtmsrd that sets EE leaves only while it is set (0: always leaves).
+    u32 irq_hint{};
+    // core::spin_yield: native or r31,r31,r31 leaves while it is set (0: never).
+    u32 spin_yield{};
+    u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
+    // Free running's count of cycles emulated (run_state::count): x15 counts native code's
+    // instructions down from 0 at each entry and is added there at every way out and before a
+    // call. device_cycles: what one device access costs in it (XBOX360_DEVICE_CYCLES; at most 4095).
+    u32 rs_count{}, device_cycles{};
+    u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{}, exit_event{};
+    bool ready{};
+    // A device's access from native code (rule 3: an I/O instruction stays in native code): the
+    // CI's I/O cell's work, called as u32 io_access(core *, run_state *, u64 shape) with the guest
+    // registers in memory and the access decoded at compile (io_shape); 1 where it completed (rD
+    // and an update form's rA written in memory), 0 where the chain must leave at the instruction
+    // for the interpreter.
+    void *io_access{};
+    // u64 read_tb(core *): the live time base (free running's mftb, a call that stays in native
+    // code).
+    void *read_tb{};
+};
+
+// An integer load or store's shape, by its mnemonic (the JIT's table): false for anything else.
+struct access_desc {
+    u32 size{};
+    bool sign{}, rev{}, store{}, ds{}, indexed{}, update{};
+};
+bool describe_access(u32 op, access_desc &d);
+// An access decoded for the helper, in one register: the displacement (bits 0-15, signed), rD
+// (16-20), rA (21-25), rB (26-30), the size (31-34), sign, rev, store, indexed, update, rA's
+// zero meaning 0 (35-40), and SF (41).
+inline u64 io_shape(u32 op, const access_desc &k, bool sf) {
+    const u32 rd = (op >> 21) & 31, ra = (op >> 16) & 31, rb = (op >> 11) & 31;
+    const u16 d = static_cast<u16>(k.ds ? (op & 0xfffc) : (op & 0xffff));
+    return u64{d} | u64{rd} << 16 | u64{ra} << 21 | u64{rb} << 26 | u64{k.size} << 31 | u64{k.sign} << 35 |
+           u64{k.rev} << 36 | u64{k.store} << 37 | u64{k.indexed} << 38 | u64{k.update} << 39 |
+           u64{ra == 0 && !k.update} << 40 | u64{sf} << 41;
+}
+
+// A memory access's record: its host instruction (an offset into the block's code), its guest
+// instruction (by its segment and its index there), and the guest registers held dirty in host
+// registers there.
+struct site {
+    // The guest state a site can hold outside the register file, by key (both tiers): GPRs 0-31,
+    // CR fields 32-39 (each the CR byte's LT GT EQ SO), LR 40, CTR 41, XER 42 (all of it), and
+    // XER[CA] alone 43 (0 or 1; the rest of XER from memory, or from key 42 where dirty).
+    static constexpr u32 KEY_CR = 32, KEY_LR = 40, KEY_CTR = 41, KEY_XER = 42, KEY_CA = 43, KEYS = 44;
+    // A key's place, past a host register's number: CONSTANT, the value the tier knew there (in
+    // `constants`); COMPARE, a CR field as the compare that sets it (in `compares`).
+    static constexpr u8 CONSTANT = 0xfe, COMPARE = 0xfc, NONE = 0xff;
+    u32 code_offset{};
+    u16 instruction{};
+    u16 segment{};
+    // The keys dirty there (bit k): each written back from its place by the fault handler.
+    u64 dirty{};
+    // Each key's host register there (NONE: not held); it changes along a block as registers are
+    // evicted.
+    u8 host[KEYS]{};
+    std::vector<std::pair<u8, u64>> constants;
+    // A CR field held as "a compared with b": each operand a host register or CONSTANT (then ka, kb),
+    // already narrowed to the compare's width (so compared as 64-bit values), signed or not. LT GT EQ
+    // from it; SO is XER's at the site. The MIR tier's fused bc keeps exactly these operands live.
+    struct compare {
+        u8 key{}, a{}, b{};
+        bool is_signed{};
+        u64 ka{}, kb{};
+        // The direct tier's lazy CR: instead of a and b, host register a holds the compare's NZCV
+        // (as mrs NZCV leaves it: N Z C V in bits 31-28), signed or not.
+        bool nzcv{};
+    };
+    std::vector<compare> compares;
+    // The FPRs and VRs dirty in NEON registers there (the direct tier's cache, v16-v27): each one's
+    // key (0-127 a VR, 128-159 an FPR) and its host vector register. Native code stores none of
+    // them before an access; the fault handler writes them from the fault context's SIMD registers.
+    u8 vcount{};
+    u8 vkey[12]{}, vhost[12]{};
+};
+// A dirty key's value at a site (a GPR, LR, CTR, all of XER, or CA), from the fault context's GPRs
+// (x0-x30) or the site's constant. A key with no place the tier reported, or a constant it did not
+// list, stops with a message: a recipe that silently restored a wrong value would be worse.
+u64 site_value(const site &s, u32 key, const u64 *gprs);
+// A dirty CR field's byte (LT GT EQ SO) at a site, SO from `xer` (XER there, restored first).
+u8 site_cr(const site &s, u32 field, const u64 *gprs, u32 xer);
+
+// What a dispatch record's p[0] holds (a CI block's and a native block's alike; the miss record 0):
+// the RAM offset of its first instruction, plus one, and the mode. A trace crossing into another
+// page checks the slot there holds this for the code it was built from (X360_PPC_JIT_DESIGN.md,
+// "Traces"): dispatch tables are per physical page, shared by every context mapping an address to
+// it, so a trace's other pages may map elsewhere, or nowhere, where its first page is the same.
+inline u64 code_tag(u32 physical, bool sf) { return (static_cast<u64>(physical) + 1) | (sf ? 1ull << 63 : 0); }
+
+// The guard page a block's entry stores to (X360_PPC_JIT_DESIGN.md section 3).
+enum guard : u8 { G_EVENT = 0, G_FP = 1, G_VEC = 2, G_FP_VEC = 3 };
+
+// A trace (X360_PPC_JIT_DESIGN.md, "Traces"): the path from a block's start through the branches
+// it follows, as segments, each a run of instructions within one page ending at a branch it
+// follows (b, bl, a conditional one either way, an unconditional blr whose return address is the
+// one a bl in the trace pushed) or at its page's end. A segment is charged to the budget at its
+// start, as a block is, so a slice ends where the CI's does. A conditional branch back to the
+// trace's start (or a b there) is a native loop.
+// A device access specialized (the owner, 2026-12-06: "things we know are going to be polled being
+// native is good"): a register the machine keeps in a word of host memory, reached at the effective
+// address `ea` when its cell was demoted to a device's. Native code compares the access's address
+// with that one and, where they match, reads the word (load-acquire) or, for a task priority, writes
+// it (store-release) itself; elsewhere it calls the machine as any device access. `word` holds the
+// register as the bus gives it (as load_translated returns it). The interrupt controller's task
+// priority: `check` the thread's pending and fresh vectors (one doubleword), so a write that would
+// let a pending interrupt through takes the machine's path instead.
+// A run of `count` such registers (each thread's task priority: one block a thread) lies at `ea` +
+// i * `ea_stride`, their words at `word` + i * `word_stride` (`check` likewise): native code takes
+// the one the address falls on exactly. A task priority's write that lets a pending interrupt
+// through is still done natively: the thread's word at `signal` (+ i * 4: the controller's version,
+// which tells the loop to look again) incremented, and native code leaves for the loop to take it.
+struct io_spec {
+    // READ: the word read. PRIORITY: an interrupt controller's task priority written (`check` its
+    // pending vectors, a doubleword: pending, then those not yet deliverable; `signal` its version),
+    // with `tally` an end of interrupt too (one fewer in service). ACK: an acknowledge read (the
+    // highest pending vector above the priority leaves pending, one more in service). EOI: an end of
+    // interrupt without a priority. `word` the task priority for all three; `check` and `tally` in
+    // the same block.
+    enum kind_t : u8 { NONE, READ, PRIORITY, ACK, EOI } kind{NONE};
+    u64 ea{};
+    const void *word{}, *check{}, *signal{}, *tally{};
+    u32 count{1}, ea_stride{}, word_stride{};
+};
+struct trace_segment {
+    u64 ea{};
+    u32 physical{};
+    std::vector<u32> words;
+    std::vector<bool> io;
+    std::vector<io_spec> specs; // beside io (empty: none)
+};
+// A short piece of code a static exit of the trace goes to (the side of a conditional branch it
+// does not follow, a branch past its last segment): a few instructions ending in an unconditional
+// b, bclr or bcctr, in the first segment's page. Copied onto that exit rather than left to a block
+// of its own (2026-12-12, the owner: "append a blr to the end of a block that jumps to it"): no
+// link, entry or guard on the way. Compiled after the trace, out of line.
+struct side_tail {
+    u64 ea{};
+    u32 physical{};
+    std::vector<u32> words;
+};
+struct trace {
+    std::vector<trace_segment> segments;
+    // The last segment's branch back to the first: a loop.
+    bool loops{};
+    std::vector<side_tail> tails;
+};
+// The longest side tail (instructions, its branch included).
+constexpr u32 SIDE_TAIL_MAX = 8;
+// Whether `op` may sit in a side tail before its last instruction (integer work: no branch, FP,
+// VMX, system call or hostcall).
+bool side_tail_body(u32 op);
+// Side tails compiled onto exits (each block's distinct ones), for the report.
+extern std::atomic<u64> side_tails_compiled;
+
+struct native_block {
+    native_block() = default;
+    native_block(const native_block &) = delete;
+    native_block &operator=(const native_block &) = delete;
+    // Its code back to the pool: a native block is destroyed only where no thread can be in it
+    // (the engine's graveyard, cleared at collect()).
+    ~native_block();
+    u64 ea{};
+    u32 physical{};
+    bool sf{};
+    // Instructions run natively, from the block's start; the last may be its branch.
+    u32 n{};
+    // Its segments as compiled: where each starts and how many it charges (a block: one).
+    struct segment {
+        u64 ea{};
+        u32 physical{};
+        u32 n{};
+    };
+    std::vector<segment> segments;
+    // The instruction native code stops before (0: it ends with its branch), and how many times it
+    // was entered (counted only under the census).
+    u32 end_op{};
+    u64 executions{};
+    // The census's: its loop's rounds (each runs the whole trace again), and how often its code reads
+    // and writes each piece of guest state (compiler::use: GPRs, FPR/VR keys, CR fields, LR, CTR,
+    // XER), to weigh by entries plus rounds when choosing what to pin.
+    u64 rounds{};
+    std::vector<u32> use_r, use_w;
+    guard page{};
+    // Its entry: whether it has a guard store (it may use FP or VMX: its context's check), and its
+    // layout. The exact one (the fixed clock's, the CI's shape): the budget's load, the guard, the
+    // charge. Free running's: the load, the charge, the guard; a forward link enters past the
+    // charge (counts need not be exact there; every cycle of blocks has a backward link, which
+    // charges, so a kick still stops any loop).
+    bool guarded{};
+    bool free_layout{};
+    // Free running: its entry has the guard store (4 bytes after the count's reset). A short block
+    // of integer instructions that leaves through bclr or bcctr has none (its way out enters a block
+    // with one; 2026-12-12): a link into it skips only the reset.
+    bool entry_guard{true};
+    // Made by the MIR tier (ppc_mir.cpp): the same entry layout (a prologue before its code), its
+    // exits linked through link words rather than `b` slots.
+    bool mir{};
+    std::vector<site> sites;
+    // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
+    // census: what keeps native code calling out.
+    std::vector<u32> calls;
+    // Each call's counter (the census): the times it ran, in call_site_counts (~0u: none left).
+    std::vector<u32> call_slots;
+    // Device accesses it does itself (io_spec), and how many.
+    u16 specialized{};
+    // Its conditional branches by how they decide (the census): on NZCV, on a CR bit, on a register.
+    u16 flag_branches{}, bit_branches{}, reg_branches{};
+    // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction
+    // index into the code) that branches to the dispatch after it until linked to the target's
+    // native entry; the target's address and RAM offset. A MIR block's: `offset` indexes its link
+    // words, each 0 until linked, then the target's native entry its exit jumps to.
+    struct link {
+        u32 offset{};
+        u64 ea{};
+        u32 physical{};
+    };
+    std::vector<link> links;
+    std::unique_ptr<u64[]> link_words;
+    // The code: in the code pool, behind a 16-byte header (the guest address, this record).
+    u8 *code{};
+    u32 code_bytes{};
+    u8 *allocation{};
+    u32 allocation_bytes{};
+    // The P record the aperture holds: [cells][entry][P], as the CI's.
+    struct alignas(16) p_record {
+        const void *cells{};
+        void *entry{};
+        u64 p[2]{};
+    } rec;
+    void *P() { return &rec.p[0]; }
+};
+
+// The block's words (its instructions in order), its address, mode and physical page offset;
+// `io[i]` true where instruction i is a device's (native code stops before it). Returns null
+// where not even the first instruction has an emitter.
+std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &words, const std::vector<bool> &io, u64 ea,
+                                      u32 physical, bool sf, u32 *ends_at_op = nullptr, bool free_layout = false);
+// A trace's native code (its first segment's address and page the block's); null as above.
+std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op = nullptr,
+                                            bool free_layout = false);
+// The MIR tier (X360_PPC_MIR_TIER.md): the same native block from MIR, or null where it declines
+// (the direct tier's is used). XBOX360_JIT_MIR: unset or 0 off (mode 0); 1, kept where it covers as
+// much as the direct tier (mode 1); "only", CI + MIR alone (mode 2). compile_trace chooses.
+std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
+int mir_tier_mode();
+// A native block's code into the pool behind its 16-byte header, its P record filled (the MIR
+// tier's copy of MIR's code).
+bool place_code(native_block &b, const void *code, size_t bytes);
+// The code pool: false where none is available (the JIT then stays off).
+bool code_pool_ready();
+// Allocations of code memory reused, and native blocks freed.
+void pool_counts(u64 &reused, u64 &freed);
+// A chain's way out to the loop (a dispatch's exit slot, the MIR tier's exits): the unwind stub,
+// so x30 need not be the loop's there (the MIR fork's calls into C go through a seam thunk by blr,
+// which MIR keeps no frame for).
+void *ret_stub();
+// The run state's words (ci::run_state's entry_sp, entry_lr) the entry stub keeps the chain's
+// entry sp and x30 in.
+constexpr u32 RS_ENTRY_SP = 104, RS_ENTRY_LR = 112;
+// A chain's entry (preserve-none, x20-x23 the handler's arguments, x24 the handler): sp and x30
+// into x22's run state, then on to the handler. Null where no pool.
+void *entry_stub();
+// A copy of position-independent code in the pool for the life of the process, one per content
+// (the MIR tier's seam thunks: MIR's own go with its context, which is remade). Null where no pool.
+void *pool_keep(const void *code, size_t bytes);
+// Where a guard fault resumes: sp and x30 from x22's run state (as the entry stub left them), then
+// `ret`, so code with a frame or a call in progress (the MIR tier's) leaves as cleanly as code
+// with neither.
+void *unwind_stub();
+// Native code can be patched in place (the pool writable as it is executable: EL1's).
+bool can_link();
+// Free running with the cycle tally, native code's lookups (the aperture's P) enter the entry 4
+// bytes in, the count live in x15 (a direct block: past its reset; 2026-12-12). Any other entry
+// a P holds is this stub of it: at +0 (the CI's own dispatch, the run loop) straight on to it; at
+// +4 x15 added to the run state's count (at rs_count) first. Made once a target, in the code pool.
+void *lookup_stub(void *target, u32 rs_count);
+// Whether native lookups enter 4 bytes in (free running's layout with the cycle tally).
+bool lookups_past_reset();
+// A link slot of b made a branch to the target's native code (false where out of a branch's reach).
+bool link(native_block &b, u32 offset, const native_block &target);
+// The native block whose code holds host address pc, from a header search (the caller keeps the
+// blocks; this only reads the header in front of a code start it knows).
+inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }
+
+// native_block::executions' and rounds' offsets in the record.
+u32 executions_offset();
+u32 rounds_offset();
+
+// The census's keys for guest state (native_block::use_r, use_w): GPRs 0-31, VRs 32-159 (the NEON
+// cache's keys 0-127), FPRs 160-191 (its keys 128-159), CR fields 192-199, LR 200, CTR 201, XER 202.
+// The census's count of each of native code's calls into C as it runs (loop rounds included), a
+// slot a call site, handed out as blocks compile; past the last, calls go uncounted.
+constexpr u32 CALL_SITES = 1u << 17;
+extern u64 call_site_counts[CALL_SITES];
+extern std::atomic<u32> call_site_next;
+
+namespace use_key {
+constexpr u32 VR = 32, FPR = 160, CR = 192, LR = 200, CTR = 201, XER = 202, COUNT = 203;
+}
+
+// The site at a host pc in b, or null.
+const site *site_at(const native_block &b, u64 pc);
+
+} // namespace PPC::jit

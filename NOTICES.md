@@ -51,6 +51,21 @@ Beyond the projects thanked in the README, these were of great help:
 
 ---
 
+## FFmpeg (WMA Pro codebooks)
+
+The XMA decoder's codebooks and band edges in
+`emusyne-lib/src/component/audio/xma/xma_tables.cpp` are the WMA Pro format's own
+data, taken as data from FFmpeg's `libavcodec/wmaprodata.h`
+(https://github.com/FFmpeg/FFmpeg, commit `48f73e9288ad2883b385ba10d1473cc4ab02d67e`),
+Copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion; (c) 2008-2009 Sascha
+Sommer. That file is distributed under the GNU Lesser General Public License, version
+2.1 or later, and the tables in `xma_tables.cpp` stay under it
+(https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). No FFmpeg code is used:
+the decoder itself (`xma_frame.cpp`) is Emusyne's own, written from the format as
+FFmpeg's decoder documents it.
+
+---
+
 ## ares
 
 Some subsystems of Emusyne were modeled on **ares**

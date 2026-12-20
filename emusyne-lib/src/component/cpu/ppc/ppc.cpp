@@ -1,6 +1,10 @@
+#include <atomic>
 #include <bit>
 #include <cstdarg>
 #include <cstdio>
+#include <unordered_set>
+#include <mutex>
+#include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
 #include "ppc.h"
@@ -27,10 +31,33 @@ void core_shared::tick() {
     if (hdec-- == 0) report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
 }
 
+void core_shared::tick(u64 n) {
+    if (!n) return;
+    // One store others may read at once: with the threads on host threads of their own, mftb runs
+    // while the timeline ticks.
+    std::atomic_ref<u64>(tb).fetch_add(n, std::memory_order_relaxed);
+    if (hdec < n) report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
+    hdec -= static_cast<u32>(n);
+}
+
+bool core::tick(u64 n) {
+    if (!n) return false;
+    // An atomic count down: with the threads on host threads of their own, the thread's mtdec may
+    // run while the timeline ticks (a write racing a tick is off by at most that tick).
+    const u32 was = std::atomic_ref<u32>(regs.dec).fetch_sub(static_cast<u32>(n), std::memory_order_relaxed);
+    if (was >= n) return false;
+    std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+    hint_interrupt();
+    return true;
+}
+
 void core::tick() {
     // A Decrementer exception when DEC's bit 0 changes from 0 to 1 (Book III 7.3.4), pending until the
     // interrupt is taken (the machine takes it: take_decrementer_interrupt).
-    if (regs.dec-- == 0) dec_pending = true;
+    if (regs.dec-- == 0) {
+        dec_pending = true;
+        hint_interrupt();
+    }
 }
 
 void core::system_reset(u32 reason) {
@@ -47,11 +74,31 @@ void core::interrupt(u32 vector, u64 srr0, u64 cause) { deliver(vector, srr0, ca
 void core::take_external_interrupt() { deliver(0x500, regs.pc, 0, !(shared->lpcr & LPCR_LPES0)); }
 
 void core::take_decrementer_interrupt() {
-    dec_pending = false;
-    deliver(0x900, regs.pc, 0, !(shared->lpcr & LPCR_LPES0));
+    std::atomic_ref<bool>(dec_pending).store(false, std::memory_order_relaxed);
+    deliver(0x900, regs.pc, 0, !(shared->lpcr & LPCR_LPES1));
 }
 
 void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
+    // XBOX360_EXC_LOG=1 (a debugging aid): each program or alignment exception (0x700, 0x600) taken,
+    // the first 200: traps, illegal instructions, a guest's crash.
+    static long exc_left = std::getenv("XBOX360_EXC_LOG") ? 200 : 0;
+    if (exc_left > 0 && (vector == 0x700 || vector == 0x600)) {
+        --exc_left;
+        std::fprintf(stderr, "[ppc exception] %03x at %016llx (thread %llu), cause %016llx, lr %016llx, msr %016llx\n", vector,
+                     static_cast<unsigned long long>(srr0), static_cast<unsigned long long>(regs.pir), static_cast<unsigned long long>(cause),
+                     static_cast<unsigned long long>(regs.lr), static_cast<unsigned long long>(regs.msr));
+    }
+    // And each data or instruction storage or segment exception (0x300, 0x380, 0x400, 0x480) by its instruction's address,
+    // each once, the first 400: a guest's wild access among the kernel's ordinary faults (a title that quits by itself).
+    if (exc_left > 0 && vector >= 0x300 && vector <= 0x480) {
+        static std::mutex lock;
+        static std::unordered_set<u64> seen;
+        const std::lock_guard held(lock);
+        if (seen.size() < 400 && seen.insert(srr0 ^ u64{vector} << 48).second)
+            std::fprintf(stderr, "[ppc exception] %03x at %016llx (thread %llu), DAR %016llx, DSISR %08llx, lr %016llx, msr %016llx\n", vector,
+                         static_cast<unsigned long long>(srr0), static_cast<unsigned long long>(regs.pir), static_cast<unsigned long long>(regs.dar),
+                         static_cast<unsigned long long>(regs.dsisr), static_cast<unsigned long long>(regs.lr), static_cast<unsigned long long>(regs.msr));
+    }
     // SRR1 0:32, 37:41 and 48:63 from the MSR; 33:36 and 42:47 the cause.
     constexpr u64 FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
     regs.srr0 = srr0;
@@ -128,11 +175,13 @@ u64 core::run(u64 budget) {
                 }
         }
         regs.pc = next_address(cia + 4);
+        abandonable = true;
         try {
             e->exec(*this, op);
         } catch (const interrupt_taken &) {
             // The access that faulted set the interrupt up; the instruction is abandoned.
         }
+        abandonable = false;
         if (stopped) {
             // The machine refused an access: the instruction did not complete.
             regs.pc = cia;
@@ -140,6 +189,18 @@ u64 core::run(u64 budget) {
         }
         ++done;
         ++cycles;
+        if (charge) [[unlikely]] {
+            // A host call's cycles (op_hostcall), as the instructions its guest code would have run.
+            const u64 before = cycles;
+            done += charge;
+            cycles += charge;
+            charge = 0;
+            if (own_time)
+                if (const u64 ticks = (cycles >> 6) - (before >> 6)) {
+                    shared->tick(ticks);
+                    tick(ticks);
+                }
+        }
         if (ee_check) [[unlikely]] {
             ee_check = false;
             if (mem.external_check) mem.external_check(mem.ctx, *this);
@@ -196,13 +257,13 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 9: v = regs.ctr; return true;
         case 18: v = regs.dsisr; return true;
         case 19: v = regs.dar; return true;
-        case 22: v = regs.dec; return true;
+        case 22: v = read_dec(); return true;
         case 26: v = regs.srr0; return true;
         case 27: v = regs.srr1; return true;
         // CTRL: CT says which of the core's threads reads it.
         case 136: v = shared->ctrl | (second_thread ? 0x40000000u : 0x80000000u); return true;
-        case 268: v = shared->tb; return true;
-        case 269: v = shared->tb >> 32; return true;
+        case 268: v = read_tb(); return true;
+        case 269: v = read_tb() >> 32; return true;
         case 272: case 273: case 274: case 275: v = regs.sprg[spr - 272]; return true;
         case 287: v = pvr; return true;
         case 304: case 305: v = regs.hsprg[spr - 304]; return true;
@@ -248,8 +309,17 @@ bool core::write_spr(u32 spr, u64 v) {
         case 19: regs.dar = v; return true;
         case 22:
             // Software changing bit 0 from 0 to 1 also raises the exception (Book III 7.3.4).
-            if (!(regs.dec >> 31) && (v >> 31 & 1)) dec_pending = true;
-            regs.dec = static_cast<u32>(v);
+            if (!(read_dec() >> 31) && (v >> 31 & 1)) {
+                std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+                hint_interrupt();
+            }
+            std::atomic_ref<u32>(regs.dec).store(static_cast<u32>(v), std::memory_order_relaxed);
+            if (dec_live) {
+                dec0 = static_cast<u32>(v);
+                dec_tb0 = read_tb();
+                dec_deadline = dec_tb0 + dec0 + 1;
+                if (mem.dec_written) mem.dec_written(mem.ctx, *this);
+            }
             return true;
         case 26: regs.srr0 = v; return true;
         case 27: regs.srr1 = v; return true;
@@ -268,8 +338,10 @@ bool core::write_spr(u32 spr, u64 v) {
             return true;
         case 314: regs.hsrr0 = v; return true;
         case 315: regs.hsrr1 = v; return true;
-        case 318: shared->lpcr = v; mapping_changed({mapping_change::context}); return true;
-        case 319: shared->lpidr = v; mapping_changed({mapping_change::context}); return true;
+        // (Which bits changed go with it: the machine starts a new generation only for those its
+        // translations depend on.)
+        case 318: { const u64 changed = shared->lpcr ^ v; shared->lpcr = v; mapping_changed({mapping_change::context, 0, 318, changed}); return true; }
+        case 319: { const u64 changed = shared->lpidr ^ v; shared->lpidr = v; mapping_changed({mapping_change::context, 0, 319, changed}); return true; }
         // Unimplemented bits read back as zero.
         case 921: shared->tscr = v & 0xfffff000ull; return true;
         case 922: shared->ttr = v & 0xfffffull; return true;
@@ -289,7 +361,7 @@ bool core::write_spr(u32 spr, u64 v) {
         case 1008: shared->hid[0] = v; return true;
         case 1009: shared->hid[1] = v; return true;
         case 1012: shared->hid[4] = v; return true;
-        case 1017: shared->hid[6] = v; mapping_changed({mapping_change::context}); return true;
+        case 1017: { const u64 changed = shared->hid[6] ^ v; shared->hid[6] = v; mapping_changed({mapping_change::context, 0, 1017, changed}); return true; }
         default:
             stop("mtspr to SPR %u at %016llx", spr, static_cast<unsigned long long>(cia));
             return false;

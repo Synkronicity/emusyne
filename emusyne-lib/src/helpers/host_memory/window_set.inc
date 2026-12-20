@@ -31,6 +31,7 @@ static void publish_context_token(window_context *context) {
 }
 
 static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
+    if (flags & 1) hw_watch_revoked(pool + offset, length);
     if (policy_revoke_views(pool, offset, length, flags)) return;
     if (flags & 1) revoke(pool + offset, length);
     else if ((flags & WRITE_VIEWS) && protect_memory(pool + offset, length, PROT_READ)) std::abort();
@@ -193,7 +194,9 @@ static void revoke_linear_view(window_context *context, u32 page) {
 
 void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const std::vector<u64> *write_only) {
     [[maybe_unused]] const layer_guard held_layer;
-    if (!vcpu().window_pool || end <= begin) return;
+    // (A thread that runs no guest code has no window pool of its own, the 360's device thread
+    // whose command processor revokes: the contexts are every vCPU's.)
+    if ((!vcpu().window_pool && g_context_set.all.empty()) || end <= begin) return;
     const u32 first = begin >> 12, last = std::min<u32>((end - 1) >> 12, ram_page_count() - 1);
     if (first > last) return;
     if (write_only)
@@ -216,7 +219,6 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
         }
     };
     for (window_context *context : g_context_set.all) {
-        if (!context->alias_head) continue;
         each_page([&](u32 page) {
             u32 l = context->alias_head[page];
             if (!l) return;
@@ -319,6 +321,35 @@ static void revoke_write_aliases(u32 page) {
         }
     }
     write_aliases_revoked(page);
+}
+
+// A debugging aid (XBOX360_VERIFY_WRITE_LOG's misses): the page's write-log state and every context's mappings of it.
+void write_log_audit(u32 physical, char *out, size_t size) {
+    [[maybe_unused]] const layer_guard held_layer;
+    const u32 page = physical >> 12;
+    u32 writable = 0, readable = 0, contexts = 0;
+    for (window_context *context : g_context_set.all) {
+        ++contexts;
+        const bool listed = context->alias_head != nullptr;
+        u32 next = listed ? context->alias_head[page] : 0;
+        for (u32 n = 0; listed ? next != 0 : n < context->mapped_linear_pages; n++) {
+            u32 linear_page;
+            if (listed) {
+                linear_page = next - 1;
+                next = context->alias_next[linear_page];
+            } else {
+                linear_page = context->mapped_linear_page[n];
+            }
+            if (__atomic_load_n(&context->physical_page[linear_page], __ATOMIC_ACQUIRE) != page + 1) continue;
+            if (context->mapping_flags[linear_page] & (WRITE_VIEWS | write_probe_alias)) ++writable;
+            else ++readable;
+        }
+    }
+    std::snprintf(out, size, "page %05x: armed %d, reasons %02x, written %d, write-alias-possible %d; mappings in %u contexts: %u writable, %u read-only",
+                  page, write_log_protected_page(page) ? 1 : 0,
+                  page < g_backing.protection.reasons.size() ? static_cast<unsigned>(g_backing.protection.reasons[page]) : 0u,
+                  page < g_write_log.protected_page.size() ? static_cast<int>((g_write_log.written[page >> 6] >> (page & 63)) & 1) : -1,
+                  write_alias_possible(page) ? 1 : 0, contexts, writable, readable);
 }
 
 static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 alias,
@@ -439,6 +470,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
         publish_mapped_page(linear_page, mapped_physical_page, alias);
     }
     if (view >= 0 && !policy_map_views(static_cast<u32>(view), linear, offset, count)) std::abort();
+    if (!lfb) hw_watch_mapped(vcpu().window_pool, linear, physical, count);
     sync_current_context();
     if (write) g_counters.write_maps += count;
     else g_counters.read_maps += count;

@@ -1,12 +1,21 @@
 #pragma once
 #include <array>
+#include "helpers/test_env.h"
+#include <atomic>
+#include <bitset>
 #include <cstddef>
+#include <cstdio>
+#include <deque>
 
 #include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "helpers/int.h"
 #include "xenos_draw.h"
+#include "xenos_dump.h"
 #include "xenos_regs.h"
 
 // Xenos's command processor (XENOS_GPU_PLAN.md): the ring buffer the kernel and Direct3D feed, its
@@ -32,14 +41,113 @@ struct cp_port {
     // An INTERRUPT packet: the graphics interrupt at the hardware threads its mask names (a bit
     // each). False with `why` where the machine stops.
     bool (*interrupt)(void *, u32 cpu_mask, char *why, size_t why_size){};
+    // The GPU's clock count (its 500 MHz core clocks since power-on, from the machine's time):
+    // for EVENT_WRITE_SHD's counter. None connected: the packet stops the machine.
+    u64 (*gpu_clocks)(void *){};
+    // Resolves kept on the GPU (keep_resolves): the RAM pages from `begin` to `end` hold bytes older
+    // than the renderer's copy (on), or no longer (off). The machine traps its CPUs' and devices'
+    // accesses to them while on and asks for them (core::release_kept).
+    void (*kept_pages)(void *, u32 begin, u32 end, bool on){};
+    // The same, on, for resolve `serial`: `taken` gets the pages the CPU had taken back since an earlier one
+    // (take_back), trapped again now: RAM's bytes there are newer than the copy's.
+    void (*keep_pages)(void *, u32 begin, u32 end, u64 serial, std::vector<u32> *taken){};
+    // The pages from `begin` to `end` put into RAM one by one where the renderer can at once (renderer_port::take_back),
+    // and trapped no more: true where none is left kept. The rest needs release_kept.
+    bool (*take_back)(void *, u32 begin, u32 end){};
+    // By page: a bit where kept (the machine's), and the serial of the newest kept resolve over it.
+    const std::atomic<u64> *kept_bits{};
+    const std::atomic<u64> *kept_serials{};
+    // Whether the page at `physical` is trapped as kept (XBOX360_STORE_CHECK's release check).
+    bool (*kept_page)(void *, u32 physical){};
+    // A write the CPU can see is in RAM (the read pointer's writeback, a fence, a scratch register's,
+    // a packet's memory write), made now or later by the renderer (renderer_port::write_later): a
+    // thread parked waiting on the GPU looks again. From any thread.
+    void (*memory_written)(void *){};
 };
 
 struct core {
     cp_port port;
     // The register file PM4 writes (context state, shader and fetch constants), by dword index.
     std::array<u32, REG::REGISTER_COUNT> file{};
+    // The indexes written that report_unmodelled has been told of: its own lookup, a hash and a
+    // probe of its table at every write, was ~2% of the CP's thread.
+    std::bitset<REG::REGISTER_COUNT> written_reported;
     // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
     renderer_port renderer;
+    // The game's shader pack folder, which a host renderer takes as it attaches (the GUI's under its
+    // settings folder, as the inspector's captures are; empty: none).
+    std::string shader_pack_folder;
+    // For a frontend's metrics, read from its own thread: draws and resolves recorded, and the
+    // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
+    // machine at each frame's scan-out): the guest's frames, as its Present lands there.
+    std::atomic<u64> draws_done{0}, resolves_done{0}, front_resolves{0};
+    // The game's display buffers (the machine's: core::swap_resolved): asked as a kept resolve into [begin, end) is recorded
+    // whether a picture is finished with it; if so the batch is handed over and swap_compose called, so the picture is
+    // composed after that resolve and ahead of the next frame's draws.
+    bool (*swap_resolved)(void *machine, u32 begin, u32 end, u64 serial){};
+    void (*swap_compose)(void *machine){};
+    void *swap_machine{};
+    // For the guest profiler's report: the counter's ticks spent recording draws and resolves
+    // (capture), and the bytes their copies took out of RAM.
+    std::atomic<u64> capture_ticks{0}, capture_bytes{0};
+    // The CPU-visible writes it reports (port.memory_written): the read pointer's write-backs, the packets' own made at
+    // once, and the late ones made after the renderer's jobs.
+    std::array<std::atomic<u64>, 3> written_counts{};
+    // ram_write's writes not told as CPU-visible events (port.memory_written): the extents' constants.
+    bool quiet_writes{};
+    std::array<std::atomic<u64>, 8> capture_part_ticks{}; // render_command::capture_parts, summed
+    // The counter's ticks in the renderer's hooks (handing a batch over, waiting for one, a write
+    // after it): host calls at EL1.
+    std::atomic<u64> renderer_ticks{0};
+    std::atomic<u64> run_ticks{0}; // the ring's runs, host counter ticks
+    // XBOX360_WAIT_REASONS=1: the waits' reasons (hex numbers blanked) counted with their time;
+    // printed and cleared by print_wait_reasons (the profile's end).
+    static void print_wait_reasons(double seconds);
+    // The INTERRUPTs a second by what their callbacks waited for (ram_job_kind; 0 none: raised at once) and
+    // how long, printed and cleared with the profile (seconds 0: cleared only, as it begins).
+    static void print_interrupt_waits(double seconds);
+    static void clear_wait_reasons();
+    // By hook: 0 settle (a wait), 1 flush (a resolve's batch handed over), 2 write_later.
+    std::array<std::atomic<u64>, 3> renderer_calls{}, renderer_call_ticks{};
+    [[nodiscard]] const texture_index &texture_counts() const { return textures; }
+    std::atomic<u32> front_address{0};
+    // The machine's frame (set at each frame's end): which draws a dump takes.
+    std::atomic<u64> frame{0};
+    u32 watching_opcode{0x100}; // the type-3 packet being run (XBOX360_REG_WATCH); 0x100 outside one
+    // XBOX360_DUMP: the draw packets dumped as they run (xenos_dump.h).
+    std::unique_ptr<dump_writer> dumper;
+    // The destinations of the dump's resolves, each with the RAM write log's stamp as it was made: while the CPU
+    // has written none of it since, its bytes are the replay's to make (its own resolves), not dumped.
+    struct dump_resolved {
+        u32 begin{}, bytes{};
+        u64 stamp{};
+        // Stamped (in RAM, pending no more); a stamp of 0 then: the log could not watch it (dumped).
+        bool stamped{};
+    };
+    std::vector<dump_resolved> dump_written;
+    // A frontend's capture (the 360 Render Inspector): a dump of `frames` frames from the next frame
+    // begun, to `path`, with EDRAM's seeds beside it. Asked from the frontend's thread while no
+    // capture runs: the command processor's next draw opens it (on its own thread, which owns the
+    // dumper), and closes it once its frames are dumped; capture_finished then counts it, and
+    // capture_result holds its path, or why it failed where capture_failed. Plain arrays and atomics
+    // only: nothing either thread allocates reaches the other (the machine's runs at EL1).
+    bool request_capture(const char *path, u32 frames);
+    std::atomic<bool> capture_asked{false}, capture_running{false}, capture_failed{false};
+    std::atomic<u64> capture_finished{0};
+    char capture_path[1024]{}, capture_result[1024]{};
+    u32 capture_frames{};
+    // A draw packet's draw or resolve (its words read), dumped where a dump wants it: replay calls it.
+    bool draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size);
+    // The last resolve's destination as recorded (its address and the bytes its store may change):
+    // for a replay to read what it wrote.
+    std::pair<u32, u32> last_resolve{};
+    // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
+    // bytes into RAM (replay's last step).
+    bool finish_commands(char *why, size_t why_size) { return hand_over(true, why, why_size); }
+    // A replay's: the shaders a draw packet uses, as the ring's loads would leave them; and the
+    // texture hashes kept for this run of the ring forgotten (it rewrites RAM behind them).
+    void set_shaders(std::shared_ptr<const shader> vs, std::shared_ptr<const shader> ps) { loaded = {std::move(vs), std::move(ps)}; }
+    void forget_texture_reads() { textures.forget_reads(); }
 
     void reset();
     // The CP's own registers through BAR0 (index = offset / 4): true where it took the access,
@@ -47,25 +155,266 @@ struct core {
     bool mmio(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);
     // A held ring tried again (a WAIT_REG_MEM): polled by the board (GPU::core::poll).
     bool retry(char *why, size_t why_size);
+    // The device thread's command processor (the machine's, free running): a CPU's CP_RB_WPTR
+    // store is posted here without the GPU's lock (post_wptr; the board then wakes the device
+    // thread), as the hardware's register write only moves the pointer and the CP takes the ring on
+    // its own. Under the lock, the device thread runs what was posted (run_posted), and every other
+    // access of the CP's registers takes a posted pointer in first (mmio), so a store's order
+    // against the ring's other registers (a reset's CP_RB_CNTL) is kept. Without it (the fixed
+    // clock), a CP_RB_WPTR store runs the ring at once, on the storing thread.
+    void post_wptr(u32 value) {
+        posted_wptr.store(value, std::memory_order_relaxed);
+        posted.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool has_posted() const { return posted.load(std::memory_order_acquire) || run_owed; }
+    bool run_posted(char *why, size_t why_size);
+    // The registers the CPUs reach without the GPU's lock (the graphics interrupt's handler, while
+    // the device thread holds it running the ring and waiting for the renderer): CP_CPU_INT_STATUS
+    // and the scratch registers read, CP_CPU_INT_ACK written. True where `index` is one (taken).
+    bool lock_free(u32 index, bool writing, u32 &value);
     [[nodiscard]] bool held() const { return waiting; }
-    [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held) || halted(); }
+    [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held && !run_owed && !posted.load(std::memory_order_acquire)) || halted(); }
+    // Its state in a line, for a run that ends stuck (read without the lock: a debug view).
+    void describe(char *out, size_t size) const {
+        std::snprintf(out, size,
+                      "ring base %08x rptr %x wptr %x%s%s posted %d (%x) owed %d held %d halted %d; CPU interrupts %08x (enabled %08x)",
+                      rb_base, rptr, wptr, ib_held ? " in an indirect buffer" : "", idle() ? " idle" : "",
+                      static_cast<int>(posted.load()), posted_wptr.load(), static_cast<int>(run_owed), static_cast<int>(waiting),
+                      static_cast<int>(halted()), cpu_int_status.load(), cpu_int_cntl);
+    }
 
 private:
     // The ring: CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR; the pointers in dwords.
     u32 rb_base{}, rb_cntl{}, rb_rptr_addr{}, rb_wptr_delay{}, rptr{}, wptr{};
+    u32 rb_rptr_wr{}; // CP_RB_RPTR_WR as last written (read back by CB_B 1942)
     u32 me_cntl{REG::ME_CNTL_HALT};
     // CP_CPU_INT_STATUS: the CPUs INTERRUPT packets named, not acknowledged yet; CP_CPU_INT_CNTL.
-    u32 cpu_int_status{}, cpu_int_cntl{};
+    // The status an atomic: the CPUs read and acknowledge it without the GPU's lock (lock_free).
+    std::atomic<u32> cpu_int_status{0};
+    u32 cpu_int_cntl{};
+public:
+    // XBOX360_GPU_INT_EVENTS (a debugging aid): the last 64 changes and reads of CP_CPU_INT_STATUS, each with the
+    // status after it (kind R raised by an INTERRUPT, S read, A acknowledged), printed by print_int_events.
+    struct int_event {
+        u64 at;
+        char kind;
+        u32 value, status;
+    };
+    std::array<int_event, 64> int_events{};
+    std::atomic<u64> int_event_count{0};
+    void note_int(char kind, u32 value) {
+        static const bool on = test_env("XBOX360_GPU_INT_EVENTS") != nullptr;
+        if (!on) return;
+        const u64 n = int_event_count.fetch_add(1, std::memory_order_relaxed);
+        int_events[n % int_events.size()] = {n, kind, value, cpu_int_status.load(std::memory_order_relaxed)};
+    }
+    void print_int_events() const {
+        const u64 n = int_event_count.load(), from = n > int_events.size() ? n - int_events.size() : 0;
+        for (u64 i = from; i < n; ++i) {
+            const int_event &e = int_events[i % int_events.size()];
+            std::fprintf(stderr, "[xenos interrupt event] %llu %c %08x, status after %08x\n", static_cast<unsigned long long>(e.at), e.kind, e.value, e.status);
+        }
+    }
+private:
     u32 scratch_umsk{}, scratch_addr{};
     u64 bin_mask{~0ull}, bin_select{~0ull};
+    // XBOX360_RESOLVE_TRACE set: each resolve printed (its rectangle, window offset, destination,
+    // and the draws captured and skipped by the bins since the one before); =2 each draw too (its
+    // depth and mode registers, scissor, bins, and whether it was skipped or had no effect).
+public:
+    bool resolve_trace{}, draw_trace{};
+    // XBOX360_GPU_TRACE_FRAMES=from,to: the traces only while the machine's frame is in that range
+    // (the machine sets it each frame); on throughout without it.
+    std::atomic<bool> tracing{true};
+    // Real time (the machine sets it each frame): a resolve is handed to the renderer without
+    // waiting for it; its store reaches RAM when the renderer is done (from the renderer's thread,
+    // as the GPU's writes land on their own), and the CP waits only where it must: before a write
+    // the CPU can see (fences, scratch writebacks, query results), an interrupt, a memory poll, and
+    // a command that reads a pending resolve's bytes (other than a texture the renderer's picture
+    // of it stands for). The fixed clock waits at every resolve, so its order stays exact.
+    std::atomic<bool> async_resolves{false};
+    // Resolves kept on the GPU (XBOX360_RESOLVE_READBACK=1 turns it off): one the renderer holds a
+    // copy of (render_command::gpu_memory) is not read back into RAM when it retires
+    // (render_command::keep): its destination stays pending, its copy the newest bytes, which
+    // textures and the display read, until something else reaches them (release_kept): the CPU or a
+    // device (the machine traps their accesses to its pages: cp_port::kept_pages), a draw the copy
+    // cannot serve, a memory export, the CP's own write or poll. Kept past XBOX360_KEEP_MB (256 by
+    // default) all go into RAM. While a dump runs none are kept (keep_paused).
+    bool keep_resolves{};
+    // The GPU's running sample counts that EVENT_WRITE_ZPD writes (xenos_cp.cpp), where the renderer
+    // does not count them: total and Z pass, the same.
+    u32 zpd_count{};
+    // Where it does (renderer_port::counts_samples): the draws after a query write are counted
+    // (render_command::count) until the next, up to ZPD_DRAWS of them; `zpd_missed`: a draw since
+    // the last write went uncounted; `zpd_unhanded`: a write among the commands not handed over.
+    static constexpr u32 ZPD_DRAWS = 64;
+    bool zpd_open{}, zpd_missed{}, zpd_unhanded{};
+    u32 zpd_draws{};
+    bool keep_paused{};
+    u64 keep_budget{};
+    bool keep_over_budget{};
+    // A CPU's or device's access reached bytes from `begin` to `end` that a kept resolve's copy holds
+    // newer than RAM: every kept range it touches (with the copies joined to it) put into RAM and no
+    // longer pending. Under the GPU's lock (the CP not running). (0, ~0u): all of them.
+    // `cause` counts it (kept_release_causes): 0 an access the machine trapped, 1 a draw or resolve
+    // reading the bytes, 2 a memory export, 3 the budget, 4 the CP's own write, 5 a memory poll.
+    bool release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 cause = 0);
+    // For a page of a kept copy wanted alone: the resolves recorded so far handed to the renderer; `encode`, with the
+    // conversions put off in the copies there (render_command::kind::encode). Under the GPU's lock.
+    void hand_kept(u32 begin, u32 end, bool encode);
+    // The kept resolves a memory export writes over, [begin, end): where all of them, and all their copies hold, lie within,
+    // let go without going into RAM; `over` gets their ranges (render_command::export_over). False, nothing done, where not.
+    bool leave_to_export(u64 begin, u64 end, std::vector<std::pair<u32, u32>> &over);
+    // The pages from `lo` to `hi` that no kept resolve covers: trapped no more.
+    void untrap(u64 lo, u64 hi);
+    // Whether the commands recorded so far go to the renderer now (looked at after each).
+    [[nodiscard]] bool batch_full() const;
+    // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region
+    // (hollow); a region with no page kept let go.
+    bool tidy_pending(render_command &next, char *why, size_t why_size);
+    static constexpr u32 RELEASE_WHOLE = 6; // release_kept's cause: whole regions, no page alone
+    std::atomic<u64> kept_releases{0}, kept_release_bytes{0};
+    std::array<std::atomic<u64>, 6> kept_release_causes{};
+    // How often the machine's own accesses (or a memory export) took small kept resolves from each 64 KB of RAM: memory a
+    // game goes round every frame, whose resolves are made in RAM's layout at once (render_command::encode_now).
+    // XBOX360_EARLY_ENCODE=0: none.
+    std::array<u8, 0x2000> taken_back{};
+    u64 encoded_early{};
+    // Kept resolves whose destination's bytes the CPU had changed between their capture and their pages' trapping.
+    std::atomic<u64> captures_renewed{0};
+private:
+    pending_list pending;
+    // RAM the command processor is about to read for itself (constants, a shader): whatever is pending there put there first.
+    bool land_pending(u32 address, u32 bytes, const char *reason, char *why, size_t why_size);
+    // The float constants (words from 0x4000) loaded from memory an export of the GPU's has still to write: where from (a RAM
+    // address, plus one; 0: the register file's) and that export's serial; the rows of four with any. The draws that use them
+    // name them (render_command::constant_reads) and the renderer lays them in; nothing is waited for. Once the export has
+    // landed, or where the CPU itself needs them, read from RAM.
+    std::array<u32, 0x800> constant_from{};
+    std::array<u64, 0x800> constant_serial{};
+    std::array<u64, 8> constant_rows_coming{};
+    u32 constants_coming{};
+    bool load_coming(u32 address, u32 first, u32 words);
+    void constant_written(u32 word);
+    void constants_landed(u64 retired);
+    void note_constant_reads(render_command &c) const;
+    bool constants_here(const shader *vs, const char *reason, char *why, size_t why_size);
+    // The memory exports' shaders whose results it has read so: the CPU's from then on (gpu_export).
+    std::vector<u64> exports_read_here;
+    // Resolves counted (render_command::serial).
+    u64 resolve_serial{};
+public:
+    // The resolves pending (a replay compares its count with the live run's, dump_event::pending).
+    // The serial the last resolve or memory export was given (a replay holds those of a frame pending).
+    [[nodiscard]] u64 serial_now() const { return resolve_serial; }
+    [[nodiscard]] size_t pending_count(u64 retired) const {
+        size_t n = 0;
+        for (const auto &p : pending) n += !(p.serial && p.serial <= retired && !p.kept);
+        return n;
+    }
+private:
+    // The renderer's count of retired resolves as last read (render_command::retired_seen), and the
+    // regions of GPU-kept destinations counted (pending_surface::region).
+    u64 retired_seen{};
+    u32 region_count{};
+    // The renderer's textures as counted here (texture_index): what a draw need not copy.
+    texture_index textures;
+    u64 pending_job{};
+    // The newest job handed over that writes RAM: a resolve not kept on the GPU, a memory export, a
+    // query's write, a write after the renderer (write_later). What a CPU can see of the GPU's work:
+    // an INTERRUPT's callback waits for it alone (not for draws into EDRAM after it).
+    u64 ram_job{};
+    // What made it: 1 a resolve into RAM, 2 a memory export, 3 a query's write, 4 a write after the renderer.
+    u8 ram_job_kind{};
+    // The newest job handed over whose commands write RAM themselves (ram_job's kinds 1-3), and its kind.
+    u64 data_job{};
+    u8 data_job_kind{};
+    // The newest whose writes a callback could meet in memory it reuses: a resolve into RAM, a memory export or a
+    // write after the renderer (not a query's result alone), and its kind. What an INTERRUPT waits for
+    // (XBOX360_INTERRUPT_QUERIES=1: ram_job, its queries' results too).
+    u64 sync_job{};
+    u8 sync_job_kind{};
+    [[nodiscard]] bool batch_has_sync() const;
+    // The CP's memory writes waiting for the GPU's writes into RAM before them (a fence's word written
+    // after the resolves, exports and query results before it): each its job (data_job then), its
+    // physical address and word (swapped as RAM holds it). Made in order once their jobs are done
+    // (apply_late_writes, from raise_late and settle_pending); a write with none pending is made at once.
+    struct late_write {
+        u64 job{};
+        u32 at{}, word{};
+    };
+    std::deque<late_write> late_writes;
+    // `all`: every one (the renderer settled), else those whose jobs are done.
+    void apply_late_writes(bool all);
+    // The batch being recorded holds a command that writes RAM (as ram_job's).
+    [[nodiscard]] bool batch_writes_ram() const;
+    // The newest job handed to the renderer, of any kind. (XBOX360_EAGER_IDLE and _FLUSH, handing a
+    // batch over early where the renderer was idle, went 2026-12-08: no gain measured.)
+    u64 handed_job{};
+    // Posted rings put off while the renderer had BACKLOG_JOBS or more handed and not recorded
+    // (run_posted); its queue holds 256 (XBOX360_RENDER_QUEUE).
+    static constexpr u64 BACKLOG_JOBS = 32;
+public:
+    std::atomic<u64> backlog_holds{0};
+private:
+    bool jobs_unsettled{};
+    // Waits for every job handed over (their stores in RAM): false with `why` where one failed.
+    bool settle_pending(const char *reason, char *why, size_t why_size);
+
+    // Real time: the batch being recorded holds resolves not handed over yet (flush_batch hands it).
+    bool batch_resolves{};
+    u32 resolves_held{};
+    // The words handed to the renderer to write (write_later) since the last wait: each RAM
+    // address's last word as RAM will hold it (the endian swap applied). Past DEFERRED_LIMIT any
+    // poll waits.
+    std::unordered_map<u32, u32> deferred_writes;
+    bool deferred_overflow{};
+    bool renderer_writes_later{}; // some of them the renderer's own (write_later), known done only once it is settled
+    static constexpr size_t DEFERRED_LIMIT = 4096;
+    // Memory polls passed on a value the renderer will write (WAIT_REG_MEM, COND_WRITE).
+    u64 polls_assumed{};
+    // INTERRUPT packets raised once the renderer has done the work before them (renderer.finished):
+    // each with that job's number. raise_late raises those whose job has finished, in order.
+    // Each: the renderer's job it waits for, its CPU mask, and the GPU clock by which it is raised
+    // whether that job is done or not (~0: none; XBOX360_INTERRUPT_HOLD_US's cap).
+    struct late_interrupt {
+        u64 job{};
+        u32 mask{};
+        u64 deadline{~0ull};
+        // For print_interrupt_waits: what it waits for, and when (the host counter).
+        u8 kind{};
+        u64 pushed{};
+    };
+    std::deque<late_interrupt> late_interrupts;
+    bool raise_late(char *why, size_t why_size);
+    // `why` for XBOX360_FLUSH_CENSUS: 1 a release of kept resolves, 2 a settle, 3 a memory write after the renderer, 4
+    // query writes at the ring's end, 5 resolves or exports held, 6 an interrupt, 7 a hand-over.
+    bool flush_batch(u32 why = 0);
+    // A vertex shader's memory exports run on the GPU (render_command::kind::memory_export): where the
+    // program has no loops or texture fetches and a trial of its first and last vertex finds one
+    // stream (one descriptor for every element), the range it can write (its base; its count times
+    // its element size) is captured with the draw's streams and handed over as an asynchronous
+    // resolve's destination is, pending until the batch retires. `done` false: the CPU makes them.
+    // `verify` (XBOX360_EXPORT_VERIFY): handed over to be compared, the CPU making them too.
+    bool gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bool &done, char *why, size_t why_size);
+    // A verified export's command, held until the CPU has made its exports (their bytes its expected).
+    std::optional<render_command> export_to_verify;
+    u32 draws_since{}, skipped_since{};
     bool waiting{};
+    // A posted CP_RB_WPTR (post_wptr): its value, whether one waits, and, once taken in under the
+    // lock (take_posted), whether the ring still owes the run it asked for.
+    std::atomic<u32> posted_wptr{0};
+    std::atomic<bool> posted{false};
+    bool run_owed{};
+    void take_posted();
     // The last IM_LOAD of each shader type (vertex, pixel).
     std::array<std::shared_ptr<const shader>, 2> loaded{};
     // Draws and resolves recorded, not handed to the renderer yet; a settle's bytes for RAM.
-    std::vector<render_command> commands;
+    command_list commands;
     // Hands the recorded commands to the renderer; with `settle`, waits for them and writes their
     // resolves into RAM (a resolve's, before the CP goes on: the fixed clock's order).
     bool hand_over(bool settle, char *why, size_t why_size);
+    bool draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why_size);
 
     [[nodiscard]] bool halted() const { return me_cntl & REG::ME_CNTL_HALT; }
     [[nodiscard]] u32 ring_dwords() const { return (8u << (rb_cntl & REG::CNTL_BUFSZ)) / 4; }
@@ -83,6 +432,15 @@ private:
     // Runs an indirect buffer's stream to its end or a held wait (`held`, the stream kept).
     bool run_indirect(stream &s, bool &held, char *why, size_t why_size);
     bool read(stream &s, u32 &word, char *why, size_t why_size);
+    [[nodiscard]] const u8 *in_place(const stream &s, u32 count) const;
+    bool write_registers(stream &s, u32 index, u32 count, char *why, size_t why_size);
+    // The shaders last loaded from each place in RAM (by its address's hash): known again by comparing the words there.
+    struct met_shader {
+        const u8 *lies{};
+        u32 type{};
+        std::shared_ptr<const XENOS::shader> shader;
+    };
+    std::array<met_shader, 1024> met_shaders{};
     [[nodiscard]] u32 left(const stream &s) const;
     // One packet: false with `why` set where the machine stops; `held` where a WAIT_REG_MEM waits.
     bool packet(stream &s, bool &held, char *why, size_t why_size);
@@ -94,7 +452,9 @@ private:
     // A GPU address's place in RAM: false with `why` where it is in none known.
     bool physical(u32 address, u32 &at, char *why, size_t why_size) const;
     bool ram_read(u32 address, u32 &value, char *why, size_t why_size) const;
-    bool ram_write(u32 address, u32 value, char *why, size_t why_size);
+    // `now`: into RAM at once, not after the work handed to the renderer (prompt_interrupts).
+    bool ram_write(u32 address, u32 value, char *why, size_t why_size, bool now = false);
+    bool prompt_interrupts() const;
     void write_back_rptr();
 };
 

@@ -361,6 +361,7 @@ set(SOURCE_LIST
         "src/system/zxspectrum/zxspectrum_bus.cpp"
         "src/system/zxspectrum/zxspectrum_bus.h"
         "src/component/cpu/ppc/ppc.h"
+        "src/component/cpu/ppc/ppc_op_ids.h"
         "src/component/cpu/ppc/ppc.cpp"
         "src/component/cpu/ppc/ppc_ops.cpp"
         "src/component/cpu/ppc/ppc_fpu.cpp"
@@ -373,10 +374,20 @@ set(SOURCE_LIST
         "src/component/cpu/ppc/ci/ppc_ci.cpp"
         "src/component/cpu/ppc/ci/ppc_ci_fault.h"
         "src/component/cpu/ppc/ci/ppc_ci_fault.cpp"
+        "src/component/cpu/ppc/jit/a64.h"
+        "src/component/cpu/ppc/jit/ppc_jit.h"
+        "src/component/cpu/ppc/jit/ppc_jit.cpp"
+        "src/component/cpu/ppc/jit/ppc_mir.cpp"
         "src/system/xbox360/xbox360.h"
         "src/system/xbox360/xbox360.cpp"
         "src/system/xbox360/xbox360_bus.h"
         "src/system/xbox360/xbox360_memory.cpp"
+        "src/system/xbox360/xbox360_dvd.cpp"
+        "src/system/xbox360/xbox360_hdd.cpp"
+        "src/system/xbox360/xbox360_settings.h"
+        "src/system/xbox360/xbox360_settings.cpp"
+        "src/system/xbox360/usb/xbox360_controller.h"
+        "src/system/xbox360/usb/xbox360_controller.cpp"
         "src/system/xbox360/xbox360_firmware.cpp"
         "src/system/xbox360/xbox360_iic.h"
         "src/system/xbox360/xbox360_iic.cpp"
@@ -384,6 +395,14 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360_sata.cpp"
         "src/system/xbox360/xbox360_audio.h"
         "src/system/xbox360/xbox360_audio.cpp"
+        "src/system/xbox360/xbox360_xma.h"
+        "src/system/xbox360/xbox360_xma.cpp"
+        "src/component/audio/xma/xma_frame.h"
+        "src/component/audio/xma/xma_frame.cpp"
+        "src/component/audio/xma/xma_tables.h"
+        "src/component/audio/xma/xma_tables.cpp"
+        "src/component/audio/xma/xma_cache.h"
+        "src/component/audio/xma/xma_cache.cpp"
         "src/system/xbox360/xbox360_ethernet.h"
         "src/system/xbox360/xbox360_ethernet.cpp"
         "src/system/xbox360/xbox360_sfcx.cpp"
@@ -401,6 +420,10 @@ set(SOURCE_LIST
         "src/system/xbox360/xenos_edram.cpp"
         "src/system/xbox360/xenos_ucode.cpp"
         "src/system/xbox360/xenos_draw.cpp"
+        "src/system/xbox360/xenos_dump.cpp"
+        "src/system/xbox360/xenos_export.cpp"
+        "src/system/xbox360/xenos_texture.cpp"
+        "src/system/xbox360/xbox360_patches.cpp"
         "src/system/xbox360/xbox360_catalog.h"
         "src/system/xbox360/xbox360_catalog.cpp"
         "src/system/galaksija/galaksija.cpp"
@@ -588,6 +611,8 @@ set(SOURCE_LIST
         "src/helpers/debugger/debugger.h"
         "src/helpers/jsm_string.cpp"
         "src/helpers/host_time_zone.cpp"
+        "src/helpers/host_language.h"
+        "src/helpers/host_language.cpp"
         "src/helpers/host_time_zone.h"
         "src/helpers/jsm_string.h"
         "src/helpers/buf.cpp"
@@ -651,6 +676,10 @@ set(SOURCE_LIST
         "src/helpers/fatx/xbox_save_signing.h"
         "src/helpers/fatx/xpr_icon.cpp"
         "src/helpers/fatx/xpr_icon.h"
+        "src/helpers/fatx/xbox360_content.cpp"
+        "src/helpers/fatx/xbox360_content.h"
+        "src/helpers/fatx/xbox_content.cpp"
+        "src/helpers/fatx/xbox_content.h"
         "src/helpers/machine_container.h"
         "src/helpers/machine_container.cpp"
         "src/helpers/simplebuf.cpp"
@@ -1405,6 +1434,11 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_link_libraries(emusyne-lib PRIVATE m)
 else()
     message(FATAL_ERROR "Unknown compiler: ${CMAKE_CXX_COMPILER_ID}")
+endif()
+
+# The host's preferred language (helpers/host_language.cpp).
+if(APPLE)
+    target_link_libraries(emusyne-lib PUBLIC "-framework CoreFoundation")
 endif()
 
 install(TARGETS emusyne-lib

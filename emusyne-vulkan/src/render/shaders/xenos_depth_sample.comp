@@ -1,0 +1,29 @@
+#version 450
+// A multisampled depth target's resolve (xenos_renderer_vk.cpp, a depth resolve): one sample of each
+// pixel of the rectangle, its depth and stencil, into the readback buffers as a single-sampled
+// target's copy would leave them: depth as the host's 32-bit float's bits, or 24-bit unsigned
+// normalised in the low bits of a word (D24S8); stencil a byte a pixel, four to a word, OR'd into a
+// buffer cleared first.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2DMS depth_source;
+layout(set = 0, binding = 1) uniform usampler2DMS stencil_source;
+layout(set = 0, binding = 2) buffer Depth { uint depth_out[]; };
+layout(set = 0, binding = 3) buffer Stencil { uint stencil_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rect_x, rect_y, rect_w, rect_h;
+    uint sample_index; // the host's sample
+    uint host_float;   // 1: D32_SFLOAT_S8; 0: D24_UNORM_S8
+} p;
+
+void main() {
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= p.rect_w || g.y >= p.rect_h) return;
+    const ivec2 at = ivec2(p.rect_x + g.x, p.rect_y + g.y);
+    const uint i = g.y * p.rect_w + g.x;
+    const float d = texelFetch(depth_source, at, int(p.sample_index)).r;
+    depth_out[i] = p.host_float != 0u ? floatBitsToUint(d) : uint(roundEven(clamp(d, 0.0, 1.0) * 16777215.0));
+    const uint s = texelFetch(stencil_source, at, int(p.sample_index)).r & 0xffu;
+    if (s != 0u) atomicOr(stencil_out[i >> 2], s << ((i & 3u) * 8u));
+}

@@ -27,8 +27,10 @@ struct client {
     // What an empty slot of `bank` holds (the miss entry, a P).
     void *(*fallback)(void *opaque, u8 bank){};
     // A fault in a window: the 32-bit linear address (UINT32_MAX in the never-mapped half, with
-    // outside set), the direction and the host state. True when handled; resume_pc may move.
-    bool (*fault)(void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, u64 pc,
+    // outside set), the direction and the host state: its GPRs, and its SIMD registers (the AArch64
+    // fault context's 32 low halves, then its 32 high halves; null where none was saved). True when
+    // handled; resume_pc may move.
+    bool (*fault)(void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc,
                   u64 *resume_pc){};
 };
 
@@ -43,17 +45,46 @@ bool active();
 // Make the context with `key` current, reusing it if it exists, else a new one (the least
 // recently used one is dropped when there are too many).
 bool select_context(u64 key);
+// The calling host thread runs on vCPU record `index` (0-5) from now on: its own current context.
+void bind_thread(unsigned index);
+// The layer's counters now (for a profiler's deltas): faults, read and write maps, contexts evicted,
+// dispatch publishes, dispatch fault maps, code invalidations; pages revoked from contexts
+// (invalidate_matching), the RAM write log's protections and the stores it caught.
+struct counter_values {
+    u64 faults, read_maps, write_maps, evictions, publishes, dispatch_faults, code_invalidates;
+    u64 revoked_pages{}, log_protections{}, log_stores{};
+};
+counter_values counters();
 u8 *window();
 u8 *aperture();
 u8 *slow_aperture();
 
 bool map_page(u32 linear, u32 physical, bool write);
+// The same where `may` still lets the page be mapped, asked under the layer's lock: a page whose mappings another
+// thread revokes after changing what `may` reads (marked, then revoked) is either refused here or mapped before that
+// revoke, which then takes the mapping away. Asked before map_page, it could be marked and revoked in between and
+// mapped after.
+bool map_page_if(u32 linear, u32 physical, bool write, bool (*may)(void *opaque, u32 physical), void *opaque);
 // One linear page, in every context of the current address space.
 void invalidate(u32 linear);
 // Every mapping of a physical page, in every context: its windows and its aperture pages.
 void revoke_physical(u32 physical_page);
+// Every mapping of the physical pages from `begin` to `end` (bytes), in every context.
+void revoke_physical_range(u32 begin, u32 end);
+// EMUSYNE_HW_WATCH builds (helpers/host_debug.h): the host CPU's watchpoints on `bytes` of RAM at
+// `physical` (one 4 KB page at most), through every view the layer has of them: RAM's own at once,
+// and each window page as it is mapped onto them, its watchpoint freed as it is revoked
+// (helpers/host_memory/watch.inc); the page is revoked from every window first, so each view in use
+// is mapped and armed again. False where not built in, the host gives none, or not one page's.
+bool watch(u32 physical, u32 bytes, bool read, bool write);
+void unwatch();
+// A watched view's address: the physical address it shows; and how many views found no watchpoint.
+bool watched_physical(u64 address, u32 &physical, u64 &unplaced);
 // Every context's mappings.
 void invalidate_all();
+// `pages` linear pages from `linear` in every context whose key `match` accepts (other vCPUs'
+// current ones too): their window views and dispatch slots, as a translation they used changed.
+void invalidate_matching(u32 linear, u32 pages, bool (*match)(u64 key, void *arg), void *arg);
 
 // The aperture: the slot for `linear` (whose page is `physical`'s) holds `entry` in `bank`.
 // Returns the current aperture, or nullptr where the layer refuses.
@@ -62,7 +93,22 @@ void *publish(u8 bank, u32 linear, u32 physical, void *entry);
 void invalidate_code(u32 physical_page);
 void invalidate_all_code();
 
-bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error);
+// `simd`: the fault context's SIMD registers (32 low halves, then 32 high halves), or null.
+bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error, const u64 *simd = nullptr);
+
+// The RAM write log's host side (helpers/host_memory/backing.inc, for helpers/ram_write_log.h):
+// the pages written since they were armed, arming pages again (read-only in every view the guest
+// writes through, so its next store there is caught), the pages other threads' stores reached, and
+// the layer's unprotected view of RAM.
+bool write_log_fetch(u64 *bits, size_t pages);
+bool write_log_reprotect(const u64 *bits, size_t pages);
+bool write_log_take_foreign();
+// A debugging aid: the page's write-log state and its mappings in every context, as text.
+void write_log_audit(u32 physical, char *out, size_t size);
+u8 *host_view();
 void print_counters();
+// An unowned fault's diagnosis (a fault the layer did not claim): the faulting thread's vCPU record,
+// its current context and aperture, every record's, and the context whose aperture holds `address`.
+void describe_unowned(u64 address);
 
 } // namespace PPC::host_mmu

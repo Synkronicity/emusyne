@@ -101,6 +101,9 @@ struct xbox_saves_page {
     // Where the Xbox games are (their discs give title keys): the recent games and their folders, the games folder.
     static std::vector<std::string> game_places(imgui_emusyne_app &app);
 
+    // The Game Content tab reaches the disk as the saves do.
+    friend struct xbox_content_page;
+
 private:
     // The disk opened for the saves code, or null with blocked or message set.
     std::unique_ptr<xbox_save_files::opened_disk> open(imgui_emusyne_app &app, bool writable,

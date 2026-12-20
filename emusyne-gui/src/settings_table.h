@@ -53,6 +53,7 @@ enum class setting_kind : u8 {
     row(perf_overlay_shown, "settings", "perf_overlay_shown", yes_no, false) \
     row(persistent_store_sync_interval_ms, "settings", "persistent_store_sync_interval_ms", whole, 10000) \
     row(persistent_store_sync_on_pause, "settings", "persistent_store_sync_on_pause", yes_no, true) \
+    row(picture_window, "settings", "picture_window", yes_no, false) \
     row(recent_limit, "settings", "recent_limit", whole, 20) \
     row(restore_persistent_stores_from_state, "settings", "restore_persistent_stores_from_state", yes_if_1, false) \
     row(rtc_default_user, "settings", "rtc_default_user", yes_no, false) \

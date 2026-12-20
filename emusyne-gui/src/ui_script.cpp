@@ -136,6 +136,10 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         --waiting;
         return;
     }
+    if (until_frame) {
+        if (guest_frame && guest_frame() < until_frame) return;
+        until_frame = 0;
+    }
     if (next >= lines.size()) {
         if (next == lines.size()) std::fprintf(stderr, "[ui-script] done\n");
         next = lines.size() + 1;
@@ -154,6 +158,12 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
     if (verb == "wait") {
         i32 frames = 0;
         if (words >> frames && frames > 0) waiting = frames - 1;
+        else bad();
+    } else if (verb == "until") {
+        // Until the machine reaches frame N (its own frames, not the window's: a hidden window is not
+        // held to the display's rate).
+        u64 frame = 0;
+        if (words >> frame && guest_frame) until_frame = frame;
         else bad();
     } else if (verb == "key" || verb == "hold") {
         std::string name;
@@ -215,6 +225,11 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         std::getline(words, rest);
         if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
         dialog_answers.push_back(rest);
+    } else if (verb == "load") {
+        std::string rest;
+        std::getline(words, rest);
+        if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+        if (rest.empty() || !load_game || !load_game(rest)) bad();
     } else if (verb == "shot") {
         words >> shot_path;
         if (shot_path.empty()) bad();

@@ -21,6 +21,8 @@ namespace XBOX360 {
 
 // A 0x210-byte page's ECC (spare bytes 12-15) checks against its data and spare bytes 0-11.
 bool page_ecc_ok(const u8 *page);
+// Writes that ECC into spare bytes 12-15 (the low six bits of byte 12, the block type, kept).
+void page_ecc_set(u8 *page);
 
 namespace SFCX {
 
@@ -64,9 +66,11 @@ struct core {
     // here, so the two are equal. For a DMA of several pages, the first page's (inferred: the
     // kernel's only multi-page logical DMA has not been seen yet); after a read across a block
     // boundary their value has no source and reading them stops. Unset (and reading them stops)
-    // until a logical read.
+    // until a logical read. A physical read (to the buffer or by DMA) sets PHYSICAL to its address
+    // and leaves LOGICAL (inferred): the 17559 kernel reads both after a physical DMA (0x80095D88),
+    // keeps PHYSICAL and discards LOGICAL, which reads 0 (reported) before any logical read.
     u32 logical{}, physical{};
-    bool translated{}, translated_across_blocks{};
+    bool translated{}, translated_across_blocks{}, physical_read{};
 
     // The flash: its pages with their spare bytes (empty where the image had none), and RAM for DMA.
     // Writes and erases change it for the run; the image file is not written back.
@@ -78,6 +82,13 @@ struct core {
     u32 previous[2]{};
     u8 *ram{};
     u64 ram_size{};
+    // Before it reads or writes RAM from `physical` (`bytes`): the machine puts bytes the GPU holds
+    // newer there into RAM first (resolves kept on the GPU, core::settle_kept). Unset: nothing.
+    void (*settle_ram)(void *context, u32 physical, u32 bytes){};
+    void *settle_context{};
+    void settle(u64 physical, u64 bytes) const {
+        if (settle_ram) settle_ram(settle_context, static_cast<u32>(physical), static_cast<u32>(bytes));
+    }
     // Set where a command's completion raised the controller's interrupt; the machine routes it
     // (the PCI bridge's slot 13) and clears this.
     bool irq_raise{};

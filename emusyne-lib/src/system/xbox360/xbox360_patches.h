@@ -1,0 +1,106 @@
+#pragma once
+// Every change the emulator makes to the guest's own code or data: the one list to look at when
+// the firmware changes. Each is matched on the words it expects, so another build of the kernel or
+// hypervisor (a newer dashboard's, another console's) is left alone, and then the patch says so: a
+// patch that never applies on a new firmware is one to find again there. Each was the owner's
+// decision, made where a real console's answer needs a secret or a chip no source gives; the notes
+// keep the same list (X360_BRINGUP.md, "Guest patches").
+//
+// Applied once a millisecond (core::apply_guest_patches), in this order, each once.
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "component/cpu/ppc/ppc.h"
+#include "helpers/int.h"
+
+namespace XBOX360 {
+
+struct guest_patch {
+    const char *name;      // a short name, as the notes' table has it
+    const char *component; // report_unmodelled's component
+    const char *report;    // what it reports when it applies
+    // (physical address, word): every one must hold, then each write is made.
+    std::vector<std::pair<u32, u32>> expect, write;
+    // The writes are code: the cached interpreter's blocks and the host layer's code on those pages
+    // are dropped.
+    bool code{};
+    // The addresses are guest virtual ones, translated through the page table as the guest's code sees
+    // them when the patch is tried (XAM's: its pages are placed where the loader finds room, so their
+    // physical addresses are no fixed fact). Tried only once every address translates.
+    bool virtual_addresses{};
+};
+
+const std::vector<guest_patch> &guest_patches();
+
+// The emulator's own calls in guest code (PPC::HOST_CALL): a guest patch puts `hostcall n` over a
+// function's first instruction, and the machine runs the function natively (core::run_host_call),
+// returning to its caller. Not a change in what the guest computes: each gives every byte the
+// guest's own code would leave (its stack below r1 and its volatile registers aside), only
+// faster. Each displaces an `mflr r12` (HOST_CALL_DISPLACED); where the machine cannot run the
+// call (its bytes not all RAM), that instruction runs and the guest's own code goes on.
+enum class native_call : u32 {
+    none,
+    // The hypervisor's XeCryptShaUpdate(state, bytes, count) and its block transform (h, block).
+    // Its hashes of images and their pages ran single-stepped (its keyed addresses leave the
+    // cached interpreter): ~10 s of a game's launch.
+    sha_update,
+    sha_transform,
+    // The kernel's KeDelayExecutionThread(mode, alertable, interval): a zero-length delay (Sleep(0), a
+    // yield) that the thread repeats within a millisecond, in real time, first waits XBOX360_YIELD_US
+    // on the host (an interrupt ends it); then the guest's own code runs, the displaced mflr first.
+    // A game that waits on another thread's work by yielding in a loop spun a host core at full
+    // speed through the kernel's dispatcher (Mirror's Edge's main thread, 2026-12-12).
+    delay_yield,
+    // D3D's wait for the GPU (statically linked into each title, found by pattern: d3d_gpu_wait_at),
+    // over the `or 2,2,2` (thread priority medium) that ends its polite spin: the thread parks until
+    // any event (core::park: an interrupt, an end of interrupt, a GPU write the CPU can see) or the
+    // park's limit, then runs the displaced hint and the wait's own checks.
+    gpu_wait_park,
+    // The 17559 kernel's halt of every processor (0x8006A8B0: each raises itself to 7Ch and spins for
+    // ever, HalHaltSystem-like): the thread that asks and why reported (its registers and back chain),
+    // then the displaced lis. Real time only. Seen ending Deus Ex runs, at boot and at a level load.
+    halt_all,
+};
+// The poll park's host calls (core::poll_call): hostcall POLL_CALL_BASE + n over site n's load, found at
+// run time by the yield that precedes it (core::poll_find), each site's displaced word kept with it.
+constexpr u32 POLL_CALL_BASE = 0x100000;
+constexpr u32 POLL_SITES = 256;
+// The `or 2,2,2` the GPU wait's park displaces.
+constexpr u32 GPU_WAIT_PARK_DISPLACED = 0x7c421378;
+// The halt report's displaced first word: lis r11,-0x7ff9 (17559 0x8006A8B0).
+constexpr u32 HALT_ALL_DISPLACED = 0x3d608007;
+// Whether the word at ram + at is the `or 2,2,2` ending the polite spin of D3D's wait for the GPU,
+// as two titles' D3D (Mirror's Edge 0x827FF614, Deus Ex: Human Revolution 0x821AE38C) have it: the
+// spin's backward branch before it; after it the device's lost flag (lbz, rlwinm. bit 30, bne), its
+// pointer to the GPU's read pointer writeback (lwz r11,d(r29)), the thread's time (r13 + 0x100, +0x58),
+// the read pointer against the last seen. `bytes`: the RAM's size.
+bool d3d_gpu_wait_at(const u8 *ram, u64 at, u64 bytes);
+constexpr u32 HOST_CALL_DISPLACED = 0x7d8802a6; // mflr r12
+constexpr u32 native_call_word(native_call n) { return PPC::HOST_CALL | static_cast<u32>(n); }
+
+// XeCryptSha's state as the hypervisors keep it, big-endian words: the bytes hashed so far (their
+// low 32 bits) at +0, SHA-1's five words at +4, the block being filled at +0x18.
+constexpr u32 SHA_STATE_BYTES = 0x58;
+// The bytes an update hashes, wherever they lie (the guest's pages, in pieces).
+struct sha_bytes {
+    // The contiguous bytes from `offset` on, at most `most` of them (at least one).
+    virtual std::span<const u8> piece(u64 offset, u64 most) const = 0;
+};
+// XeCryptShaUpdate on that state as the hypervisors' own code does it (1888's 0xCDA0, 17559's
+// 0x22BD0), the block buffer's bytes included: a partial block is filled first; whole blocks are
+// hashed where they are when the guest's address of them is a multiple of 4, else each copied into
+// the buffer first (the last stays there); what is left is copied in after the partial block's
+// bytes. `data_ea`: the guest's address of the bytes.
+void xecrypt_sha_update(u8 *state, const sha_bytes &data, u32 bytes, u64 data_ea);
+void xecrypt_sha_update(u8 *state, const u8 *data, u32 bytes, u64 data_ea);
+// The block transform (1888's 0xC908, 17559's 0x22738): SHA-1's five words at h (big-endian)
+// with one 64-byte block compressed into them.
+void xecrypt_sha_transform(u8 *h, const u8 *block);
+// What the hypervisors' own code takes, in instructions (the core's cycles), its call included: an
+// update of `bytes` onto a state that had hashed `count` (the guest's address of the bytes
+// `data_ea`), and a transform. Measured on the interpreter (x360-sha-hook-tests prints them).
+[[nodiscard]] u64 xecrypt_sha_update_cycles(u32 count, u32 bytes, u64 data_ea);
+[[nodiscard]] u64 xecrypt_sha_transform_cycles();
+
+} // namespace XBOX360

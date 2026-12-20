@@ -8,8 +8,6 @@ namespace {
 
 constexpr u32 max_depth = 64;
 
-u32 le32(const u8 *p) { return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24; }
-
 } // namespace
 
 struct volume::CHECKER {
@@ -97,8 +95,8 @@ struct volume::CHECKER {
                 entry e;
                 e.name.assign(reinterpret_cast<const char *>(raw + 2), raw[0]);
                 e.attributes = raw[1];
-                e.first_cluster = le32(raw + 44);
-                e.size = le32(raw + 48);
+                e.first_cluster = v.get32(raw + 44);
+                e.size = v.get32(raw + 48);
                 const std::string child = path + "/" + e.name;
                 if (!valid_name(e.name)) {
                     error(report.bad_entries, path + "/: an entry's name is not one FATX accepts");

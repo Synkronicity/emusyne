@@ -71,6 +71,9 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size) {
         case form::none:
             std::snprintf(out, out_size, "%s", name);
             break;
+        case form::host_call:
+            std::snprintf(out, out_size, "%-8s %u", name, op & 0x03ffffffu);
+            break;
         case form::d_arith:
             std::snprintf(out, out_size, "%-8s r%u,r%u,%lld", name, d, a, static_cast<long long>(simm16(op)));
             break;

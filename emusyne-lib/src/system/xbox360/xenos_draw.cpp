@@ -1,26 +1,39 @@
+#include <chrono>
+#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <deque>
+#include <mutex>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "xenos_draw.h"
+#include "xenos_texture.h"
 #include "xenos_tiling.h"
+#include "component/gpu/coherence/source_check.h"
+#include "helpers/ram_write_log.h"
+#define XXH_INLINE_ALL
+#include "vendor/xxhash/xxhash.h"
+#include "xenos_dump.h"
 
 namespace XBOX360::XENOS {
 
 namespace {
 
 // RB_MODECONTROL's EDRAM modes (Xenia's ModeControl).
-constexpr u32 MODE_COLOR_DEPTH = 4, MODE_COPY = 6;
+constexpr u32 MODE_COLOR_DEPTH = 4, MODE_DEPTH = 5, MODE_COPY = 6;
 // VGT_DRAW_INITIATOR: the primitive (bits 0-5), where indices come from (6-7: 2 generated).
 constexpr u32 SOURCE_DMA = 0, SOURCE_AUTO_INDEX = 2;
 // Vertex formats (Xenia's VertexFormat) the renderer fetches.
 constexpr u32 VF_8_8_8_8 = 6, VF_32_FLOAT = 36, VF_32_32_FLOAT = 37, VF_32_32_32_32_FLOAT = 38, VF_32_32_32_FLOAT = 57;
-// Texture formats (Xenia's TextureFormat).
-// Texture formats (Xenia's TextureFormat numbering): k_8 and k_8_8_8_8.
-constexpr u32 TF_8 = 2, TF_8_8_8_8 = 6;
 
 bool fail(char *why, size_t why_size, const char *what, u32 value) {
     std::snprintf(why, why_size, "Xenos draw: %s (%08x): not modelled yet", what, value);
@@ -36,6 +49,236 @@ u32 swap(u32 v, u32 mode) {
     }
 }
 
+template<u32 Mode>
+u32 swap_as(u32 v) {
+    if constexpr (Mode == 1) return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+    else if constexpr (Mode == 2) return std::byteswap(v);
+    else if constexpr (Mode == 3) return (v << 16) | (v >> 16);
+    else return v;
+}
+
+// index_range's scan, a swap mode a loop so it vectorizes: `reset` all ones where the strip does
+// not restart (no 24-bit index equals it), a reset index left out of both bounds.
+template<u32 Mode>
+void index_bounds(const u8 *p, size_t size, bool index_32, u32 count, u32 reset, u32 &least_out, u32 &most_out) {
+    u32 least = ~0u, most = 0;
+    const size_t whole = size / 4;
+    const auto low = [reset](u32 v) { return v == reset ? ~0u : v; };
+    const auto high = [reset](u32 v) { return v == reset ? 0u : v; };
+    if (index_32) {
+        const size_t n = std::min<size_t>(count, whole);
+        for (size_t i = 0; i < n; ++i) {
+            u32 v;
+            std::memcpy(&v, p + 4 * i, 4);
+            v = swap_as<Mode>(v) & 0xffffff;
+            least = std::min(least, low(v));
+            most = std::max(most, high(v));
+        }
+    } else {
+        const size_t pairs = std::min<size_t>(count / 2, whole);
+        for (size_t j = 0; j < pairs; ++j) {
+            u32 w;
+            std::memcpy(&w, p + 4 * j, 4);
+            w = swap_as<Mode>(w);
+            const u32 a = w & 0xffff, b = w >> 16;
+            least = std::min(least, std::min(low(a), low(b)));
+            most = std::max(most, std::max(high(a), high(b)));
+        }
+        // A last index alone (an odd count), or a word the capture cut short.
+        const u32 i = static_cast<u32>(2 * pairs);
+        if (i < count && 4 * pairs < size) {
+            u32 w = 0;
+            std::memcpy(&w, p + 4 * pairs, std::min<size_t>(4, size - 4 * pairs));
+            w = swap_as<Mode>(w);
+            least = std::min(least, low(w & 0xffff));
+            most = std::max(most, high(w & 0xffff));
+            if (i + 1 < count) {
+                least = std::min(least, low(w >> 16));
+                most = std::max(most, high(w >> 16));
+            }
+        }
+    }
+    least_out = least;
+    most_out = most;
+}
+
+// The resolves not in RAM yet that this capture sees, and the renderer's textures as counted
+// (capture sets them).
+std::span<const pending_surface> unsettled;
+// The same list with what is worked out from it (pending_list: its slim copies, the granules it covers); null: none pending.
+const pending_list *unsettled_list{};
+const std::vector<pending_list::slim> no_slims;
+const std::vector<pending_list::slim> &slims() { return unsettled_list ? unsettled_list->slims() : no_slims; }
+// False: nothing pending reaches into [from, to) (exact); true: something may.
+bool pending_covers(u64 from, u64 to) { return unsettled_list && unsettled_list->covers(from, to); }
+bool unsettled_unkept{}; // any of them not kept on the GPU
+u64 unkept_lo{}, unkept_hi{}; // the span of those
+const std::atomic<u64> *kept_bitmap{};
+} // namespace
+void set_kept_bits(const std::atomic<u64> *bits) { kept_bitmap = bits; }
+bool resolves_kept{};
+void resolves_will_be_kept(bool kept) { resolves_kept = kept; }
+bool any_page_kept(u64 begin, u64 end) {
+    if (!kept_bitmap || end <= begin) return true;
+    for (u64 page = begin >> 12; page <= (end - 1) >> 12;) {
+        const u64 bits = kept_bitmap[page >> 6].load(std::memory_order_acquire) >> (page & 63);
+        const u64 left = std::min<u64>(64 - (page & 63), ((end - 1) >> 12) - page + 1);
+        if (left == 64 ? bits : bits & ((u64{1} << left) - 1)) return true;
+        page += left;
+    }
+    return false;
+}
+// The resolve census's frames (XBOX360_RESOLVE_CENSUS): set by the command processor a draw at a time.
+std::atomic<bool> texture_census_now{false};
+
+namespace {
+struct device_write {
+    u32 begin, end;
+    u64 tick;
+};
+std::mutex store_check_lock;
+std::deque<device_write> device_writes;
+std::atomic<u64> store_tick{0};
+bool store_check_on() {
+    static const bool on = test_env("XBOX360_STORE_CHECK") != nullptr;
+    return on;
+}
+} // namespace
+
+u64 store_check_tick() { return store_check_on() ? store_tick.fetch_add(1, std::memory_order_relaxed) + 1 : 0; }
+
+void note_device_write(u32 begin, u32 end) {
+    if (!store_check_on() || end <= begin) return;
+    const std::lock_guard held(store_check_lock);
+    device_writes.push_back({begin, end, store_tick.fetch_add(1, std::memory_order_relaxed) + 1});
+    if (device_writes.size() > 200000) device_writes.pop_front();
+}
+
+void check_renderer_store(u32 begin, u32 end, u64 recorded, const char *what) {
+    if (!store_check_on() || !recorded || end <= begin) return;
+    static std::atomic<u32> reported{0}, checked{0};
+    checked.fetch_add(1, std::memory_order_relaxed);
+    const std::lock_guard held(store_check_lock);
+    u64 bytes = 0;
+    u32 first = 0, last = 0, writes = 0;
+    for (auto it = device_writes.rbegin(); it != device_writes.rend() && it->tick > recorded; ++it)
+        if (it->begin < end && it->end > begin) {
+            const u32 b = std::max(it->begin, begin), e = std::min(it->end, end);
+            bytes += e - b;
+            first = writes ? std::min(first, b) : b;
+            last = std::max(last, e);
+            ++writes;
+        }
+    if (writes && reported.fetch_add(1, std::memory_order_relaxed) < 200)
+        std::fprintf(stderr, "[xenos store check] %s into %08x-%08x lands on %u disk transfers made after its resolve was recorded "
+                             "(%llu bytes, %08x-%08x)\n", what, begin, end, writes, static_cast<unsigned long long>(bytes), first, last);
+}
+// XBOX360_RESOLVE_CENSUS_AT=address: only that address's resolves and reads, a line a frame
+// (census_tokens, gathered here and by the command processor, printed by it).
+// "all": every address a resolve wrote (census_dests), each read as address:path.
+u32 census_at = [] {
+    const char *e = test_env("XBOX360_RESOLVE_CENSUS_AT");
+    return !e ? 0u : std::strcmp(e, "all") == 0 ? ~0u : static_cast<u32>(std::strtoul(e, nullptr, 16));
+}();
+std::vector<std::string> census_tokens;
+std::set<u32> census_dests;
+namespace {
+texture_index *held_textures{};
+
+// The renderer's GPU copies of pending resolves' destinations (render_command::gpu_memory,
+// texture_pending); XBOX360_NO_GPU_MEMORY=1: none (textures from pending resolves waited for).
+bool gpu_memory_on() {
+    static const bool off = test_env("XBOX360_NO_GPU_MEMORY") != nullptr;
+    return !off;
+}
+
+// Bytes a pending resolve holds the newest of: a kept one only where its pages are still the copy's.
+// (Asked for every stream and texture of every draw: where every pending resolve is kept, the pages' own bits say no at once.)
+bool overlaps_pending(u32 address, u32 bytes) {
+    if (!pending_covers(address, u64{address} + bytes) ||
+        ((!unsettled_unkept || address >= unkept_hi || u64{address} + bytes <= unkept_lo) && !any_page_kept(address, u64{address} + bytes)))
+        return false;
+    const auto &all = slims();
+    const pending_list::answer &here = unsettled_list->about(address, bytes);
+    const u32 n = here.over_more ? static_cast<u32>(all.size()) : here.over_n;
+    for (u32 k = 0; k < n; ++k)
+        if (const auto &p = all[here.over_more ? k : here.over[k]];
+            u64{address} < p.end && u64{address} + bytes > p.begin &&
+            (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
+            return true;
+    return false;
+}
+
+void note_unkept() {
+    unsettled_unkept = unsettled_list && unsettled_list->any_unkept();
+    unkept_lo = unsettled_unkept ? unsettled_list->unkept_from() : ~0ull, unkept_hi = unsettled_unkept ? unsettled_list->unkept_to() : 0;
+}
+
+// Where everything pending over [address, + bytes) is memory exports' (pending_surface::exported), what they write there noted
+// for the renderer to lay over the captured bytes (render_command::export_reads); else false, nothing noted. (Rise of the Tomb
+// Raider moves its snow on the GPU: the particles' state in textures it has just drawn, a vertex shader exporting a vertex
+// buffer from them, drawn at once. Each step had been waited for: ~14 ms of a picture's 45.) XBOX360_EXPORT_READS=0: waited
+// for, as before 2026-12-16.
+bool note_export_reads(u32 address, u32 bytes, i32 slot, render_command &out) {
+    static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
+    if (off || !bytes || (address & 3)) return false;
+    const auto &pending = slims();
+    for (const auto &p : pending)
+        if (u64{address} < p.end && u64{address} + bytes > p.begin && !p.exported &&
+            (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
+            return false;
+    // The newest alone where it wrote over all of it: its copy began from those before it (an export's own destination).
+    for (size_t n = pending.size(); n-- > 0;) {
+        const auto &p = pending[n];
+        if (!p.exported || u64{address} >= p.end || u64{address} + bytes <= p.begin) continue;
+        if (p.begin > address || u64{address} + bytes > p.end) break;
+        out.export_reads.push_back({slot, address, 0, bytes, p.serial});
+        return true;
+    }
+    for (const auto &p : pending) {
+        if (!p.exported) continue;
+        const u32 b = std::max(address, p.begin), e = static_cast<u32>(std::min<u64>(u64{address} + bytes, p.end));
+        if (b < e) out.export_reads.push_back({slot, b, b - address, e - b, p.serial});
+    }
+    return true;
+}
+
+// Pages of pending kept resolves there the CPU has taken back: RAM's, among the copy's.
+bool partly_taken(u32 address, u32 bytes) {
+    if (!kept_bitmap || !pending_covers(address, u64{address} + bytes)) return false;
+    const auto &all = slims();
+    const pending_list::answer &here = unsettled_list->about(address, bytes);
+    // The entries reaching in (the answer's, or all where it lists only some), each's pages asked of the bits now.
+    const u32 n = here.over_more ? static_cast<u32>(all.size()) : here.over_n;
+    for (u32 k = 0; k < n; ++k)
+        if (const auto &p = all[here.over_more ? k : here.over[k]]; p.kept && u64{address} < p.end && u64{address} + bytes > p.begin) {
+            const u64 b = std::max<u64>(address, p.begin) >> 12, e = (std::min<u64>(u64{address} + bytes, p.end) - 1) >> 12;
+            for (u64 page = b; page <= e;) {
+                const u64 left = std::min<u64>(64 - (page & 63), e - page + 1), all = left == 64 ? ~u64{0} : (u64{1} << left) - 1;
+                if (((kept_bitmap[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & all) != all) return true;
+                page += left;
+            }
+        }
+    return false;
+}
+
+// Whether one of the renderer's copies of kept resolves (one region) holds the newest of every byte there, none of its pages
+// taken back by the CPU.
+bool in_one_copy(u32 address, u32 bytes) {
+    u32 region = 0;
+    const auto &pending = slims();
+    for (const auto &p : pending)
+        if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+            if (!p.kept || !p.gpu || !p.region || (region && p.region != region)) return false;
+            region = p.region;
+        }
+    if (!region || partly_taken(address, bytes)) return false;
+    u64 lo = ~0ull, hi = 0;
+    for (const auto &p : pending)
+        if (p.region == region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
+    return lo <= address && u64{address} + bytes <= hi;
+}
+
 bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_command &out, i32 &index, const char *what,
                  char *why, size_t why_size) {
     if (u64{address} + bytes > ram_size) {
@@ -48,56 +291,1038 @@ bool copy_memory(const u8 *ram, u64 ram_size, u32 address, u32 bytes, render_com
             return true;
         }
     index = static_cast<i32>(out.memory.size());
+    note_read(address, bytes);
+    // XBOX360_COPY_CENSUS=1: the bytes captured, by what, printed each 1 GB.
+    static const bool census = test_env("XBOX360_COPY_CENSUS") != nullptr;
+    if (census) {
+        static std::map<std::string, std::pair<u64, u64>> by_what;
+        // The distinct places copied (address and length) and their bytes: what a cache of them would
+        // copy once in the window.
+        static std::map<std::string, std::map<std::pair<u32, u32>, u32>> places;
+        static u64 total = 0;
+        auto &[n, b] = by_what[what];
+        ++n;
+        b += bytes;
+        ++places[what][{address, bytes}];
+        if ((total += bytes) >= (u64{1} << 30)) {
+            std::fprintf(stderr, "[xenos copy] the last GB:");
+            for (const auto &[w, v] : by_what) {
+                u64 distinct_bytes = 0;
+                for (const auto &[at, times] : places[w]) distinct_bytes += at.second;
+                std::fprintf(stderr, " %s %llu (%.0f MB; %zu places, %.0f MB);", w.c_str(), static_cast<unsigned long long>(v.first),
+                             v.second / 1048576.0, places[w].size(), distinct_bytes / 1048576.0);
+            }
+            std::fprintf(stderr, "\n");
+            // The places that copied the most bytes, of each kind.
+            for (const auto &[w, m] : places) {
+                std::vector<std::pair<u64, std::pair<u32, u32>>> top;
+                for (const auto &[at, times] : m) top.push_back({u64{times} * at.second, at});
+                std::sort(top.rbegin(), top.rend());
+                std::fprintf(stderr, "[xenos copy]   %s, the most:", w.c_str());
+                for (size_t i = 0; i < top.size() && i < 6; ++i)
+                    std::fprintf(stderr, " %08x+%x x%llu (%.0f MB);", top[i].second.first, top[i].second.second,
+                                 static_cast<unsigned long long>(top[i].first / top[i].second.second), top[i].first / 1048576.0);
+                std::fprintf(stderr, "\n");
+            }
+            by_what.clear();
+            places.clear();
+            total = 0;
+        }
+    }
     out.memory.push_back({address, std::vector<u8>(ram + address, ram + address + bytes)});
     return true;
 }
 
 bool vertex_format_known(u32 f) {
-    return f == VF_8_8_8_8 || f == VF_32_FLOAT || f == VF_32_32_FLOAT || f == VF_32_32_32_32_FLOAT || f == VF_32_32_32_FLOAT;
+    // Xenia's VertexFormat numbers (xenos.vert's xenos_vertex_fetch decodes each): 8:8:8:8, the
+    // packed 2:10:10:10, 10:11:11 and 11:11:10, 16:16 and 16:16:16:16 (integer and half float), the
+    // whole 32-bit integers, and the 32-bit floats.
+    switch (f) {
+        case VF_8_8_8_8: case 7: case 16: case 17: case 25: case 26: case 31: case 32: case 33: case 34: case 35:
+        case VF_32_FLOAT: case VF_32_32_FLOAT: case VF_32_32_32_32_FLOAT: case VF_32_32_32_FLOAT: return true;
+        default: return false;
+    }
 }
 
-// The vertex buffers a shader's fetches read.
-bool copy_vertices(const shader &s, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
-    for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::vertex_fetch) continue;
+// Whether every vertex fetch's index is the vertex's own: r0.x as the vertex shader starts
+// (xenos_shader_spirv.cpp), nothing written to it before the fetch, and no fetch in a loop (a later
+// iteration's may follow a write). Then a draw's fetches reach only its index range of each buffer.
+bool fetches_by_vertex_index(const UCODE::program &p, u64 met) {
+    bool intact = true;
+    u32 depth = 0;
+    for (const auto &st : p.steps) {
+        if (!UCODE::runs(st, met)) continue;
+        switch (st.what) {
+            case UCODE::step::kind::vertex_fetch:
+                if (!intact || depth || st.vfetch.src_reg != 0 || st.vfetch.src_component != 0) return false;
+                if (st.vfetch.dst_reg == 0 && st.vfetch.dst_swizzle[0] != UCODE::KEEP) intact = false;
+                break;
+            case UCODE::step::kind::texture_fetch:
+                if (st.tfetch.dst_reg == 0 && st.tfetch.dst_swizzle[0] != UCODE::KEEP) intact = false;
+                break;
+            case UCODE::step::kind::alu:
+                if (!st.op.exporting && ((st.op.vector_dest == 0 && (st.op.vector_mask & 1)) || (st.op.scalar_dest == 0 && (st.op.scalar_mask & 1))))
+                    intact = false;
+                break;
+            case UCODE::step::kind::loop_start: ++depth; break;
+            case UCODE::step::kind::loop_end: --depth; break;
+            case UCODE::step::kind::export_end:
+            case UCODE::step::kind::save_predicate: break;
+        }
+    }
+    return true;
+}
+
+// The vertex indices a draw reaches, VGT_INDX_OFFSET added (xenos.vert adds it to every index):
+// its indices' least and greatest, decoded as the renderer decodes them (24 bits, a reset index
+// left out where restart is on), or those it generates. False where it reaches none.
+// Its captured indices' least and greatest as stored (no offset added); least over greatest where it has none.
+void index_extent(const render_command &out, u32 &least_out, u32 &most_out);
+bool index_range(const render_command &out, u32 &lo, u32 &hi) {
+    const u32 count = out.initiator >> 16, base = out.reg(CTX::VGT_INDX_OFFSET);
+    if (!count) return false;
+    if (out.indices < 0 && !out.index_key) {
+        lo = base;
+        hi = base + count - 1;
+        return hi >= lo;
+    }
+    u32 least = out.index_least, most = out.index_most; // kept indices: their extent came with the key
+    if (out.indices >= 0) index_extent(out, least, most);
+    if (least > most) return false;
+    lo = least + base;
+    hi = most + base;
+    return hi >= lo;
+}
+
+void index_extent(const render_command &out, u32 &least_out, u32 &most_out) {
+    const u32 count = out.initiator >> 16;
+    const auto &bytes = out.memory[static_cast<size_t>(out.indices)].bytes;
+    const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
+    const u32 reset = out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff;
+    u32 least = ~0u, most = 0;
+    const u32 reset_as = restart ? reset : 0xffffffffu;
+    const u8 *p = bytes.data();
+    switch (out.index_endian & 3) {
+        case 1: index_bounds<1>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
+        case 2: index_bounds<2>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
+        case 3: index_bounds<3>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
+        default: index_bounds<0>(p, bytes.size(), out.index_32, count, reset_as, least, most); break;
+    }
+    least_out = least, most_out = most;
+}
+
+// A region's key in the index (`run`, cleared past its limit: texture_index's run or buffer_run):
+// its bytes hashed with `seed`, or its last hash kept where the RAM write log saw no store to it since. `seed` must tell regions at one address
+// apart (a texture's layout, a buffer's length). The log's session for this run of the ring is
+// opened by the first. `kept` and `hashed` count which; `what` names the region where
+// XBOX360_VERIFY_WRITE_LOG=1 (every kept key hashed anyway) finds a write the log missed.
+namespace {
+// One region's key (kept_region_key's), its session already open.
+u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
+                 u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
+    auto &log = jsm::g_ram_write_log;
+    const bool logged = log.in_session();
+    const u64 where = seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
+    const texture_index::seen_key *seen = run.find(where);
+    bool reuse = seen && (!logged || log.unwritten(ram + at, n, seen->stamp));
+    static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
+    // With the check, each region's bytes as hashed kept beside its key: a miss shows what changed.
+    static std::unordered_map<u64, std::vector<u8>> verify_bytes;
+    // A mismatch whose pages show a store or note now (the log no longer vouches for them) is a store that came
+    // after the log was asked, landing while the check hashed: as the GPU reading before it, not a miss.
+    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key &&
+        (std::atomic_thread_fence(std::memory_order_acquire), !log.unwritten(ram + at, n, seen->stamp))) {
+        static std::atomic<u64> raced{0};
+        const u64 k = raced.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((k & (k - 1)) == 0) std::fprintf(stderr, "[xenos draw] the write log's check raced a store (%llu so far): not a miss\n", static_cast<unsigned long long>(k));
+        reuse = false;
+    }
+    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key) {
+        ++idx.log_missed;
+        std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes); hashed at stamp %llu, the log now at %llu\n",
+                     what, at, n, static_cast<unsigned long long>(seen->stamp), static_cast<unsigned long long>(log.stamp()));
+        if (const auto old = verify_bytes.find(where); old != verify_bytes.end() && old->second.size() == n) {
+            // The bytes that changed: how many, their 128-byte lines, the first few words before and after.
+            u32 changed = 0, lines = 0, first = n, last = 0, shown = 0;
+            for (u32 i = 0; i < n; i += 128) {
+                bool line = false;
+                for (u32 j = i; j < std::min(n, i + 128); ++j)
+                    if (old->second[j] != ram[at + j]) {
+                        ++changed, line = true, first = std::min(first, j), last = j;
+                    }
+                lines += line;
+            }
+            std::fprintf(stderr, "[xenos draw]   %u bytes changed in %u 128-byte lines, +%x to +%x;", changed, lines, first, last);
+            for (u32 j = first & ~3u; j + 4 <= n && shown < 8; j += 4) {
+                u32 a, b;
+                std::memcpy(&a, old->second.data() + j, 4);
+                std::memcpy(&b, ram + at + j, 4);
+                if (a != b) {
+                    std::fprintf(stderr, " +%x %08x->%08x", j, __builtin_bswap32(a), __builtin_bswap32(b));
+                    ++shown;
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
+        // The layer's view of each of its pages.
+        for (u32 p = at & ~4095u; p < at + n; p += 4096) {
+            char audit[256];
+            PPC::host_mmu::write_log_audit(p, audit, sizeof audit);
+            const auto h = log.history(ram + p);
+            std::fprintf(stderr, "[xenos draw]   %s; mark %llu, noted %llu, folded %llu (session %u of %u), armed %llu, stored %llu\n", audit,
+                         static_cast<unsigned long long>(h.mark), static_cast<unsigned long long>(h.noted), static_cast<unsigned long long>(h.folded),
+                         h.fold_session, h.session, static_cast<unsigned long long>(h.armed), static_cast<unsigned long long>(h.stored));
+        }
+        reuse = false;
+    }
+    if (reuse) {
+        ++kept;
+        return seen->key;
+    }
+    // Watched before it is read: a store while it is hashed makes the next read hash again.
+    const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, at, n) : 0;
+    // XBOX360_HASH_CENSUS=1: the bytes hashed and the time, by what, and the regions hashed most,
+    // printed each 4 GB hashed.
+    static const bool hash_census = test_env("XBOX360_HASH_CENSUS") != nullptr;
+    u64 h0 = 0;
+    if (hash_census) asm volatile("mrs %0, cntvct_el0" : "=r"(h0));
+    const u64 k = XXH3_64bits_withSeed(ram + at, n, seed);
+    if (hash_census) {
+        u64 h1, hz;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(h1));
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        static std::map<std::string, std::array<u64, 3>> by_what; // hashes, bytes, ticks
+        static std::map<std::pair<u32, u32>, u64> places;
+        static u64 total = 0;
+        // Why hashed: never seen here (or the run cleared), or why the write log did not vouch for it.
+        static const char *const why_names[] = {" (trusted?)", " (no session)", " (cooling)", " (unwatched)", " (unarmed)", " (stored)", " (marked)"};
+        const int why = !seen ? -1 : log.untrusted_why(ram + at, n, seen->stamp);
+        auto &w = by_what[std::string(what) + (why < 0 ? " (new)" : why_names[why])];
+        // The pages a store was caught on, each counted once a hash.
+        static std::map<u32, u64> stored_pages;
+        if (why == 5)
+            for (u32 page = at & ~4095u; page < at + n; page += 4096)
+                if (log.untrusted_why(ram + page, 1, seen->stamp) == 5) ++stored_pages[page];
+        ++w[0], w[1] += n, w[2] += h1 - h0;
+        ++places[{at, n}];
+        if ((total += n) >= (u64{4} << 30)) {
+            std::fprintf(stderr, "[xenos hash] the last 4 GB hashed:");
+            for (const auto &[name, v] : by_what)
+                std::fprintf(stderr, " %s %llu (%.0f MB, %.0f ms);", name.c_str(), static_cast<unsigned long long>(v[0]), v[1] / 1048576.0,
+                             1000.0 * v[2] / hz);
+            std::vector<std::pair<u64, std::pair<u32, u32>>> top;
+            for (const auto &[place, times] : places) top.push_back({times * place.second, place});
+            std::sort(top.rbegin(), top.rend());
+            const auto ls = log.stats();
+            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled, %llu watched",
+                         static_cast<unsigned long long>(ls.sessions), static_cast<unsigned long long>(ls.folded),
+                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.watched_pages));
+            std::vector<std::pair<u64, u32>> sp;
+            for (const auto &[page, times] : stored_pages) sp.push_back({times, page});
+            std::sort(sp.rbegin(), sp.rend());
+            std::fprintf(stderr, "\n[xenos hash]   %zu pages stored on; the most:", sp.size());
+            for (size_t i = 0; i < sp.size() && i < 12; ++i)
+                std::fprintf(stderr, " %08x x%llu;", sp[i].second, static_cast<unsigned long long>(sp[i].first));
+            stored_pages.clear();
+            std::fprintf(stderr, "\n[xenos hash]   the most:");
+            for (size_t i = 0; i < top.size() && i < 8; ++i)
+                std::fprintf(stderr, " %08x+%x x%llu;", top[i].second.first, top[i].second.second,
+                             static_cast<unsigned long long>(top[i].first / top[i].second.second));
+            std::fprintf(stderr, "\n");
+            by_what.clear();
+            places.clear();
+            total = 0;
+        }
+    }
+    ++hashed;
+    run.put(where, {k, stamp});
+    if (verify) verify_bytes[where].assign(ram + at, ram + at + n);
+    return k;
+}
+} // namespace
+
+u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
+                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
+    struct timed {
+        texture_index &idx;
+        u64 from;
+        ~timed() {
+            u64 t;
+            asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+            idx.key_ticks += t - from;
+        }
+    } timing{idx, [] {
+        u64 t;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+        return t;
+    }()};
+    ++idx.key_calls;
+    idx.key_chunks += (n + 65535) / 65536;
+    note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
+    auto &log = jsm::g_ram_write_log;
+    if (log.active() && !idx.session_open) {
+        log.begin_session();
+        idx.session_open = true;
+    }
+    // A large region keyed by its 64 KB chunks, each kept or hashed on its own (the region's key the
+    // hash of theirs): a store to one page hashes that chunk again, not the region. Civilization
+    // Revolution's map textures (2-8 MB), a page of each written every run of the ring, had been
+    // hashed whole at each draw that read them: 30 GB a second, three quarters of the command
+    // processor's time, ~5 pictures a second.
+    constexpr u32 CHUNK = 64 * 1024;
+    if (n <= 2 * CHUNK) return kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed);
+    const u32 count = (n + CHUNK - 1) / CHUNK;
+    u64 chunk_keys[256];
+    std::vector<u64> more;
+    u64 *keys = chunk_keys;
+    if (count > 256) {
+        more.resize(count);
+        keys = more.data();
+    }
+    u64 chunks_kept = 0, chunks_hashed = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const u32 off = i * CHUNK;
+        keys[i] = kept_one_key(idx, run, ram, ram_size, at + off, std::min(CHUNK, n - off), seed ^ (u64{n} << 32) ^ 0x43484E4Bull,
+                               what, chunks_kept, chunks_hashed);
+    }
+    ++(chunks_hashed ? hashed : kept);
+    return XXH3_64bits_withSeed(keys, sizeof(u64) * count, seed);
+}
+
+// The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
+// the words the draw's index range reaches (from the least index's fetch to the greatest's, four
+// words past each fetch's offset), the rest left out (vertex_skip); else the whole buffer. A pixel
+// shader's fetches (`ps`, by indices it computes) take their buffers whole.
+// The counter's ticks now, for a capture's parts (render_command::capture_parts).
+inline u64 part_ticks() {
+    u64 t;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+struct part_timer {
+    u32 &into;
+    u64 from = part_ticks();
+    ~part_timer() { into += static_cast<u32>(part_ticks() - from); }
+};
+
+// A buffer's key seen before (then no longer counted as seen once: it is about to be held); a first sight is noted.
+bool seen_before(texture_index &idx, u64 key) {
+    if (idx.buffers_seen_once.size() > (size_t{1} << 20)) idx.buffers_seen_once.clear();
+    if (idx.buffers_seen_once.insert(key).second) return false;
+    idx.buffers_seen_once.erase(key);
+    return true;
+}
+
+// A buffer the renderer keeps from this draw on (its bytes ride with the draw's command); the least recently used dropped
+// past the limit. Its entry.
+texture_index::buffer_entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
+    idx.buffer_order.push_back(key);
+    auto &entry = idx.held_buffers[key] = {bytes, std::prev(idx.buffer_order.end())};
+    idx.held_buffer_bytes += bytes;
+    idx.buffers_added.push_back(key);
+    if (!idx.buffers_dropped.empty())
+        if (const auto again = std::find(idx.buffers_dropped.begin(), idx.buffers_dropped.end(), key); again != idx.buffers_dropped.end())
+            idx.buffers_dropped.erase(again);
+    while (idx.held_buffer_bytes > texture_index::BUFFER_LIMIT && idx.buffer_order.size() > 1 && idx.buffer_order.front() != key) {
+        const u64 oldest = idx.buffer_order.front();
+        idx.buffer_order.pop_front();
+        const auto it = idx.held_buffers.find(oldest);
+        idx.held_buffer_bytes -= it->second.bytes;
+        idx.held_buffers.erase(it);
+        idx.buffers_dropped.push_back(oldest);
+    }
+    return entry;
+}
+
+bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
+                   size_t why_size) {
+    u32 lo = 0, hi = 0;
+    if (s.by_index < 0 || s.by_index_met != met) s.by_index = fetches_by_vertex_index(s.program, met), s.by_index_met = met;
+    const bool ranged = s.by_index && index_range(out, lo, hi);
+    std::array<u64, 96> first, end;
+    first.fill(~0ull);
+    end.fill(0);
+    std::array<bool, 96> used{}, whole{};
+    for (const u16 n : s.vertex_steps) {
+        const auto &st = s.program.steps[n];
+        if (!UCODE::runs(st, met)) continue;
         const auto &f = st.vfetch;
         if (!vertex_format_known(f.format)) return fail(why, why_size, "a vertex fetch's format", f.format);
         if (f.exp_adjust) return fail(why, why_size, "a vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
-        if (out.vertices[f.slot] >= 0) continue;
-        const u32 d0 = out.fetch[2 * f.slot], d1 = out.fetch[2 * f.slot + 1];
+        used[f.slot] = true;
+        first[f.slot] = std::min(first[f.slot], u64{lo} * f.stride + f.offset);
+        end[f.slot] = std::max(end[f.slot], u64{hi} * f.stride + f.offset + 4);
+    }
+    if (ps)
+        for (const u16 n : ps->vertex_steps) {
+            const auto &st = ps->program.steps[n];
+            if (!UCODE::runs(st, ps_met)) continue;
+            const auto &f = st.vfetch;
+            if (!vertex_format_known(f.format)) return fail(why, why_size, "a pixel shader's vertex fetch's format", f.format);
+            if (f.exp_adjust) return fail(why, why_size, "a pixel shader's vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
+            used[f.slot] = whole[f.slot] = true;
+            report_unmodelled("xenos draw", "a vertex fetch in a pixel shader: its buffer whole, from the draw's vertex memory, by slot", f.slot);
+        }
+    // Where a stream is a pending memory export's, the renderer gathers the draw's streams before its turn (export_reads):
+    // every one's bytes here, none by the key of a kept buffer an earlier command may still bring.
+    bool reads_exports = false;
+    if (unsettled_unkept)
+        for (u32 slot = 0; slot < used.size() && !reads_exports; ++slot) {
+            if (!used[slot]) continue;
+            const u64 at = out.fetch[2 * slot] & ~3u, to = at + (out.fetch[2 * slot + 1] & 0x3fffffcu);
+            if (!pending_covers(at, to)) continue;
+            for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
+        }
+    for (u32 slot = 0; slot < used.size(); ++slot) {
+        if (!used[slot]) continue;
+        const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
         if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
-        const u32 address = d0 & ~3u, bytes = ((d1 >> 2) & 0xffffff) * 4;
-        if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[f.slot], "a vertex buffer", why, why_size))
+        const u64 words = (d1 >> 2) & 0xffffff;
+        const bool part = ranged && !whole[slot];
+        const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
+        const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
+        out.vertex_slots[slot / 32] |= 1u << slot % 32;
+        out.vertex_skip[slot] = static_cast<u32>(a);
+        if (overlaps_pending(address, bytes)) {
+            // A memory export's: where one copy of the renderer's holds all of it, read there.
+            if (out.what == render_command::kind::memory_export && gpu_memory_on() && in_one_copy(address, bytes)) {
+                out.vertex_bytes[slot] = bytes;
+                out.export_streams.emplace_back(slot, address);
+                continue;
+            }
+            if (note_export_reads(address, bytes, static_cast<i32>(slot), out)) {
+                out.vertex_bytes[slot] = bytes;
+                if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
+                continue;
+            }
+            out.needs_settle = true;
+            out.needs_settle_why = "a vertex buffer in a pending resolve";
+            out.needs_settle_begin = address, out.needs_settle_end = address + bytes;
+            return true;
+        }
+        out.vertex_bytes[slot] = bytes;
+        // Kept by the renderer (texture_index's held_buffers): copied only where it lacks them.
+        if (texture_index *idx = held_textures; idx && bytes && !reads_exports) {
+            if (u64{address} + bytes > ram_size) return fail(why, why_size, "a vertex buffer outside RAM", address);
+            const u64 length_seed = XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; // "VERTEXBU"
+            const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, address, bytes,
+                                            length_seed, "a vertex buffer", idx->buffers_kept, idx->buffers_hashed);
+            if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
+                out.vertex_keys[slot] = key;
+                idx->touch_buffer(have->second);
+                continue;
+            }
+            if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
+            // First seen: copied, not kept (most never come back).
+            if (!seen_before(*idx, key)) continue;
+            out.vertex_keys[slot] = key;
+            hold_buffer(*idx, key, bytes);
+            continue;
+        }
+        if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
             return false;
     }
     return true;
 }
 
-// The textures a shader's fetches read: 2D, 8:8:8:8, unsigned and normalised so far.
-bool copy_textures(const shader &s, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
-    for (const auto &st : s.program.steps) {
-        if (st.what != UCODE::step::kind::texture_fetch) continue;
+// The screen positions of a draw with no viewport transform (PA_CL_VTE_CNTL: not divided by W), where its vertex shader
+// hands on x and y as it fetched them. False where it does not, or where they cannot be read.
+bool screen_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys) {
+    const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL);
+    if ((vte & 0x3f) || !(vte & 0x100)) return false;
+    const u32 prim = out.initiator & 0x3f;
+    if (prim == 1 || !s.parsed || !fetches_by_vertex_index(s.program, met)) return false;
+    const auto &steps = s.program.steps;
+    size_t at = steps.size();
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const auto &st = steps[i];
+        if (st.what == UCODE::step::kind::loop_start) return false;
+        if (st.what != UCODE::step::kind::alu || !st.op.exporting || !UCODE::runs(st, met)) continue;
+        if (st.op.vector_dest == 63) return false; // a point size
+        if (st.op.vector_dest != 62) continue;
+        if (at != steps.size()) return false;
+        at = i;
+    }
+    if (at == steps.size()) return false;
+    const auto &a = steps[at].op;
+    const auto &p = a.src[0], &q = a.src[1];
+    if (a.vector_op != UCODE::V_MAX || (a.vector_mask & 3) != 3 || (a.scalar_mask & 3) || a.vector_clamp || !p.temporary || !q.temporary ||
+        p.index != q.index || p.negate || q.negate || p.absolute || q.absolute || p.relative || q.relative || p.swizzle[0] != 0 ||
+        p.swizzle[1] != 1 || q.swizzle[0] != 0 || q.swizzle[1] != 1)
+        return false;
+    // The fetch that last set its x and y, and nothing else setting them before the export.
+    const u32 reg = p.index;
+    const UCODE::vertex_fetch *f = nullptr;
+    for (size_t i = 0; i < at; ++i) {
+        const auto &st = steps[i];
+        if (!UCODE::runs(st, met)) continue;
+        if (st.what == UCODE::step::kind::vertex_fetch && st.vfetch.dst_reg == reg) {
+            const auto &v = st.vfetch;
+            if (v.dst_swizzle[0] == UCODE::KEEP && v.dst_swizzle[1] == UCODE::KEEP) continue;
+            if (v.dst_swizzle[0] != 0 || v.dst_swizzle[1] != 1 || st.predicated || st.saved) return false;
+            f = &v;
+        } else if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.dst_reg == reg) {
+            if (st.tfetch.dst_swizzle[0] != UCODE::KEEP || st.tfetch.dst_swizzle[1] != UCODE::KEEP) return false;
+        } else if (st.what == UCODE::step::kind::alu && !st.op.exporting) {
+            if ((st.op.vector_dest == reg && (st.op.vector_mask & 3)) || (st.op.scalar_dest == reg && (st.op.scalar_mask & 3))) return false;
+        }
+    }
+    if (!f || (f->format != VF_32_32_FLOAT && f->format != VF_32_32_32_FLOAT && f->format != VF_32_32_32_32_FLOAT)) return false;
+    const i32 m = out.vertices[f->slot];
+    u32 lo = 0, hi = 0;
+    if ((m < 0 && !out.vertex_keys[f->slot]) || !index_range(out, lo, hi) || hi - lo > 65536) return false;
+    // Rectangles (a list of three corners each) not generated in order: their fourth corner is not
+    // among the vertices.
+    if (prim == 8 && (out.indices >= 0 || out.index_key)) return false;
+    // Its copy's bytes, or a kept buffer's as RAM holds them now (the bytes its key was made from).
+    std::span<const u8> bytes;
+    if (m >= 0) bytes = out.memory[static_cast<size_t>(m)].bytes;
+    else {
+        const u32 at = (out.fetch[2 * f->slot] & ~3u) + 4 * out.vertex_skip[f->slot], n = out.vertex_bytes[f->slot];
+        if (u64{at} + n > ram_size) return false;
+        bytes = std::span<const u8>(ram + at, n);
+    }
+    const u32 endian = out.fetch[2 * f->slot + 1] & 3, skip = out.vertex_skip[f->slot];
+    xs.reserve(hi - lo + 1);
+    ys.reserve(hi - lo + 1);
+    for (u64 v = lo; v <= hi; ++v) {
+        const u64 w = v * f->stride + f->offset;
+        if (w < skip || 4 * (w - skip) + 8 > bytes.size()) return false;
+        u32 xw, yw;
+        std::memcpy(&xw, bytes.data() + 4 * (w - skip), 4);
+        std::memcpy(&yw, bytes.data() + 4 * (w - skip) + 4, 4);
+        const float x = std::bit_cast<float>(swap(xw, endian)), y = std::bit_cast<float>(swap(yw, endian));
+        if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f)) return false;
+        xs.push_back(x);
+        ys.push_back(y);
+    }
+    return true;
+}
+
+// Its vertices moved by the window offset, where PA_SU_SC_MODE_CNTL says so.
+void window_offset(const render_command &out, i32 &ox, i32 &oy) {
+    ox = oy = 0;
+    if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1) {
+        const u32 off = out.reg(CTX::PA_SC_WINDOW_OFFSET);
+        ox = static_cast<i32>(off << 17) >> 17;
+        oy = static_cast<i32>(off << 1) >> 17;
+    }
+}
+
+// A draw with no viewport transform (PA_CL_VTE_CNTL: screen-space positions, not divided by W)
+// under Direct3D's unbounded window scissor (8192): the pixels its vertices reach, where the vertex
+// shader passes a fetched 32-bit float position straight to its export (a max of one register with
+// itself: Direct3D's screen-space quads). Its target, pass and EDRAM claim are bounded by it; the
+// scissor alone had made BioShock Infinite's 128x128 targets 8192 rows tall, over every EDRAM tile.
+// (Xenia estimates the same extent by running the vertex shader on the CPU.) False where it cannot
+// say: the scissor bounds the draw then.
+bool screen_extent(const render_command &out, const std::vector<float> &xs, const std::vector<float> &ys, u32 &x1, u32 &y1) {
+    if (((out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff) < 8192) return false;
+    const u32 prim = out.initiator & 0x3f;
+    float mx = 0.0f, my = 0.0f;
+    for (size_t i = 0; i < xs.size(); ++i) mx = std::max(mx, xs[i]), my = std::max(my, ys[i]);
+    // A rectangle's fourth corner: its diagonal's ends less the third corner (the diagonal the
+    // longest of the three sides between them).
+    if (prim == 8)
+        for (size_t i = 0; i + 2 < xs.size(); i += 3) {
+            const auto d = [&](size_t a, size_t b) { return (xs[i + a] - xs[i + b]) * (xs[i + a] - xs[i + b]) + (ys[i + a] - ys[i + b]) * (ys[i + a] - ys[i + b]); };
+            const float d01 = d(0, 1), d12 = d(1, 2), d02 = d(0, 2);
+            const size_t c = d12 >= d01 && d12 >= d02 ? 0 : d02 >= d01 ? 1 : 2; // the corner off the diagonal
+            const size_t a = c == 0 ? 1 : 0, b = c == 2 ? 1 : 2;
+            mx = std::max(mx, xs[i + a] + xs[i + b] - xs[i + c]), my = std::max(my, ys[i + a] + ys[i + b] - ys[i + c]);
+        }
+    i32 ox, oy;
+    window_offset(out, ox, oy);
+    // One past the last pixel a sample at most mx reaches: a pixel's samples lie within 0.375 of its
+    // centre, whichever half-pixel convention, so none of pixel ceil(mx + 0.375) is covered. Tight,
+    // not a pixel over: a 4x-MSAA surface's EDRAM rows are 8 pixels, so a rectangle to 359.5 taken
+    // as reaching 361 claimed a tile row past the surface (Dishonored's 640x360 4x depth clear over
+    // its 8:8:8:8 colour target's first row of tiles, whose bits then came back as a red bar).
+    x1 = static_cast<u32>(std::clamp(static_cast<i32>(std::ceil(mx + 0.375f)) + ox, 1, 16384));
+    y1 = static_cast<u32>(std::clamp(static_cast<i32>(std::ceil(my + 0.375f)) + oy, 1, 16384));
+    return true;
+}
+
+// The pixels a draw of one upright rectangle covers whole (render_command::cover_x0): a rectangle list's three corners, two
+// of its sides along the axes. A pixel's samples lie within 0.375 of its centre (a single-sampled one's at it; the wider
+// bound for all), its centre at its number or half past it by PA_SU_VTX_CNTL bit 0.
+void rectangle_cover(const std::vector<float> &xs, const std::vector<float> &ys, render_command &out) {
+    if ((out.initiator & 0x3f) != 8 || xs.size() != 3) return;
+    const auto upright = [&](size_t corner, size_t a, size_t b) {
+        return (xs[corner] == xs[a] && ys[corner] == ys[b]) || (xs[corner] == xs[b] && ys[corner] == ys[a]);
+    };
+    if (!upright(0, 1, 2) && !upright(1, 0, 2) && !upright(2, 0, 1)) return;
+    const auto [x0, x1] = std::minmax_element(xs.begin(), xs.end());
+    const auto [y0, y1] = std::minmax_element(ys.begin(), ys.end());
+    const float centre = out.reg(CTX::PA_SU_VTX_CNTL) & 1 ? 0.5f : 0.0f;
+    const u32 msaa = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
+    const float reach = msaa ? 0.375f : 0.0f;
+    i32 ox, oy;
+    window_offset(out, ox, oy);
+    out.cover_x0 = static_cast<i32>(std::ceil(*x0 - centre + reach)) + ox, out.cover_y0 = static_cast<i32>(std::ceil(*y0 - centre + reach)) + oy;
+    // (A sample on the right or bottom edge is not the rectangle's.)
+    out.cover_x1 = static_cast<i32>(std::ceil(*x1 - centre - reach)) + ox, out.cover_y1 = static_cast<i32>(std::ceil(*y1 - centre - reach)) + oy;
+    if (out.cover_x1 <= out.cover_x0 || out.cover_y1 <= out.cover_y0) out.cover_x0 = out.cover_y0 = out.cover_x1 = out.cover_y1 = 0;
+}
+
+long extent_draw = 0;
+// XBOX360_TARGET_DUMP's draws counted from here (dump_draws_from: a dump's first draw, as its replay counts them).
+long target_dump_base = 0;
+// A constant a texture fetch that runs reads, a texture's in all but its type (UCODE::fetched_as_texture's type 0), typed
+// as one in the command: capture, its debugging aids and the renderer take it as the texture it is.
+void type_texture_constants(u32 *fetch, const std::shared_ptr<const shader> &s, const u32 *file) {
+    if (!s || !s->parsed) return;
+    const u64 met = UCODE::guards_met(s->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+    for (const auto &st : s->program.steps) {
+        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met)) continue;
+        u32 *const c = fetch + 6 * st.tfetch.slot;
+        if ((c[0] & 3) != 0 || !UCODE::fetched_as_texture(c)) continue;
+        c[0] |= 2;
+        report_unmodelled("xenos draw", "a texture fetch's constant of type 0, a texture's in all else: taken as a texture (Mass "
+                                        "Effect 3's films, in colour on the console; the chip's own rule has no source)", 0);
+    }
+}
+
+// The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
+bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+    for (const u16 n : s.texture_steps) {
+        const auto &st = s.program.steps[n];
+        if (!UCODE::runs(st, met) || st.tfetch.query >= 3) continue;
         const u32 slot = st.tfetch.slot;
-        if (out.textures[slot] >= 0) continue;
-        const u32 *c = &out.fetch[6 * slot];
-        if ((c[0] & 3) != 2) return fail(why, why_size, "a texture fetch constant not of the texture type", c[0]);
-        if ((c[0] >> 2) & 0xff) return fail(why, why_size, "a texture's signed components", c[0]);
+        out.texture_slots |= 1u << slot;
+        if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot]) continue;
+        u32 *const c = &out.fetch[6 * slot];
+        if ((c[0] & 3) != 2) {
+            // A fetch from a slot whose constant is not a texture's (BioShock Infinite's first draws
+            // after its logos: a vertex buffer's constant in the slot): the blank texture bound,
+            // zeros, as what the chip fetches from such a constant has no source. The first one's
+            // shader printed, to tell a fetch the program never reaches from one it does.
+            static bool told = false;
+            if (!told) {
+                told = true;
+                std::fprintf(stderr, "[xenos draw] a texture fetch from slot %u, whose constant is not a texture's (%08x %08x): the %s shader (%zu words):",
+                             slot, c[0], c[1], s.pixel ? "pixel" : "vertex", s.words.size());
+                for (size_t i = 0; i < s.words.size(); ++i) std::fprintf(stderr, "%s%08x", i % 12 ? " " : "\n[xenos draw]   ", s.words[i]);
+                std::fprintf(stderr, "\n");
+            }
+            report_unmodelled("xenos draw", "a texture fetch from a fetch constant not of the texture type: the blank texture (zeros; what the chip fetches has no source)", c[0] & 3);
+            continue;
+        }
+        if ((c[0] >> 2) & 0xff) {
+            if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
+                report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
+                                            "filtering (gamma by Xenos's piecewise-linear curve; signed DXN's endpoints interpolated as unsigned)", (c[0] >> 2) & 0xff);
+        }
         const u32 format = c[1] & 0x3f;
-        if (format != TF_8_8_8_8 && format != TF_8) return fail(why, why_size, "a texture's format", format);
-        if (c[3] & 1) return fail(why, why_size, "a texture's integer number format", c[3]);
-        if ((c[3] >> 13) & 0x3f) return fail(why, why_size, "a texture's exponent adjust", c[3]);
-        if (((c[5] >> 9) & 3) != 1) return fail(why, why_size, "a texture of a dimension other than 2D", c[5]);
-        if ((c[1] >> 10) & 1) return fail(why, why_size, "a stacked texture", c[1]);
-        if (((c[0] >> 10) & 7) > 2 || ((c[0] >> 13) & 7) > 2)
-            return fail(why, why_size, "a texture's clamp modes other than repeat, mirrored repeat and clamp to edge", c[0]);
+        if (format != TF_8_8_8_8 && format != TF_8 && format != TF_8_8 && !texture_as16(format) && !texture_packed16(format) && !texture_float_texels(format) && !texture_float_vector(format) &&
+            !texture_normalised(format) && !texture_compressed(format))
+            return fail(why, why_size, "a texture's format", format);
+        if (texture_depth(format))
+            report_unmodelled("xenos draw", "a depth texture (24:8): its depth as one red float, the stencil not read", format);
+        if (texture_half_expand(format))
+            report_unmodelled("xenos draw", "a 16-bit _EXPAND texture: its texels as halves, as 16:16 or 16:16:16:16 float (Xenia's host formats; "
+                                            "what the expansion changes in filtering has no source)", format);
+        // A normalised format's integer number format (Far Cry 3's): its stored values unscaled, by sign.
+        if ((c[3] & 1) && texture_normalised(format))
+            report_unmodelled("xenos draw", "a 16-bit or packed texture's integer number format: its stored values as floats, filtered as those", c[3]);
+        if (texture_normalised(format) && ((c[0] >> 2) & 0xff) && (((c[0] >> 2) & 0xaa) & (((c[0] >> 2) & 0x55) << 1)))
+            report_unmodelled("xenos draw", "a 16-bit or 2:10:10:10 texture's gamma components: read as unsigned", c[0]);
+        if ((c[3] & 1) && !texture_float_texels(format) && !texture_float_vector(format))
+            report_unmodelled("xenos draw", "a texture's integer number format: its 8-bit components' stored values (xenos_texel_signs)");
+        // The exponent adjust (dword 3 bits 13-18, signed): what is fetched times 2^n, by the shader
+        // (xenos_texel_signs) where the renderer's decode has not applied it. A float format's too
+        // (inferred: whether the chip scales floats has no source).
+        if (((c[3] >> 13) & 0x3f) && (texture_float_texels(format) || texture_float_vector(format)))
+            report_unmodelled("xenos draw", "a float texture's exponent adjust: its values times 2^n as the others' (inferred)", c[3]);
+        // The fetch constant's own swizzle (dword 3 bits 1-12, three bits a component: 0-3 X-W, 4 zero,
+        // 5 one; Xenia's TextureSwizzle) maps Direct3D's formats (A8, L8, the ARGB orders) onto the
+        // texels: applied by the renderer's views (xenos_renderer::swizzled_view).
+        // 2D, or a cube map (its six faces one after another: face_stride).
+        // A 1D texture (its width dword 2 bits 0-23; Fable II's): rewritten in the captured constant as
+        // a 2D one a row tall, the renderer's alike (the shader's 1D fetches sample its row's middle).
+        if (((c[5] >> 9) & 3) == 0) {
+            const u32 width = (c[2] & 0xffffff) + 1;
+            if (width > 8192) return fail(why, why_size, "a 1D texture wider than 8,192 texels", c[2]);
+            c[2] = (c[2] & ~0x3ffffffu) | (width - 1);
+            c[5] = (c[5] & ~(3u << 9)) | (1u << 9);
+        }
+        const u32 dimension = (c[5] >> 9) & 3;
+        // A stacked texture (a 2D array, dword 1 bit 10): its layers 2D surfaces one after another from
+        // 4 KB boundaries, as a cube's faces; fetched as a 3D texture (tfetch3D), its W the layer,
+        // normalised as a 3D texture's, filtered between layers by the volume filters (Xenia's
+        // notes). BioShock Infinite's colour grading: 16 layers of 16x16, each resolved from a 16x16
+        // block of one 512x16 target.
+        const bool stacked = dimension == 1 && ((c[1] >> 10) & 1);
+        if (stacked && st.tfetch.dimension != 2) return fail(why, why_size, "a stacked texture fetched other than as 3D", c[1]);
+        if ((dimension == 2 || stacked) && (c[4] & 1) != ((c[4] >> 1) & 1))
+            report_unmodelled("xenos draw", "a 3D or stacked texture's volume filters, magnifying and minifying, differing: "
+                                            "between layers by the minifying one", c[4]);
+        // Clamp modes (Xenia's ClampMode): 0-2 and 6 (clamp to border, its colour dword 5 bits 0-1) the
+        // host's own; 3 and 5 (mirror clamp to edge, to half way) as mirrored repeat, 4 (clamp to half
+        // way) as clamp to edge, 7 (mirror clamp to border) as clamp to border (reported).
+        for (u32 clamp : {(c[0] >> 10) & 7, (c[0] >> 13) & 7})
+            if (clamp == 3 || clamp == 4 || clamp == 5 || clamp == 7)
+                report_unmodelled("xenos draw", "a texture's clamp mode the host lacks (mirror clamp, half way): the nearest host mode", clamp);
         if (((c[3] >> 19) & 3) > 1 || ((c[3] >> 21) & 3) > 1) return fail(why, why_size, "a texture's filters other than point and linear", c[3]);
         const u32 address = c[1] & ~0xfffu, pitch = ((c[0] >> 22) & 0x1ff) * 32;
-        const u32 width = (c[2] & 0x1fff) + 1, height = ((c[2] >> 13) & 0x1fff) + 1;
+        // A 3D texture's size: 11, 11 and 10 bits (width, height, depth); 2D and cube: 13 and 13.
+        const u32 width = dimension == 2 ? (c[2] & 0x7ff) + 1 : (c[2] & 0x1fff) + 1;
+        const u32 height = dimension == 2 ? ((c[2] >> 11) & 0x7ff) + 1 : ((c[2] >> 13) & 0x1fff) + 1;
+        const u32 depth = dimension == 2 ? ((c[2] >> 22) & 0x3ff) + 1 : stacked ? ((c[2] >> 26) & 0x3f) + 1 : 1;
         if (!pitch || width > pitch) return fail(why, why_size, "a texture wider than its pitch", c[0]);
         const bool tiled = c[0] >> 31;
-        const u32 log2 = format == TF_8 ? 0 : 2;
-        const u32 bytes = tiled ? tiled_bytes_2d(pitch, height, log2) : (pitch * height) << log2;
+        // A small texture with a packed tail (its smaller side 16 texels or less): its base at its place
+        // in the tail (xenos_texture.h packed_place), the rows above it copied too.
+        u32 base_x = 0, base_y = 0;
+        if ((dimension == 1 || dimension == 3) && ((c[5] >> 11) & 1) && packed_place(width, height, 0, texture_compressed(format) ? 4 : 1, base_x, base_y)) {
+            report_unmodelled("xenos draw", "a texture with packed mips small enough to sit in its tail: its base at its place there, "
+                                            "its other levels not read (the base's own surface)");
+        }
+        const u32 face = surface_bytes(format, pitch, height + base_y, tiled);
+        // A 3D texture: copied as its slices rounded up to four, each a 2D surface (the XDK's 3D tiling
+        // groups slices by four), so the copy spans it whatever its true layout; the renderer reads
+        // each slice as a 2D surface, which the 3D tiling is not.
+        // A tiled 3D texture of 32-bit texels and slices up to 32x32: the renderer reads it by the 3D layout
+        // (xenos_tiling.h tiled_offset_3d_32); its copy, slices rounded up to four at 4 KB each, spans it.
+        if (dimension == 2 && !(tiled && texel_bytes_log2(format) == 2 && !texture_compressed(format) && pitch == 32 && width <= 32 && height <= 32))
+            report_unmodelled("xenos draw", "a 3D texture of another shape than 32-bit texels in 32x32 slices (tiled): each slice read as a "
+                                            "2D surface, one after another from 4 KB boundaries (its 3D tiling not known)", depth);
+        const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : depth;
+        // A cube's faces and a stacked texture's layers a slice stride apart (rows rounded to 32
+        // blocks); a 3D texture's slices from 4 KB boundaries (below).
+        const u32 slice_gap = dimension == 2 ? face_stride(face) : slice_stride(format, pitch, height, tiled);
+        const u32 bytes = (slices - 1) * slice_gap + face;
+        // XBOX360_RESOLVE_CENSUS: each texture its frames' draws read, and how (link: the resolve's
+        // picture; pending: decoded from its GPU copy; overlay: RAM's bytes with the copy's over them;
+        // settle: waited for; ram: no pending resolve overlaps it).
+        const auto census = [&](const char *path) {
+            if (!texture_census_now.load(std::memory_order_relaxed)) return;
+            if (census_at == ~0u) {
+                if (!census_dests.contains(address)) return;
+                char token[64];
+                std::snprintf(token, sizeof token, "%x:%c", address >> 12, path[0]);
+                census_tokens.emplace_back(token);
+                return;
+            }
+            if (census_at) {
+                if (address != census_at) return;
+                char token[64];
+                std::snprintf(token, sizeof token, "%c%s%ux%u", path[0], width == 640 && height == 360 ? "" : "@", width, height);
+                census_tokens.emplace_back(width == 640 && height == 360 ? std::string(1, path[0]) : std::string(token));
+                return;
+            }
+            u32 serials = 0;
+            u64 newest = 0;
+            for (const auto &p : unsettled)
+                if (u64{address} < p.end && u64{address} + bytes > p.begin) ++serials, newest = std::max(newest, p.serial);
+            std::fprintf(stderr, "[xenos texture census] slot %u at %08x format %u %ux%u pitch %u%s endian %u bytes %08x: %s (%u pending over it, newest %llu)\n",
+                         slot, address, format, width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3, bytes, path, serials,
+                         static_cast<unsigned long long>(newest));
+        };
+        if (!overlaps_pending(address, bytes)) census("ram");
+        if (overlaps_pending(address, bytes) && partly_taken(address, bytes)) {
+            // Some of its pages are RAM's, the rest the copy's: all in RAM first.
+            census("partly taken");
+            out.needs_settle = true;
+            out.needs_settle_begin = address, out.needs_settle_end = static_cast<u32>(std::min<u64>(u64{address} + bytes, 0xffffffffu));
+            out.needs_settle_why = "a texture some of whose pages the CPU took back";
+            return true;
+        }
+        if (overlaps_pending(address, bytes)) {
+            // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
+            // size and byte order, from its origin): the renderer's picture of it. Else the bytes,
+            // once the resolves are in RAM.
+            const pending_surface *link = nullptr;
+            const auto &pending = slims(); // (the same order and indices as unsettled's)
+            // What the list answers about this texture's range (pending_list::about: kept between draws). By value: a
+            // later ask may take its place.
+            const pending_list::answer here = unsettled_list->about(address, bytes);
+            const auto links = [&](const pending_surface &p) {
+                return p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                       !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian;
+            };
+            if (!here.more) {
+                for (u32 k = 0; k < here.starts_n; ++k)
+                    if (links(unsettled[here.starts[k]])) link = &unsettled[here.starts[k]];
+            } else {
+                for (size_t i = 0; i < pending.size(); ++i)
+                    if (pending[i].begin == address && links(unsettled[i])) link = &unsettled[i];
+            }
+            // Composed (XBOX360_COMPOSED_LINKS=0: none): the newest resolve into this address holds a picture of the whole
+            // surface, and the rectangles it stands for cover the texture's texels from the origin (the same pitch, tiled,
+            // 2D); its bytes in the same order of 32, or an 8:8:8:8 texture's in the other (8in32 against none).
+            bool reversed = false;
+            static const bool composed_links = [] {
+                const char *v = test_env("XBOX360_COMPOSED_LINKS");
+                return !v || v[0] != '0';
+            }();
+            if (!link && composed_links && dimension == 1 && !stacked && tiled) {
+                const pending_surface *q = nullptr;
+                if (!here.more) {
+                    if (here.starts_n) q = &unsettled[here.starts[here.starts_n - 1]];
+                } else {
+                    for (size_t i = pending.size(); i-- > 0 && !q;)
+                        if (pending[i].begin == address) q = &unsettled[i];
+                }
+                const u32 texture_endian = (c[1] >> 6) & 3;
+                // XBOX360_REVERSED_LINKS=1: also an 8:8:8:8 texture reading the bytes in the other order of 32 (its view's
+                // components reversed). Off: no game seen needing it, the reversal not checked against a decode.
+                static const bool reversed_links = test_env("XBOX360_REVERSED_LINKS") && test_env("XBOX360_REVERSED_LINKS")[0] == '1';
+                const bool order = q && (texture_endian == q->endian ||
+                                         (reversed_links && !q->is_float && ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
+                if (q && q->picture && q->rects_n && order && format == (q->is_float ? TF_32_FLOAT : TF_8_8_8_8) && pitch == q->pitch &&
+                    width <= q->pitch && height <= q->height) {
+                    // The rectangles' union over [0, width) x [0, height): each cell between their edges covered.
+                    std::array<u32, 18> xs{}, ys{};
+                    u32 nx = 0, ny = 0;
+                    xs[nx++] = 0, xs[nx++] = width, ys[ny++] = 0, ys[ny++] = height;
+                    for (u32 i = 0; i < q->rects_n; ++i) {
+                        const auto &r = q->rects[i];
+                        xs[nx++] = std::min<u32>(r[0], width), xs[nx++] = std::min<u32>(r[0] + r[2], width);
+                        ys[ny++] = std::min<u32>(r[1], height), ys[ny++] = std::min<u32>(r[1] + r[3], height);
+                    }
+                    std::sort(xs.begin(), xs.begin() + nx);
+                    std::sort(ys.begin(), ys.begin() + ny);
+                    bool covered = true;
+                    for (u32 i = 0; i + 1 < nx && covered; ++i) {
+                        if (xs[i] == xs[i + 1]) continue;
+                        for (u32 j = 0; j + 1 < ny && covered; ++j) {
+                            if (ys[j] == ys[j + 1]) continue;
+                            const u32 cx = xs[i], cy = ys[j];
+                            bool in = false;
+                            for (u32 k = 0; k < q->rects_n && !in; ++k) {
+                                const auto &r = q->rects[k];
+                                in = cx >= r[0] && cx < u32{r[0]} + r[2] && cy >= r[1] && cy < u32{r[1]} + r[3];
+                            }
+                            covered = in;
+                        }
+                    }
+                    if (covered) {
+                        link = q;
+                        reversed = texture_endian != q->endian;
+                    }
+                }
+                // XBOX360_LINK_WHY=address: each texture there not linked, with the newest resolve into it (its first 200).
+                static const u32 why_at = test_env("XBOX360_LINK_WHY") ? static_cast<u32>(std::strtoul(test_env("XBOX360_LINK_WHY"), nullptr, 16)) : 0;
+                static u32 why_lines = 0;
+                if (!link && why_at == address && why_lines < 200) {
+                    ++why_lines;
+                    std::fprintf(stderr, "[xenos link why] %08x format %u %ux%u pitch %u endian %u: ", address, format, width, height, pitch, texture_endian);
+                    if (!q) std::fprintf(stderr, "no pending resolve begins there\n");
+                    else {
+                        std::fprintf(stderr, "newest picture %d float %d pitch %u height %u endian %u swap %d rects %u:", int(q->picture), int(q->is_float), q->pitch,
+                                     q->height, q->endian, int(q->swap), q->rects_n);
+                        for (u32 i = 0; i < q->rects_n; ++i) std::fprintf(stderr, " (%u,%u %ux%u)", q->rects[i][0], q->rects[i][1], q->rects[i][2], q->rects[i][3]);
+                        u32 others = 0;
+                        for (const auto &p : unsettled)
+                            if (u64{address} < p.end && u64{address} + bytes > p.begin) ++others;
+                        std::fprintf(stderr, "; %u pending over it\n", others);
+                    }
+                }
+            }
+            // XBOX360_LINK_CENSUS=1: each kind of texture read from a pending resolve that its
+            // picture does not stand for (decoded from the GPU copy, or settled), at its 1st, 100th
+            // and 10,000th time: its layout and the resolve's it overlaps.
+            static const bool link_census = test_env("XBOX360_LINK_CENSUS") != nullptr;
+            if (link_census && !link) {
+                static std::map<std::string, u64> seen;
+                const pending_surface *near = nullptr;
+                for (const auto &p : unsettled)
+                    if (u64{address} < p.end && u64{address} + bytes > p.begin) near = &p;
+                char key[320];
+                std::snprintf(key, sizeof key,
+                              "format %u dim %u%s %ux%u pitch %u%s endian %u offset %d; resolve %ux%u at (%u,%u) pitch %u endian %u picture %d float %d",
+                              format, dimension, stacked ? " stacked" : "", width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3,
+                              near ? static_cast<i32>(address - near->begin) : 0, near ? near->rect_w : 0, near ? near->rect_h : 0,
+                              near ? near->rect_x : 0, near ? near->rect_y : 0, near ? near->pitch : 0, near ? near->endian : 0,
+                              near ? int(near->picture) : -1, near ? int(near->is_float) : -1);
+                const u64 n = ++seen[key];
+                if (n == 1 || n == 100 || n == 10000) std::fprintf(stderr, "[xenos link] %llu: %s\n", static_cast<unsigned long long>(n), key);
+            }
+            // XBOX360_NO_PENDING_AT=address[,address...] (a debugging aid): a texture there never decoded from a GPU
+            // copy (settled and read from RAM instead), to tell that path's decode from the rest.
+            static const std::vector<u32> no_pending_at = [] {
+                std::vector<u32> v;
+                for (const char *e = test_env("XBOX360_NO_PENDING_AT"); e && *e;) {
+                    char *end{};
+                    v.push_back(static_cast<u32>(std::strtoul(e, &end, 16)));
+                    e = *end == ',' ? end + 1 : end;
+                    if (end == e && *e != ',') break;
+                }
+                return v;
+            }();
+            if (!link && gpu_memory_on() && std::find(no_pending_at.begin(), no_pending_at.end(), address) == no_pending_at.end()) {
+                // Every pending resolve it overlaps kept in one of the renderer's GPU copies (one
+                // region), its bytes within the range that region's pending resolves span: decoded
+                // there from what the resolves wrote.
+                const u32 region = here.region;
+                const bool one = here.one;
+                const u64 lo = here.lo, hi = here.hi;
+                if (one && region && texture_gpu_kind(format) >= 0) {
+                    out.texture_pending[slot] = address + 1;
+                    if (lo <= address && u64{address} + bytes <= hi) {
+                        census("pending");
+                        continue;
+                    }
+                    census("overlay");
+                    // Running past that range (rows past the resolves' extent, or earlier resolves'
+                    // strips retired since): the rest is in RAM. Its bytes as they are, the range's
+                    // laid over them from the copy.
+                    out.texture_overlay_begin[slot] = static_cast<u32>(std::max<u64>(lo, address));
+                    out.texture_overlay_end[slot] = static_cast<u32>(std::min<u64>(hi, u64{address} + bytes));
+                    // Keyed as a texture is (XBOX360_OVERLAY_KEYS=0: not, copied for each draw as before
+                    // 2026-12-14): by its bytes in RAM (the write log's key), the pending resolves over it
+                    // (each a serial: what the copy's range holds) and the range. The renderer keeps its
+                    // decode under the key (texture_cache): a draw naming a key the index holds binds that,
+                    // copied and decoded only when one of those changes. Far Cry 3 renders one 64x64 cell of a
+                    // 1024x1024 atlas a frame; each of ~50 draws a frame reading the atlas had copied its 4 MB,
+                    // the renderer uploading and decoding it again (2.6 GB a second).
+                    static const bool overlay_keys = [] {
+                        const char *v = test_env("XBOX360_OVERLAY_KEYS");
+                        return !v || v[0] != '0';
+                    }();
+                    if (texture_index *idx = held_textures; idx && overlay_keys) {
+                        const u32 faces = slices, stride = faces > 1 ? slice_gap : 0;
+                        const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
+                                                     u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
+                        const u64 seed = XXH3_64bits(layout_words, sizeof layout_words) ^ 0x6f7665726c6179ull;
+                        u64 key = kept_region_key(*idx, idx->run, ram, ram_size, address, bytes, seed, "an overlaid texture", idx->log_kept,
+                                                  idx->hashed);
+                        for (const auto &p : pending)
+                            if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+                                const u64 w[3] = {key, p.serial, u64{p.begin} << 32 | p.end};
+                                key = XXH3_64bits(w, sizeof w);
+                            }
+                        {
+                            const u64 w[2] = {key, u64{out.texture_overlay_begin[slot]} << 32 | out.texture_overlay_end[slot]};
+                            key = XXH3_64bits(w, sizeof w) | 1;
+                        }
+                        out.texture_keys[slot] = key;
+                        if (const auto have = idx->held.find(key); have != idx->held.end()) {
+                            // Held: bound by its key alone.
+                            have->second.used = ++idx->use;
+                            out.texture_pending[slot] = 0;
+                            out.texture_overlay_begin[slot] = out.texture_overlay_end[slot] = 0;
+                            continue;
+                        }
+                        if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
+                        const u64 decoded = u64{width} * height * faces * 4;
+                        idx->held[key] = {decoded, ++idx->use};
+                        idx->held_bytes += decoded;
+                        idx->added.push_back(key);
+                        if (const auto again = std::find(idx->dropped.begin(), idx->dropped.end(), key); again != idx->dropped.end())
+                            idx->dropped.erase(again);
+                        while (idx->held_bytes > texture_index::LIMIT && idx->held.size() > 1) {
+                            auto oldest = idx->held.begin();
+                            for (auto it = idx->held.begin(); it != idx->held.end(); ++it)
+                                if (it->second.used < oldest->second.used) oldest = it;
+                            if (oldest->first == key) break;
+                            idx->held_bytes -= oldest->second.bytes;
+                            idx->dropped.push_back(oldest->first);
+                            idx->held.erase(oldest);
+                        }
+                        continue;
+                    }
+                    if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
+                    continue;
+                }
+            }
+            if (!link) {
+                census("settle");
+                out.needs_settle = true;
+                out.needs_settle_begin = address, out.needs_settle_end = static_cast<u32>(std::min<u64>(u64{address} + bytes, 0xffffffffu));
+                static char detail[256];
+                const pending_surface *near = nullptr;
+                for (const auto &p : unsettled)
+                    if (u64{address} < p.end && u64{address} + bytes > p.begin) near = &p;
+                std::snprintf(detail, sizeof detail,
+                              "a texture in a pending resolve, not its whole surface (texture %08x format %u dim %u %ux%u pitch %u%s "
+                              "endian %u; resolve %08x %ux%u at (%u,%u) pitch %u endian %u picture %d)",
+                              address, format, dimension, width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3,
+                              near ? near->begin : 0, near ? near->rect_w : 0, near ? near->rect_h : 0, near ? near->rect_x : 0,
+                              near ? near->rect_y : 0, near ? near->pitch : 0, near ? near->endian : 0, near ? int(near->picture) : -1);
+                out.needs_settle_why = detail;
+                return true;
+            }
+            census(reversed ? "link reversed" : "link");
+            out.texture_links[slot] = address + 1;
+            out.texture_link_view[slot] = (width & 0x3fff) | (height & 0x3fff) << 14 | (reversed ? 1u << 31 : 0u);
+            continue;
+        }
+        // Its mip levels (a 2D, cube or stacked texture's, those stored on their own and a packed tail's;
+        // not a 3D texture's): their bytes from the mip address, copied beside the base's,
+        // the renderer's image given those levels. None where they lie in a pending resolve, or
+        // with XBOX360_MIPS=0 (the base alone, as before 2026-12-09).
+        static const bool mips_off = [] {
+            const char *v = test_env("XBOX360_MIPS");
+            return v && v[0] == '0';
+        }();
+        const u32 mip_address = c[5] & ~0xfffu;
+        u32 mip_count = 0, mip_bytes = 0;
+        if (!mips_off && (dimension == 1 || dimension == 3) && mip_address && ((c[4] >> 6) & 0xf)) {
+            mip_level levels[MAX_MIP_LEVELS];
+            const u32 layers = dimension == 3 ? 6 : depth;
+            mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels, layers);
+            if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes * layers;
+            if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0;
+        }
+        // XBOX360_TEXTURE_LOG=1 (a debugging aid): each texture a draw binds, the first time its
+        // address, format and size are seen: what XBOX360_DEBUG_ONE_TEXTURE's addresses pick from.
+        static const bool texture_log = test_env("XBOX360_TEXTURE_LOG") != nullptr;
+        if (texture_log) {
+            static std::set<std::tuple<u32, u32, u32, u32>> seen;
+            if (seen.emplace(address, format, width, height).second)
+                std::fprintf(stderr, "[xenos draw] texture %08x format %02x %ux%u pitch %u%s dimension %u%s endian %u signs %02x swizzle %03x "
+                                     "exp %d filters %02x aniso %u mips %08x..%u (%u levels)%s; dwords %08x %08x %08x %08x %08x %08x; in the %s shader's slot %u\n",
+                             address, format, width, height, pitch, tiled ? " tiled" : "", dimension, stacked ? " stacked" : "", c[1] & 3,
+                             (c[0] >> 2) & 0xff, (c[3] >> 1) & 0xfff, static_cast<i32>(c[3] << 13) >> 26, (c[3] >> 19) & 0x3f,
+                             (c[3] >> 25) & 7, mip_address, (c[4] >> 6) & 0xf, mip_count, ((c[5] >> 11) & 1) ? " packed" : "", c[0], c[1],
+                             c[2], c[3], c[4], c[5], s.pixel ? "pixel" : "vertex", slot);
+        }
+        if (texture_index *idx = held_textures) {
+            // Its key, as the renderer's cache keys it (xenos_renderer::draw): its layout (format and
+            // endian, pitch, tiling, size, faces and their stride, its mip levels) and its bytes (its
+            // mips' too), hashed where they lie.
+            if (u64{address} + bytes > ram_size) return fail(why, why_size, "a texture outside RAM", address);
+            const u32 faces = slices, stride = faces > 1 ? slice_gap : 0;
+            const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41 | u64{mip_count} << 52,
+                                         u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
+            const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
+            // A region's bytes hashed, or its last hash kept where the RAM write log saw no store to it.
+            const auto region_key = [&](u32 at, u32 n, u64 region_seed) {
+                return kept_region_key(*idx, idx->run, ram, ram_size, at, n, region_seed, "a texture", idx->log_kept, idx->hashed);
+            };
+            u64 key = region_key(address, bytes, seed);
+            if (mip_count) key ^= region_key(mip_address, mip_bytes, seed + 1) * 0xC2B2AE3D27D4EB4Full + mip_count;
+            out.texture_keys[slot] = key;
+            if (const auto have = idx->held.find(key); have != idx->held.end()) {
+                have->second.used = ++idx->use;
+                continue;
+            }
+            if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture (new key)", why, why_size)) return false;
+            if (mip_count && !copy_memory(ram, ram_size, mip_address, mip_bytes, out, out.texture_mips[slot], "a texture's mips", why, why_size))
+                return false;
+            // The renderer's from this draw on; the least recently used dropped past the limit.
+            const u64 decoded = u64{width} * height * faces * 4 * (mip_count ? 4 : 3) / 3;
+            idx->held[key] = {decoded, ++idx->use};
+            idx->held_bytes += decoded;
+            idx->added.push_back(key);
+            if (const auto again = std::find(idx->dropped.begin(), idx->dropped.end(), key); again != idx->dropped.end())
+                idx->dropped.erase(again);
+            while (idx->held_bytes > texture_index::LIMIT && idx->held.size() > 1) {
+                auto oldest = idx->held.begin();
+                for (auto it = idx->held.begin(); it != idx->held.end(); ++it)
+                    if (it->second.used < oldest->second.used) oldest = it;
+                if (oldest->first == key) break;
+                idx->held_bytes -= oldest->second.bytes;
+                idx->dropped.push_back(oldest->first);
+                idx->held.erase(oldest);
+            }
+            continue;
+        }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
+        if (mip_count && !copy_memory(ram, ram_size, mip_address, mip_bytes, out, out.texture_mips[slot], "a texture's mips", why, why_size))
+            return false;
     }
     return true;
 }
@@ -117,40 +1342,171 @@ bool shader_usable(const std::shared_ptr<const shader> &s, const char *which, ch
 // The render target's own state both draws and resolves need modelled.
 bool target_known(const render_command &c, char *why, size_t why_size) {
     if (((c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) == 3) return fail(why, why_size, "an MSAA mode of 3", c.reg(CTX::RB_SURFACE_INFO));
-    if ((c.reg(CTX::RB_COLOR_INFO) >> 16) & 0xf) return fail(why, why_size, "a render target format other than 8:8:8:8", c.reg(CTX::RB_COLOR_INFO));
-    if ((c.reg(CTX::RB_COLOR_INFO) >> 20) & 0x3f) return fail(why, why_size, "a render target's exponent bias", c.reg(CTX::RB_COLOR_INFO));
+    // Colour formats (Xenia's ColorRenderTargetFormat): 0 k_8_8_8_8, 5 k_16_16_16_16 (fixed point,
+    // -32 to 32), 7 k_16_16_16_16_FLOAT, 0xE k_32_FLOAT; each target the command uses. 5 and 7 take 64
+    // bits a pixel in EDRAM.
+    for (u32 i = 0; i < 4; ++i) {
+        if (!((c.color_targets() >> i) & 1)) continue;
+        const u32 info = c.reg(CTX::color_info(i));
+        const u32 f = (info >> 16) & 0xf;
+        // 0xC (k_2_10_10_10_FLOAT_AS_16_16_16_16): 2:10:10:10 float as its base format, 32 bits a
+        // pixel in EDRAM (Xenia's notes: not among the 64-bit formats).
+        // 0xF (k_32_32_FLOAT): two 32-bit floats, 64 bits a pixel in EDRAM (Red Dead Redemption's).
+        if (f != 0 && f != 1 && f != 2 && f != 3 && f != 4 && f != 5 && f != 6 && f != 7 && f != 0xc && f != 0xe && f != 0xf)
+            return fail(why, why_size, "a render target format other than 8:8:8:8 (or gamma), 2:10:10:10 (unorm or float), 16:16 and 16:16:16:16 (fixed or float), 32-bit float and 32:32 float", info);
+        // 4 (k_16_16, fixed point -32 to 32) and 6 (k_16_16_FLOAT): 32 bits a pixel in EDRAM, held as
+        // the 16:16:16:16 targets are (half floats, four of them), blue and alpha unused.
+        if (f == 4 || f == 6)
+            report_unmodelled("xenos draw", "a 16:16 target: held as four floats (fixed point as 32-bit floats where the device can, float as halves; its EDRAM bits not the guest's where another "
+                                            "format reads them)", info);
+        // 1 (k_8_8_8_8_GAMMA): 8:8:8:8 in EDRAM, the pixel shader's red, green and blue gamma-encoded
+        // as they are written (Xenos's piecewise-linear curve, xenos.frag's xenos_linear_to_gamma).
+        if (f == 1)
+            report_unmodelled("xenos draw", "an 8:8:8:8 gamma target: its colour gamma-encoded on the way in and blended so, "
+                                            "where the chip may blend in linear (no source)", info);
+        // 2 (k_2_10_10_10): unsigned normalised, 10 bits red, green and blue and 2 alpha, 32 bits a
+        // pixel in EDRAM.
+        if (f == 2)
+            report_unmodelled("xenos draw", "a 2:10:10:10 target: the host's 10:10:10:2, rounded and clamped by the host's own unsigned "
+                                            "normalised rules", info);
+        // Each clamped to its range as the pixel shader writes it (xenos.frag's xenos_held), its values
+        // finer than the chip's steps (not rounded to them; nor blending's results).
+        if (f == 3 || f == 0xc)
+            report_unmodelled("xenos draw", "a 2:10:10:10 float target (7e3 colour in [0, 32), 2-bit alpha): kept as half floats, "
+                                            "clamped to its range as written, not rounded to its steps", info);
+        if (f == 4 || f == 5)
+            report_unmodelled("xenos draw", "a 16:16 or 16:16:16:16 fixed-point target (-32 to 32): kept as 32-bit floats (half floats "
+                                            "where the device cannot), clamped to its range as written, not rounded to its steps", info);
+        // The exponent bias (bits 20-25, signed): the pixel shader's colour into the target times
+        // 2^bias, all four components, after the alpha test and before blending (Xenia's notes give the
+        // scale; the components and the order are inferred).
+        if ((info >> 20) & 0x3f)
+            report_unmodelled("xenos draw", "a render target's exponent bias: the pixel shader's colour times 2^bias, all four "
+                                            "components, after the alpha test and before blending (inferred)", info);
+    }
     if (!(c.reg(CTX::RB_SURFACE_INFO) & 0x3fff)) return fail(why, why_size, "a render target of no pitch", c.reg(CTX::RB_SURFACE_INFO));
     return true;
 }
 
 bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &recorded, char *why, size_t why_size) {
     const u32 color_mask = out.reg(CTX::RB_COLOR_MASK), depth = out.reg(CTX::RB_DEPTHCONTROL);
-    // Nothing written: no colour, no depth or stencil. Memory export, which would write, is refused
-    // where a shader uses it.
+    // Nothing written: no colour, no depth or stencil (a memory export is made before, xenos_cp).
     if (!(color_mask & 0xffff) && !(depth & 3)) {
         recorded = false;
         return true;
     }
-    if (color_mask & 0xfff0) return fail(why, why_size, "drawing to render targets 1-3", color_mask);
-    // Depth and stencil (RB_DEPTHCONTROL): the back faces' own stencil is not modelled yet.
-    if ((depth & 1) && (depth & 0x80)) return fail(why, why_size, "the back faces' own stencil", depth);
-    if (out.reg(CTX::RB_COLORCONTROL) & 0x10) return fail(why, why_size, "alpha to mask", out.reg(CTX::RB_COLORCONTROL));
+    // A tessellated draw (VGT_OUTPUT_PATH_CNTL 0x2284's path_select 1, line, triangle or quad patches
+    // 0x10-0x12; Halo 3's water, by Xenia's notes): tessellation is not modelled. Not drawn, loudly,
+    // the game going on without it.
+    if ((out.reg(0x2284) & 3) == 1 && (out.initiator & 0x3f) >= 0x10 && (out.initiator & 0x3f) <= 0x12) {
+        report_unmodelled("xenos draw", "a tessellated draw (patches): not drawn (tessellation is not modelled)", out.initiator & 0x3f);
+        recorded = false;
+        return true;
+    }
+    out.what = render_command::kind::draw; // color_targets reads it
+    if (color_mask & 0xfff0) report_unmodelled("xenos draw", "drawing to render targets 1-3: each its own image, by its RB_COLORn_INFO, blend and mask");
+    // Alpha to mask (RB_COLORCONTROL bit 4): the host's alpha to coverage on colour 0's alpha; its
+    // dither offsets (bits 24-31) not modelled, a single-sampled target's coverage by the host's rule.
+    if (out.reg(CTX::RB_COLORCONTROL) & 0x10)
+        report_unmodelled("xenos draw", "alpha to mask: the host's alpha to coverage (its dither offsets, bits 24-31, not modelled)",
+                          out.reg(CTX::RB_COLORCONTROL) >> 24);
     if ((out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 3) & 3) return fail(why, why_size, "polygon modes", out.reg(CTX::PA_SU_SC_MODE_CNTL));
-    if (out.reg(CTX::SQ_PROGRAM_CNTL) & (3u << 18)) return fail(why, why_size, "the pixel shader's generated parameters", out.reg(CTX::SQ_PROGRAM_CNTL));
-    const u32 blend = out.reg(CTX::RB_BLENDCONTROL0);
-    for (u32 factor : {blend & 0x1f, (blend >> 8) & 0x1f, (blend >> 16) & 0x1f, (blend >> 24) & 0x1f})
-        if ((factor >= 12 && factor <= 15) || factor == 2 || factor == 3 || factor > 16)
-            return fail(why, why_size, "a blend factor (constant colours or unknown)", blend);
-    if (((blend >> 5) & 7) > 4 || ((blend >> 21) & 7) > 4) return fail(why, why_size, "a blend function", blend);
+    // The pixel shader's generated parameters (param_gen, bit 18): its register SQ_CONTEXT_MISC
+    // bits 8-15 gets the pixel's position, facing and point coordinates (xenos.frag's
+    // xenos_param_gen). Its generated index (gen_index_pix, bit 19) is not modelled yet.
+    if (out.reg(CTX::SQ_PROGRAM_CNTL) & (1u << 19)) return fail(why, why_size, "the pixel shader's generated index", out.reg(CTX::SQ_PROGRAM_CNTL));
+    if ((out.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) {
+        if (((out.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff) >= 64)
+            return fail(why, why_size, "the pixel shader's generated parameters past its registers", out.reg(CTX::SQ_CONTEXT_MISC));
+        report_unmodelled("xenos draw", "the pixel shader's generated parameters: |xy| the pixel (less the window offset where applied), x negative on a back face, y on a point, z on a line; zw a point's coordinates, else 0 (Xenia's notes)");
+    }
+    for (u32 i = 0; i < 4; ++i) {
+        if (!((out.color_targets() >> i) & 1)) continue;
+        const u32 blend = out.reg(CTX::blend_control(i));
+        for (u32 factor : {blend & 0x1f, (blend >> 8) & 0x1f, (blend >> 16) & 0x1f, (blend >> 24) & 0x1f})
+            if (factor == 2 || factor == 3 || factor > 16) return fail(why, why_size, "a blend factor (unknown)", blend);
+        if (((blend >> 5) & 7) > 4 || ((blend >> 21) & 7) > 4) return fail(why, why_size, "a blend function", blend);
+    }
     const u32 prim = out.initiator & 0x3f;
     if ((prim < 1 || prim > 6) && prim != 8 && prim != 13)
         return fail(why, why_size, "a primitive type other than lists, strips, fans, rectangles and quads", out.initiator);
     if (prim == 13 && (out.initiator >> 16) % 4) return fail(why, why_size, "a quad list of a partial quad", out.initiator);
     if (prim == 8 && (out.initiator >> 16) % 3) return fail(why, why_size, "a rectangle list of a partial rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
-    if (!copy_vertices(*out.vs, ram, ram_size, out, why, why_size)) return false;
-    if (!copy_textures(*out.ps, ram, ram_size, out, why, why_size)) return false;
-    if (!copy_textures(*out.vs, ram, ram_size, out, why, why_size)) return false;
+    {
+        const part_timer timed{out.capture_parts[0]};
+        if (!copy_vertices(*out.vs, out.vs_met, out.ps.get(), out.ps_met, ram, ram_size, out, why, why_size)) return false;
+    }
+    if (!out.needs_settle) {
+        static const bool off = test_env("XBOX360_NO_SCREEN_EXTENT") != nullptr;
+        u32 x1 = 0, y1 = 0;
+        // (Read only for the draws that use them: an unbounded scissor's, and single rectangles.)
+        const bool unbounded = ((out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff) >= 8192, single = prim == 8 && (out.initiator >> 16) == 3;
+        std::vector<float> xs, ys;
+        if (!off && (unbounded || single) && screen_positions(*out.vs, out.vs_met, out, ram, ram_size, xs, ys)) {
+            if (unbounded && screen_extent(out, xs, ys, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
+            rectangle_cover(xs, ys, out);
+        }
+        // XBOX360_EXTENT_LOG=n: the first n draws' extents (0 where none), by their order.
+        static long extent_log = test_env("XBOX360_EXTENT_LOG") ? std::atol(test_env("XBOX360_EXTENT_LOG")) : 0;
+        // XBOX360_EXTENT_ONLY=a,b (a bisecting aid): extents for draws a to b-1 only.
+        static long only_a = -1, only_b = -1;
+        static const bool only = [] {
+            const char *e = test_env("XBOX360_EXTENT_ONLY");
+            if (!e) return false;
+            only_a = std::atol(e);
+            const char *c = std::strchr(e, ',');
+            only_b = c ? std::atol(c + 1) : only_a + 1;
+            return true;
+        }();
+        if (only && (extent_draw < only_a || extent_draw >= only_b)) out.extent_x1 = out.extent_y1 = 0;
+        // XBOX360_TARGET_DUMP=folder,n,a-b,...: the depth, stencil and first colour target the nth
+        // draws (by the same order; a to b each) see, read back before they draw (the renderer's
+        // files; XBOX360_TARGET_DUMP_RECT=x0,y0,x1,y1 crops them).
+        static const std::vector<std::pair<long, long>> dumps = [] {
+            std::vector<std::pair<long, long>> v;
+            const char *e = test_env("XBOX360_TARGET_DUMP");
+            for (const char *c = e ? std::strchr(e, ',') : nullptr; c; c = std::strchr(c + 1, ',')) {
+                char *end{};
+                const long a = std::strtol(c + 1, &end, 10);
+                v.push_back({a, *end == '-' ? std::strtol(end + 1, nullptr, 10) : a});
+            }
+            return v;
+        }();
+        // (XBOX360_TARGET_DUMP_AT_DUMP=1: none before the dump begins, numbered from its first draw.)
+        static const bool at_dump = test_env("XBOX360_TARGET_DUMP_AT_DUMP") != nullptr;
+        if (!at_dump || target_dump_base)
+            for (const auto &[a, b] : dumps)
+                if (extent_draw - target_dump_base >= a && extent_draw - target_dump_base <= b) out.dump = static_cast<u32>(extent_draw - target_dump_base) + 1;
+        // XBOX360_DEBUG_ZFUNC_DRAWS=a-b:f (a bisecting aid): draws a to b (by the same order) that test
+        // depth given z function f (0-7) instead of their own.
+        static long zf_a = -1, zf_b = -1, zf_f = -1;
+        static const bool zf = [] {
+            const char *e = test_env("XBOX360_DEBUG_ZFUNC_DRAWS");
+            return e && std::sscanf(e, "%ld-%ld:%ld", &zf_a, &zf_b, &zf_f) == 3;
+        }();
+        if (zf && extent_draw >= zf_a && extent_draw <= zf_b && (out.reg(CTX::RB_DEPTHCONTROL) & 2)) {
+            u32 &dc = out.reg_of(CTX::RB_DEPTHCONTROL);
+            dc = (dc & ~0x70u) | (static_cast<u32>(zf_f & 7) << 4);
+        }
+        if (extent_log > 0) {
+            --extent_log;
+            std::fprintf(stderr, "[xenos extent] draw %ld: %u,%u prim %u count %u vte %08x br %08x mode %08x woff %08x color %08x depth %08x surface %08x zc %08x cm %08x st %08x bf %08x clip %08x blend %08x colorctl %08x edram %08x vs %016llx ps %016llx\n",
+                         extent_draw, out.extent_x1, out.extent_y1, out.initiator & 0x3f, out.initiator >> 16, out.reg(CTX::PA_CL_VTE_CNTL),
+                         out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR), out.reg(CTX::PA_SU_SC_MODE_CNTL), out.reg(CTX::PA_SC_WINDOW_OFFSET),
+                         out.reg(CTX::RB_COLOR_INFO), out.reg(CTX::RB_DEPTH_INFO), out.reg(CTX::RB_SURFACE_INFO), out.reg(CTX::RB_DEPTHCONTROL), out.reg(CTX::RB_COLOR_MASK), out.reg(CTX::RB_STENCILREFMASK),
+                         out.reg(CTX::RB_STENCILREFMASK_BF), out.reg(CTX::PA_CL_CLIP_CNTL), out.reg(CTX::RB_BLENDCONTROL0), out.reg(CTX::RB_COLORCONTROL),
+                         out.reg(CTX::RB_MODECONTROL),
+                         static_cast<unsigned long long>(out.vs->hash), static_cast<unsigned long long>(out.ps ? out.ps->hash : 0));
+        }
+        ++extent_draw;
+    }
+    {
+        const part_timer timed{out.capture_parts[1]};
+        if (!out.needs_settle && !copy_textures(*out.ps, out.ps_met, ram, ram_size, out, why, why_size)) return false;
+        if (!out.needs_settle && !copy_textures(*out.vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    }
+    if (out.needs_settle) return true;
     out.what = render_command::kind::draw;
     recorded = true;
     return true;
@@ -163,9 +1519,11 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
 bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &recorded, char *why, size_t why_size) {
     const u32 control = out.reg(CTX::RB_COPY_CONTROL), info = out.reg(CTX::RB_COPY_DEST_INFO);
     recorded = false;
-    // Copy command 3 (Xenia's kNull, which it does not define): no copy. The 1888 kernel's EDRAM
-    // training issues one after filling 1600x1632 pixels, with its destination at physical 0, the
-    // hypervisor's own memory, which a copy would overwrite (inferred).
+    // Copy command 3 (Xenia's kNull; freedreno's Adreno 2xx RB_COPY_CONTROL has no such field): no
+    // copy. The 1888 kernel's EDRAM training issues one after filling 1600x1632 pixels, with its
+    // destination at physical 0, the hypervisor's own code, which a copy would overwrite while the
+    // console goes on running it (inferred from that; the hypervisor's memory at 0 compared before
+    // and after on hardware would settle it).
     out.copy = ((control >> 20) & 3) != 3;
     out.clear_color = (control >> 8) & 1;
     out.clear_depth = (control >> 9) & 1;
@@ -173,14 +1531,17 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         report_unmodelled("xenos draw", "a resolve's copy command 3 (null): no copy (inferred: its destination was RAM's start)");
         if (!out.clear_color && !out.clear_depth) return true;
     }
-    if (control & 7) return fail(why, why_size, "resolving a source other than render target 0", control);
+    if ((control & 7) > 4) return fail(why, why_size, "a resolve's source past the depth target", control);
+    out.what = render_command::kind::resolve; // color_targets reads it
+    const bool depth_source = out.depth_resolve();
+    if (depth_source && out.clear_color) return fail(why, why_size, "a depth resolve clearing colour", control);
     if (out.clear_depth && ((out.reg(CTX::RB_DEPTH_INFO) >> 16) & 1))
-        return fail(why, why_size, "clearing a floating-point depth target (D24FS8)", out.reg(CTX::RB_DEPTH_INFO));
+        report_unmodelled("xenos draw", "a floating-point depth target (D24FS8) cleared: RB_DEPTH_CLEAR's bits 8-31 as 20e4 (Xenia's notes)");
     if ((out.initiator & 0x3f) != 8 || (out.initiator >> 16) != 3)
         return fail(why, why_size, "a resolve drawn other than as one rectangle", out.initiator);
     if (!target_known(out, why, why_size)) return false;
     const auto &steps = out.vs->program.steps;
-    if (steps.empty() || steps[0].what != UCODE::step::kind::vertex_fetch || steps[0].vfetch.format != VF_32_32_FLOAT)
+    if (steps.empty() || steps[0].what != UCODE::step::kind::vertex_fetch || steps[0].guard >= 0 || steps[0].vfetch.format != VF_32_32_FLOAT)
         return fail(why, why_size, "a resolve whose vertex shader does not fetch two floats first", out.vs->words.empty() ? 0 : out.vs->words[0]);
     const auto &f = steps[0].vfetch;
     const u32 d0 = out.fetch[2 * f.slot], d1 = out.fetch[2 * f.slot + 1];
@@ -188,6 +1549,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
     for (u32 v = 0; v < 3; ++v) {
         const u32 at = (d0 & ~3u) + 4 * ((v + out.reg(CTX::VGT_INDX_OFFSET)) * f.stride + f.offset);
         if (u64{at} + 8 > ram_size) return fail(why, why_size, "a resolve's vertices outside RAM", at);
+        note_read(at, 8);
         for (u32 i = 0; i < 2; ++i) {
             u32 le = 0;
             std::memcpy(&le, ram + at + 4 * i, 4);
@@ -248,27 +1610,281 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
     out.memory.clear();
     if (out.copy) {
         // A multisampled target resolves its samples averaged: copy_sample_select 6 (Xenia's k0123),
-        // or 4 (k01) on a 2x target, where samples 0 and 1 are all of them. One sample, or a pair
-        // of a 4x target's, is not modelled yet.
+        // or 4 (k01) on a 2x target, where samples 0 and 1 are all of them. One sample below.
         const u32 msaa = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (control >> 4) & 7;
-        if (msaa && select != 6 && !(msaa == 1 && select == 4))
-            return fail(why, why_size, msaa == 1 ? "resolving one sample of a 2x target" : "resolving one or two samples of a 4x target", control);
-        if (((control >> 20) & 3) != 1) return fail(why, why_size, "a resolve's copy command other than convert", control);
-        if (info & 0x78) return fail(why, why_size, "a resolve into an array or slice", info);
-        if (((info >> 7) & 0x3f) != 6) return fail(why, why_size, "a resolve's format other than 8:8:8:8", info);
-        if ((info >> 13) & 0x1ff) return fail(why, why_size, "a resolve's number type or exponent bias", info);
+        // A multisampled depth target: one sample of each pixel (select 0-3, below its count), read
+        // by the renderer's compute pass (xenos_depth_sample.comp); Mirror's Edge, Mass Effect 2 and Halo
+        // 3 resolve sample 0. The guest's sample numbering taken as the host's.
+        // Depth is not averaged (Xenia's notes): a select that averages takes the first sample of its set, 4 (samples 0
+        // and 1) and 6 (all) sample 0, 5 (2 and 3) sample 2 on a 4x target; Crackdown resolves its 4x depth with 6. The
+        // command's own select put to that sample, as the renderer reads it.
+        if (depth_source && msaa) {
+            u32 sample = select;
+            if (select == 4 || select == 6 || (select == 5 && msaa == 1)) sample = 0;
+            else if (select == 5) sample = 2;
+            if (sample >= (msaa == 1 ? 2u : 4u)) return fail(why, why_size, "a multisampled depth target's resolve of a sample past its count", control);
+            if (sample != select) {
+                report_unmodelled("xenos draw", "a multisampled depth target's resolve averaging samples: the set's first sample, depth not averaged (Xenia's notes), by select", select);
+                out.reg_of(CTX::RB_COPY_CONTROL) = (control & ~0x70u) | sample << 4;
+            }
+            report_unmodelled("xenos draw", "a multisampled depth target's resolve: one sample, the host's of that number", sample);
+        }
+        // One sample of a multisampled colour target (select 0-3, below its count; Just Cause's 2x
+        // targets resolve sample 0): read by the renderer's compute pass (xenos_colour_sample.comp),
+        // the guest's sample numbering taken as the host's. A 4x target's pairs (4, 5) not modelled.
+        if (msaa && !depth_source && select != 6 && !(msaa == 1 && select == 4)) {
+            if (select >= (msaa == 1 ? 2u : 4u)) return fail(why, why_size, "resolving two samples of a 4x target averaged", control);
+            report_unmodelled("xenos draw", "a multisampled colour target's resolve of one sample: the host's of that number", select);
+        }
+        // The copy command (bits 20-21): convert (1), or raw (0), the target's bits as they are: the
+        // same bits for every source and destination allowed below (each the source's own 32-bit
+        // layout), so long as a raw copy does not ask red and blue swapped.
+        const u32 command = (control >> 20) & 3;
+        if (command > 1) return fail(why, why_size, "a resolve's copy command other than convert or raw", control);
+        // Into a texture array's or 3D texture's slice (copy_dest_array, bit 3; the slice, bits 4-6:
+        // Dead Space 2's first gameplay, slice 0): the slice laid out as a 2D tiled surface at its
+        // stride from the destination's base, as the renderer reads an array's or 3D texture's slices
+        // (the XDK's 3D tiling not modelled: the same bytes to the GPU, not as a console's CPU would
+        // see them). The command's own registers moved to that slice, so every path after this one
+        // takes it as a 2D resolve there.
+        if (info & 0x78) {
+            if (!(info & 8)) return fail(why, why_size, "a resolve's slice set without copy_dest_array", info);
+            const u32 slice = (info >> 4) & 7, dest_pitch = out.reg(CTX::RB_COPY_DEST_PITCH);
+            // Into a 3D texture of 32-bit texels in 32x32 slices (Rise of the Tomb Raider builds its
+            // colour-grading LUT so, a slice a resolve, the base moved on by eight slices' 32 KB every
+            // eight): its texels where the 3D layout puts them (xenos_tiling.h tiled_offset_3d_32, as
+            // the renderer reads such a texture), from the base of the slice's group of four (16 KB);
+            // the renderer told by copy_dest_array kept set with the slice in bits 4-6 (z bit 2, the
+            // group's parity, turns the layout's crossed bit: a slice of an odd group written as if even
+            // put Rise of the Tomb Raider's LUT slices 4-7 of each eight out of place, its menus green).
+            const u32 df = (info >> 7) & 0x3f, sfmt = (out.reg(CTX::color_info(out.resolve_source())) >> 16) & 0xf;
+            if (!depth_source && (sfmt == 0 || sfmt == 1 || sfmt == 0xe) && (df == 6 || df == 36) && (dest_pitch & 0x3fff) == 32 && ((dest_pitch >> 16) & 0x3fff) <= 32) {
+                out.reg_of(CTX::RB_COPY_DEST_BASE) = out.reg(CTX::RB_COPY_DEST_BASE) + (slice >> 2) * 16384;
+                out.reg_of(CTX::RB_COPY_DEST_INFO) = (info & ~0x78u) | 8u | slice << 4;
+                report_unmodelled("xenos draw", "a resolve into a 3D texture's slice (32-bit texels, 32x32 slices): by the 3D layout, by slice", slice);
+            } else {
+            const u32 offset = slice ? slice_stride((info >> 7) & 0x3f, dest_pitch & 0x3fff, (dest_pitch >> 16) & 0x3fff, true) * slice : 0;
+            out.reg_of(CTX::RB_COPY_DEST_BASE) = out.reg(CTX::RB_COPY_DEST_BASE) + offset;
+            out.reg_of(CTX::RB_COPY_DEST_INFO) = info & ~0x78u;
+            report_unmodelled("xenos draw",
+                              "a resolve into an array or 3D texture's slice: a 2D tiled surface at the slice's stride (the XDK's 3D tiling not modelled), by slice",
+                              slice);
+            }
+        }
+        if (command == 0) {
+            if ((info >> 24) & 1) return fail(why, why_size, "a raw resolve swapping red and blue", info);
+            report_unmodelled("xenos draw", "a raw resolve: copied as a conversion (the same bits for the formats allowed)");
+        }
+        // The destination's format (Xenia's ColorFormat numbering): an 8:8:8:8 target's 8:8:8:8 (6), a
+        // 32-bit float target's 32-bit float (k_32_FLOAT, 36): the same bits either way.
+        // A depth target's words go out as they are (8:8:8:8, its number type unsigned normalised or
+        // integer): depth in bits 8-31 (24-bit unsigned normalised, or 20e4 for D24FS8), stencil 0-7.
+        if (depth_source) {
+            if (((info >> 7) & 0x3f) != 6 || (((info >> 13) & 7) != 0 && ((info >> 13) & 7) != 2))
+                return fail(why, why_size, "a depth resolve's format other than 8:8:8:8", info);
+            report_unmodelled("xenos draw", "a depth resolve: the depth target's words (depth bits 8-31, stencil 0-7) as 8:8:8:8");
+        }
+        const u32 source_format = depth_source ? 0 : (out.reg(CTX::color_info(out.resolve_source())) >> 16) & 0xf;
+        const u32 dest_format = (info >> 7) & 0x3f, number = (info >> 13) & 7;
+        // A target the renderer keeps as half floats (16:16:16:16, fixed point or float; 2:10:10:10
+        // float): into 16:16:16:16 (26), unsigned or signed normalised, 16:16:16:16 float (32), or
+        // 2:10:10:10 (7) unsigned normalised, each value times 2^(the exponent bias, bits 16-21,
+        // signed) first: the renderer converts them at retirement. A 16:16 target (fixed point or
+        // float) into 16:16 (25), normalised, or 16:16 float (31).
+        const bool wide_source = source_format == 2 || source_format == 3 || source_format == 4 || source_format == 5 ||
+                                 source_format == 6 || source_format == 7 || source_format == 0xc;
+        const bool two_source = source_format == 4 || source_format == 6;
+        // A 32:32 float target (0xF): into 32:32 float (37), 32-bit float (36, red alone) or 16:16
+        // float (31, each rounded to a half), the float number type (7), no bias or swap; the
+        // renderer converts them (its pixels two 32-bit floats).
+        const bool pair_source = source_format == 0xf;
+        if (pair_source) {
+            if (!((dest_format == 37 || dest_format == 36 || dest_format == 31) && number == 7))
+                return fail(why, why_size, "a 32:32 float target resolved into a format other than 32:32, 32 or 16:16 float", info);
+            if ((info >> 24) & 1) return fail(why, why_size, "a 32:32 float resolve swapping red and blue", info);
+            if ((info >> 16) & 0x3f) return fail(why, why_size, "a 32:32 float resolve's exponent bias", info);
+            if (command == 0 && dest_format != 37) return fail(why, why_size, "a raw resolve of a 32:32 float target into another format", info);
+            if (dest_format != 37)
+                report_unmodelled("xenos draw", "a 32:32 float target resolved into 32-bit float (red) or 16:16 float (rounded to nearest even), by format", dest_format);
+        }
+        if (two_source) {
+            // Or into 16-bit float (30) or 16 (24, normalised): red alone, two bytes a texel (Skyrim's; the train ride of Red
+            // Dead Redemption's opening, which had stopped here).
+            if (!(((dest_format == 25 || dest_format == 24) && number <= 1) || ((dest_format == 31 || dest_format == 30) && number == 7)))
+                return fail(why, why_size, "a 16:16 target resolved into a format other than 16:16 or 16 (normalised) or their floats", info);
+            if ((info >> 24) & 1) return fail(why, why_size, "a 16:16 resolve swapping red and blue", info);
+            if (command == 0 && !(source_format == 6 && dest_format == 31 && !((info >> 16) & 0x3f)))
+                return fail(why, why_size, "a raw resolve of a 16:16 target into another format", info);
+            report_unmodelled("xenos draw", "a 16:16 target's resolve: from the renderer's floats, converted on the GPU or CPU", info);
+        } else if (wide_source) {
+            // Also into 8:8:8:8 (6, Fable II's), 10:11:11 and 11:11:10 (16, 17, unsigned normalised:
+            // BioShock 2's), and 16:16:16:16 as integers (number 2 unsigned, 3 signed: Far Cry 3's).
+            if (!((dest_format == 26 && number <= 3) || (dest_format == 32 && number == 7) ||
+                  ((dest_format == 7 || dest_format == 6 || dest_format == 16 || dest_format == 17) && number == 0)))
+                return fail(why, why_size, "a 16:16:16:16 or 2:10:10:10 float target resolved into a format other than 16:16:16:16 "
+                                           "(normalised, integer or float), 2:10:10:10, 8:8:8:8, 10:11:11 or 11:11:10 unsigned", info);
+            // Red and blue swapped (bit 24, Halo 3's 2:10:10:10 into 2:10:10:10): as the renderer converts.
+            if ((info >> 24) & 1)
+                report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 resolve swapping red and blue: red and blue exchanged before "
+                                                "the conversion", info);
+            if (command == 0 && !(source_format == 7 && dest_format == 32 && !((info >> 16) & 0x3f)))
+                return fail(why, why_size, "a raw resolve of a 16:16:16:16 target into another format", info);
+            report_unmodelled("xenos draw", "a 16:16:16:16 or 2:10:10:10 float target's resolve: from the renderer's floats (32-bit for fixed point where the device can, else halves), converted on the GPU or CPU", info);
+        }
+        const bool float_target = source_format == 0xe;
+        // A 32-bit float target into 16-bit float (k_16_FLOAT, 30): each value rounded to a half, two
+        // bytes a texel (the renderer converts them).
+        const bool half_dest = float_target && dest_format == 30;
+        if (half_dest) {
+            if (command == 0) return fail(why, why_size, "a raw resolve of a 32-bit float target into 16-bit float", info);
+            report_unmodelled("xenos draw", "a 32-bit float target resolved into 16-bit float: rounded to nearest even", info);
+        }
+        // An 8:8:8:8 target (or its gamma one) into a 16-bit packed format, unsigned normalised:
+        // 1:5:5:5 (3), 5:6:5 (4), 6:5:5 (5), 8:8 (10) or 4:4:4:4 (15), each component rounded to its
+        // bits, two bytes a texel (Red Dead Redemption's 4:4:4:4 and 5:6:5, red and blue swapped);
+        // or into 8 (2): its red byte, one byte a texel (Red Dead Redemption's too).
+        const bool four_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) &&
+                               (dest_format == 3 || dest_format == 4 || dest_format == 5 || dest_format == 10 || dest_format == 15);
+        const bool eight_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) && dest_format == 2;
+        // Or into 2:10:10:10 (7), unsigned normalised: red, green and blue widened to 10 bits, alpha
+        // narrowed to 2, one word a texel (Dragon's Dogma's, red and blue swapped).
+        const bool ten_dest = !depth_source && !wide_source && (source_format == 0 || source_format == 1) && dest_format == 7 && number == 0;
+        if (ten_dest) {
+            if (command == 0) return fail(why, why_size, "a raw resolve of an 8:8:8:8 target into 2:10:10:10", info);
+            report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into 2:10:10:10: each component rounded to its bits (inferred)", info);
+        }
+        if (four_dest || eight_dest) {
+            if (command == 0) return fail(why, why_size, "a raw resolve of an 8:8:8:8 target into a 16-bit or 8-bit format", info);
+            if (four_dest)
+                report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into a 16-bit packed format: each component rounded to nearest (no source gives the chip's rounding), by format", dest_format);
+            else
+                report_unmodelled("xenos draw", "an 8:8:8:8 target resolved into 8: its red byte (red after any red-blue swap; inferred)", info);
+        }
+        if (!depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && !ten_dest && dest_format != (float_target ? 36u : 6u))
+            return fail(why, why_size, float_target ? "a 32-bit float target resolved into a format other than 32-bit float"
+                                                    : "a resolve's format other than 8:8:8:8", info);
+        if (float_target && ((info >> 24) & 1)) return fail(why, why_size, "a 32-bit float resolve swapping red and blue", info);
+        // The number type (bits 13-15): unsigned normalised (0) for 8:8:8:8, float (7) for 32-bit float.
+        if (!depth_source && !wide_source && !pair_source && number != (float_target ? 7u : 0u)) return fail(why, why_size, "a resolve's number type", info);
+        if (!wide_source && ((info >> 16) & 0x3f)) return fail(why, why_size, "a resolve's exponent bias", info);
         if (((info >> 24) & 3) > 1) return fail(why, why_size, "a resolve's swap", info);
         if ((info & 7) > 3) return fail(why, why_size, "a resolve's 64- or 128-bit endian swap", info);
         const u32 pitch = out.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff, height = (out.reg(CTX::RB_COPY_DEST_PITCH) >> 16) & 0x3fff;
-        if (out.rect_x + out.rect_w > ((pitch + 31) & ~31u) || out.rect_y + out.rect_h > ((height + 31) & ~31u))
-            return fail(why, why_size, "a resolve larger than its destination", out.reg(CTX::RB_COPY_DEST_PITCH));
+        // A rectangle past the destination's pitch: its texels go where the tiled layout puts them,
+        // past the macro tiles of the rectangle's rows (x's macro tile counts on from the row's).
+        // BioShock Infinite resolves 16x16 blocks from x = 32 of a 512x16 target into 16x16
+        // textures (pitch 32): with the rectangle at the same place in the destination, the base
+        // Direct3D gives puts the block one macro tile on (inferred: the texture's address a
+        // later fetch reads would settle it). Past its height the same, bands on from the
+        // surface's: Ridge Racer 6 resolves 32x32 blocks from (208,312) of a 1440-wide target
+        // into 64x40 textures (Xenia's notes give the destination as the source's rectangle at the
+        // same place, its address the tiled layout's from the base, its height no bound).
+        const u32 aligned_pitch = (pitch + 31) & ~31u;
+        const bool past_height = out.rect_y + out.rect_h > ((height + 31) & ~31u);
+        if (past_height)
+            report_unmodelled("xenos draw", "a resolve rectangle past its destination's height: its texels where the tiled layout puts them, "
+                                            "bands on from the surface's (Xenia's notes)");
+        // A base off a 4 KB boundary (Just Cause's, 2 KB on): added to each texel's tiled offset, as
+        // the renderer and retirement write them (inferred: no source gives the chip's address
+        // arithmetic; a texture's base is 4 KB-aligned, so a fetch reads the rectangle shifted).
+        if (out.reg(CTX::RB_COPY_DEST_BASE) & 3)
+            return fail(why, why_size, "a resolve destination not on a 4-byte boundary", out.reg(CTX::RB_COPY_DEST_BASE));
         if (out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff)
-            return fail(why, why_size, "a resolve destination not on a 4 KB boundary", out.reg(CTX::RB_COPY_DEST_BASE));
-        // The destination as it is: the rectangle is written into it, the rest kept.
+            report_unmodelled("xenos draw", "a resolve destination off a 4 KB boundary: the base added to each texel's tiled offset (inferred), "
+                                            "by its offset in the page", out.reg(CTX::RB_COPY_DEST_BASE) & 0xfff);
+        // The destination as it is: the rectangle is written into it, the rest kept. Where a
+        // pending resolve's store covers it, only a rectangle over the whole surface may go on
+        // without it (nothing of the old surface is kept). Its extent: from the base to the end
+        // of the rectangle's last 32-row band (each band's bytes follow the one before it), not
+        // the surface's height. A tiled resolve gives the whole surface's height and moves the
+        // base down by whole bands for each tile: the 17559 kernel resolves a 1280x720 front
+        // buffer as three 240-row tiles at bases 224 and 480 rows on, the last at 1fc9d000 with
+        // 720 rows from there running past 512 MB. Past the pitch, to its last macro tile.
+        // Its texels' size: the destination format's (8 one byte, the 16-bit formats two, 16:16:16:16
+        // and 32:32 eight, the rest four).
+        const u32 dest_log2 = texel_bytes_log2(dest_format);
+        u32 dest_bytes = tiled_bytes_2d(pitch, past_height ? out.rect_y + out.rect_h : std::min(height, out.rect_y + out.rect_h), dest_log2);
+        if (out.rect_x + out.rect_w > aligned_pitch) {
+            report_unmodelled("xenos draw", "a resolve rectangle past its destination's pitch: its texels where the tiled layout puts them, "
+                                            "macro tiles on from its rows' (inferred)");
+            const u32 last = ((out.rect_y + out.rect_h - 1) >> 5) * (aligned_pitch >> 5) + ((out.rect_x + out.rect_w - 1) >> 5);
+            dest_bytes = std::max(dest_bytes, (last + 1) << (10 + dest_log2));
+        }
+        // Into the renderer's GPU copy of its destination too (every kind allowed above): a texture
+        // read from it before it is in RAM is decoded there (texture_pending). Over pending
+        // resolves' destinations all kept so, their copies are carried on, joined into one (chain);
+        // else it starts from the bytes captured here, and only a rectangle over the whole surface
+        // may go on past another pending resolve's (nothing of the old surface is kept).
+        // One that only touches a pending one's (ends where it begins, or begins where it ends) is
+        // carried on with it too: the 17559 kernel resolves a 1280x720 front buffer as three bands,
+        // the second's extent ending where the third begins, and a texture over the whole surface
+        // (Dishonored reads it every frame) finds it in one copy (2026-12-09).
+        const u32 dest = out.reg(CTX::RB_COPY_DEST_BASE);
+        bool overlapped = false, reached = false, same = true;
+        // (And whether every one it reaches is kept, of one region: one copy of the renderer's.)
+        bool one = true;
+        u32 one_region = 0;
+        for (const auto &p : unsettled) {
+            const bool over = u64{dest} < p.end && u64{dest} + dest_bytes > p.begin;
+            if (over || u64{dest} == p.end || u64{dest} + dest_bytes == p.begin) {
+                overlapped |= over;
+                reached = true;
+                same &= p.gpu;
+                one &= p.kept && p.gpu && p.region && (!one_region || p.region == one_region);
+                one_region = p.region;
+            }
+        }
+        out.gpu_memory = gpu_memory_on();
+        out.chain = out.gpu_memory && reached && same;
+        if (overlapped && !out.chain && (out.rect_x || out.rect_y || out.rect_w < pitch || out.rect_h < height)) {
+            out.needs_settle = true;
+            out.needs_settle_why = "a resolve into part of a pending one's destination";
+            out.needs_settle_begin = dest, out.needs_settle_end = dest + dest_bytes;
+            return true;
+        }
         i32 index = 0;
-        if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), tiled_bytes_2d(pitch, height, 2), out, index,
-                         "a resolve's destination", why, why_size))
+        // A rectangle over every texel its extent holds (from the origin, the pitch wide, to the
+        // surface's last row or a band's end): the old bytes are all overwritten, none captured
+        // (these had been about half of all the CP copied at BioShock Infinite's title screen,
+        // ~1 GB a second).
+        // Into a 3D texture's slice (RB_COPY_DEST_INFO bit 3, above): its group of four slices, a
+        // quarter of which it writes.
+        const bool slice3d = (out.reg(CTX::RB_COPY_DEST_INFO) & 8) != 0;
+        if (slice3d) dest_bytes = 16384;
+        out.dest_extent = dest_bytes;
+        const bool covers = !slice3d && !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
+                            (out.rect_h >= height || !(out.rect_h & 31)) && u64{dest} + dest_bytes <= ram_size;
+        const part_timer timed_dest{out.capture_parts[3]};
+        // Carried on in place (dest_left): the one copy it reaches spans its whole extent already. XBOX360_DEST_LEFT=0:
+        // its old bytes captured whatever the renderer will do, as before 2026-12-19.
+        static const bool leave = !(test_env("XBOX360_DEST_LEFT") && test_env("XBOX360_DEST_LEFT")[0] == '0');
+        bool in_place = false;
+        if (leave && !covers && !slice3d && resolves_kept && out.chain && one && one_region && u64{dest} + dest_bytes <= ram_size) {
+            u64 lo = ~0ull, hi = 0;
+            for (const auto &p : unsettled)
+                if (p.region == one_region) lo = std::min<u64>(lo, p.begin), hi = std::max<u64>(hi, p.end);
+            in_place = lo <= dest && u64{dest} + dest_bytes <= hi;
+        }
+        if (covers) out.memory.push_back({dest, {}});
+        else if (in_place) {
+            note_read(dest, dest_bytes); // (a dump's copy of it, as the capture's would have been)
+            out.memory.push_back({dest, {}});
+            out.dest_left = true;
+        } else if (!copy_memory(ram, ram_size, out.reg(CTX::RB_COPY_DEST_BASE), dest_bytes, out, index, "a resolve's destination", why,
+                                why_size)) {
+            const size_t used = std::strlen(why);
+            std::snprintf(why + used, why_size - used, " (pitch %u, height %u, rectangle %u,%u %ux%u, info %08x)", pitch, height,
+                          out.rect_x, out.rect_y, out.rect_w, out.rect_h, info);
             return false;
+        }
+        // A picture kept for texture_links: an 8:8:8:8 target's (its red and blue swapped, where
+        // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's. Not a
+        // depth resolve's: a draw reading it waits for it in RAM.
+        // Nor a 64-bit target's (converted on the CPU).
+        // The picture is the destination surface's whole size, each resolve's rectangle at its place (composed links):
+        // only where the rectangle lies within it and the surface is no larger than 2560x2560.
+        out.keep_picture = !depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
+                           out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }
     out.what = render_command::kind::resolve;
     recorded = true;
@@ -277,44 +1893,264 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
 
 } // namespace
 
-std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
+// Parsed shaders by their words: Direct3D loads the same few again and again (IM_LOAD at each
+// change), and parsing each anew had been ~9% of the CP's thread at BioShock Infinite's title
+// screen. Shared, never changed once loaded; up to 8,192 kept (all dropped past that).
+// Only the machine's threads load here: what they drop is freed on them, and in the VM a block a
+// host thread allocated cannot be (its heap's memory is not mapped there: the device thread's free
+// of a shader pack thread's shader at the clear past 8,192 was a data abort in mimalloc's delayed
+// free, Dishonored's first loading screen). A host thread parses its own (parse_shader).
+static u64 shader_hash(bool pixel, std::span<const u32> words) {
+    u64 h = 0xcbf29ce484222325ull ^ pixel;
+    for (u32 w : words) h = (h ^ w) * 0x100000001b3ull;
+    return h;
+}
+std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
     auto s = std::make_shared<shader>();
     s->pixel = pixel;
     s->words = std::move(words);
-    u64 h = 0xcbf29ce484222325ull ^ pixel;
-    for (u32 w : s->words) h = (h ^ w) * 0x100000001b3ull;
-    s->hash = h;
+    s->hash = shader_hash(pixel, s->words);
     s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
+    if (s->parsed)
+        for (size_t n = 0; n < s->program.steps.size(); ++n) {
+            const auto &st = s->program.steps[n];
+            if (st.what == UCODE::step::kind::vertex_fetch) s->vertex_steps.push_back(static_cast<u16>(n));
+            if (st.what == UCODE::step::kind::texture_fetch) s->texture_steps.push_back(static_cast<u16>(n));
+            if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask)) s->colour_steps.push_back(static_cast<u16>(n));
+            if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.query == 0 && st.tfetch.slot < 32) s->fetch_slots |= 1u << st.tfetch.slot;
+            else if (st.what == UCODE::step::kind::alu) {
+                s->kills |= UCODE::vector_kills(st.op.vector_op) || UCODE::scalar_kills(st.op.scalar_op);
+                for (const auto *o : {&st.op.src[0], &st.op.src[1], &st.op.src[2], &st.op.scalar_a, &st.op.scalar_b})
+                    if (!o->temporary) {
+                        s->constants = std::max(s->constants, o->relative || o->loop_relative ? 256u : std::min(o->index, 255u) + 1);
+                        if (o->relative || o->loop_relative) s->constants_read.fill(~0ull);
+                        else s->constants_read[std::min(o->index, 255u) >> 6] |= u64{1} << (std::min(o->index, 255u) & 63);
+                    }
+            }
+        }
+    for (u32 i = 0; i < s->constants;) {
+        if (!(s->constants_read[i >> 6] >> (i & 63) & 1)) {
+            ++i;
+            continue;
+        }
+        const u32 first = i;
+        while (i < s->constants && (s->constants_read[i >> 6] >> (i & 63) & 1)) ++i;
+        s->constant_runs.emplace_back(static_cast<u16>(first), static_cast<u16>(i - first));
+    }
     return s;
+}
+std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
+    const u64 h = shader_hash(pixel, words);
+    static std::mutex lock;
+    static std::unordered_multimap<u64, std::shared_ptr<shader>> parsed;
+    {
+        const std::lock_guard held(lock);
+        const auto [from, to] = parsed.equal_range(h);
+        for (auto it = from; it != to; ++it)
+            if (it->second->pixel == pixel && it->second->words == words) return it->second;
+    }
+    auto s = parse_shader(pixel, std::move(words));
+    const std::lock_guard held(lock);
+    if (parsed.size() >= 8192) parsed.clear();
+    parsed.emplace(h, s);
+    return s;
+}
+
+bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
+                    u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
+                    const pending_list *pending) {
+    out.reset();
+    unsettled_list = pending;
+    unsettled = pending ? pending->all() : std::span<const pending_surface>{};
+    note_unkept(); // (it had read the last draw capture's: stale where a resolve was recorded since)
+    note_unkept();
+    held_textures = nullptr;
+    out.what = render_command::kind::memory_export;
+    out.initiator = initiator;
+    out.take_context(file);
+    out.take_constants(file, vs.get(), nullptr);
+    std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
+    if (!shader_usable(vs, "vertex", why, why_size)) return false;
+    out.vs = vs;
+    out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+    if (!copy_vertices(*vs, out.vs_met, nullptr, 0, ram, ram_size, out, why, why_size)) return false;
+    if (!out.needs_settle && !copy_textures(*vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
+    if (out.needs_settle) return true;
+    if (overlaps_pending(begin, bytes) && !note_export_reads(begin, bytes, -1, out)) {
+        out.needs_settle = true;
+        out.needs_settle_why = "a memory export's destination in a pending resolve";
+        out.needs_settle_begin = begin, out.needs_settle_end = begin + bytes;
+        return true;
+    }
+    i32 index = 0;
+    if (!copy_memory(ram, ram_size, begin, bytes, out, index, "a memory export's destination", why, why_size)) return false;
+    out.export_memory = index;
+    out.export_begin = begin;
+    out.export_bytes = bytes;
+    out.export_indices = std::move(indices);
+    return true;
 }
 
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size) {
+             bool &recorded, char *why, size_t why_size, const pending_list *pending, texture_index *textures) {
     recorded = false;
-    out = {};
+    const u64 setup_from = part_ticks();
+    out.reset();
+    unsettled_list = pending;
+    unsettled = pending ? pending->all() : std::span<const pending_surface>{};
+    note_unkept();
+    held_textures = textures;
+    if (textures) textures->added.clear(), textures->buffers_added.clear();
     out.initiator = initiator;
-    out.context.assign(file + render_command::CONTEXT_BASE, file + render_command::CONTEXT_BASE + render_command::CONTEXT_COUNT);
+    out.take_context(file);
+    // A colour target in format 0xA (Xenia's k_2_10_10_10_AS_10_10_10_10: 2:10:10:10 unsigned
+    // normalised, the same bits, filtered at 10 bits; Halo 3's): kept as format 2 in the command, so
+    // the renderer and resolves take it as that target. A shared EDRAM's bits are the same.
+    for (u32 i = 0; i < 4; ++i) {
+        u32 &info = out.reg_of(CTX::color_info(i));
+        if (((info >> 16) & 0xf) == 0xa) {
+            report_unmodelled("xenos draw", "a 2:10:10:10 \"as 10:10:10:10\" target (0xA): taken as 2:10:10:10 (2)", info);
+            info = (info & ~(0xfu << 16)) | (2u << 16);
+        }
+    }
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
-    out.vertices.fill(-1);
-    out.textures.fill(-1);
+    type_texture_constants(out.fetch.data(), vs, file);
+    type_texture_constants(out.fetch.data(), ps, file);
+    out.capture_parts[4] += static_cast<u32>(part_ticks() - setup_from);
+    // XBOX360_DEBUG_ONE_TEXTURE=address[,address...] (a debugging aid): a texture whose base is one
+    // of these (dword 1 bits 12-31) reads 1 in every component (its swizzle's selectors all 5).
+    static const std::vector<u32> one_textures = [] {
+        std::vector<u32> v;
+        if (const char *e = test_env("XBOX360_DEBUG_ONE_TEXTURE"))
+            for (const char *p = e; *p;) {
+                char *end{};
+                v.push_back(static_cast<u32>(std::strtoul(p, &end, 16)) & ~0xfffu);
+                if (end == p) break;
+                p = *end == ',' ? end + 1 : end;
+            }
+        return v;
+    }();
+    // XBOX360_DEBUG_SWIZZLE=address:swizzle (a debugging aid): that texture's swizzle (dword 3 bits
+    // 1-12, three bits a component: 0-3 x-w, 4 zero, 5 one) replaced, hex.
+    static const std::pair<u32, u32> swizzle_override = [] {
+        std::pair<u32, u32> r{0, 0};
+        if (const char *e = test_env("XBOX360_DEBUG_SWIZZLE")) {
+            char *colon{};
+            r.first = static_cast<u32>(std::strtoul(e, &colon, 16)) & ~0xfffu;
+            if (colon && *colon == ':') r.second = static_cast<u32>(std::strtoul(colon + 1, nullptr, 16)) & 0xfff;
+        }
+        return r;
+    }();
+    if (swizzle_override.first)
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) == 2 && (c[1] & 0x3fu) == 6 && (c[1] & ~0xfffu) == swizzle_override.first) c[3] = (c[3] & ~(0xfffu << 1)) | (swizzle_override.second << 1);
+        }
+    // XBOX360_DEBUG_SIGNS=address:signs (a debugging aid): that texture's component signs (dword 0
+    // bits 2-9, two bits a component from x: 0 unsigned, 1 signed, 2 unsigned biased, 3 gamma)
+    // replaced, hex: 55 all signed.
+    static const std::pair<u32, u32> signs_override = [] {
+        std::pair<u32, u32> r{0, 0};
+        if (const char *e = test_env("XBOX360_DEBUG_SIGNS")) {
+            char *colon{};
+            r.first = static_cast<u32>(std::strtoul(e, &colon, 16)) & ~0xfffu;
+            if (colon && *colon == ':') r.second = static_cast<u32>(std::strtoul(colon + 1, nullptr, 16)) & 0xff;
+        }
+        return r;
+    }();
+    if (signs_override.first)
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) == 2 && (c[1] & ~0xfffu) == signs_override.first) c[0] = (c[0] & ~(0xffu << 2)) | (signs_override.second << 2);
+        }
+    // XBOX360_DEBUG_ZERO=f3c,d3,... (a debugging aid): textures of a format (fNN, hex) or dimension
+    // (dN) read as zeros (unsigned, the swizzle all zero): a normal map flat, a reflection gone.
+    static const std::vector<u32> zero_kinds = [] {
+        std::vector<u32> v;
+        if (const char *e = test_env("XBOX360_DEBUG_ZERO"))
+            for (const char *p = e; *p;) {
+                char *end{};
+                const char kind = *p++;
+                const u32 n = static_cast<u32>(std::strtoul(p, &end, 16));
+                if (end == p || (kind != 'f' && kind != 'd')) break;
+                v.push_back((kind == 'd' ? 0x100u : 0u) | n);
+                p = *end == ',' ? end + 1 : end;
+            }
+        return v;
+    }();
+    if (!zero_kinds.empty())
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) != 2) continue;
+            const u32 f = c[1] & 0x3f, d = 0x100u | ((c[5] >> 9) & 3);
+            if (std::find(zero_kinds.begin(), zero_kinds.end(), f) == zero_kinds.end() &&
+                std::find(zero_kinds.begin(), zero_kinds.end(), d) == zero_kinds.end())
+                continue;
+            c[0] &= ~(0xffu << 2);
+            c[3] = (c[3] & ~(0xfffu << 1)) | (0x924u << 1);
+        }
+    if (!one_textures.empty())
+        for (u32 slot = 0; slot < 32; ++slot) {
+            u32 *c = &out.fetch[6 * slot];
+            if ((c[0] & 3) == 2 && std::find(one_textures.begin(), one_textures.end(), c[1] & ~0xfffu) != one_textures.end())
+                c[3] = (c[3] & ~(0xfffu << 1)) | (0xb6du << 1);
+        }
+    // The "as 16:16:16:16" formats (0x32-0x35) stay as they are: the renderer decodes them to 16-bit
+    // texels and filters those (texture_as16). Unsigned, biased and gamma components keep that
+    // precision (xenos_texel_signs converts the filtered value itself); signed ones and the integer
+    // number format are taken from the filtered value rounded to a byte, as the 8-bit formats' are.
+    for (u32 slot = 0; slot < 32; ++slot) {
+        const u32 *c = &out.fetch[6 * slot];
+        if ((c[0] & 3) != 2 || !texture_as16(c[1] & 0x3f)) continue;
+        bool rounded = c[3] & 1;
+        for (u32 k = 0; k < 4; ++k) rounded |= ((c[0] >> (2 + 2 * k)) & 3) == 1;
+        if (rounded)
+            report_unmodelled("xenos draw", "an \"as 16:16:16:16\" texture's signed components or integer number format: from the "
+                                            "filtered value rounded to a byte (its other components filtered at 16 bits)", (c[0] >> 2) & 0xff);
+    }
+    std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     const u32 mode = out.reg(CTX::RB_MODECONTROL) & 7;
     const u32 source = (initiator >> 6) & 3;
     if (source != SOURCE_AUTO_INDEX && source != SOURCE_DMA) return fail(why, why_size, "a draw's indices from the packet", initiator);
-    if (mode == MODE_COLOR_DEPTH) {
+    if (mode == MODE_COLOR_DEPTH || mode == MODE_DEPTH) {
+        // Depth only (a Z pass): no colour target written whatever RB_COLOR_MASK says (Xenia's
+        // GetNormalizedColorMask gives none outside colour-and-depth); the pixel shader runs only
+        // for a depth it exports, its kills not discarding (the renderer's recipe_of: Mass Effect's
+        // occlusion query boxes end in Direct3D's alpha test, which would kill them all).
+        // Nor is its colour alpha-tested (RB_COLORCONTROL's bit 3 cleared in the command): Ridge
+        // Racer 6 clears its scene's depth with a depth-only rectangle whose alpha test (greater)
+        // its colour, -0.0 words, would fail everywhere (inferred: its scene draws test against
+        // that clear; Xenia keeps no pixel shader in this mode unless it writes depth).
+        if (mode == MODE_DEPTH) {
+            out.reg_of(CTX::RB_COLOR_MASK) = 0;
+            out.reg_of(CTX::RB_COLORCONTROL) &= ~0x8u;
+        }
         if (!(out.reg(CTX::RB_COLOR_MASK) & 0xffff) && !(out.reg(CTX::RB_DEPTHCONTROL) & 3)) return true; // nothing written
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
         out.vs = vs;
         out.ps = ps;
+        out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+        out.ps_met = UCODE::guards_met(ps->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+        // The shaders' own texture filters (UCODE::program::slot_filters) in place of their fetch
+        // constants' (the pixel shader's where both fetch a slot).
+        for (u32 slot = 0; slot < 32; ++slot) {
+            const u16 f = ps->program.slot_filters[slot] ? ps->program.slot_filters[slot] : vs->program.slot_filters[slot];
+            u32 *c = &out.fetch[6 * slot];
+            if (f && (c[0] & 3) == 2) UCODE::apply_fetch_filters(c, f);
+        }
         // A render target counts only where the pixel shader writes its colour (Xenia's
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
         // The command keeps the normalised mask in RB_COLOR_MASK's place.
         u32 written = 0;
-        for (const auto &st : ps->program.steps)
-            if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask))
-                written |= 0xfu << (4 * st.op.vector_dest);
-        out.context[CTX::RB_COLOR_MASK - render_command::CONTEXT_BASE] &= written;
-        out.alu.assign(file + render_command::ALU_BASE, file + render_command::ALU_BASE + render_command::ALU_COUNT);
+        for (const u16 n : ps->colour_steps)
+            if (const auto &st = ps->program.steps[n]; UCODE::runs(st, out.ps_met)) written |= 0xfu << (4 * st.op.vector_dest);
+        out.reg_of(CTX::RB_COLOR_MASK) &= written;
+        {
+            const part_timer timed{out.capture_parts[5]};
+            out.take_constants(file, vs.get(), ps.get());
+        }
         if (source == SOURCE_DMA) {
             // Indices from memory (Xenia's reading of VGT_DMA_BASE and VGT_DMA_SIZE): the count
             // the initiator gives, at 16 or 32 bits (bit 11), swapped by VGT_DMA_SIZE's bits 30-31.
@@ -323,17 +2159,53 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             out.index_endian = dma_size >> 30;
             const u32 bytes = (initiator >> 16) * (out.index_32 ? 4u : 2u);
             if ((dma_size & 0xffffff) < (initiator >> 16)) return fail(why, why_size, "an index buffer shorter than its draw", dma_size);
-            if (!copy_memory(ram, ram_size, dma_base & ~(out.index_32 ? 3u : 1u), bytes, out, out.indices, "an index buffer", why, why_size))
+            if (overlaps_pending(dma_base & ~(out.index_32 ? 3u : 1u), bytes)) {
+                out.needs_settle = true;
+                out.needs_settle_why = "an index buffer in a pending resolve";
+                out.needs_settle_begin = dma_base & ~(out.index_32 ? 3u : 1u), out.needs_settle_end = out.needs_settle_begin + bytes;
+                return true;
+            }
+            const part_timer timed{out.capture_parts[2]};
+            const u32 at = dma_base & ~(out.index_32 ? 3u : 1u);
+            // Kept by the renderer as vertex buffers are (texture_index's held_buffers): copied only where it lacks
+            // them, from their second sight. Not a quad list's (the renderer makes its triangles' indices of them).
+            // XBOX360_KEEP_INDICES=0: copied for every draw, as before 2026-12-19.
+            static const bool keep_indices = !(test_env("XBOX360_KEEP_INDICES") && test_env("XBOX360_KEEP_INDICES")[0] == '0');
+            if (texture_index *idx = held_textures; keep_indices && idx && bytes && (initiator & 0x3f) != 13 && u64{at} + bytes <= ram_size) {
+                const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
+                const u32 how[4] = {bytes, out.index_32, out.index_endian & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
+                const u64 seed = XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
+                const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, seed, "an index buffer",
+                                                idx->buffers_kept, idx->buffers_hashed);
+                if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
+                    out.index_key = key;
+                    out.index_least = have->second.least, out.index_most = have->second.most;
+                    idx->touch_buffer(have->second);
+                } else {
+                    if (!copy_memory(ram, ram_size, at, bytes, out, out.indices, "an index buffer", why, why_size)) return false;
+                    if (seen_before(*idx, key)) {
+                        index_extent(out, out.index_least, out.index_most);
+                        out.index_key = key;
+                        auto &entry = hold_buffer(*idx, key, bytes);
+                        entry.least = out.index_least, entry.most = out.index_most;
+                    }
+                }
+            } else if (!copy_memory(ram, ram_size, at, bytes, out, out.indices, "an index buffer", why, why_size))
                 return false;
         }
+        const part_timer timed{out.capture_parts[6]};
         return capture_draw(ram, ram_size, out, recorded, why, why_size);
     }
     if (mode == MODE_COPY) {
         if (!shader_usable(vs, "vertex", why, why_size)) return false;
         out.vs = vs;
+        out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
         return capture_resolve(ram, ram_size, out, recorded, why, why_size);
     }
-    return fail(why, why_size, "a draw in an EDRAM mode other than colour-and-depth and copy", out.reg(CTX::RB_MODECONTROL));
+    return fail(why, why_size, "a draw in an EDRAM mode other than colour-and-depth, depth and copy", out.reg(CTX::RB_MODECONTROL));
 }
+
+long captured_draws() { return extent_draw; }
+void dump_draws_from(long draw) { target_dump_base = draw; }
 
 } // namespace XBOX360::XENOS

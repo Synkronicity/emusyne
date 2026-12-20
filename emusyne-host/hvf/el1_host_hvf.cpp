@@ -24,6 +24,7 @@
 #include <map>
 #include <unordered_map>
 #include <vector>
+#include <string>
 #include <algorithm>
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -93,46 +94,58 @@ static void precise_wait_until(uint64_t deadline) {
 struct vcpu_signals;
 static void sleep_until_wake(vcpu_signals &s, uint64_t deadline);
 
-// TLB invalidation must run in the guest. It borrows x9 below the Darwin red zone, and leaves the
-// flags alone. TPIDR_EL1 holds the vCPU's guard record, whose first word is the VPN to invalidate
-// (0: all of EL1); the second form broadcasts, for several vCPUs.
+// TLB invalidation must run in the guest. It borrows x9-x11 below the Darwin red zone, and leaves
+// the flags alone. TPIDR_EL1 holds the vCPU's guard record: its first word the number of VPNs
+// listed after it to invalidate (0: all of EL1); the second form broadcasts, for several vCPUs.
 extern "C" void el1_checkpoint_tlbi();
 extern "C" void el1_checkpoint_tlbi_is();
 asm(".globl _el1_checkpoint_tlbi, _el1_checkpoint_tlbi_is\n"
     ".p2align 2\n"
     "_el1_checkpoint_tlbi:\n"
-    "  sub  sp, sp, #144\n"
-    "  str  x9, [sp]\n"
+    "  sub  sp, sp, #160\n"
+    "  stp  x9, x10, [sp]\n"
+    "  str  x11, [sp, #16]\n"
     "  mrs  x9, TPIDR_EL1\n"
-    "  ldr  x9, [x9]\n"
+    "  ldr  x10, [x9], #8\n"
     "  dsb  ishst\n"
-    "  cbz  x9, 1f\n"
-    "  tlbi vae1, x9\n"
+    "  cbz  x10, 1f\n"
+    "3:\n"
+    "  ldr  x11, [x9], #8\n"
+    "  tlbi vae1, x11\n"
+    "  sub  x10, x10, #1\n"
+    "  cbnz x10, 3b\n"
     "  b    2f\n"
     "1:\n"
     "  tlbi vmalle1\n"
     "2:\n"
     "  dsb  ish\n"
     "  isb\n"
-    "  ldr  x9, [sp]\n"
-    "  add  sp, sp, #144\n"
+    "  ldr  x11, [sp, #16]\n"
+    "  ldp  x9, x10, [sp]\n"
+    "  add  sp, sp, #160\n"
     "  eret\n"
     "_el1_checkpoint_tlbi_is:\n"
-    "  sub  sp, sp, #144\n"
-    "  str  x9, [sp]\n"
+    "  sub  sp, sp, #160\n"
+    "  stp  x9, x10, [sp]\n"
+    "  str  x11, [sp, #16]\n"
     "  mrs  x9, TPIDR_EL1\n"
-    "  ldr  x9, [x9]\n"
+    "  ldr  x10, [x9], #8\n"
     "  dsb  ishst\n"
-    "  cbz  x9, 1f\n"
-    "  tlbi vae1is, x9\n"
+    "  cbz  x10, 1f\n"
+    "3:\n"
+    "  ldr  x11, [x9], #8\n"
+    "  tlbi vae1is, x11\n"
+    "  sub  x10, x10, #1\n"
+    "  cbnz x10, 3b\n"
     "  b    2f\n"
     "1:\n"
     "  tlbi vmalle1is\n"
     "2:\n"
     "  dsb  ish\n"
     "  isb\n"
-    "  ldr  x9, [sp]\n"
-    "  add  sp, sp, #144\n"
+    "  ldr  x11, [sp, #16]\n"
+    "  ldp  x9, x10, [sp]\n"
+    "  add  sp, sp, #160\n"
     "  eret\n"
     ".globl _el1_checkpoint_tlbi_end\n"
     "_el1_checkpoint_tlbi_end:\n");
@@ -154,7 +167,12 @@ void set_timer_handler(timer_handler handler, void *opaque) {
     service_timer_opaque = opaque;
 }
 
+static bool running_guest_code();
+uint64_t host_thread_counter();
 uint64_t guest_counter() {
+    // Code outside the VM (a host thread, as the 360's command processor; a vCPU's thread between its exits) reads the
+    // VM's counter as the host converts it: the host's own cntvct_el0 has another offset.
+    if (!running_guest_code()) return host_thread_counter();
     uint64_t value;
     asm volatile("isb\n mrs %0, cntvct_el0" : "=r"(value)::"memory");
     return value;
@@ -199,6 +217,10 @@ struct vcpu_record {
     bool live{};
     void *stack{};
     uint64_t stack_top{};
+    // The watchpoint slots' generation this vCPU armed (0: none yet), and whether it is stepping
+    // past a hit (its watchpoints off until the step's exit).
+    uint64_t watch_applied{};
+    bool watch_stepping{};
 };
 static constexpr unsigned max_vcpus = 16;
 static unsigned vcpu_count = 1;
@@ -249,8 +271,9 @@ struct vcpu_lease {
 };
 static thread_local vcpu_lease lease;
 
-// A vCPU's guard pages. TPIDR_EL1 points at its record; the TLBI stub reads the first word, the
-// VPN to invalidate, set as a page is armed (0, all of EL1, when one stop armed two).
+// A vCPU's guard pages. TPIDR_EL1 points at its record; the TLBI stub reads its first words, the
+// VPNs to invalidate, listed as pages are armed in one stop (a count of 0: all of EL1, where one
+// stop armed more than the list holds).
 struct guard_state {
     uint64_t page{};
     checkpoint_handler handler{};
@@ -258,10 +281,11 @@ struct guard_state {
     std::atomic<bool> armed{};
 };
 struct vcpu_guards {
-    uint64_t tlbi_vpn{};
+    uint64_t tlbi_count{};
+    uint64_t tlbi_vpns[4]{};
     guard_state pages[guard_pages];
 };
-static_assert(offsetof(vcpu_guards, tlbi_vpn) == 0);
+static_assert(offsetof(vcpu_guards, tlbi_count) == 0 && offsetof(vcpu_guards, tlbi_vpns) == 8);
 static vcpu_guards guards[max_vcpus];
 
 // The calling vCPU's registered guard page, or none.
@@ -279,13 +303,22 @@ struct vcpu_signals {
     // A table edit made outside the VM, its invalidation still to run in the vCPU (request_flush), and that
     // invalidation's retry, queued while the vCPU stood in an asm stub.
     std::atomic<bool> flush{}, reflush_queued{};
+    // In guest code, or about to enter it without looking at `flush` again (settle_resident_edits waits on those).
+    // Set before `flush` is looked at, cleared as hv_vcpu_run returns: with request_flush's store, each sees the other.
+    std::atomic<bool> in_guest{};
     // Its WFI sleeps here: the user event (a wake) or a critical timer (its deadline).
     int queue{-1};
+    // Its timed sleeps may end late (set_lax_sleep): the whole wait on the timer, no spin before the deadline.
+    std::atomic<bool> lax{};
 };
 static vcpu_signals signals[max_vcpus];
 
 unsigned current_vcpu() {
     return this_vcpu ? static_cast<unsigned>(this_vcpu - vcpu_records) : ~0u;
+}
+
+void set_lax_sleep(bool lax) {
+    if (const unsigned v = current_vcpu(); v < max_vcpus) signals[v].lax.store(lax, std::memory_order_relaxed);
 }
 
 // Guest code runs on the vCPU's own stack; its run loop, between exits, on the thread's.
@@ -366,7 +399,7 @@ static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
     }
     if (deadline && deadline <= mach_absolute_time()) return;
     ++timer_sleeps;
-    const uint64_t wake_at = deadline ? deadline - spin_margin_ticks() : 0;
+    const uint64_t wake_at = deadline ? deadline - (s.lax.load(std::memory_order_relaxed) ? 0 : spin_margin_ticks()) : 0;
     if (!deadline || wake_at > mach_absolute_time()) {
         struct kevent64_s timer{};
         if (deadline)
@@ -437,11 +470,22 @@ static std::atomic<uint64_t> adopted_pages{}, forgotten_bytes{};
 // A guest left mid-run: why, set once.
 static std::atomic<bool> guest_abandoned{};
 static char abandon_reason[384];
+// Every vCPU then leaves the VM at its next exit, those asleep woken, so the run that waits for the
+// one left (a frame that needs its worker) ends with the reason rather than running on for ever: a
+// 360 device worker's fault had left the emulation thread inside a frame that never ended, and the
+// GUI's close waiting on it (2026-12-12).
 static void note_abandoned(const char *reason) {
     static std::once_flag once;
     std::call_once(once, [&] {
         std::snprintf(abandon_reason, sizeof abandon_reason, "%s", reason);
         guest_abandoned.store(true, std::memory_order_release);
+        const unsigned n = vcpus_created.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
+            if (!vcpu_records[i].live) continue;
+            signals[i].kicked.store(true, std::memory_order_release);
+            ask_exit(i, signals[i].rekick_queued, &kick_again);
+            wake(i);
+        }
     });
 }
 static std::atomic<uint64_t> payload_returns{}, host_service_calls{};
@@ -451,6 +495,199 @@ static uint64_t deferred_identity_fills{}, identity_copied_bytes{}, demand_races
 // Kicks taken; kicks that found the vCPU inside an asm stub and were sent again.
 static std::atomic<uint64_t> kicks_taken{}, kick_retries{};
 static std::array<host_service_handler, static_cast<size_t>(host_service::count)> host_services{};
+// The vCPU sampler (vcpu_sampling). A row: its kind (1 in the VM: PC, LR and frames; 2 asleep;
+// 3 a system call, its number; 4 elsewhere outside the VM), then the addresses.
+namespace {
+// What it was doing, where (its PC, then the return addresses up its frames), and when (the VM's counter, the last word).
+using vcpu_sample_row = std::array<uint64_t, 21>;
+struct vcpu_sampler {
+    std::atomic<bool> due{}, in_vm{};
+    std::atomic<int64_t> outside{4};
+    std::mutex lock;
+    std::vector<vcpu_sample_row> rows;
+};
+vcpu_sampler vcpu_samplers[max_vcpus];
+std::atomic<bool> vcpu_sampling_on{};
+std::jthread vcpu_sampling_thread;
+
+// EL1_HOST_SAMPLE=name,...: the process's threads of those names sampled too, each tick: halted, its PC and frame chain read,
+// let go (row[0] 5 where it was running, 6 where it waited).
+struct host_sampled {
+    std::string name;
+    thread_act_t thread{};
+    uintptr_t stack_low{}, stack_high{};
+    std::vector<vcpu_sample_row> rows;
+};
+std::vector<host_sampled> host_samples;
+
+void find_host_threads() {
+    const char *const names = getenv("EL1_HOST_SAMPLE");
+    if (!names) return;
+    thread_act_array_t list{};
+    mach_msg_type_number_t count{};
+    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        const pthread_t pt = pthread_from_mach_thread_np(list[i]);
+        char name[64]{};
+        if (pt) pthread_getname_np(pt, name, sizeof name);
+        const std::string all = std::string(",") + names + ",";
+        if (name[0] && all.find(std::string(",") + name + ",") != std::string::npos) {
+            host_sampled h;
+            h.name = name;
+            h.thread = list[i];
+            h.stack_high = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pt));
+            h.stack_low = h.stack_high - pthread_get_stacksize_np(pt);
+            h.rows.reserve(1 << 16);
+            host_samples.push_back(std::move(h));
+        } else mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(list), count * sizeof *list);
+}
+
+// No allocation or lock between the halt and the release: the thread may hold the allocator's.
+void sample_host_thread(host_sampled &h) {
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(h.thread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &n) != KERN_SUCCESS) return;
+    vcpu_sample_row row{};
+    row[0] = info.run_state == TH_STATE_RUNNING ? 5 : 6;
+    if (thread_suspend(h.thread) != KERN_SUCCESS) return;
+    arm_thread_state64_t state{};
+    n = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(h.thread, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state), &n) == KERN_SUCCESS) {
+        row[1] = arm_thread_state64_get_pc(state);
+        row[2] = arm_thread_state64_get_lr(state);
+        uintptr_t fp = arm_thread_state64_get_fp(state);
+        for (size_t k = 3; k + 1 < row.size() && fp >= h.stack_low && fp + 16 <= h.stack_high && !(fp & 15); ++k) {
+            uint64_t frame[2];
+            std::memcpy(frame, reinterpret_cast<const void *>(fp), sizeof frame);
+            if (!frame[1]) break;
+            row[k] = (frame[1] & 0x7fffffffffffull) - 4;
+            if (frame[0] <= fp) break;
+            fp = frame[0];
+        }
+    }
+    row.back() = host_thread_counter();
+    thread_resume(h.thread);
+    h.rows.push_back(row);
+}
+} // namespace
+
+void vcpu_sampling(bool on) {
+    static const char *const spec = getenv("EL1_VCPU_SAMPLE");
+    if (!spec) return;
+    char dir[512]{};
+    const double hz = strtod(spec, nullptr);
+    if (const char *comma = strchr(spec, ',')) snprintf(dir, sizeof dir, "%s", comma + 1);
+    if (hz <= 0 || hz > 20000 || !dir[0]) {
+        std::fprintf(stderr, "[el1] EL1_VCPU_SAMPLE=hz,dir: %s\n", spec);
+        return;
+    }
+    if (on) {
+        if (vcpu_sampling_on.exchange(true)) return;
+        for (auto &sm : vcpu_samplers) {
+            const std::lock_guard held(sm.lock);
+            sm.rows.clear();
+            sm.rows.reserve(1 << 16);
+        }
+        host_samples.clear();
+        find_host_threads();
+        vcpu_sampling_thread = std::jthread([hz](std::stop_token stop) {
+            pthread_setname_np("el1-vcpu-sampler");
+            mach_timebase_info_data_t tb{};
+            mach_timebase_info(&tb);
+            const uint64_t period = static_cast<uint64_t>(1e9 / hz * tb.denom / tb.numer);
+            uint64_t next = mach_absolute_time() + period;
+            while (!stop.stop_requested()) {
+                mach_wait_until(next);
+                next += period;
+                for (auto &h : host_samples) sample_host_thread(h);
+                const unsigned n = vcpus_created.load(std::memory_order_acquire);
+                for (unsigned i = 0; i < n && i < max_vcpus; ++i) {
+                    if (!vcpu_records[i].live) continue;
+                    vcpu_sampler &sm = vcpu_samplers[i];
+                    if (sm.in_vm.load(std::memory_order_acquire)) {
+                        sm.due.store(true, std::memory_order_release);
+                        hv_vcpu_t v = vcpu_records[i].vcpu;
+                        hv_vcpus_exit(&v, 1);
+                    } else {
+                        const int64_t what = sm.outside.load(std::memory_order_relaxed);
+                        vcpu_sample_row row{};
+                        row[0] = what == 1 ? 2 : what == 4 ? 4 : 3;
+                        row[1] = row[0] == 3 ? static_cast<uint64_t>(what >> 8) : 0;
+                        const std::lock_guard held(sm.lock);
+                        row.back() = host_thread_counter();
+                        sm.rows.push_back(row);
+                    }
+                }
+            }
+        });
+        return;
+    }
+    if (!vcpu_sampling_on.exchange(false)) return;
+    vcpu_sampling_thread = {};
+    std::vector<uint64_t> addresses;
+    for (unsigned i = 0; i < max_vcpus; ++i) {
+        vcpu_sampler &sm = vcpu_samplers[i];
+        const std::lock_guard held(sm.lock);
+        if (sm.rows.empty()) continue;
+        char path[600];
+        snprintf(path, sizeof path, "%s/vcpu%u.csv", dir, i);
+        FILE *f = fopen(path, "w");
+        if (!f) { std::fprintf(stderr, "[el1] could not write %s\n", path); continue; }
+        for (const auto &row : sm.rows) {
+            fprintf(f, "%llu", static_cast<unsigned long long>(row[0]));
+            for (size_t k = 1; k + 1 < row.size() && (k < 2 || row[k]); ++k) {
+                fprintf(f, ",%llx", static_cast<unsigned long long>(row[k]));
+                if (row[0] == 1) addresses.push_back(row[k]);
+            }
+            fputc('\n', f);
+        }
+        fclose(f);
+        std::fprintf(stderr, "[el1] vCPU %u: %zu samples to %s\n", i, sm.rows.size(), path);
+        // When each was, a line a row (a reader that keeps the slow pictures' alone: XBOX360_FLIP_TIMES).
+        snprintf(path, sizeof path, "%s/vcpu%u.times", dir, i);
+        if (FILE *times = fopen(path, "w")) {
+            for (const auto &row : sm.rows) fprintf(times, "%llu\n", static_cast<unsigned long long>(row.back()));
+            fclose(times);
+        }
+    }
+    for (auto &h : host_samples) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/host-%s.csv", dir, h.name.c_str());
+        FILE *f = fopen(path, "w");
+        snprintf(path, sizeof path, "%s/host-%s.times", dir, h.name.c_str());
+        FILE *times = fopen(path, "w");
+        for (const auto &row : h.rows) {
+            if (f) fprintf(f, "%llu", static_cast<unsigned long long>(row[0]));
+            for (size_t k = 1; k + 1 < row.size() && row[k]; ++k) {
+                if (f) fprintf(f, ",%llx", static_cast<unsigned long long>(row[k]));
+                addresses.push_back(row[k]);
+            }
+            if (f) fputc('\n', f);
+            if (times) fprintf(times, "%llu\n", static_cast<unsigned long long>(row.back()));
+        }
+        if (f) fclose(f);
+        if (times) fclose(times);
+        std::fprintf(stderr, "[el1] thread %s: %zu samples\n", h.name.c_str(), h.rows.size());
+        mach_port_deallocate(mach_task_self(), h.thread);
+    }
+    host_samples.clear();
+    std::sort(addresses.begin(), addresses.end());
+    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+    char path[600];
+    snprintf(path, sizeof path, "%s/symbols.tsv", dir);
+    if (FILE *f = fopen(path, "w")) {
+        for (const uint64_t a : addresses) {
+            Dl_info info{};
+            if (a && dladdr(reinterpret_cast<void *>(a), &info) && info.dli_sname)
+                fprintf(f, "%llx\t%llx\t%s\n", static_cast<unsigned long long>(a),
+                        static_cast<unsigned long long>(a - reinterpret_cast<uint64_t>(info.dli_saddr)), info.dli_sname);
+        }
+        fclose(f);
+    }
+}
+
 bool set_host_service(host_service service, host_service_handler handler) {
     const auto index = static_cast<size_t>(service);
     if (vm_ever_created || index >= host_services.size() || !handler.invoke ||
@@ -594,8 +831,128 @@ void set_in_place_service(in_place_service service, void *opaque) {
     in_place_opaque = opaque;
 }
 
+// Hardware watchpoints (el1_host.h). The slots as every vCPU arms them: a vCPU loads them into its
+// debug registers before it next enters (apply_watchpoints) and, while one is armed, has its debug
+// exceptions trapped out to the run loop (hv_vcpu_set_trap_debug_exceptions). A watchpoint's exit
+// (EC 0x34, before the access) calls the handler, then the vCPU steps that one instruction with
+// its watchpoints off (MDSCR_EL1.SS and PSTATE.SS); the step's exit (EC 0x32) arms them again.
+struct watch_slot {
+    uint64_t value{}, control{};
+};
+static constexpr unsigned max_watch_slots = 16;
+static std::mutex watch_mutex;
+static watch_slot watch_slots[max_watch_slots];
+static std::atomic<uint64_t> watch_generation{1};
+static watch_handler watch_callback{};
+static void *watch_opaque{};
+static std::atomic<uint64_t> watch_hits{};
+static std::atomic<uint64_t> watch_vcpus{~0ull};
+// MDSCR_EL1: SS (software step) bit 0, MDE (breakpoints and watchpoints) bit 15. PSTATE.SS: bit 21.
+static constexpr uint64_t MDSCR_SS = 1, MDSCR_MDE = 1u << 15, PSTATE_SS = 1u << 21;
+
+// Read as the VM is made, outside it (a Hypervisor call from guest code is not one the VM forwards).
+static std::atomic<unsigned> watch_slot_count{};
+static void read_watchpoint_count() {
+    hv_vcpu_config_t config = hv_vcpu_config_create();
+    uint64_t dfr0{};
+    const bool ok = config && hv_vcpu_config_get_feature_reg(config, HV_FEATURE_REG_ID_AA64DFR0_EL1, &dfr0) == HV_SUCCESS;
+    if (config) os_release(config);
+    // ID_AA64DFR0_EL1.WRPs (bits 20-23): watchpoints less one.
+    watch_slot_count.store(ok ? std::min(static_cast<unsigned>((dfr0 >> 20) & 0xF) + 1, max_watch_slots) : 0u,
+                           std::memory_order_release);
+}
+
+static bool running_guest_code();
+unsigned watchpoint_count() {
+    // Asked outside the VM before it was made: read now (inside it, only what the VM's making read).
+    if (!watch_slot_count.load(std::memory_order_acquire) && !running_guest_code()) read_watchpoint_count();
+    return watch_slot_count.load(std::memory_order_acquire);
+}
+
+bool set_watchpoint(unsigned slot, uint64_t address, uint64_t bytes, bool read, bool write) {
+    if (slot >= watchpoint_count() || !bytes || (!read && !write)) return false;
+    // DBGWCRn_EL1: E (bit 0), PAC 0b11 (EL1 and EL0, bits 1-2), LSC (loads bit 3, stores bit 4), BAS
+    // (the doubleword's bytes, bits 5-12), MASK (low address bits ignored, bits 24-28; BAS all ones).
+    uint64_t value{}, bas{}, mask{};
+    if ((address & 7) + bytes <= 8) {
+        value = address & ~7ull;
+        bas = ((1ull << bytes) - 1) << (address & 7);
+    } else {
+        if (bytes < 8 || (bytes & (bytes - 1)) || (address & (bytes - 1)) || bytes > (1ull << 31)) return false;
+        value = address;
+        bas = 0xFF;
+        mask = static_cast<uint64_t>(__builtin_ctzll(bytes));
+    }
+    const uint64_t control = 1 | (3u << 1) | ((read ? 1u : 0u) << 3) | ((write ? 1u : 0u) << 4) | (bas << 5) | (mask << 24);
+    {
+        const std::lock_guard held(watch_mutex);
+        watch_slots[slot] = {value, control};
+    }
+    watch_generation.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+void clear_watchpoint(unsigned slot) {
+    if (slot >= max_watch_slots) return;
+    {
+        const std::lock_guard held(watch_mutex);
+        watch_slots[slot] = {};
+    }
+    watch_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void set_watch_handler(watch_handler handler, void *opaque) {
+    watch_opaque = opaque;
+    watch_callback = handler;
+}
+
+void set_watch_vcpus(uint64_t mask) {
+    if (watch_vcpus.exchange(mask, std::memory_order_acq_rel) != mask) watch_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// The slots into this vCPU's debug registers (armed, or each off while it steps past a hit), and
+// its debug exceptions trapped while any is armed. On the vCPU's own thread.
+static bool apply_watchpoints(hv_vcpu_t vcpu, unsigned index, uint64_t &applied, bool armed) {
+    watch_slot slots[max_watch_slots];
+    uint64_t generation;
+    {
+        const std::lock_guard held(watch_mutex);
+        std::copy(std::begin(watch_slots), std::end(watch_slots), slots);
+        generation = watch_generation.load(std::memory_order_acquire);
+    }
+    // A vCPU left out (set_watch_vcpus) arms none.
+    if (index >= 64 || !((watch_vcpus.load(std::memory_order_acquire) >> index) & 1))
+        for (watch_slot &slot : slots) slot = {};
+    bool any = false;
+    const unsigned count = watchpoint_count();
+    for (unsigned n = 0; n < count; ++n) {
+        const auto wvr = static_cast<hv_sys_reg_t>(HV_SYS_REG_DBGWVR0_EL1 + 8 * n), wcr = static_cast<hv_sys_reg_t>(HV_SYS_REG_DBGWCR0_EL1 + 8 * n);
+        if (hv_vcpu_set_sys_reg(vcpu, wvr, slots[n].value) != HV_SUCCESS) return false;
+        if (hv_vcpu_set_sys_reg(vcpu, wcr, armed ? slots[n].control : slots[n].control & ~1ull) != HV_SUCCESS) return false;
+        any |= (slots[n].control & 1) != 0;
+    }
+    uint64_t mdscr{};
+    if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, &mdscr) != HV_SUCCESS) return false;
+    mdscr = any ? mdscr | MDSCR_MDE : mdscr & ~MDSCR_MDE;
+    if (hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr) != HV_SUCCESS) return false;
+    if (hv_vcpu_set_trap_debug_exceptions(vcpu, any) != HV_SUCCESS) return false;
+    applied = generation;
+    return true;
+}
+
 extern "C" void el1_in_place_service(const fault_context *context) {
     if (in_place_handler) in_place_handler(in_place_opaque, *context);
+}
+
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
+    uint64_t offset{};
+    hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_CNTV_CTL_EL0, &ctl);
+    hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_CNTV_CVAL_EL0, &cval);
+    hv_vcpu_get_vtimer_offset(cpu, &offset);
+    counter = mach_absolute_time() - offset;
+    masked = false;
+    hv_vcpu_get_vtimer_mask(cpu, &masked);
 }
 
 bool timer_registers::enter_in_place() const {
@@ -621,16 +978,21 @@ static void redirect_to_checkpoint_tlbi(hv_vcpu_t cpu, uint64_t pc) {
 }
 
 // From the timer or kick handler, the vCPU stopped: arm one of its own pages, then the vCPU runs
-// the TLBI stub before the interrupted instruction. Above one vCPU a second page armed in the
-// same stop finds the stub already on its way, and widens it to all of EL1.
+// the TLBI stub before the interrupted instruction. A further page armed in the same stop finds
+// the stub already on its way and joins its list (four; past that, all of EL1).
 bool timer_registers::protect_guard(unsigned index) const {
     guard_state *const guard = own_guard(index);
     if (!guard || !tables_ready) return false;
+    // The vCPU stopped while its guest code held the runtime's lock (arming or disarming a page of
+    // its own): this thread's guard would nest into the guest's unseen and race its depth. Refused:
+    // the caller tries again shortly.
+    if (vcpu_count > 1 && runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self()))
+        return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
-    const bool redirected = vcpu_count > 1 && (pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
-                                               pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is));
+    const bool redirected = pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi) ||
+                            pc == reinterpret_cast<uint64_t>(&el1_checkpoint_tlbi_is);
     if (!redirected && in_exception_stub(pc)) return false;
     const runtime_guard held;
     if (!guard->armed.load(std::memory_order_relaxed) &&
@@ -639,9 +1001,11 @@ bool timer_registers::protect_guard(unsigned index) const {
     guard->armed.store(true, std::memory_order_relaxed);
     vcpu_guards &own = guards[this_vcpu - vcpu_records];
     if (redirected) {
-        own.tlbi_vpn = 0;
+        if (own.tlbi_count && own.tlbi_count < 4) own.tlbi_vpns[own.tlbi_count++] = guard->page >> 12;
+        else own.tlbi_count = 0;
     } else {
-        own.tlbi_vpn = guard->page >> 12;
+        own.tlbi_count = 1;
+        own.tlbi_vpns[0] = guard->page >> 12;
         redirect_to_checkpoint_tlbi(cpu, pc);
     }
     return true;
@@ -679,6 +1043,27 @@ void set_kick_handler(kick_handler handler, void *opaque) {
 
 // hv_vcpus_exit on a vCPU out of hv_vcpu_run is kept: its next run exits at once (measured), so
 // a kick is never lost, however it falls against the run loop's check of the flag.
+// EL1_LATE_LOG=ms (a debugging aid): each sleep that ended that late, each exit the host held that long, and (woke, from
+// the guest) each entry that took that long to reach guest code.
+static double late_ms(uint64_t ticks) {
+    static const mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t b{}; mach_timebase_info(&b); return b; }();
+    return static_cast<double>(ticks) * tb.numer / tb.denom / 1e6;
+}
+static const uint64_t late_log_ticks = [] {
+    const char *const asked = getenv("EL1_LATE_LOG");
+    return asked ? static_cast<uint64_t>(strtod(asked, nullptr) / late_ms(1)) : 0;
+}();
+static std::array<std::atomic<uint64_t>, max_vcpus> run_started{};
+void woke() {
+    if (!late_log_ticks) return;
+    const unsigned v = current_vcpu();
+    uint64_t now;
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+    const uint64_t from = v < max_vcpus ? run_started[v].load(std::memory_order_relaxed) : 0;
+    if (from && now > from && now - from > late_log_ticks)
+        fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: its entry took %.2f ms to reach guest code\n", v, late_ms(now), late_ms(now - from));
+}
+
 bool kick(unsigned vcpu) {
     if (vcpu_count < 2 || vcpu >= vcpus_created) return false;
     signals[vcpu].kicked.store(true, std::memory_order_release);
@@ -700,8 +1085,28 @@ static void kick_again(void *context) {
 static void request_flush() {
     const unsigned created = vcpus_created.load(std::memory_order_acquire);
     for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
-        signals[index].flush.store(true, std::memory_order_release);
+        signals[index].flush.store(true, std::memory_order_seq_cst);
         ask_exit(index, signals[index].reflush_queued, &flush_again);
+    }
+}
+
+void settle_resident_edits() {
+    const unsigned created = vcpus_created.load(std::memory_order_acquire);
+    uint64_t start = 0;
+    for (unsigned index = 0; index < created && index < max_vcpus; ++index) {
+        if (this_vcpu == &vcpu_records[index]) continue; // its own: it is outside guest code, here
+        vcpu_signals &s = signals[index];
+        while (s.flush.load(std::memory_order_seq_cst) && s.in_guest.load(std::memory_order_seq_cst)) {
+            if (!start) start = mach_absolute_time();
+            else if (mach_absolute_time() - start > 2400000) { // ~100 ms at 24 MHz
+                static std::atomic<bool> said{};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "[el1-host] a table edit outside the VM: vCPU %u had not taken its invalidation after 100 ms; "
+                                         "not waited for further\n", index);
+                break;
+            }
+            __builtin_arm_yield();
+        }
     }
 }
 
@@ -729,7 +1134,7 @@ static void take_flush(hv_vcpu_t &cpu, unsigned index) {
         return;
     }
     if (!s.flush.exchange(false, std::memory_order_acquire)) return;
-    guards[index].tlbi_vpn = 0;
+    guards[index].tlbi_count = 0; // the whole TLB (none listed)
     if (!redirected) redirect_to_checkpoint_tlbi(cpu, pc);
 }
 
@@ -740,7 +1145,12 @@ static void take_kick(hv_vcpu_t &cpu, unsigned index) {
     vcpu_signals &s = signals[index];
     uint64_t pc{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
-    if (in_exception_stub(pc)) {
+    // Guest code stopped inside the runtime's lock (a guard page armed or disarmed from guest code)
+    // holds it as this thread: the handler's own guard would nest into it unseen by the guest's,
+    // whose depth it races. Likewise later.
+    const bool in_runtime_lock =
+        vcpu_count > 1 && runtime_lock.owner.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(pthread_self());
+    if (in_runtime_lock || in_exception_stub(pc)) {
         if (!s.rekick_queued.exchange(true)) {
             ++kick_retries;
             request_again(index, &kick_again, 5 * NSEC_PER_USEC);
@@ -1103,6 +1513,8 @@ const char *abandoned_reason() {
     return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
 }
 
+void abandon_guest(const char *reason) { note_abandoned(reason); }
+
 [[noreturn]] void leave(int status) {
     // A pipe a harness reads; its lock may be the abandoned guest's, on another thread.
     if (!ftrylockfile(stdout)) {
@@ -1146,7 +1558,7 @@ static void release_session() {
     in_place_handler = nullptr;
     in_place_opaque = nullptr;
     for (vcpu_guards &own : guards) {
-        own.tlbi_vpn = 0;
+        own.tlbi_count = 0;
         for (guard_state &guard : own.pages) {
             guard.page = 0;
             guard.handler = nullptr;
@@ -1204,6 +1616,7 @@ bool shutdown() {
     }
     vm_live = false;
     release_session();
+    identity_memory::audit("at the end");
     std::fprintf(stderr, "[el1] VM destroyed on owner; payloads=%llu host-services=%llu "
         "demand-maps=%llu (adopted %llu, forgotten %llu KiB) linear-fills=%llu linear-reflects=%llu sysreg-traps=%llu forced-exits=%llu "
         "deferred-identity-fills=%llu identity-copy-bytes=%llu; census:",
@@ -1317,6 +1730,7 @@ int enter(int (*fn)(void *), void *arg) {
         EL1_CHECK(hv_vm_create(cfg));
         vm_live = true;
         os_release(cfg);
+        read_watchpoint_count();
         for (const auto &span : resident_backings)
             EL1_CHECK(mapping_audit::map(reinterpret_cast<void *>(span.host), mapping_audit::no_address, span.ipa,
                                 span.bytes, HV_MEMORY_READ | HV_MEMORY_WRITE, "registered-backing"));
@@ -1542,11 +1956,89 @@ int enter(int (*fn)(void *), void *arg) {
             if (!returned) note_abandoned("its run in the VM stopped at an exception EL1 cannot follow");
         }
     } running;
+    // EL1_TEST_ABANDON_MS=n (a test's): vCPU 1 left as if it had faulted, n ms after its first run.
+    static const uint64_t test_abandon_ms = [] {
+        const char *v = getenv("EL1_TEST_ABANDON_MS");
+        return v ? strtoull(v, nullptr, 10) : 0ull;
+    }();
+    static std::atomic<uint64_t> test_abandon_due{0};
+    if (test_abandon_ms && vcpu_index == 1 && !test_abandon_due.load(std::memory_order_relaxed)) {
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        test_abandon_due.store(mach_absolute_time() + test_abandon_ms * 1000000ull * tb.denom / tb.numer, std::memory_order_relaxed);
+    }
+    uint64_t exit_at = 0, exit_x16 = 0, exit_x0 = 0, exit_x1 = 0;
+    bool exit_slept = false;
+    const uint64_t test_abandon_at = vcpu_index == 1 ? test_abandon_due.load(std::memory_order_relaxed) : 0;
     for (;;) {
+        // Another vCPU was left mid-run (note_abandoned): this one leaves too, the guest with it.
+        if (guest_abandoned.load(std::memory_order_acquire)) return -1;
+        if (test_abandon_at && mach_absolute_time() >= test_abandon_at) {
+            note_abandoned("a test's (EL1_TEST_ABANDON_MS): vCPU 1 left as if it had faulted");
+            return -1;
+        }
         if (first_vcpu) pc_profile::session.before_run(vcpu);
+        if (!this_vcpu->watch_stepping && this_vcpu->watch_applied != watch_generation.load(std::memory_order_acquire))
+            EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
         if (several && signal.kicked.load(std::memory_order_relaxed)) take_kick(vcpu, vcpu_index);
-        if (signal.flush.load(std::memory_order_acquire)) take_flush(vcpu, vcpu_index);
+        signal.in_guest.store(true, std::memory_order_seq_cst);
+        if (signal.flush.load(std::memory_order_seq_cst)) take_flush(vcpu, vcpu_index);
+        vcpu_sampler &sampler = vcpu_samplers[vcpu_index];
+        const bool sampling_now = vcpu_sampling_on.load(std::memory_order_relaxed);
+        if (sampling_now) sampler.in_vm.store(true, std::memory_order_release);
+        if (late_log_ticks) {
+            const uint64_t now = mach_absolute_time();
+            run_started[vcpu_index].store(now, std::memory_order_relaxed);
+            if (exit_at && now - exit_at > late_log_ticks && !exit_slept)
+            {
+                // What it asked for: a system call (hvc 4) by its number, a host service (hvc 6) by the function it names.
+                char what[200];
+                const unsigned ec = static_cast<unsigned>(exit_info->exception.syndrome >> 26), imm = static_cast<unsigned>(exit_info->exception.syndrome & 0xffff);
+                if (ec == 0x16 && imm == 4) snprintf(what, sizeof what, "system call %lld", static_cast<long long>(exit_x16));
+                else if (ec == 0x16 && imm == 6 && exit_x0 == static_cast<uint64_t>(host_service::host_call) && exit_x1) {
+                    Dl_info di{};
+                    dladdr(reinterpret_cast<const void *>(reinterpret_cast<const host_call_request *>(exit_x1)->fn), &di);
+                    snprintf(what, sizeof what, "host call %s", di.dli_sname ? di.dli_sname : "?");
+                } else snprintf(what, sizeof what, "reason %u, class %#x, %u, x0 %llu", exit_info->reason, ec, imm, static_cast<unsigned long long>(exit_x0));
+                fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: an exit took %.2f ms on the host (%s)\n", vcpu_index, late_ms(now), late_ms(now - exit_at), what);
+            }
+            exit_slept = false;
+        }
         EL1_CHECK(hv_vcpu_run(vcpu));
+        if (late_log_ticks) {
+            exit_at = mach_absolute_time();
+            if ((exit_info->exception.syndrome >> 26) == 0x16 || (exit_info->exception.syndrome >> 26) == 0x15) {
+                hv_vcpu_get_reg(vcpu, HV_REG_X16, &exit_x16);
+                hv_vcpu_get_reg(vcpu, HV_REG_X0, &exit_x0);
+                hv_vcpu_get_reg(vcpu, HV_REG_X1, &exit_x1);
+            } else exit_x16 = exit_x0 = exit_x1 = 0;
+        }
+        signal.in_guest.store(false, std::memory_order_release);
+        if (sampling_now) {
+            sampler.in_vm.store(false, std::memory_order_release);
+            sampler.outside.store(4, std::memory_order_relaxed);
+            if (exit_info->reason == HV_EXIT_REASON_CANCELED && sampler.due.exchange(false, std::memory_order_acq_rel)) {
+                vcpu_sample_row row{};
+                row[0] = 1;
+                uint64_t fp{}, sp{};
+                EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &row[1]));
+                EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_LR, &row[2]));
+                EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_FP, &fp));
+                EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL1, &sp));
+                const uint64_t top = this_vcpu->stack_top;
+                for (size_t k = 3; k < row.size() && fp >= sp && fp + 16 <= top && !(fp & 15); ++k) {
+                    uint64_t frame[2];
+                    std::memcpy(frame, reinterpret_cast<const void *>(fp), sizeof frame);
+                    if (!frame[1]) break;
+                    row[k] = frame[1] - 4;
+                    if (frame[0] <= fp) break;
+                    fp = frame[0];
+                }
+                const std::lock_guard held(sampler.lock);
+                row.back() = host_thread_counter();
+                sampler.rows.push_back(row);
+            }
+        }
         const bool profile_interrupt = first_vcpu && pc_profile::session.after_run(vcpu, *exit_info);
         uint64_t g_fpcr, g_fpsr;
         EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &g_fpcr));
@@ -1584,6 +2076,30 @@ int enter(int (*fn)(void *), void *arg) {
         }
         const uint64_t syn = exit_info->exception.syndrome;
         const unsigned ec = static_cast<unsigned>(syn >> 26) & 0x3F;
+        // A watchpoint (from EL1, taken to EL2: EC 0x34), before the access: the handler, then a step
+        // past it with the watchpoints off; the step's exit (EC 0x32) arms them again.
+        if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x34) {
+            ++watch_hits;
+            uint64_t pc{}, mdscr{}, cpsr{};
+            EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc));
+            if (watch_callback)
+                watch_callback(watch_opaque, vcpu_index, pc, exit_info->exception.virtual_address, (syn & (1u << 6)) != 0);
+            EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, false) ? HV_SUCCESS : HV_ERROR);
+            EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, &mdscr));
+            EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr | MDSCR_SS));
+            EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cpsr));
+            EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, cpsr | PSTATE_SS));
+            this_vcpu->watch_stepping = true;
+            continue;
+        }
+        if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x32 && this_vcpu->watch_stepping) {
+            uint64_t mdscr{};
+            this_vcpu->watch_stepping = false;
+            EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, &mdscr));
+            EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr & ~MDSCR_SS));
+            EL1_CHECK(apply_watchpoints(vcpu, vcpu_index, this_vcpu->watch_applied, true) ? HV_SUCCESS : HV_ERROR);
+            continue;
+        }
         if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x01 && (service_timer_handler || several)) {
             // WFI/WFE: guest virtual counter + offset = host absolute time.
             uint64_t ctl{}, compare{}, offset{};
@@ -1591,7 +2107,14 @@ int enter(int (*fn)(void *), void *arg) {
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, &compare));
             EL1_CHECK(hv_vcpu_get_vtimer_offset(vcpu, &offset));
             if (several) {
-                sleep_until_wake(signal, (ctl & 1) && !(ctl & 2) ? compare + offset : 0);
+                vcpu_samplers[vcpu_index].outside.store(1, std::memory_order_relaxed);
+                const uint64_t until = (ctl & 1) && !(ctl & 2) ? compare + offset : 0;
+                sleep_until_wake(signal, until);
+                exit_slept = true;
+                if (late_log_ticks && until)
+                    if (const uint64_t now = mach_absolute_time(); now > until && now - until > late_log_ticks)
+                        fprintf(stderr, "[el1 late] vCPU %u at %.2f ms: its sleep ended %.2f ms late (asked %.2f ms before its end)\n", vcpu_index, late_ms(now), late_ms(now - until), until > exit_at ? late_ms(until - exit_at) : -late_ms(exit_at - until));
+                vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
             } else if ((ctl & 1) && !(ctl & 2)) {
                 const uint64_t target = compare + offset;
                 if (target > mach_absolute_time()) {
@@ -1708,6 +2231,8 @@ int enter(int (*fn)(void *), void *arg) {
                         ri.protection, ri.max_protection, ri.external_pager,
                         identity_memory::contains(pg, pb) ? 1 : 0,
                         file[0] ? file : "<anonymous-or-unidentified>");
+                if (identity_memory::contains(pg, pb)) identity_memory::describe(fva);
+                identity_memory::audit("at the abort");
             }
             uint64_t fp = 0;
             hv_vcpu_get_reg(vcpu, HV_REG_FP, &fp);
@@ -1847,15 +2372,50 @@ int enter(int (*fn)(void *), void *arg) {
             for (int i = 0; i < 8; i++)
                 EL1_CHECK(hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), &f.x[i]));
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X16, &f.x16));
+            // EL1_SVC_CENSUS=seconds: the calls made since the last print, every so often.
+            static const uint64_t census_ticks = [] {
+                const char *v = getenv("EL1_SVC_CENSUS");
+                if (!v) return uint64_t{};
+                mach_timebase_info_data_t tb{};
+                mach_timebase_info(&tb);
+                return static_cast<uint64_t>(strtod(v, nullptr) * 1e9 * tb.denom / tb.numer);
+            }();
             {
                 const runtime_guard held;
                 svc_census[static_cast<int64_t>(f.x16)]++;
+                static uint64_t calls, census_at;
+                static std::map<int64_t, uint64_t> census_last;
+                if (census_ticks && !(++calls & 1023)) {
+                    const uint64_t now = mach_absolute_time();
+                    if (!census_at) census_at = now;
+                    if (now - census_at >= census_ticks) {
+                        std::fprintf(stderr, "[el1] svc census (%.1f s):",
+                                     static_cast<double>(now - census_at) / census_ticks *
+                                         strtod(getenv("EL1_SVC_CENSUS"), nullptr));
+                        for (auto &[nr, count] : svc_census)
+                            if (count != census_last[nr])
+                                std::fprintf(stderr, " %lld:%llu", static_cast<long long>(nr),
+                                             static_cast<unsigned long long>(count - census_last[nr]));
+                        std::fputc('\n', stderr);
+                        census_last = svc_census;
+                        census_at = now;
+                    }
+                }
             }
-            static const int64_t trace_svc = [] {
+            // EL1_TRACE_SVC=nr[/every]: a backtrace of the call (each every'th).
+            static int64_t trace_svc = INT64_MIN;
+            static uint64_t trace_every = 1;
+            static const bool trace_parsed = [] {
                 const char *v = getenv("EL1_TRACE_SVC");
-                return v ? strtoll(v, nullptr, 10) : static_cast<int64_t>(INT64_MIN);
+                if (!v) return true;
+                char *end = nullptr;
+                trace_svc = strtoll(v, &end, 10);
+                if (end && *end == '/') trace_every = std::max<uint64_t>(1, strtoull(end + 1, nullptr, 10));
+                return true;
             }();
-            if (static_cast<int64_t>(f.x16) == trace_svc) {
+            (void)trace_parsed;
+            static std::atomic<uint64_t> trace_seen{};
+            if (static_cast<int64_t>(f.x16) == trace_svc && trace_seen++ % trace_every == 0) {
                 uint64_t bfp = 0, blr = 0;
                 hv_vcpu_get_reg(vcpu, HV_REG_FP, &bfp);
                 hv_vcpu_get_reg(vcpu, HV_REG_LR, &blr);
@@ -1864,7 +2424,7 @@ int enter(int (*fn)(void *), void *arg) {
                 dladdr(reinterpret_cast<void *>(blr), &li);
                 fprintf(stderr, "[el1]   lr=%#llx (%s)\n", static_cast<unsigned long long>(blr),
                         li.dli_sname ? li.dli_sname : "?");
-                for (int d = 0; d < 10 && bfp >= 0x1000 && !(bfp & 7); d++) {
+                for (int d = 0; d < 16 && bfp >= 0x1000 && !(bfp & 7); d++) {
                     const uint64_t nfp = (reinterpret_cast<const uint64_t *>(bfp))[0];
                     const uint64_t rlr = (reinterpret_cast<const uint64_t *>(bfp))[1];
                     Dl_info fi{};
@@ -1878,7 +2438,9 @@ int enter(int (*fn)(void *), void *arg) {
                     bfp = nfp;
                 }
             }
+            vcpu_samplers[vcpu_index].outside.store(2 | (static_cast<int64_t>(f.x16) << 8), std::memory_order_relaxed);
             el1_do_svc(&f);
+            vcpu_samplers[vcpu_index].outside.store(4, std::memory_order_relaxed);
             // The guest's own unmaps, and mappings made over memory: what left the process leaves the VM.
             if (static_cast<int64_t>(f.x16) == SYS_munmap && !f.carry)
                 forget_memory(reinterpret_cast<void *>(f.x[0]), f.x[1]);

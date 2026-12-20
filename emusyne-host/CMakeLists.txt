@@ -136,16 +136,17 @@ function(emusyne_enable_el1 target)
     if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
         # First in the link, so mimalloc's zone takes over (a constructor, run in link order) before any
         # of the target's own static initializers: what libc allocates for them, atexit's blocks among
-        # them, is then mimalloc's, which EL1 owns and which is never given back.
+        # them, is then mimalloc's, which EL1 owns and which is never given back. Its static.c through
+        # hvf/el1_allocator.c: each thread's heap from a pool in the executable's data (the VM's).
         get_target_property(_el1_sources ${target} SOURCES)
         set_property(TARGET ${target} PROPERTY SOURCES
-            ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/mimalloc/src/static.c
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hvf/el1_allocator.c
             ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/mimalloc/src/prim/osx/alloc-override-zone.c
             ${_el1_sources})
         target_include_directories(${target} SYSTEM PRIVATE
             ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/mimalloc/include)
         set_source_files_properties(
-            ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/mimalloc/src/static.c
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hvf/el1_allocator.c
             ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/mimalloc/src/prim/osx/alloc-override-zone.c
             TARGET_DIRECTORY ${target}
             # The allocator's own debug level is chosen explicitly: its level-2 default without

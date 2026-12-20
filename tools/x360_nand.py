@@ -490,17 +490,28 @@ def looks_decrypted(stage, plain):
     return entropy(plain[stage.salt_at + 16:]) < 7.5
 
 
+# CB_B's key, as CB_A makes it (CB_A 1942 0x898-0x924): HMAC(CB_A's key, CB_B's salt, the CPU key),
+# and where CB_A has flag 0x1000 (CB_A 1942's 0x1800; 9188's 0x0800 has not) CB_A's first 16 bytes
+# after those, its flags (bytes 6-7) zeroed.
+def cb_b_key(cb_a_key, cb_a_head, salt, cpu_key):
+    parts = [salt, cpu_key or bytes(16)]
+    if struct.unpack_from('>H', cb_a_head, 6)[0] & 0x1000:
+        parts.append(bytes(cb_a_head[:6]) + bytes(2) + bytes(cb_a_head[8:16]))
+    return hkey(cb_a_key, *parts)
+
+
 def decrypt_chain(stages, key_1bl, cpu_key=None):
     """Each stage's plain form (its key where its salt was) and how its key was made.
 
     CB: HMAC(1BL key, salt). CB_B: HMAC(CB_A key, salt + CPU key). CD and CE: HMAC(previous
-    stage's key, salt); a paired CD of build 1920 or later then takes HMAC(CPU key, that), which
+    stage's key, salt); cb_b_key for a CB_A with flag 0x1000; a paired CD of build 1920 or later then takes HMAC(CPU key, that), which
     imgbuild has commented out for its zero-paired images, so both are tried. CF: HMAC(1BL key,
     salt at 0x20). CG: HMAC(the 16 bytes at 0x330 of the plain CF, salt).
     """
     out = {}
     previous = None
     cf_plain = None
+    cb_a_head = bytes(16)
     for stage in stages:
         note = ''
         if looks_decrypted(stage, stage.blob):
@@ -511,8 +522,9 @@ def decrypt_chain(stages, key_1bl, cpu_key=None):
             continue
         if stage.name in ('CB', 'CB_A'):
             key = hkey(key_1bl, stage.salt)
+            cb_a_head = bytes(stage.blob[:16])
         elif stage.name == 'CB_B':
-            key = hkey(previous, stage.salt, cpu_key or bytes(16))
+            key = cb_b_key(previous, cb_a_head, stage.salt, cpu_key)
             note = 'CPU key mixed in' if cpu_key else 'CPU key taken as zero'
         elif stage.kind == 'CD':
             key = hkey(previous, stage.salt)
@@ -748,11 +760,27 @@ def counter_lines(count, lines):
     return [digits[n * 16:(n + 1) * 16] for n in range(lines)]
 
 
-def fuse_lines(cpu_key, console='phat', cb_ldv=0, update_ldv=0):
+# Fuse line 2, CB's lock-down: CB and the hypervisor take its count as the place of its last burned
+# digit (16 less its trailing zero digits); CB_B 1942 (0x3D1C-0x3DC8) wants it to be CB's own value
+# or one its mask allows (CB+0x3B2: bit n-1 for value n; 1942's 0x0523, values 1, 2, 6, 9 and 11),
+# and on a console of type 1 (phat) digits 3, 4, 6 and 7 unburned. So each CB update burns the one
+# digit of its value: lock-down n is digit n-1.
+def cb_fuse_line(burned):
+    digits = ['0'] * 16
+    for value in burned:
+        if not 1 <= value <= 16:
+            raise SystemExit(f'a CB lock-down value of {value} has no digit in fuse line 2')
+        digits[value - 1] = 'F'
+    return ''.join(digits)
+
+
+def fuse_lines(cpu_key, console='phat', cb_ldv=0, update_ldv=0, cb_burned=None):
     """The twelve lines of Free60's Fusesets page. Line 00 is that page's sample value; each
-    lockdown count is taken as one F digit per update, as its 'FFFF000000000000 (4 updates)'."""
+    lockdown count is taken as one F digit per update, as its 'FFFF000000000000 (4 updates)'. With
+    cb_burned (the CB lock-down values burned), line 2 is cb_fuse_line's instead of cb_ldv F digits."""
     high, low = cpu_key[:8].hex().upper(), cpu_key[8:].hex().upper()
-    return (['C0FFFFFFFFFFFFFF', CONSOLE_LINE[console]] + counter_lines(cb_ldv, 1) +
+    line2 = [cb_fuse_line(cb_burned)] if cb_burned else counter_lines(cb_ldv, 1)
+    return (['C0FFFFFFFFFFFFFF', CONSOLE_LINE[console]] + line2 +
             [high, high, low, low] + counter_lines(update_ldv, 5))
 
 
@@ -779,11 +807,55 @@ def cb_pairing(cpu_key, cb_key, nonce, smc_stored):
     return nonce + hkey(cpu_key, cb_key, nonce, rotsum)
 
 
+# An update's CF paired to one console, as CD 1888 checks it (CD 0x5A8-0x880, called from 0xD44 for
+# each of the two slots, 64 KiB apart from the header's patch offset, the one with the higher target
+# version first). CF+0x10 is the base version it patches (build << 16 | QFE; the kernel CE unpacked
+# at 0 must be it) and CF+0x14 the target. CD decrypts CF with HMAC(1BL key, CF+0x20) and leaves
+# that key at CF+0x20, checks the boot ROM's signature over CF's first 0x20 bytes and everything
+# from 0x330, then: CF+0x220 must be the first 16 bytes of HMAC-SHA1(CPU key, CF[0:0x220] as it
+# then is), CF+0x21B the slot's index, and CF+0x21C CB's pairing word (CB+0x20, handed to CD+0x20)
+# with its low byte replaced by the update sequence in fuse lines 7-11 (CD 0x890). A CF with flag
+# 0x4000 may instead hold that word plus one: an update installed but its fuse not yet burned.
+# None of this is under the signature: an update installer writes it, and also CF+0x30 (CF 17559
+# 0x3E8-0x570): where CG goes on past the slot. CF reads the flash header's slot size (+0x70; 0 is
+# 64 KiB), takes what of CG fits in the slot after CF, then a big-endian 16-bit count of 16 KiB
+# blocks at CF+0x30 and that many block numbers after it, the rest of CG in their order.
+def pair_cf(stored, key_1bl, cpu_key, slot, word, cg_blocks=()):
+    salt = bytes(stored[0x20:0x30])
+    key = hkey(key_1bl, salt)
+    plain = bytearray(stage_crypt(bytes(stored), 0x20, key, key))
+    listed = struct.pack(f'>{len(cg_blocks) + 1}H', len(cg_blocks), *cg_blocks)
+    if len(listed) > 0x1E0:
+        raise SystemExit(f'{len(cg_blocks)} CG blocks are more than CF+0x30 can list')
+    plain[0x30:0x30 + len(listed)] = listed
+    plain[0x21B] = slot
+    plain[0x21C:0x220] = struct.pack('>L', word)
+    plain[0x220:0x230] = hkey(cpu_key, bytes(plain[:0x220]))
+    return stage_crypt(bytes(plain), 0x20, key, salt)
+
+
+def update_pair(blob):
+    """(CF, CG) as an update stores them, CF first and CG at the next 16 bytes (xboxupd.bin), CG
+    as long as CF+0x1C says (CF copies that much)."""
+    magic, _build, _qfe, _flags, _entry, size = STAGE.unpack_from(blob, 0)
+    if magic != b'CF':
+        raise SystemExit('the update does not start with a CF')
+    at = (size + 0xF) & ~0xF
+    cg_span = struct.unpack_from('>L', blob, 0x1C)[0]
+    cg_magic = blob[at:at + 2]
+    if cg_magic != b'CG' or at + cg_span > len(blob):
+        raise SystemExit(f'no CG of {cg_span:#x} bytes after the CF at {at:#x}')
+    return bytes(blob[:size]), bytes(blob[at:at + cg_span])
+
+
 def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payloads=(),
-                megabytes=16, zero_pair=True, salt=bytes(16), copyright=None, fill=0xFF, pair_cb=None):
+                megabytes=16, zero_pair=True, salt=bytes(16), copyright=None, fill=0xFF, pair_cb=None,
+                update=None, update_ldv=0):
     """imgbuild's layout: header, SMC at 0x1000, keyvault at 0x4000, CB/CD/CE from 0x8000, the
     update pair at the next 16 KiB boundary, then whatever payloads were asked for. pair_cb, 16
-    bytes, pairs CB to the CPU key and the SMC image (cb_pairing) in place of zero pairing."""
+    bytes, pairs CB to the CPU key and the SMC image (cb_pairing) in place of zero pairing.
+    update, an update's CF and CG as stored (xboxupd.bin), goes in the first update slot, its CF
+    paired to the CPU key, CB's pairing and the update sequence update_ldv (pair_cf)."""
     stages = dict(stages or {})
     smc_stored = smc_crypt((smc or b'').ljust(SMC_BYTES, b'\0')[:SMC_BYTES], False)
     if pair_cb is not None and (not cpu_key or len(pair_cb) != 16):
@@ -814,12 +886,17 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
         salt = plain[0x10:0x20] if any(plain[0x10:0x20]) else default_salt
         if name in ('CB', 'CB_A'):
             key = hkey(key_1bl, salt)
-            if pair_cb is not None:
+            # A split CB's pairing is CB_B's (it hands CB_B+0x20 to CD+0x20); CB_A's stays zero.
+            if pair_cb is not None and name == 'CB':
                 plain = plain[:0x20] + cb_pairing(cpu_key, key, pair_cb, smc_stored) + plain[0x40:]
-            elif zero_pair:
+            elif zero_pair or pair_cb is not None:
                 plain = plain[:0x20] + bytes(0x20) + plain[0x40:]
         elif name == 'CB_B':
-            key = hkey(previous, salt, cpu_key or bytes(16))
+            key = cb_b_key(previous, stages['CB_A'], salt, cpu_key)
+            # CB_B 1942 copies its +0x20 to CD+0x20, where CD's update check finds the pairing word
+            # (pair_cf); whether it checks +0x30 as CB 1888 does is not known, so it is made the same.
+            if pair_cb is not None:
+                plain = plain[:0x20] + cb_pairing(cpu_key, key, pair_cb, smc_stored) + plain[0x40:]
         else:
             key = hkey(previous, salt)
             if name == 'CD' and cpu_key and not zero_pair and 'CB_B' not in stages:
@@ -830,6 +907,23 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
         offset += len(blob)
     base_size = (offset + 0x3FFF) & ~0x3FFF
     salt = default_salt
+    if update is not None:
+        if pair_cb is None or 'CF' in stages:
+            raise SystemExit('an update needs a paired CB (--pair-cb) and no --cf/--cg')
+        cf, cg = update_pair(update)
+        word = int.from_bytes(pair_cb[:3], 'big') << 8 | update_ldv
+        # 64 KiB slots, as CD 1888 has them: what of CG does not fit after CF goes in whole
+        # blocks past both slots, listed at CF+0x30.
+        cf_span = (len(cf) + 0xF) & ~0xF
+        first = min(len(cg), UPDATE_SLOT - cf_span)
+        blocks = []
+        at = base_size + UPDATE_SLOTS
+        for start in range(first, len(cg), SMALL_BLOCK):
+            put(at, cg[start:start + SMALL_BLOCK], f'CG block {len(blocks)}')
+            blocks.append(at // SMALL_BLOCK)
+            at += SMALL_BLOCK
+        put(base_size, pair_cf(cf, key_1bl, cpu_key, 0, word, blocks), 'CF')
+        put(base_size + cf_span, cg[:first], 'CG')
     if 'CF' in stages:
         plain = stages['CF']
         if zero_pair:
@@ -850,7 +944,7 @@ def build_image(key_1bl=None, cpu_key=None, stages=None, smc=None, kv=None, payl
     # 1) and boots CE alone; from a paired CB it reads the two update slots (CD 0x04000C14), whose
     # offset must be 16 KiB-aligned, past CE and leave UPDATE_SLOTS bytes in the flash (else panic
     # B5): empty, erased ones are a console with no update yet.
-    slot = base_size if 'CF' in stages or pair_cb is not None else 0
+    slot = base_size if 'CF' in stages or update is not None or pair_cb is not None else 0
     header = make_header(cf1_offset=slot, patch_offset=slot, copyright=copyright[:64])
     put(0, header.ljust(0x200, b'\0'), 'header')
     return Image(image)
@@ -935,7 +1029,8 @@ def file_system(files, first_block, last_block, reserved_blocks):
     return root_block, b''.join(pages), blocks
 
 
-UPDATE_SLOTS = 0x20000  # two 64 KiB update slots
+UPDATE_SLOT = 0x10000
+UPDATE_SLOTS = 2 * UPDATE_SLOT  # two 64 KiB update slots
 
 
 def full_image(boot, smc_config, megabytes=16, files=None):
@@ -1126,7 +1221,8 @@ def cmd_build(args):
                         smc=read_file(args.smc) if args.smc else None,
                         kv=read_file(args.kv) if args.kv else None,
                         payloads=payloads, megabytes=args.size_mb, zero_pair=not args.paired,
-                        pair_cb=bytes.fromhex(args.pair_cb) if args.pair_cb else None)
+                        pair_cb=bytes.fromhex(args.pair_cb) if args.pair_cb else None,
+                        update=read_file(args.update) if args.update else None, update_ldv=args.update_ldv)
     image.save(args.out, None if args.logical else args.meta)
     print(f'{args.out}: {os.path.getsize(args.out):#x} bytes, '
           + ('logical pages only' if args.logical else f'with spare bytes, layout {args.meta}'))
@@ -1239,7 +1335,8 @@ def cmd_kv(args):
 
 def cmd_fuses(args):
     cpu_key = parse_key(args.cpu_key, 'CPU key')
-    lines = fuse_lines(cpu_key, args.console, args.cb_ldv, args.update_ldv)
+    burned = [int(v) for v in args.cb_burned.split(',')] if args.cb_burned else None
+    lines = fuse_lines(cpu_key, args.console, args.cb_ldv, args.update_ldv, burned)
     with open(args.out, 'w') as f:
         f.writelines(f'fuseset {n:02d}: {line}\n' for n, line in enumerate(lines))
     with open(os.path.splitext(args.out)[0] + '.bin', 'wb') as f:
@@ -1320,6 +1417,10 @@ def main(argv=None):
     p.add_argument('--paired', action='store_true', help='keep pairing bytes; mix the CPU key into CD')
     p.add_argument('--pair-cb', metavar='HEX16', help="pair CB to the CPU key and the SMC image (cb_pairing), "
                    "these 16 bytes at CB+0x20: a retail console's CB, not a manufacturing one's")
+    p.add_argument('--update', metavar='XBOXUPD', help="an update's CF and CG as stored (a system update's "
+                   "xboxupd.bin), put in the first slot with its CF paired to this console (pair_cf); needs --pair-cb")
+    p.add_argument('--update-ldv', type=int, default=0,
+                   help='with --update, the update sequence the CF is paired to: fuse lines 7-11 must hold it')
     p.set_defaults(run=cmd_build)
     p = sub.add_parser('full'); p.add_argument('out'); p.add_argument('boot')
     p.add_argument('--smc-config', required=True)
@@ -1345,6 +1446,8 @@ def main(argv=None):
     p = sub.add_parser('fuses'); p.add_argument('out'); p.add_argument('--cpu-key', required=True)
     p.add_argument('--console', default='phat', choices=sorted(CONSOLE_LINE))
     p.add_argument('--cb-ldv', type=int, default=0); p.add_argument('--update-ldv', type=int, default=0)
+    p.add_argument('--cb-burned', metavar='N,N,...', help='the CB lock-down values burned, one digit each '
+                   '(cb_fuse_line), in place of --cb-ldv F digits')
     p.set_defaults(run=cmd_fuses)
     p = sub.add_parser('cpukey'); p.add_argument('action', choices=('gen', 'check'))
     p.add_argument('key', nargs='?'); p.add_argument('--seed', type=int); p.set_defaults(run=cmd_cpukey)

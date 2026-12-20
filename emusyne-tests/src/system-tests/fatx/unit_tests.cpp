@@ -248,6 +248,85 @@ void checker_finds() {
     }
 }
 
+u32 be32(const u8 *p) { return u32(p[0]) << 24 | u32(p[1]) << 16 | u32(p[2]) << 8 | p[3]; }
+
+void xbox360_volumes() {
+    // A 360 drive the size the emulator makes (39,070,080 sectors), its four partitions formatted: the
+    // chain maps as the 17559 kernel reads them (an entry per cluster and one more, 16-bit below
+    // 0xFFF0 entries): data 0x378000 bytes of 32-bit entries, compat 0x9000 of 16-bit, caches 0x81000.
+    fatx::piece_io disk(u64(39070080) * 512);
+    std::string error;
+    const u64 maps[]{0x378000, 0x9000, 0x81000, 0x81000};
+    u32 n = 0;
+    for (const fatx::xbox360_partition &p : fatx::xbox360_partitions) {
+        fatx::format_options options;
+        options.zeroed = true;
+        options.kind = fatx::family::xbox360;
+        options.volume_id = 0x6B11DE74 + n;
+        const u64 size = p.size ? p.size : disk.size() - p.offset;
+        check(fatx::format(disk, p.offset, size, options, error), std::string("format 360 ") + p.name + ": " + error);
+        u8 head[16]{}, map[8]{}, root = 0;
+        check(disk.read(p.offset, head) && disk.read(p.offset + 0x1000, map) && disk.read(p.offset + 0x1000 + maps[n], {&root, 1}),
+              "read back");
+        check(!std::memcmp(head, "XTAF", 4) && be32(head + 4) == 0x6B11DE74 + n && be32(head + 8) == 32 && be32(head + 12) == 1,
+              std::string(p.name) + "'s header, big-endian");
+        const bool narrow = n == 1;
+        check(narrow ? (map[0] == 0xFF && map[1] == 0xF8 && map[2] == 0xFF && map[3] == 0xFF)
+                     : (be32(map) == 0xFFFFFFF8 && be32(map + 4) == 0xFFFFFFFF),
+              std::string(p.name) + "'s media mark and root chain, big-endian");
+        check(root == 0xFF, std::string(p.name) + "'s root right after its chain map");
+        fatx::volume v;
+        check(v.open_xbox360_partition(disk, p.name) && v.kind() == fatx::family::xbox360 && v.wide() == !narrow &&
+                  v.epoch() == 1980 && v.check().clean(),
+              std::string("open ") + p.name + ": " + v.error());
+        ++n;
+    }
+    check(fatx::find_xbox360_partition("DATA") && !fatx::find_xbox360_partition("E"), "360 partitions by name");
+
+    // Files on the data partition: the entries' fields big-endian, times from 1980.
+    fatx::volume data;
+    check(data.open_xbox360_partition(disk, "data"), "open data");
+    const u32 when = fatx::encode_time({2026, 12, 8, 9, 51, 26}, data.epoch());
+    check(when >> 16 == 0x5D88 && fatx::time_text(when, data.epoch()) == "2026-12-08 09:51:26",
+          "a 360 time as the 17559 dashboard writes it");
+    const fatx::times t{when, when, when};
+    const std::vector<u8> tu = pattern(15126528, 9);
+    check(data.make_directories("Content/0000000000000000/5454085D/000B0000", t) &&
+              data.write_file("Content/0000000000000000/5454085D/000B0000/tu00000003_00000000", tu, t) && data.flush(),
+          "a title update written: " + data.error());
+    fatx::entry e;
+    check(data.stat("content/0000000000000000/5454085d/000b0000/TU00000003_00000000", e) && e.size == tu.size(),
+          "stat it");
+    std::vector<u8> back;
+    check(data.read("Content/0000000000000000/5454085D/000B0000/tu00000003_00000000", back) && back == tu, "read it back");
+    const fatx::check_report r = data.check();
+    check(r.clean() && r.files == 1 && r.directories == 5, // the root counted
+          "the data partition checks clean: " + std::to_string(r.files) + " files, " + std::to_string(r.directories) +
+              " folders, " + std::to_string(r.errors) + " errors, " + std::to_string(r.lost_clusters) + " lost" +
+              (r.messages.empty() ? std::string() : ": " + r.messages[0]));
+    // The root's first entry, "Content": first cluster 2 and the time, big-endian on the disk.
+    u8 raw[64]{};
+    check(disk.read(0x130EB0000 + 0x1000 + 0x378000, raw), "read the root");
+    check(raw[0] == 7 && !std::memcmp(raw + 2, "Content", 7) && raw[9] == 0xFF && be32(raw + 44) == 2 && be32(raw + 48) == 0 &&
+              be32(raw + 52) == when,
+          "a 360 directory entry");
+    // 16-bit entries big-endian: a two-cluster file on compat chains 2 -> 3.
+    fatx::volume compat;
+    check(compat.open_xbox360_partition(disk, "compat") && compat.write_file("a", pattern(20000, 1), t) && compat.flush(),
+          "a file on compat");
+    u8 chain[8]{};
+    check(disk.read(0x120EB0000 + 0x1000 + 4, chain) && chain[0] == 0x00 && chain[1] == 0x03 && chain[2] == 0xFF &&
+              chain[3] == 0xFF,
+          "compat's chain map, 16-bit big-endian");
+    // An original Xbox volume is not one of these.
+    fatx::piece_io xbox(u64(8) << 30);
+    fatx::format_options options;
+    options.zeroed = true;
+    check(fatx::format(xbox, 0x130EB0000, xbox.size() - 0x130EB0000, options, error), "an original Xbox volume");
+    fatx::volume refused;
+    check(!refused.open_xbox360_partition(xbox, "data"), "refused as a 360 partition");
+}
+
 } // namespace
 
 int run_unit() {
@@ -258,6 +337,8 @@ int run_unit() {
     full_volume();
     read_only();
     checker_finds();
+    xbox360_volumes();
+    xbox_content_tests();
     return finish("unit");
 }
 

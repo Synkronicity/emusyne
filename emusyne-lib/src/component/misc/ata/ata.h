@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
 #include <vector>
 #include "helpers/int.h"
 #include "component/scsi/scsi_device.h"
@@ -20,6 +21,8 @@ struct core {
     enum class endpoint_kind { channel, disk, packet };
     endpoint_kind endpoint{endpoint_kind::channel};
     bool dma_supported{};
+    // Each packet command printed with its status, sense and reply length (a machine's debug switch).
+    bool trace_packets{};
     u8 transfer_mode{};
     bool dma_pending{}, dma_to_host{};
 #if defined(PC_IRQ_CENSUS)
@@ -33,11 +36,17 @@ struct core {
     // A read or a flush the host has not finished: the drive is busy until take_late finds it over.
     enum class late_kinds : u8 { none, read, write, flush, packet };
     late_kinds late{late_kinds::none};
+    // When the host was asked (late_begun): a request the guest drops, or one the host is slow over,
+    // is told (late_report).
+    std::chrono::steady_clock::time_point late_since{};
+    void late_begun() { if (late != late_kinds::none) late_since = std::chrono::steady_clock::now(); }
+    void late_report(const char *what) const;
     disc_answers (*start_at)(void *context, u64 offset, u8 *out, u64 bytes){};
     disc_answers (*take_at)(void *context, u8 *out, u64 bytes){};
     disc_answers (*start_write_at)(void *context, u64 offset, const u8 *in, u64 bytes){};
     void (*drop_at)(void *context){};
     void drop_late() {
+        if (late != late_kinds::none) late_report("dropped by the guest (a new command or a reset) before the host finished it");
         if (late != late_kinds::none && drop_at) drop_at(io_context);
         late = late_kinds::none;
     }
@@ -55,6 +64,11 @@ struct core {
     bool (*flush_at)(void *context){};
     void *io_context{};
     u32 cyls{}, heads{}, spt{};
+    // IDENTIFY's strings, as many characters as their fields (space-padded): serial 20, firmware
+    // revision 8, model 40. A machine whose software checks them sets its own.
+    const char *identity_serial{"EMU00000000000000000"};
+    const char *identity_firmware{"1.0     "};
+    const char *identity_model{"EMUSYNE HARD DISK                       "};
 
     // task-file registers
     u8 features{}, error{}, sec_count{}, lba0{}, lba1{}, lba2{}, drvhead{}, status{0x50}, devctl{};

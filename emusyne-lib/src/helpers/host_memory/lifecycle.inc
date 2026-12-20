@@ -169,9 +169,20 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     auto *mapping_flags = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
     auto *listed_page = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
     auto *initial_context = new window_context();
+    // Its alias lists too, as every later context's (allocate_context): it is reused for other keys once the contexts run
+    // out, and a revoke by physical page finds its mappings only by them.
+    initial_context->alias_head = static_cast<u32 *>(calloc(ram_size >> 12, sizeof(u32)));
+    initial_context->alias_next = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    initial_context->alias_prev = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    initial_context->alias_listed = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
     const bool policy_arrays = policy_setup_arrays(*initial_context);
-    if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page || !policy_arrays) {
+    if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page || !policy_arrays || !initial_context->alias_head ||
+        !initial_context->alias_next || !initial_context->alias_prev || !initial_context->alias_listed) {
         policy_setup_failed(*initial_context);
+        free(initial_context->alias_head);
+        free(initial_context->alias_next);
+        free(initial_context->alias_prev);
+        free(initial_context->alias_listed);
         delete initial_context;
         free(listed_page);
         free(mapping_flags);
@@ -211,6 +222,10 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     vcpu().mapped_linear_page = mapped_linear_page;
     vcpu().mapping_flags = mapping_flags;
     vcpu().listed_page = listed_page;
+    vcpu().alias_head = initial_context->alias_head;
+    vcpu().alias_next = initial_context->alias_next;
+    vcpu().alias_prev = initial_context->alias_prev;
+    vcpu().alias_listed = initial_context->alias_listed;
     g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log.protected_page.assign(ram_size >> 12, 0);
     g_backing.protection.reasons.assign(ram_size >> 12, 0);
@@ -358,12 +373,12 @@ void teardown() {
 #endif
     close_backing(g_backing.ram_fd);
     g_backing.machine = nullptr;
-    g_backing.ram = g_backing.host_ram = g_backing.lfb = vcpu().read_window = vcpu().write_window = vcpu().window_pool = nullptr;
-    vcpu().physical_page = nullptr;
-    vcpu().mapped_linear_page = nullptr;
-    vcpu().mapping_flags = vcpu().listed_page = nullptr;
-    vcpu().current = nullptr;
-    vcpu().mapped_linear_pages = 0;
+    g_backing.ram = g_backing.host_ram = g_backing.lfb = nullptr;
+    // Every vCPU's record, not only the calling thread's (vcpu()): each points into the contexts
+    // freed above. Left set, a vCPU's next select_context for the same key (the next machine's
+    // first, at boot) found its freed `current` and handed out its dispatch aperture (the Xbox
+    // 360's second game in one GUI session: an unowned fault, 2026-12-10).
+    for (vcpu_state &state : g_vcpus) state = vcpu_state{};
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
     g_geometry.window_bytes = g_geometry.window_span = g_geometry.window_pool_bytes = 0;
     g_geometry.window_leading_guard = 0;

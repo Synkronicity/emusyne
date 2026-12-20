@@ -89,6 +89,32 @@ int main() {
     wr(a, 0x8, 0x1e000001, t3, m);
     check(!(rd(a, 0x8, t3, m) & 1), "bit 0 written back: clear");
 
+    // A host stall inside the kernel's interrupt: it read "finished" and the position, set the last
+    // valid descriptor one behind it, then stalled while machine time ran on past the whole ring
+    // before its write-back. The engine holds 16 descriptors past the unanswered interrupt instead
+    // of reaching the last valid one (where the write-back would clear "finished" and leave
+    // "waiting": the kernel's next interrupt then does nothing, and its submit waits for ever).
+    {
+        XBOX360::AUDIO::core b;
+        b.reset();
+        wr(b, 0x0, 0x1000, 0, m);
+        wr(b, 0x4, 31u << 8, 0, m);
+        wr(b, 0x8, 0x1f000000, 0, m);
+        const u64 s1 = cycles_for(0x300 * 5 + 0x10);
+        const u32 c = rd(b, 0x8, s1, m);
+        const u32 idx = rd(b, 0x4, s1, m) & 31;
+        check((c & 0x8) && idx == 5, "five descriptors played, \"finished\" unanswered since the first");
+        wr(b, 0x4, ((idx - 1) & 31) << 8, s1, m);
+        const u64 s2 = s1 + cycles_for(0x300 * 40);
+        check((rd(b, 0x4, s2, m) & 31) == 17 && b.engines[0].holds == 1,
+              "the interrupt unanswered through 16 more descriptors: held at descriptor 17");
+        wr(b, 0x8, c, s2, m);
+        const u32 c2 = rd(b, 0x8, s2, m);
+        check(!(c2 & 0xc) && !b.engines[0].waiting, "the write-back: no status left, not waiting");
+        check((rd(b, 0x4, s2 + cycles_for(0x300), m) & 31) == 18 && (rd(b, 0x8, s2 + cycles_for(0x300), m) & 0x8),
+              "plays on from where it held: the next descriptor finished, the interrupt up");
+    }
+
     if (failures) {
         std::printf("xbox360-audio-tests: %d failed\n", failures);
         return 1;

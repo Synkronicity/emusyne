@@ -9,6 +9,13 @@ namespace sha1 {
 
 using digest = std::array<u8, 20>;
 
+// SHA-1's compression of `count` 64-byte blocks into h: the host's SHA instructions where it has
+// them (ARMv8's; x86's SHA extensions not yet), else compress_blocks_portable, which gives the same.
+void compress_blocks(u32 (&h)[5], const u8 *blocks, size_t count);
+void compress_blocks_portable(u32 (&h)[5], const u8 *blocks, size_t count);
+// Whether compress_blocks uses the host's SHA instructions.
+[[nodiscard]] bool compress_is_native();
+
 struct context {
     void update(std::span<const u8> bytes);
     [[nodiscard]] digest finish() const;

@@ -2,10 +2,17 @@
 // 1888 kernel's EDRAM training shaders (its test pattern's vertex and pixel shaders, its resolve's
 // vertex shader, as its ring loads them), what the parse refuses, and the tiled offsets covering a
 // macro tile once each.
+#include <array>
 #include <cstdio>
 #include <set>
+#include <tuple>
 #include <vector>
 
+#include <bit>
+#include <cstring>
+
+#include "system/xbox360/xenos_draw.h"
+#include "system/xbox360/xenos_export.h"
 #include "system/xbox360/xenos_tiling.h"
 #include "system/xbox360/xenos_ucode.h"
 
@@ -30,6 +37,41 @@ const std::vector<u32> PS = {0x00011002, 0x00001200, 0xc4000000, 0x00001003, 0x0
                              0x50080001, 0x1f1ff688, 0x00004000, 0xc80f8000, 0x00000000, 0xc2000000};
 const std::vector<u32> RESOLVE_VS = {0x10011002, 0x00001200, 0xc4000000, 0x00000000, 0x1003c200, 0x22000000,
                                      0x05f80000, 0x00253b48, 0x00000002, 0xc80f803e, 0x00000000, 0xc2000000};
+
+// BioShock Infinite's GPU memory copy (on 17559, after its logos): eight 16:16:16:16 fetches of a
+// vertex's 64 bytes, its index times 8 (c255.w) less c6.x, two exports of four elements to c5's
+// stream, the second at the index + 4 (c255.z).
+const std::vector<u32> COPY_VS = {
+    0xf5556005, 0x400b1203, 0x12003025, 0x00000002, 0x600fc600, 0x12000000, 0x00000002, 0x5015c600, 0x12000000, 0x00000000,
+    0x101ac200, 0x12000000, 0x00000000, 0x0005c400, 0x22000000, 0x3df88000, 0x001a24c1, 0x00000010, 0x05f87000, 0x401a24c1,
+    0x00000210, 0x05f86000, 0x401a24c1, 0x00000410, 0x05f85000, 0x401a24c1, 0x00000610, 0x3df84000, 0x001a24c1, 0x00000810,
+    0x05f83000, 0x401a24c1, 0x00000a10, 0x05f82000, 0x401a24c1, 0x00000c10, 0x05f81000, 0x401a24c1, 0x00000e10, 0xc8010000,
+    0x026c6c00, 0xa0000600, 0xa8100000, 0x00000000, 0xc20000ff, 0xc80f8020, 0x006c6000, 0x8b00ff05, 0xc80f8021, 0x00000000,
+    0xe2080800, 0xc80f8022, 0x00000000, 0xe2070700, 0xc80f8023, 0x00000000, 0xe2060600, 0xc80f8024, 0x00000000, 0xe2050500,
+    0xb0100000, 0x000000c0, 0xc20000ff, 0xc80f8020, 0x006c6000, 0x8b00ff05, 0xc80f8021, 0x00000000, 0xe2040400, 0xc80f8022,
+    0x00000000, 0xe2030300, 0xc80f8023, 0x00000000, 0xe2020200, 0xc80f8024, 0x00000000, 0xe2010100, 0xc80f803e, 0x046c6c00,
+    0xa580ff00, 0x00000000, 0x00000000, 0x00000000};
+
+// BioShock Infinite's loop (17559, a pixel shader at frame ~9900 free running): three execs, a
+// loop_start on loop constant 31 (skipping to 7), two execs (with two texture fetches), its
+// loop_end, an alloc and the exec_end.
+const std::vector<u32> LOOP_PS = {
+    0x00006005, 0x600b1200, 0x12000000, 0x00002011, 0x00071200, 0x7000001f, 0x02506013, 0x30191200, 0x12000000, 0x001f0004,
+    0x00008400, 0xc4000000, 0x0000201c, 0x00002200, 0x00000000, 0xc8030004, 0x006dc700, 0xa1000a00, 0xc8060001, 0x04bc6100,
+    0xa0040800, 0xc8040000, 0x00b2b26c, 0xd10101ff, 0xa04c0004, 0x0071dbc6, 0x210a0a80, 0xa8800000, 0x00000002, 0xc20000ff,
+    0x4c170102, 0x00b4b41b, 0x22ffff00, 0xa04f0003, 0x046c6c1b, 0xa580ff80, 0xa8430001, 0x00c56c02, 0xc10101ff, 0xc8040000,
+    0x00c61b00, 0xe3000000, 0xc80c0000, 0x00acc600, 0xe1010000, 0xc80f0001, 0x00cba000, 0xa100fe00, 0x14160000, 0x00cbbc1b,
+    0xe1040001, 0xa8830104, 0x006dc480, 0xc004010a, 0xac490100, 0x00b0b041, 0x81040a0a, 0x142f0104, 0x00f8a0c6, 0xa2000902,
+    0xc80f0005, 0x00000a00, 0xa3040900, 0x100840a1, 0x1f1ff688, 0x00004000, 0xb80850a1, 0x1f1ff688, 0x00004000, 0x14180102,
+    0x00b1c6b1, 0xe0020202, 0x14060002, 0x00bcc61b, 0xa101fe02, 0x041f0200, 0x0016006c, 0xe0010002, 0xc80f0003, 0x00006c00,
+    0xeb050103, 0xc80f0003, 0x0000b100, 0xeb040103, 0x4c100000, 0x0000006c, 0xe2000002, 0xc80f8000, 0x00006c00, 0xe1030000,
+    0x00000000, 0x00000000, 0x00000000};
+// Two loops, one in the other: loop_start 0 (skip to 6), loop_start 1 repeating aL (skip to 5);
+// exec mul r1 = c5[aL] * r0; exec max r2 = max(r2, r1); loop_end 1 breaking where p0 is 1;
+// loop_end 0; exec_end colour 0 = max(r2, r2).
+const std::vector<u32> NESTED_PS = {0x00000006, 0x20057000, 0x70000001, 0x00001004, 0x10051000, 0x10000000, 0x00210002,
+                                    0x00018400, 0x80000000, 0x00001006, 0x00002000, 0x00000000, 0xc80f0001, 0x80000000,
+                                    0x41050000, 0xc80f0002, 0x00000000, 0xc2020100, 0xc80f8000, 0x00000000, 0xc2020200};
 
 } // namespace
 
@@ -77,19 +119,360 @@ int main() {
     check(U::parse(scalar, true, p, why, sizeof why) && p.steps.size() == 2 && p.steps[1].op.scalar_operands == 2 &&
               p.steps[1].op.scalar_a.component == ((0xe4u >> 6) + 3) % 4 && p.steps[1].op.scalar_b.component == (0xe4u & 3),
           "ADDs: a is src3's W lane, b its X lane");
-    // A kill is not parsed: the machine stops at the draw that uses it.
+    // A kill (kills_eq) parses in a pixel shader, and is refused in a vertex shader.
     scalar[9] = (35u << 26) | (0x0f << 16);
-    check(!U::parse(scalar, true, p, why, sizeof why), "a kill refused");
-    check(U::scalar_operands(0) == 2 && U::scalar_operands(1) == 1 && U::scalar_operands(19) == 1 && U::scalar_operands(23) == -1 &&
+    check(U::parse(scalar, true, p, why, sizeof why), "a pixel shader's kill parses");
+    check(!U::parse(scalar, false, p, why, sizeof why), "a vertex shader's kill refused");
+    // A depth export (BioShock Infinite's): MAXs into export 61's x.
+    check(U::parse(PS, true, p, why, sizeof why) && !p.exports_depth, "colour 0 alone exports no depth");
+    scalar[9] = 0x1610803du;
+    check(U::parse(scalar, true, p, why, sizeof why) && p.exports_depth && p.steps[1].op.vector_dest == 61 &&
+              p.steps[1].op.scalar_mask == 1 && p.steps[1].op.vector_mask == 0,
+          "a pixel shader's depth export parses");
+    check(!U::parse(scalar, false, p, why, sizeof why), "a vertex shader's export 61 refused");
+    check(U::scalar_operands(0) == 2 && U::scalar_operands(1) == 1 && U::scalar_operands(19) == 1 && U::scalar_operands(23) == 2 &&
               U::scalar_operands(25) == 2 && U::scalar_operands(26) == 1 && U::scalar_operands(27) == 1 && U::scalar_operands(33) == 0 &&
-              U::scalar_operands(39) == -1 &&
+              U::scalar_operands(39) == 1 &&
               U::scalar_operands(40) == 1 && U::scalar_operands(41) == -1 && U::scalar_operands(42) == 3 && U::scalar_operands(47) == 3 &&
               U::scalar_operands(49) == 1 && U::scalar_operands(50) == 0,
           "the scalar operations' operands, as Xenia's table");
-    // Control flow other than exec, exec_end, alloc and nop is refused: the second exec a cond_jmp.
+    // A jump past the shader's end is refused: the second exec made a cond_jmp (its address, 0x1003).
     std::vector<u32> jump = PS;
     jump[4] = (jump[4] & 0xffff0fffu) | (0xbu << 12);
-    check(!U::parse(jump, true, p, why, sizeof why), "a jump refused");
+    check(!U::parse(jump, true, p, why, sizeof why), "a jump past the end refused");
+
+    // Jumps on a boolean constant: the steps they skip guarded. Colour 0 = r0 (as PS's ALU).
+    const u32 A0 = 0xc80f8000, A1 = 0, A2 = 0xc2000000;
+    // cond_jmp to 2 where b5 is 1; exec slot 2; exec_end slot 3; nop.
+    const std::vector<u32> skip = {0x00000002, 0x1002b414, 0x10000000, 0x00001003, 0x00002000, 0, A0, A1, A2, A0, A1, A2};
+    check(U::parse(skip, true, p, why, sizeof why), "a jump over an exec parses");
+    check(p.steps.size() == 2 && p.guards.size() == 1 && p.steps[0].guard == 0 && p.steps[1].guard == -1 &&
+              p.guards[0].terms == std::vector<std::vector<u16>>{{5u << 1}},
+          "the skipped exec runs where b5 is 0; the exec_end always");
+    std::array<u32, U::BOOL_COUNT> bools{};
+    check(U::guards_met(p, bools) == 1, "b5 clear: the guard met");
+    bools[0] = 1u << 5;
+    check(U::guards_met(p, bools) == 0 && !U::runs(p.steps[0], 0) && U::runs(p.steps[1], 0), "b5 set: the skipped exec does not run");
+    // If and else: cond_jmp to 3 where b5 is 1; exec slot 3; jmp to 4; exec slot 4; exec_end slot 5.
+    const std::vector<u32> branches = {0x00000003, 0x1003b414, 0x10000000, 0x00002004, 0x1004b000, 0x10000000, 0x00001005,
+                                       0x00002000, 0, A0, A1, A2, A0, A1, A2, A0, A1, A2};
+    check(U::parse(branches, true, p, why, sizeof why), "an if and else parse");
+    check(p.steps.size() == 3 && p.guards.size() == 2 && p.steps[0].guard == 0 && p.steps[1].guard == 1 && p.steps[2].guard == -1 &&
+              p.guards[0].terms == std::vector<std::vector<u16>>{{5u << 1}} &&
+              p.guards[1].terms == std::vector<std::vector<u16>>{{(5u << 1) | 1}},
+          "the then where b5 is 0, the else where it is 1, the rest always");
+    check(U::guards_met(p, bools) == 2, "b5 set: the else's guard met");
+    // A jump on p0 (bit 14) where it is 1: the exec it jumps over runs where p0 is 0, nothing guarded.
+    std::vector<u32> on_p0 = skip;
+    on_p0[0] = 0x00004002;
+    check(U::parse(on_p0, true, p, why, sizeof why) && p.steps.size() == 3 && p.guards.empty() &&
+              p.steps[0].what == U::step::kind::save_predicate && p.steps[0].save == 0 && p.steps[1].saved == 1 &&
+              p.steps[1].saved_want == 0 && !p.steps[1].predicated && p.steps[1].guard == -1 && p.steps[2].saved == 0,
+          "a jump on p0 over an exec: p0 saved, its steps run where the saved p0 is 0");
+    std::vector<u32> over_end = on_p0;
+    over_end[0] = 0x00004003;
+    check(!U::parse(over_end, true, p, why, sizeof why), "a jump on p0 over the program's end refused");
+    std::vector<u32> over_setp = on_p0;
+    over_setp[6] = (U::S_SETP_EQ << 26) | (A0 & 0x03ffffffu);
+    check(U::parse(over_setp, true, p, why, sizeof why) && p.steps.size() == 3 && p.steps[1].saved == 1 && p.steps[1].saved_want == 0,
+          "a jump on p0 over an instruction setting p0: it runs where the saved p0 is 0");
+    // If and else on p0: cond_jmp to 3 where p0 is 1; exec slot 3; jmp to 4; exec slot 4; exec_end.
+    std::vector<u32> p0_branches = branches;
+    p0_branches[0] = 0x00004003;
+    check(U::parse(p0_branches, true, p, why, sizeof why) && p.steps.size() == 4 && p.guards.empty() &&
+              p.steps[0].what == U::step::kind::save_predicate && p.steps[1].saved == 1 && p.steps[1].saved_want == 0 &&
+              p.steps[2].saved == 1 && p.steps[2].saved_want == 1 && p.steps[3].saved == 0,
+          "an if and else on p0: the then where the saved p0 is 0, the else where it is 1, the rest always");
+    // A jump out of a p0 jump's range on a boolean is refused (the else would need p0 or the boolean).
+    std::vector<u32> p0_bool_out = p0_branches;
+    p0_bool_out[3] = 0x00000004;
+    p0_bool_out[4] = (p0_bool_out[4] & 0xffff0000u) | 0xb414u;
+    check(!U::parse(p0_bool_out, true, p, why, sizeof why), "a boolean jump out of a p0 jump's range refused");
+    // A jump backwards (a loop) is refused.
+    std::vector<u32> back = skip;
+    back[3] = 0x00002000; // the third instruction a jmp to 0
+    back[4] = (back[4] & 0xffff0000u) | 0xb000u;
+    check(!U::parse(back, true, p, why, sizeof why), "a jump backwards refused");
+
+    // Loops: a loop_start and a loop_end step round their body's steps.
+    check(U::parse(LOOP_PS, true, p, why, sizeof why), "BioShock Infinite's loop parses");
+    {
+        u32 fetches = 0;
+        for (size_t n = 15; n < p.steps.size() && n < 24; ++n) fetches += p.steps[n].what == U::step::kind::texture_fetch;
+        check(p.steps.size() == 27 && p.guards.empty() && p.steps[14].what == U::step::kind::loop_start && p.steps[14].loop == 31 &&
+                  !p.steps[14].repeat && p.steps[24].what == U::step::kind::loop_end && p.steps[24].loop == 31 &&
+                  !p.steps[24].loop_break && fetches == 2,
+              "its 14 steps, loop 31 round 9 (two texture fetches), its last 2");
+    }
+    check(U::parse(NESTED_PS, true, p, why, sizeof why), "two loops, one in the other, parse");
+    check(p.steps.size() == 7 && p.steps[0].what == U::step::kind::loop_start && p.steps[0].loop == 0 && !p.steps[0].repeat &&
+              p.steps[1].what == U::step::kind::loop_start && p.steps[1].loop == 1 && p.steps[1].repeat &&
+              p.steps[2].op.src[0].relative && p.steps[2].op.src[0].loop_relative && p.steps[2].op.src[0].index == 5 &&
+              p.steps[4].what == U::step::kind::loop_end && p.steps[4].loop == 1 && p.steps[4].loop_break && p.steps[4].condition &&
+              p.steps[5].what == U::step::kind::loop_end && p.steps[5].loop == 0 && !p.steps[5].loop_break,
+          "the inner loop repeats aL and breaks where p0 is 1; c5 addressed by aL");
+    // The inner loop's second exec made a jump past both loop_ends (to the exec_end): refused.
+    std::vector<u32> out_of_loop = NESTED_PS;
+    out_of_loop[4] = (out_of_loop[4] & 0xffffu) | (0x2006u << 16);
+    out_of_loop[5] = 0xb000u << 16;
+    check(!U::parse(out_of_loop, true, p, why, sizeof why), "a jump out of a loop refused");
+    // The outer loop_start made a nop: its loop_end has no loop.
+    std::vector<u32> no_start = NESTED_PS;
+    no_start[0] = 0;
+    no_start[1] &= 0xffff0000u;
+    check(!U::parse(no_start, true, p, why, sizeof why), "a loop_end outside a loop refused");
+
+    // A memory export: the copy shader run on the CPU copies 64 bytes a vertex, byte for byte (its
+    // fetches 8 in 32, its stream 8 in 16, the fetches' swizzle swapping halves between them).
+    {
+        check(U::parse(COPY_VS, false, p, why, sizeof why) && p.memory_export, "the copy shader parses, exporting to memory");
+        std::vector<u8> ram(0x10000);
+        constexpr u32 SRC = 0x1000, DST = 0x8000, VERTICES = 5;
+        for (u32 i = 0; i < 64 * VERTICES; ++i) ram[SRC + i] = static_cast<u8>(i * 7 + 3);
+        std::vector<u32> file(0x5000);
+        const auto set = [&](u32 c, float x, float y, float z, float w) {
+            for (u32 k = 0; k < 4; ++k) file[0x4000 + 4 * c + k] = std::bit_cast<u32>(k == 0 ? x : k == 1 ? y : k == 2 ? z : w);
+        };
+        set(255, 0.0f, 1.0f, 4.0f, 8.0f);
+        set(6, 0.0f, 0.0f, 0.0f, 0.0f);
+        // The stream: DST in dwords, 2^23, 8 in 16 / 16:16:16:16 / unsigned integer, 2^23 + the count.
+        file[0x4000 + 4 * 5 + 0] = 0x40000000u | (DST / 4);
+        file[0x4000 + 4 * 5 + 1] = 0x4b000000u;
+        file[0x4000 + 4 * 5 + 2] = 0x4b000000u | (2u << 16) | (26u << 8) | 1u;
+        file[0x4000 + 4 * 5 + 3] = 0x4b000000u | (8 * VERTICES);
+        // Vertex fetch slot 95: SRC, 16 words a vertex, 8 in 32.
+        file[0x4800 + 190] = SRC | 3u;
+        file[0x4800 + 191] = ((16 * VERTICES) << 2) | 2u;
+        XBOX360::XENOS::export_run r;
+        r.vs = &p;
+        r.file = file.data();
+        r.ram = ram.data();
+        r.ram_size = ram.size();
+        r.initiator = (VERTICES << 16) | (2u << 6) | 1u; // auto-indexed points
+        std::vector<std::pair<u32, u32>> written;
+        u64 vertices = 0;
+        const bool ran = XBOX360::XENOS::run_memory_exports(r, written, vertices, why, sizeof why);
+        if (!ran) std::printf("  (%s)\n", why);
+        check(ran && vertices == VERTICES, "the copy shader runs for each vertex");
+        check(written.size() == 1 && written[0].first == DST && written[0].second == 64 * VERTICES, "it writes one range, 64 bytes a vertex");
+        check(std::memcmp(ram.data() + SRC, ram.data() + DST, 64 * VERTICES) == 0, "the copy is byte for byte");
+    }
+
+    // A memory export's loops (Rise of the Tomb Raider's ambient light, on 17559: a compute pass that blends
+    // its lights' harmonics in a loop): the nested loops above, then r2 exported at the vertex's index. Each
+    // vertex gets index * max(c[5 + aL].x), aL from loop 0's start by its step, loop 1 counting on from it.
+    {
+        U::program copy, nest;
+        check(U::parse(COPY_VS, false, copy, why, sizeof why) && U::parse(NESTED_PS, true, nest, why, sizeof why), "the loop test's two shaders parse");
+        U::program e;
+        e.memory_export = true;
+        e.steps.assign(nest.steps.begin(), nest.steps.begin() + 6);
+        for (const auto &st : copy.steps)
+            if (st.what == U::step::kind::alu && st.op.exporting && st.op.vector_dest == 32) {
+                e.steps.push_back(st); // eA = c5 + (0, r0.x, 0, 0)
+                break;
+            }
+        e.steps.push_back(nest.steps[6]);
+        e.steps.back().op.vector_dest = 33; // eM0 = r2
+        U::step end;
+        end.what = U::step::kind::export_end;
+        e.steps.push_back(end);
+        constexpr u32 DST = 0x8000, VERTICES = 3;
+        const auto run = [&](u32 loop0, u32 loop1, bool break_at_once, std::array<float, VERTICES> &got) {
+            e.steps[4].condition = !break_at_once; // p0 stays 0: a break where it is 0 ends loop 1 after its first
+            std::vector<u8> ram(0x10000);
+            std::vector<u32> file(0x5000);
+            for (u32 k = 15; k < 60; ++k) file[0x4000 + 4 * k] = std::bit_cast<u32>(static_cast<float>((k * 37) % 29 + 1));
+            file[0x4000 + 4 * 255 + 1] = std::bit_cast<u32>(1.0f);
+            file[0x4000 + 4 * 5 + 0] = 0x40000000u | (DST / 4);
+            file[0x4000 + 4 * 5 + 1] = 0x4b000000u;
+            file[0x4000 + 4 * 5 + 2] = 0x4b072602u; // 32:32:32:32 float, 8 in 32
+            file[0x4000 + 4 * 5 + 3] = 0x4b000000u | VERTICES;
+            file[U::LOOP_BASE + 0] = loop0;
+            file[U::LOOP_BASE + 1] = loop1;
+            XBOX360::XENOS::export_run r;
+            r.vs = &e;
+            r.file = file.data();
+            r.ram = ram.data();
+            r.ram_size = ram.size();
+            r.initiator = (VERTICES << 16) | (2u << 6) | 1u;
+            std::vector<std::pair<u32, u32>> written;
+            u64 vertices = 0;
+            if (!XBOX360::XENOS::run_memory_exports(r, written, vertices, why, sizeof why) || vertices != VERTICES) {
+                std::printf("  (%s)\n", why);
+                return false;
+            }
+            for (u32 v = 0; v < VERTICES; ++v) {
+                u32 w;
+                std::memcpy(&w, ram.data() + DST + 16 * v, 4);
+                got[v] = std::bit_cast<float>(std::byteswap(w));
+            }
+            return true;
+        };
+        const auto expected = [](u32 n0, u32 start, i32 step0, u32 n1, i32 step1, u32 v) {
+            float m = 0;
+            for (u32 i = 0; i < n0; ++i)
+                for (u32 j = 0; j < n1; ++j) {
+                    const u32 k = 5 + start + static_cast<u32>(static_cast<i32>(i) * step0 + static_cast<i32>(j) * step1);
+                    m = std::max(m, static_cast<float>((k * 37) % 29 + 1) * static_cast<float>(v));
+                }
+            return m;
+        };
+        const auto constant = [](u32 count, u32 start, i32 step) { return count | start << 8 | (static_cast<u32>(step) & 255u) << 16; };
+        const auto same = [&](const std::array<float, VERTICES> &got, u32 n0, u32 start, i32 step0, u32 n1, i32 step1) {
+            bool ok = true;
+            for (u32 v = 0; v < VERTICES; ++v) ok &= got[v] == expected(n0, start, step0, n1, step1, v);
+            return ok;
+        };
+        std::array<float, VERTICES> got{};
+        check(run(constant(3, 10, 4), constant(3, 99, 1), false, got) && same(got, 3, 10, 4, 3, 1), "a memory export's nested loops: 3 by 3, the inner repeating aL");
+        check(run(constant(4, 40, -5), constant(2, 0, 2), false, got) && same(got, 4, 40, -5, 2, 2), "a loop stepping down");
+        check(run(constant(3, 10, 4), constant(3, 0, 1), true, got) && same(got, 3, 10, 4, 1, 1), "the inner loop's predicated break: one iteration each");
+        check(run(constant(3, 10, 4), constant(0, 0, 1), false, got) && got == std::array<float, VERTICES>{}, "an inner loop of no iterations");
+        check(run(constant(0, 10, 4), constant(3, 0, 1), false, got) && got == std::array<float, VERTICES>{}, "an outer loop of no iterations, its inner loop passed over");
+    }
+
+    // A draw's vertices together (xenos_export.cpp's lanes) export what they do one at a time: 2,000 random programs of
+    // vector and scalar operations, predicates, saved predicates, constants addressed by a0 and aL, loops with
+    // predicated breaks one in the other, over 37 vertices (two whole groups and a part of one).
+    {
+        U::program copy;
+        check(U::parse(COPY_VS, false, copy, why, sizeof why), "the copy shader parses");
+        U::step address;
+        for (const auto &st : copy.steps)
+            if (st.what == U::step::kind::alu && st.op.exporting && st.op.vector_dest == 32) {
+                address = st;
+                break;
+            }
+        u64 state = 0x9e3779b97f4a7c15ull;
+        const auto random = [&](u32 below) {
+            state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+            return static_cast<u32>((state >> 20) % below);
+        };
+        constexpr u32 DST = 0x8000, VERTICES = 37;
+        std::vector<u32> file(0x5000);
+        u32 differ = 0, refused = 0, distinct = 0;
+        for (u32 round = 0; round < 2000; ++round) {
+            for (u32 c = 6; c < 256; ++c)
+                for (u32 k = 0; k < 4; ++k) {
+                    static constexpr float SOME[8] = {0.0f, 1.0f, -1.0f, 0.5f, 3.0f, -2.25f, 1e-3f, 100.0f};
+                    file[0x4000 + 4 * c + k] = std::bit_cast<u32>(SOME[random(8)]);
+                }
+            file[0x4000 + 4 * 255 + 0] = 0, file[0x4000 + 4 * 255 + 1] = std::bit_cast<u32>(1.0f);
+            file[0x4000 + 4 * 5 + 0] = 0x40000000u | (DST / 4);
+            file[0x4000 + 4 * 5 + 1] = 0x4b000000u;
+            file[0x4000 + 4 * 5 + 2] = 0x4b072602u; // 32:32:32:32 float, 8 in 32
+            file[0x4000 + 4 * 5 + 3] = 0x4b000000u | VERTICES;
+            for (u32 k = 0; k < 2; ++k) file[U::LOOP_BASE + k] = random(5) | (6 + random(60)) << 8 | (random(7) - 3 & 255u) << 16;
+            U::program e;
+            e.memory_export = true;
+            u16 saved = 0, want = 0;
+            u32 open = 0;
+            std::array<std::pair<u16, u16>, 2> under{};
+            const auto source = [&] {
+                U::alu::source s;
+                s.temporary = random(3) != 0;
+                s.index = s.temporary ? random(8) : 6 + random(60);
+                s.relative = !s.temporary && random(2);
+                s.loop_relative = s.relative && random(2);
+                s.negate = random(4) == 0, s.absolute = random(6) == 0;
+                for (auto &k : s.swizzle) k = static_cast<u8>(random(4));
+                s.component = static_cast<u8>(random(4));
+                return s;
+            };
+            const auto alu = [&](bool exporting) {
+                U::step st;
+                st.what = U::step::kind::alu;
+                st.predicated = !exporting && random(4) == 0, st.condition = random(2);
+                st.saved = exporting ? 0 : saved, st.saved_want = exporting ? 0 : want;
+                do st.op.vector_op = random(24); while (!U::vector_sources(st.op.vector_op));
+                if (random(12) == 0) st.op.vector_op = U::V_MAXA;
+                st.op.scalar_op = random(3) ? U::S_RETAIN_PREV : random(35);
+                st.op.scalar_operands = st.op.scalar_op == U::S_RETAIN_PREV ? 0 : 2;
+                st.op.vector_dest = exporting ? 33 : 1 + random(7), st.op.scalar_dest = exporting ? 33 : 1 + random(7);
+                st.op.vector_mask = exporting ? 0xf : random(16), st.op.scalar_mask = exporting ? 0 : random(16);
+                st.op.exporting = exporting, st.op.vector_clamp = random(8) == 0, st.op.scalar_clamp = random(8) == 0;
+                for (auto &s : st.op.src) s = source();
+                st.op.scalar_a = source(), st.op.scalar_b = source();
+                e.steps.push_back(st);
+            };
+            // r1-r7 from the vertex's index, each vertex its own values.
+            for (u32 k = 1; k < 8; ++k) {
+                U::step st;
+                st.what = U::step::kind::alu;
+                st.op.vector_op = U::V_MAD, st.op.scalar_op = U::S_RETAIN_PREV, st.op.vector_dest = k, st.op.vector_mask = 0xf;
+                st.op.src[0].temporary = true; // r0.xxxx
+                for (u32 s = 1; s < 3; ++s) st.op.src[s].index = 6 + random(60), st.op.src[s].swizzle = {0, 1, 2, 3};
+                e.steps.push_back(st);
+            }
+            for (u32 n = 0; n < 40; ++n) {
+                const u32 pick = random(12);
+                if (pick == 0 && open < 2) {
+                    U::step st;
+                    st.what = U::step::kind::loop_start, st.loop = static_cast<u8>(open), st.repeat = open && random(2);
+                    st.saved = saved, st.saved_want = want;
+                    under[open++] = {saved, want};
+                    e.steps.push_back(st);
+                } else if (pick == 1 && open) {
+                    U::step st;
+                    st.what = U::step::kind::loop_end, st.loop = static_cast<u8>(--open), st.loop_break = random(2), st.condition = random(2);
+                    std::tie(saved, want) = under[open];
+                    st.saved = saved, st.saved_want = want;
+                    e.steps.push_back(st);
+                } else if (pick == 2 && n < 16) {
+                    // A slot of its own, then the steps after it under it or no longer.
+                    U::step st;
+                    st.what = U::step::kind::save_predicate, st.save = static_cast<u8>(n), st.saved = saved, st.saved_want = want;
+                    st.neutral = static_cast<u8>(random(2));
+                    e.steps.push_back(st);
+                    saved = static_cast<u16>(saved | 1u << n), want = static_cast<u16>(want | random(2) << n);
+                } else if (pick == 3 && !open) {
+                    saved = want = 0;
+                } else {
+                    alu(false);
+                }
+            }
+            while (open) {
+                U::step st;
+                st.what = U::step::kind::loop_end, st.loop = static_cast<u8>(--open);
+                std::tie(st.saved, st.saved_want) = under[open];
+                e.steps.push_back(st);
+            }
+            e.steps.push_back(address);
+            alu(true);
+            U::step end;
+            end.what = U::step::kind::export_end;
+            e.steps.push_back(end);
+            std::array<std::vector<u8>, 2> ram{std::vector<u8>(0x10000), std::vector<u8>(0x10000)};
+            std::array<std::vector<std::pair<u32, u32>>, 2> written;
+            bool ran = true;
+            for (u32 k = 0; k < 2; ++k) {
+                XBOX360::XENOS::export_run r;
+                r.vs = &e, r.file = file.data(), r.ram = ram[k].data(), r.ram_size = ram[k].size();
+                r.initiator = (VERTICES << 16) | (2u << 6) | 1u;
+                r.one_at_a_time = k == 1;
+                u64 vertices = 0;
+                ran &= XBOX360::XENOS::run_memory_exports(r, written[k], vertices, why, sizeof why) && vertices == VERTICES;
+            }
+            refused += !ran;
+            bool same = written[0] == written[1];
+            std::set<u32> values;
+            for (u32 at = DST; at < DST + 16 * VERTICES; at += 4) {
+                std::array<float, 2> f{};
+                for (u32 k = 0; k < 2; ++k) {
+                    u32 w;
+                    std::memcpy(&w, ram[k].data() + at, 4);
+                    f[k] = std::bit_cast<float>(std::byteswap(w));
+                }
+                values.insert(std::bit_cast<u32>(f[0]));
+                same &= std::bit_cast<u32>(f[0]) == std::bit_cast<u32>(f[1]) || (f[0] != f[0] && f[1] != f[1]);
+            }
+            distinct += values.size() > 4;
+            differ += !same;
+        }
+        if (differ || refused || distinct <= 400) std::printf("  (%u programs differ, %u refused: %s; %u gave their vertices different values)\n", differ, refused, why, distinct);
+        check(!differ && !refused && distinct > 400, "2,000 random programs: the same exports together and one at a time");
+    }
 
     // The tiled layout: a 32x32 macro tile of 4-byte texels covers 1024 texels once each, and a
     // 64-wide surface's second macro tile follows the first.

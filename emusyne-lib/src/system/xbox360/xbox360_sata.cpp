@@ -1,16 +1,19 @@
 #include "helpers/report_unmodelled.h"
 #include "xbox360_sata.h"
+#include <cstdlib>
 
 namespace XBOX360::SATA {
 
 port::port(const char *port_name, bool optical_drive) : name(port_name) {
     if (optical_drive) {
-        // The console's DVD drive is always there; a disc in it is not modelled yet.
+        // The console's DVD drive is always there; a disc goes in through xbox360_dvd.cpp.
         drive.endpoint = ATA::core::endpoint_kind::packet;
         drive.cd = &optical;
         optical.is_cdrom = optical.read_only = true;
         optical.block_size = 2048;
+        optical.ident = SCSI::personality::xbox360;
         link.device_attached = true;
+        drive.trace_packets = std::getenv("XBOX360_DVD_TRACE") != nullptr;
     } else {
         // No hard disk image is attached yet: the port shows no device.
         drive.endpoint = ATA::core::endpoint_kind::disk;

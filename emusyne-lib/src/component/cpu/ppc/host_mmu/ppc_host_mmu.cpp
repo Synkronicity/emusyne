@@ -1,12 +1,15 @@
 // The PowerPC binding of the host memory layer: the types, constants and policy hooks the layer's
 // fragments need (STEP2-DESIGN.md, "The binding a guest supplies"), then the fragments, in this
 // namespace. See ppc_host_mmu.h.
+#include "helpers/ram_write_log.h"
 #include "ppc_host_mmu.h"
 
+#include <map>
 #include <mutex>
 
 #if !defined(_WIN32)
 #include "helpers/console_diagnostics.h"
+#include "helpers/host_debug.h"
 #include "helpers/host_memory/runs.h"
 #include "helpers/host_memory/protection.h"
 #include <sys/mman.h>
@@ -74,12 +77,16 @@ static constexpr u8 CODE_WRITE_BEGIN = 1, CODE_WRITE_CANCEL = 2, CODE_WRITE_REAR
 static constexpr u64 CONTEXT_SPACE_MASK = ~0ull;
 static constexpr bool WINDOW_LEADING_GUARD = false;
 static constexpr bool DISPATCH_PROOF_ENTRY = false;
-static std::atomic<u64> handler_thread{};
-static constexpr std::atomic<u64> &fault_handler_thread = handler_thread;
+// The thread inside the fault handler, to catch a fault there: each host thread's own, since the
+// machine's threads may run on several (fault.inc reads it by this name).
+static thread_local std::atomic<u64> fault_handler_thread{};
 // At most this many contexts at once (each holds about 22 MB of per-page arrays).
 static constexpr size_t MAX_CONTEXTS = 16;
-// One host thread runs every guest thread (the Xbox 360's six take turns), so one vCPU record.
-static constexpr u32 VCPUS = 1;
+// A vCPU record for each of the Xbox 360's six threads: in lockstep one host thread runs them all
+// on record 0; in threaded mode each runs on a host thread of its own, bound to its own record
+// (bind_thread). The seventh, the machine's device thread's (its command processor's RAM write log
+// sessions); the eighth its clock's, where the command processor has a thread of its own.
+static constexpr u32 VCPUS = 8;
 struct policy_context {};
 struct policy_context_set {};
 struct policy_counters {};
@@ -117,10 +124,10 @@ static void *policy_dispatch_fallback(u8 bank) {
     return c && c->fallback ? c->fallback(c->opaque, bank) : nullptr;
 }
 static void policy_lfb_attached(u8 *) {}
-static bool policy_fault(u32 linear, bool write, const u64 *gprs, u64 pc, const u64 *, u64 *resume_pc, bool outside,
+static bool policy_fault(u32 linear, bool write, const u64 *gprs, u64 pc, const u64 *simd, u64 *resume_pc, bool outside,
                          const u64 *, const void *) {
     const client *c = g_backing.machine;
-    return c && c->fault && c->fault(c->opaque, linear, write, outside, gprs, pc, resume_pc);
+    return c && c->fault && c->fault(c->opaque, linear, write, outside, gprs, simd, pc, resume_pc);
 }
 static i32 policy_view_for(bool) { return -1; }
 static u8 policy_view_alias(u32, bool) { return 0; }
@@ -156,6 +163,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical, void *ent
                                    const dispatch_source_span *sources, u32 source_count,
                                    validation_chain *validations);
 
+#include "helpers/host_memory/watch.inc"
 #include "helpers/host_memory/backing.inc"
 #include "helpers/host_memory/aperture.inc"
 #include "helpers/host_memory/window_set.inc"
@@ -170,24 +178,45 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out)
 
 bool active() { return g_backing.machine != nullptr; }
 
+bool map_page_if(u32 linear, u32 physical, bool write, bool (*may)(void *opaque, u32 physical), void *opaque) {
+    [[maybe_unused]] const layer_guard held_layer;
+    return may(opaque, physical) && map_pages(linear & ~0xfffu, physical & ~0xfffu, 1, write);
+}
+
+// Contexts dropped for a new key (each then faults its pages in again), for the counters.
+static std::atomic<u64> g_context_evictions{0};
+// The keys a context was made or taken for, and how often (under the layer's lock).
+static std::map<u64, u64> g_context_keys;
+
 bool select_context(u64 key) {
     if (!g_backing.machine) return false;
     if (vcpu().current && vcpu().current->key == key) return true;
+    [[maybe_unused]] const layer_guard held_layer;
     for (window_context *context : g_context_set.all)
         if (context->key == key) {
             activate_context(context);
             return true;
         }
     window_context *context = nullptr;
-    if (g_context_set.all.size() < MAX_CONTEXTS) context = allocate_context(key);
+    // PPC_HOST_CONTEXTS=n: at most n (up to 64, the layer's own limit), for measuring.
+    static const size_t most = [] {
+        const char *n = std::getenv("PPC_HOST_CONTEXTS");
+        return n ? std::min<size_t>(64, std::max<size_t>(1, std::strtoull(n, nullptr, 10))) : MAX_CONTEXTS;
+    }();
+    if (g_context_set.all.size() < most) {
+        context = allocate_context(key);
+        if (context) ++g_context_keys[key];
+    }
     if (!context) {
-        // Reuse the least recently used context that is not current.
+        // Reuse the least recently used context that no vCPU has current.
         for (window_context *candidate : g_context_set.all)
-            if (candidate != vcpu().current && (!context || candidate->last_use < context->last_use))
+            if (!context_in_use(candidate) && (!context || candidate->last_use < context->last_use))
                 context = candidate;
         if (!context) return false;
         invalidate_context(context);
         context->key = key;
+        g_context_evictions.fetch_add(1, std::memory_order_relaxed);
+        ++g_context_keys[key];
     }
     activate_context(context);
     return true;
@@ -202,7 +231,61 @@ void revoke_physical(u32 physical_page) {
     revoke_pending_ram(begin, begin + 4096, {}, nullptr);
 }
 
+void revoke_physical_range(u32 begin, u32 end) { revoke_pending_ram(begin & ~0xfffu, end, {}, nullptr); }
+
+bool watch(u32 physical, u32 bytes, bool read, bool write) {
+#if EMUSYNE_HW_WATCH
+    if (!g_host_debug.set_watchpoint || !g_host_debug.watchpoints || !g_host_debug.watchpoints() || !g_backing.ram) return false;
+    if (!bytes || (!read && !write) || (physical & 0xfffu) + bytes > 0x1000 || u64{physical} + bytes > g_backing.ram_bytes) return false;
+    unwatch();
+    {
+        const std::lock_guard held(g_hw_watch_lock);
+        g_hw_watch.physical = physical;
+        g_hw_watch.bytes = bytes;
+        g_hw_watch.read = read;
+        g_hw_watch.write = write;
+        g_hw_watch.unplaced = 0;
+        g_hw_watch.slots.clear();
+        hw_watch_arm(reinterpret_cast<u64>(g_backing.ram) + physical);
+        if (g_hw_watch.slots.empty()) return false;
+        g_hw_watch.on = true;
+    }
+    // The windows that show the page now: revoked, so each in use faults, is mapped again and armed.
+    revoke_physical_range(physical & ~0xfffu, (physical & ~0xfffu) + 0x1000);
+    return true;
+#else
+    (void)physical, (void)bytes, (void)read, (void)write;
+    return false;
+#endif
+}
+
+void unwatch() {
+#if EMUSYNE_HW_WATCH
+    const std::lock_guard held(g_hw_watch_lock);
+    for (size_t slot = 0; slot < g_hw_watch.slots.size(); ++slot)
+        if (g_hw_watch.slots[slot].live) g_host_debug.clear_watchpoint(static_cast<unsigned>(slot));
+    g_hw_watch.slots.clear();
+    g_hw_watch.on = false;
+#endif
+}
+
+bool watched_physical(u64 address, u32 &physical, u64 &unplaced) {
+#if EMUSYNE_HW_WATCH
+    const std::lock_guard held(g_hw_watch_lock);
+    unplaced = g_hw_watch.unplaced;
+    for (const auto &v : g_hw_watch.slots)
+        if (v.live && address >= v.address && address < v.address + g_hw_watch.bytes) {
+            physical = g_hw_watch.physical + static_cast<u32>(address - v.address);
+            return true;
+        }
+#else
+    (void)address, (void)physical, (void)unplaced;
+#endif
+    return false;
+}
+
 void invalidate_all() {
+    [[maybe_unused]] const layer_guard held_layer;
     for (window_context *context : g_context_set.all) {
         if (context == vcpu().current) sync_current_context();
         invalidate_context(context);
@@ -211,30 +294,105 @@ void invalidate_all() {
 }
 
 void *publish(u8 bank, u32 linear, u32 physical, void *entry) {
+    [[maybe_unused]] const layer_guard held_layer;
     return host_dispatch_publish(bank, linear, physical, entry, policy_dispatch_fallback(bank));
 }
 
 void invalidate_code(u32 physical_page) { host_dispatch_invalidate(physical_page); }
 void invalidate_all_code() { host_dispatch_invalidate_all(); }
 
-bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error) {
-    return handle_resident_fault(address, gprs, pc, nullptr, resume_pc, nullptr, nullptr, error);
+bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error, const u64 *simd) {
+    return handle_resident_fault(address, gprs, pc, simd, resume_pc, nullptr, nullptr, error);
 }
 
 void print_counters() {
     std::fprintf(stderr,
                  "[ppc-hostmmu] faults=%llu read-maps=%llu write-maps=%llu invalidations=%llu revokes=%llu "
-                 "contexts=%zu publishes=%llu slot-updates=%llu dispatch-faults=%llu code-invalidates=%llu\n",
+                 "contexts=%zu (evicted %llu) publishes=%llu slot-updates=%llu dispatch-faults=%llu code-invalidates=%llu\n",
                  static_cast<unsigned long long>(g_counters.faults),
                  static_cast<unsigned long long>(g_counters.read_maps),
                  static_cast<unsigned long long>(g_counters.write_maps),
                  static_cast<unsigned long long>(g_counters.invlpgs),
                  static_cast<unsigned long long>(g_counters.pending_revokes),
-                 g_context_set.all.size(),
+                 g_context_set.all.size(), static_cast<unsigned long long>(g_context_evictions.load()),
                  static_cast<unsigned long long>(g_counters.dispatch_publish_completions),
                  static_cast<unsigned long long>(g_counters.dispatch_slot_updates),
                  static_cast<unsigned long long>(g_counters.dispatch_fault_maps),
                  static_cast<unsigned long long>(g_counters.dispatch_invalidates));
+    std::fprintf(stderr, "[ppc-hostmmu] RAM write log: %llu protections, %llu stores, %llu spurious faults retried\n",
+                 static_cast<unsigned long long>(g_counters.write_log_protections),
+                 static_cast<unsigned long long>(g_counters.write_log_stores),
+                 static_cast<unsigned long long>(g_counters.spurious_ram_faults));
+    std::fprintf(stderr, "[ppc-hostmmu] %zu context keys (key: times a context was made or taken for it):", g_context_keys.size());
+    size_t shown = 0;
+    for (const auto &[key, n] : g_context_keys)
+        if (++shown <= 48) std::fprintf(stderr, " %llx:%llu", static_cast<unsigned long long>(key), static_cast<unsigned long long>(n));
+    std::fprintf(stderr, "\n");
+}
+
+void describe_unowned(u64 address) {
+    const auto range = [](const window_context *c, u64 &from, u64 &to) {
+        from = c && c->dispatch ? reinterpret_cast<u64>(c->dispatch) : 0;
+        to = from ? from + HOST_DISPATCH_TOTAL_BYTES : 0;
+    };
+    u64 from, to;
+    const vcpu_state &mine = vcpu();
+    range(mine.current, from, to);
+    std::fprintf(stderr, "[ppc-hostmmu] unowned %llx: this thread's vCPU record %td, its context %p (key %llx) aperture %llx-%llx; "
+                         "dispatch %s, machine %p\n",
+                 static_cast<unsigned long long>(address), &mine - g_vcpus, static_cast<const void *>(mine.current),
+                 static_cast<unsigned long long>(mine.current ? mine.current->key : ~0ull), static_cast<unsigned long long>(from),
+                 static_cast<unsigned long long>(to), g_dispatch.enabled ? "on" : "off", static_cast<const void *>(g_backing.machine));
+    for (u32 i = 0; i < VCPUS; ++i) {
+        range(g_vcpus[i].current, from, to);
+        std::fprintf(stderr, "[ppc-hostmmu]   record %u: context %p (key %llx) aperture %llx-%llx\n", i, static_cast<const void *>(g_vcpus[i].current),
+                     static_cast<unsigned long long>(g_vcpus[i].current ? g_vcpus[i].current->key : ~0ull), static_cast<unsigned long long>(from),
+                     static_cast<unsigned long long>(to));
+    }
+    size_t holders = 0;
+    for (const window_context *c : g_context_set.all) {
+        range(c, from, to);
+        if (address >= from && address < to) {
+            ++holders;
+            std::fprintf(stderr, "[ppc-hostmmu]   the context holding it: %p (key %llx)\n", static_cast<const void *>(c),
+                         static_cast<unsigned long long>(c->key));
+        }
+    }
+    std::fprintf(stderr, "[ppc-hostmmu]   %zu contexts, %zu holding the address\n", g_context_set.all.size(), holders);
+    // The dispatch fault's steps again (handle_host_dispatch_fault), to say which refused.
+    range(mine.current, from, to);
+    if (g_dispatch.enabled && address >= from && address < to) {
+        const u8 bank = static_cast<u8>((address - from) / HOST_DISPATCH_APERTURE_BYTES);
+        void *fallback = policy_dispatch_fallback(bank);
+        const bool refreshed = refresh_dispatch_fallback(bank, fallback);
+        errno = 0;
+        void *mapped = refreshed ? map_memory(reinterpret_cast<void *>(address & ~u64{4095}), 4096, PROT_READ, MAP_FIXED | MAP_SHARED,
+                                              g_backing.ram_fd, static_cast<u64>(g_dispatch.fallback_file_offset))
+                                 : nullptr;
+        std::fprintf(stderr, "[ppc-hostmmu]   bank %u: fallback %p, refreshed %d; mapped %p (errno %d); ram fd %d, fallback at file offset %llx\n",
+                     bank, fallback, refreshed, mapped, errno, g_backing.ram_fd, static_cast<unsigned long long>(g_dispatch.fallback_file_offset));
+    }
+}
+
+void bind_thread(unsigned index) {
+    if (index < VCPUS) bind_vcpu(index);
+}
+
+void invalidate_matching(u32 linear, u32 pages, bool (*match)(u64 key, void *arg), void *arg) {
+    [[maybe_unused]] const layer_guard held_layer;
+    if (!g_backing.machine) return;
+    const u32 first = linear >> 12;
+    for (window_context *context : g_context_set.all) {
+        if (!match(context->key, arg)) continue;
+        for (u32 i = 0; i < pages && first + i < LINEAR_PAGES; ++i) revoke_linear_view(context, first + i);
+    }
+    g_counters.invlpgs += pages;
+}
+
+counter_values counters() {
+    return {g_counters.faults, g_counters.read_maps, g_counters.write_maps, g_context_evictions.load(std::memory_order_relaxed),
+            g_counters.dispatch_publish_completions, g_counters.dispatch_fault_maps, g_counters.dispatch_invalidates,
+            g_counters.invlpgs, g_counters.write_log_protections, g_counters.write_log_stores};
 }
 
 } // namespace PPC::host_mmu
@@ -242,6 +400,7 @@ void print_counters() {
 #else
 
 namespace PPC::host_mmu {
+void bind_thread(unsigned) {}
 bool prepare_resident_layout(void *(*)(size_t)) { return false; }
 bool setup(const client &, const u8 *, u32, u8 **) { return false; }
 bool install_mapping_backend(const host_memory::mapping_backend &) { return false; }
@@ -253,14 +412,26 @@ u8 *window() { return nullptr; }
 u8 *aperture() { return nullptr; }
 u8 *slow_aperture() { return nullptr; }
 bool map_page(u32, u32, bool) { return false; }
+bool map_page_if(u32, u32, bool, bool (*)(void *, u32), void *) { return false; }
 void invalidate(u32) {}
+void invalidate_matching(u32, u32, bool (*)(u64, void *), void *) {}
 void revoke_physical(u32) {}
+void revoke_physical_range(u32, u32) {}
+bool watch(u32, u32, bool, bool) { return false; }
+void unwatch() {}
+bool watched_physical(u64, u32 &, u64 &) { return false; }
 void invalidate_all() {}
 void *publish(u8, u32, u32, void *) { return nullptr; }
 void invalidate_code(u32) {}
 void invalidate_all_code() {}
 bool handle_resident_fault(u64, const u64 *, u64, u64 *, u64) { return false; }
 void print_counters() {}
+counter_values counters() { return {}; }
+bool write_log_fetch(u64 *, size_t) { return false; }
+bool write_log_reprotect(const u64 *, size_t) { return false; }
+bool write_log_take_foreign() { return false; }
+void write_log_audit(u32, char *out, size_t size) { if (size) out[0] = 0; }
+u8 *host_view() { return nullptr; }
 }
 
 #endif

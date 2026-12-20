@@ -1,3 +1,5 @@
+#include "helpers/host_debug.h"
+#include "helpers/ram_write_log.h"
 #include "host_mmu.h"
 #include "helpers/console_diagnostics.h"
 
@@ -276,6 +278,7 @@ static void *policy_dispatch_fallback(u8 bank);
 
 #include "helpers/host_memory/backing.inc"
 #include "helpers/host_memory/aperture.inc"
+#include "helpers/host_memory/watch.inc"
 #include "helpers/host_memory/window_set.inc"
 #include "helpers/host_memory/fault.inc"
 #include "helpers/host_memory/lifecycle.inc"

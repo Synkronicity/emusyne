@@ -43,8 +43,9 @@ constexpr std::array<u32, 256> ecc_table = [] {
 }();
 } // namespace
 
-// A 0x210-byte page's ECC (spare bytes 12-15) checks against its data and spare bytes 0-11.
-bool page_ecc_ok(const u8 *page) {
+namespace {
+// The 26-bit check over a 0x210-byte page's data, spare bytes 0-11 and the low six bits of byte 12.
+u32 page_ecc(const u8 *page) {
     const u8 *spare = page + 0x200;
     u32 crc = 0;
     for (u32 i = 0; i < 0x200 + 12; ++i) crc = ecc_table[(crc ^ static_cast<u8>(~page[i])) & 0xff] ^ (crc >> 8);
@@ -55,9 +56,43 @@ bool page_ecc_ok(const u8 *page) {
         if (crc & 1) crc ^= ECC_POLY;
         crc >>= 1;
     }
-    const u32 value = ~crc & 0x3ffffff;
+    return ~crc & 0x3ffffff;
+}
+}
+
+// A 0x210-byte page's ECC (spare bytes 12-15) checks against its data and spare bytes 0-11.
+bool page_ecc_ok(const u8 *page) {
+    const u8 *spare = page + 0x200;
+    const u32 value = page_ecc(page);
     return ((spare[12] & 0xc0) == ((value << 6) & 0xc0)) && spare[13] == ((value >> 2) & 0xff) &&
            spare[14] == ((value >> 10) & 0xff) && spare[15] == ((value >> 18) & 0xff);
+}
+
+void page_ecc_set(u8 *page) {
+    u8 *spare = page + 0x200;
+    const u32 value = page_ecc(page);
+    spare[12] = static_cast<u8>((spare[12] & 0x3f) | ((value << 6) & 0xc0));
+    spare[13] = static_cast<u8>(value >> 2);
+    spare[14] = static_cast<u8>(value >> 10);
+    spare[15] = static_cast<u8>(value >> 18);
+}
+
+// The kernel a flash boots: its newest update loader's build (CF, which with CG patches the base
+// kernel up to its version), else its base kernel's (CE). A bootloader's header: its name ("CB" to
+// "CG"), build, QFE and flags (u16 each), entry and size (u32 each), big-endian, 16-byte aligned;
+// the loaders and the update's slots lie in the flash's first 2 MB (a 17559 console's CF at 0x6C000;
+// a 1888 one has no CF).
+static u32 flash_kernel_build(const std::vector<u8> &flash) {
+    u32 base = 0, update = 0;
+    for (size_t at = 0; at + 16 <= flash.size() && at < (2u << 20); at += 16) {
+        const u16 name = be16(&flash[at]);
+        if (name != 0x4345 && name != 0x4346) continue; // "CE", "CF"
+        const u32 build = be16(&flash[at + 2]), entry = be32(&flash[at + 8]), size = be32(&flash[at + 12]);
+        if (size < 0x100 || size > 0x200000 || entry >= size || (entry & 3) || build < 1000 || build > 30000) continue;
+        u32 &kept = name == 0x4346 ? update : base;
+        kept = std::max(kept, build);
+    }
+    return update ? update : base;
 }
 
 // A dump with its spare bytes (0x210 a page, the first page's check matching) or the logical bytes
@@ -100,6 +135,7 @@ bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse
     if (!physical.empty()) physical.resize(logical.size() / 0x200 * 0x210, 0xff);
     nand = std::move(logical);
     nand_physical = std::move(physical);
+    kernel_build = flash_kernel_build(nand);
     for (u32 n = 0; n < FUSE_LINES; ++n) fuses[n] = be64(fuse_file.data() + n * 8);
     std::copy(key.begin(), key.end(), key_1bl.begin());
     firmware_ready = true;
@@ -132,8 +168,9 @@ void core::load_BIOS(multi_file_set &files) {
 
 // The boot ROM's bytes as far as they are known. With an image, all of it. Without one, only what
 // CD reads (Microsoft's CD 8192, to check CF): a 32-bit offset at 0xFC, the RSA public key there
-// (pubkey_1bl.bin) and the 1BL key 0x148 past it. Where the real ROM keeps them is not known, so
-// the stand-in's offset is a choice; every other byte is unknown and a read of it stops.
+// (pubkey_1bl.bin) and the 1BL key 0x148 past it; and CB's signature salt 0x158 past it (below).
+// Where the real ROM keeps them is not known, so the stand-in's offset is a choice; every other byte
+// is unknown and a read of it stops.
 void core::build_rom() {
     rom.clear();
     rom_known.clear();
@@ -143,13 +180,20 @@ void core::build_rom() {
         return;
     }
     if (rom_pubkey.empty()) return;
-    rom.assign(ROM_STAND_IN_KEY + 0x148 + key_1bl.size(), 0);
+    // After the 1BL key, 0x158 past the offset, the 10-byte salt of CB's signature. The 5766
+    // hypervisor (Halo 3's system update) reads it there at its start (HV 0x175B4) to check CB's
+    // signature again; its value is inferred from the signature: the console's CB 1888 verifies under
+    // pubkey_1bl.bin with "XBOX_ROM_B" (RotSumSha of CB[0:0x10] and CB[0x140:], the signature at
+    // 0x40) and with no other XBOX_ROM_ salt tried.
+    static constexpr char CB_SALT[10] = {'X', 'B', 'O', 'X', '_', 'R', 'O', 'M', '_', 'B'};
+    rom.assign(ROM_STAND_IN_KEY + 0x158 + sizeof CB_SALT, 0);
     for (u32 i = 0; i < 4; ++i) rom[0xfc + i] = static_cast<u8>(ROM_STAND_IN_KEY >> (24 - 8 * i));
     std::copy(rom_pubkey.begin(), rom_pubkey.end(), rom.begin() + ROM_STAND_IN_KEY);
     std::copy(key_1bl.begin(), key_1bl.end(), rom.begin() + ROM_STAND_IN_KEY + 0x148);
+    std::copy(std::begin(CB_SALT), std::end(CB_SALT), rom.begin() + ROM_STAND_IN_KEY + 0x158);
     rom_known = {{0xfc, 0x100},
                  {ROM_STAND_IN_KEY, ROM_STAND_IN_KEY + ROM_PUBKEY_BYTES},
-                 {ROM_STAND_IN_KEY + 0x148, ROM_STAND_IN_KEY + 0x148 + static_cast<u32>(key_1bl.size())}};
+                 {ROM_STAND_IN_KEY + 0x148, ROM_STAND_IN_KEY + 0x158 + static_cast<u32>(sizeof CB_SALT)}};
 }
 
 // In place of the boot ROM, its steps after the CPU starts (Free60's 1BL pseudocode, version 0x583):

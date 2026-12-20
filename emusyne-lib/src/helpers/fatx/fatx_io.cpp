@@ -97,9 +97,9 @@ u64 reader_io::size() const { return reader.bytes; }
 
 bool reader_io::writable() const { return reader.write_bytes != nullptr; }
 
-date_time decode_time(u32 stamp) {
+date_time decode_time(u32 stamp, u32 epoch) {
     date_time when;
-    when.year = 2000 + (stamp >> 25);
+    when.year = epoch + (stamp >> 25);
     when.month = (stamp >> 21) & 15;
     when.day = (stamp >> 16) & 31;
     when.hour = (stamp >> 11) & 31;
@@ -108,18 +108,24 @@ date_time decode_time(u32 stamp) {
     return when;
 }
 
-u32 encode_time(const date_time &when) {
-    const u32 year = std::clamp<u32>(when.year, 2000, 2127) - 2000;
+u32 encode_time(const date_time &when, u32 epoch) {
+    const u32 year = std::clamp<u32>(when.year, epoch, epoch + 127) - epoch;
     return year << 25 | (when.month & 15) << 21 | (when.day & 31) << 16 | (when.hour & 31) << 11 |
            (when.minute & 63) << 5 | ((when.second / 2) & 31);
 }
 
-std::string time_text(u32 stamp) {
-    const date_time when = decode_time(stamp);
+std::string time_text(u32 stamp, u32 epoch) {
+    const date_time when = decode_time(stamp, epoch);
     char text[32];
     std::snprintf(text, sizeof text, "%04u-%02u-%02u %02u:%02u:%02u", when.year, when.month, when.day, when.hour,
                   when.minute, when.second);
     return text;
+}
+
+const xbox360_partition *find_xbox360_partition(std::string_view name) {
+    for (const xbox360_partition &p : xbox360_partitions)
+        if (same_name(p.name, name)) return &p;
+    return nullptr;
 }
 
 const partition *find_partition(char letter) {

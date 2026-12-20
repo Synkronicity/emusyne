@@ -22,6 +22,7 @@ void core::reset() {
     fan_algorithm = 0;
     audio_mute = 0;
     power_led[0] = power_led[1] = 0;
+    reboot_asked.store(false, std::memory_order_relaxed);
     ana.fill(0);
     ana_written.fill(false);
     uart_line.clear();
@@ -32,6 +33,8 @@ void core::reset() {
     gpio = {};
     gpio_written = {};
     clock_enable = clock_status = 0;
+    clock_owed = 0;
+    clock_raise = false;
     smi_enable = smi_status = smi_ack = 0;
     smi_enable_written = smi_raise = false;
     clock_enable_written = clock_status_written = false;
@@ -53,9 +56,18 @@ void core::queue_reply(const message &reply) {
     }
 }
 
-bool core::clock_tick() {
-    ++elapsed_ms;
-    if (clock_enable != CLOCK_ENABLED || clock_status != CLOCK_ARMED) return false;
+bool core::clock_tick(u64 passed) {
+    elapsed_ms += passed;
+    if (clock_enable != CLOCK_ENABLED) {
+        clock_owed = 0;
+        return false;
+    }
+    const bool fires = clock_status == CLOCK_ARMED;
+    if (fires || clock_status == CLOCK_TAKEN) clock_owed = std::min(clock_owed + passed - fires, CLOCK_OWED_MOST);
+    if (!fires) {
+        clock_unarmed += passed;
+        return false;
+    }
     clock_status = CLOCK_TAKEN;
     return true;
 }
@@ -134,11 +146,11 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             // normal composite cable, 0x47 SCART, 0x54 composite and S-video, 0x0F/0x0C
             // component, 0x5B/0x59 VGA, 0x1E/0x1F HDMI (no HDMI port on a Xenon board). The 4532
             // kernel (0x80107868) takes bits 2-4 as the pack's type, bits 0-1 and bit 6 apart. The
-            // cable is the machine's set-up, not a value to find: the composite cable a console
-            // came with unless XBOX360_AVPACK (hex) names another.
-            u8 pack = 0x57;
+            // cable is the machine's set-up, not a value to find: the video output option's
+            // (av_pack: component HD by default), unless XBOX360_AVPACK (hex) names another.
+            u8 pack = av_pack;
             if (const char *env = std::getenv("XBOX360_AVPACK")) pack = static_cast<u8>(std::strtoul(env, nullptr, 16));
-            report_unmodelled("xbox360 SMC", "AV pack (0Fh): the cable is a set-up choice (XBOX360_AVPACK), composite 57h by default", pack);
+            report_unmodelled("xbox360 SMC", "AV pack (0Fh): the cable is a set-up choice (the video output option, XBOX360_AVPACK)", pack);
             message reply{0x0f, pack};
             print_message("->", reply);
             queue_reply(reply);
@@ -165,10 +177,10 @@ bool core::handle(const message &m, char *why, size_t why_size) {
         case 0x0a: {
             // "request tray state" (Free60's SMC page; its example reply 0A 60). The Xenon
             // emulator (documentation only) names the states: 60h open, 61h open requested, 62h
-            // closed, 63h opening, 64h closing, 65h unknown, 66h spinning up. The DVD drive is
-            // modelled with no disc and its tray shut: closed.
+            // closed, 63h opening, 64h closing, 65h unknown, 66h spinning up. The DVD drive's tray
+            // is not modelled: always shut, a disc in it or not.
             message reply{0x0a, 0x62};
-            report_unmodelled("xbox360 SMC", "tray state (0Ah): closed, no disc (the Xenon emulator's state names)", 0x62);
+            report_unmodelled("xbox360 SMC", "tray state (0Ah): closed, no tray modelled (the Xenon emulator's state names)", 0x62);
             print_message("->", reply);
             queue_reply(reply);
             return true;
@@ -197,6 +209,12 @@ bool core::handle(const message &m, char *why, size_t why_size) {
                     // HANA_State.h) read 0 here. The kernel (0x80109494) sets a flag where FCh or
                     // FDh is not 0; 1888's mode set reads register 0 before it writes it.
                     report_unmodelled("xbox360 SMC", "ANA register 00h/FCh/FDh read before written: 0, as both HANA dumps (unchecked on an ANA)", reg);
+                    v = 0;
+                } else if (!ana_written[reg] && reg == 0xd9) {
+                    // The 17559 kernel only reads it to set or clear bit 18 and write it back
+                    // (0x800C04E0, 0x800C07C0, 0x800C0FE8). Its other bits' power-on value has no
+                    // source for an ANA (a Corona's HANA dump has 0, a Jasper's 20h): 0.
+                    report_unmodelled("xbox360 SMC", "ANA register D9h read before written, to set or clear bit 18: 0 (no source)", reg);
                     v = 0;
                 } else if (ana_written[reg]) {
                     v = ana[reg];
@@ -242,6 +260,80 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             audio_mute = m[1];
             report_unmodelled("xbox360 SMC", "audio mute (8Dh): kept, no audio output modelled", m[1]);
             return true;
+        case 0x82:
+            // Power (libxenon's xenon_smc_power_reboot sends 82 04 30 00 and xenon_smc_power_shutdown
+            // 82 01 00 00; documentation only). The dashboard, rebooting after a system update, sends
+            // 82 04 30 64. Byte 1 04: a reboot, the machine powered on again between frames with the
+            // flash as this run wrote it (core::reboot); bytes 2-3 have no source (reported). 01:
+            // power off, a stop. No reply either way.
+            if (m[1] == 0x04) {
+                report_unmodelled("xbox360 SMC", "power (82h 04): a reboot, taken between frames; bytes 2-3 not modelled (byte 2 << 8 | byte 3)",
+                                  static_cast<u32>(m[2]) << 8 | m[3]);
+                reboot_asked.store(true, std::memory_order_release);
+                return true;
+            }
+            std::snprintf(why, why_size, m[1] == 0x01 ? "SMC 82h 01: the system powered itself off"
+                                                      : "SMC 82h %02x: a power request other than reboot (04) and off (01)",
+                          m[1]);
+            return false;
+        case 0x1e: {
+            // Sent by the 17559 XAM (0x816B6B2C) after 12h where that reply's byte 1 high nibble is
+            // 4 or more (or 2 or 3 with a high enough bytes 2-3). It reads reply bytes 1-4 as a word:
+            // 0 ends there (the feature absent); else it sends 20h with bytes 1-12 back and goes on
+            // to what looks like a signed exchange. No source names the command: a reply of 1Eh and
+            // zeros, the feature absent.
+            message reply{0x1e};
+            report_unmodelled("xbox360 SMC", "command 1Eh (the 17559 XAM's; no source): replied 1Eh and zeros (taken as absent)");
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
+        case 0x9a:
+            // New in the 17559 kernel (0x800BDD40, from its EDRAM set-up at 0x800CBC18): bytes 1-3
+            // from its argument, byte 1 4Ah or 52h, sent with no reply asked (no reply buffer to
+            // 0x80067F48). No source names it; the bytes look like temperatures. Kept, no reply.
+            report_unmodelled("xbox360 SMC", "command 9Ah (the 17559 kernel's; no source, no reply asked): kept, no "
+                                             "effect (bytes 1-3)", static_cast<u32>(m[1]) << 16 | m[2] << 8 | m[3]);
+            return true;
+        case 0x9d:
+        case 0x9f: {
+            // The 17559 kernel's bug check (0x800716E8: its code and four parameters kept at
+            // 0x801A5920) tells the SMC of itself where the SMC's 12h version is recent enough:
+            // 9D with the code and parameters 1 and 2, then 9F with parameters 3 and 4 and a word
+            // from 0x80071690, each a big-endian word from byte 1, no reply asked (the sender at
+            // 0x80067F48 given no reply buffer). Read from the kernel's code; no source names
+            // either. So the guest crashed: 9D printed, 9F stops the machine with the bug check
+            // (which would otherwise halt the console). Dishonored's 1Eh (an exception not
+            // handled): C0000005, an access violation, at 8273B748, writing (1) address 0.
+            const auto word = [&](u32 at) { return static_cast<u32>(m[at]) << 24 | m[at + 1] << 16 | m[at + 2] << 8 | m[at + 3]; };
+            if (m[0] == 0x9d) {
+                bug_check[0] = word(1), bug_check[1] = word(5), bug_check[2] = word(9);
+                std::fprintf(stderr, "[xbox360] the guest crashed: the kernel's bug check %Xh (%08X, %08X, ...), told the SMC (9Dh)\n",
+                             bug_check[0], bug_check[1], bug_check[2]);
+                return true;
+            }
+            std::snprintf(why, why_size, "the guest crashed: the kernel's bug check %Xh (%08X, %08X, %08X, %08X)%s", bug_check[0],
+                          bug_check[1], bug_check[2], word(1), word(5),
+                          bug_check[0] == 0x1e ? ": an exception not handled (its code, its address, then its information)" : "");
+            return false;
+        }
+        case 0x90: {
+            // New in the 17559 kernel: its first, 90 81 (0x80069E20, between POST 78h and 79h, before
+            // XAM loads; skipped where XboxHardwareInfo's flags have bit 3), asks a reply and reads
+            // byte 2's bit 6 and byte 3, setting its flag at 0x8017CDF0 from them; its other two
+            // (0x8006A004, 0x8006A124) send 90 80|n with data. The kernel takes 90h's answer as an
+            // SMC event, not a reply: its sender (0x80067F48) parks a 90h's reply buffer and event
+            // apart from the others' and waits, and its dispatcher (0x80068C94) hands a message
+            // 83 44 (an event, code 44h) to that waiter (0x80068EFC); a 90h-led reply matches no
+            // waiter, and the boot waited there for good. No source names the command or the
+            // event's bytes: 83 44 and zeros, which leaves the flag clear, for each 90h (by byte 1);
+            // the dispatcher drops it where no 90h waits.
+            message reply{0x83, 0x44};
+            report_unmodelled("xbox360 SMC", "command 90h (the 17559 kernel's; no source): answered by event 83 44 and zeros, by byte 1", m[1]);
+            print_message("->", reply);
+            queue_reply(reply);
+            return true;
+        }
         default:
             std::snprintf(why, why_size, "SMC command %02xh: no documented reply is modelled", m[0]);
             return false;
@@ -343,6 +435,11 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
                 report_unmodelled("xbox360 SMC", "clock interrupt status (+0x6C) written with a value not seen (1 arms it)", value);
             clock_status = value;
             clock_status_written = true;
+            if (value == CLOCK_ARMED && clock_owed && clock_enable == CLOCK_ENABLED) {
+                --clock_owed, ++clock_made_up;
+                clock_status = CLOCK_TAKEN;
+                clock_raise = true;
+            }
             return true;
         case 0x14: {
             const char c = static_cast<char>(value & 0xff);

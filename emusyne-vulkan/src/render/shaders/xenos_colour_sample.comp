@@ -1,0 +1,41 @@
+#version 450
+// A multisampled colour target's resolve of one sample (RB_COPY_CONTROL's copy_sample_select 0-3,
+// below its sample count; Just Cause's 2x targets resolve sample 0): each pixel of the rectangle's
+// sample, its bits as the host's single-sampled image of the target's format holds them, into a
+// buffer the renderer then copies into the single-sampled image the averaging resolve would have
+// filled (xenos_renderer_vk.cpp), so everything after it is the same.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2DMS source;
+layout(set = 0, binding = 1) buffer Out { uint words[]; };
+
+layout(push_constant) uniform Push {
+    uint rect_x, rect_y, rect_w, rect_h;
+    uint sample_index; // the host's sample (the guest's numbering taken as the host's)
+    // The host format: 0 8:8:8:8 unsigned normalised, 1 A2B10G10R10 unsigned normalised, 2 four
+    // halves, 3 four 32-bit floats, 4 one 32-bit float, 5 two.
+    uint format;
+} p;
+
+void main() {
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= p.rect_w || g.y >= p.rect_h) return;
+    const vec4 c = texelFetch(source, ivec2(p.rect_x + g.x, p.rect_y + g.y), int(p.sample_index));
+    const uint i = g.y * p.rect_w + g.x;
+    if (p.format == 0u) {
+        words[i] = packUnorm4x8(c);
+    } else if (p.format == 1u) {
+        const uvec4 u = uvec4(roundEven(clamp(c, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0)));
+        words[i] = u.x | u.y << 10 | u.z << 20 | u.w << 30;
+    } else if (p.format == 2u) {
+        words[2u * i] = packHalf2x16(c.xy);
+        words[2u * i + 1u] = packHalf2x16(c.zw);
+    } else if (p.format == 3u) {
+        for (uint k = 0u; k < 4u; ++k) words[4u * i + k] = floatBitsToUint(c[k]);
+    } else if (p.format == 4u) {
+        words[i] = floatBitsToUint(c.r);
+    } else {
+        words[2u * i] = floatBitsToUint(c.r);
+        words[2u * i + 1u] = floatBitsToUint(c.g);
+    }
+}

@@ -2,6 +2,7 @@
 #ifndef VK_ENABLE_BETA_EXTENSIONS
 #define VK_ENABLE_BETA_EXTENSIONS
 #endif
+#include <cmath>
 #include <type_traits>
 #include "render/vk_context.h"
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
@@ -169,11 +170,18 @@ bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
     // A Metal compile takes a few seconds at the most, but one whose compiler service died may never answer,
     // and MoltenVK waits for it without end: then whoever wants its pipeline, or to close, waits too.
     const u64 compile_limit_ns = 30ull * 1000 * 1000 * 1000;
-    const VkLayerSettingEXT compile_limit{"MoltenVK", "MVK_CONFIG_METAL_COMPILE_TIMEOUT", VK_LAYER_SETTING_TYPE_UINT64_EXT, 1,
-                                          &compile_limit_ns};
+    // Resources bound directly, not through Metal argument buffers (MoltenVK's default): a compute shader's read of
+    // a multisampled texture through one returned zeros (no error), so every one-sample resolve of a multisampled
+    // target (xenos_colour_sample.comp, xenos_depth_sample.comp) came out blank: Rise of the Tomb Raider's
+    // exposure measured a black scene every other frame and washed its climb out. Fragment shaders read them
+    // either way. Draws also took ~8% less GPU time without them (Far Cry 3's cage, replayed).
+    const u32 argument_buffers = 0;
+    const VkLayerSettingEXT moltenvk[2] = {
+        {"MoltenVK", "MVK_CONFIG_METAL_COMPILE_TIMEOUT", VK_LAYER_SETTING_TYPE_UINT64_EXT, 1, &compile_limit_ns},
+        {"MoltenVK", "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", VK_LAYER_SETTING_TYPE_UINT32_EXT, 1, &argument_buffers}};
     VkLayerSettingsCreateInfoEXT settings{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
-    settings.settingCount = 1;
-    settings.pSettings = &compile_limit;
+    settings.settingCount = 2;
+    settings.pSettings = moltenvk;
     if (instance_ext_available(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) ici.pNext = &settings;
 #endif
     const VkResult instance_made = made_by ? made_by->create_instance(made_by->user, ici, instance)
@@ -298,11 +306,13 @@ bool vk_context::pick_physical_device() {
     phys = best; queue_family = static_cast<u32>(best_qf); props = best_props;
     VkPhysicalDeviceFeatures f{}; vkGetPhysicalDeviceFeatures(best, &f);
     frag_stores_atomics = f.fragmentStoresAndAtomics;
+    storage_write_any_format = f.shaderStorageImageWriteWithoutFormat;
     occlusion_precise = f.occlusionQueryPrecise;
     depth_clamp = f.depthClamp;
     dual_source_blend = f.dualSrcBlend;
     sampler_anisotropy = f.samplerAnisotropy;
     texture_compression_bc = f.textureCompressionBC;
+    sample_rate_shading = f.sampleRateShading;
     static const char *type_name[] = {"other", "integrated GPU", "discrete GPU", "virtual GPU", "CPU (software)"};
     software_render = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
     static std::string named;
@@ -335,6 +345,26 @@ bool vk_context::create_logical_device() {
     if (device_ext_available(phys, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) { exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME); dynamic_rendering = true; }
     if (surface && device_ext_available(phys, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) { exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME); display_timing = true; }
     if (device_ext_available(phys, "VK_EXT_metal_objects")) { exts.push_back("VK_EXT_metal_objects"); metal_objects = true; }
+    // Programmable sample positions: a 2x pixel's two where the guest's chip has them (0.25 and 0.75
+    // within its range, its one-pixel grid).
+    if (device_ext_available(phys, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME)) {
+        VkPhysicalDeviceSampleLocationsPropertiesEXT sl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties.pNext = &sl;
+        vkGetPhysicalDeviceProperties2(phys, &properties);
+        const float step = sl.sampleLocationSubPixelBits ? 1.0f / static_cast<float>(1u << sl.sampleLocationSubPixelBits) : 1.0f;
+        const auto exact = [&](float v) { return std::fmod(v, step) == 0.0f; };
+        if ((sl.sampleLocationSampleCounts & VK_SAMPLE_COUNT_2_BIT) && sl.maxSampleLocationGridSize.width >= 1 &&
+            sl.maxSampleLocationGridSize.height >= 1 && sl.sampleLocationCoordinateRange[0] <= 0.25f &&
+            sl.sampleLocationCoordinateRange[1] >= 0.75f && exact(0.25f) && exact(0.75f)) {
+            exts.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+            sample_locations_2x = true;
+        }
+    }
+    if (device_ext_available(phys, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME)) {
+        exts.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+        stencil_export = true;
+    }
     // Through its memory's handle, a file descriptor, on Windows an NT handle: the two devices being
     // of one GPU.
     if (const char *shared = vk_external_memory::extension(); shared && device_ext_available(phys, shared)) {
@@ -347,6 +377,18 @@ bool vk_context::create_logical_device() {
         vkGetPhysicalDeviceProperties2(phys, &properties);
         std::memcpy(device_uuid.data(), ids.deviceUUID, 16);
         std::memcpy(device_uuid.data() + 16, ids.driverUUID, 16);
+    }
+
+    if (device_ext_available(phys, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+        exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        if (!external_memory_fd && device_ext_available(phys, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME))
+            exts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties.pNext = &hp;
+        vkGetPhysicalDeviceProperties2(phys, &properties);
+        host_pointer_alignment = hp.minImportedHostPointerAlignment;
+        external_memory_host = host_pointer_alignment != 0;
     }
 
     if (device_ext_available(phys, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
@@ -415,11 +457,13 @@ bool vk_context::create_logical_device() {
 
     VkPhysicalDeviceFeatures feats = {};
     feats.fragmentStoresAndAtomics = frag_stores_atomics ? VK_TRUE : VK_FALSE;
+    feats.shaderStorageImageWriteWithoutFormat = storage_write_any_format ? VK_TRUE : VK_FALSE;
     feats.occlusionQueryPrecise = occlusion_precise ? VK_TRUE : VK_FALSE;
     feats.dualSrcBlend = dual_source_blend ? VK_TRUE : VK_FALSE;
     feats.textureCompressionBC = texture_compression_bc ? VK_TRUE : VK_FALSE;
     feats.depthClamp = depth_clamp ? VK_TRUE : VK_FALSE;
     feats.samplerAnisotropy = sampler_anisotropy ? VK_TRUE : VK_FALSE;
+    feats.sampleRateShading = sample_rate_shading ? VK_TRUE : VK_FALSE;
     feats.independentBlend = VK_TRUE;
     feats.fillModeNonSolid = VK_TRUE;
 
@@ -523,6 +567,8 @@ bool vk_context::create_logical_device() {
         printf("vk: dynamic rasteriser state = %s, dynamic blend = %s\n", dynamic_raster ? "yes" : "no",
                dynamic_blend ? "yes" : "no");
         printf("vk: dynamic rendering local read = %s\n", local_read ? "yes" : "no");
+        printf("vk: depth clamp = %s\n", depth_clamp ? "yes" : "no");
+        printf("vk: Xenos 2x sample positions = %s\n", sample_locations_2x ? "yes" : "no");
     }
     return true;
 }
