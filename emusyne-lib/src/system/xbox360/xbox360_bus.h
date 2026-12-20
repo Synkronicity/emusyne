@@ -1057,6 +1057,7 @@ struct core final : jsm_system {
     // (system/xbox/xbox_timing.cpp). The CPU gets what the host manages. No pacing.
     bool real_time{true};
     DYNAMIC::host_timer host_clock{};
+    void default_host_clock();
     u64 rt_anchor_counter{}, rt_anchor_machine{};
     u64 rt_suspend_counter{}, rt_waits{}, rt_wait_ticks{};
     bool rt_suspended{};

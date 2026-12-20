@@ -218,6 +218,7 @@ void core::describe_io() {
 
 void core::reset() {
     free_stop();
+    default_host_clock();
     // At power-on only core 0's thread 0 runs (CTRL[TE0] set); the others wait, suspended.
     // LPCR at power-on: TL set, the TLB loaded by software. Cell's power-on LPCR is zero, but on the
     // Xenon nothing writes TL or SDR1 (CB only sets RMI, read-modify-write, at CB+0x3490), and the
@@ -2582,14 +2583,18 @@ void no_timer(u64) {}
 void no_disarm() {}
 } // namespace
 
+// The process's clock where no board gave one: flips read it in fixed timing too.
+void core::default_host_clock() {
+    if (host_clock.counter) return;
+    host_clock.counter = &process_counter;
+    host_clock.counter_hz = static_cast<u64>(std::chrono::steady_clock::period::den / std::chrono::steady_clock::period::num);
+    host_clock.wait_until = &process_wait_until;
+    host_clock.arm = &no_timer;
+    host_clock.disarm = &no_disarm;
+}
+
 void core::real_time_start() {
-    if (!host_clock.counter) {
-        host_clock.counter = &process_counter;
-        host_clock.counter_hz = static_cast<u64>(std::chrono::steady_clock::period::den / std::chrono::steady_clock::period::num);
-        host_clock.wait_until = &process_wait_until;
-        host_clock.arm = &no_timer;
-        host_clock.disarm = &no_disarm;
-    }
+    default_host_clock();
     // XBOX360_SLOW_MOTION=n (a test): the machine's clock at 1/n of the host's, all its devices with it, so the emulator has n
     // times as long for each picture: what a game does at the speed the console gives it, whatever this host's.
     static const u64 slow = test_env("XBOX360_SLOW_MOTION") ? std::max<u64>(1, std::strtoull(test_env("XBOX360_SLOW_MOTION"), nullptr, 10)) : 1;
