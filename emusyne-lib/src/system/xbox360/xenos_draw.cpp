@@ -198,8 +198,12 @@ bool overlaps_pending(u32 address, u32 bytes) {
     if (!pending_covers(address, u64{address} + bytes) ||
         ((!unsettled_unkept || address >= unkept_hi || u64{address} + bytes <= unkept_lo) && !any_page_kept(address, u64{address} + bytes)))
         return false;
-    for (const auto &p : slims())
-        if (u64{address} < p.end && u64{address} + bytes > p.begin &&
+    const auto &all = slims();
+    const pending_list::answer &here = unsettled_list->about(address, bytes);
+    const u32 n = here.over_more ? static_cast<u32>(all.size()) : here.over_n;
+    for (u32 k = 0; k < n; ++k)
+        if (const auto &p = all[here.over_more ? k : here.over[k]];
+            u64{address} < p.end && u64{address} + bytes > p.begin &&
             (!p.kept || any_page_kept(std::max<u64>(address, p.begin), std::min<u64>(u64{address} + bytes, p.end))))
             return true;
     return false;
@@ -242,8 +246,12 @@ bool note_export_reads(u32 address, u32 bytes, i32 slot, render_command &out) {
 // Pages of pending kept resolves there the CPU has taken back: RAM's, among the copy's.
 bool partly_taken(u32 address, u32 bytes) {
     if (!kept_bitmap || !pending_covers(address, u64{address} + bytes)) return false;
-    for (const auto &p : slims())
-        if (p.kept && u64{address} < p.end && u64{address} + bytes > p.begin) {
+    const auto &all = slims();
+    const pending_list::answer &here = unsettled_list->about(address, bytes);
+    // The entries reaching in (the answer's, or all where it lists only some), each's pages asked of the bits now.
+    const u32 n = here.over_more ? static_cast<u32>(all.size()) : here.over_n;
+    for (u32 k = 0; k < n; ++k)
+        if (const auto &p = all[here.over_more ? k : here.over[k]]; p.kept && u64{address} < p.end && u64{address} + bytes > p.begin) {
             const u64 b = std::max<u64>(address, p.begin) >> 12, e = (std::min<u64>(u64{address} + bytes, p.end) - 1) >> 12;
             for (u64 page = b; page <= e;) {
                 const u64 left = std::min<u64>(64 - (page & 63), e - page + 1), all = left == 64 ? ~u64{0} : (u64{1} << left) - 1;
@@ -403,36 +411,36 @@ void index_extent(const render_command &out, u32 &least_out, u32 &most_out) {
     least_out = least, most_out = most;
 }
 
-// A region's key in the index (`run`, cleared past `run_limit`: texture_index's run or buffer_run):
+// A region's key in the index (`run`, cleared past its limit: texture_index's run or buffer_run):
 // its bytes hashed with `seed`, or its last hash kept where the RAM write log saw no store to it since. `seed` must tell regions at one address
 // apart (a texture's layout, a buffer's length). The log's session for this run of the ring is
 // opened by the first. `kept` and `hashed` count which; `what` names the region where
 // XBOX360_VERIFY_WRITE_LOG=1 (every kept key hashed anyway) finds a write the log missed.
 namespace {
 // One region's key (kept_region_key's), its session already open.
-u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen_key> &run, size_t run_limit, const u8 *ram,
+u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                  u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
     auto &log = jsm::g_ram_write_log;
     const bool logged = log.in_session();
     const u64 where = seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
-    const auto seen = run.find(where);
-    bool reuse = seen != run.end() && (!logged || log.unwritten(ram + at, n, seen->second.stamp));
+    const texture_index::seen_key *seen = run.find(where);
+    bool reuse = seen && (!logged || log.unwritten(ram + at, n, seen->stamp));
     static const bool verify = test_env("XBOX360_VERIFY_WRITE_LOG") != nullptr;
     // With the check, each region's bytes as hashed kept beside its key: a miss shows what changed.
     static std::unordered_map<u64, std::vector<u8>> verify_bytes;
     // A mismatch whose pages show a store or note now (the log no longer vouches for them) is a store that came
     // after the log was asked, landing while the check hashed: as the GPU reading before it, not a miss.
-    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->second.key &&
-        (std::atomic_thread_fence(std::memory_order_acquire), !log.unwritten(ram + at, n, seen->second.stamp))) {
+    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key &&
+        (std::atomic_thread_fence(std::memory_order_acquire), !log.unwritten(ram + at, n, seen->stamp))) {
         static std::atomic<u64> raced{0};
         const u64 k = raced.fetch_add(1, std::memory_order_relaxed) + 1;
         if ((k & (k - 1)) == 0) std::fprintf(stderr, "[xenos draw] the write log's check raced a store (%llu so far): not a miss\n", static_cast<unsigned long long>(k));
         reuse = false;
     }
-    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->second.key) {
+    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key) {
         ++idx.log_missed;
         std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes); hashed at stamp %llu, the log now at %llu\n",
-                     what, at, n, static_cast<unsigned long long>(seen->second.stamp), static_cast<unsigned long long>(log.stamp()));
+                     what, at, n, static_cast<unsigned long long>(seen->stamp), static_cast<unsigned long long>(log.stamp()));
         if (const auto old = verify_bytes.find(where); old != verify_bytes.end() && old->second.size() == n) {
             // The bytes that changed: how many, their 128-byte lines, the first few words before and after.
             u32 changed = 0, lines = 0, first = n, last = 0, shown = 0;
@@ -469,7 +477,7 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
     }
     if (reuse) {
         ++kept;
-        return seen->second.key;
+        return seen->key;
     }
     // Watched before it is read: a store while it is hashed makes the next read hash again.
     const u64 stamp = logged ? coherence::source_check::log_watch(ram, ram_size, at, n) : 0;
@@ -488,13 +496,13 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
         static u64 total = 0;
         // Why hashed: never seen here (or the run cleared), or why the write log did not vouch for it.
         static const char *const why_names[] = {" (trusted?)", " (no session)", " (cooling)", " (unwatched)", " (unarmed)", " (stored)", " (marked)"};
-        const int why = seen == run.end() ? -1 : log.untrusted_why(ram + at, n, seen->second.stamp);
+        const int why = !seen ? -1 : log.untrusted_why(ram + at, n, seen->stamp);
         auto &w = by_what[std::string(what) + (why < 0 ? " (new)" : why_names[why])];
         // The pages a store was caught on, each counted once a hash.
         static std::map<u32, u64> stored_pages;
         if (why == 5)
             for (u32 page = at & ~4095u; page < at + n; page += 4096)
-                if (log.untrusted_why(ram + page, 1, seen->second.stamp) == 5) ++stored_pages[page];
+                if (log.untrusted_why(ram + page, 1, seen->stamp) == 5) ++stored_pages[page];
         ++w[0], w[1] += n, w[2] += h1 - h0;
         ++places[{at, n}];
         if ((total += n) >= (u64{4} << 30)) {
@@ -527,14 +535,13 @@ u64 kept_one_key(texture_index &idx, std::unordered_map<u64, texture_index::seen
         }
     }
     ++hashed;
-    if (run.size() > run_limit) run.clear();
-    run[where] = {k, stamp};
+    run.put(where, {k, stamp});
     if (verify) verify_bytes[where].assign(ram + at, ram + at + n);
     return k;
 }
 } // namespace
 
-u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::seen_key> &run, size_t run_limit, const u8 *ram,
+u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                     u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
     struct timed {
         texture_index &idx;
@@ -563,7 +570,7 @@ u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::s
     // hashed whole at each draw that read them: 30 GB a second, three quarters of the command
     // processor's time, ~5 pictures a second.
     constexpr u32 CHUNK = 64 * 1024;
-    if (n <= 2 * CHUNK) return kept_one_key(idx, run, run_limit, ram, ram_size, at, n, seed, what, kept, hashed);
+    if (n <= 2 * CHUNK) return kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed);
     const u32 count = (n + CHUNK - 1) / CHUNK;
     u64 chunk_keys[256];
     std::vector<u64> more;
@@ -575,7 +582,7 @@ u64 kept_region_key(texture_index &idx, std::unordered_map<u64, texture_index::s
     u64 chunks_kept = 0, chunks_hashed = 0;
     for (u32 i = 0; i < count; ++i) {
         const u32 off = i * CHUNK;
-        keys[i] = kept_one_key(idx, run, run_limit, ram, ram_size, at + off, std::min(CHUNK, n - off), seed ^ (u64{n} << 32) ^ 0x43484E4Bull,
+        keys[i] = kept_one_key(idx, run, ram, ram_size, at + off, std::min(CHUNK, n - off), seed ^ (u64{n} << 32) ^ 0x43484E4Bull,
                                what, chunks_kept, chunks_hashed);
     }
     ++(chunks_hashed ? hashed : kept);
@@ -698,7 +705,7 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         if (texture_index *idx = held_textures; idx && bytes && !reads_exports) {
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a vertex buffer outside RAM", address);
             const u64 length_seed = XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; // "VERTEXBU"
-            const u64 key = kept_region_key(*idx, idx->buffer_run, texture_index::BUFFER_RUN_LIMIT, ram, ram_size, address, bytes,
+            const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, address, bytes,
                                             length_seed, "a vertex buffer", idx->buffers_kept, idx->buffers_hashed);
             if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
                 out.vertex_keys[slot] = key;
@@ -1179,7 +1186,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                         const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                                      u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
                         const u64 seed = XXH3_64bits(layout_words, sizeof layout_words) ^ 0x6f7665726c6179ull;
-                        u64 key = kept_region_key(*idx, idx->run, 65536, ram, ram_size, address, bytes, seed, "an overlaid texture", idx->log_kept,
+                        u64 key = kept_region_key(*idx, idx->run, ram, ram_size, address, bytes, seed, "an overlaid texture", idx->log_kept,
                                                   idx->hashed);
                         for (const auto &p : pending)
                             if (u64{address} < p.end && u64{address} + bytes > p.begin) {
@@ -1283,7 +1290,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
             // A region's bytes hashed, or its last hash kept where the RAM write log saw no store to it.
             const auto region_key = [&](u32 at, u32 n, u64 region_seed) {
-                return kept_region_key(*idx, idx->run, 65536, ram, ram_size, at, n, region_seed, "a texture", idx->log_kept, idx->hashed);
+                return kept_region_key(*idx, idx->run, ram, ram_size, at, n, region_seed, "a texture", idx->log_kept, idx->hashed);
             };
             u64 key = region_key(address, bytes, seed);
             if (mip_count) key ^= region_key(mip_address, mip_bytes, seed + 1) * 0xC2B2AE3D27D4EB4Full + mip_count;
@@ -2155,7 +2162,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
                 const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
                 const u32 how[4] = {bytes, out.index_32, out.index_endian & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
                 const u64 seed = XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
-                const u64 key = kept_region_key(*idx, idx->buffer_run, texture_index::BUFFER_RUN_LIMIT, ram, ram_size, at, bytes, seed, "an index buffer",
+                const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, seed, "an index buffer",
                                                 idx->buffers_kept, idx->buffers_hashed);
                 if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
                     out.index_key = key;

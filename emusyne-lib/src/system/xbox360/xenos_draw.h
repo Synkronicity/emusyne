@@ -551,13 +551,16 @@ public:
     // scene's few render targets are read by draw after draw; each read had walked the list four times): the entries
     // that begin at `address` (their indices, in the list's order; `more`: over 8 of them, not all listed), whether
     // every entry reaching into [address, address + bytes) is of one region of the renderer's copies (`one` and
-    // `region`, 0 where none reaches), and that region's span.
+    // `region`, 0 where none reaches), and that region's span. And every entry reaching into the range (`over`, in the
+    // list's order; `over_more`: over 8, not all listed), for the questions asked of each stream and texture of each draw
+    // (overlaps_pending, partly_taken, land_pending: each had walked the whole list, ~13% of the command processor's
+    // thread in Red Dead Redemption's town).
     struct answer {
         u32 address{}, bytes{}, version{};
         u32 region{};
-        bool one{}, more{};
-        u8 starts_n{};
-        std::array<u32, 8> starts{};
+        bool one{}, more{}, over_more{};
+        u8 starts_n{}, over_n{};
+        std::array<u32, 8> starts{}, over{};
         u64 lo{}, hi{};
     };
     [[nodiscard]] const answer &about(u32 address, u32 bytes) const {
@@ -575,6 +578,8 @@ public:
             if (u64{address} < p.end && u64{address} + bytes > p.begin) {
                 a.one &= p.gpu && p.region && (!a.region || p.region == a.region);
                 a.region = p.region;
+                if (a.over_n < a.over.size()) a.over[a.over_n++] = i;
+                else a.over_more = true;
             }
         }
         a.lo = ~0ull, a.hi = 0;
@@ -758,7 +763,57 @@ struct texture_index {
     struct seen_key {
         u64 key{}, stamp{};
     };
-    std::unordered_map<u64, seen_key> run;
+    // seen_key by a region's 64-bit place (kept_one_key's `where`), open addressing in one array, cleared past `limit`
+    // keys: a lookup is one miss where the node map's had been two or three (buffer_run holds up to a million, each a
+    // miss to DRAM: the lookup ~8% of the command processor's thread in Red Dead Redemption's town). Its slots made at
+    // the first key; twice the limit, a power of two.
+    class seen_table {
+    public:
+        explicit seen_table(size_t limit) : limit_(limit) {}
+        [[nodiscard]] const seen_key *find(u64 where) const {
+            if (slots_.empty()) return nullptr;
+            where = where ? where : NONZERO;
+            for (size_t i = index(where);; i = (i + 1) & mask_) {
+                const slot &s = slots_[i];
+                if (s.where == where) return &s.value;
+                if (!s.where) return nullptr;
+            }
+        }
+        void put(u64 where, seen_key value) {
+            if (slots_.empty()) {
+                slots_.resize(std::bit_ceil(2 * limit_));
+                mask_ = slots_.size() - 1;
+                shift_ = 64 - static_cast<u32>(std::countr_zero(slots_.size()));
+            }
+            if (size_ >= limit_) clear();
+            where = where ? where : NONZERO;
+            for (size_t i = index(where);; i = (i + 1) & mask_) {
+                slot &s = slots_[i];
+                if (s.where == where || !s.where) {
+                    size_ += !s.where;
+                    s = {where, value};
+                    return;
+                }
+            }
+        }
+        void clear() {
+            if (size_) std::fill(slots_.begin(), slots_.end(), slot{});
+            size_ = 0;
+        }
+        [[nodiscard]] size_t size() const { return size_; }
+
+    private:
+        static constexpr u64 NONZERO = 0x9E3779B97F4A7C15ull; // where 0 is (0 marks an empty slot)
+        struct slot {
+            u64 where{};
+            seen_key value{};
+        };
+        [[nodiscard]] size_t index(u64 where) const { return static_cast<size_t>((where * 0xD6E8FEB86659FD93ull) >> shift_); }
+        std::vector<slot> slots_;
+        size_t size_{}, limit_, mask_{};
+        u32 shift_{};
+    };
+    seen_table run{65536};
     // The RAM write log's session for this run of the ring: opened by its first texture.
     bool session_open{};
     // Textures hashed, kept by the log, and kept by it wrongly (XBOX360_VERIFY_WRITE_LOG).
@@ -787,7 +842,8 @@ struct texture_index {
     std::list<u64> buffer_order; // least recently used first
     u64 held_buffer_bytes{};
     std::vector<u64> buffers_dropped, buffers_added;
-    std::unordered_map<u64, seen_key> buffer_run;
+    static constexpr size_t BUFFER_RUN_LIMIT = size_t{1} << 20;
+    seen_table buffer_run{BUFFER_RUN_LIMIT};
     // Keys seen once and not kept: a buffer is kept from its second sight. Dynamic vertex data
     // (rain, particles: new bytes every frame) is never drawn twice, and keeping each had made and
     // dropped a GPU buffer for it (Tomb Raider's storm: 122,000 in 17 s, the cache at its limit).
@@ -795,7 +851,6 @@ struct texture_index {
     // Vertex buffers kept by the RAM write log, and hashed.
     u64 buffers_kept{}, buffers_hashed{};
     static constexpr u64 BUFFER_LIMIT = u64{256} << 20;
-    static constexpr size_t BUFFER_RUN_LIMIT = size_t{1} << 20;
     void touch_buffer(buffer_entry &e) { buffer_order.splice(buffer_order.end(), buffer_order, e.at); }
     // RAM may have changed where the log cannot say: every region's key made again at its next read.
     void forget_reads() {

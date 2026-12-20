@@ -534,27 +534,37 @@ bool core::land_pending(u32 address, u32 bytes, const char *reason, char *why, s
     const u64 b = address & 0x1ffffffcu, e = b + bytes;
     if (!pending.covers(b, e)) return true; // nothing pending there
     const auto over = [&](const pending_list::slim &p) { return b < p.end && e > p.begin; };
-    if (const auto &slim = pending.slims();
-        renderer.retired_serial && std::any_of(slim.begin(), slim.end(), [&](const pending_list::slim &p) { return !p.kept && over(p); })) {
+    // The entries reaching in: the list's answer for the range (all of them where it lists only some).
+    const auto reaching = [&](auto &&each) {
+        const auto &slim = pending.slims();
+        const pending_list::answer here = pending.about(static_cast<u32>(b), bytes);
+        const size_t n = here.over_more ? slim.size() : here.over_n;
+        for (size_t k = 0; k < n; ++k)
+            if (const size_t i = here.over_more ? k : here.over[k]; over(slim[i]) && !each(i, slim[i])) return;
+    };
+    bool unkept_over = false;
+    reaching([&](size_t, const pending_list::slim &p) {
+        unkept_over |= !p.kept;
+        return !unkept_over;
+    });
+    if (renderer.retired_serial && unkept_over) {
         const u64 retired = renderer.retired_serial(renderer.context);
         pending.erase_if([&](const pending_surface &p) { return p.serial && p.serial <= retired && !p.kept; });
         retired_seen = std::max(retired_seen, retired);
         constants_landed(retired);
     }
     bool wait = false, kept = false;
-    const auto &slim = pending.slims(); // (as the list is now, the retired gone)
-    for (size_t i = 0; i < slim.size(); ++i) {
-        const auto &p = slim[i];
-        if (!over(p)) continue;
+    reaching([&](size_t i, const pending_list::slim &p) { // (as the list is now, the retired gone)
         if (p.kept) {
             kept |= any_page_kept(std::max<u64>(b, p.begin), std::min<u64>(e, p.end));
-            continue;
+            return true;
         }
         wait = true;
         if (const u64 exporter = pending[i].exporter;
             p.exported && std::find(exports_read_here.begin(), exports_read_here.end(), exporter) == exports_read_here.end())
             exports_read_here.push_back(exporter);
-    }
+        return true;
+    });
     if (kept && !release_kept(static_cast<u32>(b) & ~0xfffu, static_cast<u32>(std::min<u64>((e + 0xfff) & ~u64{0xfff}, 0xffffffffu)), why, why_size, 4)) return false;
     return !wait || settle_pending(reason, why, why_size);
 }
