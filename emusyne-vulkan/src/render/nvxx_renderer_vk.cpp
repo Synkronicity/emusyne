@@ -3573,7 +3573,16 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     image_barrier(command_buffer, source->color, VK_IMAGE_ASPECT_COLOR_BIT,
                                   source->color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
-                if (noting) [[unlikely]] note_read(*source, *target, command);
+                if (noting) [[unlikely]] {
+                    note_read(*source, *target, command);
+                    // A mipmapped texture's smaller levels are targets of their own (chain_levels): read with it.
+                    if (NVxx::layout_of(command.stages[stage]).levels > 1) {
+                        std::array<gpu_surface *, 13> levels{};
+                        const u32 count = chain_levels(command.stages[stage], (command.stages[stage].format >> 8) & 0xff, levels);
+                        for (u32 level = 1; level < count; ++level)
+                            if (levels[level]) note_read(*levels[level], *target, command);
+                    }
+                }
                 // A mipmapped read of a target at another scale than the draw's: its texels a pixel are the console's
                 // times the scales' ratio, so its level of detail is offset by the ratio's log2 to take the console's
                 // level (Yager's normal map, drawn at the console's size from its height map at the render scale).
