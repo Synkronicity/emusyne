@@ -53,6 +53,8 @@ bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
 void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
+void woke() {}
+void set_lax_sleep(bool) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -76,9 +78,21 @@ const host_memory::capabilities &host_capabilities() {
 }
 bool set_tso_memory_model(bool enabled) { return enabled; }
 bool set_vcpu_count(unsigned count) { return count == 1; }
-extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
+// el1's fault context is the runtime's own (x86-64's), so a handler's context resumes as it is.
+extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *context) { whp::resume_fault_context(context); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
-bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
+namespace {
+resident_memory_backend resident_backend{};
+}
+// A resident fault (taken in the VM) to the backend: its syndrome is #PF's error code.
+bool set_resident_memory_backend(const resident_memory_backend *backend) {
+    resident_backend = backend ? *backend : resident_memory_backend{};
+    if (!resident_backend.fault) return whp::set_fault_handler(nullptr, nullptr);
+    return whp::set_fault_handler(&resident_backend, [](void *opaque, whp::fault_context &context) {
+        const auto &b = *static_cast<const resident_memory_backend *>(opaque);
+        return b.fault(b.opaque, context.address, context.error, context);
+    });
+}
 bool add_resident_memory_backing(void *p, size_t n) { return whp::add_memory(p, n, true); }
 bool add_resident_memory_window(void *p, size_t n) { return whp::unmap_memory(reinterpret_cast<uintptr_t>(p), n); }
 bool map_resident_memory(uint64_t va, const void *p, size_t n, bool w) { return whp::map_memory(va, p, n, w); }
@@ -183,6 +197,8 @@ bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
 void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
+void woke() {}
+void set_lax_sleep(bool) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -304,6 +320,8 @@ bool kick(unsigned) { return false; }
 unsigned current_vcpu() { return 0; }
 void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
+void woke() {}
+void set_lax_sleep(bool) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }

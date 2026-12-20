@@ -5,22 +5,45 @@
 // fault nobody owns stops with where it happened.
 #include "x360_el1.h"
 #include "el1_host.h"
-#include "el1_code_memory.h"
-#include "el1_heap_memory.h"
-#include "el1_identity_memory.h"
 #include "pc_window_reservation.h"
 #include "x86_resident.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
+#define X360_EL1_BOARD 1
+#include "el1_code_memory.h"
+#include "el1_heap_memory.h"
+#include "el1_identity_memory.h"
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <mach/mach_vm.h>
+#include <pthread/qos.h>
+#elif defined(EMUSYNE_HAS_WHP)
+#define X360_EL1_BOARD 1
+#include "../whp/whp_code_memory.h"
+#include "../whp/whp_heap_memory.h"
+#include "../whp/whp_runtime.h"
+#include "helpers/host_memory/win32.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// The linker's symbol at this image's start (its DOS header).
+extern "C" const IMAGE_DOS_HEADER __ImageBase;
+#endif
+
+#if defined(X360_EL1_BOARD)
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <pthread.h>
 #include <map>
 #include <algorithm>
 #include <chrono>
@@ -28,10 +51,6 @@
 #include <thread>
 #include <span>
 #include <vector>
-#include <sys/mman.h>
-#include <mach/mach.h>
-#include <unistd.h>
-#include <mach/mach_vm.h>
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "component/timing/dynamic_host.h"
 #include "system/xbox360/xbox360.h"
@@ -42,10 +61,51 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
-#include <pthread/qos.h>
 
 namespace el1 {
+#if defined(EMUSYNE_HAS_WHP) && !defined(__APPLE__)
+// WHP's heap arena and code pool, under the names this board uses; WHP maps the process's own
+// modules at its first entry (el1::enter), so there is no start-up capture here.
+namespace heap_memory {
+inline bool initialize() { return whp::heap_memory::initialize(); }
+inline bool register_current_allocations() { return whp::heap_memory::register_allocations(); }
+}
+namespace code_memory {
+// The partition first: the pool is mapped into it (el1_host.cpp's prepare_runtime, in this order).
+inline bool initialize() { return whp::initialize() && whp::code_memory::initialize(); }
+inline MIR_code_alloc *allocator() { return whp::code_memory::allocator(); }
+inline bool contains(uintptr_t address, size_t bytes) { return whp::code_memory::contains(address, bytes); }
+}
+namespace identity_memory {
+inline bool capture_startup() { return true; }
+inline void audit(const char *) {}
+}
+#endif
 namespace {
+// The host's per-thread and diagnostic pieces: macOS's, else Windows'.
+#if defined(__APPLE__)
+const char *symbol_name(uint64_t pc) {
+    Dl_info info{};
+    return dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : nullptr;
+}
+void name_this_thread(const char *name) { pthread_setname_np(name); }
+void guest_thread_class(bool efficiency) {
+    pthread_set_qos_class_self_np(efficiency ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);
+}
+// A worker's sleep until a wake or its timer: WFI, which the runtime takes as a sleep.
+inline void idle_until_woken() { __asm__ volatile("wfi" ::: "memory"); }
+#else
+// Windows keeps no symbol table for a process's own code at run time.
+const char *symbol_name(uint64_t) { return nullptr; }
+void name_this_thread(const char *name) {
+    wchar_t wide[64]{};
+    for (size_t i = 0; i + 1 < std::size(wide) && name[i]; ++i) wide[i] = static_cast<unsigned char>(name[i]);
+    SetThreadDescription(GetCurrentThread(), wide);
+}
+void guest_thread_class(bool) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
+// No sleep instruction the WHP runtime takes as a wait yet: the caller's loop polls.
+inline void idle_until_woken() { __builtin_ia32_pause(); }
+#endif
 // A fault being handled, one per vCPU: the fault arrives on the faulting vCPU's own thread, and
 // several may be handled at once (the 360's threads on vCPUs of their own).
 struct pending_fault {
@@ -89,15 +149,16 @@ struct mapping_state {
     std::vector<uint16_t> free_slot_pages;
 } mapping;
 
-void *reserve_window(size_t bytes) {
+void *reserve_window_here(size_t bytes) {
     // As hvf/pc_el1.cpp reserves: inside stage 1's addresses, above the system's 64-448 GB region,
-    // never over anything (Mach FIXED without OVERWRITE).
+    // never over anything.
     const unsigned va_bits = stage1_va_bits();
     if (!va_bits) return MAP_FAILED;
     const uint64_t ceiling = 1ull << va_bits;
     constexpr uint64_t floor = 16ull << 30;
     static uint64_t cursor = floor;
     uint64_t chosen{};
+#if defined(__APPLE__)
     kern_return_t map_error = KERN_SUCCESS;
     const auto query_region = [](uint64_t address) -> window_reservation::region {
         mach_vm_address_t next = address;
@@ -118,18 +179,59 @@ void *reserve_window(size_t bytes) {
         if (query != KERN_SUCCESS) return {window_reservation::query_state::failed};
         return {window_reservation::query_state::occupied, next, size};
     };
+    // Mach FIXED without OVERWRITE.
     const auto reserve_at = [&](uint64_t candidate, uint64_t length) {
         mach_vm_address_t address = candidate;
         map_error = mach_vm_map(mach_task_self(), &address, length, 0, VM_FLAGS_FIXED,
             MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
         return map_error == KERN_SUCCESS;
     };
-    const auto result = window_reservation::next_fit(floor, ceiling, static_cast<uint64_t>(::getpagesize()),
-                                                     bytes, cursor, chosen, query_region, reserve_at);
+    const uint64_t granule = static_cast<uint64_t>(::getpagesize());
+#else
+    // The first region in use at or after an address (VirtualQuery names free ones too).
+    const auto query_region = [](uint64_t address) -> window_reservation::region {
+        MEMORY_BASIC_INFORMATION info{};
+        for (uint64_t at = address;;) {
+            if (!VirtualQuery(reinterpret_cast<void *>(at), &info, sizeof info))
+                return {window_reservation::query_state::no_more_regions};
+            const auto base = reinterpret_cast<uint64_t>(info.BaseAddress);
+            if (info.State != MEM_FREE) return {window_reservation::query_state::occupied, base, info.RegionSize};
+            if (base + info.RegionSize <= at) return {window_reservation::query_state::failed};
+            at = base + info.RegionSize;
+        }
+    };
+    // A reservation only: the VM's own page tables map the window, the host never does.
+    const auto reserve_at = [](uint64_t candidate, uint64_t length) {
+        return VirtualAlloc(reinterpret_cast<void *>(candidate), length, MEM_RESERVE, PAGE_NOACCESS) ==
+               reinterpret_cast<void *>(candidate);
+    };
+    constexpr uint64_t granule = 64 << 10; // VirtualAlloc's allocation granularity
+#endif
+    const auto result = window_reservation::next_fit(floor, ceiling, granule, bytes, cursor, chosen, query_region, reserve_at);
     if (result == window_reservation::result::reserved) return reinterpret_cast<void *>(chosen);
     std::fprintf(stderr, "[el1-x360] cannot reserve a %zu-byte window inside %u-bit addresses (%d)\n", bytes,
                  va_bits, static_cast<int>(result));
     return MAP_FAILED;
+}
+
+// The layer reserves a new context's windows from inside the VM too: on WHP that is the host's work (Windows cannot
+// be called from the VM), through a host service; HVF forwards the system calls itself.
+void *reserve_window(size_t bytes) {
+#if defined(__APPLE__)
+    return reserve_window_here(bytes);
+#else
+    struct request {
+        size_t bytes;
+        void *result;
+    } r{bytes, MAP_FAILED};
+    if (whp::run_on_host(+[](void *p) {
+            auto &q = *static_cast<request *>(p);
+            q.result = reserve_window_here(q.bytes);
+            return 0;
+        }, &r) < 0)
+        return MAP_FAILED;
+    return r.result;
+#endif
 }
 
 struct hvf_verbs {
@@ -194,11 +296,27 @@ bool ensure_common() {
 [[noreturn]] void fault_continuation(adapter *adapter_state) {
     const pending_fault &fault = adapter_state->mine();
     fault_context saved = fault.context;
+#if defined(__aarch64__)
     // A fault in the layer's windows or aperture: its direction is the syndrome's WnR.
+    const uint64_t direction = ((fault.syndrome >> 6) & 1) << 1;
+    const uint64_t *simd = saved.simd_low.data();
+#else
+    // x86: the syndrome is #PF's error code, whose bit 1 is the write; XMM0 is FXSAVE's at 160.
+    const uint64_t direction = fault.syndrome & 2;
+    const auto *simd = reinterpret_cast<const uint64_t *>(saved.fxsave.data() + 160);
+#endif
+    // EL1_X360_FAULT_TRACE=1: each fault, and where the layer resumes it.
+    static const bool trace = std::getenv("EL1_X360_FAULT_TRACE") != nullptr;
+    const uint64_t faulted_pc = saved.pc;
     if (PPC::host_mmu::active() &&
-        PPC::host_mmu::handle_resident_fault(fault.address, saved.gpr.data(), saved.pc, &saved.pc,
-                                             ((fault.syndrome >> 6) & 1) << 1, saved.simd_low.data()))
+        PPC::host_mmu::handle_resident_fault(fault.address, saved.gpr.data(), saved.pc, &saved.pc, direction, simd)) {
+        if (trace)
+            std::fprintf(stderr, "[el1-x360] fault %llx (syndrome %llx) at pc %llx: resumed at %llx\n",
+                         static_cast<unsigned long long>(fault.address), static_cast<unsigned long long>(fault.syndrome),
+                         static_cast<unsigned long long>(faulted_pc), static_cast<unsigned long long>(saved.pc));
         el1_resume_fault_context(&saved);
+    }
+#if defined(__APPLE__)
     Dl_info symbol_info{};
     dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);
     const char *file = symbol_info.dli_fname && std::strrchr(symbol_info.dli_fname, '/')
@@ -211,6 +329,31 @@ bool ensure_common() {
                  symbol_info.dli_sname ? symbol_info.dli_sname : "?",
                  static_cast<unsigned long long>(saved.pc - reinterpret_cast<uint64_t>(symbol_info.dli_saddr)),
                  file);
+#else
+    std::fprintf(stderr, "[el1-x360] unowned fault on vCPU %u: address=%llx error=%llx pc=%llx\n", current_vcpu(),
+                 static_cast<unsigned long long>(fault.address), static_cast<unsigned long long>(fault.syndrome),
+                 static_cast<unsigned long long>(saved.pc));
+    // No symbols at run time: the stack's words that fall in this image, as image offsets (llvm-symbolizer names them).
+    {
+        const auto base = reinterpret_cast<uint64_t>(&__ImageBase);
+        const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + __ImageBase.e_lfanew);
+        const uint64_t end = base + nt->OptionalHeader.SizeOfImage;
+        const auto *stack = reinterpret_cast<const uint64_t *>(saved.gpr[host_memory::rsp]);
+        std::fprintf(stderr, "[el1-x360]   return addresses in the image (base %llx):", static_cast<unsigned long long>(base));
+        for (unsigned i = 0, shown = 0; i < 512 && shown < 16; ++i)
+            if (stack[i] > base && stack[i] < end) {
+                std::fprintf(stderr, " +%llx", static_cast<unsigned long long>(stack[i] - base));
+                ++shown;
+            }
+        std::fprintf(stderr, "\n[el1-x360]   stack:");
+        for (unsigned i = 0; i < 24; ++i) std::fprintf(stderr, " %llx", static_cast<unsigned long long>(stack[i]));
+        std::fprintf(stderr, "\n[el1-x360]   gprs:");
+        for (unsigned i = 0; i < 16; ++i) std::fprintf(stderr, " %llx", static_cast<unsigned long long>(saved.gpr[i]));
+        std::fprintf(stderr, "\n[el1-x360]   code at pc:");
+        for (unsigned i = 0; i < 24; ++i) std::fprintf(stderr, " %02x", reinterpret_cast<const uint8_t *>(saved.pc)[i]);
+        std::fprintf(stderr, "\n");
+    }
+#endif
     if (PPC::host_mmu::active()) PPC::host_mmu::describe_unowned(fault.address);
     std::abort();
 }
@@ -260,7 +403,7 @@ bool start_workers(void *, unsigned count, int (*worker)(void *, unsigned), void
 }
 
 void sleep_worker(void *) {
-    __asm__ volatile("wfi" ::: "memory");
+    idle_until_woken();
     woke();
 }
 
@@ -272,7 +415,8 @@ void wake_worker(void *, unsigned index) {
 // (its allocator heap registered with the VM, so the vCPUs can read what it allocates, and the exception path), in the
 // performance cores' class.
 void host_thread_setup() {
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    guest_thread_class(false);
+#if defined(__APPLE__)
     // XBOX360_GPU_IMPORTANCE=n (a test switch, 0 by default): this thread's precedence raised by n within its class, over the
     // Xenon cores' threads. Red Dead's town: the command processor, every picture's bottleneck, ran 56% of its time on the
     // efficiency cores, at the cores' priority (31: processes started from a shell are held to the default class).
@@ -285,6 +429,7 @@ void host_thread_setup() {
         std::fprintf(stderr, "[el1-x360] the command processor's thread: precedence %d (%s)\n", precedence.importance,
                      rc == KERN_SUCCESS ? "set" : "refused");
     }
+#endif
     std::free(std::malloc(16));
     try {
         throw 0;
@@ -307,7 +452,7 @@ void name_worker(void *, const char *name) {
     }
     // The thread's own name for macOS's tools: set on the host, on this thread (the service runs on the vCPU's thread).
     host_call_request request{+[](void *n) {
-                                  pthread_setname_np(static_cast<const char *>(n));
+                                  name_this_thread(static_cast<const char *>(n));
                                   return 0;
                               },
                               const_cast<char *>(name)};
@@ -321,6 +466,9 @@ constexpr unsigned CLOCK_WORKER = 6;
 void clock_priority() {
     const char *const asked = std::getenv("XBOX360_CLOCK_RT"), *const gpu = std::getenv("XBOX360_GPU_THREAD");
     if ((asked && asked[0] == '0') || (gpu && gpu[0] == '0')) return;
+#if !defined(__APPLE__)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#else
     mach_timebase_info_data_t base{};
     if (mach_timebase_info(&base) != KERN_SUCCESS || !base.numer) return;
     const auto us = [&](uint64_t n) { return static_cast<uint32_t>(n * 1000 * base.denom / base.numer); };
@@ -328,6 +476,7 @@ void clock_priority() {
     if (const kern_return_t rc = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, reinterpret_cast<thread_policy_t>(&policy),
                                                    THREAD_TIME_CONSTRAINT_POLICY_COUNT))
         std::fprintf(stderr, "[el1-x360] the clock's thread is not real time (thread_policy_set %d): it may wake late\n", rc);
+#endif
 }
 
 void prepare_workers() {
@@ -366,7 +515,7 @@ void prepare_workers() {
             bool efficiency = false;
             if (const char *list = std::getenv("XBOX360_EFFICIENCY_THREADS"))
                 for (const char *c = list; *c; ++c) efficiency |= *c >= '0' && *c <= '9' && static_cast<unsigned>(*c - '0') == k;
-            pthread_set_qos_class_self_np(efficiency ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);
+            guest_thread_class(efficiency);
             std::free(std::malloc(16));
             try {
                 throw 0;
@@ -460,12 +609,16 @@ bool prepare_x360_layout() {
 
 bool prepare_x360_machine() {
     if (!prepare_x360_layout()) return false;
-    // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT).
+    // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT). Its emitter is AArch64's
+    // only: on x86-64 no allocator, so the JIT stays off and the cached interpreter runs.
+#if defined(__aarch64__)
     jsm::mir_code::select_allocator(code_memory::allocator());
+#endif
     g_jit_guards.attach = &attach_guards;
     g_jit_guards.protect = [](unsigned index) { return protect_guard(index); };
     g_jit_guards.unprotect = [](unsigned index) { unprotect_guard(index); };
     g_jit_guards.code_writable = true;
+    g_cpu_workers.resident = true;
     prepare_workers();
     return true;
 }
@@ -475,7 +628,7 @@ bool prepare_x360_memory() { return prepare_x360_layout() && prepare_x360_machin
 namespace {
 void x360_wait_until(uint64_t counter) {
     schedule_service_timer(counter);
-    while (guest_counter() < counter) asm volatile("wfi" ::: "memory");
+    while (guest_counter() < counter) idle_until_woken();
     unschedule_service_timer();
 }
 // The service timer's handler: the 360 arms the timer only in its waits (above, and the free
@@ -505,8 +658,8 @@ void note_pc(uint64_t pc, uint64_t lr) {
 // A code address's name: the JIT's pool as one, else its symbol.
 std::string code_name(uint64_t pc) {
     if (code_memory::contains(pc, 4)) return "[JIT code]";
-    Dl_info info{};
-    return dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : "[unknown]";
+    const char *name = symbol_name(pc);
+    return name ? name : "[unknown]";
 }
 void print_pc_profile_of(unsigned only);
 void print_pc_profile() {
@@ -530,8 +683,8 @@ void print_pc_profile_of(unsigned only) {
             std::string name;
             if (code_memory::contains(pc, 4)) name = "[JIT code]";
             else {
-                Dl_info info{};
-                name = dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : "[unknown]";
+                const char *found = symbol_name(pc);
+                name = found ? found : "[unknown]";
             }
             ++by[name];
             ++total;
@@ -555,9 +708,8 @@ void print_pc_profile_of(unsigned only) {
         const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
         uint64_t of = 0;
         for (uint32_t k = 0; k < n; ++k) {
-            Dl_info info{};
-            const bool here = !code_memory::contains(r.pc[k], 4) && dladdr(reinterpret_cast<void *>(r.pc[k]), &info) && info.dli_sname &&
-                              top[i].second == info.dli_sname;
+            const char *found = code_memory::contains(r.pc[k], 4) ? nullptr : symbol_name(r.pc[k]);
+            const bool here = found && top[i].second == found;
             if (!here) continue;
             ++of;
             ++callers[code_name(r.lr[k])];
@@ -577,10 +729,12 @@ void print_pc_profile_of(unsigned only) {
             const pc_ring &r = pc_rings[v];
             const uint32_t n = std::min<uint32_t>(r.next.load(), static_cast<uint32_t>(r.pc.size()));
             for (uint32_t k = 0; k < n; ++k) {
+#if defined(__APPLE__)
                 Dl_info info{};
                 if (!code_memory::contains(r.pc[k], 4) && dladdr(reinterpret_cast<void *>(r.pc[k]), &info) && info.dli_sname &&
                     top[i].second == info.dli_sname)
                     ++at[r.pc[k] - reinterpret_cast<uint64_t>(info.dli_fbase) + 0x100000000ull];
+#endif
             }
         }
         std::vector<std::pair<uint64_t, uint64_t>> hot;
@@ -657,11 +811,17 @@ void start_pc_sampler() {
 // not set, or an arm was refused (the caller tries again).
 bool kick_by_budget(uint64_t pc, const timer_registers &registers) {
     if (!g_jit_guards.kick_budget) return false;
+#if defined(__aarch64__)
     const bool native = code_memory::contains(pc, 4);
     // x15 holds the budget past a block's entry, not at the load that fills it (ldr x15, [x22, #n]):
     // there the run state's is the live one.
     const bool live = native && (*reinterpret_cast<const uint32_t *>(pc) & 0xFFC003FFu) != (0xF9400000u | 22u << 5 | 15u);
     const uint64_t context = g_jit_guards.kick_budget(live ? registers.get(15) : 0, live, native ? registers.get(22) : 0);
+#else
+    // No PowerPC JIT on x86-64 yet: the vCPU is never in native code, and the run state's budget is the live one.
+    constexpr bool native = false;
+    const uint64_t context = g_jit_guards.kick_budget(0, false, 0);
+#endif
     if (const unsigned v = current_vcpu(); v < MAX_VCPUS && stall_probe[v].exchange(0)) {
         std::fprintf(stderr, "[stall] vCPU %u at pc %#llx%s, x22 %#llx, context %#llx\n", v, static_cast<unsigned long long>(pc),
                      native ? " [JIT code]" : "", static_cast<unsigned long long>(registers.get(22)),
@@ -676,12 +836,16 @@ bool kick_by_budget(uint64_t pc, const timer_registers &registers) {
         if (g_jit_guards.describe) g_jit_guards.describe(pc);
     }
     if (!context) {
+#if defined(__aarch64__)
         if (native) registers.set(15, 0);
+#endif
         return true;
     }
     // Native code to the exit context: its next guard store leaves, no page edited.
     if (context & 1) {
+#if defined(__aarch64__)
         registers.set(22, context & ~uint64_t{1});
+#endif
         return true;
     }
     const unsigned v = current_vcpu();
@@ -712,7 +876,11 @@ uint64_t x360_timer(void *, uint64_t pc, uint64_t counter, const timer_registers
 // one page's invalidation; stopped anywhere else, all of them (the next chain's context is not
 // known).
 void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
+#if defined(__aarch64__)
     note_pc(pc, pc_sampling.load(std::memory_order_relaxed) ? registers.get(30) : 0); // (a register read only while sampling)
+#else
+    note_pc(pc, 0);
+#endif
     // Through the machine (an arm refused here is not: the kick waited out the runtime's lock and
     // its stubs before this handler).
     if (g_jit_guards.kick_budget) {
@@ -720,7 +888,11 @@ void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
         return;
     }
     const unsigned v = current_vcpu();
+#if defined(__aarch64__)
     const uint64_t page = registers.get(22) + 4096;
+#else
+    const uint64_t page = 0;
+#endif
     if (v < MAX_VCPUS)
         for (unsigned i = 0; i < g_jit_guards.event_count; ++i)
             if (guard_addresses[v][g_jit_guards.event_first + i] == page) {
@@ -742,12 +914,21 @@ bool install_x360_memory(jsm_system &machine) {
     mapping.slot_pages.clear();
     mapping.aliases_used = 0;
     if (mapping.slot_pool) {
+#if defined(__APPLE__)
         ::munmap(mapping.slot_pool, slot_page_bytes * slot_page_capacity);
+#else
+        VirtualFree(mapping.slot_pool, 0, MEM_RELEASE);
+#endif
         mapping.slot_pool = nullptr;
     }
     if (PPC::host_mmu::active()) {
+#if defined(__APPLE__)
         void *pool = ::mmap(nullptr, slot_page_bytes * slot_page_capacity, PROT_READ | PROT_WRITE,
                             MAP_ANON | MAP_PRIVATE, -1, 0);
+#else
+        void *pool = VirtualAlloc(nullptr, slot_page_bytes * slot_page_capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!pool) pool = MAP_FAILED;
+#endif
         if (pool == MAP_FAILED || !add_resident_memory_backing(pool, slot_page_bytes * slot_page_capacity)) {
             std::fprintf(stderr, "[el1-x360] cannot back the aperture's slot pages\n");
             return false;
@@ -755,8 +936,28 @@ bool install_x360_memory(jsm_system &machine) {
         mapping.slot_pool = static_cast<uint8_t *>(pool);
         mapping.free_slot_pages.clear();
         for (size_t n = slot_page_capacity; n-- > 0;) mapping.free_slot_pages.push_back(static_cast<uint16_t>(n));
+#if defined(__APPLE__)
+        constexpr auto commit_verb = nullptr; // the backing is a file mapping, committed as touched
+#else
+        // The dispatch backing's pages are committed as they are first used, from inside the VM: on the host (Windows
+        // cannot be called from the VM), as WHP's PC board commits its own.
+        const auto commit_verb = +[](void *, void *address, size_t bytes) -> int32_t {
+            struct request {
+                void *address;
+                size_t bytes;
+                int32_t error;
+            } r{address, bytes, 0};
+            if (whp::run_on_host(+[](void *p) {
+                    auto &q = *static_cast<request *>(p);
+                    q.error = host_memory::win32::commit(q.address, q.bytes);
+                    return 0;
+                }, &r) < 0)
+                return -1;
+            return r.error;
+        };
+#endif
         const host_memory::mapping_backend verbs{&mapping, &mapper::backing, &mapper::window, &map_verb,
-                                                 &mapper::protect, &unmap_verb, nullptr,
+                                                 &mapper::protect, &unmap_verb, commit_verb,
                                                  [](void *) { settle_resident_edits(); }};
         if (!PPC::host_mmu::install_mapping_backend(verbs)) {
             std::fprintf(stderr, "[el1-x360] the host memory layer refused the mapping verbs\n");
@@ -772,7 +973,9 @@ bool install_x360_memory(jsm_system &machine) {
     if (const uint64_t hz = guest_counter_frequency()) {
         DYNAMIC::host_timer timer;
         timer.counter = &guest_counter;
+#if defined(__aarch64__)
         timer.counter_is_cntvct = true; // el1_host_hvf.cpp: isb; mrs cntvct_el0
+#endif
         timer.thread_counter = &host_thread_counter;
         timer.counter_hz = hz;
         timer.arm = &schedule_service_timer;
@@ -790,6 +993,7 @@ bool install_x360_memory(jsm_system &machine) {
 }
 
 void remove_x360_memory() {
+    g_cpu_workers.resident = false;
     set_timer_handler(nullptr, nullptr);
     set_kick_handler(nullptr, nullptr);
     if (PPC::host_mmu::active()) {

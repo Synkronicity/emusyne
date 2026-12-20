@@ -641,8 +641,8 @@ bool core::parallel_ready() const { return threads_allowed && threads_may_split(
 
 bool core::threads_may_split() const {
     // At EL1 the workers must come from the host adapter: a thread started from inside the VM faults.
-    // RAM in the layer on a 16 KB-page host means EL1 (process mode keeps RAM out of it there).
-    if (ram_in_layer && !g_cpu_workers.start && host_page_bytes() != 4096) return false;
+    // The adapter says so; RAM in the layer on a 16 KB-page host means EL1 too (process mode keeps RAM out of it there).
+    if (ram_in_layer && !g_cpu_workers.start && (g_cpu_workers.resident || host_page_bytes() != 4096)) return false;
     if (hits_from || state_period || slice_log_to || trace_at || watch_length || mmu_trace) return false;
     for (const auto &c : threads)
         if (c.suspended || c.trace || c.hit_count) return false;
@@ -841,8 +841,8 @@ bool core::ensure_workers() {
                                  [](void *arg, unsigned index) { return static_cast<core *>(arg)->worker_loop(index); }, this))
             return false;
     } else {
-        // At EL1 (RAM in the layer on a 16 KB-page host) a thread started from inside the VM faults.
-        if (ram_in_layer && host_page_bytes() != 4096) return false;
+        // At EL1 (the adapter says so, or RAM in the layer on a 16 KB-page host) a thread started from inside the VM faults.
+        if (ram_in_layer && (g_cpu_workers.resident || host_page_bytes() != 4096)) return false;
         for (unsigned k = 1; k <= WORKERS; ++k) pool.workers.emplace_back([this, k] { worker_loop(k); });
     }
     pool.started = true;

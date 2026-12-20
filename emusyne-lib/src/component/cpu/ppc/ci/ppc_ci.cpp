@@ -23,9 +23,6 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
-#if defined(_WIN32)
-#include <malloc.h>
-#endif
 #include <cstring>
 #include <new>
 #include <string_view>
@@ -1502,7 +1499,9 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
 
 run_state *new_context() {
 #if defined(_WIN32)
-    void *page = _aligned_malloc(5 * 4096, 4096); // Windows' C runtime has no aligned_alloc
+    // Windows' C runtime has no aligned_alloc, and its _aligned_malloc takes the process heap, which WHP's VM does not
+    // map: aligned new, which the WHP runtime gives from its arena.
+    void *page = ::operator new(5 * 4096, std::align_val_t{4096});
 #else
     void *page = std::aligned_alloc(4096, 5 * 4096);
 #endif

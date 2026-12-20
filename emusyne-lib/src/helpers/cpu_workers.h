@@ -8,6 +8,9 @@ struct cpu_workers {
     void *host{};
     // How many workers the host can start (0: none).
     unsigned available{};
+    // The machine runs inside a VM (a resident adapter set it): no thread may be started from it, whether or not the
+    // adapter gives workers.
+    bool resident{};
     // Starts `count` workers: worker(arg, index) on host threads of their own, index 1..count, each
     // on its own vCPU, until it returns. Once per run.
     bool (*start)(void *host, unsigned count, int (*worker)(void *arg, unsigned index), void *arg){};

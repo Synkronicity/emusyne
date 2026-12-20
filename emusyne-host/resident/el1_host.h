@@ -44,7 +44,8 @@ bool set_tso_memory_model(bool enabled);
 // Before the VM exists: how many threads will enter it, each on its own vCPU. One by default.
 bool set_vcpu_count(unsigned count);
 
-using fault_context = host_memory::aarch64_fault_context;
+// The host CPU's (fault_contexts.h): AArch64 under HVF, x86-64 under WHP.
+using fault_context = host_memory::host_fault_context;
 
 enum class linear_fault_action : uint8_t {
     map_read,
@@ -81,9 +82,19 @@ extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *conte
 // overwrite the interrupted leaf's red zone.
 template<class T>
 inline void resume_in_c(fault_context &context, T *argument, void (*fn)(T *)) {
+#if defined(__x86_64__) || defined(_M_X64)
+    // Win64: the argument in rcx, C's floating point, CR0.TS clear, and room for the entry's
+    // shadow space below the interrupted code's stack (whp::resume_in_c's).
+    context.use_c_floating_point();
+    context.gpr[host_memory::rcx] = reinterpret_cast<uint64_t>(argument);
+    context.resume_ts(false);
+    context.pc = reinterpret_cast<uint64_t>(fn);
+    context.gpr[host_memory::rsp] = ((context.gpr[host_memory::rsp] - 48) & ~uint64_t{15}) - 8;
+#else
     context.gpr[0] = reinterpret_cast<uint64_t>(argument);
     context.pc = reinterpret_cast<uint64_t>(fn);
     context.sp -= 128;
+#endif
 }
 // Both ends must be host-page aligned. Stage 2 maps whole host pages.
 bool add_resident_memory_backing(void *host, size_t bytes);
