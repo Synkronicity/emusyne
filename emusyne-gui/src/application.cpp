@@ -2713,7 +2713,12 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     }
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
-    if (wanted != xbox_scale_pending) {
+    if (!xbox_scale_pending) {
+        // The renderer's first scale: set before the game makes its targets, with no wait for the window to settle.
+        xbox_scale_pending = wanted;
+        xbox_scale_held = 6;
+        xbox_host_renderer->render_sixths.store(wanted, std::memory_order_relaxed);
+    } else if (wanted != xbox_scale_pending) {
         xbox_scale_pending = wanted;
         xbox_scale_held = 0;
     } else if (xbox_scale_held < 6 && ++xbox_scale_held == 6) {
@@ -5140,6 +5145,9 @@ void imgui_emusyne_app::gui_mt_start()
             app_trace::mark("the Xbox renderer is being made");
             jsm::waiting w("making the Xbox renderer");
             xbox_host_renderer = new NVxx_host_renderer();
+            // A new renderer starts at 1x: nothing is pending for it yet, so the first scale asked is set at once.
+            xbox_scale_pending = 0;
+            xbox_scale_held = 0;
         }
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
         // "Rendering", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first set up.
