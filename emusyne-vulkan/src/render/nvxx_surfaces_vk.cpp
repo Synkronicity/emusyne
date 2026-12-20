@@ -46,7 +46,11 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     surface.pitch = state.pitch;
     surface.type = state.type;
     surface.format = state.format & ~0xf000u;
-    if (!make_color_image(surface, width, height, render_sixths)) return nullptr;
+    // One the frame before found tiny (end_usage_frame) is made at the console's size.
+    if (const auto verdict = tiny_verdicts.find(usage_key{state.color_offset, width, height, NVxx::target_format(surface.format)});
+        verdict != tiny_verdicts.end())
+        surface.tiny = verdict->second;
+    if (!make_color_image(surface, width, height, surface_sixths(surface))) return nullptr;
     surface.depth = get_depth(state, width, height);
     if (!surface.depth) {
         destroy_surface(surface);
@@ -64,8 +68,8 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     last_surface = nullptr;
     auto [it, inserted] = surfaces.emplace(key, surface);
     if (inserted) {
-        untiny_at(state.color_offset);
-        if (tiny_size(width, height, state.zeta_offset)) undecided_surfaces[key] = 0;
+        untiny_at(state.color_offset, &it->second);
+        if (it->second.tiny && shares_memory(it->second)) untiny_at(state.color_offset);
     }
     find_zeta_pairs();
     note_alias_sizes(state.color_offset);
@@ -1753,49 +1757,50 @@ bool NVxx_renderer::fits_device(VkExtent3D extent) const {
     return extent.width <= largest && extent.height <= largest;
 }
 
-void NVxx_renderer::find_tiny_targets(const std::vector<NVxx::graphics::render_command> &commands) {
-    if (undecided_surfaces.empty()) return;
-    struct seen { bool shapes = true, reads = false; };
-    std::unordered_map<surface_key, seen, surface_key_hash> drawn;
-    for (const auto &command : commands) {
-        const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&command);
-        if (!draw) continue;
-        const auto &state = draw->surface_state;
-        const surface_key key{state.color_offset, state.zeta_offset, 0, 0, state.pitch, state.zeta_pitch,
-                              NVxx::target_format(state.format), 0};
-        if (!undecided_surfaces.contains(key)) continue;
-        seen &target = drawn[key];
-        if (draw->records < 3 || draw->records > 6 || !draw->parts.empty()) target.shapes = false;
-        // A target made this batch is not drawn yet (sampled_surface's latest_drawn): any target at the address.
-        for (u32 stage = 0; stage < 4 && !target.reads; ++stage) {
-            const auto &read = draw->stages[stage];
-            if (!(read.control0 & (1u << 30)) || (read.format & (1u << 2))) continue;
-            u32 x = 0, y = 0;
-            for (const auto &[other_key, other] : surfaces)
-                if (other.color_offset == read.offset && NVxx::texture_reads_target((read.format >> 8) & 0xff, other.format)) {
-                    target.reads = true;
-                    break;
-                }
-            if (!target.reads && region_surface(read, x, y)) target.reads = true;
+void NVxx_renderer::note_read(gpu_surface &source, gpu_surface &target, const NVxx::graphics::draw_capture_t &draw) {
+    source.used.read = true;
+    const bool rectangle = draw.records >= 3 && draw.records <= 6 && draw.parts.empty();
+    if (!rectangle) source.used.scene_read = true;
+    if (source.used.fed || static_cast<u64>(source.width) * 10 >= static_cast<u64>(target.width) * 19 ||
+        static_cast<u64>(source.height) * 10 >= static_cast<u64>(target.height) * 19)
+        target.used.fed = true;
+    if (!rectangle || &source == &target) return;
+    if (static_cast<u64>(target.width) * target.height > static_cast<u64>(source.width) * source.height) {
+        source.used.drawn_back = true;
+    } else if (tiny_size(target.width, target.height, target.zeta_offset)) {
+        source.used.reader_offset = target.color_offset;
+        source.used.reader_width = target.width;
+        source.used.reader_height = target.height;
+    }
+}
+
+void NVxx_renderer::end_usage_frame() {
+    if (!initialized) return;
+    if (detecting()) {
+        const auto reader_of = [&](const gpu_surface &surface) -> const gpu_surface * {
+            if (!surface.used.reader_width) return nullptr;
+            for (const auto &[key, other] : surfaces)
+                if (other.color_offset == surface.used.reader_offset && other.width == surface.used.reader_width &&
+                    other.height == surface.used.reader_height && other.color)
+                    return &other;
+            return nullptr;
+        };
+        for (auto &[key, surface] : surfaces) {
+            if (!surface.used.written || !surface.color) continue;
+            bool back = false;
+            const gpu_surface *at = &surface;
+            for (u32 step = 0; step < 8 && at && !back; ++step, at = reader_of(*at)) back = at->used.drawn_back;
+            const bool probe = static_cast<u64>(surface.width) * surface.height <= 32u * 32u && !surface.used.read;
+            const bool tiny = tiny_size(surface.width, surface.height, surface.zeta_offset) && !surface.used.other_shapes &&
+                              surface.used.fed && !surface.used.scene_read && (back || probe) && !shares_memory(surface);
+            tiny_verdicts[usage_key_of(surface)] = tiny;
+            if (tiny == surface.tiny) continue;
+            surface.tiny = tiny;
+            if (surface.sixths != surface_sixths(surface) && !remake_surface(surface, surface_sixths(surface)))
+                surface.tiny = !tiny;
         }
     }
-    for (auto it = undecided_surfaces.begin(); it != undecided_surfaces.end();) {
-        const auto found = surfaces.find(it->first);
-        const auto now = drawn.find(it->first);
-        if (found == surfaces.end()) { it = undecided_surfaces.erase(it); continue; }
-        // One the next batches do not draw is no glow's.
-        if (now == drawn.end()) {
-            it = ++it->second >= 64 ? undecided_surfaces.erase(it) : std::next(it);
-            continue;
-        }
-        it = undecided_surfaces.erase(it);
-        gpu_surface &surface = found->second;
-        if (!now->second.shapes || !now->second.reads || !tiny_size(surface.width, surface.height, surface.zeta_offset))
-            continue;
-        if (shares_memory(surface)) continue;
-        surface.tiny = true;
-        if (surface.sixths != surface_sixths(surface) && !remake_surface(surface, surface_sixths(surface))) surface.tiny = false;
-    }
+    for (auto &[key, surface] : surfaces) surface.used = {};
 }
 
 bool NVxx_renderer::shares_memory(const gpu_surface &surface) const {
@@ -1841,9 +1846,9 @@ bool NVxx_renderer::remake_surface(gpu_surface &surface, u32 sixths) {
     return true;
 }
 
-void NVxx_renderer::untiny_at(u32 offset) {
+void NVxx_renderer::untiny_at(u32 offset, const gpu_surface *except) {
     for (auto &[key, surface] : surfaces)
-        if (surface.tiny && surface.color_offset == offset) {
+        if (surface.tiny && surface.color_offset == offset && &surface != except) {
             surface.tiny = false;
             if (surface.sixths != render_sixths) remake_surface(surface, render_sixths);
         }

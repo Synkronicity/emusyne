@@ -3042,7 +3042,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     for (const auto &command : commands)
         if (!std::holds_alternative<NVxx::graphics::report_capture_t>(command))
             get_surface(NVxx::command_surface(command));
-    find_tiny_targets(commands);
+    const bool noting = detecting();
 
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;
@@ -3573,12 +3573,24 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     image_barrier(command_buffer, source->color, VK_IMAGE_ASPECT_COLOR_BIT,
                                   source->color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
+                if (noting) [[unlikely]] note_read(*source, *target, command);
+                // A mipmapped read of a target at another scale than the draw's: its texels a pixel are the console's
+                // times the scales' ratio, so its level of detail is offset by the ratio's log2 to take the console's
+                // level (Yager's normal map, drawn at the console's size from its height map at the render scale).
+                if (source->sixths != target->sixths && ctx->sampler_lod_bias) [[unlikely]] {
+                    const auto &read = command.stages[stage];
+                    const u32 minify = read.filter >> 16 & 0x3f;
+                    if (minify >= 3 && minify <= 6 && NVxx::layout_of(read).levels > 1)
+                        samplers[stage] = get_sampler(read, static_cast<i32>(std::lround(
+                            256.0 * std::log2(static_cast<f64>(target->sixths) / static_cast<f64>(source->sixths)))));
+                }
             }
         }
         // Above 1x, FILTER's LOD bias with the render scale's (add_scale_lod_biases).
         if (draw.scaled_stages) [[unlikely]]
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
+        if (noting) [[unlikely]] note_write(*target, command);
         std::memcpy(static_cast<u8 *>(state_map) + draw.state_index * state_stride,
                     &states[draw.state_index], sizeof(draw_state_gpu));
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),

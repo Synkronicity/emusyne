@@ -462,6 +462,7 @@ i32 inspect_replay_many(i32, char **) {
         const auto &frame = *frames.back();
         const NVxx_inspect_frame *warm = frames.size() > 1 && frames[frames.size() - 2]->number + 1 == frame.number
             ? frames[frames.size() - 2].get() : nullptr;
+        inspector.renderer.forget_usage(); // another game's targets
         for (u32 round = 0; round < 8; ++round) {
             inspector.replay(frame, warm, everything, seeds);
             if (!inspector.renderer.compiling()) break;
