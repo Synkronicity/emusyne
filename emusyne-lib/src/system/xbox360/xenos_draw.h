@@ -52,6 +52,12 @@ struct shader {
     bool kills{};
     // The float constants it reads of its 256: those before this one (all where it indexes them by a register).
     u32 constants{};
+    // The constants it reads, a bit each (all where it indexes them by a register), and those as runs (first, count): a
+    // draw captures and hands on only these (in Red Dead Redemption's town a draw's shaders read ~14 of the ~228 below
+    // their highest, in ~5 runs; copying all of them twice, the command processor's and the renderer's, had been ~7%
+    // of each thread).
+    std::array<u64, 4> constants_read{};
+    std::vector<std::pair<u16, u16>> constant_runs;
     // The steps (by their place in the program) that fetch vertices, fetch textures, and export a colour: the capture asks for
     // each at every draw, and a shader has a few of them among tens of steps.
     std::vector<u16> vertex_steps, texture_steps, colour_steps;
@@ -191,18 +197,38 @@ struct command_fields {
     std::vector<u32> alu;
     u32 alu_vs{};
     // Appended, not resized and copied over: resize's zero fill was ~8% of the command processor's thread in the town.
-    void take_constants(const u32 *file, u32 vs_constants, u32 ps_constants) {
-        alu_vs = 4 * vs_constants;
+    // The shaders the constants were taken for (their runs say where each lies): put_constants follows these, not vs and ps.
+    const shader *taken_vs{}, *taken_ps{};
+    void take_constants(const u32 *file, const shader *vs_of, const shader *ps_of) {
+        taken_vs = vs_of, taken_ps = ps_of;
         const u32 *vs_from = file + command_registers::ALU_BASE, *ps_from = vs_from + command_registers::ALU_COUNT / 2;
         alu.clear();
-        alu.reserve(size_t{4} * (vs_constants + ps_constants));
-        alu.insert(alu.end(), vs_from, vs_from + alu_vs);
-        alu.insert(alu.end(), ps_from, ps_from + 4 * ps_constants);
+        u32 words = 0;
+        for (const shader *s : {vs_of, ps_of})
+            if (s)
+                for (const auto &[first, count] : s->constant_runs) words += 4u * count;
+        alu.reserve(words);
+        if (vs_of)
+            for (const auto &[first, count] : vs_of->constant_runs) alu.insert(alu.end(), vs_from + 4 * first, vs_from + 4 * (first + count));
+        alu_vs = static_cast<u32>(alu.size());
+        if (ps_of)
+            for (const auto &[first, count] : ps_of->constant_runs) alu.insert(alu.end(), ps_from + 4 * first, ps_from + 4 * (first + count));
     }
-    // Into 512 of four words each, the vertex shader's first (those neither reads left as they are there).
+    // Into 512 of four words each, the vertex shader's first, each run at its place (those neither reads left as they are
+    // there).
     void put_constants(void *to) const {
-        std::memcpy(to, alu.data(), size_t{4} * alu_vs);
-        std::memcpy(static_cast<u8 *>(to) + 2 * size_t{command_registers::ALU_COUNT}, alu.data() + alu_vs, 4 * (alu.size() - alu_vs));
+        auto *const block = static_cast<u8 *>(to);
+        const u32 *from = alu.data();
+        if (taken_vs)
+            for (const auto &[first, count] : taken_vs->constant_runs) {
+                std::memcpy(block + 16 * size_t{first}, from, 16 * size_t{count});
+                from += 4 * count;
+            }
+        if (taken_ps)
+            for (const auto &[first, count] : taken_ps->constant_runs) {
+                std::memcpy(block + 2 * size_t{command_registers::ALU_COUNT} + 16 * size_t{first}, from, 16 * size_t{count});
+                from += 4 * count;
+            }
     }
     // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
     u64 vs_met{}, ps_met{};

@@ -1921,9 +1921,22 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
             else if (st.what == UCODE::step::kind::alu) {
                 s->kills |= UCODE::vector_kills(st.op.vector_op) || UCODE::scalar_kills(st.op.scalar_op);
                 for (const auto *o : {&st.op.src[0], &st.op.src[1], &st.op.src[2], &st.op.scalar_a, &st.op.scalar_b})
-                    if (!o->temporary) s->constants = std::max(s->constants, o->relative || o->loop_relative ? 256u : std::min(o->index, 255u) + 1);
+                    if (!o->temporary) {
+                        s->constants = std::max(s->constants, o->relative || o->loop_relative ? 256u : std::min(o->index, 255u) + 1);
+                        if (o->relative || o->loop_relative) s->constants_read.fill(~0ull);
+                        else s->constants_read[std::min(o->index, 255u) >> 6] |= u64{1} << (std::min(o->index, 255u) & 63);
+                    }
             }
         }
+    for (u32 i = 0; i < s->constants;) {
+        if (!(s->constants_read[i >> 6] >> (i & 63) & 1)) {
+            ++i;
+            continue;
+        }
+        const u32 first = i;
+        while (i < s->constants && (s->constants_read[i >> 6] >> (i & 63) & 1)) ++i;
+        s->constant_runs.emplace_back(static_cast<u16>(first), static_cast<u16>(i - first));
+    }
     return s;
 }
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
@@ -1955,7 +1968,7 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
     out.what = render_command::kind::memory_export;
     out.initiator = initiator;
     out.take_context(file);
-    out.take_constants(file, vs->constants, 0);
+    out.take_constants(file, vs.get(), nullptr);
     std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     if (!shader_usable(vs, "vertex", why, why_size)) return false;
@@ -2136,7 +2149,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         out.reg_of(CTX::RB_COLOR_MASK) &= written;
         {
             const part_timer timed{out.capture_parts[5]};
-            out.take_constants(file, vs->constants, ps->constants);
+            out.take_constants(file, vs.get(), ps.get());
         }
         if (source == SOURCE_DMA) {
             // Indices from memory (Xenia's reading of VGT_DMA_BASE and VGT_DMA_SIZE): the count
