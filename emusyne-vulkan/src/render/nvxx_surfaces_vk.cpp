@@ -46,7 +46,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     surface.pitch = state.pitch;
     surface.type = state.type;
     surface.format = state.format & ~0xf000u;
-    if (!make_color_image(surface, width, height, sixths_for(width, height, state.zeta_offset))) return nullptr;
+    if (!make_color_image(surface, width, height, render_sixths)) return nullptr;
     surface.depth = get_depth(state, width, height);
     if (!surface.depth) {
         destroy_surface(surface);
@@ -63,6 +63,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     submit_and_wait(initialize);
     last_surface = nullptr;
     auto [it, inserted] = surfaces.emplace(key, surface);
+    if (inserted && tiny_size(width, height, state.zeta_offset)) undecided_surfaces[key] = 0;
     find_zeta_pairs();
     note_alias_sizes(state.color_offset);
     note_row_aliases();
@@ -1748,6 +1749,85 @@ bool NVxx_renderer::fits_device(VkExtent3D extent) const {
     return extent.width <= largest && extent.height <= largest;
 }
 
+void NVxx_renderer::find_tiny_targets(const std::vector<NVxx::graphics::render_command> &commands) {
+    if (undecided_surfaces.empty()) return;
+    struct seen { bool shapes = true, reads = false; };
+    std::unordered_map<surface_key, seen, surface_key_hash> drawn;
+    for (const auto &command : commands) {
+        const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&command);
+        if (!draw) continue;
+        const auto &state = draw->surface_state;
+        const surface_key key{state.color_offset, state.zeta_offset, 0, 0, state.pitch, state.zeta_pitch,
+                              NVxx::target_format(state.format), 0};
+        if (!undecided_surfaces.contains(key)) continue;
+        seen &target = drawn[key];
+        if (draw->records < 3 || draw->records > 6 || !draw->parts.empty()) target.shapes = false;
+        // A target made this batch is not drawn yet (sampled_surface's latest_drawn): any target at the address.
+        for (u32 stage = 0; stage < 4 && !target.reads; ++stage) {
+            const auto &read = draw->stages[stage];
+            if (!(read.control0 & (1u << 30)) || (read.format & (1u << 2))) continue;
+            u32 x = 0, y = 0;
+            for (const auto &[other_key, other] : surfaces)
+                if (other.color_offset == read.offset && NVxx::texture_reads_target((read.format >> 8) & 0xff, other.format)) {
+                    target.reads = true;
+                    break;
+                }
+            if (!target.reads && region_surface(read, x, y)) target.reads = true;
+        }
+    }
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    std::vector<gpu_surface> old;
+    for (auto it = undecided_surfaces.begin(); it != undecided_surfaces.end();) {
+        const auto found = surfaces.find(it->first);
+        const auto now = drawn.find(it->first);
+        if (found == surfaces.end()) { it = undecided_surfaces.erase(it); continue; }
+        // One the next batches do not draw is no glow's.
+        if (now == drawn.end()) {
+            it = ++it->second >= 64 ? undecided_surfaces.erase(it) : std::next(it);
+            continue;
+        }
+        it = undecided_surfaces.erase(it);
+        gpu_surface &surface = found->second;
+        if (!now->second.shapes || !now->second.reads || !tiny_size(surface.width, surface.height, surface.zeta_offset))
+            continue;
+        surface.tiny = true;
+        if (surface.sixths == surface_sixths(surface)) continue;
+        // Its image again at the console's size, with what it holds (cleared, or a store from memory).
+        gpu_surface was = surface;
+        surface.color = VK_NULL_HANDLE;
+        surface.color_view = surface.color_sample_view = surface.color_eyes_view = surface.color_right_view = VK_NULL_HANDLE;
+        surface.color_order_views = {};
+        surface.color_allocation = nullptr;
+        surface.resolve = VK_NULL_HANDLE;
+        surface.resolve_allocation = nullptr;
+        surface.resolve_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        surface.pixel_set = VK_NULL_HANDLE;
+        surface.pixel_pool = VK_NULL_HANDLE;
+        forget_sample_copy(surface);
+        if (!make_color_image(surface, surface.width, surface.height, surface_sixths(surface))) {
+            surface = was;
+            surface.tiny = false;
+            continue;
+        }
+        if (!command) command = begin_command();
+        image_barrier(command, was.color, VK_IMAGE_ASPECT_COLOR_BIT, was.color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+        blit.srcOffsets[1] = {static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
+        blit.dstOffsets[1] = {static_cast<i32>(scaled(surface.width, surface.sixths)),
+                              static_cast<i32>(scaled(surface.height, surface.sixths)), 1};
+        vkCmdBlitImage(command, was.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, surface.color,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        if (display_surface == &surface) display_view = surface.color_view;
+        old.push_back(was);
+    }
+    if (!command) return;
+    submit_and_wait(command);
+    last_surface = nullptr;
+    for (gpu_surface &was : old) destroy_surface(was);
+}
+
 void NVxx_renderer::fit_commands(const std::vector<NVxx::graphics::render_command> &commands) {
     if (!initialized) return;
     const u32 largest = ctx->props.limits.maxImageDimension2D;
@@ -1782,8 +1862,8 @@ void NVxx_renderer::render_scale_now() {
     std::vector<gpu_surface> old;
     VkCommandBuffer command = begin_command();
     for (auto &[key, surface] : surfaces) {
-        const u32 surface_sixths = sixths_for(surface.width, surface.height, surface.zeta_offset);
-        if (!surface.color || surface.sixths == surface_sixths) continue;
+        const u32 sixths_now = surface_sixths(surface);
+        if (!surface.color || surface.sixths == sixths_now) continue;
         gpu_surface was = surface;
         surface.color = VK_NULL_HANDLE;
         surface.color_view = surface.color_sample_view = VK_NULL_HANDLE;
@@ -1797,7 +1877,7 @@ void NVxx_renderer::render_scale_now() {
         forget_sample_copy(surface);
         surface.pixel_set = VK_NULL_HANDLE;
         surface.pixel_pool = VK_NULL_HANDLE;
-        if (!make_color_image(surface, surface.width, surface.height, surface_sixths)) {
+        if (!make_color_image(surface, surface.width, surface.height, sixths_now)) {
             surface = was;
             continue;
         }

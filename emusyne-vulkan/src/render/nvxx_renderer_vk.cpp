@@ -1316,7 +1316,7 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
                            ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
                            ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
     state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
-    // In the target's pixels: a tiny one may be at the console's size (sixths_for).
+    // In the target's pixels: a tiny one may be at the console's size (surface_sixths).
     const gpu_surface *clipped = state.window[0] ? get_surface(draw.surface_state) : nullptr;
     const u32 target_sixths = clipped ? clipped->sixths : render_sixths;
     const u32 across = NVxx::samples_across(draw.surface_state.format) * target_sixths;
@@ -3042,6 +3042,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     for (const auto &command : commands)
         if (!std::holds_alternative<NVxx::graphics::report_capture_t>(command))
             get_surface(NVxx::command_surface(command));
+    find_tiny_targets(commands);
 
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;

@@ -830,6 +830,7 @@ private:
         VkDescriptorPool pixel_pool{};
         depth_target *depth{};
         u64 drawn{};
+        bool tiny{}; // a glow's, a bloom's or a blur's small target (find_tiny_targets)
         // The console-size picture a shrinking read of it takes (wide_view), and the halving steps between.
         VkImage wide{}, wide_steps{};
         void *wide_allocation{}, *wide_steps_allocation{};
@@ -933,20 +934,24 @@ private:
                                  size_t through);
     gpu_surface *region_surface(const NVxx::graphics::tex_stage_t &stage, u32 &x, u32 &y);
     bool region_stale(const gpu_surface &surface, u32 x, u32 y, u32 width, u32 height) const;
-    // A glow's, a bloom's or a blur's small target: no zeta buffer and at most 320x256 pixels. A full frame, or a
-    // larger one a game shrinks to 640x480, is never one.
-    static bool tiny_target(u32 width, u32 height, u32 zeta_offset) {
+    // A glow's, a bloom's or a blur's small target: no zeta buffer, at most 320x256 pixels, and drawn only by
+    // shapes of three to six vertices, at least one of them reading a render target (find_tiny_targets, once, in
+    // the first batch that draws it). A full frame, a larger target a game shrinks to 640x480, and a small one
+    // drawn with geometry (a screen in the world, an icon, a depth picture) are never one.
+    static bool tiny_size(u32 width, u32 height, u32 zeta_offset) {
         return !zeta_offset && static_cast<u64>(width) * height <= 320u * 256u;
     }
-    u32 sixths_for(u32 width, u32 height, u32 zeta_offset) const {
-        return !tiny_scaled && tiny_target(width, height, zeta_offset) ? scale_one : render_sixths;
+    u32 surface_sixths(const gpu_surface &surface) const {
+        return surface.tiny && !tiny_scaled ? scale_one : render_sixths;
     }
+    // Made at a tiny target's size and not yet drawn: the batches looked at since.
+    std::unordered_map<surface_key, u32, surface_key_hash> undecided_surfaces;
+    void find_tiny_targets(const std::vector<NVxx::graphics::render_command> &commands);
     // A linear read of a target above 1x into a tiny target at least 1.9 times smaller across or down: the console
     // weighs whole texels of its own size, so the read takes the target's picture at that size (wide_view).
     bool reads_wide(const gpu_surface &source, const gpu_surface &target, const NVxx::graphics::tex_stage_t &stage) const {
         const u32 minify = stage.filter >> 16 & 0x3f;
-        return source.sixths != scale_one && (minify == 2 || minify == 4 || minify == 6) &&
-               tiny_target(target.width, target.height, target.zeta_offset) &&
+        return source.sixths != scale_one && (minify == 2 || minify == 4 || minify == 6) && target.tiny &&
                (static_cast<u64>(source.width) * 10 >= static_cast<u64>(target.width) * 19 ||
                 static_cast<u64>(source.height) * 10 >= static_cast<u64>(target.height) * 19);
     }
