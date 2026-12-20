@@ -197,7 +197,7 @@
     }
 
     // V128_PE: PE set and PM masked. V128_MASKED: every exception masked and FTZ and DAZ clear.
-    enum : u32 { V128_PE = 1, V128_MASKED = 2, V128_RC = 4, V128_RN = 8 };
+    enum : u32 { V128_PE = 1, V128_MASKED = 2, V128_RC = 4 };
     static MIR_reg_t v128_gate(ectx &e, u32 needs) {
         if (e.sse_gates_valid & (1u << needs)) return e.sse_gates[needs];
         const auto bad = v128_int(e, "gate"), t = v128_int(e, "gate_t");
@@ -217,19 +217,17 @@
             e.e3(MIR_XOR, e.r(t), e.r(t), e.i(0x1f80));
             e.e3(MIR_OR, e.r(bad), e.r(bad), e.r(t));
         }
-        if (needs & (V128_RC | V128_RN)) {
+        if (needs & V128_RC) {
             e.e2(MIR_MOV, e.r(t), e.m(MIR_T_U8, e.L->fhost_rounding_applied, e.cpu));
-            if (needs & V128_RC) {
-                const auto rc = v128_int(e, "gate_rc");
-                e.e3(MIR_URSH, e.r(rc), e.r(control), e.i(13));
-                e.e3(MIR_AND, e.r(rc), e.r(rc), e.i(3));
-                e.e3(MIR_XOR, e.r(t), e.r(t), e.r(rc));
-            }
+            const auto rc = v128_int(e, "gate_rc");
+            e.e3(MIR_URSH, e.r(rc), e.r(control), e.i(13));
+            e.e3(MIR_AND, e.r(rc), e.r(rc), e.i(3));
+            e.e3(MIR_XOR, e.r(t), e.r(t), e.r(rc));
             const auto invalid = v128_int(e, "gate_invalid");
             e.e2(MIR_MOV, e.r(invalid), e.m(MIR_T_U8, e.L->fhost_control_valid, e.cpu));
             e.e3(MIR_XOR, e.r(invalid), e.r(invalid), e.i(1));
             e.e3(MIR_OR, e.r(t), e.r(t), e.r(invalid));
-            if ((needs & V128_RC) && !(needs & V128_RN) && !e.region_x87) {
+            if (!e.region_x87) {
                 const auto installed = e.lab();
                 e.br(MIR_BEQ, installed, e.r(t), e.i(0));
                 e.call_direct_rv0(reinterpret_cast<const void *>(&h_sse_apply_rounding), e.t0);
@@ -270,7 +268,7 @@
         vop(e, MIR_VOR, t, t, w);
         vop(e, MIR_VAND, ok, ok, t);
     }
-    enum v128_zero_rule { V128_ZERO_ANY, V128_ZERO_NEVER, V128_ZERO_MASK };
+    enum v128_zero_rule { V128_ZERO_ANY, V128_ZERO_MASK };
     // normal with an exponent of 2 or more and below 2^127. An overflow under a directed RC gives
     // FLT_MAX.
     static void v128_result(ectx &e, MIR_reg_t ok, MIR_reg_t v, MIR_reg_t zero,
@@ -279,11 +277,9 @@
         vopi(e, MIR_VSHL32I, w, v, 1);
         vop(e, MIR_VSUB32, t, w, v128_splat(e, 0x02000000, "out_min"));
         vop(e, MIR_VCMHI32, t, v128_splat(e, 0xfe000000u - 0x02000000u, "out_span"), t);
-        if (rule != V128_ZERO_NEVER) {
-            vop(e, MIR_VCMEQ32, w, w, zero);
-            if (rule == V128_ZERO_MASK) vop(e, MIR_VAND, w, w, zero_ok);
-            vop(e, MIR_VOR, t, t, w);
-        }
+        vop(e, MIR_VCMEQ32, w, w, zero);
+        if (rule == V128_ZERO_MASK) vop(e, MIR_VAND, w, w, zero_ok);
+        vop(e, MIR_VOR, t, t, w);
         vop(e, MIR_VAND, ok, ok, t);
     }
 
@@ -301,19 +297,51 @@
         vop(e, MIR_VAND, ok, ok, t);
     }
 
-    // x86's reciprocals raise no exception.
-    static MIR_reg_t v128_reciprocal_operand(ectx &e, u8 op, MIR_reg_t ok, MIR_reg_t src, MIR_reg_t zero,
-                                             MIR_reg_t one) {
-        v128_input(e, ok, src, zero, op == 0x53 ? 0x7e800000u : 0x7f800000u);
-        vop(e, MIR_VANDN, ok, v128_zero_lanes(e, src, zero), ok);
-        if (op == 0x52) {
-            const auto sign = v128_temp(e, "recip_sign");
-            vopi(e, MIR_VSSHR32I, sign, src, 31);
-            vop(e, MIR_VANDN, ok, sign, ok);
+    // RCPPS/RCPSS (0F 53), RSQRTPS/RSQRTSS (0F 52): the console's estimates (x86_sse_estimates.h), a lane at a time from its
+    // table. MXCSR has no part in them. ok: the operand is normal, below 2^126 for RCP and positive for RSQRT; the
+    // result is normal then.
+    static void v128_estimate(ectx &e, u8 op, MIR_reg_t ok, MIR_reg_t result, MIR_reg_t src, bool scalar) {
+        const bool root = op == 0x52;
+        const auto w = v128_temp(e, "estimate_w"), t = v128_temp(e, "estimate_t");
+        if (root) vop(e, MIR_VSUB32, t, src, v128_splat(e, 0x00800000, "estimate_root_min"));
+        else {
+            vopi(e, MIR_VSHL32I, w, src, 1);
+            vop(e, MIR_VSUB32, t, w, v128_splat(e, 0x01000000, "in_min"));
         }
-        const auto operand = v128_temp(e, "recip_operand");
-        e.put(MIR_new_insn(e.mc, MIR_VBSL, e.r(operand), e.r(ok), e.r(src), e.r(one)));
-        return operand;
+        const auto span = root ? v128_splat(e, 0x7f000000, "estimate_root_span") : v128_splat(e, 0xfc000000u, "estimate_span");
+        const auto scale = v128_temp(e, "estimate_scale"), in = v128_temp(e, "estimate_in");
+        vop(e, MIR_VCMHI32, in, span, t);
+        if (root) {
+            vopi(e, MIR_VUSHR32I, scale, t, 24);
+            vopi(e, MIR_VSHL32I, scale, scale, 23);
+        } else {
+            vopi(e, MIR_VUSHR32I, scale, src, 23); // the sign too: it comes out of the difference
+            vopi(e, MIR_VSHL32I, scale, scale, 23);
+        }
+        vop(e, MIR_VAND, ok, ok, in);
+        const auto entries = v128_temp(e, "estimate_entries");
+        if (scalar) vop(e, MIR_VZERO, entries);
+        for (u32 half = 0; half < (scalar ? 1u : 2u); ++half) {
+            const auto pair = v128_int(e, "estimate_pair"), both = v128_int(e, "estimate_both");
+            vop(e, half ? MIR_VEXTHI64 : MIR_VEXTLO64, pair, src);
+            for (u32 lane = 0; lane < (scalar ? 1u : 2u); ++lane) {
+                const auto entry = v128_int(e, "estimate_entry");
+                e.e3(MIR_URSH, e.r(entry), e.r(pair), e.i(lane * 32 + (root ? 13 : 12)));
+                e.e3(MIR_AND, e.r(entry), e.r(entry), e.i(0x7ff));
+                e.e2(MIR_MOV, e.r(entry), MIR_new_mem_op(e.mc, MIR_T_U16, e.L->estimates + (root ? 4096 : 0), e.cpu, entry, 2));
+                if (!lane) e.e2(MIR_MOV, e.r(both), e.r(entry));
+                else {
+                    e.e3(MIR_LSH, e.r(entry), e.r(entry), e.i(32));
+                    e.e3(MIR_OR, e.r(both), e.r(both), e.r(entry));
+                }
+            }
+            if (scalar) e.put(MIR_new_insn(e.mc, MIR_VINS32, e.r(entries), e.r(entries), e.r(both), e.i(0)));
+            else if (!half) e.put(MIR_new_insn(e.mc, MIR_VFROMI64, e.r(entries), e.r(both)));
+            else vop(e, MIR_VINSHI64, entries, entries, both);
+        }
+        vopi(e, MIR_VSHL32I, entries, entries, 11);
+        vop(e, MIR_VADD32, entries, entries, root ? v128_splat(e, 0x5e800000, "estimate_root_base") : v128_splat(e, 0x7e800000, "estimate_base"));
+        vop(e, MIR_VSUB32, result, entries, scale);
     }
 
     // CMPPS's UNORD: either operand is a NaN.
@@ -460,7 +488,6 @@
                 const bool ordering = op == 0x5d || op == 0x5f || op == 0xc2;
                 MIR_reg_t gate = MIR_NON_VAR;
                 if (arithmetic) gate = v128_gate(e, v128_arithmetic_needs(e));
-                else if (op == 0x52 || op == 0x53) gate = v128_gate(e, V128_RN);
                 else if (ordering && fast) gate = v128_gate(e, V128_MASKED);
                 const auto dst = xmm_read(e, reg);
                 const auto src = memory ? v128_load(e, c, scalar ? 4 : 16, rare, !scalar) : xmm_read(e, rm);
@@ -508,18 +535,7 @@
                         tested = controlled = true;
                         break;
                     case 0x52: case 0x53: { // RSQRTPS, RCPPS: no flags
-                        const auto one = v128_splat(e, 0x3f800000, "one");
-                        auto operand = src;
-                        if (fast) operand = v128_reciprocal_operand(e, op, ok, src, zero, one);
-                        else v128_input(e, ok, src, zero);
-                        auto denominator = operand;
-                        if (op == 0x52) {
-                            denominator = v128_temp(e, "rsqrt_root");
-                            if (scalar) vop(e, MIR_VFSQRT32S, denominator, one, operand);
-                            else vop(e, MIR_VFSQRT32, denominator, operand);
-                        }
-                        vop(e, scalar ? MIR_VFDIV32S : MIR_VFDIV32, result, one, denominator);
-                        v128_result(e, ok, result, zero, V128_ZERO_NEVER);
+                        v128_estimate(e, op, ok, result, src, scalar);
                         tested = controlled = true;
                         break;
                     }
@@ -661,11 +677,10 @@
         at_entry.cfg_trampolines.clear();
         sse_gate(e, undefined);
         const bool fast = e.sse_fast;
-        bool arithmetic = false, nearest = false, ordering = false;
+        bool arithmetic = false, ordering = false;
         for (u32 k = first; k < end; ++k) {
             const u8 op = nb->cells[k].opcode2;
             arithmetic |= op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5c || op == 0x5e;
-            nearest |= op == 0x52 || op == 0x53;
             ordering |= op == 0x5d || op == 0x5f || op == 0xc2;
         }
         MIR_reg_t gate = MIR_NON_VAR;
@@ -679,7 +694,6 @@
             }
         };
         if (arithmetic) require(v128_arithmetic_needs(e));
-        if (nearest) require(V128_RN);
         if (ordering && fast && !arithmetic) require(V128_MASKED);
         std::vector<MIR_reg_t> address(end - first, MIR_NON_VAR), loaded(end - first, MIR_NON_VAR);
         for (u32 k = first; k < end; ++k)
@@ -836,7 +850,7 @@
                 case 0x51: case 0x52: case 0x53: { // SQRT, RSQRT, RCP (PS and SS)
                     const auto dst = read(reg), src = source();
                     const auto t = test(scalar);
-                    if (!fast && need(source_known)) v128_input(e, t, src, zero);
+                    if (!fast && op == 0x51 && need(source_known)) v128_input(e, t, src, zero);
                     const auto result = v128_temp(e, "run_unary");
                     if (op == 0x51) {
                         if (scalar) vop(e, MIR_VFSQRT32S, result, dst, src);
@@ -844,16 +858,7 @@
                         if (fast) v128_ordered(e, t, result, scalar);
                         else v128_result(e, t, result, zero, V128_ZERO_ANY);
                     } else { // no flags
-                        const auto one = v128_splat(e, 0x3f800000, "run_one");
-                        const auto operand = fast ? v128_reciprocal_operand(e, op, t, src, zero, one) : src;
-                        auto denominator = operand;
-                        if (op == 0x52) {
-                            denominator = v128_temp(e, "run_root");
-                            if (scalar) vop(e, MIR_VFSQRT32S, denominator, one, operand);
-                            else vop(e, MIR_VFSQRT32, denominator, operand);
-                        }
-                        vop(e, scalar ? MIR_VFDIV32S : MIR_VFDIV32, result, one, denominator);
-                        v128_result(e, t, result, zero, V128_ZERO_NEVER);
+                        v128_estimate(e, op, t, result, src, scalar);
                     }
                     fold(t);
                     set(reg, op == 0x51 ? result : merged(dst, result), scalar ? (known[reg] & 0xeu) | 1u : 0xfu);

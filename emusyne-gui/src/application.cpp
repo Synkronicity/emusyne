@@ -3056,7 +3056,13 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     }
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
-    if (wanted != xbox_scale_pending) {
+    if (!xbox_scale_pending) {
+        // The renderer's first scale. A fixed one is set at once, before the game makes its targets; an Auto one
+        // still waits for the window to hold it, as any change does.
+        xbox_scale_pending = wanted;
+        xbox_scale_held = fixed ? 6 : 0;
+        if (fixed) xbox_host_renderer->render_sixths.store(wanted, std::memory_order_relaxed);
+    } else if (wanted != xbox_scale_pending) {
         xbox_scale_pending = wanted;
         xbox_scale_held = 0;
     } else if (xbox_scale_held < 6 && ++xbox_scale_held == 6) {
@@ -5575,6 +5581,9 @@ void imgui_emusyne_app::gui_mt_start()
             app_trace::mark("the Xbox renderer is being made");
             jsm::waiting w("making the Xbox renderer");
             xbox_host_renderer = new NVxx_host_renderer();
+            // A new renderer starts at 1x: nothing is pending for it yet, so the first scale asked is set at once.
+            xbox_scale_pending = 0;
+            xbox_scale_held = 0;
         }
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
         // "Rendering", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first set up.
@@ -22268,6 +22277,18 @@ static int vulkan_main(imgui_emusyne_app &app) {
     u32 present_id = 0;
     ImU32 presented_ui = 0; // the hash of the UI's vertices and indices as last drawn
     u32 frames_held = 0;    // the window's frames in a row with nothing to present
+    // The hold below is for the Windows compositor's queue; elsewhere the paced window presents each refresh.
+#ifdef _WIN32
+    constexpr bool holds_repeats = true;
+#else
+    constexpr bool holds_repeats = false;
+#endif
+    // The paced window's last present: its picture, its UI apart from the overlay (the foreground list), the overlay;
+    // its refreshes held in a row, and in all.
+    u64 paced_picture = 0;
+    ImU32 paced_ui = 0, paced_overlay = 0;
+    u32 paced_held = 0;
+    u64 refreshes_held = 0;
 #if defined(__linux__) && !defined(__ANDROID__)
     std::atexit(leave_at_once_unless_in_order); // registered last of the start's: the first to run at an exit
 #endif
@@ -22550,6 +22571,15 @@ static int vulkan_main(imgui_emusyne_app &app) {
         u64 _ml1 = SDL_GetTicksNS();
         ImGui::Render();
         ImDrawData *draw_data = ImGui::GetDrawData();
+        ImU32 ui_drawn = 0, overlay_drawn = 0;
+        if (holds_repeats && paced_refresh) {
+            const ImDrawList *overlay = ImGui::GetForegroundDrawList();
+            for (const ImDrawList *list : draw_data->CmdLists) {
+                ImU32 &into = list == overlay ? overlay_drawn : ui_drawn;
+                into = ImHashData(list->VtxBuffer.Data, size_t(list->VtxBuffer.Size) * sizeof(ImDrawVert), into);
+                into = ImHashData(list->IdxBuffer.Data, size_t(list->IdxBuffer.Size) * sizeof(ImDrawIdx), into);
+            }
+        }
         u64 _uf1 = SDL_GetTicksNS();
         g_imgui_render_ns += _uf1 - _ml1;
         g_uiframe_ns += _uf1 - _uf0;
@@ -22603,18 +22633,36 @@ static int vulkan_main(imgui_emusyne_app &app) {
             app.retake_host_display();
             latch_began_ns = SDL_GetTicksNS();
         }
+        // Windows, paced, with no new picture and the UI as it was drawn: no present this refresh. Under FIFO a present the
+        // compositor took a pass late keeps every later present late while one comes each refresh; a refresh without
+        // one lets it catch up. A change in the overlay alone still presents four times a second at 60 Hz. The loop
+        // runs each refresh all the same: input is read, and a menu, a pause or a hover presents at once.
+        if (holds_repeats && paced_refresh && app.host_display_source_sequence == paced_picture && ui_drawn == paced_ui &&
+            paced_held < (overlay_drawn == paced_overlay ? 30u : 15u) && ui.shot().empty()) {
+            vkEndCommandBuffer(cb);
+            vkQueueSubmit(vk.queue, 0, nullptr, in_flight[frame]); // the slot's fence, reset above, for its next frame
+            have_image = true;
+            latch_began_ns = 0;
+            ++paced_held;
+            ++refreshes_held;
+            std::this_thread::sleep_until(before_refresh(paced_refresh, 0) + std::chrono::microseconds(500));
+            continue;
+        }
         app.record_host_display_copy(cb); // the Xbox display's newest frame into the window's image
 #if EMUSYNE_HAS_CORE(xbox)
         if (app.xbox_host_renderer && app.real_time()) {
-            static u64 logged_at = 0, logged_backlog = 0, logged_unshown = 0;
+            static u64 logged_at = 0, logged_backlog = 0, logged_unshown = 0, logged_held = 0;
             const u64 now = SDL_GetTicksNS(), unshown = app.xbox_host_renderer->never_shown();
-            if (now - logged_at >= 10'000'000'000ull && (unshown != logged_unshown || g_window_backlog != logged_backlog)) {
+            if (now - logged_at >= 10'000'000'000ull &&
+                (unshown != logged_unshown || g_window_backlog != logged_backlog || refreshes_held != logged_held)) {
                 std::fprintf(stderr, "[window] Xbox pictures never shown (a newer one's time came first) %llu; presents "
-                                     "that queued behind the display %llu\n",
-                             (unsigned long long)unshown, (unsigned long long)g_window_backlog);
+                                     "that queued behind the display %llu; refreshes with nothing new to present %llu\n",
+                             (unsigned long long)unshown, (unsigned long long)g_window_backlog,
+                             (unsigned long long)refreshes_held);
                 logged_at = now;
                 logged_unshown = unshown;
                 logged_backlog = g_window_backlog;
+                logged_held = refreshes_held;
             }
         }
 #endif
@@ -22717,6 +22765,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
             pres = vkQueuePresentKHR(vk.queue, &pi);
         }
         const u64 presented = SDL_GetTicksNS();
+        paced_picture = app.host_display_source_sequence;
+        paced_ui = ui_drawn;
+        paced_overlay = overlay_drawn;
+        paced_held = 0;
         g_display_cycle_ns.store(vk.display_cycle_ns(), std::memory_order_relaxed);
         if (const u64 picture = app.host_display_copy.sequence) {
             ++app.xbox_window_presents;
@@ -22794,6 +22846,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
         frame = (frame + 1) % FIF;
     }
     g_leaving_in_order.store(true, std::memory_order_release);
+#if defined(_WIN32)
+    // Gone at once: the teardown below waits for the driver's pipeline compiles already running, which a
+    // driver cannot stop (several seconds each on a first start with an empty cache).
+    SDL_HideWindow(window);
+#endif
 
     // Join the shared JIT-compile / texture-decode / decode worker pool BEFORE any teardown. Its worker
     // threads were otherwise stopped only at ~WorkPool (static-destructor time), so they outlived the core

@@ -98,7 +98,7 @@
             MIR_reg_t control, MIR_reg_t flags) {
         std::array<MIR_reg_t, 4> inputs{}, result{};
         std::array<MIR_reg_t, 2> halves{};
-        const bool unary = op == MIR_F32X4SQRT || op == MIR_F32X4RCP || op == MIR_F32X4RSQRT;
+        const bool unary = op == MIR_F32X4SQRT;
         for (u32 n = 0; n < (unary ? 2u : 4u); ++n) {
             const auto &lanes = n < 2 ? a : b;
             const u32 low = (n & 1) * 2;
@@ -159,6 +159,39 @@
         e.e3(MIR_OR, e.r(bad), e.r(bad), e.r(t));
     }
 
+    // RCP's (0F 53) or RSQRT's (0F 52) estimate of a lane: x86_sse_estimates::rcp and rsqrt for an operand that is normal,
+    // below 2^126 for RCP and positive for RSQRT. MXCSR has no part in it.
+    static void sse_estimate(ectx &e, u8 op, MIR_reg_t to, MIR_reg_t source, u32 id) {
+        const auto index = sse_reg(e, "estimate_index", id), scale = sse_reg(e, "estimate_scale", id);
+        e.e3(MIR_URSH, e.r(index), e.r(source), e.i(op == 0x52 ? 13 : 12));
+        e.e3(MIR_AND, e.r(index), e.r(index), e.i(0x7ff));
+        e.e2(MIR_MOV, e.r(index), MIR_new_mem_op(e.mc, MIR_T_U16, e.L->estimates + (op == 0x52 ? 4096 : 0), e.cpu, index, 2));
+        e.e3(MIR_LSH, e.r(index), e.r(index), e.i(11));
+        if (op == 0x52) {
+            e.e3(MIR_SUB, e.r(scale), e.r(source), e.i(0x00800000));
+            e.e3(MIR_URSH, e.r(scale), e.r(scale), e.i(24));
+            e.e3(MIR_LSH, e.r(scale), e.r(scale), e.i(23));
+            e.e3(MIR_ADD, e.r(index), e.r(index), e.i(0x5e800000));
+        } else {
+            e.e3(MIR_AND, e.r(scale), e.r(source), e.i(0xff800000ll)); // the sign too: it comes out of the difference
+            e.e3(MIR_ADD, e.r(index), e.r(index), e.i(0x7e800000));
+        }
+        e.e3(MIR_SUB, e.r(index), e.r(index), e.r(scale));
+        e.e2(MIR_UEXT32, e.r(to), e.r(index));
+    }
+
+    // sse_estimate's operands.
+    static void sse_estimate_input(ectx &e, u8 op, MIR_reg_t bits, MIR_reg_t bad, u32 id) {
+        const auto t = sse_reg(e, "estimate_in", id);
+        if (op == 0x52) e.e3(MIR_SUB, e.r(t), e.r(bits), e.i(0x00800000));
+        else {
+            e.e3(MIR_AND, e.r(t), e.r(bits), e.i(0x7fffffff));
+            e.e3(MIR_SUB, e.r(t), e.r(t), e.i(0x00800000));
+        }
+        e.e3(MIR_UGE, e.r(t), e.r(t), e.i((op == 0x52 ? 0x7f800000 : 0x7e800000) - 0x00800000));
+        e.e3(MIR_OR, e.r(bad), e.r(bad), e.r(t));
+    }
+
     static void sse_lane_bits(ectx &e, MIR_reg_t to, u32 n, u32 lane) {
 #if defined(__aarch64__)
         if (e.xmm_valid[n & 7]) {
@@ -208,12 +241,7 @@
         }
         const auto bad = sse_reg(e, "fast_bad");
         if (estimate) {
-            // RCPSS/RSQRTSS: whatever MXCSR.RC, no flags.
-            const auto applied = sse_reg(e, "fast_applied");
-            e.e2(MIR_MOV, e.r(bad), e.m(MIR_T_U8, e.L->fhost_rounding_applied, e.cpu));
-            e.e2(MIR_MOV, e.r(applied), e.m(MIR_T_U8, e.L->fhost_control_valid, e.cpu));
-            e.e3(MIR_XOR, e.r(applied), e.r(applied), e.i(1));
-            e.e3(MIR_OR, e.r(bad), e.r(bad), e.r(applied));
+            e.e2(MIR_MOV, e.r(bad), e.i(0)); // RCPSS/RSQRTSS: whatever MXCSR, no flags
         } else {
             // MXCSR.PE set and PM masked
             e.e3(MIR_AND, e.r(bad), e.r(control), e.i(0x1020));
@@ -237,16 +265,8 @@
         for (u32 n = 0; n < count; ++n) {
             const auto result = sse_reg(e, "fast_result", n);
             if (estimate) {
-                const auto b = sse_reg(e, "fast_b", n, MIR_T_F), r = sse_reg(e, "fast_r", n, MIR_T_F);
-                const auto one = sse_reg(e, "fast_one", n, MIR_T_F), bits = sse_reg(e, "fast_one_bits", n);
-                sse_fast_input(e, src[n], bad, n * 2);
-                e.e2(MIR_I2FB, e.r(b), e.r(src[n]));
-                if (op == 0x52) e.e2(MIR_FSQRT, e.r(b), e.r(b)); // RSQRTSS
-                e.e2(MIR_MOV, e.r(bits), e.i(0x3f800000));
-                e.e2(MIR_I2FB, e.r(one), e.r(bits));
-                e.e3(MIR_FDIV, e.r(r), e.r(one), e.r(b));
-                e.e2(MIR_F2IB, e.r(result), e.r(r));
-                sse_fast_result(e, result, MIR_NON_VAR, bad, n);
+                sse_estimate_input(e, op, src[n], bad, n);
+                sse_estimate(e, op, result, src[n], n);
             } else if (arith) {
                 const bool unary = op == 0x51;
                 const auto a = sse_reg(e, "fast_a", n, MIR_T_F), b = sse_reg(e, "fast_b", n, MIR_T_F);
@@ -308,6 +328,13 @@
             e.jmp(tail);
         }
         e.place(slow);
+        if (estimate) { // zeros, denormals, infinities, NaNs, and RSQRTSS's negative operands
+            e.jmp(rare);
+            e.place(tail);
+            sse_store_bank(e, reg, lanes, count);
+            e.jmp(done); e.place(rare); emit_indexed_ci_bail(e, e.nb, e.k); e.place(done);
+            return true;
+        }
         const auto control = sse_reg(e, "fp_control"), flags = sse_reg(e, "fp_flags");
         e.e2(MIR_MOV, e.r(control), e.m(MIR_T_U32, e.L->mxcsr, e.cpu));
         e.e2(MIR_MOV, e.r(flags), e.i(0));
@@ -332,34 +359,24 @@
             e.e2(MIR_UEXT32, e.r(src[0]), e.r(pair));
             if (count > 1) e.e3(MIR_URSH, e.r(src[1]), e.r(pair), e.i(32));
         }
-        if (arith || estimate) {
-            const bool unary = op == 0x51 || estimate;
+        if (arith) {
+            const bool unary = op == 0x51;
             const auto pad = sse_reg(e, "fp_pad");
-            e.e2(MIR_MOV, e.r(pad), e.i(op == 0x5e || estimate ? 0x3f800000 : 0));
+            e.e2(MIR_MOV, e.r(pad), e.i(op == 0x5e ? 0x3f800000 : 0));
             MIR_reg_t lhs = src[0];
             if (!unary) {
                 lhs = sse_reg(e, "fp_lhs");
                 sse_lane_bits(e, lhs, reg, 0);
-                if (estimate) sse_finite_lane(e, lhs, rare);
-                else sse_operand_lane(e, lhs, rare, denormals);
+                sse_operand_lane(e, lhs, rare, denormals);
             }
-            if (estimate) sse_finite_lane(e, src[0], rare);
-            else sse_operand_lane(e, src[0], rare, denormals);
+            sse_operand_lane(e, src[0], rare, denormals);
             const std::array<MIR_reg_t, 4> a{lhs, pad, pad, pad}, b{src[0], pad, pad, pad};
             MIR_insn_code_t code = op == 0x51 ? MIR_F32X4SQRT : op == 0x58 ? MIR_F32X4ADD : op == 0x59                                               ? MIR_F32X4MUL :
-                op == 0x5c                                               ? MIR_F32X4SUB : op == 0x5e                                               ? MIR_F32X4DIV : op == 0x52                                               ? MIR_F32X4RSQRT : MIR_F32X4RCP;
-            MIR_reg_t vector_control = control;
-            if (estimate) {
-                // The reciprocals ignore RC and raise no flags.
-                vector_control = sse_reg(e, "fp_estimate_control");
-                e.e2(MIR_MOV, e.r(vector_control), e.i(0));
-            }
-            const auto result = sse_fp_vector(e, code, unary ? b : a, b, vector_control,
-                                            estimate ? sse_reg(e, "fp_estimate_flags") : flags);
-            if (estimate) sse_finite_lane(e, result[0], rare);
-            else sse_result_lane(e, result[0], rare, tiny, minimum);
+                op == 0x5c                                               ? MIR_F32X4SUB : MIR_F32X4DIV;
+            const auto result = sse_fp_vector(e, code, unary ? b : a, b, control, flags);
+            sse_result_lane(e, result[0], rare, tiny, minimum);
             e.e2(MIR_MOV, e.r(lanes[0]), e.r(result[0]));
-            if (!estimate) sse_arith_status(e, control, flags, denormals, tiny, minimum, lanes, 1, rare);
+            sse_arith_status(e, control, flags, denormals, tiny, minimum, lanes, 1, rare);
         } else if (from_int) {
             const auto result = sse_fp_pair(e, MIR_I32X2TOF32, pair, control, flags);
             for (u32 n = 0; n < count; ++n) e.e2(MIR_MOV, e.r(lanes[n]), e.r(result[n]));
@@ -396,16 +413,14 @@
             }
             e.br(MIR_BNE, rare, e.r(bad), e.i(0));
         }
-        if (!estimate) {
-            e.e3(MIR_AND, e.r(e.t0), e.r(flags), e.i(arith ? 0x01 : 0x17));
-            e.br(MIR_BNE, rare, e.r(e.t0), e.i(0));
-            e.e3(MIR_URSH, e.r(e.t0), e.r(control), e.i(7));
-            e.e3(MIR_XOR, e.r(e.t0), e.r(e.t0), e.i(-1));
-            e.e3(MIR_AND, e.r(e.t0), e.r(e.t0), e.r(flags));
-            e.br(MIR_BNE, rare, e.r(e.t0), e.i(0));
-            e.e3(MIR_OR, e.r(control), e.r(control), e.r(flags));
-            e.e2(MIR_MOV, e.m(MIR_T_U32, e.L->mxcsr, e.cpu), e.r(control));
-        }
+        e.e3(MIR_AND, e.r(e.t0), e.r(flags), e.i(arith ? 0x01 : 0x17));
+        e.br(MIR_BNE, rare, e.r(e.t0), e.i(0));
+        e.e3(MIR_URSH, e.r(e.t0), e.r(control), e.i(7));
+        e.e3(MIR_XOR, e.r(e.t0), e.r(e.t0), e.i(-1));
+        e.e3(MIR_AND, e.r(e.t0), e.r(e.t0), e.r(flags));
+        e.br(MIR_BNE, rare, e.r(e.t0), e.i(0));
+        e.e3(MIR_OR, e.r(control), e.r(control), e.r(flags));
+        e.e2(MIR_MOV, e.m(MIR_T_U32, e.L->mxcsr, e.cpu), e.r(control));
         e.place(tail);
         if (to_int && scalar) e.set32(reg, lanes[0]);
         else if (to_int) {
@@ -473,10 +488,15 @@
             }
         }
         MIR_reg_t eq = MIR_NON_VAR, lt = MIR_NON_VAR;
-        if (approximate) e.e2(MIR_MOV, e.r(control), e.i(0)); // estimates ignore RC and raise no FP flags
-        if (approximate && !scalar) {
-            dst = sse_fp_vector(e, op == 0x52 ? MIR_F32X4RSQRT : MIR_F32X4RCP, src, src, control, flags);
-            for (u32 n = 0; n < count; ++n) sse_finite_lane(e, dst[n], rare);
+        if (approximate) {
+            const auto bad = sse_reg(e, "estimate_bad");
+            e.e2(MIR_MOV, e.r(bad), e.i(0));
+            for (u32 n = 0; n < count; ++n) {
+                sse_estimate_input(e, op, src[n], bad, n);
+                dst[n] = sse_reg(e, "estimate", n);
+                sse_estimate(e, op, dst[n], src[n], n);
+            }
+            e.br(MIR_BNE, rare, e.r(bad), e.i(0));
         } else if (!scalar && op == 0x2a) {
             const auto lanes = sse_fp_pair(e, MIR_I32X2TOF32, pair_source, control, flags);
             dst[0] = lanes[0]; dst[1] = lanes[1];
@@ -513,13 +533,6 @@
                     e.e2(MIR_MOV, e.r(result), e.r(dst[n])); e.place(selected);
                 }
                 dst[n] = result;
-            } else if (approximate) {
-                auto denominator = src[n];
-                if (op == 0x52) denominator = sse_fp_lane(e, MIR_F32SQRT, src[n], src[n], control, flags, n + 4);
-                const auto one = sse_reg(e, "reciprocal_one", n);
-                e.e2(MIR_MOV, e.r(one), e.i(0x3f800000));
-                dst[n] = sse_fp_lane(e, MIR_F32DIV, one, denominator, control, flags, n);
-                sse_finite_lane(e, dst[n], rare);
             } else {
                 MIR_insn_code_t code = op == 0x2a ? MIR_I32TOF32 : op == 0x2c ? MIR_F32TOI32Z :
                     op == 0x2d                                              ? MIR_F32TOI32 : op == 0x51                                              ? MIR_F32SQRT : op == 0x58                                              ? MIR_F32ADD :

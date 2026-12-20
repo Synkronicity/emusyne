@@ -1538,8 +1538,8 @@ i32 northbridge_test() {
     b.write_memory(0xfd800043, 0x5a, 1);
     if (!check(b.stopped.valid && b.gpu.pfifo.cache.dma_put == 0x03880000)) return 1;
     b.stopped = {};
-    b.write_memory(0xfda00040, 4, 4);
-    if (!check(b.stopped.valid)) return 1;
+    b.write_memory(0xfda00040, 4, 4); // stride 32: channel 0 again, by the channel's low 5 bits
+    if (!check(!b.stopped.valid && b.gpu.pfifo.cache.dma_put == 4)) return 1;
     b.stopped = {};
     b.write_memory(0xfd10020c, 0x08000000, 4);
 

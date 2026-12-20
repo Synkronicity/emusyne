@@ -49,6 +49,8 @@ layout(push_constant) uniform Push {
     float eye_shift, convergence;
 #endif
     layout(offset = 60) float depth_rcp; // 1 / depth_scale, rounded once
+    layout(offset = 96) float edge_half; // above 1x, half the image's pixels in one of the card's
+    uint pass_sizes[4]; // the pictures a pass reads (pass_coordinates)
 #ifdef NVXX_CYLINDER_WRAP
     // The draw's cylinder-wrapped coordinates, 4 bits a stage (s, t, r, q), and its first index.
     layout(offset = 72) uint wrap;
@@ -61,6 +63,97 @@ layout(set=1,binding=7) readonly buffer LineSegments { uvec2 segments[]; };
 #ifdef NVXX_CYLINDER_WRAP
 layout(set=1,binding=12) readonly buffer Indices { uint indices[]; };
 #endif
+
+// A pass that draws one picture from another above 1x: a glow's, a scene's copy. Every target has as many times the pixels,
+// so the pass is the one the title would draw at that size. Its half pixel, where its rectangle begins at one (Direct3D's
+// 0.5, or -0.5), is the image's; and where it reads a whole picture a few texels aside, as a glow's taps do, so are those
+// steps. A shrink's reads, each a blend of 2x2 a texel from the next, then tile 4x4 as on the card and leave no gaps, and
+// the picture does not move by half of the card's pixel with each pass. A part of a picture read, a zoom, a shape that is
+// no rectangle: the title's own.
+struct screen_pass { bool is; vec2 corner, e1; uint other; float area; };
+vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
+    const uint first = uint(pc.line_width) * 9u;
+    const vec4 here = transformed[at + 4u + stage];
+    const vec2 t0 = transformed[first + 4u + stage].xy, d1 = transformed[first + 9u + 4u + stage].xy - t0;
+    const vec2 e2 = transformed[first + p.other * 9u].xy - transformed[first].xy;
+    const vec2 d2 = transformed[first + p.other * 9u + 4u + stage].xy - t0;
+    const vec2 gx = (d1 * e2.y - d2 * p.e1.y) / p.area, gy = (d2 * p.e1.x - d1 * e2.x) / p.area;
+    // The rectangle's half pixel, as the image's.
+    const vec2 half_pixel = p.corner - trunc(p.corner);
+    const vec2 moved = mix(vec2(0.0), half_pixel, equal(abs(half_pixel), vec2(0.5))) * (1.0 - 0.5 / pc.edge_half);
+    const vec2 by = xy - from + moved;
+    vec2 t = here.xy + gx * by.x + gy * by.y;
+    // The step: the coordinate at the rectangle's corner, of a picture read whole (pass_sizes: width, height, its texels
+    // the coordinate's units or not; 0 for one that is no render target).
+    const uint size = pc.pass_sizes[stage];
+    if (size != 0u) {
+        const vec2 texels = vec2(size & 0x7fffu, (size >> 16) & 0x7fffu);
+        const vec2 unit = (size & 0x80000000u) != 0u ? vec2(1.0) : 1.0 / texels;
+        const vec2 to_corner = p.corner - trunc(transformed[first].xy * 16.0) / 16.0;
+        const vec2 step = t0 + gx * to_corner.x + gy * to_corner.y;
+        const vec2 across = abs(gx) * pc.surface_size.x + abs(gy) * pc.surface_size.y;
+        const bvec2 whole = lessThan(abs(across / (unit * texels) - 1.0), vec2(0.005));
+        const bvec2 near = lessThanEqual(abs(step / unit), min(vec2(8.0), 0.25 * texels));
+        // A nearest read of one texel past the whole picture, from its corner: the card's pixel centres still pick each
+        // its own texel, so the read is the whole picture's. Silent Hill 2's pause copies its last frame each frame with
+        // coordinates 0 to 641 and 481 over 640x480; at a finer size the extra texel moved the picture a pixel up and
+        // left each frame. Other reads keep their own slope, as the card's do: a rectangle half a pixel short of the
+        // picture (0.5 to 640 reading 0 to 640: King Kong, Beyond Good & Evil) skips a texel partway across, a read
+        // short of the picture (Marvel vs. Capcom 2's 639 across 640) moves it a texel, and a filtered read blends.
+        const bool nearest = (size & 0x8000u) != 0u;
+        // Past the picture across the target's own pixels: at a fractional scale surface_size is its whole image over the
+        // scale, 1387 x 6/13 = 640.15 for 640, and a copy of 641 over 640 measured 1.24 texels over.
+        const vec2 console = round(pc.surface_size), across_console = abs(gx) * console.x + abs(gy) * console.y;
+        const vec2 over = across_console / unit - texels;
+        const bvec2 within = bvec2(nearest && whole.x && abs(over.x - 1.0) <= 1.0 / 64.0 && abs(step.x / unit.x) <= 1.0 / 64.0,
+                                   nearest && whole.y && abs(over.y - 1.0) <= 1.0 / 64.0 && abs(step.y / unit.y) <= 1.0 / 64.0);
+        t = mix(t, step + (t - step) * (unit * texels) / max(across_console, vec2(1e-30)), within);
+        t -= mix(vec2(0.0), step * (1.0 - 0.5 / pc.edge_half), bvec2(whole.x && near.x, whole.y && near.y));
+    }
+    return vec4(t, here.zw);
+}
+screen_pass find_pass() {
+    const uint first = uint(pc.line_width) * 9u, records = (pc.flags >> 18) & 7u;
+    screen_pass p = screen_pass(false, vec2(0.0), vec2(0.0), 0u, 0.0);
+    vec2 low = vec2(1e9), high = vec2(-1e9);
+    for (uint k = 0u; k < records; ++k) {
+        const vec2 xy = trunc(transformed[first + k * 9u].xy * 16.0) / 16.0;
+        low = min(low, xy);
+        high = max(high, xy);
+    }
+    for (uint k = 0u; k < records; ++k) {
+        const vec4 at = transformed[first + k * 9u];
+        const vec2 xy = trunc(at.xy * 16.0) / 16.0;
+        if (at.w != 1.0 || (xy.x != low.x && xy.x != high.x) || (xy.y != low.y && xy.y != high.y)) return p;
+    }
+    p.corner = low;
+    p.e1 = transformed[first + 9u].xy - transformed[first].xy;
+    for (uint k = 2u; k < records && !p.is; ++k) {
+        const vec2 e2 = transformed[first + k * 9u].xy - transformed[first].xy;
+        p.area = p.e1.x * e2.y - p.e1.y * e2.x;
+        p.other = k;
+        p.is = abs(p.area) >= 1.0;
+    }
+    return p;
+}
+
+// The card rounds each pixel's depth down to a whole unit and then adds the polygon offset; the host's buffer keeps the
+// fraction. A face all of one depth is rounded at its corners, which is the same: Dead to Rights II puts its text a tenth
+// of a unit behind the layer it lies on, a tie on the card. Such a corner's depth is in the two records after it, the two
+// before it or one each side, at other places: a mesh repeats a corner for its next face's normal. Only faces drawn without
+// perspective, w 1, are looked at: the rest, nearly every corner there is, would pay for reading its neighbors.
+bool flat_with(uint record, vec4 p) {
+    const vec4 other = transformed[record * 9u];
+    return other.z == p.z && other.xy != p.xy;
+}
+bool flat_face(uint record, vec4 p) {
+    const uint end = uint(transformed.length()) / 9u;
+    const bool next = record + 1u < end && flat_with(record + 1u, p);
+    const bool last = record >= 1u && flat_with(record - 1u, p);
+    if (next && last) return true;
+    if (next) return record + 2u < end && flat_with(record + 2u, p);
+    return last && record >= 2u && flat_with(record - 2u, p);
+}
 
 void main() {
     v_snap = vec2(0.0);
@@ -131,8 +224,11 @@ void main() {
     // The depth in the buffer's units over its whole range, rounded once: Vulkan lets a driver divide
     // to 2.5 ulps (a reciprocal times p.z), and in the top half of a 24-bit buffer one ulp is a whole
     // unit. The product's remainder, exact with a fused fma, corrects the quotient to the rounded one.
-    precise float quotient = p.z * pc.depth_rcp;
-    precise float remainder = fma(-quotient, pc.depth_scale, p.z);
+    const bool whole = pc.depth_scale >= 65535.0 && pc.depth_scale <= 16777215.0 && p.w == 1.0 &&
+                       flat_face(pc.vertex_base + record, p);
+    const float depth = whole ? floor(p.z) : p.z;
+    precise float quotient = depth * pc.depth_rcp;
+    precise float remainder = fma(-quotient, pc.depth_scale, depth);
     quotient = fma(remainder, pc.depth_rcp, quotient);
     float z = quotient + pc.depth_bias;
     // The clip range culls give or take a unit, and over the buffer's whole range the rasteriser's
@@ -185,10 +281,20 @@ void main() {
     v_diffuse = transformed[at + 1u] * q;
     v_specular = transformed[at + 2u] * q;
     v_fog = transformed[at + 3u] * q;
-    v_tex0 = transformed[at + 4u] * q;
-    v_tex1 = transformed[at + 5u] * q;
-    v_tex2 = transformed[at + 6u] * q;
-    v_tex3 = transformed[at + 7u] * q;
+    const bool drawn_from_target = (pc.flags & 0x1c0000u) != 0u;
+    screen_pass pass;
+    if (drawn_from_target) pass = find_pass();
+    if (drawn_from_target && pass.is) {
+        v_tex0 = pass_coordinates(pass, at, xy, xy - v_snap, 0u);
+        v_tex1 = pass_coordinates(pass, at, xy, xy - v_snap, 1u);
+        v_tex2 = pass_coordinates(pass, at, xy, xy - v_snap, 2u);
+        v_tex3 = pass_coordinates(pass, at, xy, xy - v_snap, 3u);
+    } else {
+        v_tex0 = transformed[at + 4u] * q;
+        v_tex1 = transformed[at + 5u] * q;
+        v_tex2 = transformed[at + 6u] * q;
+        v_tex3 = transformed[at + 7u] * q;
+    }
 #ifdef NVXX_CYLINDER_WRAP
     {
         // SET_TEXTURE_ADDRESS's cylinder wrap: each wrapped coordinate within a half of the triangle's first corner's,

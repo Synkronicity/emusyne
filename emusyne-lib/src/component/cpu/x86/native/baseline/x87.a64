@@ -3836,11 +3836,9 @@ Lslow:
 // @end
 
 // ---- RCPPS, RSQRTPS (0F 53, 52), RCPSS, RSQRTSS (F3 0F 53, 52) --------------------------------
-// Independent of MXCSR.RC: a tiny result flushed to its signed zero; no flags. ss: lane 0.
+// The console's estimates (x86_sse_estimates.h) from the core's table, whatever MXCSR; no flags. ss: lane 0.
 // @fragment sse_rcp variants=ps|ss,reg|mem,rcp|rsqrt
 // @include sse_guard
-    mrs   x16, fpcr
-    cbnz  x16, Lexact                     // not round-to-nearest
 // @if ps
 // @if mem
 // @include sse_align
@@ -3850,67 +3848,120 @@ Lslow:
 // @endif
 // @if reg
     ldr   q1, [x19, #0]                   // @uimm P_SIMD_SRC 4
+    fmov  x16, d1
+    mov   x11, v1.d[1]
 // @endif
 // @if rcp
-    shl   v3.4s, v1.4s, #1                // normal: 0x01000000..0xfeffffff
+    shl   v4.4s, v1.4s, #1                // normal: 0x01000000..0xfeffffff
     movi  v6.4s, #0x01, lsl #24
+    sub   v3.4s, v4.4s, v6.4s
     movi  v7.4s, #0xfe, lsl #24
 // @endif
 // @if rsqrt
-    mov   v3.16b, v1.16b                  // positive normal: 0x00800000..0x7f7fffff
-    movi  v6.4s, #0x80, lsl #16
+    movi  v6.4s, #0x80, lsl #16           // positive normal: 0x00800000..0x7f7fffff
+    sub   v3.4s, v1.4s, v6.4s
     movi  v7.4s, #0x7f, lsl #24
 // @endif
-    sub   v3.4s, v3.4s, v6.4s
-    cmhi  v3.4s, v7.4s, v3.4s
-    uminv s3, v3.4s
-    fmov  w9, s3
+    cmhi  v7.4s, v7.4s, v3.4s
+    uminv s7, v7.4s
+    fmov  w9, s7
     cbz   w9, Lslow
-    fmov  v4.4s, #1.0
-    fdiv  v2.4s, v4.4s, v1.4s             // @if rcp
-    fsqrt v3.4s, v1.4s                    // @if rsqrt
-    fdiv  v2.4s, v4.4s, v3.4s             // @if rsqrt
-    movi  v5.4s, #0x80, lsl #24
-    and   v6.16b, v2.16b, v5.16b
-    shl   v7.4s, v2.4s, #1
-    movi  v4.4s, #0x01, lsl #24
-    cmhi  v7.4s, v4.4s, v7.4s
+// @if rcp
+    add   x30, x19, #0, lsl #12           // @uimm P_ESTIMATES_PAGE 0
+// @endif
+// @if rsqrt
+    add   x30, x19, #0, lsl #12           // @uimm P_ESTIMATES_ROOT_PAGE 0
+// @endif
+    add   x30, x30, #0                    // @uimm P_ESTIMATES 0
+    ubfx  x9, x16, #12, #11               // @if rcp
+    ubfx  x16, x16, #44, #11              // @if rcp
+    ubfx  x9, x16, #13, #11               // @if rsqrt
+    ubfx  x16, x16, #45, #11              // @if rsqrt
+    ldrh  w9, [x30, x9, lsl #1]
+    ldrh  w16, [x30, x16, lsl #1]
+    orr   x9, x9, x16, lsl #32
+    fmov  d2, x9
+    ubfx  x9, x11, #12, #11               // @if rcp
+    ubfx  x11, x11, #44, #11              // @if rcp
+    ubfx  x9, x11, #13, #11               // @if rsqrt
+    ubfx  x11, x11, #45, #11              // @if rsqrt
+    ldrh  w9, [x30, x9, lsl #1]
+    ldrh  w11, [x30, x11, lsl #1]
+    orr   x9, x9, x11, lsl #32
+    mov   v2.d[1], x9
+    shl   v2.4s, v2.4s, #11
+// @if rcp
+    mov   w16, #0x7e800000
+    dup   v6.4s, w16
+    add   v2.4s, v2.4s, v6.4s
+    ushr  v3.4s, v1.4s, #23               // the sign comes out of the difference
+    shl   v3.4s, v3.4s, #23
+    sub   v2.4s, v2.4s, v3.4s
+    movi  v5.4s, #0x80, lsl #24           // from 2^126 up: a signed zero
+    and   v6.16b, v1.16b, v5.16b
+    movi  v7.4s, #0xfd, lsl #24
+    cmhs  v7.4s, v4.4s, v7.4s
     bit   v2.16b, v6.16b, v7.16b
+// @endif
+// @if rsqrt
+    mov   w16, #0x5e800000
+    dup   v6.4s, w16
+    add   v2.4s, v2.4s, v6.4s
+    ushr  v3.4s, v3.4s, #24
+    shl   v3.4s, v3.4s, #23
+    sub   v2.4s, v2.4s, v3.4s
+// @endif
 Lcommit:
     str   q2, [x19, #0]                   // @uimm P_SIMD_DST 4
 // @endif
 // @if ss
 // @if mem
     ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
-    fmov  s1, w16
 // @endif
 // @if reg
-    ldr   s1, [x19, #0]                   // @uimm P_SIMD_SRC 2
+    ldr   w16, [x19, #0]                  // @uimm P_SIMD_SRC 2
 // @endif
-    fmov  w9, s1
 // @if rcp
-    lsl   w9, w9, #1
+    lsl   w9, w16, #1
     mov   w30, #0x1000000
     sub   w9, w9, w30
     mov   w30, #0xfe000000
 // @endif
 // @if rsqrt
-    sub   w9, w9, #0x800, lsl #12
+    sub   w9, w16, #0x800, lsl #12
     mov   w30, #0x7f000000
 // @endif
     cmp   w9, w30
     b.hs  Lslow
-    fmov  s4, #1.0
-    fdiv  s2, s4, s1                      // @if rcp
-    fsqrt s3, s1                          // @if rsqrt
-    fdiv  s2, s4, s3                      // @if rsqrt
-    fmov  w9, s2
-    tst   w9, #0x7f800000
-    b.ne  Lcommit
-    and   w9, w9, #0x80000000
-    fmov  s2, w9
+// @if rcp
+    add   x30, x19, #0, lsl #12           // @uimm P_ESTIMATES_PAGE 0
+// @endif
+// @if rsqrt
+    add   x30, x19, #0, lsl #12           // @uimm P_ESTIMATES_ROOT_PAGE 0
+// @endif
+    add   x30, x30, #0                    // @uimm P_ESTIMATES 0
+// @if rcp
+    ubfx  x11, x16, #12, #11
+    ldrh  w11, [x30, x11, lsl #1]
+    mov   w30, #0x7e800000
+    add   w11, w30, w11, lsl #11
+    lsr   w30, w16, #23                   // the sign comes out of the difference
+    sub   w11, w11, w30, lsl #23
+    and   w16, w16, #0x80000000           // from 2^126 up: a signed zero
+    mov   w30, #0xfc000000
+    cmp   w9, w30
+    csel  w11, w11, w16, lo
+// @endif
+// @if rsqrt
+    ubfx  x11, x16, #13, #11
+    ldrh  w11, [x30, x11, lsl #1]
+    mov   w30, #0x5e800000
+    add   w11, w30, w11, lsl #11
+    lsr   w30, w9, #24
+    sub   w11, w11, w30, lsl #23
+// @endif
 Lcommit:
-    str   s2, [x19, #0]                   // @uimm P_SIMD_DST 2
+    str   w11, [x19, #0]                  // @uimm P_SIMD_DST 2
 // @endif
 Ldone:
 // @cold

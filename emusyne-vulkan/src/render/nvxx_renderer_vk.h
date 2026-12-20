@@ -260,8 +260,15 @@ private:
     static constexpr u32 stage_eye_layer = 32u;
     // tex_info[2]: the stage picks its texel as the card's nearest filter does, in the shader (nearest_texel).
     static constexpr u32 stage_nearest = 1u << 24;
-    // And the image it reads may have more texels than the console's texture: the render scale is above 1x.
-    static constexpr u32 stage_finer = 1u << 25;
+    // And the image it reads may have more texels than the console's texture: above 1x, bits 25-31 hold the scale the
+    // image was drawn at, in sixths (one for a texture of the console's size). A target drawn at 13/6 is 1387 texels
+    // for the console's 640 (whole pixels), but its picture lies at 13/6 of a texel per the console's: read by its
+    // texels over the console's, a copy drifted a pixel across the picture (Splinter Cell: Double Agent).
+    static constexpr u32 stage_finer_shift = 25, stage_finer_mask = 0x7fu << stage_finer_shift;
+    // The scale of the image a finer stage reads: a target's, or a copy cut from it at its scale.
+    static void set_drawn_scale(std::array<u32, 4> &info, u32 sixths) {
+        if (info[2] & stage_finer_mask) info[2] = (info[2] & ~stage_finer_mask) | sixths << stage_finer_shift;
+    }
     // A stage that reads one texel through the nearest filter: a linear texture whose MAG filter is nearest (it filters
     // so at any footprint), or a 2D swizzled color texture of one level whose MAG and MIN filters are both nearest.
     // Cubes, volumes, depth textures and mipmaps keep the host sampler's choice.
@@ -545,6 +552,9 @@ private:
         // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
         f32 edges[4];
         f32 edge_half;
+        // Above 1x, for a pass that reads render targets (nvxx.vert pass_coordinates): each stage's, width, height << 16 and
+        // bit 31 for coordinates in texels; 0 for a stage that reads none. Pushed for such a pass only.
+        u32 pass_sizes[4];
     };
     // nvxx.vert's and nvxx.frag's explicit offsets.
     static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, wrap) == 72 &&

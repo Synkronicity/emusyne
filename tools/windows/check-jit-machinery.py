@@ -25,7 +25,7 @@ env["PATH"] = "C:/llvm-mingw/bin;C:/llvm-mingw/x86_64-w64-mingw32/bin;" + env["P
 for key in list(env):
     if key.startswith(("PC_CI_", "PC_NATIVE_", "WHP_PROFILE_")):
         del env[key]
-scenarios = ["direct-body-prefix", "profile-marker-codegen", "async-lifecycle", "para-first-execution", "para-optional-stats", "para-runtime-flags", "para-host-simd", "para-host-simd-special", "mmx-emms-top",
+scenarios = ["direct-body-prefix", "profile-marker-codegen", "async-lifecycle", "para-first-execution", "para-optional-stats", "para-runtime-flags", "para-host-simd", "para-host-simd-special", "para-estimates", "mmx-emms-top",
     "ci-callable-binding", "cached-code-hash", "cached-block-page-tail",
     "crosspage-fetch-fault", "native-crosspage-ci-entry", "native-crosspage-landing",
     "native-slice-entry-interrupt", "reflected-rf-resume",

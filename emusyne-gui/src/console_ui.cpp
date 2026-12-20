@@ -5399,7 +5399,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, picture_shape, render_scale, scaling, stats, stats_numbers, stats_graph, stats_average, hard_disk, music_folder, audio, controllers, settings, save_report, patches, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, picture_shape, render_scale, scaling, stats, stats_numbers, stats_graph, stats_average, hard_disk, music_folder, audio, controllers, settings, save_report, patches, game_select, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5519,7 +5519,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({controllers, "Controllers"});
     items.push_back({settings, "Settings"});
     items.push_back({save_report, "Make a bug report"});
-    items.push_back({quit, "Quit game"});
+    // A game picked here goes back to the list. One another program started ends Emusyne with it, as that program waits
+    // for, or goes to the list too.
+    items.push_back({game_select, "Exit to game select"});
+    if (quit_with_game) items.push_back({quit, "Quit " EMUSYNE_PRODUCT_NAME});
     const int count = static_cast<int>(items.size());
     menu_focus = std::clamp(menu_focus, 0, count - 1);
     while (items[menu_focus].action == header) menu_focus = (menu_focus + 1) % count;
@@ -5703,6 +5706,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         list_scroll = 0;
         break;
     case save_report: save_bug_report(app); break;
+    case game_select:
+        quit_with_game = false; // from here on a session as any other
+        quit_game(app);
+        break;
     case quit: quit_game(app); break;
     default: break;
     }

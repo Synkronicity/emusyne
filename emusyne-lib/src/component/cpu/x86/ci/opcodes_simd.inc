@@ -153,33 +153,6 @@ template<variants V> template<i32 FixedOpcode2, typename core<V>::rm_form Form, 
         float_exception_flags = static_cast<int8>(previous_flags | flags);
         return result;
     };
-    // RCP and RSQRT estimates come from tables that differ between CPU makers: every host gets the exact result,
-    // which ignores RC and raises no FP flags.
-    const auto approximate_reciprocal = [&](u32 source, bool square_root) -> u32 {
-        const u32 sign = source & 0x80000000u;
-        const u32 exponent = source & 0x7F800000u;
-        const u32 fraction = source & 0x007FFFFFu;
-        if (exponent == 0) return sign | 0x7F800000u; // zero and denormals are signed zero inputs
-        if (exponent == 0x7F800000u) {
-            if (fraction) return source | 0x00400000u; // quiet either NaN class, without #I
-            if (square_root && sign) return 0xFFC00000u;
-            return square_root ? 0u : sign; // +inf rsqrt or signed reciprocal zero
-        }
-        if (square_root && sign) return 0xFFC00000u; // indefinite quiet NaN, without #I
-
-        const int8 saved_rounding = float_rounding_mode;
-        float_rounding_mode = float_round_nearest_even; // approximation is independent of MXCSR.RC
-        float_exception_flags = 0;
-        const u32 result = square_root
-            ? float32_div(0x3F800000u, float32_sqrt(source))
-            : float32_div(0x3F800000u, source);
-        float_exception_flags = 0; // RCP/RSQRT signal no SIMD FP exceptions
-        float_rounding_mode = saved_rounding;
-        if ((result & 0x7F800000u) == 0 && (result & 0x007FFFFFu))
-            return result & 0x80000000u; // tiny approximate results flush to zero
-        return result;
-    };
-
     if (op == 0x18) { // PREFETCHNTA/T0/T1/T2: architecturally only a hint, never fault memory.
         if (scalar || rm_is_reg() || reg > 3) access.fault(6);
         access.charge(1);
@@ -453,7 +426,7 @@ template<variants V> template<i32 FixedOpcode2, typename core<V>::rm_form Form, 
     if (op >= 0x51 && op <= 0x53) { // SQRTPS, RSQRTPS, RCPPS (+ scalar forms)
         const xmm_register source = read_vec(scalar ? 4 : 16); xmm_register result = cpu->xmm[reg]; const u32 count = scalar ? 1 : 4;
         if (op == 0x51) { begin_fp(); for (u32 i = 0; i < count; i++) { if (sse_denormal(source.lane[i])) float_raise(float_flag_denormal); result.lane[i] = float32_sqrt(source.lane[i]); if (!sse_nan(source.lane[i]) && sse_nan(result.lane[i])) result.lane[i] = 0xffc00000u; } finish_fp(&result, count); }
-        else for (u32 i = 0; i < count; i++) result.lane[i] = approximate_reciprocal(source.lane[i], op == 0x52);
+        else for (u32 i = 0; i < count; i++) result.lane[i] = op == 0x52 ? x86_sse_estimates::rsqrt(source.lane[i]) : x86_sse_estimates::rcp(source.lane[i]);
         cpu->xmm[reg] = result; access.charge(op == 0x51 ? 18 : 4); return true;
     }
     if (op == 0x58 || op == 0x59 || (op >= 0x5C && op <= 0x5F)) {

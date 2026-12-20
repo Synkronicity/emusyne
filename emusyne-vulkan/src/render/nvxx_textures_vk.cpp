@@ -762,8 +762,9 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             (NVxx::depth_texture_floating(color) ? 64u : 0u) |
             (depth_bits && ((stage.filter >> 24) & 15) != 1 ? 128u : 0u) | // a shadow map's MAG filter is not nearest
             (layout.volume ? 16u | (stage.format >> 28) << 16 : 0u) | // a volume's log2 depth
-            (nearest_reads(stage) ? stage_nearest | (render_sixths != scale_one ? stage_finer : 0u) : 0u),
+            (nearest_reads(stage) ? stage_nearest | (render_sixths != scale_one ? scale_one << stage_finer_shift : 0u) : 0u),
         color};
+    const auto drawn_at = [&](u32 sixths) { set_drawn_scale(state.tex_info[slot], sixths); };
     // find_unread_textures foresees which stages come to memory below; the two choose alike.
     if (samples_white(stage, layout)) return &white_texture;
 
@@ -779,6 +780,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             state.tex_info[slot][0] = depth->width;
             state.tex_info[slot][1] = depth->height;
         }
+        drawn_at(depth->sixths);
         if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
         return &rendered;
     }
@@ -790,6 +792,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             rendered = {zeta->y16, zeta->y16_sample_view, nullptr, zeta->width * 2, zeta->height, 1, zeta->y16_layout};
             state.tex_info[slot][0] = zeta->width * 2;
             state.tex_info[slot][1] = zeta->height;
+            drawn_at(zeta->sixths);
             if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
             return &rendered;
         }
@@ -805,6 +808,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             rendered = {zeta->colour, view, nullptr, zeta->width, zeta->height, 1, zeta->colour_layout};
             state.tex_info[slot][0] = zeta->width;
             state.tex_info[slot][1] = zeta->height;
+            drawn_at(zeta->sixths);
             if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
             return &rendered;
         }
@@ -830,6 +834,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
                     surface->width, surface->height, 1, surface->color_layout};
         state.tex_info[slot][0] = surface->width;
         state.tex_info[slot][1] = surface->height;
+        drawn_at(surface->sixths);
         if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
         return &rendered;
     }

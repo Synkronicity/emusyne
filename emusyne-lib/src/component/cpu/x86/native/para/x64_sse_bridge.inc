@@ -63,33 +63,88 @@
                     const u32 rm = memory ? 8 : gp_source ? body.pin(src) : src;
                     if (!memory && fp_errors) record_fault(false, FSK_FP_EXCEPTION);
                     if (so == 0x52 || so == 0x53) {
-                        // RSQRT and RCP return an estimate from a table that differs between CPU makers, so a
-                        // host's differs from the Pentium III's. The guest gets 1/sqrt(x) and 1/x rounded to
-                        // nearest, a denormal input or result taken as zero and MXCSR unchanged, as the CI does.
+                        // RSQRT and RCP: the Pentium III's estimates (x86_sse_estimates.h), the host's being another
+                        // maker's. Twelve fraction bits from the core's table by the operand's top fraction bits (and
+                        // RSQRT's exponent's lowest), with the exponent from the operand's; the specials by mask. SSE2
+                        // on XMM8/XMM9 and R8/R9 alone: the guest's flags and MXCSR are left as they are.
                         u32 source = rm;
                         if (memory) {
-                            // The load faults as the instruction would, before MXCSR changes.
+                            // The load faults as the instruction would, before anything changes.
                             if (scalar) body.bytes({0xf3, 0x45, 0x0f, 0x10, 0x08}); // movss xmm9,[r8]
                             else body.bytes({0x45, 0x0f, 0x28, 0x08}); // movaps xmm9,[r8]
                             source = 9;
                         }
-                        const auto xmm_op = [&](u8 op, u32 to, u32 from) { // op xmm(to),xmm(from)
-                            if (scalar) body.byte(0xf3);
-                            const u32 prefix_rex = 0x40 | ((to >> 3) << 2) | (from >> 3);
-                            if (prefix_rex != 0x40) body.byte(prefix_rex);
-                            body.bytes({0x0f, op, static_cast<u8>(0xc0 | ((to & 7) << 3) | (from & 7))});
+                        const bool root = so == 0x52;
+                        enum : u32 { k_index, k_rcp, k_exponent, k_normal, k_sign, k_quiet, k_magnitude, k_below,
+                                     k_root, k_root_exponent, k_negative, k_zero };
+                        enum : u32 { t_x, t_normal, t_blend, t_value, t_magnitude };
+                        const auto k = [&](u32 i) { return static_cast<u32>(l.estimate_k + 16 * i); };
+                        const auto t = [&](u32 i) { return static_cast<u32>(l.estimate_t + 16 * i); };
+                        const auto xm = [&](u8 op, u32 x, u32 at) { // op xmm(x),[r15+at] (66 0F op)
+                            body.byte(0x66); body.byte(static_cast<u8>(0x41 | ((x >> 3) << 2)));
+                            body.bytes({0x0f, op, static_cast<u8>(0x87 | ((x & 7) << 3))}); body.imm32(at);
                         };
-                        body.bytes({0x41, 0x0f, 0xae, 0x9f}); body.imm32(static_cast<u32>(l.estimate_saved_mxcsr)); // stmxcsr
-                        body.bytes({0x41, 0x0f, 0xae, 0x97}); body.imm32(static_cast<u32>(l.estimate_mxcsr)); // ldmxcsr
-                        u32 divisor = source;
-                        if (so == 0x52) { xmm_op(0x51, 8, source); divisor = 8; } // sqrtss/sqrtps xmm8,source
-                        const u32 result = so == 0x52 ? 9 : 8;
-                        if (scalar) body.byte(0xf3);
-                        body.bytes({0x45, 0x0f, 0x10, static_cast<u8>(0x87 | ((result & 7) << 3))}); // movss/movups xmm,[r15+one]
-                        body.imm32(static_cast<u32>(l.estimate_one));
-                        xmm_op(0x5e, result, divisor); // divss/divps
-                        xmm_op(scalar ? 0x10 : 0x28, reg, result); // movss/movaps
-                        body.bytes({0x41, 0x0f, 0xae, 0x97}); body.imm32(static_cast<u32>(l.estimate_saved_mxcsr)); // ldmxcsr
+                        const auto xx = [&](u8 op, u32 a, u32 b) { // op xmm(a),xmm(b) (66 0F op)
+                            body.byte(0x66);
+                            const u32 rex = 0x40 | ((a >> 3) << 2) | (b >> 3);
+                            if (rex != 0x40) body.byte(static_cast<u8>(rex));
+                            body.bytes({0x0f, op, static_cast<u8>(0xc0 | ((a & 7) << 3) | (b & 7))});
+                        };
+                        const auto shift = [&](u32 kind, u32 x, u8 by) { // psrld 2, psrad 4, pslld 6: xmm(x),by
+                            body.byte(0x66); if (x >> 3) body.byte(0x41);
+                            body.bytes({0x0f, 0x72, static_cast<u8>(0xc0 | (kind << 3) | (x & 7)), by});
+                        };
+                        // XMM9 takes the value in t_value where XMM8's mask is set (t_blend is spent).
+                        const auto blend = [&] {
+                            xm(0x7f, 8, t(t_blend)); xx(0xdf, 8, 9); xm(0x6f, 9, t(t_blend)); xm(0xdb, 9, t(t_value));
+                            xx(0xeb, 9, 8);
+                        };
+                        xm(0x7f, source, t(t_x)); // movdqa [x],source
+                        xm(0x6f, 8, t(t_x)); shift(2, 8, root ? 13 : 12); xm(0xdb, 8, k(k_index)); // the indices
+                        xx(0xef, 9, 9);
+                        const u32 table = static_cast<u32>(l.estimates + (root ? 4096 : 0));
+                        for (u32 lane = 0; lane < (scalar ? 1u : 4u); ++lane) {
+                            body.bytes({0x66, 0x45, 0x0f, 0xc5, 0xc0, static_cast<u8>(2 * lane)}); // pextrw r8d,xmm8
+                            body.bytes({0x47, 0x0f, 0xb7, 0x8c, 0x47}); body.imm32(table); // movzx r9d,word [r15+r8*2+table]
+                            body.bytes({0x66, 0x45, 0x0f, 0xc4, 0xc9, static_cast<u8>(2 * lane)}); // pinsrw xmm9,r9d
+                        }
+                        shift(6, 9, 11);
+                        xm(0xfe, 9, k(root ? k_root : k_rcp));
+                        xm(0x6f, 8, t(t_x));
+                        if (root) { xm(0xfa, 8, k(k_normal)); shift(2, 8, 1); xm(0xdb, 8, k(k_root_exponent)); }
+                        else xm(0xdb, 8, k(k_exponent));
+                        xx(0xfa, 9, 8);
+                        if (!root) { // below the smallest normal: zero, then the operand's sign
+                            xm(0x6f, 8, k(k_normal)); xx(0x66, 8, 9); xx(0xdf, 8, 9);
+                            xm(0x6f, 9, t(t_x)); xm(0xdb, 9, k(k_sign)); xx(0xeb, 9, 8);
+                        }
+                        xm(0x7f, 9, t(t_normal));
+                        // The special operands' results: RCP's infinity gives its sign, RSQRT's other ones a signed zero
+                        // or FFC00000; zero and denormals a signed infinity; a NaN, quieted.
+                        xm(0x6f, 9, t(t_x));
+                        if (root) { shift(4, 9, 31); xm(0xdb, 9, k(k_negative)); }
+                        else xm(0xdb, 9, k(k_sign));
+                        xm(0x6f, 8, t(t_x)); xm(0xdb, 8, k(k_magnitude)); xm(0x7f, 8, t(t_magnitude));
+                        xm(0x6f, 8, t(t_x)); xm(0xdb, 8, k(k_sign)); xm(0xeb, 8, k(k_exponent)); xm(0x7f, 8, t(t_value));
+                        xm(0x6f, 8, k(k_normal)); xm(0x66, 8, t(t_magnitude)); blend();
+                        xm(0x6f, 8, t(t_x)); xm(0xeb, 8, k(k_quiet)); xm(0x7f, 8, t(t_value));
+                        xm(0x6f, 8, t(t_magnitude)); xm(0x66, 8, k(k_exponent)); blend();
+                        xm(0x7f, 9, t(t_value));
+                        // Which lanes are special: RCP's exponent all zeros or all ones; RSQRT's not a positive normal.
+                        if (root) {
+                            xm(0x6f, 8, t(t_x)); xm(0x66, 8, k(k_below));
+                            xm(0x6f, 9, k(k_exponent)); xm(0x66, 9, t(t_x)); xx(0xdb, 8, 9);
+                            xx(0x76, 9, 9); xx(0xef, 8, 9);
+                        } else {
+                            xm(0x6f, 8, t(t_x)); xm(0xdb, 8, k(k_exponent)); xx(0x6f, 9, 8);
+                            xm(0x76, 8, k(k_zero)); xm(0x76, 9, k(k_exponent)); xx(0xeb, 8, 9);
+                        }
+                        xm(0x6f, 9, t(t_normal));
+                        blend();
+                        if (scalar) body.bytes({0xf3, static_cast<u8>(0x41 | ((reg >> 3) << 2)), 0x0f, 0x10,
+                                                static_cast<u8>(0xc1 | ((reg & 7) << 3))}); // movss reg,xmm9
+                        else body.bytes({static_cast<u8>(0x41 | ((reg >> 3) << 2)), 0x0f, 0x28,
+                                         static_cast<u8>(0xc1 | ((reg & 7) << 3))}); // movaps reg,xmm9
                     } else {
                         if (scalar) body.byte(0xf3);
                         const u32 rex = 0x40 | ((reg >> 3) << 2) | (rm >> 3);

@@ -59,7 +59,7 @@ struct title_quirks {
     // It draws anamorphic 16:9 when the dashboard's video setting is Widescreen.
     bool widescreen{};
     const char *widescreen_file{};
-    // Half-Life 2's collision code needs its doubles.
+    // Half-Life 2's collision code needs its doubles; JSRF's sparks fly as on a real x87 only with them.
     bool x87_follows_control_word{};
     std::span<const title_fix> fixes;
     // Samurai Shodown V needs the DVD's spin-up: its 33.5 MB image, loaded while the boot animation

@@ -3,6 +3,7 @@
 #include "el1_host.h"
 #include "pc_el1.h"
 #include "system/pc/pc_bus.h"
+#include "component/cpu/x86/x86_sse_estimates.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
 #include <array>
 #include <cstdio>
@@ -64,12 +65,19 @@ int payload(void *arg) {
     return 0;
 }
 
-int run(bool ci,bool special,std::string_view fault_case) {
+int run(bool ci,bool copied,bool special,bool estimates,std::string_view fault_case) {
     const bool fault_test=!fault_case.empty();
     system_config config{};
     config.pc_execution.native = !ci;
     config.pc_execution.asynchronous = false;
     config.pc_execution.hot_threshold = 0;
+    if(copied) { // copied bodies at first entry, MIR never
+        config.pc_execution.asynchronous = true;
+        config.pc_execution.hot_threshold = UINT32_MAX;
+        config.pc_execution.tiered_compilation = true;
+        config.pc_execution.mir_upgrades = false;
+        config.pc_execution.baseline_threshold = 1;
+    }
 
     config.pc_cpu=static_cast<i32>(PC::cpu_kind::pentium3);
     config.pc_bios=1;config.pc_ram_mb=16;config.pc_cpu_mhz=200;
@@ -100,6 +108,7 @@ int run(bool ci,bool special,std::string_view fault_case) {
     p.emit({0x0f,0x6f,0xff}); // MOVQ mm7,mm7
     p.absolute(0x7f,0x3d,alias_output);
     std::vector<expectation> expected;
+    const size_t cases_begin=p.bytes.size();
     for(u8 op:{0xda,0xde,0xe0,0xe3,0xe4,0xea,0xee,0xf6})
     for(u32 seed=0;seed<seeds.size();++seed)
     for(bool memory:{false,true}) {
@@ -291,9 +300,9 @@ int run(bool ci,bool special,std::string_view fault_case) {
         simd_case(0x51,scalar,memory,rc,lhs,{0x40800000,0x41100000,0x41800000,0x41c80000},
             {0x40000000,0x40400000,0x40800000,0x40a00000},0);
         simd_case(0x52,scalar,memory,rc,lhs,{0x40800000,0x41800000,0x42800000,0x43800000},
-            {0x3f000000,0x3e800000,0x3e000000,0x3d800000},0);
+            {0x3efff000,0x3e7ff000,0x3dfff000,0x3d7ff000},0);
         simd_case(0x53,scalar,memory,rc,lhs,{0x40000000,0x40800000,0x41000000,0x41800000},
-            {0x3f000000,0x3e800000,0x3e000000,0x3d800000},0);
+            {0x3efff000,0x3e7ff000,0x3dfff000,0x3d7ff000},0);
     }
     for(u8 op:{0x5d,0x5f})for(bool scalar:{false,true})for(bool memory:{false,true})
         simd_case(op,scalar,memory,0,{0x80000000,0,0xc0000000,0x40000000},
@@ -357,10 +366,36 @@ int run(bool ci,bool special,std::string_view fault_case) {
         simd_case(0x53,true,memory,0,{0,0,0,0},{0x80000001,0,0,0},{0xff800000,0,0,0},0);
         simd_case(0x52,true,memory,0,{0,0,0,0},{0xbf800000,0,0,0},{0xffc00000,0,0,0},0);
     }
-    // Reciprocal special handling suppresses all SIMD exceptions, preserves
-    // sticky flags, and flushes tiny results regardless of MXCSR.FTZ. Golden
-    // values use an independent integer/rational nearest-even model; RSQRT has
-    // an explicit binary32 rounding between sqrt and division.
+    // The reciprocals' estimates, as a retail Xbox gives them: across the exponents, and at the special operands. They raise
+    // nothing, leave the sticky flags, and flush a tiny result whatever MXCSR.FTZ.
+    if(special) {
+        static const struct { u8 op; vector source, result; } estimates[]={
+            {0x53,{0x009c001c,0x00c00040,0x00e40064,0x00f80078},{0x7e520000,0x7e2aa000,0x7e0fb000,0x7e042000}},
+            {0x53,{0x01180018,0x013c003c,0x01600060,0x01740074},{0x7dd78800,0x7dae4800,0x7d924000,0x7d864800}},
+            {0x53,{0x01940014,0x01b80038,0x01dc005c,0x01f00070},{0x7d5d5800,0x7d321000,0x7d14f000,0x7d088000}},
+            {0x53,{0x20000000,0x20240024,0x20480048,0x205c005c},{0x5efff000,0x5ec7c800,0x5ea3d000,0x5e94f000}},
+            {0x53,{0x32100010,0x32340034,0x32580058,0x326c006c},{0x4ce38000,0x4cb60000,0x4c97b000,0x4c8ad800}},
+            {0x53,{0x3f080008,0x3f2c002c,0x3f500050,0x3f640064},{0x3ff0e000,0x3fbe7800,0x3f9d8000,0x3f8fb000}},
+            {0x53,{0x409c001c,0x40c00040,0x40e40064,0x40f80078},{0x3e520000,0x3e2aa000,0x3e0fb000,0x3e042000}},
+            {0x53,{0x64000000,0x64240024,0x64480048,0x645c005c},{0x1afff000,0x1ac7c800,0x1aa3d000,0x1a94f000}},
+            {0x53,{0x7d940014,0x7db80038,0x7ddc005c,0x7df00070},{0x015d5800,0x01321000,0x0114f000,0x01088000}},
+            {0x53,{0x7e100010,0x7e340034,0x7e580058,0x7e6c006c},{0x00e38000,0x00b60000,0x0097b000,0x008ad800}},
+            {0x52,{0x009c001c,0x00c00040,0x00e40064,0x00f80078},{0x5ee7d800,0x5ed10000,0x5ebfc800,0x5eb7e800}},
+            {0x52,{0x01180018,0x013c003c,0x01600060,0x01740074},{0x5ea61800,0x5e955800,0x5e88d000,0x5e831800}},
+            {0x52,{0x01940014,0x01b80038,0x01dc005c,0x01f00070},{0x5e6e0800,0x5e557800,0x5e434000,0x5e3af000}},
+            {0x52,{0x20000000,0x20240024,0x20480048,0x205c005c},{0x4f34f800,0x4f1fe800,0x4f10c800,0x4f0a1000}},
+            {0x52,{0x32100010,0x32340034,0x32580058,0x326c006c},{0x462aa000,0x4618a000,0x460b5800,0x46054800}},
+            {0x52,{0x3f080008,0x3f2c002c,0x3f500050,0x3f640064},{0x3faf9000,0x3f9c2000,0x3f8df800,0x3f87a000}},
+            {0x52,{0x409c001c,0x40c00040,0x40e40064,0x40f80078},{0x3ee7d800,0x3ed10000,0x3ebfc800,0x3eb7e800}},
+            {0x52,{0x64000000,0x64240024,0x64480048,0x645c005c},{0x2d34f800,0x2d1fe800,0x2d10c800,0x2d0a1000}},
+            {0x52,{0x7d940014,0x7db80038,0x7ddc005c,0x7df00070},{0x206e0800,0x20557800,0x20434000,0x203af000}},
+            {0x52,{0x7e100010,0x7e340034,0x7e580058,0x7e6c006c},{0x202aa000,0x2018a000,0x200b5800,0x20054800}},
+            {0x52,{0x7e8c000c,0x7eb00030,0x7ed40054,0x7ee80068},{0x1ff4b800,0x1fda4800,0x1fc6e000,0x1fbe2000}},
+            {0x52,{0x7f080008,0x7f2c002c,0x7f500050,0x7f640064},{0x1faf9000,0x1f9c2000,0x1f8df800,0x1f87a000}},
+        };
+        for(const auto &test:estimates)for(bool scalar:{false,true})for(bool memory:{false,true})for(u32 rc=0;rc<4;++rc)
+            simd_case(test.op,scalar,memory,rc,lhs,test.source,test.result,0,0,0x25);
+    }
     if(special)for(bool memory:{false,true})for(u32 lane=0;lane<4;++lane) {
         const u32 cases[][3]={
             {0x00000000u,0x7f800000u,0x7f800000u},
@@ -371,13 +406,16 @@ int run(bool ci,bool special,std::string_view fault_case) {
             {0xff800000u,0x80000000u,0xffc00000u},
             {0x7fc12345u,0x7fc12345u,0x7fc12345u},
             {0x7f812345u,0x7fc12345u,0x7fc12345u},
-            {0xbf800000u,0xbf800000u,0xffc00000u},
-            {0x7f7fffffu,0x00000000u,0x1f800001u},
+            {0xbf800000u,0xbf7ff000u,0xffc00000u},
+            {0x7e7fffffu,0x00800800u,0x20000800u},
+            {0x7e800000u,0x00000000u,0x1ffff000u},
+            {0xff7fffffu,0x80000000u,0xffc00000u},
+            {0x7f7fffffu,0x00000000u,0x1f800800u},
         };
         for(const auto &test:cases)for(u8 op:{0x52,0x53}) {
             vector source={0x40800000,0x41800000,0x42800000,0x43800000};
-            vector result=op==0x52?vector{0x3f000000,0x3e800000,0x3e000000,0x3d800000}:
-                vector{0x3e800000,0x3d800000,0x3c800000,0x3b800000};
+            vector result=op==0x52?vector{0x3efff000,0x3e7ff000,0x3dfff000,0x3d7ff000}:
+                vector{0x3e7ff000,0x3d7ff000,0x3c7ff000,0x3b7ff000};
             source[lane]=test[0];result[lane]=test[op==0x52?2:1];
             // Every exception is unmasked; existing sticky bits must not change.
             simd_case(op,false,memory,3,lhs,source,result,0,0,0x25);
@@ -422,6 +460,37 @@ int run(bool ci,bool special,std::string_view fault_case) {
             a[lane]=0x00800000;b[lane]=0x3f000000;result[lane]=0;
             simd_case(0x59,false,memory,rc,a,b,result,0x30,0,0x9f80);
         }
+    }
+    // In place of the cases above: every entry of both estimate tables, four a vector, over the exponents and RCP's signs.
+    // The tables themselves are the console's (hardware probe, section sy_rcp); this holds a tier to them.
+    if(estimates) {
+        p.bytes.resize(cases_begin);expected.clear();fp_input=input+0x200;
+        const u32 control=data_vec({0x1fa5u|(3u<<13),0,0,0});
+        p.absolute(0xae,0x15,control); // LDMXCSR: chop, which the estimates ignore
+        for(u8 op:{0x52,0x53})for(u32 entry=0;entry<2048;entry+=4) {
+            vector source{},result{};
+            for(u32 n=0;n<4;++n) {
+                const u32 index=entry+n,even=2*(1+(entry/4*5+n*31)%125);
+                if(op==0x52) { // the index's top bit is the exponent's lowest
+                    source[n]=(even|(index>>10))<<23|(index&0x3ff)<<13|(index*37&0x1fff);
+                    result[n]=x86_sse_estimates::rsqrt(source[n]);
+                } else {
+                    source[n]=(n&1)<<31|even<<23|index<<12|(index*37&0xfff);
+                    result[n]=x86_sse_estimates::rcp(source[n]);
+                }
+            }
+            const u32 address=data_vec(source);
+            const bool memory=entry&4,scalar=(entry&56)==56;
+            if(scalar) {
+                p.absolute(0x10,0x05,input+128);
+                for(u32 n=1;n<4;++n)result[n]=lhs[n];
+            }
+            if(!memory)p.absolute(0x10,0x0d,address);
+            if(scalar)p.emit({0xf3});
+            if(memory)p.absolute(op,0x05,address);else p.emit({0x0f,op,0xc1});
+            save_xmm(op,result);
+        }
+        p.absolute(0xae,0x1d,add_expected(0xae,0xa5a5a5a500000000ull|0x1fa5u|(3u<<13)));
     }
     p.emit({0x0f,0xae,0xf8}); // SFENCE must survive MIR optimization.
     p.emit({0x49,0x0f,0x85});
@@ -497,7 +566,7 @@ int run(bool ci,bool special,std::string_view fault_case) {
     }
     pc.cpu.visit([&](auto &cpu) {
         const auto c=cpu.native_debug();
-        ok &= ci ? c.compiles==0 && c.entries_native==0 : c.compiles>0 && c.entries_native>0 &&
+        ok &= ci ? c.compiles==0 && c.entries_native==0 : copied ? c.compiles==0 && c.entries_native>0 : c.compiles>0 && c.entries_native>0 &&
             c.p6simd_cells>=(fault_test?1u:128u) && c.p6_helper_cells==0 && c.ccall_cells==0 &&
             // A native #UD/#GP/#XM resumes through the indexed CI cell; #PF goes straight to
             // the guest handler. Either way the faulting instruction must have run native.
@@ -515,7 +584,7 @@ int run(bool ci,bool special,std::string_view fault_case) {
                 int(fault_case.size()),fault_case.data(),u32(get64(pc,done+8)),fault_ip,cpu.mxcsr,cpu.xmm[0].lane[0]);
         }
         std::printf("P3 SIMD tier=%s cases=%zu compiled=%llu native-entries=%llu simd=%llu body-helpers=%llu/%llu resumes=%llu fault=%u %s\n",
-            ci?"ci":"native",expected.size(),static_cast<unsigned long long>(c.compiles),
+            ci?"ci":copied?"copied":"native",expected.size(),static_cast<unsigned long long>(c.compiles),
             static_cast<unsigned long long>(c.entries_native),static_cast<unsigned long long>(c.p6simd_cells),
             static_cast<unsigned long long>(c.p6_helper_cells),static_cast<unsigned long long>(c.ccall_cells),
             static_cast<unsigned long long>(c.indexed_ci_resumes),u32(get64(pc,fault_word)),ok?"PASS":"FAIL");
@@ -530,11 +599,13 @@ int main(int argc,char **argv) {
     if(argc!=2)return 2;
     const std::string_view mode=argv[1];
     const bool ci=mode=="ci" || mode.starts_with("ci-"),special=mode.ends_with("-special");
-    if(!ci && mode!="native" && !mode.starts_with("native-"))return 2;
+    const bool copied=mode.starts_with("copied-"),estimates=mode.ends_with("-estimates");
+    if(!ci && !copied && mode!="native" && !mode.starts_with("native-"))return 2;
+    if(copied && !estimates && !special)return 2;
     const auto suffix=mode.find('-');
-    const std::string_view fault_case=suffix==mode.npos || special?std::string_view{}:mode.substr(suffix+1);
+    const std::string_view fault_case=suffix==mode.npos || special || estimates?std::string_view{}:mode.substr(suffix+1);
     if(!fault_case.empty() && fault_case!="xm" && fault_case!="xm-ud" && fault_case!="unaligned" &&
        fault_case!="load-fault" && fault_case!="store-fault" && fault_case!="underflow" && fault_case!="overflow")return 2;
     if(!el1::prepare_pc_memory())return 3;
-    int result=1;std::thread worker([&]{result=run(ci,special,fault_case);});worker.join();return result;
+    int result=1;std::thread worker([&]{result=run(ci,copied,special,estimates,fault_case);});worker.join();return result;
 }

@@ -259,14 +259,14 @@
         L.fwide = off(&c->fpu.native_wide_mask);
         L.fst_d = off(&c->fpu.st_d[0]);
         L.fst_f = off(&c->fpu.st_f[0]);
+        L.estimates = off(&c->native_estimates[0][0]);
 #if defined(EMUSYNE_X64_PARA)
         L.host_x87_guest = off(&c->native_host_x87_guest[0]);
         L.host_x87_ambient = off(&c->native_host_x87_ambient[0]);
         L.host_x87_enabled = off(&c->native_host_x87_enabled);
         L.host_x87_dirty = off(&c->native_host_x87_dirty);
-        L.estimate_one = off(&c->native_estimate_one[0]);
-        L.estimate_mxcsr = off(&c->native_estimate_mxcsr);
-        L.estimate_saved_mxcsr = off(&c->native_estimate_saved_mxcsr);
+        L.estimate_k = off(&c->native_estimate_k[0]);
+        L.estimate_t = off(&c->native_estimate_t[0]);
 #endif
         L.rmw_direct_host = off(&c->native_rmw_direct_host);
         L.fopc = off(&c->fpu.opcode);

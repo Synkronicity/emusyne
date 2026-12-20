@@ -570,9 +570,13 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND BUILD_TESTIN
                     endforeach()
                     add_test(NAME el1-p3-packed-fast COMMAND el1-p3-simd-tests native)
                     add_test(NAME el1-p3-special-fast COMMAND el1-p3-simd-tests native-special)
-                    set_tests_properties(el1-p3-packed-fast el1-p3-special-fast
+                    add_test(NAME el1-p3-estimates-fast COMMAND el1-p3-simd-tests native-estimates)
+                    set_tests_properties(el1-p3-packed-fast el1-p3-special-fast el1-p3-estimates-fast
                         PROPERTIES ENVIRONMENT PC_CI_SSE_FAST=1)
-                    list(APPEND _el1_hardware_tests el1-p3-packed-fast el1-p3-special-fast)
+                    add_test(NAME el1-p3-special-copied COMMAND el1-p3-simd-tests copied-special)
+                    add_test(NAME el1-p3-estimates-copied COMMAND el1-p3-simd-tests copied-estimates)
+                    list(APPEND _el1_hardware_tests el1-p3-packed-fast el1-p3-special-fast el1-p3-estimates-fast
+                         el1-p3-special-copied el1-p3-estimates-copied)
                 endif()
                 foreach(op fld fxch fstp)
                     foreach(suffix "" "-fault")
@@ -620,7 +624,8 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND BUILD_TESTIN
                 add_test(NAME el1-p3-packed-${tier} COMMAND el1-p3-simd-tests ${tier})
                 list(APPEND _el1_hardware_tests el1-p3-packed-${tier})
                 add_test(NAME el1-p3-special-${tier} COMMAND el1-p3-simd-tests ${tier}-special)
-                list(APPEND _el1_hardware_tests el1-p3-special-${tier})
+                add_test(NAME el1-p3-estimates-${tier} COMMAND el1-p3-simd-tests ${tier}-estimates)
+                list(APPEND _el1_hardware_tests el1-p3-special-${tier} el1-p3-estimates-${tier})
                 foreach(scenario xm xm-ud unaligned load-fault store-fault underflow overflow)
                     add_test(NAME el1-p3-${scenario}-${tier} COMMAND el1-p3-simd-tests ${tier}-${scenario})
                     list(APPEND _el1_hardware_tests el1-p3-${scenario}-${tier})

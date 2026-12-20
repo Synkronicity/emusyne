@@ -92,6 +92,21 @@ constexpr u8 knights_name_was[] = {0x0f, 0xbe, 0xd1}, knights_name_now[] = {0x0f
 constexpr code_site knights_sites[] = {{0x8002a92c, knights_name_was, knights_name_now}};
 constexpr title_fix knights_fixes[] = {{"kernel 4627's FATX name check reads characters unsigned", knights_sites}};
 
+// Xbox Music Mixer, USA; title 4D53005A. At its start and on each tray change it looks at the disc: one with a
+// default.xbe is an Xbox game disc, and XAPI's check at 000D0284 must find it authentic or the title hands it to the
+// dashboard (XLaunchNewImage with no image). The check reads the drive's authentication page (MODE SENSE 3Eh) for a
+// disc authenticated in its Xbox partition, then the disc's security sector (READ DVD STRUCTURE, layer FEh), and
+// verifies the sector's certificate timestamp, SHA-1 and RSA signature. A disc image has no security sector and the
+// drive cannot authenticate it, so the title went back to the dashboard on every start. The check returns success
+// here; its other caller, XAPI's start, ignores the result. So another game's disc put in while the title runs is
+// taken as its own, not handed to the dashboard.
+constexpr u8 music_mixer_check_was[] = {0x55, 0x8b, 0xec, 0x81, 0xec, 0xcc, 0x06, 0x00,
+                                        0x00, 0xa1, 0x18, 0x01, 0x01, 0x00, 0x53, 0x33},
+             music_mixer_check_now[] = {0x33, 0xc0, 0xc3, 0x81, 0xec, 0xcc, 0x06, 0x00,
+                                        0x00, 0xa1, 0x18, 0x01, 0x01, 0x00, 0x53, 0x33};
+constexpr code_site music_mixer_sites[] = {{0x000d0284, music_mixer_check_was, music_mixer_check_now}};
+constexpr title_fix music_mixer_fixes[] = {{"its disc authenticity check passes", music_mixer_sites}};
+
 // Dead or Alive Ultimate's two discs share a title ID and default.xbe, a loader: the widescreen is
 // Dead or Alive 2 Ultimate's, the second disc's game, whose data is in DOA2/.
 struct title_entry { u32 id; title_quirks quirks; };
@@ -205,6 +220,7 @@ constexpr title_entry titles[] = {
     {0x5655004b, {.widescreen = true}}, // Ice Age 2: The Meltdown
     {0x56550039, {.widescreen = true}}, // The Incredible Hulk: Ultimate Destruction
     {0x4947007b, {.widescreen = true}}, // Indigo Prophecy/Fahrenheit
+    {0x5345000a, {.x87_follows_control_word = true}}, // JSRF: Jet Set Radio Future
     {0x57520001, {.widescreen = true}}, // Justice League Heroes
     {0x4b4e0025, {.microphone = microphone_need::karaoke}}, // Karaoke Revolution
     {0x4e4d000b, {.widescreen = true}}, // Kill Switch
@@ -348,6 +364,7 @@ constexpr title_entry titles[] = {
     {0x5451000d, {.widescreen = true}}, // WWE Raw 2
     {0x4156001e, {.widescreen = true}}, // X-Men Legends
     {0x41560047, {.widescreen = true}}, // X-Men Legends 2: Rise of Apocalypse
+    {0x4d53005a, {.fixes = music_mixer_fixes}}, // Xbox Music Mixer
     {0x4b4e0038, {.drive_timing = 2}}, // Xiaolin Showdown
 };
 constexpr bool title_ids_unique() {
@@ -662,10 +679,12 @@ bool core::title_runs(u32 title_id, bool watched) {
     if (!word(image, magic) || magic != 0x48454258u /* XBEH */ || !word(image + 0x104, base) || base != image ||
         !word(image + 0x10c, size) || !word(image + 0x118, certificate) || !word(certificate + 8, id) ||
         id != title_id) {
+        title_image_size = 0;
         title_entered = false;
         title_eip_watch = watched ? 0 : ram_size;
         return false;
     }
+    title_image_size = size;
     if (!title_entered && cpu.regs.EIP >= base && cpu.regs.EIP - base < size) enter_title(watched);
     title_eip_watch = title_entered ? 0 : size;
     return title_entered;
@@ -746,6 +765,7 @@ void core::apply_title_fixes() {
         }
     }
     if (title_fixes.empty() || !title_runs(title, false)) {
+        if (!title_fixes.empty() && title_image_size) apply_fixes_before_entry();
         patch_widescreen.store(false, std::memory_order_relaxed);
         return;
     }
@@ -822,6 +842,48 @@ void core::apply_title_fixes() {
     bool wide = false;
     for (const title_fix_state &fix : title_fixes) wide |= fix.user && fix.widescreen && fix.applied && !fix.refused;
     patch_widescreen.store(wide, std::memory_order_relaxed);
+}
+
+// Between the image's load and the title's first instruction. Where a frame's work runs inside one of the CPU's longer
+// runs, the title's start can come and go between two looks, and a fix found only later is left out. So a fix whose
+// sites all lie in the title's image is written as soon as every site holds the bytes it was made for: code the title has
+// not run yet cannot be caught halfway. A site still being loaded (not mapped, or other bytes) is looked at again next
+// time; nothing is refused here. Fixes with a site outside the image (the kernel's) wait for the start, as before.
+void core::apply_fixes_before_entry() {
+    constexpr u32 image = 0x10000u;
+    const u32 eip = cpu.regs.EIP;
+    for (title_fix_state &fix : title_fixes) {
+        if (fix.refused || fix.sites.empty()) continue;
+        bool ready = true;
+        for (const auto &site : fix.sites) {
+            const u32 bytes = static_cast<u32>(site.was.size());
+            if (site.address < image || site.address - image > title_image_size || title_image_size - (site.address - image) < bytes ||
+                (eip >= site.address && eip - site.address < bytes)) {
+                ready = false;
+                break;
+            }
+            for (u32 n = 0; ready && n < bytes;) {
+                const u32 linear = site.address + n, run = std::min<u32>(bytes - n, 0x1000u - (linear & 0xfffu));
+                u32 physical;
+                ready = linear_physical(linear, physical) && !std::memcmp(ram_at(physical), site.was.data() + n, run);
+                n += run;
+            }
+            if (!ready) break;
+        }
+        if (!ready) continue;
+        for (const auto &site : fix.sites)
+            for (u32 n = 0; n < site.now.size();) {
+                const u32 linear = site.address + n, run = std::min<u32>(static_cast<u32>(site.now.size()) - n, 0x1000u - (linear & 0xfffu));
+                u32 physical;
+                (void)linear_physical(linear, physical);
+                X86::host_mmu::device_write(*this, physical, site.now.data() + n, run);
+                n += run;
+            }
+        std::fprintf(stderr, "[xbox] title fix applied before the title started: %s (%zu sites, frame %llu)%s\n", fix.what.c_str(),
+                     fix.sites.size(), static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
+        fix.applied = true;
+        if (fix.user) network_held_by_patch = true;
+    }
 }
 
 // 0F FF 01, ahead of a HLT a title's fix put in a loop that polls with nothing to wait on: the HLT wakes after the next

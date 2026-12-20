@@ -2,6 +2,7 @@
 // Created on 1/27/2024.
 //
 
+#include <algorithm>
 #include <cstdlib>
 #include <cassert>
 #include "stdio.h"
@@ -94,8 +95,7 @@ void MBC1_reset(base* parent)
     self->ROM_bank_lo_offset = 0;
     self->ROM_bank_hi_offset = 16384;
 
-    self->num_ROM_banks = 0;
-    self->num_RAM_banks = 1;
+    // The bank counts are the cartridge's (MBC1_set_cart): a reset keeps them.
     self->regs.banking_mode = 0;
     self->regs.BANK1 = 1;
     self->regs.BANK2 = 0;
@@ -185,11 +185,12 @@ void MBC1_set_cart(base* parent, CART* cart)
     self->ROM = static_cast<u8 *>(malloc(cart->header.ROM_size));
     memcpy(self->ROM, cart->ROM, cart->header.ROM_size);
 
-    self->num_RAM_banks = (cart->header.RAM_size / 8192);
+    self->num_RAM_banks = std::max(cart->header.RAM_size / 8192, 1u); // 2 KB of RAM, or none, is one bank
 
     self->RAM_mask = cart->header.RAM_mask;
     self->has_RAM = cart->header.RAM_size > 0;
 
-    self->num_ROM_banks = cart->header.ROM_size / 16384;
+    self->num_ROM_banks = std::max(cart->header.ROM_size / 16384, 1u);
+    MBC1_update_banks(self);
 }
 }

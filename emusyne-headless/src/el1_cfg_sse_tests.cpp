@@ -162,7 +162,7 @@ void expected_sse(const spec &s,vec &a,vec &b,vec &memory,u32 &eax,u32 &flags,u3
                 op==0x59?(rc==2?0x3f800003:0x3f800002):
                 op==0x5c?(rc==1||rc==3?0x3f7fffff:0x3f800000):
                 op==0x5e?(rc==0||rc==2?0x3eaaaaab:0x3eaaaaaa):
-                op==0x52?0x3f3504f3:op==0x53?0x3eaaaaab:
+                op==0x52?0x3f34f800:op==0x53?0x3eaaa000:
                 rc==2?0x3fb504f4:0x3fb504f3;
             result.fill(rounded);if(op!=0x52 && op!=0x53)csr|=32;
         }
@@ -172,8 +172,8 @@ void expected_sse(const spec &s,vec &a,vec &b,vec &memory,u32 &eax,u32 &flags,u3
             case 0x5c:result={0xc0400000,0xc1400000,0xc25c0000,0xc3700000};break;
             case 0x5e:result={0x3e800000,0x3e800000,0x3e100000,0x3d800000};break;
             case 0x51:result={0x40000000,0x40800000,0x41000000,0x41800000};break;
-            case 0x52:result={0x3f000000,0x3e800000,0x3e000000,0x3d800000};break;
-            case 0x53:result={0x3e800000,0x3d800000,0x3c800000,0x3b800000};break;
+            case 0x52:result={0x3efff000,0x3e7ff000,0x3dfff000,0x3d7ff000};break;
+            case 0x53:result={0x3e7ff000,0x3d7ff000,0x3c7ff000,0x3b7ff000};break;
             case 0x5d:result=a;break;
             case 0x5f:result=b;break;
             case 0xc2:result.fill((s.immediate==1||s.immediate==2||s.immediate==4||s.immediate==7)?0xffffffff:0);break;

@@ -21886,8 +21886,7 @@ static void run_baseline_simd_contract() {
             }
         }
     // SQRTPS/SQRTSS (PE set and masked, FPCR holding MXCSR.RC, zero or positive normal sources)
-    // and RCPPS/RSQRTPS/RCPSS/RSQRTSS (FPCR round-to-nearest, normal sources; positive for the
-    // square root).
+    // and RCPPS/RSQRTPS/RCPSS/RSQRTSS (normal sources, positive for the square root, under every RC).
     for (const bool packed : {true, false})
         for (const bool memory : {false, true}) {
             const u32 count = packed ? 4u : 1u;
@@ -21901,8 +21900,7 @@ static void run_baseline_simd_contract() {
                 }
                 return true;
             };
-            const auto rcp_native = [&](const vec &b, const simd_state &s, bool root) {
-                if ((s.cw >> 10) & 3) return false;   // FPCR is round-to-nearest
+            const auto rcp_native = [&](const vec &b, bool root) {
                 for (u32 lane = 0; lane < count; ++lane) {
                     const u32 x = b[lane];
                     const u32 e = (x >> 23) & 0xff;
@@ -21920,7 +21918,7 @@ static void run_baseline_simd_contract() {
                 std::vector<u8> bytes{0x0f, op, memory ? mem_form : reg_form};
                 if (!packed) bytes.insert(bytes.begin(), 0xf3);
                 const auto native = [&](const vec &b, const simd_state &s) {
-                    return op == 0x51 ? sqrt_native(b, s) : rcp_native(b, s, op == 0x52);
+                    return op == 0x51 ? sqrt_native(b, s) : rcp_native(b, op == 0x52);
                 };
                 for (const auto &[bn, bv] : sse_values)
                     run(hex(bytes) + "-" + bn, bytes, ok_state, sse_values[0].second, bv, memory,
@@ -22658,7 +22656,7 @@ static void run_baseline_x87_p6_contract() {
 
 // The optimizing JIT's scalar SSE fast path (opcodes_sse_fp.inc, sse_fp_fast): ADDSS, SUBSS,
 // MULSS, DIVSS, SQRTSS, RCPSS, RSQRTSS and the conversions run as plain host operations when FPCR
-// already holds MXCSR.RC (nearest for the reciprocals), PE is set and masked and every lane is
+// already holds MXCSR.RC (any for the reciprocals, which are looked up), PE is set and masked and every lane is
 // inside the baseline JIT's contract, and the CI runs them otherwise. Either way the machine state
 // is the CI's.
 // PC_CI_SSE_EXACT_ARMS=1 while it lives: every SSE cell compiles its exact arm in place (a
@@ -32833,6 +32831,7 @@ void run_all() {
     if (scenario_filter && strcmp(scenario_filter, "para-maskmovq") == 0) {run_para_maskmovq_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-host-simd") == 0) {run_para_host_simd_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-host-simd-special") == 0) {run_para_host_simd_contract(true);return;}
+    if (scenario_filter && strcmp(scenario_filter, "para-estimates") == 0) {run_para_estimates_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-optional-stats") == 0) {run_para_stats_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "mmx-emms-top") == 0) {run_mmx_emms_top_contract();return;}
     if (scenario_filter && strcmp(scenario_filter, "para-memory") == 0) {

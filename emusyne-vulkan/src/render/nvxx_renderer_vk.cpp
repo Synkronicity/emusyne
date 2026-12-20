@@ -2942,6 +2942,26 @@ void NVxx_renderer::render(NVxx::render_batch &batch) {
     submit_and_wait(command_buffer);
 }
 
+// Whether the draw compares reads of one picture, this stage's with another's: one is taken away in a general combiner, by its
+// input's mapping or as its product with -1 (zero, expanded). A slope made so, a height map's, goes by the distance between
+// the reads, which stays the card's (nvxx.vert pass_coordinates): Yager's water.
+bool compares_reads(const NVxx::graphics::draw_capture_t &draw, u32 stage) {
+    const u32 picture = draw.stages[stage].offset;
+    u32 alike = 0;
+    for (u32 s = 0; s < 4; ++s)
+        if ((draw.stages[s].control0 & (1u << 30)) && draw.stages[s].offset == picture) alike |= 1u << s;
+    if (!(alike & (alike - 1))) return false;
+    for (u32 k = 0; k < std::min(draw.combiner_control & 15, 8u); ++k)
+        for (const u32 inputs : {draw.color_icw[k], draw.alpha_icw[k]})
+            for (u32 shift = 0; shift < 32; shift += 8) {
+                const u32 input = (inputs >> shift) & 0xff, factor = (inputs >> (shift ^ 8)) & 0xff, mapping = input >> 5;
+                const u32 texture = (input & 15) - 8;
+                if (texture < 4 && ((alike >> texture) & 1) &&
+                    (mapping == 3 || mapping == 5 || mapping == 7 || (factor & 0xef) == 0x40)) return true;
+            }
+    return false;
+}
+
 namespace {
 bool renders_alike(const NVxx::graphics::draw_capture_t &a, const NVxx::graphics::draw_capture_t &b) {
     const auto same = [&](const auto &first, const auto &last) {
@@ -3509,8 +3529,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     const NVxx::texture_layout layout = NVxx::layout_of(read);
                     if (region_stale(*source, x, y, layout.width, layout.height)) end_pass();
                     if (const VkImageView view = region_copy_view(command_buffer, *source, x, y, layout.width,
-                                                                  layout.height, layout.color))
+                                                                  layout.height, layout.color)) {
                         views[stage] = view;
+                        set_drawn_scale(states[draw.state_index].tex_info[stage], source->sixths);
+                    }
                 }
             }
             samplers[stage] = get_sampler(command.stages[stage]);
@@ -3665,6 +3687,18 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                     if (target->sixths != scale_one) {
                         push.flags |= 32u;
+                        // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
+                        if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
+                            command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
+                            push.flags |= command.records << 18;
+                            push.line_width = static_cast<f32>(draw.vertex_base); // which only lines have
+                            for (u32 stage = 0; stage < 4; ++stage)
+                                if (((sampled >> stage) & 1) && (command.stages[stage].control0 & (1u << 30)) &&
+                                    !compares_reads(command, stage)) {
+                                    const auto &info = states[draw.state_index].tex_info[stage];
+                                    push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
+                                }
+                        }
                         // From the clip itself, not the scissor rounded to whole pixels at 5/3.
                         const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
                         const bool clipped = clip.clip_w && clip.clip_h;
@@ -3728,7 +3762,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     in_pass.known = true;
                     vkCmdPushConstants(command_buffer, pipeline_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                       0, sizeof(push), &push);
+                                       0, push.flags & 0x1c0000u ? sizeof(push) : offsetof(draw_push, pass_sizes), &push);
                     if (draw.assembly == topology::line_quads)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)
@@ -3787,6 +3821,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
 
 void NVxx_renderer::teardown() {
     if (!ctx) return;
+    // Those being built are finished, as a driver's compiler cannot be stopped; the rest are no longer wanted.
+    if (prebuild) prebuild->next.store(prebuild->jobs.size());
     adopt_prebuild();
     finish_render();
     vkDeviceWaitIdle(ctx->device);
