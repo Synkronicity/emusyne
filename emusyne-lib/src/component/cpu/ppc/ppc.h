@@ -389,7 +389,11 @@ struct core_shared {
     tlb_entry tlb_victim[TLB_CLASSES][TLB_VICTIMS]{};
     u8 tlb_victim_next[TLB_CLASSES]{};
 
-    void reset() { *this = {}; }
+    // From a blank one kept aside: `*this = {}` builds its temporary (the TLB, about 550 KB) on the stack.
+    void reset() {
+        static const core_shared blank{};
+        *this = blank;
+    }
     // One time base tick: the time base counts up and the hypervisor decrementer down.
     void tick();
     // n ticks at once, as n calls of tick().
