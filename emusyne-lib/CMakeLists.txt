@@ -1447,9 +1447,9 @@ install(TARGETS emusyne-lib
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST})
 
-# The process host's Windows mapping (helpers/host_memory/win32.cpp): the x86 host MMU's, and the
-# Dreamcast's placeholders.
-emusyne_core_selected(EMUSYNE_HOST_MEMORY_WIN32 pc xbox dreamcast)
+# The process host's Windows mapping (helpers/host_memory/win32.cpp): the x86 host MMU's, the
+# Dreamcast's placeholders, and the PowerPC host MMU's.
+emusyne_core_selected(EMUSYNE_HOST_MEMORY_WIN32 pc xbox dreamcast xbox360)
 if(WIN32 AND EMUSYNE_HOST_MEMORY_WIN32)
     target_sources(emusyne-lib PRIVATE src/helpers/host_memory/win32.cpp)
 endif()

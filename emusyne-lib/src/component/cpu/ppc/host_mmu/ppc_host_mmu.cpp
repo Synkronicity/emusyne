@@ -7,11 +7,13 @@
 #include <map>
 #include <mutex>
 
-#if !defined(_WIN32)
 #include "helpers/console_diagnostics.h"
 #include "helpers/host_debug.h"
 #include "helpers/host_memory/runs.h"
 #include "helpers/host_memory/protection.h"
+#if defined(_WIN32)
+#include "helpers/host_memory/win32.h"
+#else
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -20,6 +22,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,12 +37,15 @@
 #include <vector>
 #if defined(__APPLE__)
 #include <sys/ucontext.h>
-#else
+#elif defined(__linux__)
 #include <ucontext.h>
 #include <sys/syscall.h>
 #endif
 
 namespace PPC::host_mmu {
+#if defined(_WIN32)
+namespace win32 = host_memory::win32;
+#endif
 
 // The binding's types.
 struct validation_chain {};
@@ -397,41 +403,3 @@ counter_values counters() {
 
 } // namespace PPC::host_mmu
 
-#else
-
-namespace PPC::host_mmu {
-void bind_thread(unsigned) {}
-bool prepare_resident_layout(void *(*)(size_t)) { return false; }
-bool setup(const client &, const u8 *, u32, u8 **) { return false; }
-bool install_mapping_backend(const host_memory::mapping_backend &) { return false; }
-void remove_mapping_backend() {}
-void teardown() {}
-bool active() { return false; }
-bool select_context(u64) { return false; }
-u8 *window() { return nullptr; }
-u8 *aperture() { return nullptr; }
-u8 *slow_aperture() { return nullptr; }
-bool map_page(u32, u32, bool) { return false; }
-bool map_page_if(u32, u32, bool, bool (*)(void *, u32), void *) { return false; }
-void invalidate(u32) {}
-void invalidate_matching(u32, u32, bool (*)(u64, void *), void *) {}
-void revoke_physical(u32) {}
-void revoke_physical_range(u32, u32) {}
-bool watch(u32, u32, bool, bool) { return false; }
-void unwatch() {}
-bool watched_physical(u64, u32 &, u64 &) { return false; }
-void invalidate_all() {}
-void *publish(u8, u32, u32, void *) { return nullptr; }
-void invalidate_code(u32) {}
-void invalidate_all_code() {}
-bool handle_resident_fault(u64, const u64 *, u64, u64 *, u64) { return false; }
-void print_counters() {}
-counter_values counters() { return {}; }
-bool write_log_fetch(u64 *, size_t) { return false; }
-bool write_log_reprotect(const u64 *, size_t) { return false; }
-bool write_log_take_foreign() { return false; }
-void write_log_audit(u32, char *out, size_t size) { if (size) out[0] = 0; }
-u8 *host_view() { return nullptr; }
-}
-
-#endif
