@@ -752,7 +752,11 @@ int core::worker_loop(unsigned index) {
                 if (held) hold_here(index);
                 else if (was_held && dec_local && arm_running) arm_dec(c);
                 was_held = held;
-                if (!held && free_turn(c)) continue;
+                microsleep_arm(index);
+                if (!held && free_turn(c)) {
+                    microsleep_after(index);
+                    continue;
+                }
                 free_where[index].store(6, std::memory_order_relaxed);
                 if ((!helper_thread && work_one()) || ci.work_one()) continue;
                 free_where[index].store(3, std::memory_order_relaxed);
@@ -1209,6 +1213,22 @@ void core::hw_watch_report() {
                      static_cast<unsigned long long>(rows[k].second[0]), static_cast<unsigned long long>(rows[k].second[1]));
 }
 
+void core::microsleep_arm(u32 t) {
+    if (!microsleep_ticks || core_mode) return;
+    if (const u64 now = host_clock.counter(); now - microsleep_armed_at[t] >= host_clock.counter_hz / 1000) {
+        microsleep_armed_at[t] = now;
+        std::atomic_ref<u8>(threads[t].spin_yield).store(1, std::memory_order_relaxed);
+    }
+}
+
+void core::microsleep_after(u32 t) {
+    if (!microsleep_ticks || core_mode || std::atomic_ref<u8>(threads[t].spin_yield).load(std::memory_order_relaxed) != 2) return;
+    std::atomic_ref<u8>(threads[t].spin_yield).store(0, std::memory_order_relaxed);
+    ++microsleeps[t];
+    free_where[t].store(3, std::memory_order_relaxed);
+    free_wait(t, host_clock.counter() + microsleep_ticks);
+}
+
 bool core::free_turn(PPC::core &c) {
     if (g_jit_guards.count_turns) __atomic_add_fetch(&g_jit_guards.turns[c.regs.pir], 1, __ATOMIC_RELAXED);
     free_parked[c.regs.pir] = false;
@@ -1579,6 +1599,11 @@ void core::free_wait(u32 t, u64 until) {
 
 void core::free_stop() {
     if (!free_running.exchange(false, std::memory_order_acq_rel)) return;
+    if (microsleep_ticks && std::any_of(microsleeps.begin(), microsleeps.end(), [](u64 n) { return n != 0; })) {
+        std::fprintf(stderr, "[xbox360] microsleeps (XBOX360_MICROSLEEP_US) by thread:");
+        for (u32 t = 0; t < THREADS; ++t) std::fprintf(stderr, " %llu", static_cast<unsigned long long>(microsleeps[t]));
+        std::fprintf(stderr, "\n");
+    }
     // A picture still being drawn by a worker: finished (or taken here) before the threads stop.
     while (scan_busy.load(std::memory_order_acquire))
         if (!work_one()) __builtin_arm_yield();
@@ -2033,6 +2058,12 @@ void core::run_free(u64 budget) {
         {
             const char *poll = test_env("XBOX360_IDLE_POLL_US");
             idle_poll_ticks = poll ? std::max<u64>(1, host_clock.counter_hz * std::strtoull(poll, nullptr, 10) / 1'000'000) : 0;
+            {
+                const char *us = test_env("XBOX360_MICROSLEEP_US");
+                microsleep_ticks = us ? host_clock.counter_hz * std::strtoull(us, nullptr, 10) / 1'000'000 : 0;
+                microsleep_armed_at.fill(0);
+                microsleeps.fill(0);
+            }
             kicks_off = test_env("XBOX360_NO_KICKS") != nullptr;
             if (const char *j = test_env("XBOX360_JITTER")) {
                 char *end{};
@@ -2157,7 +2188,11 @@ void core::run_free(u64 budget) {
         }
         while (!core_mode && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) < end && !stopped_thread()) {
             free_steps.fetch_add(1, std::memory_order_relaxed);
-            if (free_turn(c0)) continue;
+            microsleep_arm(0);
+            if (free_turn(c0)) {
+                microsleep_after(0);
+                continue;
+            }
             const u64 now = host_clock.counter();
             free_wait(0, free_parked[0] && idle_poll_ticks ? now + idle_poll_ticks : 0);
             ++rt_waits;

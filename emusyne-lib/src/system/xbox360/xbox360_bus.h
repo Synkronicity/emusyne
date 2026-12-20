@@ -258,6 +258,16 @@ struct core final : jsm_system {
     // (host counter ticks here; 0, the default: it sleeps until an interrupt or its decrementer).
     // Measured 2026-12-04 on the 1888 boot: 50 us cost two host cores and slowed the dashboard.
     u64 idle_poll_ticks{};
+    // XBOX360_MICROSLEEP_US=n (an experiment, six-core mode, the owner's 2026-12-20): each thread armed once a millisecond
+    // (PPC::core::spin_yield 1); at its next very-low-priority spin hint (or 31,31,31: the kernel's spin locks and
+    // rendezvous) native code leaves, and its host thread sleeps up to n us (an interrupt or event for it ends that
+    // sooner), so a thread spinning gives its time back and macOS may run the lighter ones on efficiency cores. 0: off.
+    u64 microsleep_ticks{};
+    std::array<u64, THREADS> microsleep_armed_at{}, microsleeps{};
+    // Before a thread's turn: armed where a millisecond has passed since. After a turn that ran: slept where it ended at the
+    // hint. (Six-core mode's loops: the workers', and thread 0's on the machine's own thread.)
+    void microsleep_arm(u32 t);
+    void microsleep_after(u32 t);
     // XBOX360_NO_KICKS=1: a running thread takes an interrupt at its chunk's end, not kicked.
     bool kicks_off{};
     // Rule 5 (X360_PPC_JIT_DESIGN.md): free running at EL1 (the default; XBOX360_LOCAL_DEC=0 not),
