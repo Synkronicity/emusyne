@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "emusyne_build_config.h"
 #include "helpers/fatx/xbox_saves.h"
 #include "helpers/fatx/xpr_icon.h"
 #include "helpers/qcow2/qcow2_image.h"
@@ -33,6 +34,9 @@ fatx::times stamps(u32 day, u32 second) {
     const u32 t = fatx::encode_time({2026, 10, day, 12, 0, second});
     return {t, t + 1, t + 2};
 }
+
+// The icon decoder comes with the Xbox's texture formats (xpr_icon.cpp): a build without the Xbox or the PC has none.
+constexpr bool icon_decoder = EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(pc);
 
 void put32(std::vector<u8> &out, size_t at, u32 v) {
     for (u32 n = 0; n < 4; ++n) out[at + n] = static_cast<u8>(v >> (8 * n));
@@ -127,7 +131,7 @@ bool same_save(fatx::volume &a, const std::string &a_path, fatx::volume &b, cons
 
 void icons() {
     xbox_saves::icon image;
-    check(xbox_saves::decode_xpr_icon(red_icon(), image) && image.width == 64 && image.height == 64 &&
+    check(!icon_decoder || xbox_saves::decode_xpr_icon(red_icon(), image) && image.width == 64 && image.height == 64 &&
               image.rgba[0] == 255 && image.rgba[1] == 0 && image.rgba[2] == 0 && image.rgba[3] == 255 &&
               image.rgba[(63 * 64 + 63) * 4] == 255,
           "a 64x64 DXT1 icon decodes, red");
@@ -141,7 +145,7 @@ void icons() {
     };
     texel(1, 10, 20, 30);
     texel(2, 40, 50, 60);
-    check(xbox_saves::decode_xpr_icon(xpr(0x06, 2, texels), image) && image.width == 4 &&
+    check(!icon_decoder || xbox_saves::decode_xpr_icon(xpr(0x06, 2, texels), image) && image.width == 4 &&
               image.rgba[1 * 4 + 0] == 10 && image.rgba[1 * 4 + 2] == 30 && image.rgba[4 * 4 + 0] == 40 &&
               image.rgba[4 * 4 + 1] == 50,
           "a swizzled A8R8G8B8 icon decodes in place");
@@ -255,7 +259,7 @@ void gather_and_apply() {
     if (titles.size() == 2) {
         const xbox_saves::title_info &raw2 = titles[0], &whiplash = titles[1];
         // Whiplash's SaveImage.xbx is no icon file: its saves fall back to the title's icon.
-        check(whiplash.image.valid() && whiplash.image.width == 64 && whiplash.saves.size() == 2 &&
+        check(!icon_decoder || whiplash.image.valid() && whiplash.image.width == 64 && whiplash.saves.size() == 2 &&
                   whiplash.saves[0].image.valid() && whiplash.saves[0].image.rgba == whiplash.image.rgba,
               "a title's icon, and a save falling back to it");
         check(!raw2.image.valid() && !raw2.saves[0].image.valid(), "no icon files, no icons");
