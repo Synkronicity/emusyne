@@ -330,6 +330,15 @@ i32 run_game(const run_config &input_config)
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
     // Xenos's renderer: after the machine, so that it detaches before the machine goes.
     std::unique_ptr<xenos_host_renderer> xenos_live;
+    // In process mode the machine's threads (its GPU's device turns among them) run until its own
+    // teardown: stopped before the renderer detaches, as finish_el1 stops them at EL1.
+    struct x360_threads_stop {
+        jsm_system *sys;
+        bool in_process;
+        ~x360_threads_stop() {
+            if (in_process) static_cast<XBOX360::core *>(sys)->stop_workers();
+        }
+    } x360_stop{sys, !cfg.el1 && cfg.kind == jsm::XBOX360};
 #endif
 
     if (!cfg.recorded_devices.empty() && machine.cataloged && machine.cataloged->devices) {
