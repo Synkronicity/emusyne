@@ -934,10 +934,11 @@ private:
                                  size_t through);
     gpu_surface *region_surface(const NVxx::graphics::tex_stage_t &stage, u32 &x, u32 &y);
     bool region_stale(const gpu_surface &surface, u32 x, u32 y, u32 width, u32 height) const;
-    // A glow's, a bloom's or a blur's small target: no zeta buffer, at most 320x256 pixels, and drawn only by
-    // shapes of three to six vertices, at least one of them reading a render target (find_tiny_targets, once, in
-    // the first batch that draws it). A full frame, a larger target a game shrinks to 640x480, and a small one
-    // drawn with geometry (a screen in the world, an icon, a depth picture) are never one.
+    // A glow's, a bloom's or a blur's small target: no zeta buffer, at most 320x256 pixels, drawn only by shapes
+    // of three to six vertices, at least one of them reading a render target (find_tiny_targets, once, in the
+    // first batch that draws it), and the only target or zeta buffer in its memory (shares_memory: targets that
+    // share pixels share them at one scale). A full frame, a larger target a game shrinks to 640x480, and a small
+    // one drawn with geometry (a screen in the world, an icon, a depth picture) are never one.
     static bool tiny_size(u32 width, u32 height, u32 zeta_offset) {
         return !zeta_offset && static_cast<u64>(width) * height <= 320u * 256u;
     }
@@ -947,6 +948,9 @@ private:
     // Made at a tiny target's size and not yet drawn: the batches looked at since.
     std::unordered_map<surface_key, u32, surface_key_hash> undecided_surfaces;
     void find_tiny_targets(const std::vector<NVxx::graphics::render_command> &commands);
+    bool shares_memory(const gpu_surface &surface) const;
+    bool remake_surface(gpu_surface &surface, u32 sixths);
+    void untiny_at(u32 offset); // a target or zeta buffer now shares a tiny target's memory
     // A linear read of a target above 1x into a tiny target at least 1.9 times smaller across or down: the console
     // weighs whole texels of its own size, so the read takes the target's picture at that size (wide_view).
     bool reads_wide(const gpu_surface &source, const gpu_surface &target, const NVxx::graphics::tex_stage_t &stage) const {
