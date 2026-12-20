@@ -3,7 +3,12 @@
 // checked by verify_drive, which planted faults must fail.
 #include <cstdio>
 #include <cstring>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include "helpers/sha1.h"
 #include "system/xbox360/xbox360_hdd.h"
@@ -22,8 +27,13 @@ using namespace XBOX360::hdd;
 int main() {
     // A drive just big enough: 4 MB of data partition. Anonymous memory: only touched pages cost.
     const u64 bytes = MIN_BYTES;
+#if defined(_WIN32)
+    void *mem = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!mem) {
+#else
     void *mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (mem == MAP_FAILED) {
+#endif
         std::printf("FAIL: no %llu bytes of address space\n", static_cast<unsigned long long>(bytes));
         return 1;
     }
@@ -69,7 +79,11 @@ int main() {
 
     check(prepare_drive(image, MIN_BYTES - 512, 1) == 0, "an image too small for the layout is not touched");
 
+#if defined(_WIN32)
+    VirtualFree(mem, 0, MEM_RELEASE);
+#else
     munmap(mem, bytes);
+#endif
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

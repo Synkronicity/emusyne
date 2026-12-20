@@ -1431,12 +1431,12 @@ struct io_hist_timer {
         static const bool on = std::getenv("XBOX360_IO_HIST") != nullptr;
         if (!on) return;
         key = (physical & ~0xfull) | (write ? 1 : 0) | 1ull << 61;
-        asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+        t0 = emu_rdtsc();
     }
     ~io_hist_timer() {
         if (!key) return;
         u64 t1;
-        asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+        t1 = emu_rdtsc();
         static std::mutex m;
         const std::lock_guard held(m);
         io_hist()[key] += t1 - t0;

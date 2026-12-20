@@ -1,5 +1,4 @@
 #include <set>
-#include <dlfcn.h>
 #include <optional>
 #include <algorithm>
 #include "helpers/host_call.h"
@@ -30,11 +29,21 @@
 #include "helpers/host_time_zone.h"
 #include <ctime>
 #if !defined(_WIN32)
+#if !defined(_WIN32)
 #include <unistd.h>
-#include <fcntl.h>
+#endif
 #endif
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "component/cpu/ppc/jit/ppc_jit.h"
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#else
+// Windows has no dladdr: code addresses print without a symbol's name.
+namespace {
+struct Dl_info { const char *dli_sname = nullptr; void *dli_saddr = nullptr; };
+[[maybe_unused]] int dladdr(const void *, Dl_info *) { return 0; }
+} // namespace
+#endif
 
 void xbox360_set_host_timer(jsm_system *machine, const DYNAMIC::host_timer &timer) {
     auto &c = *static_cast<XBOX360::core *>(machine);
@@ -44,6 +53,15 @@ void xbox360_set_host_timer(jsm_system *machine, const DYNAMIC::host_timer &time
 
 jsm_system *xbox360_new() {
     return new XBOX360::core();
+}
+
+// The host's page size (x86-64 Windows: always 4 KB).
+static long host_page_bytes() {
+#if defined(_WIN32)
+    return 4096;
+#else
+    return getpagesize();
+#endif
 }
 
 namespace XBOX360 {
@@ -623,7 +641,7 @@ bool core::parallel_ready() const { return threads_allowed && threads_may_split(
 bool core::threads_may_split() const {
     // At EL1 the workers must come from the host adapter: a thread started from inside the VM faults.
     // RAM in the layer on a 16 KB-page host means EL1 (process mode keeps RAM out of it there).
-    if (ram_in_layer && !g_cpu_workers.start && getpagesize() != 4096) return false;
+    if (ram_in_layer && !g_cpu_workers.start && host_page_bytes() != 4096) return false;
     if (hits_from || state_period || slice_log_to || trace_at || watch_length || mmu_trace) return false;
     for (const auto &c : threads)
         if (c.suspended || c.trace || c.hit_count) return false;
@@ -823,7 +841,7 @@ bool core::ensure_workers() {
             return false;
     } else {
         // At EL1 (RAM in the layer on a 16 KB-page host) a thread started from inside the VM faults.
-        if (ram_in_layer && getpagesize() != 4096) return false;
+        if (ram_in_layer && host_page_bytes() != 4096) return false;
         for (unsigned k = 1; k <= WORKERS; ++k) pool.workers.emplace_back([this, k] { worker_loop(k); });
     }
     pool.started = true;
@@ -915,7 +933,7 @@ void core::run_shared(std::vector<std::function<void()>> &&jobs) {
     }
     wake_workers();
     while (work.unfinished.load(std::memory_order_acquire))
-        if (!work_one()) __builtin_arm_yield();
+        if (!work_one()) emu_cpu_relax();
 }
 
 void core::wake_compiler() {
@@ -1606,7 +1624,7 @@ void core::free_stop() {
     }
     // A picture still being drawn by a worker: finished (or taken here) before the threads stop.
     while (scan_busy.load(std::memory_order_acquire))
-        if (!work_one()) __builtin_arm_yield();
+        if (!work_one()) emu_cpu_relax();
     for (u32 t = 1; t < THREADS; ++t) free_wake(t);
     if (device_thread) free_wake(DEVICE);
     if (gpu_thread) free_wake(GPUT);
@@ -1766,10 +1784,19 @@ void core::free_stop() {
             for (u32 t = 1; t < THREADS && !with; ++t)
                 if (threads[t].regs.msr & PPC::MSR_DR) with = &threads[t];
             if (!with && (threads[0].regs.msr & PPC::MSR_DR)) with = &threads[0];
-            const int fd = with ? ::open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
+            FILE *out = with ? std::fopen(path, "wb") : nullptr;
             const std::string map_path = std::string(path) + ".map";
-            FILE *map = fd >= 0 ? std::fopen(map_path.c_str(), "w") : nullptr;
-            if (fd >= 0 && map) {
+            FILE *map = out ? std::fopen(map_path.c_str(), "w") : nullptr;
+            // Each page at its address in the file.
+            const auto put_page = [&](const u8 *page, u64 ea) {
+#if defined(_WIN32)
+                if (_fseeki64(out, static_cast<long long>(ea), SEEK_SET)) return false;
+#else
+                if (fseeko(out, static_cast<off_t>(ea), SEEK_SET)) return false;
+#endif
+                return std::fwrite(page, 1, 0x1000, out) == 0x1000;
+            };
+            if (out && map) {
                 PPC::core *const saved = tls_cpu;
                 tls_cpu = with;
                 u64 pages = 0, run_from = 0;
@@ -1789,7 +1816,7 @@ void core::free_stop() {
                             mapped = physical + 0x1000 <= RAM_SIZE;
                         }
                     }
-                    if (mapped && ::pwrite(fd, ram + (physical & ~0xfffull), 0x1000, static_cast<off_t>(ea)) == 0x1000) {
+                    if (mapped && put_page(ram + (physical & ~0xfffull), ea)) {
                         ++pages;
                         if (!in_run) run_from = ea, in_run = true;
                     } else if (in_run) {
@@ -1806,7 +1833,7 @@ void core::free_stop() {
                 std::fprintf(stderr, "[xbox360] XBOX360_VMEM_DUMP_AT_END: %s\n", with ? "cannot write the file" : "no thread with data relocation on");
             }
             if (map) std::fclose(map);
-            if (fd >= 0) ::close(fd);
+            if (out) std::fclose(out);
         }
         for (u32 n = 0; n < 2; ++n)
             if (const sata_hold &h = sata_holds[n]; h.moves.load())
@@ -1944,7 +1971,7 @@ void core::free_stop() {
             if (h.pc) top.push_back(h);
         std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.ticks > b.ticks; });
         u64 freq;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        freq = emu_rdtsc_hz();
         std::fprintf(stderr, "[xbox360] the machine's lock held, by where it was taken (ms in all, times, us each):");
         std::fprintf(stderr, "\n");
         for (size_t i = 0; i < top.size() && i < 12; ++i) {
@@ -1967,7 +1994,7 @@ void core::free_stop() {
                 if ((at >> 61) & 1) timed.push_back({n, at});
             std::sort(timed.rbegin(), timed.rend());
             u64 freq;
-            asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+            freq = emu_rdtsc_hz();
             std::fprintf(stderr, "[xbox360] the machine's lock held by device accesses, by address (ms):");
             for (size_t i = 0; i < timed.size() && i < 16; ++i)
                 std::fprintf(stderr, " %s%011llx %.1f", (timed[i].second & 1) ? "w" : "r",
@@ -4625,7 +4652,7 @@ void core::profile_end() {
     if (const char *map = std::getenv("XBOX360_JIT_MAP")) ci.dump_native_map(map);
     {
         u64 hz;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        hz = emu_rdtsc_hz();
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_began).count();
         const u64 ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed) - profile_capture_ticks;
         const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
@@ -5244,7 +5271,7 @@ u32 core::finish_frame() {
         if (scan_busy.load(std::memory_order_acquire)) {
             if (scan_taken.load(std::memory_order_acquire) || ++scan_waited < 4) return display.active_draw_buffer;
             while (scan_busy.load(std::memory_order_acquire))
-                if (!work_one()) __builtin_arm_yield();
+                if (!work_one()) emu_cpu_relax();
         }
         if (scan_started) display.active_draw_buffer ^= 1;
         scan_started = true;
@@ -5260,7 +5287,7 @@ u32 core::finish_frame() {
     }
     // Not free running: any job still drawing finished first.
     while (scan_busy.load(std::memory_order_acquire))
-        if (!work_one()) __builtin_arm_yield();
+        if (!work_one()) emu_cpu_relax();
     if (scan_started) {
         // The last job's picture shown, as the flip after it would have.
         display.active_draw_buffer ^= 1;

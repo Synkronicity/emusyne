@@ -1,4 +1,5 @@
 #include <chrono>
+#include "helpers/emu_rdtsc.h"
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include <algorithm>
 #include <bit>
@@ -485,12 +486,12 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
     // printed each 4 GB hashed.
     static const bool hash_census = test_env("XBOX360_HASH_CENSUS") != nullptr;
     u64 h0 = 0;
-    if (hash_census) asm volatile("mrs %0, cntvct_el0" : "=r"(h0));
+    if (hash_census) h0 = emu_rdtsc();
     const u64 k = XXH3_64bits_withSeed(ram + at, n, seed);
     if (hash_census) {
         u64 h1, hz;
-        asm volatile("mrs %0, cntvct_el0" : "=r"(h1));
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        h1 = emu_rdtsc();
+        hz = emu_rdtsc_hz();
         static std::map<std::string, std::array<u64, 3>> by_what; // hashes, bytes, ticks
         static std::map<std::pair<u32, u32>, u64> places;
         static u64 total = 0;
@@ -548,12 +549,12 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
         u64 from;
         ~timed() {
             u64 t;
-            asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+            t = emu_rdtsc();
             idx.key_ticks += t - from;
         }
     } timing{idx, [] {
         u64 t;
-        asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+        t = emu_rdtsc();
         return t;
     }()};
     ++idx.key_calls;
@@ -596,7 +597,7 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
 // The counter's ticks now, for a capture's parts (render_command::capture_parts).
 inline u64 part_ticks() {
     u64 t;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+    t = emu_rdtsc();
     return t;
 }
 struct part_timer {

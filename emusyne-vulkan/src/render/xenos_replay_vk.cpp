@@ -13,10 +13,14 @@
 #include <memory>
 #include <unordered_map>
 #include <csignal>
-#include <dlfcn.h>
 #include <string>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/ucontext.h>
 #endif
@@ -29,6 +33,15 @@
 #include "system/xbox360/xenos_tiling.h"
 #define XXH_INLINE_ALL
 #include "vendor/xxhash/xxhash.h"
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#else
+// Windows has no dladdr: code addresses print without a symbol's name.
+namespace {
+struct Dl_info { const char *dli_sname = nullptr; void *dli_saddr = nullptr; };
+[[maybe_unused]] int dladdr(const void *, Dl_info *) { return 0; }
+} // namespace
+#endif
 
 namespace X = XBOX360::XENOS;
 
@@ -63,34 +76,73 @@ struct protected_ram {
     miss misses[MISS_LIMIT];
     std::atomic<size_t> missed{0};
     std::atomic<long> event{-1};
+#if defined(_WIN32)
+    void *handler{}; // the vectored exception handler (AddVectoredExceptionHandler)
+#else
     struct sigaction old_segv{}, old_bus{};
+#endif
 };
 protected_ram *g_protected{};
 
-void protected_fault(int sig, siginfo_t *info, void *context) {
-    protected_ram *p = g_protected;
-    const auto *addr = static_cast<const u8 *>(info->si_addr);
-    if (p && addr >= p->base && addr < p->base + RAM_BYTES) {
-        const size_t index = static_cast<size_t>(addr - p->base) / p->page;
-        bool write = false;
-        u64 pc = 0;
-#if defined(__APPLE__) && defined(__aarch64__)
-        const auto *uc = static_cast<const ucontext_t *>(context);
-        write = (uc->uc_mcontext->__es.__esr >> 6) & 1; // a data abort's WnR
-        pc = uc->uc_mcontext->__ss.__pc;
+// A page's access: none (unseeded), or read and write.
+void protect_page(u8 *page, size_t bytes, bool open) {
+#if defined(_WIN32)
+    DWORD was = 0;
+    VirtualProtect(page, bytes, open ? PAGE_READWRITE : PAGE_NOACCESS, &was);
+#else
+    mprotect(page, bytes, open ? PROT_READ | PROT_WRITE : PROT_NONE);
 #endif
-        mprotect(p->base + index * p->page, p->page, PROT_READ | PROT_WRITE);
-        if (!write && !p->known[index]) {
-            const size_t n = p->missed.fetch_add(1, std::memory_order_relaxed);
-            if (n < protected_ram::MISS_LIMIT) p->misses[n] = {static_cast<u32>(addr - p->base), p->event.load(std::memory_order_relaxed), pc};
-        }
-        p->known[index] = 1;
-        return;
+}
+
+size_t host_page_bytes() {
+#if defined(_WIN32)
+    return 4096; // VirtualProtect's granularity on x86-64 Windows
+#else
+    return static_cast<size_t>(getpagesize());
+#endif
+}
+
+// A fault in the replay's RAM: the page given, a first read of an unseeded one noted. False when not the RAM's.
+bool note_protected_fault(const u8 *addr, bool write, u64 pc) {
+    protected_ram *p = g_protected;
+    if (!p || addr < p->base || addr >= p->base + RAM_BYTES) return false;
+    const size_t index = static_cast<size_t>(addr - p->base) / p->page;
+    protect_page(p->base + index * p->page, p->page, true);
+    if (!write && !p->known[index]) {
+        const size_t n = p->missed.fetch_add(1, std::memory_order_relaxed);
+        if (n < protected_ram::MISS_LIMIT) p->misses[n] = {static_cast<u32>(addr - p->base), p->event.load(std::memory_order_relaxed), pc};
     }
+    p->known[index] = 1;
+    return true;
+}
+
+#if defined(_WIN32)
+LONG CALLBACK protected_fault(EXCEPTION_POINTERS *e) {
+    const EXCEPTION_RECORD &r = *e->ExceptionRecord;
+    if (r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    // ExceptionInformation: 0 a read, 1 a write, 8 an execute; then the address.
+    return note_protected_fault(reinterpret_cast<const u8 *>(r.ExceptionInformation[1]), r.ExceptionInformation[0] == 1,
+                                static_cast<u64>(e->ContextRecord->Rip))
+               ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+#else
+void protected_fault(int sig, siginfo_t *info, void *context) {
+    bool write = false;
+    u64 pc = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    const auto *uc = static_cast<const ucontext_t *>(context);
+    write = (uc->uc_mcontext->__es.__esr >> 6) & 1; // a data abort's WnR
+    pc = uc->uc_mcontext->__ss.__pc;
+#else
+    (void)context;
+#endif
+    if (note_protected_fault(static_cast<const u8 *>(info->si_addr), write, pc)) return;
     // Not the replay's RAM: as it would have been.
+    protected_ram *p = g_protected;
     struct sigaction &old = sig == SIGBUS ? p->old_bus : p->old_segv;
     sigaction(sig, &old, nullptr);
 }
+#endif
 
 // The live run's retirements (dump_event::retired): the replay's command processor asks its renderer which
 // resolves have retired; answered with as many of the replay's own as the live run's renderer had retired as the
@@ -119,14 +171,23 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     std::fprintf(stderr, "xenos-replay: %zu events, %zu blobs\n", dump.events.size(), dump.blobs.size());
     // RAM as the console's: zeros (pages made as written), each event's reads put back.
+#if defined(_WIN32)
+    u8 *ram = static_cast<u8 *>(VirtualAlloc(nullptr, RAM_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!ram) {
+#else
     u8 *ram = static_cast<u8 *>(mmap(nullptr, RAM_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
     if (ram == MAP_FAILED) {
+#endif
         error = "no memory for RAM";
         return 1;
     }
     struct ram_owner {
         u8 *p;
+#if defined(_WIN32)
+        ~ram_owner() { VirtualFree(p, 0, MEM_RELEASE); }
+#else
         ~ram_owner() { munmap(p, RAM_BYTES); }
+#endif
     } owner{ram};
     auto cp = std::make_unique<X::core>();
     cp->port.ram = ram;
@@ -192,20 +253,24 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     if (const char *v = std::getenv("XBOX360_REPLAY_PROTECT"); !v || v[0] != '0') {
         guard = std::make_unique<protected_ram>();
         guard->base = ram;
-        guard->page = static_cast<size_t>(getpagesize());
+        guard->page = host_page_bytes();
         guard->known.assign(RAM_BYTES / guard->page, 0);
         for (const auto &[address, blob] : dump.ram_pages)
             if (const auto found = dump.blobs.find(blob); found != dump.blobs.end())
                 for (size_t a = address; a < address + found->second.size() && a < RAM_BYTES; a += guard->page) guard->known[a / guard->page] = 1;
         for (size_t i = 0; i < guard->known.size(); ++i)
-            if (!guard->known[i]) mprotect(ram + i * guard->page, guard->page, PROT_NONE);
+            if (!guard->known[i]) protect_page(ram + i * guard->page, guard->page, false);
         g_protected = guard.get();
+#if defined(_WIN32)
+        guard->handler = AddVectoredExceptionHandler(1, protected_fault);
+#else
         struct sigaction sa{};
         sa.sa_sigaction = protected_fault;
         sa.sa_flags = SA_SIGINFO;
         sigemptyset(&sa.sa_mask);
         sigaction(SIGSEGV, &sa, &guard->old_segv);
         sigaction(SIGBUS, &sa, &guard->old_bus);
+#endif
     }
     // A range about to be written by the replay itself (an event's reads put back): given.
     const auto give = [&](u32 address, u32 bytes) {
@@ -213,7 +278,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         const size_t first = address / guard->page, last = (u64{address} + bytes - 1) / guard->page;
         for (size_t i = first; i <= last && i < guard->known.size(); ++i)
             if (!guard->known[i]) {
-                mprotect(ram + i * guard->page, guard->page, PROT_READ | PROT_WRITE);
+                protect_page(ram + i * guard->page, guard->page, true);
                 guard->known[i] = 1;
             }
     };
@@ -521,8 +586,12 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     frame_done();
     renderer.detach();
     if (guard) {
+#if defined(_WIN32)
+        if (guard->handler) RemoveVectoredExceptionHandler(guard->handler);
+#else
         sigaction(SIGSEGV, &guard->old_segv, nullptr);
         sigaction(SIGBUS, &guard->old_bus, nullptr);
+#endif
         g_protected = nullptr;
         const size_t n = std::min(guard->missed.load(), protected_ram::MISS_LIMIT);
         summary.missed_reads = guard->missed.load();

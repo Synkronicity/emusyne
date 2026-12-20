@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <deque>
 
+#include "helpers/emu_rdtsc.h"
 #include "helpers/int.h"
 #include "xbox360_bar_registers.h"
 #include "xenos_cp.h"
@@ -241,7 +242,7 @@ struct core {
     struct display_hold {
         const core &g;
         explicit display_hold(const core &k) : g(k) {
-            while (g.display_busy.exchange(true, std::memory_order_acquire)) __builtin_arm_yield();
+            while (g.display_busy.exchange(true, std::memory_order_acquire)) emu_cpu_relax();
         }
         ~display_hold() { g.display_busy.store(false, std::memory_order_release); }
         display_hold(const display_hold &) = delete;

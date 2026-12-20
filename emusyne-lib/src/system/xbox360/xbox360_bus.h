@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include "helpers/emu_rdtsc.h"
 #include "helpers/audio_ring.h"
 #include <array>
 #include <thread>
@@ -569,7 +570,7 @@ struct core final : jsm_system {
         static inline hold holds[512]{};
         static u64 ticks() {
             u64 v;
-            asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+            v = emu_rdtsc();
             return v;
         }
         void note_release() {
@@ -593,7 +594,7 @@ struct core final : jsm_system {
                 return;
             }
             const u32 ticket = next.fetch_add(1, std::memory_order_relaxed);
-            while (serving.load(std::memory_order_acquire) != ticket) __builtin_arm_yield();
+            while (serving.load(std::memory_order_acquire) != ticket) emu_cpu_relax();
             owner.store(self, std::memory_order_relaxed);
             depth = 1;
         }
@@ -627,7 +628,13 @@ struct core final : jsm_system {
                 m.mutex_owner.store(tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 9, std::memory_order_relaxed);
                 if (machine_lock::profile && m.machine_mutex.depth == 1) {
                     u64 pc;
+#if defined(__aarch64__)
                     asm volatile("adr %0, ." : "=r"(pc));
+#elif defined(__x86_64__)
+                    asm volatile("lea 0(%%rip), %0" : "=r"(pc));
+#else
+                    pc = 0;
+#endif
                     m.machine_mutex.taken_pc = pc;
                     m.machine_mutex.taken_at = machine_lock::ticks();
                 }
@@ -710,7 +717,7 @@ struct core final : jsm_system {
         const core &c;
         explicit audio_guard(const core &k) : c(k) {
             while (c.audio_busy.exchange(true, std::memory_order_acquire))
-                while (c.audio_busy.load(std::memory_order_relaxed)) asm volatile("yield");
+                while (c.audio_busy.load(std::memory_order_relaxed)) emu_cpu_relax();
         }
         ~audio_guard() { c.audio_busy.store(false, std::memory_order_release); }
     };
@@ -730,7 +737,7 @@ struct core final : jsm_system {
         const core &c;
         explicit xma_guard(const core &k) : c(k) {
             while (c.xma_busy.exchange(true, std::memory_order_acquire))
-                while (c.xma_busy.load(std::memory_order_relaxed)) asm volatile("yield");
+                while (c.xma_busy.load(std::memory_order_relaxed)) emu_cpu_relax();
         }
         ~xma_guard() { c.xma_busy.store(false, std::memory_order_release); }
     };

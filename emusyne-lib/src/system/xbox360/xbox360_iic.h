@@ -2,6 +2,7 @@
 #include <atomic>
 #include <array>
 
+#include "helpers/emu_rdtsc.h"
 #include "helpers/int.h"
 
 // The Xenon's interrupt controller, at physical 0x200_0005_0000: one 0x1000-byte block per hardware
@@ -76,7 +77,7 @@ struct core {
         const core &c;
         explicit held(const core &k) : c(k) {
             while (c.busy.exchange(true, std::memory_order_acquire))
-                while (c.busy.load(std::memory_order_relaxed)) asm volatile("yield");
+                while (c.busy.load(std::memory_order_relaxed)) emu_cpu_relax();
         }
         ~held() { c.busy.store(false, std::memory_order_release); }
     };

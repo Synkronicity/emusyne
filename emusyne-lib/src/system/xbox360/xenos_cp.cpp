@@ -12,6 +12,7 @@
 #include <string>
 
 #define XXH_INLINE_ALL
+#include "helpers/emu_rdtsc.h"
 #include "xenos_texture.h"
 #include "vendor/xxhash/xxhash.h"
 #include "helpers/ram_write_log.h"
@@ -187,7 +188,7 @@ bool core::flush_batch(u32 why) {
         }
     }
     u64 f0, f1;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(f0));
+    f0 = emu_rdtsc();
     const bool writes_ram = batch_writes_ram();
     u8 sync_kind = 0;
     for (auto c = commands.rbegin(); c != commands.rend() && !sync_kind; ++c)
@@ -201,7 +202,7 @@ bool core::flush_batch(u32 why) {
     handed_job = std::max(handed_job, pending_job);
     if (writes_ram) ram_job = data_job = pending_job, ram_job_kind = data_job_kind = kind;
     if (sync_kind) sync_job = pending_job, sync_job_kind = sync_kind;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(f1));
+    f1 = emu_rdtsc();
     renderer_ticks.fetch_add(f1 - f0, std::memory_order_relaxed);
     renderer_calls[1].fetch_add(1, std::memory_order_relaxed);
     renderer_call_ticks[1].fetch_add(f1 - f0, std::memory_order_relaxed);
@@ -247,7 +248,7 @@ void core::print_wait_reasons(double seconds) {
     std::vector<std::pair<std::string, wait_reason>> v(wait_reasons.begin(), wait_reasons.end());
     std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ticks > b.second.ticks; });
     u64 hz;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    hz = emu_rdtsc_hz();
     for (size_t i = 0; i < v.size() && i < 25; ++i)
         std::fprintf(stderr, "[xbox360 profile]   wait: %.1f a second, %.0f us each: %s\n", v[i].second.count / seconds,
                      1e6 * v[i].second.ticks / hz / v[i].second.count, v[i].first.c_str());
@@ -356,11 +357,11 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
             if (all) from = 0, to = 0xffffffffu;
             u32 out_begin = 0, out_end = 0;
             u64 t0, t1;
-            asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+            t0 = emu_rdtsc();
             if (!renderer.release_kept(renderer.context, static_cast<u32>(from), static_cast<u32>(std::min<u64>(to, 0xffffffffu)), &out_begin,
                                        &out_end, why, why_size))
                 return false;
-            asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+            t1 = emu_rdtsc();
             renderer_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
             lo = std::min<u64>(lo, from), hi = std::max<u64>(hi, to);
             if (out_end > out_begin) {
@@ -581,9 +582,9 @@ bool core::settle_pending(const char *reason, char *why, size_t why_size) {
     // reaches them, release_kept.)
     pending.erase_if([](const pending_surface &p) { return !p.kept; });
     u64 t0, t1;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+    t0 = emu_rdtsc();
     const bool ok = renderer.settle(renderer.context, pending_job, port.ram, port.ram_size, why, why_size);
-    asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+    t1 = emu_rdtsc();
     renderer_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
     renderer_calls[0].fetch_add(1, std::memory_order_relaxed);
     renderer_call_ticks[0].fetch_add(t1 - t0, std::memory_order_relaxed);
@@ -654,14 +655,14 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
             // After the batch being recorded, whose resolves and query writes come before it.
             if (batch_resolves || zpd_unhanded) flush_batch(3);
             u64 w0, w1;
-            asm volatile("mrs %0, cntvct_el0" : "=r"(w0));
+            w0 = emu_rdtsc();
             pending_job = renderer.write_later(renderer.context, at, gpu_swap(value, address));
             renderer_writes_later = true;
             handed_job = std::max(handed_job, pending_job);
             ram_job = sync_job = pending_job, ram_job_kind = sync_job_kind = 4;
             if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = gpu_swap(value, address);
             else deferred_overflow = true; // too many to list: any poll waits
-            asm volatile("mrs %0, cntvct_el0" : "=r"(w1));
+            w1 = emu_rdtsc();
             renderer_ticks.fetch_add(w1 - w0, std::memory_order_relaxed);
             renderer_calls[2].fetch_add(1, std::memory_order_relaxed);
             renderer_call_ticks[2].fetch_add(w1 - w0, std::memory_order_relaxed);
@@ -963,14 +964,14 @@ namespace {
 std::array<std::atomic<u64>, 5> interrupt_waits{}, interrupt_wait_ticks{};
 u64 counter_now() {
     u64 t;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+    t = emu_rdtsc();
     return t;
 }
 } // namespace
 
 void core::print_interrupt_waits(double seconds) {
     u64 hz;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    hz = emu_rdtsc_hz();
     static const char *const KIND[5] = {"nothing (raised at once)", "a resolve into RAM", "a memory export", "a query's write", "a write after the renderer"};
     for (u32 k = 0; k < 5; ++k) {
         const u64 n = interrupt_waits[k].exchange(0), t = interrupt_wait_ticks[k].exchange(0);
@@ -1098,7 +1099,7 @@ bool core::run(char *why, size_t why_size) {
         u64 from;
         static u64 now() {
             u64 t;
-            asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+            t = emu_rdtsc();
             return t;
         }
         ~run_timer() { total.fetch_add(now() - from, std::memory_order_relaxed); }
@@ -2477,7 +2478,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     render_command &c = commands.next_place(); // pushed at the end where it is recorded; captured into again where not
     bool recorded = false;
     u64 t0;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(t0));
+    t0 = emu_rdtsc();
     // The draw that stops the machine: its shaders' words, the boolean constants and the texture
     // fetch constants its shaders read, to read what it asked for.
     const auto stopping = [&] {
@@ -2528,7 +2529,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         return stopping();
     {
         u64 t1;
-        asm volatile("mrs %0, cntvct_el0" : "=r"(t1));
+        t1 = emu_rdtsc();
         capture_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
         u64 bytes = 0;
         for (const auto &m : c.memory) bytes += m.bytes.size();

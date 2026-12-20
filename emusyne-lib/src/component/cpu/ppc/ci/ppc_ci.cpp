@@ -23,6 +23,9 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <cstring>
 #include <new>
 #include <string_view>
@@ -1498,7 +1501,11 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
 }
 
 run_state *new_context() {
+#if defined(_WIN32)
+    void *page = _aligned_malloc(5 * 4096, 4096); // Windows' C runtime has no aligned_alloc
+#else
     void *page = std::aligned_alloc(4096, 5 * 4096);
+#endif
     std::memset(page, 0, 5 * 4096);
     return new (page) run_state{};
 }

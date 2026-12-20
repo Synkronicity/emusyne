@@ -2651,15 +2651,27 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
         FILE *f = nullptr;
         ~dump_buffer() {
             if (!f) return;
+#if defined(_WIN32)
+            // No open_memstream in Windows' C runtime: a temporary file, read back whole.
+            std::fflush(f);
+            const long bytes = std::ftell(f);
+            std::rewind(f);
+            buf = static_cast<char *>(std::malloc(bytes > 0 ? static_cast<size_t>(bytes) : 1));
+            len = bytes > 0 && buf ? std::fread(buf, 1, static_cast<size_t>(bytes), f) : 0;
+#endif
             std::fclose(f);
             static std::mutex m;
             const std::lock_guard held(m);
-            std::fwrite(buf, 1, len, stderr);
+            if (buf) std::fwrite(buf, 1, len, stderr);
             std::fflush(stderr);
             std::free(buf);
         }
     } dump;
+#if defined(_WIN32)
+    if (dumping) dump.f = std::tmpfile();
+#else
     if (dumping) dump.f = open_memstream(&dump.buf, &dump.len);
+#endif
     FILE *const dump_out = dump.f ? dump.f : stderr;
     if (id < keep.first || id >= keep.second) return nullptr;
 
