@@ -1152,6 +1152,22 @@ struct tier {
                 a.mov(true, def(ra), RDX);
                 break;
             }
+            case op_id::srad: { // (a count past 63: all sign, and a one bit lost where negative)
+                const u8 x = use(rs), c = use(rb), ca = def(CA, true);
+                a.mov(true, RAX, x);
+                a.mov(true, RCX, RAX), a.shi(SAR, true, RCX, 63);
+                a.sarx(true, RDX, RAX, c);
+                a.testi(false, c, 64), a.cmov(CC_NE, true, RDX, RCX);
+                a.shlx(true, RCX, RDX, c);
+                a.alu(CMP, true, RCX, RAX);
+                a.setcc(CC_NE, RCX), a.movzx8(RCX, RCX);
+                a.bt(false, c, 6), a.alui(ADC, false, RCX, 0);
+                a.neg(false, RCX), a.shi(SHR, false, RCX, 31); // any: 1
+                a.shi(SHR, true, RAX, 63), a.alu(AND, false, RCX, RAX);
+                a.mov(false, ca, RCX);
+                a.mov(true, def(ra), RDX);
+                break;
+            }
             case op_id::srawi: {
                 const u32 c = rb;
                 const u8 x = use(rs);
@@ -1650,7 +1666,8 @@ struct tier {
             }
             case op_id::rlwinm: case op_id::rlwnm: case op_id::rlwimi: case op_id::rldicl: case op_id::rldicr: case op_id::rldic:
             case op_id::rldimi: case op_id::rldcl: case op_id::rldcr: return rotate(op, id, rc);
-            case op_id::slw: case op_id::srw: case op_id::sld: case op_id::srd: case op_id::sraw: case op_id::srawi: case op_id::sradi:
+            case op_id::slw: case op_id::srw: case op_id::sld: case op_id::srd: case op_id::sraw: case op_id::srawi: case op_id::srad:
+            case op_id::sradi:
                 return shift(op, id, rc);
 
             case op_id::crand: case op_id::crandc: case op_id::cror: case op_id::crorc: case op_id::crxor: case op_id::crnand:
@@ -2479,10 +2496,12 @@ struct tier {
                 return result::done;
             }
             // Elements 0-3 (or the low half's), signed, to twice the width.
+            // (VMX128's two: the bytes, or with vA 0x60 the halfwords.)
             case op_id::vupkhsh: case op_id::vupklsh: case op_id::vupkhsb: case op_id::vupklsb: {
-                if (v128) break;
+                if (v128 && va != 0 && va != 0x60) break;
                 uses_vec = true;
-                const bool low = bid == op_id::vupklsh || bid == op_id::vupklsb, bytes = bid == op_id::vupkhsb || bid == op_id::vupklsb;
+                const bool low = bid == op_id::vupklsh || bid == op_id::vupklsb;
+                const bool bytes = (bid == op_id::vupkhsb || bid == op_id::vupklsb) && !(v128 && va);
                 const u8 x = vuse(vb);
                 const u8 d = vdef(vd);
                 if (bytes) a.v38(0x00, 0, x, control([&](u32 p) { return p < 8 ? ((p ^ 1) + (low ? 8 : 0)) ^ 3 : 0x80; }));
@@ -2563,6 +2582,24 @@ struct tier {
                 if (bid == op_id::vcmpeqfp) a.v3i(0, 0xc2, vdef(vd), x, y, 0);
                 else a.v3i(0, 0xc2, vdef(vd), y, x, bid == op_id::vcmpgefp ? 0x12 : 0x11);
                 if (records) record_cr6(s.vhost[vd]);
+                return result::done;
+            }
+            // Bit 0 where a > b, bit 1 where a < -b, both for a NaN; recorded, EQ's place where all are within.
+            case op_id::vcmpbfp: {
+                uses_vec = true;
+                vector_mode();
+                const u8 x = vuse(va), y = vuse(vb);
+                a.v3(0, 0x57, 1, y, a.k32(0x80000000u));
+                a.v3i(0, 0xc2, 0, x, y, 6), a.v3i(0, 0xc2, 1, x, u8{1}, 9); // not <=, not >=
+                a.vshift_imm(0x72, 6, 0, 0, 31), a.vshift_imm(0x72, 6, 1, 1, 31), a.vshift_imm(0x72, 2, 1, 1, 1);
+                const u8 d = vdef(vd);
+                a.v3(1, 0xeb, d, 0, u8{1});
+                if (records) {
+                    a.vex(1, 2, 0x17, false, false, d, 0, d);
+                    a.setcc(CC_E, RAX), a.movzx8(RAX, RAX), a.alu(ADD, false, RAX, RAX);
+                    a.store8(crf_at(6), RAX);
+                    s.cr[6] = {};
+                }
                 return result::done;
             }
             case op_id::vrfin: case op_id::vrfiz: case op_id::vrfip: case op_id::vrfim: {

@@ -772,7 +772,7 @@ struct fuzzer {
     std::vector<const PPC::op_entry *> pool;
     bool nans{}; // the programs with a NaN in them reported too (its bits may differ rightly)
     std::string only; // names wanted, by prefix (comma separated)
-    u64 programs{}, instructions{}, differ{}, by_nan{}, faults{}, declined{}, steps{};
+    u64 programs{}, instructions{}, differ{}, by_nan{}, faults{}, declined{}, given_up{};
 
     static bool memory_op(std::string_view n) { return n[0] == 'l' || n.starts_with("st") || n == "dcbz"; }
     void make_pool() {
@@ -833,6 +833,7 @@ struct fuzzer {
                     if (r.chance(60)) field(11, r.below(span));
                 } else if (r.chance(70) && !name.starts_with("cr")) field(16, r.below(span)), field(11, r.below(span));
             }
+            if (name.starts_with("vupk") && name.ends_with("sb128")) op = (op & ~0x001f0420u) | (r.chance(50) ? 0x420u : 0u); // (vA 0 or 0x60)
             op = (op & ~e->mask) | e->match;
             const PPC::op_entry *d = PPC::decode(op);
             if (!d || d != e) continue;
@@ -1064,7 +1065,7 @@ struct fuzzer {
                 for (u32 k : {rd, wide})
                     for (u32 w : ref.regs.vr[k].w) nan = nan || is_nan(w);
         }
-        if (ref.stopped || ref_steps >= 20000) return {};
+        if (ref.stopped || ref_steps >= 20000) return ++given_up, std::string();
         write_mode(true);
         auto nb = compile(p);
         write_mode(false);
@@ -1190,9 +1191,10 @@ struct fuzzer {
                 }
             std::fflush(stdout);
         }
-        std::printf("fuzz: %llu programs from seed %llu: %llu differ (%llu more where arithmetic made a NaN), %llu faulted (%llu asked to leave), %llu declined, %llu native instructions\n",
+        std::printf("fuzz: %llu programs from seed %llu: %llu differ (%llu more where arithmetic made a NaN), %llu faulted (%llu asked to leave), %llu declined, %llu the interpreter stopped at, %llu native instructions\n",
                     static_cast<unsigned long long>(programs), static_cast<unsigned long long>(seed), static_cast<unsigned long long>(differ),
                     static_cast<unsigned long long>(by_nan), static_cast<unsigned long long>(faults), static_cast<unsigned long long>(asked), static_cast<unsigned long long>(declined),
+                    static_cast<unsigned long long>(given_up),
                     static_cast<unsigned long long>(instructions));
         return differ ? 1 : 0;
     }
