@@ -71,6 +71,15 @@ constexpr u32 PROLOGUE_BUDGET_BYTES = 4, PROLOGUE_GUARD_BYTES = 4;
 #endif
 } // namespace
 
+#if defined(__x86_64__)
+bool host_has_fma() {
+    static const bool fma = __builtin_cpu_supports("fma");
+    return fma;
+}
+#else
+constexpr bool host_has_fma() { return true; }
+#endif
+
 u32 mir_prologue_budget_bytes() { return PROLOGUE_BUDGET_BYTES; }
 u32 mir_prologue_guard_bytes() { return PROLOGUE_GUARD_BYTES; }
 
@@ -1539,13 +1548,13 @@ front::result front::emit(u32 op, u32 index) {
         return result::done;
     }
     // FP and VMX, under the block's guard (only where the host can arm guard pages, as the direct
-    // tier). Not yet on x86-64 (the VMX emitter's are NEON words; FP's fused and rounding ops).
-    if (L.guards && !X86_HOST) {
+    // tier). VMX not yet on x86-64 (its emitter's are NEON words).
+    if (L.guards) {
         if (fp_vars) {
             const result r = emit_fp(op, name, index);
             if (r != result::end_before) return r;
         }
-        return emit_vmx(op, name, index);
+        return X86_HOST ? result::end_before : emit_vmx(op, name, index);
     }
     return result::end_before;
 }
@@ -1684,6 +1693,8 @@ front::result front::emit_fp(u32 op, std::string_view name, u32 index) {
         const row *r = nullptr;
         for (const row &x : rows)
             if (x.name == name) r = &x;
+        // The fused forms on x86-64 need FMA3 (Haswell, Piledriver on): without it, the interpreter's.
+        if (r && X86_HOST && (r->k == MADD || r->k == MSUB) && !host_has_fma()) return result::end_before;
         if (r) {
             uses_fp = true;
             const MIR_op_t a = R(fr[fa]), b = R(fr[fb]), c = R(fr[fc]);
@@ -1732,6 +1743,13 @@ front::result front::emit_fp(u32 op, std::string_view name, u32 index) {
         const bool word = name[4] == 'w', zero = name.back() == 'z';
         const MIR_reg_t v = zero ? fr[fb] : dop2(MIR_DRINTI, R(fr[fb]));
         const MIR_reg_t x = op2(MIR_D2I, R(v)); // fcvtzs: saturating, a NaN 0
+        if (X86_HOST) {
+            // cvttsd2si: 2^63 and above INT64_MIN, not saturated.
+            const MIR_label_t in_range = label();
+            br3(MIR_DBLT, in_range, R(v), KD(9223372036854775808.0));
+            I2(MIR_MOV, R(x), K(INT64_MAX));
+            bind(in_range);
+        }
         if (word) {
             const MIR_label_t low_ok = label(), high_ok = label();
             br3(MIR_BGE, low_ok, R(x), K(INT32_MIN));
@@ -2686,7 +2704,12 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     for (const auto &ts : t.segments)
         for (const io_spec &sp : ts.specs) spec_trace = spec_trace || sp.kind != io_spec::NONE;
     static std::atomic<u32> spec_dumps{0};
-    const bool dumping = dump_id == static_cast<i64>(id) ||
+    // XBOX360_JIT_MIR_DUMP_AT=address (hex): the compiles of the trace starting there (free running's numbers vary).
+    static const u64 dump_at = [] {
+        const char *v = std::getenv("XBOX360_JIT_MIR_DUMP_AT");
+        return v && *v ? std::strtoull(v, nullptr, 16) : ~0ull;
+    }();
+    const bool dumping = dump_id == static_cast<i64>(id) || (dump_at != ~0ull && (t.segments[0].ea & 0xffffffffull) == dump_at) ||
                          (dump_id == -2 && free_layout && spec_trace && spec_dumps.fetch_add(1, std::memory_order_relaxed) < 12);
     // A dump in one piece (compile threads print at once): into memory, out to stderr at the end.
     struct dump_buffer {
@@ -2837,7 +2860,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             c.lazy = !t.loops;
             if (!c.lazy)
                 for (u32 r = 0; r < 32; ++r) c.I2(MIR_MOV, c.R(c.g[r]), c.M(MIR_T_I64, L.gpr + 8 * r, c.cpu));
-            if (has_fp && L.guards && !X86_HOST) {
+            if (has_fp && L.guards) {
                 c.fp_vars = true;
                 for (u32 r = 0; r < 32; ++r) {
                     char fname[8];
@@ -2997,6 +3020,22 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 // mov rbx, [r14 + rs_budget]; mov qword [r14 + 4096 * (1 + page)], 0.
                 if (!free_layout) bytes.insert(bytes.end(), {0x49, 0x8B, 0x9E}), put32(static_cast<u32>(L.rs_budget));
                 if (prologue_guard) bytes.insert(bytes.end(), {0x49, 0xC7, 0x86}), put32(4096u * (1 + c.page)), put32(0);
+                // MIR's code at a 16-byte boundary, as MIR laid it out: its constants' SSE operands are aligned ones
+                // (the pool's blocks are). The padding's NOPs run where the prologue does, and a link's entry past
+                // the prologue lands in them.
+                static constexpr u8 nops[9][9]{{0x90},
+                                               {0x66, 0x90},
+                                               {0x0F, 0x1F, 0x00},
+                                               {0x0F, 0x1F, 0x40, 0x00},
+                                               {0x0F, 0x1F, 0x44, 0x00, 0x00},
+                                               {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00},
+                                               {0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00},
+                                               {0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+                                               {0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00}};
+                while (bytes.size() % 16) {
+                    const size_t n = std::min<size_t>(9, 16 - bytes.size() % 16);
+                    bytes.insert(bytes.end(), nops[n - 1], nops[n - 1] + n);
+                }
             } else {
                 if (!free_layout) put32(0xF9400000u | (static_cast<u32>(L.rs_budget / 8) << 10) | (22u << 5) | 15u);
                 if (prologue_guard) put32(0xF9000000u | ((4096u * (1 + c.page) / 8) << 10) | (22u << 5) | 31u);

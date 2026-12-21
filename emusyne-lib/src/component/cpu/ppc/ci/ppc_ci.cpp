@@ -1530,7 +1530,9 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
 #if defined(__aarch64__)
     else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), context.simd_low.data(), context.pc);
 #else
-    else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), nullptr, context.pc);
+    // x86-64: the XMM registers as FXSAVE keeps them (from byte 160).
+    else if ((address & 4095) == 8 && t.self)
+        t.self->back_edge_event(context.gpr.data(), reinterpret_cast<const u64 *>(context.fxsave.data() + 160), context.pc);
 #endif
     context.pc = reinterpret_cast<u64>(jit::unwind_stub());
     return true;
@@ -1796,13 +1798,22 @@ static void restore_vectors(core &c, const jit::site &at, const u64 *simd) {
         std::fprintf(stderr, "[ppc-jit] a native fault with %u vector registers dirty and no SIMD state saved\n", at.vcount);
         std::abort();
     }
+    // AArch64: the low halves (v0-v31), then the high ones; x86-64: FXSAVE's XMM area, each register's two halves
+    // together.
+#if defined(__x86_64__)
+    const auto low = [&](u32 h) { return &simd[2 * h]; };
+    const auto high = [&](u32 h) { return &simd[2 * h + 1]; };
+#else
+    const auto low = [&](u32 h) { return &simd[h]; };
+    const auto high = [&](u32 h) { return &simd[32 + h]; };
+#endif
     for (u32 i = 0; i < at.vcount; ++i) {
         const u32 k = at.vkey[i], h = at.vhost[i];
-        if (k >= 128) std::memcpy(&c.regs.fpr[k - 128], &simd[h], 8);
+        if (k >= 128) std::memcpy(&c.regs.fpr[k - 128], low(h), 8);
         else {
             u8 *const v = reinterpret_cast<u8 *>(&c.regs.vr[k]);
-            std::memcpy(v, &simd[h], 8);
-            std::memcpy(v + 8, &simd[32 + h], 8);
+            std::memcpy(v, low(h), 8);
+            std::memcpy(v + 8, high(h), 8);
         }
     }
 }
@@ -2749,6 +2760,19 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     }
     if (outside) ++stats.slow_outside;
     else ++stats.slow_refused;
+    // XBOX360_JIT_REFUSED_LOG=n (a debugging aid): the first n native accesses that left for the interpreter.
+    {
+        static const u64 log_n = std::getenv("XBOX360_JIT_REFUSED_LOG") ? std::strtoull(std::getenv("XBOX360_JIT_REFUSED_LOG"), nullptr, 10) : 0;
+        static std::atomic<u64> logged{0};
+        if (log_n && logged.fetch_add(1, std::memory_order_relaxed) < log_n) {
+            const jit::native_block::segment sg0 =
+                at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
+            const bool device = m.device && m.device(m.opaque, c, linear, write);
+            std::fprintf(stderr, "[ppc-jit] native access left: %s %08x at pc %08llx (block %08llx, instruction %u)%s%s\n", write ? "write" : "read",
+                         linear, static_cast<unsigned long long>(sg0.ea + 4ull * at->instruction), static_cast<unsigned long long>(nb->ea),
+                         at->instruction, outside ? " outside" : "", device ? " device" : "");
+        }
+    }
     // The exact layout's budget (x15) back to the run state, then the refund below.
     if (!nb->free_layout) active->budget = static_cast<i64>(gprs[HOST_BUDGET_REG]);
     else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(gprs[HOST_BUDGET_REG]); // free running's count
