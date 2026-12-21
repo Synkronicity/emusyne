@@ -314,6 +314,9 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
 // much as the direct tier (mode 1); "only", CI + MIR alone (mode 2). compile_trace chooses.
 std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
 int mir_tier_mode();
+// The MIR tier's prologue before its code (the budget's load, the guard's store): their sizes on this host.
+u32 mir_prologue_budget_bytes();
+u32 mir_prologue_guard_bytes();
 // A native block's code into the pool behind its 16-byte header, its P record filled (the MIR
 // tier's copy of MIR's code).
 bool place_code(native_block &b, const void *code, size_t bytes);

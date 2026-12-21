@@ -463,6 +463,18 @@ struct nearest_scope {
     ~nearest_scope() {
         if (saved & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(saved));
     }
+#elif defined(__x86_64__)
+    u32 saved{};
+    nearest_scope() {
+        asm volatile("stmxcsr %0" : "=m"(saved));
+        if (saved & (3u << 13)) {
+            const u32 nearest = saved & ~(3u << 13);
+            asm volatile("ldmxcsr %0" ::"m"(nearest));
+        }
+    }
+    ~nearest_scope() {
+        if (saved & (3u << 13)) asm volatile("ldmxcsr %0" ::"m"(saved));
+    }
 #endif
 };
 // Free running, what one device access costs in the thread's tally of cycles emulated (not its time
@@ -1437,11 +1449,15 @@ inline u64 host_tick_hz() {
 #endif
 }
 
-// The host's FPCR, read and written (AArch64; elsewhere no JIT runs).
+// The host's FP control (AArch64's FPCR, x86-64's MXCSR), read and written.
 inline u64 host_fpcr() {
 #if defined(__aarch64__)
     u64 v;
     asm volatile("mrs %0, fpcr" : "=r"(v));
+    return v;
+#elif defined(__x86_64__)
+    u32 v;
+    asm volatile("stmxcsr %0" : "=m"(v));
     return v;
 #else
     return 0;
@@ -1450,12 +1466,25 @@ inline u64 host_fpcr() {
 inline void set_host_fpcr(u64 v) {
 #if defined(__aarch64__)
     asm volatile("msr fpcr, %0" ::"r"(v));
+#elif defined(__x86_64__)
+    const u32 w = static_cast<u32>(v);
+    asm volatile("ldmxcsr %0" ::"m"(w));
 #else
     (void)v;
 #endif
 }
 // FPSCR[RN] (nearest, zero, +inf, -inf) as FPCR.RMode (bits 22-23: RN, RP, RM, RZ).
 constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
+// The host's FP control with FPSCR[RN]'s rounding: FPCR.RMode, or MXCSR.RC (bits 13-14: nearest,
+// down, up, toward zero).
+inline u64 with_guest_rounding(u64 control, u32 rn) {
+#if defined(__x86_64__)
+    static constexpr u64 RC_OF_RN[4] = {0, 3, 2, 1};
+    return (control & ~(3ull << 13)) | RC_OF_RN[rn] << 13;
+#else
+    return (control & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22;
+#endif
+}
 // VSCR[NJ] clear: native vector floating point always flushes denormals, as non-Java mode does.
 bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC) || !(c.regs.vscr & (1u << 16)); }
 
@@ -1475,8 +1504,16 @@ thread_local run_state *contexts[5]{};
 // it run) or, free running, a back edge's (8 bytes into the page: the loop at its start). A slot
 // armed for good: a guard exit (FP's or VMX's fast path not allowed); one a kick armed: an event.
 // The run state leaves at a `ret` (x30 is still the loop's), the exact layout's budget from x15.
+// Native code's pinned registers in a fault context's GPRs (ppc_mir.cpp's pins): AArch64 x20 the CPU,
+// x22 the run state, x15 the budget; x86-64 r12, r14 and rbx (encoding order, MIR's hard registers).
+#if defined(__x86_64__)
+constexpr unsigned HOST_CPU_REG = 12, HOST_RS_REG = 14, HOST_BUDGET_REG = 3;
+#else
+constexpr unsigned HOST_CPU_REG = 20, HOST_RS_REG = 22, HOST_BUDGET_REG = 15;
+#endif
+
 bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
-    auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
+    auto *rs = reinterpret_cast<run_state *>(context.gpr[HOST_RS_REG]);
     const u64 base = reinterpret_cast<u64>(rs);
     if (address < base + 4096 || address >= base + 5 * 4096) return false;
     const unsigned g = static_cast<unsigned>((address - base) / 4096 - 1);
@@ -1484,12 +1521,12 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     while (k < EXIT_CONTEXT && contexts[k] != rs) ++k;
     rs->exit = k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
     const engine_thread_state &t = engine::thread_state();
-    if (!t.free) rs->budget = static_cast<i64>(context.gpr[15]);
+    if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
     // Free running, a direct block's entry guard (the count's reset, movz x15, #0, just before it:
     // x15 is 0 or a link's live count) adds x15 to the count; a MIR block's leaves it alone (its
     // x15 is not a count). A back edge's (offset 8) does in back_edge_event.
     else if (jit::cycle_tally && (address & 4095) != 8 && *reinterpret_cast<const u32 *>(context.pc - 4) == 0xD280000Fu)
-        rs->count += static_cast<i64>(context.gpr[15]);
+        rs->count += static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
 #if defined(__aarch64__)
     else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), context.simd_low.data(), context.pc);
 #else
@@ -1571,15 +1608,15 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // VMX's arithmetic and the devices' code set nearest around themselves).
     const u32 rn = jit && !rn_off() ? c.regs.fpscr & 3 : 0;
     const u64 fpcr = rn ? host_fpcr() : 0;
-    if (rn) set_host_fpcr((fpcr & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22), ++stats.rn_entries;
+    if (rn) set_host_fpcr(with_guest_rounding(fpcr, rn)), ++stats.rn_entries;
     tls.in_chain = true;
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
     // chain is not entered (free running's native code would not see it).
     std::atomic_signal_fence(std::memory_order_seq_cst);
     if (!tls.kicked) {
         if (!PPC_CI_SETJMP(er->jump)) {
-#if defined(__aarch64__)
-            // Through the entry stub where there is one: sp and x30 kept for a guard's resumption.
+#if defined(__aarch64__) || defined(__x86_64__)
+            // Through the entry stub where there is one: sp and x30 (x86-64: rsp, rbp) kept for a guard's resumption.
             static const entry_fn through = reinterpret_cast<entry_fn>(jit::entry_stub());
             if (through) through(&c, cells, er, er->aperture, h);
             else
@@ -1806,10 +1843,10 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
         std::fprintf(stderr, "[ppc-jit] a back edge's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
         std::abort();
     }
-    core &c = *reinterpret_cast<core *>(gprs[20]);
+    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG]);
     restore_site(c, *at, gprs, simd);
     // The loop's count so far (a direct block's; the round it leaves at was not yet counted).
-    if (jit::cycle_tally && !nb->mir) reinterpret_cast<run_state *>(gprs[22])->count += static_cast<i64>(gprs[15]);
+    if (jit::cycle_tally && !nb->mir) reinterpret_cast<run_state *>(gprs[HOST_RS_REG])->count += static_cast<i64>(gprs[HOST_BUDGET_REG]);
     c.regs.pc = nb->ea;
     ++stats.back_edge_events;
 }
@@ -2696,7 +2733,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         lock.unlock();
         return false;
     }
-    core &c = *reinterpret_cast<core *>(gprs[20]);
+    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG]);
     // Rule 4's test (XBOX360_JIT_FAULT_SLOW_EVERY=n): every nth native fault takes the slow path
     // (the interpreter runs the instruction from its start), as a device's would: where an emitter
     // changed guest state before its access, the run leaves the CI's.
@@ -2713,8 +2750,8 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     if (outside) ++stats.slow_outside;
     else ++stats.slow_refused;
     // The exact layout's budget (x15) back to the run state, then the refund below.
-    if (!nb->free_layout) active->budget = static_cast<i64>(gprs[15]);
-    else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(gprs[15]); // free running's count
+    if (!nb->free_layout) active->budget = static_cast<i64>(gprs[HOST_BUDGET_REG]);
+    else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(gprs[HOST_BUDGET_REG]); // free running's count
     restore_site(c, *at, gprs, simd);
     const u32 instruction = at->instruction;
     // Its segment (a trace's: where it starts, its page, what it charged).

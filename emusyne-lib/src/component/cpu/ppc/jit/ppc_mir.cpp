@@ -55,6 +55,25 @@
 
 namespace PPC::jit {
 
+namespace {
+// The pinned registers (the CI's handler arguments under preserve-none, and the budget), by host:
+// AArch64 x20-x23 and x15; x86-64 r12-r15 (clang's preserve-none order) and rbx (callee-saved in
+// Win64, so a call into C keeps it as it keeps the others).
+#if defined(__x86_64__)
+constexpr bool X86_HOST = true;
+constexpr const char *PIN_CPU = "r12", *PIN_WIN = "r13", *PIN_RS = "r14", *PIN_AP = "r15", *PIN_BUD = "rbx";
+// The prologue's two instructions: mov rbx, [r14 + rs_budget] (7 bytes); mov qword [r14 + guard], 0 (11).
+constexpr u32 PROLOGUE_BUDGET_BYTES = 7, PROLOGUE_GUARD_BYTES = 11;
+#else
+constexpr bool X86_HOST = false;
+constexpr const char *PIN_CPU = "r20", *PIN_WIN = "r21", *PIN_RS = "r22", *PIN_AP = "r23", *PIN_BUD = "r15";
+constexpr u32 PROLOGUE_BUDGET_BYTES = 4, PROLOGUE_GUARD_BYTES = 4;
+#endif
+} // namespace
+
+u32 mir_prologue_budget_bytes() { return PROLOGUE_BUDGET_BYTES; }
+u32 mir_prologue_guard_bytes() { return PROLOGUE_GUARD_BYTES; }
+
 int mir_tier_mode() {
     static const int mode = [] {
         const char *v = std::getenv("XBOX360_JIT_MIR");
@@ -855,7 +874,14 @@ void front::back_edge() {
     went_round = true;
     // XBOX360_GUEST_PROFILE: the trace's address again at each round, as the direct tier's.
     if (L.profile) st(MIR_T_U32, L.profile_pc, cpu, KU(trace_start & 0xffffffffull));
-    if (free) {
+    if (free && X86_HOST) {
+        // x86-64: no MIR_FAULT_STORE yet; the same store, marked (its fault's handler resumes at the
+        // unwind stub, as the exceptional edge's never-taken path would).
+        const MIR_reg_t zero = op2(MIR_MOV, K(0));
+        const u32 id = site(0);
+        I2(MIR_MOV, marked(M(MIR_T_I64, 4096 * (1 + page) + 8, rs), id), R(zero));
+        keep_alive(id);
+    } else if (free) {
         const MIR_reg_t zero = op2(MIR_MOV, K(0));
         const u32 id = site(0);
         const MIR_label_t land = label();
@@ -1031,6 +1057,13 @@ u64 host_call_from_mir(core *c, u64 op, u64 cia, i64 *budget) {
 #if defined(__aarch64__)
     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
     if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr & ~(3ull << 22)));
+#elif defined(__x86_64__)
+    u32 mxcsr;
+    asm volatile("stmxcsr %0" : "=m"(mxcsr));
+    if (mxcsr & (3u << 13)) {
+        const u32 nearest = mxcsr & ~(3u << 13);
+        asm volatile("ldmxcsr %0" ::"m"(nearest));
+    }
 #endif
     u64 cycles = 0;
     native_host_call = true;
@@ -1039,6 +1072,8 @@ u64 host_call_from_mir(core *c, u64 op, u64 cia, i64 *budget) {
     if (ran) *budget -= static_cast<i64>(cycles);
 #if defined(__aarch64__)
     if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr));
+#elif defined(__x86_64__)
+    if (mxcsr & (3u << 13)) asm volatile("ldmxcsr %0" ::"m"(mxcsr));
 #endif
     return ran ? 1 : 0;
 }
@@ -1050,10 +1085,19 @@ u64 interpret_from_mir(core *c, u64 op, u64 exec) {
 #if defined(__aarch64__)
     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
     if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr & ~(3ull << 22)));
+#elif defined(__x86_64__)
+    u32 mxcsr;
+    asm volatile("stmxcsr %0" : "=m"(mxcsr));
+    if (mxcsr & (3u << 13)) {
+        const u32 nearest = mxcsr & ~(3u << 13);
+        asm volatile("ldmxcsr %0" ::"m"(nearest));
+    }
 #endif
     reinterpret_cast<void (*)(core &, u32)>(exec)(*c, static_cast<u32>(op));
 #if defined(__aarch64__)
     if (fpcr & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(fpcr));
+#elif defined(__x86_64__)
+    if (mxcsr & (3u << 13)) asm volatile("ldmxcsr %0" ::"m"(mxcsr));
 #endif
     return 0;
 }
@@ -1361,7 +1405,7 @@ front::result front::emit(u32 op, u32 index) {
         const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
         if (spr != 268 && spr != 269) return result::end_before;
         MIR_reg_t tb;
-        if (live_time_base && free && live_tb.anchor && L.tb_seen) {
+        if (live_time_base && free && live_tb.anchor && L.tb_seen && !X86_HOST) {
             // Free running, inline where the machine gave its sources: what bus::live_time_base
             // computes. now = the anchor's machine cycles + (cntvct - its counter) * the rate (0
             // before it); live = the shared TB + (now > the timeline ? now / 64 - timeline / 64 :
@@ -1495,8 +1539,8 @@ front::result front::emit(u32 op, u32 index) {
         return result::done;
     }
     // FP and VMX, under the block's guard (only where the host can arm guard pages, as the direct
-    // tier).
-    if (L.guards) {
+    // tier). Not yet on x86-64 (the VMX emitter's are NEON words; FP's fused and rounding ops).
+    if (L.guards && !X86_HOST) {
         if (fp_vars) {
             const result r = emit_fp(op, name, index);
             if (r != result::end_before) return r;
@@ -2601,8 +2645,8 @@ bool plain_body(const u32 *w, size_t n) {
 } // namespace
 
 std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
-#if !defined(__aarch64__)
-    return nullptr; // its pinned registers, fault stores and preserve-none functions are AArch64's
+#if !defined(__aarch64__) && !defined(__x86_64__)
+    return nullptr; // its pinned registers and preserve-none functions: AArch64's and x86-64's
 #endif
     if (!L.ready || L.census || t.segments.empty() || t.segments[0].words.empty() || !ret_stub()) return nullptr;
     static const bool all_guarded = std::getenv("XBOX360_JIT_ALL_GUARDED") != nullptr;
@@ -2668,7 +2712,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
         }
     } dump;
 #if defined(_WIN32)
-    if (dumping) dump.f = std::tmpfile();
+    // Straight to stderr (a temporary file is a system call the WHP VM cannot make; compile threads' dumps may mix).
+    (void)dumping;
 #else
     if (dumping) dump.f = open_memstream(&dump.buf, &dump.len);
 #endif
@@ -2723,7 +2768,9 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             c.ctx = ctx, c.f = f, c.fn = f->u.func;
             std::copy(std::begin(protos), std::end(protos), std::begin(c.protos));
             c.counts = counts;
-            c.fn->aarch64_preserve_none_p = TRUE;
+            c.fn->aarch64_preserve_none_p = TRUE; // (the x86-64 backend's preserve-none JRET too)
+            // Copied into the pool behind its prologue (x86-64: no rel32 call, no absolute address).
+            c.fn->x86_position_independent_p = TRUE;
             // x30 is the loop's through the chain (the direct tier's exits, the CI's cells and the
             // exit stub return by it): kept over each call into C.
             c.fn->aarch64_seam_keeps_lr_p = TRUE;
@@ -2750,17 +2797,17 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 return found == m.end() ? nullptr : found->second; // none: MIR's error, the trace declined
             };
             c.fn->machine_code_marker_data = &markers;
-            c.cpu = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "cpu", "r20");
-            c.win = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "win", "r21");
-            c.rs = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "rs", "r22");
+            c.cpu = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "cpu", PIN_CPU);
+            c.win = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "win", PIN_WIN);
+            c.rs = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "rs", PIN_RS);
             // x23 the aperture, pinned for the CI's handlers this code jumps into (never written here).
-            c.ap = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "ap", "r23");
+            c.ap = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "ap", PIN_AP);
             // x15 the budget (exact). Free running it is no MIR value's either: a host's kick that
             // finds native code already leaving through the exit context zeroes x15 there
             // (jit_guards::kick_budget returns 0; emusyne-host's kick_by_budget), the direct tier's
             // budget register. A value of MIR's in x15 was lost at random (the guest's bugchecks in
             // free running, 2026-12-08).
-            c.bud = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "bud", "r15");
+            c.bud = MIR_new_global_func_reg(ctx, c.fn, MIR_T_I64, "bud", PIN_BUD);
             for (u32 r = 0; r < 32; ++r) {
                 char gn[8];
                 std::snprintf(gn, sizeof gn, "g%u", r);
@@ -2790,7 +2837,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             c.lazy = !t.loops;
             if (!c.lazy)
                 for (u32 r = 0; r < 32; ++r) c.I2(MIR_MOV, c.R(c.g[r]), c.M(MIR_T_I64, L.gpr + 8 * r, c.cpu));
-            if (has_fp && L.guards) {
+            if (has_fp && L.guards && !X86_HOST) {
                 c.fp_vars = true;
                 for (u32 r = 0; r < 32; ++r) {
                     char fname[8];
@@ -2918,7 +2965,9 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             const u32 *code = static_cast<const u32 *>(c.fn->machine_code);
             const size_t len = c.fn->machine_code_len;
             sites = std::move(c.sites);
-            if (!code || !len || !plain_body(code, len / 4)) {
+            // x86-64: position-independent as MIR made it (x86_position_independent_p); AArch64: no
+            // pc-relative call or literal (plain_body).
+            if (!code || !len || (!X86_HOST && !plain_body(code, len / 4))) {
                 MIR_remove_module(ctx, module);
                 ++g_tallies.framed;
                 return nullptr;
@@ -2939,11 +2988,21 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             // The prologue before MIR's code, the direct tier's entry: exact, the budget's load
             // (ldr x15, [x22, #rs_budget]); then the guard where it has one (str xzr, [x22, #4096 *
             // (1 + G_EVENT)]). A link enters past the load, and past the guard where covered.
-            std::vector<u32> words;
-            if (!free_layout) words.push_back(0xF9400000u | (static_cast<u32>(L.rs_budget / 8) << 10) | (22u << 5) | 15u);
-            if (guarded || fp_used || vec_used) words.push_back(0xF9000000u | ((4096u * (1 + c.page) / 8) << 10) | (22u << 5) | 31u);
-            const u32 prologue = static_cast<u32>(words.size() * 4);
-            words.insert(words.end(), code, code + len / 4);
+            std::vector<u8> bytes;
+            const auto put32 = [&](u32 v) {
+                for (int k = 0; k < 4; ++k) bytes.push_back(static_cast<u8>(v >> (8 * k)));
+            };
+            const bool prologue_guard = guarded || fp_used || vec_used;
+            if (X86_HOST) {
+                // mov rbx, [r14 + rs_budget]; mov qword [r14 + 4096 * (1 + page)], 0.
+                if (!free_layout) bytes.insert(bytes.end(), {0x49, 0x8B, 0x9E}), put32(static_cast<u32>(L.rs_budget));
+                if (prologue_guard) bytes.insert(bytes.end(), {0x49, 0xC7, 0x86}), put32(4096u * (1 + c.page)), put32(0);
+            } else {
+                if (!free_layout) put32(0xF9400000u | (static_cast<u32>(L.rs_budget / 8) << 10) | (22u << 5) | 15u);
+                if (prologue_guard) put32(0xF9000000u | ((4096u * (1 + c.page) / 8) << 10) | (22u << 5) | 31u);
+            }
+            const u32 prologue = static_cast<u32>(bytes.size());
+            bytes.insert(bytes.end(), reinterpret_cast<const u8 *>(code), reinterpret_cast<const u8 *>(code) + len);
             // Each access (and back edge) occurrence: its recipe, the one of its id nearest before it.
             for (const access_seen &a : markers.accesses) {
                 if (a.id >= sites.size()) continue;
@@ -2974,17 +3033,19 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     const u32 r = ps.order[k];
                     // An FPR: in a NEON register (V0 is MIR's hard register 32), through the site's
                     // vector map; else (a frame slot, a constant) declined.
+                    // MIR's hard registers: AArch64 x0-x30 then V0-V31 from 32; x86-64 rax-r15 then XMM0-15 from 16.
+                    constexpr u32 FIRST_VECTOR = X86_HOST ? 16 : 32, VECTORS = X86_HOST ? 16 : 32, GPRS = X86_HOST ? 16 : 31;
                     if (r >= front::FKEY) {
-                        if (w.mode != MIR_OP_VAR || w.u.var < 32 || w.u.var >= 64 || s.vcount >= sizeof s.vkey) {
+                        if (w.mode != MIR_OP_VAR || w.u.var < FIRST_VECTOR || w.u.var >= FIRST_VECTOR + VECTORS || s.vcount >= sizeof s.vkey) {
                             MIR_remove_module(ctx, module);
                             ++g_tallies.recipe;
                             return nullptr;
                         }
                         s.vkey[s.vcount] = static_cast<u8>(r >= front::VKEY ? r - front::VKEY : r);
-                        s.vhost[s.vcount++] = static_cast<u8>(w.u.var - 32);
+                        s.vhost[s.vcount++] = static_cast<u8>(w.u.var - FIRST_VECTOR);
                         continue;
                     }
-                    if (w.mode == MIR_OP_VAR && w.u.var < 31) s.host[r] = static_cast<u8>(w.u.var);
+                    if (w.mode == MIR_OP_VAR && w.u.var < GPRS) s.host[r] = static_cast<u8>(w.u.var);
                     else if (w.mode == MIR_OP_INT || w.mode == MIR_OP_UINT) {
                         s.host[r] = site::CONSTANT;
                         s.constants.push_back({static_cast<u8>(r), w.u.u});
@@ -2997,8 +3058,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 b.sites.push_back(std::move(s));
             }
             if (dumping) {
-                std::fprintf(dump_out, "[ppc-mir] compile #%u code (%zu bytes, the prologue's first):", id, words.size() * 4);
-                for (size_t k = 0; k < words.size(); ++k) std::fprintf(dump_out, "%s%08x", k % 8 ? " " : "\n  ", words[k]);
+                std::fprintf(dump_out, "[ppc-mir] compile #%u code (%zu bytes, the prologue's first):", id, bytes.size());
+                for (size_t k = 0; k < bytes.size(); ++k) std::fprintf(dump_out, "%s%02x", k % 32 ? " " : "\n  ", bytes[k]);
                 std::fprintf(dump_out, "\n");
                 for (const site &s : b.sites) {
                     std::fprintf(dump_out, "  site at +%u: segment %u instruction %u, dirty %llx:", s.code_offset, s.segment,
@@ -3014,7 +3075,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     std::fprintf(dump_out, "\n");
                 }
             }
-            if (!place_code(b, words.data(), words.size() * 4)) {
+            if (!place_code(b, bytes.data(), bytes.size())) {
                 MIR_remove_module(ctx, module);
                 return nullptr;
             }

@@ -43,13 +43,20 @@
 #include <vector>
 
 #include "component/cpu/ppc/ppc.h"
-#if defined(__aarch64__)
+// --jit's hosts: AArch64 (POSIX), and x86-64 Windows (the MIR tier's port).
+#if defined(__aarch64__) || (defined(_WIN32) && defined(__x86_64__))
+#define PPC_TESTS_JIT 1
 #include <new>
-#include <pthread.h>
 #include <csetjmp>
 #include <csignal>
+#if defined(_WIN32)
+#include <windows.h>
+#include <immintrin.h>
+#else
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include "component/cpu/ppc/ci/ppc_ci.h"
 #include "component/cpu/ppc/jit/ppc_jit.h"
 #include "helpers/mir_code_allocator.h"
@@ -323,9 +330,50 @@ result run_test(const test_case &t) {
     return run_interpreted(t, cpu, memory);
 }
 
-#if defined(__aarch64__)
+#if defined(PPC_TESTS_JIT)
 namespace jit_mode {
 
+#if defined(_WIN32)
+// Windows: code memory read-write-execute throughout; the window and the aperture reserved, their pages committed
+// (zero) at their first touch, by host code or native code alike (on_fault).
+void write_mode(bool) {}
+void *code_map(size_t len, void *) { return VirtualAlloc(nullptr, len, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE); }
+int code_unmap(void *p, size_t, void *) { return VirtualFree(p, 0, MEM_RELEASE) ? 0 : -1; }
+int code_protect(void *, size_t, MIR_mem_protect_t, void *) { return 0; }
+MIR_code_alloc allocator{code_map, code_unmap, code_protect, nullptr, nullptr};
+
+constexpr u64 WINDOW_BYTES = 4ull << 30, APERTURE_BYTES = 8ull << 30;
+struct reserved_range { std::atomic<uintptr_t> base{}; std::atomic<u64> bytes{}; };
+reserved_range reserved[64];
+void catch_native_faults();
+void *map_zeroed(u64 bytes) {
+    catch_native_faults(); // the commit at a first touch, host code's included
+    void *p = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_READWRITE);
+    if (!p) return nullptr;
+    for (auto &r : reserved) {
+        uintptr_t none = 0;
+        if (r.base.compare_exchange_strong(none, reinterpret_cast<uintptr_t>(p))) {
+            r.bytes = bytes;
+            break;
+        }
+    }
+    return p;
+}
+void munmap(void *p, u64) {
+    for (auto &r : reserved)
+        if (r.base == reinterpret_cast<uintptr_t>(p)) r.base = 0;
+    VirtualFree(p, 0, MEM_RELEASE);
+}
+bool commit_on_touch(uintptr_t address) {
+    for (auto &r : reserved) {
+        const uintptr_t b = r.base.load();
+        if (b && address - b < r.bytes.load())
+            return VirtualAlloc(reinterpret_cast<void *>(address & ~uintptr_t{4095}), 4096, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    }
+    return false;
+}
+void *aligned_page_alloc(size_t bytes) { return _aligned_malloc(bytes, 4096); }
+#else
 // The JIT's code memory: MAP_JIT where macOS asks for it, writable around compiles (write_mode).
 void write_mode(bool on) {
 #if defined(__APPLE__)
@@ -356,6 +404,8 @@ void *map_zeroed(u64 bytes) {
     void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     return p == reinterpret_cast<void *>(-1) ? nullptr : p;
 }
+void *aligned_page_alloc(size_t bytes) { return std::aligned_alloc(4096, bytes); }
+#endif
 
 // What every native run shares: the aperture, the run state (its four guard pages after it), the
 // layout, and the record the test's dispatch slots hold (its code a ret: the native run ends).
@@ -375,7 +425,7 @@ env &shared() {
         env v;
         jsm::mir_code::select_allocator(&allocator);
         v.aperture = static_cast<u8 *>(map_zeroed(APERTURE_BYTES));
-        void *page = std::aligned_alloc(4096, 5 * 4096);
+        void *page = aligned_page_alloc(5 * 4096);
         std::memset(page, 0, 5 * 4096);
         v.rs = new (page) PPC::ci::run_state{};
         PPC::core probe;
@@ -415,6 +465,32 @@ constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
 
 // A fault inside native code (a wild access, a dispatch to an address the test has no slot for) is
 // that test's failure, not the run's end: back to the call, the host pc noted.
+#if defined(_WIN32)
+// A fault inside native code: its pc noted, then back to the call through a landing that longjmps (no unwinding
+// through native code, which has no unwind data). A touch of a reserved page commits it and goes on.
+void *native_jump[5];
+volatile LONG in_native = 0;
+volatile u64 fault_pc = 0;
+[[noreturn]] void native_landing() { __builtin_longjmp(native_jump, 1); }
+LONG CALLBACK on_native_fault(EXCEPTION_POINTERS *e) {
+    const DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2 &&
+        commit_on_touch(static_cast<uintptr_t>(e->ExceptionRecord->ExceptionInformation[1])))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    if (!in_native || (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+                       code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_INT_DIVIDE_BY_ZERO))
+        return EXCEPTION_CONTINUE_SEARCH;
+    fault_pc = e->ContextRecord->Rip;
+    in_native = 0;
+    e->ContextRecord->Rip = reinterpret_cast<DWORD64>(&native_landing);
+    e->ContextRecord->Rsp = (e->ContextRecord->Rsp & ~DWORD64{15}) - 8;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void catch_native_faults() {
+    static const bool done = AddVectoredExceptionHandler(1, &on_native_fault) != nullptr;
+    (void)done;
+}
+#else
 sigjmp_buf native_jump;
 volatile sig_atomic_t in_native = 0;
 volatile u64 fault_pc = 0;
@@ -445,6 +521,27 @@ void catch_native_faults() {
     }();
     (void)done;
 }
+#endif
+
+// The guest's rounding (FPSCR[RN]) as the host's for the native run, and the host's back after it.
+struct host_rounding {
+#if defined(_WIN32)
+    unsigned saved = _mm_getcsr();
+    explicit host_rounding(u32 rn) {
+        // MXCSR RC: 0 nearest, 1 down, 2 up, 3 toward zero; RN 0 nearest, 1 zero, 2 +inf, 3 -inf.
+        static constexpr unsigned RC_OF_RN[4] = {0, 3, 2, 1};
+        if (rn) _mm_setcsr((saved & ~(3u << 13)) | RC_OF_RN[rn] << 13);
+    }
+    void restore() const { _mm_setcsr(saved); }
+#else
+    u64 saved;
+    explicit host_rounding(u32 rn) {
+        asm volatile("mrs %0, fpcr" : "=r"(saved));
+        if (rn) asm volatile("msr fpcr, %0" ::"r"((saved & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22));
+    }
+    void restore() const { asm volatile("msr fpcr, %0" ::"r"(saved)); }
+#endif
+};
 
 // A test run natively where the JIT compiles it. Its core and window are left for the comparison.
 result run_native(const test_case &t, PPC::core &cpu, u8 *window, tally &n) {
@@ -487,12 +584,14 @@ result run_native(const test_case &t, PPC::core &cpu, u8 *window, tally &n) {
             constexpr i64 BUDGET = static_cast<i64>(STEP_LIMIT);
             e.rs->budget = BUDGET;
             e.rs->exit = PPC::ci::exit_kind::none;
-            u64 fpcr;
-            asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-            if (const u32 rn = cpu.regs.fpscr & 3) asm volatile("msr fpcr, %0" ::"r"((fpcr & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22));
+            const host_rounding rounding(cpu.regs.fpscr & 3);
             catch_native_faults();
+#if defined(_WIN32)
+            if (__builtin_setjmp(native_jump)) {
+#else
             if (sigsetjmp(native_jump, 1)) {
-                asm volatile("msr fpcr, %0" ::"r"(fpcr));
+#endif
+                rounding.restore();
                 char text[160];
                 std::snprintf(text, sizeof text, "native code faulted at host pc %#llx (block at %08x, +%#llx)",
                               static_cast<unsigned long long>(fault_pc), pc,
@@ -504,7 +603,7 @@ result run_native(const test_case &t, PPC::core &cpu, u8 *window, tally &n) {
             typedef void (*entry_fn)(PPC::core *, const PPC::ci::cell *, PPC::ci::run_state *, u8 *, PPC::ci::handler) PPC_CI_CC;
             reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(&cpu, nullptr, e.rs, e.aperture, reinterpret_cast<PPC::ci::handler>(nb->code));
             in_native = 0;
-            asm volatile("msr fpcr, %0" ::"r"(fpcr));
+            rounding.restore();
             const u64 ran = static_cast<u64>(BUDGET - e.rs->budget);
             native += ran, steps += ran, ++n.blocks;
             blocks.push_back(std::move(nb));
@@ -561,6 +660,23 @@ std::string compare(const PPC::core &ref, const test_memory &ref_memory, const P
             }
         }
     // The window's other resident pages: written only by native code, so zero if it matches.
+#if defined(_WIN32)
+    for (u64 at = 0; at < WINDOW_BYTES;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(window + at, &info, sizeof info)) break;
+        const u64 from = static_cast<u64>(static_cast<u8 *>(info.BaseAddress) - window), to = from + info.RegionSize;
+        if (info.State == MEM_COMMIT)
+            for (u64 a = from; a < to && a < WINDOW_BYTES; a += 4096) {
+                if (ref_memory.pages.count(static_cast<u32>(a >> 12))) continue;
+                for (u32 i = 0; i < 4096; ++i)
+                    if (window[a + i] && bytes_wrong++ < 16) {
+                        std::snprintf(line, sizeof line, "    mem %08llx interpreter 00 native %02x\n", static_cast<unsigned long long>(a + i), window[a + i]);
+                        out += line;
+                    }
+            }
+        at = to;
+    }
+#else
     const u64 host_page = static_cast<u64>(getpagesize());
 #if defined(__APPLE__)
     std::vector<char> resident(WINDOW_BYTES / host_page);
@@ -581,6 +697,7 @@ std::string compare(const PPC::core &ref, const test_memory &ref_memory, const P
                     }
             }
         }
+#endif
     if (bytes_wrong > 16) {
         std::snprintf(line, sizeof line, "    ... %u bytes differ\n", bytes_wrong);
         out += line;
@@ -613,7 +730,7 @@ result run_jit_test(const test_case &t, tally &n) {
 }
 
 } // namespace jit_mode
-#endif
+#endif // PPC_TESTS_JIT
 
 } // namespace
 
@@ -627,9 +744,9 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--jit")) jit = true;
         else dir = argv[i];
     }
-#if !defined(__aarch64__)
+#if !defined(PPC_TESTS_JIT)
     if (jit) {
-        std::printf("ppc-xenia-tests: --jit needs an AArch64 host: skipped\n");
+        std::printf("ppc-xenia-tests: --jit needs an AArch64 host or x86-64 Windows: skipped\n");
         return 77;
     }
 #else
@@ -660,7 +777,7 @@ int main(int argc, char **argv) {
         for (const test_case &t : load_file(dir + "/" + file, stem)) {
             const std::string full = stem + ":" + t.name;
             if (!only.empty() && full.find(only) == std::string::npos) continue;
-#if defined(__aarch64__)
+#if defined(PPC_TESTS_JIT)
             const result r = jit ? jit_mode::run_jit_test(t, tally) : run_test(t);
 #else
             const result r = run_test(t);
@@ -692,7 +809,7 @@ int main(int argc, char **argv) {
         std::printf("\n");
     }
     for (const auto &[reason, n] : skipped_by_reason) std::printf("  skipped: %u, %s\n", n, reason.c_str());
-#if defined(__aarch64__)
+#if defined(PPC_TESTS_JIT)
     if (jit) {
         std::printf("  jit: %llu tests compared with the interpreter, %llu differ; %llu ran native code (%llu blocks, %llu instructions), "
                     "%llu instructions interpreted\n",
