@@ -1,6 +1,7 @@
 // Xenia's PowerPC instruction tests, run on emusyne's PPC core.
 //
 // usage: ppc-xenia-tests [DIR] [--only TEXT] [--verbose] [--jit]
+//        ppc-xenia-tests --fuzz COUNT [--seed N] [--only NAMES] (x86-64 Windows: random programs through its JIT tier)
 //
 // DIR (default ~/dev/ppc_xenia) holds the .ppctest files tools/ppc_xenia_tests.py makes from
 // xenia's src/xenia/cpu/ppc/testing. Each test runs as Xenia's runner runs it: fresh zeroed
@@ -30,6 +31,7 @@
 #include <array>
 #include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +42,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "component/cpu/ppc/ppc.h"
@@ -471,10 +474,15 @@ constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
 void *native_jump[5];
 volatile LONG in_native = 0;
 volatile u64 fault_pc = 0;
+enum class fuzz_step { none, go_on, leave };
+fuzz_step fuzz_fault(EXCEPTION_POINTERS *e, u64 address);
 [[noreturn]] void native_landing() { __builtin_longjmp(native_jump, 1); }
 LONG CALLBACK on_native_fault(EXCEPTION_POINTERS *e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2 &&
+    const fuzz_step step =
+        in_native && code == EXCEPTION_ACCESS_VIOLATION ? fuzz_fault(e, e->ExceptionRecord->ExceptionInformation[1]) : fuzz_step::none;
+    if (step == fuzz_step::go_on) return EXCEPTION_CONTINUE_EXECUTION;
+    if (step == fuzz_step::none && code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2 &&
         commit_on_touch(static_cast<uintptr_t>(e->ExceptionRecord->ExceptionInformation[1])))
         return EXCEPTION_CONTINUE_EXECUTION;
     if (!in_native || (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
@@ -729,6 +737,469 @@ result run_jit_test(const test_case &t, tally &n) {
     return {outcome::fail, detail};
 }
 
+#if defined(_WIN32)
+// ---- --fuzz ----
+// Random programs through the x86-64 tier (compile_trace_x64), against the interpreter: a trace of one to five segments
+// (branches followed taken and not, calls and their returns, side exits, a loop back to its start), in either mode and
+// layout, its registers and memory random. Where a page of its data is trapped, the native run faults at its first access
+// there: the state the fault's site gives goes on in the interpreter (as engine's native faults do). A program that
+// differs is made smaller, its instructions one by one taken out while it still differs, and printed.
+struct fuzzer {
+    struct rng {
+        u64 s;
+        u64 next() {
+            u64 z = (s += 0x9e3779b97f4a7c15ull);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+            return z ^ (z >> 31);
+        }
+        u32 below(u32 n) { return static_cast<u32>(next() % n); }
+        bool chance(u32 percent) { return below(100) < percent; }
+    };
+    struct program {
+        PPC::jit::trace t;
+        std::vector<u32> ends;
+        bool sf{}, free{};
+        u64 state{}; // the registers' and memory's seed
+        int trap{-1}; // the pointer whose page faults
+        int rounds{-1}; // free running: the loop's rounds before the thread is asked to leave it
+        i64 budget{1'000'000};
+        u64 lr{};
+    };
+    static constexpr u32 NOP = 0x60000000u, POINTERS = 28, INDICES = 26, EXITS = START_ADDRESS + 0x7000;
+    static constexpr u32 DATA[4] = {0x00110000u, 0x00230000u, 0x90350000u, 0xa0470000u};
+
+    std::vector<const PPC::op_entry *> pool;
+    bool nans{}; // the programs with a NaN in them reported too (its bits may differ rightly)
+    std::string only; // names wanted, by prefix (comma separated)
+    u64 programs{}, instructions{}, differ{}, by_nan{}, faults{}, declined{}, steps{};
+
+    static bool memory_op(std::string_view n) { return n[0] == 'l' || n.starts_with("st") || n == "dcbz"; }
+    void make_pool() {
+        std::map<std::string, const PPC::op_entry *> found;
+        rng r{1};
+        for (u32 primary = 0; primary < 64; ++primary)
+            for (u32 low = 0; low < 2048; ++low)
+                for (u32 k = 0; k < 6; ++k)
+                    if (const PPC::op_entry *e = PPC::decode(primary << 26 | (static_cast<u32>(r.next()) & 0x03fff800u) | low); e && e->name) found[e->name] = e;
+        static constexpr const char *without[] = {"b",    "bc",   "bclr",  "bcctr", "sc",      "rfid",   "hrfid",  "rfi",  "tw",       "twi", "td", "tdi",
+                                                  "mfmsr", "mtmsr", "mtmsrd", "mftb",  "hostcall", "isync",  "mtspr",  "mfspr"};
+        for (const auto &[name, e] : found) {
+            if (std::any_of(std::begin(without), std::end(without), [&](const char *w) { return name == w; })) continue;
+            if (!only.empty()) {
+                bool wanted = false;
+                std::istringstream names(only);
+                for (std::string one; std::getline(names, one, ',');) wanted = wanted || name.starts_with(one);
+                if (!wanted) continue;
+            }
+            pool.push_back(e);
+        }
+        std::printf("fuzz: %zu instructions in the pool\n", pool.size());
+    }
+    static std::unique_ptr<PPC::jit::native_block> compile(const program &p) {
+        u32 ended = 0;
+        return PPC::jit::compile_trace_x64(shared().L, p.t, p.sf, &ended, p.free);
+    }
+    bool wide_reservations{};
+    u32 instruction(rng &r, bool sf) {
+        for (;;) {
+            if (r.chance(4)) { // mfspr or mtxer
+                const u32 spr = r.below(3) ? 8 + r.below(2) : 1, rd = r.below(24);
+                if (spr == 1 && r.chance(50)) return 31u << 26 | rd << 21 | (spr & 31) << 16 | 467 << 1;
+                return 31u << 26 | rd << 21 | (spr & 31) << 16 | 339 << 1;
+            }
+            const PPC::op_entry *e = pool[r.below(static_cast<u32>(pool.size()))];
+            const std::string_view name = e->name;
+            // (A reservation of one width taken up by a store of the other is nothing a program may do.)
+            if (name == (wide_reservations ? "lwarx" : "ldarx") || name.starts_with(wide_reservations ? "stwcx" : "stdcx")) continue;
+            u32 op = static_cast<u32>(r.next());
+            const auto field = [&](u32 shift, u32 v) { op = (op & ~(31u << shift)) | v << shift; };
+            // Registers from a few, so that they meet.
+            const u32 span = r.chance(50) ? 6 : 24;
+            if (memory_op(name)) {
+                field(21, name[0] == 'l' && name[1] != 'v' && !name.starts_with("lf") ? r.below(span) : r.below(24));
+                const bool update = name.back() == 'u' || name.ends_with("ux");
+                field(16, r.chance(5) && !update ? 0 : POINTERS + r.below(4));
+                if (((op & 0x001f0000u) == 0)) continue;
+                const bool indexed = (e->mask & 0x7feu) == 0x7feu || (e->match >> 26) == 31 || (e->match >> 26) == 4;
+                if (indexed) field(11, INDICES + r.below(2));
+                else op = (op & ~0xffffu) | (static_cast<u32>(static_cast<i32>(r.below(512)) - 256) & 0xffff);
+            } else if (name[0] == 'v') {
+                if (r.chance(70)) field(21, r.below(6)), field(16, r.below(6)), field(11, r.below(6)), field(6, r.below(6));
+            } else {
+                const bool any = name.starts_with("cmp") || name.starts_with("fcmp") || name.starts_with("cr") || name.starts_with("mcrf");
+                if (!any) {
+                    field(21, r.below(span)), field(16, r.below(name[0] == 'f' ? 24 : span));
+                    if (r.chance(60)) field(11, r.below(span));
+                } else if (r.chance(70) && !name.starts_with("cr")) field(16, r.below(span)), field(11, r.below(span));
+            }
+            op = (op & ~e->mask) | e->match;
+            const PPC::op_entry *d = PPC::decode(op);
+            if (!d || d != e) continue;
+            // One the tier has, by itself.
+            program one;
+            one.sf = sf;
+            one.t.segments.push_back({START_ADDRESS, 0x100000u, {op}, {false}, {}});
+            if (!compile(one)) continue;
+            return op;
+        }
+    }
+    static u32 bc(u32 bo, u32 bi, u32 from, u32 to) { return 16u << 26 | bo << 21 | bi << 16 | ((to - from) & 0xfffcu); }
+    program make(u64 seed) {
+        rng r{seed};
+        program p;
+        p.sf = r.chance(30), p.free = r.chance(60);
+        wide_reservations = r.chance(50);
+        p.state = r.next();
+        p.trap = r.chance(35) ? static_cast<int>(r.below(4)) : -1;
+        p.rounds = p.free && r.chance(50) ? static_cast<int>(r.below(4)) : -1;
+        if (!p.free && r.chance(50)) p.budget = 1 + r.below(120);
+        p.lr = EXITS + 0x800;
+        p.ends.push_back(EXITS + 0x800);
+        const u32 segments = 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
+        u32 ea = START_ADDRESS, exits = 0, placed = 1, return_to = 0;
+        bool called = false;
+        const auto exit_at = [&] { return p.ends.emplace_back(EXITS + 16 * exits++); };
+        const auto place = [&] { return START_ADDRESS + (r.chance(20) ? 0x2000u : 0u) + 0x400u * placed++; };
+        for (u32 k = 0; k < segments; ++k) {
+            PPC::jit::trace_segment seg;
+            seg.ea = ea, seg.physical = ea - START_ADDRESS + 0x100000u;
+            for (u32 count = 1 + r.below(longest); count; --count) seg.words.push_back(instruction(r, p.sf));
+            const u32 at = ea + 4 * static_cast<u32>(seg.words.size());
+            const auto condition = [&](bool plain) { // BO
+                static constexpr u32 forms[] = {12, 4, 12, 4, 16, 18, 8, 0, 10, 2};
+                return forms[r.below(plain ? 4 : 10)];
+            };
+            const u32 bi = r.chance(70) ? r.below(4) : r.below(32);
+            if (k + 1 < segments) {
+                const u32 kind = return_to ? 6 : r.below(6);
+                if (kind == 6) { // the called segment's return
+                    seg.words.push_back(0x4e800020u);
+                    ea = return_to, return_to = 0;
+                } else if (kind == 5 && k + 2 < segments) {
+                    ea = place();
+                    seg.words.push_back(18u << 26 | ((ea - at) & 0x03fffffcu) | 1);
+                    return_to = at + 4, called = true;
+                } else if (kind == 0) {
+                    ea = place();
+                    seg.words.push_back(18u << 26 | ((ea - at) & 0x03fffffcu));
+                } else if (kind <= 2) {
+                    ea = place();
+                    p.ends.push_back(at + 4);
+                    seg.words.push_back(bc(condition(false), bi, at, ea));
+                } else {
+                    seg.words.push_back(bc(condition(false), bi, at, exit_at()));
+                    ea = at + 4;
+                }
+            } else if (r.chance(55)) {
+                static constexpr u32 loops[] = {16, 16, 8, 0};
+                seg.words.push_back(bc(loops[r.below(4)], bi, at, START_ADDRESS));
+                p.t.loops = true;
+                p.ends.push_back(at + 4);
+            } else {
+                switch (r.below(4)) {
+                    case 0: p.ends.push_back(at); break;
+                    case 1: seg.words.push_back(18u << 26 | ((exit_at() - at) & 0x03fffffcu)); break;
+                    case 2:
+                        seg.words.push_back(bc(condition(false), bi, at, exit_at()));
+                        p.ends.push_back(at + 4);
+                        break;
+                    default:
+                        if (called) p.ends.push_back(at);
+                        else seg.words.push_back(0x4e800020u);
+                }
+            }
+            seg.io.assign(seg.words.size(), false);
+            p.t.segments.push_back(std::move(seg));
+        }
+        return p;
+    }
+
+    static u64 integer(rng &r) {
+        static constexpr u64 edges[] = {0,          1,          2,           ~0ull,       0x80000000ull, 0x7fffffffull, 0xffffffffull, 0xffffffff80000000ull,
+                                        1ull << 63, 31,         32,          63,          64,            0xffull,       0x8000ull,     0xffffffffffff8000ull};
+        switch (r.below(6)) {
+            case 0: case 1: return edges[r.below(std::size(edges))];
+            case 2: return r.below(256);
+            case 3: return static_cast<u32>(r.next());
+            case 4: return static_cast<u64>(static_cast<i64>(static_cast<i32>(r.next())));
+            default: return r.next();
+        }
+    }
+    static float single(rng &r) {
+        switch (r.below(16)) {
+            case 0: return 0.0f;
+            case 1: return -0.0f;
+            case 2: return std::bit_cast<float>(r.below(0x7fffff) | (r.below(2) << 31)); // a denormal
+            case 3: return r.chance(30) ? std::bit_cast<float>(0x7f800000u | r.below(2) << 31) : 1.0f;
+            case 4: case 5: return static_cast<float>(static_cast<i32>(r.below(200)) - 100);
+            case 6: return std::bit_cast<float>(static_cast<u32>(r.next()) & 0xff7fffffu);
+            default: return std::bit_cast<float>(static_cast<u32>(r.next()) & 0x807fffffu | (110 + r.below(36)) << 23);
+        }
+    }
+    static double number(rng &r) {
+        if (r.chance(50)) return single(r);
+        if (r.chance(5)) return std::bit_cast<double>(r.next() & 0xffefffffffffffffull);
+        return std::bit_cast<double>((r.next() & 0x800fffffffffffffull) | static_cast<u64>(1000 + r.below(48)) << 52);
+    }
+    void registers(const program &p, PPC::core &cpu) {
+        rng r{p.state};
+        for (u32 k = 0; k < 32; ++k) cpu.regs.gpr[k] = integer(r);
+        for (u32 k = 0; k < 4; ++k) {
+            u64 v = DATA[k] + (r.chance(60) ? 16 * r.below(64) : r.below(1024));
+            if (!p.sf && k == 1) v |= r.next() << 32;
+            if (!p.sf && k == 2) v = static_cast<u64>(static_cast<i64>(static_cast<i32>(v)));
+            cpu.regs.gpr[POINTERS + k] = v;
+        }
+        for (u32 k = 0; k < 2; ++k) cpu.regs.gpr[INDICES + k] = r.chance(50) ? 16 * r.below(16) : r.below(256);
+        for (u32 k = 0; k < 32; ++k) cpu.regs.fpr[k] = std::bit_cast<u64>(number(r));
+        for (u32 k = 0; k < 128; ++k)
+            for (u32 &w : cpu.regs.vr[k].w)
+                switch (r.below(4)) {
+                    case 0: w = static_cast<u32>(integer(r)); break;
+                    case 1: w = static_cast<u32>(r.next()) & 0x1f1f1f1fu; break;
+                    default: w = std::bit_cast<u32>(single(r));
+                }
+        for (u32 k = 0; k < 8; ++k) cpu.regs.crf[k] = static_cast<u8>(r.below(16));
+        cpu.regs.xer = static_cast<u32>(r.below(8)) << 29;
+        cpu.regs.lr = p.lr;
+        cpu.regs.ctr = 1 + r.below(8);
+        cpu.regs.vscr = 1u << 16;
+        cpu.regs.fpscr = 0;
+        cpu.regs.msr |= PPC::MSR_FP | PPC::MSR_VEC;
+        if (p.sf) cpu.regs.msr |= 1ull << 63;
+        cpu.regs.pc = START_ADDRESS;
+    }
+    template<class Put> void fill(const program &p, Put &&put) {
+        rng r{p.state ^ 0x5a5a5a5aull};
+        for (u32 base : DATA)
+            for (u32 a = base - 512; a < base + 2048; a += 4) {
+                const u32 w = r.chance(50) ? std::bit_cast<u32>(single(r)) : static_cast<u32>(integer(r));
+                for (u32 i = 0; i < 4; ++i) put(a + i, static_cast<u8>(w >> (24 - 8 * i)));
+            }
+        for (const auto &seg : p.t.segments)
+            for (size_t k = 0; k < seg.words.size(); ++k)
+                for (u32 i = 0; i < 4; ++i) put(static_cast<u32>(seg.ea + 4 * k + i), static_cast<u8>(seg.words[k] >> (24 - 8 * i)));
+    }
+    static bool ended(const program &p, const PPC::core &cpu) {
+        return cpu.stopped || std::find(p.ends.begin(), p.ends.end(), static_cast<u32>(cpu.regs.pc)) != p.ends.end();
+    }
+
+    // The native run's fault at a trapped page: its site's state, the interpreter to go on from it.
+    static inline PPC::jit::native_block *running{};
+    static inline PPC::core *running_core{};
+    static inline u8 *trapped{};
+    static inline bool sites_missing{}, faulted{};
+    static inline u8 *leaves{}; // a region without access: the guards' stores while the thread is asked to leave
+    static constexpr u64 LEAVES = 1u << 20;
+    static inline int rounds_left{};
+    static fuzz_step on_fault(EXCEPTION_POINTERS *e, u64 address) {
+        if (!running) return fuzz_step::none;
+        CONTEXT &c = *e->ContextRecord;
+        const bool guard = leaves && address - reinterpret_cast<u64>(leaves) < LEAVES;
+        if (!guard && (!trapped || address - reinterpret_cast<u64>(trapped) >= 4096)) return fuzz_step::none;
+        if (guard && ((address & 4095) == 0 || rounds_left-- > 0)) { // the entry's (the run is only beginning), or a round to go
+            c.Rax = 0;
+            return fuzz_step::go_on;
+        }
+        const PPC::jit::site *at = PPC::jit::site_at(*running, c.Rip);
+        if (!at) return sites_missing = true, fuzz_step::none;
+        PPC::ci::restore_site(*running_core, *at, reinterpret_cast<const u64 *>(&c.Rax), reinterpret_cast<const u64 *>(&c.FltSave.XmmRegisters[0]));
+        const auto &seg = running->segments[at->segment];
+        running_core->regs.pc = guard ? running->ea : seg.ea + 4 * at->instruction; // (a back edge's: the block's start)
+        if (!running->free_layout) shared().rs->budget = static_cast<i64>(c.Rbx) + (seg.n - at->instruction);
+        faulted = true;
+        if (guard) ++asked;
+        return fuzz_step::leave;
+    }
+    static inline u64 asked{};
+
+    // A loop that never ends: a second on, its guard's address made a wild one (the fault is then the program's failure).
+    static inline std::atomic<u64> entries{};
+    static inline u64 *volatile leave_word{};
+    static DWORD WINAPI watch(void *) {
+        for (u64 last = 0;; Sleep(1000)) {
+            const u64 at = entries;
+            if (in_native && at == last && leave_word) *leave_word = 1ull << 46;
+            last = at;
+        }
+    }
+    // Into native code; false where it left by a fault. (By itself: the landing keeps none of its caller's registers.)
+    [[gnu::noinline]] static bool enter(PPC::core &cpu, PPC::jit::native_block &nb) {
+        if (__builtin_setjmp(native_jump)) return false;
+        env &e = shared();
+        leave_word = reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&cpu) + e.L.leave);
+        ++entries;
+        in_native = 1;
+        typedef void (*entry_fn)(PPC::core *, const PPC::ci::cell *, PPC::ci::run_state *, u8 *, PPC::ci::handler) PPC_CI_CC;
+        reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(&cpu, nullptr, e.rs, e.aperture, reinterpret_cast<PPC::ci::handler>(nb.code));
+        in_native = 0;
+        return true;
+    }
+
+    // Empty where the two runs agree.
+    std::string run(const program &p, bool &nan, u64 *ran = nullptr) {
+        env &e = shared();
+        nan = false;
+        test_memory ref_memory;
+        PPC::core ref;
+        registers(p, ref);
+        fill(p, [&](u32 a, u8 v) { ref_memory.at(a) = v; });
+        ref.mem = {&ref_memory, test_memory::read, test_memory::write, test_memory::fetch};
+        u64 ref_steps = 0;
+        const auto is_nan = [](u32 w) { return (w & 0x7fffffffu) > 0x7f800000u; };
+        while (!ended(p, ref) && ref_steps < 20000) {
+            // (A NaN arithmetic made, not one that was in a register or in memory: the programs' vectors are full of those.)
+            const PPC::op_entry *op = nullptr;
+            u32 word = 0;
+            for (u32 i = 0; i < 4; ++i) word = word << 8 | ref_memory.at(static_cast<u32>(ref.regs.pc) + i);
+            if (!nan) op = PPC::decode(word);
+            const std::string_view name = op ? op->name : "";
+            const bool arithmetic = name.starts_with("f") || (name.starts_with("v") && name.find("fp") != std::string_view::npos);
+            ref_steps += ref.run(1);
+            if (!arithmetic) continue;
+            const u32 rd = word >> 21 & 31, wide = rd | (word >> 2 & 3) << 5; // (VMX128's register, seven bits)
+            if (name[0] == 'f') nan = std::isnan(std::bit_cast<double>(ref.regs.fpr[rd]));
+            else
+                for (u32 k : {rd, wide})
+                    for (u32 w : ref.regs.vr[k].w) nan = nan || is_nan(w);
+        }
+        if (ref.stopped || ref_steps >= 20000) return {};
+        write_mode(true);
+        auto nb = compile(p);
+        write_mode(false);
+        if (!nb) return ++declined, std::string();
+        if (ran) *ran += nb->n;
+
+        u8 *window = window_;
+        window_memory memory{window};
+        PPC::core got;
+        registers(p, got);
+        fill(p, [&](u32 a, u8 v) { window[a] = v; });
+        got.mem = {&memory, window_memory::read, window_memory::write, window_memory::fetch};
+        struct alignas(16) record { const void *cells; const void *entry; u64 p[2]; };
+        std::vector<std::unique_ptr<record>> records;
+        const auto slot = [&](u32 pc, u64 tag) {
+            records.push_back(std::make_unique<record>(record{nullptr, PPC::jit::ret_stub(), {tag, 0}}));
+            *reinterpret_cast<u64 *>(e.aperture + (static_cast<u64>(pc) << 1)) = reinterpret_cast<u64>(&records.back()->p);
+        };
+        for (u32 a : p.ends) slot(a, 0);
+        for (const auto &seg : p.t.segments)
+            for (u32 k = 0; k <= seg.words.size(); ++k) slot(static_cast<u32>(seg.ea) + 4 * k, PPC::jit::code_tag(seg.physical + 4 * k, p.sf));
+        e.rs->window = window, e.rs->aperture = e.aperture;
+        e.rs->budget = p.budget, e.rs->exit = PPC::ci::exit_kind::none;
+        trapped = nullptr, faulted = sites_missing = false;
+        DWORD old = 0;
+        if (p.trap >= 0) {
+            trapped = window + (static_cast<u32>(got.regs.gpr[POINTERS + p.trap]) & ~4095u);
+            VirtualProtect(trapped, 4096, PAGE_NOACCESS, &old);
+        }
+        running = nb.get(), running_core = &got;
+        if (p.rounds >= 0) {
+            rounds_left = p.rounds;
+            *reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&got) + e.L.leave) = reinterpret_cast<u64>(leaves) + LEAVES / 2 - reinterpret_cast<u64>(e.rs);
+        }
+        const host_rounding rounding(0);
+        std::string problem;
+        if (!enter(got, *nb) && !faulted) {
+            char text[160];
+            std::snprintf(text, sizeof text, "    native code faulted at +%#llx%s\n",
+                          static_cast<unsigned long long>(fault_pc - reinterpret_cast<u64>(nb->code)), sites_missing ? " (no site there)" : "");
+            problem = text;
+        }
+        rounding.restore();
+        running = nullptr;
+        if (trapped) VirtualProtect(trapped, 4096, PAGE_READWRITE, &old), trapped = nullptr;
+        if (faulted) ++faults;
+        *reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&got) + e.L.leave) = 0;
+        if (!problem.empty()) return problem;
+        u64 got_steps = static_cast<u64>(p.budget - e.rs->budget);
+        for (u32 k = 0; !ended(p, got) && k < 20000; ++k) got_steps += got.run(1);
+        if (!nb->free_layout && got_steps != ref_steps) {
+            char text[120];
+            std::snprintf(text, sizeof text, "    steps  interpreter %llu native %llu%s\n", static_cast<unsigned long long>(ref_steps),
+                          static_cast<unsigned long long>(got_steps), faulted ? " (faulted)" : "");
+            problem = text;
+        }
+        // (Which NaN an operation of two gives is the compiler's choice of operand order: any NaN is as good.)
+        for (u32 k = 0; k < 32; ++k)
+            if (std::isnan(std::bit_cast<double>(ref.regs.fpr[k])) && std::isnan(std::bit_cast<double>(got.regs.fpr[k]))) got.regs.fpr[k] = ref.regs.fpr[k];
+        for (u32 k = 0; k < 128; ++k)
+            for (u32 i = 0; i < 4; ++i)
+                if (is_nan(ref.regs.vr[k].w[i]) && is_nan(got.regs.vr[k].w[i])) got.regs.vr[k].w[i] = ref.regs.vr[k].w[i];
+        if (ref.regs.pc != got.regs.pc) {
+            char text[120];
+            std::snprintf(text, sizeof text, "    pc     interpreter %llx native %llx\n", static_cast<unsigned long long>(ref.regs.pc),
+                          static_cast<unsigned long long>(got.regs.pc));
+            problem += text;
+        }
+        problem += compare(ref, ref_memory, got, window);
+        // The window's pages zero again for the next.
+        for (const auto &[page, bytes] : ref_memory.pages) VirtualFree(window + (static_cast<u64>(page) << 12), 4096, MEM_DECOMMIT);
+        if (!problem.empty()) {
+            munmap(window_, WINDOW_BYTES);
+            window_ = static_cast<u8 *>(map_zeroed(WINDOW_BYTES));
+        }
+        return problem;
+    }
+    u8 *window_{};
+
+    int go(u64 count, u64 seed) {
+        if (!shared().ready) return std::printf("fuzz: the JIT could not be set up in this process\n"), 1;
+        PPC::jit::cycle_tally = false;
+        window_ = static_cast<u8 *>(map_zeroed(WINDOW_BYTES));
+        leaves = static_cast<u8 *>(VirtualAlloc(nullptr, LEAVES, MEM_RESERVE, PAGE_NOACCESS));
+        make_pool();
+        CreateThread(nullptr, 0, &watch, nullptr, 0, nullptr);
+        u32 printed = 0;
+        for (u64 i = 0; i < count; ++i) {
+            program p = make(seed + i);
+            bool nan = false;
+            ++programs;
+            std::string problem = run(p, nan, &instructions);
+            if (problem.empty()) continue;
+            if (nan && !nans && problem.find("fault") == std::string::npos) {
+                ++by_nan;
+                continue;
+            }
+            ++differ;
+            if (printed++ >= 12) continue;
+            // Smaller: each instruction (not the branches) out where it still differs without it.
+            for (bool less = true; less;) {
+                less = false;
+                for (auto &seg : p.t.segments)
+                    for (u32 &w : seg.words) {
+                        const u32 primary = w >> 26;
+                        if (w == NOP || primary == 16 || primary == 18 || (primary == 19 && w == 0x4e800020u)) continue;
+                        const u32 was = std::exchange(w, NOP);
+                        bool ignored = false;
+                        if (const std::string still = run(p, ignored); !still.empty() && (!ignored || nans || still.find("fault") != std::string::npos)) problem = still, less = true;
+                        else w = was;
+                    }
+            }
+            bool ignored = false;
+            run(p, ignored); // (its code the last one XBOX360_JIT_X64_DUMP_AT prints)
+            std::printf("DIFFERS  --fuzz 1 --seed %llu  (%s, %s%s%s)\n%s", static_cast<unsigned long long>(seed + i), p.sf ? "64-bit" : "32-bit",
+                        p.free ? "free running" : "fixed clock", p.t.loops ? ", loops" : "", p.trap >= 0 ? ", a page trapped" : "", problem.c_str());
+            for (const auto &seg : p.t.segments)
+                for (size_t k = 0; k < seg.words.size(); ++k) {
+                    if (seg.words[k] == NOP) continue;
+                    char text[96];
+                    PPC::disassemble(seg.words[k], seg.ea + 4 * k, text, sizeof text);
+                    std::printf("      %08llx  %08x  %s\n", static_cast<unsigned long long>(seg.ea + 4 * k), seg.words[k], text);
+                }
+            std::fflush(stdout);
+        }
+        std::printf("fuzz: %llu programs from seed %llu: %llu differ (%llu more where arithmetic made a NaN), %llu faulted (%llu asked to leave), %llu declined, %llu native instructions\n",
+                    static_cast<unsigned long long>(programs), static_cast<unsigned long long>(seed), static_cast<unsigned long long>(differ),
+                    static_cast<unsigned long long>(by_nan), static_cast<unsigned long long>(faults), static_cast<unsigned long long>(asked), static_cast<unsigned long long>(declined),
+                    static_cast<unsigned long long>(instructions));
+        return differ ? 1 : 0;
+    }
+};
+fuzz_step fuzz_fault(EXCEPTION_POINTERS *e, u64 address) { return fuzzer::on_fault(e, address); }
+#endif
+
 } // namespace jit_mode
 #endif // PPC_TESTS_JIT
 
@@ -738,10 +1209,13 @@ int main(int argc, char **argv) {
     std::string dir;
     std::string only;
     bool verbose = false, jit = false;
+    u64 fuzz = 0, seed = 1;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
         else if (!std::strcmp(argv[i], "--verbose")) verbose = true;
         else if (!std::strcmp(argv[i], "--jit")) jit = true;
+        else if (!std::strcmp(argv[i], "--fuzz") && i + 1 < argc) fuzz = std::strtoull(argv[++i], nullptr, 0);
+        else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
         else dir = argv[i];
     }
 #if !defined(PPC_TESTS_JIT)
@@ -752,6 +1226,16 @@ int main(int argc, char **argv) {
 #else
     jit_mode::tally tally;
 #endif
+    if (fuzz) {
+#if defined(PPC_TESTS_JIT) && defined(_WIN32)
+        jit_mode::fuzzer f;
+        f.only = only, f.nans = verbose;
+        return f.go(fuzz, seed);
+#else
+        std::printf("ppc-xenia-tests: --fuzz needs x86-64 Windows: skipped\n");
+        return 77;
+#endif
+    }
     if (dir.empty()) {
         const char *home = std::getenv("HOME");
         dir = std::string(home ? home : ".") + "/dev/ppc_xenia";
