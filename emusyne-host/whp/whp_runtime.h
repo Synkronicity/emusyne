@@ -148,7 +148,7 @@ void resident_wait_until(uint64_t counter);
 void resident_halt_until_event(uint64_t counter, const volatile bool *woken);
 struct resident_timer_stats { uint64_t interrupts{}, arms{}, waits{}, halts{}, refused_checkpoints{},
                                        checkpoint_arms{}, checkpoint_hits{}, naps{}, same_arms{},
-                                       wakes{}, wakes_requested{}; };
+                                       wakes{}, wakes_requested{}, lazy_arms{}, early_fires{}, unwanted_fires{}; };
 bool resident_nap(uint64_t ticks);
 bool set_resident_wake_handler(timer_handler handler, void *opaque);
 void request_resident_wake();

@@ -358,13 +358,17 @@ struct resident_timer_state {
 // arm, nap, configuration, and its wake (sticky; halted says an IPI is needed to end its HLT).
 struct vp_apic_state {
     bool configured{};
-    volatile uint64_t armed{}, nap_until{};
+    // armed: the deadline the APIC's one-shot holds (0 none); wanted: the one asked for (0 none). A later deadline
+    // leaves an earlier arm alone (each arm is a hypervisor intercept: the 360 board re-arms at each SMT slice, some
+    // 90 thousand times a second a core); that interrupt, early, arms for the wanted one and goes no further.
+    volatile uint64_t armed{}, nap_until{}, wanted{};
     std::atomic<bool> woken{}, halted{};
 };
 std::array<vp_apic_state, max_vps> vp_apics{};
 // Per VP: guard faults taken (armed), stale ones retried, arms, disarms (WHP_GUARD_STATS=1 prints them every 5 s).
 struct vp_guard_counts { std::atomic<uint64_t> faults{}, stale{}, arms{}, disarms{}, host_arms{}; };
 std::array<vp_guard_counts, max_vps> vp_guard_stats{};
+void program_service_timer(uint64_t compare);
 vp_apic_state &my_apic() {
     if (tl_vp != ~0u) return vp_apics[tl_vp];
     static thread_local vp_apic_state host_thread_apic; // a host thread's: never armed (resident() is false there)
@@ -895,10 +899,19 @@ bool resident_timer_interrupt(fault_context &context) {
     flush_if_put_off();
     apic.regs[0xB0 / 4] = 0; // EOI
     ++apic.stats.interrupts;
-    const bool nap = my_apic().nap_until && my_apic().armed == my_apic().nap_until;
-    my_apic().armed = 0;
+    vp_apic_state &a = my_apic();
+    const bool nap = a.nap_until && a.armed == a.nap_until;
+    a.armed = 0;
     if (nap || !apic.handler) return true;
-    my_apic().nap_until = 0;
+    // Early (armed for a deadline since put later) or no longer wanted: the wanted one armed, no further.
+    if (!a.wanted) { ++apic.stats.unwanted_fires; return true; }
+    if (__rdtsc() < a.wanted) {
+        ++apic.stats.early_fires;
+        program_service_timer(a.wanted);
+        return true;
+    }
+    a.wanted = 0;
+    a.nap_until = 0;
     const timer_registers registers{&context};
     const uint64_t next = apic.handler(apic.opaque, context.pc, __rdtsc(), registers);
     if (next) resident_schedule_service_timer(next);
@@ -956,6 +969,7 @@ bool set_resident_timer_handler(timer_handler handler, void *opaque) {
     for (auto &a : vp_apics) {
         a.configured = false;
         a.armed = 0;
+        a.wanted = 0;
         a.nap_until = 0;
         a.woken.store(false);
         a.halted.store(false);
@@ -972,12 +986,9 @@ bool set_resident_timer_handler(timer_handler handler, void *opaque) {
     return true;
 }
 
-void resident_schedule_service_timer(uint64_t compare) {
-    if (!resident() || !apic.regs) return;
-    if (!dynamic.guest_calibrated) calibrate_guest_counter();
-    if (!my_apic().configured) apic_configure();
-    // Each write is a hypervisor intercept.
-    if (compare == my_apic().armed) { ++apic.stats.same_arms; return; }
+// The APIC's one-shot for `compare` (each write a hypervisor intercept).
+namespace {
+void program_service_timer(uint64_t compare) {
     const uint64_t now = __rdtsc();
     uint64_t ticks = compare > now ? static_cast<uint64_t>(
         (static_cast<unsigned __int128>(compare - now) * apic.ticks_per_counter32) >> 32) : 0;
@@ -986,11 +997,29 @@ void resident_schedule_service_timer(uint64_t compare) {
     apic.regs[0x380 / 4] = static_cast<uint32_t>(ticks); // initial count: (re)starts the one-shot
     ++apic.stats.arms;
 }
+}
+
+void resident_schedule_service_timer(uint64_t compare) {
+    if (!resident() || !apic.regs) return;
+    if (!dynamic.guest_calibrated) calibrate_guest_counter();
+    if (!my_apic().configured) apic_configure();
+    // Each write is a hypervisor intercept.
+    vp_apic_state &a = my_apic();
+    uint64_t flags;
+    asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+    a.wanted = compare;
+    if (a.armed && a.armed <= compare) {
+        if (a.armed == compare) ++apic.stats.same_arms;
+        else ++apic.stats.lazy_arms;
+    } else {
+        program_service_timer(compare);
+    }
+    if (flags & 0x200) asm volatile("sti" ::: "memory");
+}
 
 void resident_unschedule_service_timer() {
-    if (!resident() || !apic.regs || !my_apic().armed) return;
-    apic.regs[0x380 / 4] = 0;
-    my_apic().armed = 0;
+    if (!resident() || !apic.regs) return;
+    my_apic().wanted = 0; // an interrupt still armed finds nothing wanted
 }
 
 // STI's one-instruction shadow makes the HLT the place an already pending interrupt is taken.
@@ -1000,7 +1029,7 @@ void resident_wait_until(uint64_t counter) {
     for (;;) {
         asm volatile("cli" ::: "memory");
         if (__rdtsc() >= counter) break;
-        if (my_apic().armed != counter) resident_schedule_service_timer(counter);
+        if (my_apic().wanted != counter || !my_apic().armed) resident_schedule_service_timer(counter);
         ++apic.stats.halts;
         asm volatile("sti; hlt" ::: "memory");
     }
@@ -1013,7 +1042,7 @@ void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
     ++apic.stats.waits;
     asm volatile("cli" ::: "memory");
     if (!*woken && __rdtsc() < counter) {
-        if (my_apic().armed != counter) resident_schedule_service_timer(counter);
+        if (my_apic().wanted != counter || !my_apic().armed) resident_schedule_service_timer(counter);
         ++apic.stats.halts;
         asm volatile("sti; hlt" ::: "memory");
     }
@@ -1095,23 +1124,21 @@ bool resident_nap(uint64_t ticks) {
     asm volatile("pushfq; popq %0" : "=r"(flags)::"memory");
     if (!(flags & 0x200)) return false;
     asm volatile("cli" ::: "memory");
-    const uint64_t prior = my_apic().armed, until = __rdtsc() + ticks;
+    const uint64_t prior = my_apic().armed, prior_wanted = my_apic().wanted, until = __rdtsc() + ticks;
     if (prior && prior <= until) {
         ++apic.stats.naps;
         asm volatile("sti; hlt" ::: "memory"); // STI's shadow: a pending interrupt is taken at the HLT
         return true;
     }
-    resident_schedule_service_timer(until);
+    program_service_timer(until);
     my_apic().nap_until = until;
     ++apic.stats.naps;
     asm volatile("sti; hlt" ::: "memory");
     asm volatile("cli" ::: "memory");
     const bool napping = my_apic().nap_until == until;
     my_apic().nap_until = 0;
-    if (napping) {
-        if (prior) resident_schedule_service_timer(prior);
-        else if (my_apic().armed == until) resident_unschedule_service_timer();
-    }
+    // What was wanted before, wanted again (an arm still pending for the nap fires early and arms for it).
+    if (napping && prior_wanted && !my_apic().armed) program_service_timer(prior_wanted);
     asm volatile("sti" ::: "memory");
     return true;
 }
@@ -2694,6 +2721,12 @@ bool shutdown() {
         std::fprintf(stderr, "[whp] entries=%llu resident-faults=%llu host-services=%llu table-bytes=%zu\n",
             (unsigned long long)state.entries, (unsigned long long)state.faults,
             (unsigned long long)state.services_called, state.tables.used_bytes());
+        std::fprintf(stderr, "[whp] service timer: %llu arms (%llu the same deadline again, %llu later ones left to an "
+                             "earlier arm), %llu interrupts (%llu early, %llu no longer wanted), %llu waits, %llu halts\n",
+                     (unsigned long long)apic.stats.arms, (unsigned long long)apic.stats.same_arms,
+                     (unsigned long long)apic.stats.lazy_arms, (unsigned long long)apic.stats.interrupts,
+                     (unsigned long long)apic.stats.early_fires, (unsigned long long)apic.stats.unwanted_fires,
+                     (unsigned long long)apic.stats.waits, (unsigned long long)apic.stats.halts);
         std::fprintf(stderr, "[whp] host services by id:");
         for (size_t i = 0; i != state.calls_by_service.size(); ++i)
             if (const uint64_t n = state.calls_by_service[i].load()) std::fprintf(stderr, " %zu:%llu", i, (unsigned long long)n);
