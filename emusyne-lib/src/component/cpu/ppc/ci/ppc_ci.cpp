@@ -2178,8 +2178,16 @@ bool engine::work_one() {
     {
         const std::lock_guard held(jobs_lock);
         if (jobs.empty()) return false;
-        job = std::move(jobs.front());
-        jobs.erase(jobs.begin());
+        // Newest first: what got hot last is what runs now (a boot's thousands of jobs, mostly code that has run its
+        // course, ahead of it cost seconds); XBOX360_JIT_FIFO=1: oldest first, as before.
+        static const bool fifo = std::getenv("XBOX360_JIT_FIFO") != nullptr;
+        if (fifo) {
+            job = std::move(jobs.front());
+            jobs.erase(jobs.begin());
+        } else {
+            job = std::move(jobs.back());
+            jobs.pop_back();
+        }
     }
     queued.fetch_sub(1, std::memory_order_acq_rel);
     u32 ended_at = 0;
