@@ -2979,11 +2979,11 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     }
     if (outside) ++stats.slow_outside;
     else ++stats.slow_refused;
-    // XBOX360_JIT_REFUSED_LOG=n (a debugging aid): the first n native accesses that left for the interpreter.
+    // XBOX360_JIT_REFUSED_LOG=n (a debugging aid): the first n native accesses that left for the interpreter, then one in 16384.
     {
         static const u64 log_n = std::getenv("XBOX360_JIT_REFUSED_LOG") ? std::strtoull(std::getenv("XBOX360_JIT_REFUSED_LOG"), nullptr, 10) : 0;
         static std::atomic<u64> logged{0};
-        if (log_n && logged.fetch_add(1, std::memory_order_relaxed) < log_n) {
+        if (const u64 at_count = log_n ? logged.fetch_add(1, std::memory_order_relaxed) : 1; log_n && (at_count < log_n || at_count % 16384 == 0)) {
             const jit::native_block::segment sg0 =
                 at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
             const bool device = m.device && m.device(m.opaque, c, linear, write);

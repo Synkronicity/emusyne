@@ -819,11 +819,11 @@ struct fuzzer {
             if (memory_op(name)) {
                 field(21, name[0] == 'l' && name[1] != 'v' && !name.starts_with("lf") ? r.below(span) : r.below(24));
                 const bool update = name.back() == 'u' || name.ends_with("ux");
-                field(16, r.chance(5) && !update ? 0 : POINTERS + r.below(4));
-                if (((op & 0x001f0000u) == 0)) continue;
                 const bool indexed = (e->mask & 0x7feu) == 0x7feu || (e->match >> 26) == 31 || (e->match >> 26) == 4;
-                if (indexed) field(11, INDICES + r.below(2));
-                else op = (op & ~0xffffu) | (static_cast<u32>(static_cast<i32>(r.below(512)) - 256) & 0xffff);
+                const bool no_base = !update && r.chance(15); // (rA 0: the index, or the displacement, by itself)
+                field(16, no_base ? 0 : POINTERS + r.below(4));
+                if (indexed) field(11, no_base ? POINTERS + r.below(4) : INDICES + r.below(2));
+                else op = (op & ~0xffffu) | (static_cast<u32>(static_cast<i32>(r.below(512)) - (no_base ? 0 : 256)) & 0xffff);
             } else if (name[0] == 'v') {
                 if (r.chance(70)) field(21, r.below(6)), field(16, r.below(6)), field(11, r.below(6)), field(6, r.below(6));
             } else {

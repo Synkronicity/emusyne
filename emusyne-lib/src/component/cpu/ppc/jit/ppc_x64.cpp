@@ -694,6 +694,7 @@ struct tier {
     // scratch. `low`: the address's low four bits into edx.
     mem window(int ra, int rb, i64 disp, u32 align = 1, bool low = false) {
         if (rb >= 0 && is_known(static_cast<u32>(rb))) touch(static_cast<u32>(rb)), disp = static_cast<i64>(s.value[rb]), rb = -1;
+        if (ra < 0 && rb >= 0) ra = rb, rb = -1; // (rA 0: the index by itself)
         if (ra >= 0 && is_known(static_cast<u32>(ra)) && (rb < 0 || fits32(static_cast<i64>(s.value[ra])))) {
             touch(static_cast<u32>(ra));
             disp += static_cast<i64>(s.value[ra]), ra = rb, rb = -1;
@@ -3039,7 +3040,7 @@ std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t,
     // Where native code ends, each segment's count and where each key is used.
     c.guarded = free_layout || !g_jit_guards.kick_budget;
     c.waits = trace_waits_only(t);
-    if (c.run() == tier::result::end_before) tally(&tallies::ends, c.ended_at);
+    if (c.run() == tier::result::end_before && c.ended_at) tally(&tallies::ends, c.ended_at);
     if (!c.n) {
         if (ends_at_op) *ends_at_op = c.ended_at;
         return nullptr;
@@ -3097,7 +3098,15 @@ std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t,
         std::fprintf(stderr, "[ppc-x64] %#llx: %u instructions, %zu bytes, %zu sites%s; segments", static_cast<unsigned long long>(b.ea), b.n, c.a.b.size(),
                      b.sites.size(), t.loops ? ", loops" : "");
         for (const auto &sg : b.segments) std::fprintf(stderr, " %llx+%u", static_cast<unsigned long long>(sg.ea), sg.n);
-        std::fprintf(stderr, "\n[ppc-x64-code] %s\n", text.c_str());
+        std::fprintf(stderr, "\n");
+        for (size_t k = 0; k < b.segments.size() && k < t.segments.size(); ++k)
+            for (u32 i = 0; i < b.segments[k].n && i < t.segments[k].words.size(); ++i) {
+                char line[96];
+                disassemble(t.segments[k].words[i], t.segments[k].ea + 4ull * i, line, sizeof line);
+                std::fprintf(stderr, "[ppc-x64-guest] %08llx %08x %s%s\n", static_cast<unsigned long long>(t.segments[k].ea + 4ull * i),
+                             t.segments[k].words[i], line, t.segments[k].io[i] ? " (device)" : "");
+            }
+        std::fprintf(stderr, "[ppc-x64-code] %s\n", text.c_str());
     }
     if (!place_code(b, c.a.b.data(), c.a.b.size())) return nullptr;
     if (ends_at_op) *ends_at_op = r == tier::result::end_before ? c.ended_at : 0;
