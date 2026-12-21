@@ -157,6 +157,15 @@ void request_resident_wake();
 // The allocator's memory registered from a host thread while VPs run (new spans only).
 bool register_allocations_while_running();
 void prepare_resident_vp();
+// Per-VP guard pages (el1's): a write to an armed one calls its handler on that VP. protect and unprotect are the
+// calling thread's VP's (inside the VM, or from its host side).
+using vp_guard_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
+bool set_vp_guard_page(unsigned vp, unsigned index, void *page, vp_guard_handler handler, void *opaque);
+bool protect_vp_guard(unsigned index);
+void unprotect_vp_guard(unsigned index);
+// A stopped VP's general registers from its host side, by x86 encoding order (rax 0 ... r15 15).
+uint64_t vp_register(unsigned vp, unsigned n);
+void set_vp_register(unsigned vp, unsigned n, uint64_t value);
 bool resident_timer_ready();
 void resident_idle_until_woken();
 void resident_woke();

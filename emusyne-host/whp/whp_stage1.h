@@ -9,7 +9,8 @@ public:
     bool initialize(void *pool, size_t bytes, uint64_t physical_base);
     bool map(uint64_t va, uint64_t pa, size_t bytes, bool writable, bool executable, bool resident,
              bool large_backing = false);
-    bool protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident);
+    // remote false: no other VP holds a translation of it (a VP's own guard page), so none is stopped.
+    bool protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident, bool remote = true);
     bool unmap(uint64_t va, size_t bytes, bool resident);
     bool translate(uint64_t va, uint64_t &pa, uint64_t &flags) const;
     uint64_t *leaf_entry(uint64_t va) const;

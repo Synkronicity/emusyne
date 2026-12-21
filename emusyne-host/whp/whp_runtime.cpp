@@ -2000,7 +2000,70 @@ bool deliver_fault(fault_context &context) {
 }
 }
 
+// Each VP's guard pages (el1's set_guard_page): a write to an armed one calls its handler on that VP.
+namespace {
+struct vp_guard {
+    uintptr_t page{};
+    vp_guard_handler handler{};
+    void *opaque{};
+    bool armed{};
+};
+constexpr unsigned vp_guard_count = 32;
+std::array<std::array<vp_guard, vp_guard_count>, max_vps> vp_guards{};
+const WHV_REGISTER_NAME gpr_names[16]{WHvX64RegisterRax, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRbx,
+                                      WHvX64RegisterRsp, WHvX64RegisterRbp, WHvX64RegisterRsi, WHvX64RegisterRdi,
+                                      WHvX64RegisterR8,  WHvX64RegisterR9,  WHvX64RegisterR10, WHvX64RegisterR11,
+                                      WHvX64RegisterR12, WHvX64RegisterR13, WHvX64RegisterR14, WHvX64RegisterR15};
+}
+
+bool set_vp_guard_page(unsigned vp, unsigned index, void *page, vp_guard_handler handler, void *opaque) {
+    if (vp >= max_vps || index >= vp_guard_count || (reinterpret_cast<uintptr_t>(page) & 4095)) return false;
+    vp_guard &g = vp_guards[vp][index];
+    g.page = reinterpret_cast<uintptr_t>(page);
+    g.handler = handler;
+    g.opaque = opaque;
+    g.armed = false;
+    return true;
+}
+
+// The calling VP's guard: read-only in the tables, no other VP stopped (only its own thread touches it). Inside the
+// VM the edit invalidates this VP's translation; from its host side (a kick's handler) the tables' generation moved,
+// so the VP flushes its TLB as it enters again.
+bool protect_vp_guard(unsigned index) {
+    if (tl_vp == ~0u || index >= vp_guard_count) return false;
+    vp_guard &g = vp_guards[tl_vp][index];
+    if (!g.page) return false;
+    if (g.armed) return true;
+    if (!state.tables.protect(g.page, 4096, true, false, resident(), false)) return false;
+    g.armed = true;
+    return true;
+}
+void unprotect_vp_guard(unsigned index) {
+    if (tl_vp == ~0u || index >= vp_guard_count) return;
+    vp_guard &g = vp_guards[tl_vp][index];
+    if (!g.page || !g.armed) return;
+    state.tables.protect(g.page, 4096, true, true, resident(), false);
+    g.armed = false;
+}
+
+// A stopped VP's register (from its host side), by x86 encoding order.
+uint64_t vp_register(unsigned vp, unsigned n) {
+    WHV_REGISTER_VALUE v{};
+    if (n < 16) WHvGetVirtualProcessorRegisters(state.partition, vp, &gpr_names[n], 1, &v);
+    return v.Reg64;
+}
+void set_vp_register(unsigned vp, unsigned n, uint64_t value) {
+    WHV_REGISTER_VALUE v{};
+    v.Reg64 = value;
+    if (n < 16) WHvSetVirtualProcessorRegisters(state.partition, vp, &gpr_names[n], 1, &v);
+}
+
 extern "C" bool whp_resident_page_fault(fault_context *context) {
+    // A write to one of this VP's guard pages: its handler (armed), else a stale translation, now gone (the fault
+    // invalidated it): on.
+    if (tl_vp != ~0u && (context->error & 2))
+        for (const vp_guard &g : vp_guards[tl_vp])
+            if (g.handler && context->address - g.page < 4096) return g.armed ? g.handler(g.opaque, context->address, *context) : true;
     // WHP_TRACE_FAULTS=1: a worker VP's first page faults (address, error code, pc).
     static const bool trace_faults = test_env("WHP_TRACE_FAULTS") != nullptr;
     if (trace_faults && tl_vp && tl_vp != ~0u) {

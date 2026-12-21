@@ -25,8 +25,24 @@ bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
 void stop_profile() {}
 profile_status get_profile_status() { return {}; }
 void poll_profile() {}
-uint64_t timer_registers::get(unsigned) const { return 0; }
-void timer_registers::set(unsigned, uint64_t) const {}
+// timer_registers' vcpu here: a whp_registers (the interrupted context inside the VM, else a stopped VP's index).
+namespace {
+struct whp_registers {
+    fault_context *context{};
+    unsigned vp{};
+};
+}
+uint64_t timer_registers::get(unsigned n) const {
+    const auto *r = static_cast<const whp_registers *>(vcpu);
+    if (!r || n >= 16) return 0;
+    return r->context ? r->context->gpr[n] : whp::vp_register(r->vp, n);
+}
+void timer_registers::set(unsigned n, uint64_t value) const {
+    const auto *r = static_cast<const whp_registers *>(vcpu);
+    if (!r || n >= 16) return;
+    if (r->context) r->context->gpr[n] = value;
+    else whp::set_vp_register(r->vp, n, value);
+}
 namespace {
 timer_handler whp_timer{};
 void *whp_timer_opaque{};
@@ -36,13 +52,14 @@ void set_timer_handler(timer_handler handler, void *opaque) {
     whp_timer = handler;
     whp_timer_opaque = opaque;
     whp::set_resident_timer_handler(
-        handler ? +[](void *, uint64_t pc, uint64_t counter, const whp::timer_registers &) {
-            return whp_timer(whp_timer_opaque, pc, counter, timer_registers{});
+        handler ? +[](void *, uint64_t pc, uint64_t counter, const whp::timer_registers &interrupted) {
+            whp_registers r{interrupted.context, whp::current_vp()};
+            return whp_timer(whp_timer_opaque, pc, counter, timer_registers{&r});
         } : nullptr,
         nullptr);
 }
 bool timer_registers::protect_checkpoint() const { return false; }
-bool timer_registers::protect_guard(unsigned) const { return false; }
+bool timer_registers::protect_guard(unsigned index) const { return whp::protect_vp_guard(index); }
 bool timer_registers::enter_in_place() const { return false; }
 void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
     ctl = cval = counter = 0;
@@ -59,9 +76,11 @@ bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
 bool protect_checkpoint() { return false; }
-bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
-bool protect_guard(unsigned) { return false; }
-void unprotect_guard(unsigned) {}
+bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque) {
+    return whp::set_vp_guard_page(vcpu, index, page, handler, opaque);
+}
+bool protect_guard(unsigned index) { return whp::protect_vp_guard(index); }
+void unprotect_guard(unsigned index) { whp::unprotect_vp_guard(index); }
 namespace {
 kick_handler whp_kick{};
 void *whp_kick_opaque{};
@@ -69,7 +88,10 @@ void *whp_kick_opaque{};
 void set_kick_handler(kick_handler handler, void *opaque) {
     whp_kick = handler;
     whp_kick_opaque = opaque;
-    whp::set_vp_kick_handler(handler ? +[](void *, uint64_t pc) { whp_kick(whp_kick_opaque, pc, timer_registers{}); } : nullptr,
+    whp::set_vp_kick_handler(handler ? +[](void *, uint64_t pc) {
+                                 whp_registers r{nullptr, whp::current_vp()};
+                                 whp_kick(whp_kick_opaque, pc, timer_registers{&r});
+                             } : nullptr,
                              nullptr);
 }
 bool kick(unsigned vcpu) { return whp::vp_kick(vcpu); }

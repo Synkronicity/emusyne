@@ -658,11 +658,9 @@ bool prepare_x360_layout() {
 
 bool prepare_x360_machine() {
     if (!prepare_x360_layout()) return false;
-    // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT). Its emitter is AArch64's
-    // only: on x86-64 no allocator, so the JIT stays off and the cached interpreter runs.
-#if defined(__aarch64__)
+    // The PowerPC JIT's code: the pool executable at EL1 (an ordinary RW pool, no MAP_JIT); on WHP the runtime's code
+    // pool, executable inside the VM. On x86-64 only the MIR tier makes code (XBOX360_JIT_MIR=only).
     jsm::mir_code::select_allocator(code_memory::allocator());
-#endif
     g_jit_guards.attach = &attach_guards;
     g_jit_guards.protect = [](unsigned index) { return protect_guard(index); };
     g_jit_guards.unprotect = [](unsigned index) { unprotect_guard(index); };
@@ -867,9 +865,9 @@ bool kick_by_budget(uint64_t pc, const timer_registers &registers) {
     const bool live = native && (*reinterpret_cast<const uint32_t *>(pc) & 0xFFC003FFu) != (0xF9400000u | 22u << 5 | 15u);
     const uint64_t context = g_jit_guards.kick_budget(live ? registers.get(15) : 0, live, native ? registers.get(22) : 0);
 #else
-    // No PowerPC JIT on x86-64 yet: the vCPU is never in native code, and the run state's budget is the live one.
-    constexpr bool native = false;
-    const uint64_t context = g_jit_guards.kick_budget(0, false, 0);
+    // x86-64 (the MIR tier's pins): rbx the budget, r14 the run state; the budget live in rbx anywhere in native code.
+    const bool native = code_memory::contains(pc, 1);
+    const uint64_t context = g_jit_guards.kick_budget(native ? registers.get(3) : 0, native, native ? registers.get(14) : 0);
 #endif
     if (const unsigned v = current_vcpu(); v < MAX_VCPUS && stall_probe[v].exchange(0)) {
         std::fprintf(stderr, "[stall] vCPU %u at pc %#llx%s, x22 %#llx, context %#llx\n", v, static_cast<unsigned long long>(pc),
@@ -894,6 +892,8 @@ bool kick_by_budget(uint64_t pc, const timer_registers &registers) {
     if (context & 1) {
 #if defined(__aarch64__)
         registers.set(22, context & ~uint64_t{1});
+#else
+        registers.set(14, context & ~uint64_t{1});
 #endif
         return true;
     }
@@ -940,7 +940,7 @@ void x360_kick(void *, uint64_t pc, const timer_registers &registers) {
 #if defined(__aarch64__)
     const uint64_t page = registers.get(22) + 4096;
 #else
-    const uint64_t page = 0;
+    const uint64_t page = registers.get(14) + 4096;
 #endif
     if (v < MAX_VCPUS)
         for (unsigned i = 0; i < g_jit_guards.event_count; ++i)

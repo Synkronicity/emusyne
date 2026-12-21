@@ -163,10 +163,10 @@ bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, b
     return true;
 }
 
-bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident) {
+bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident, bool remote) {
     if (!valid_range(va, bytes) || (writable && !readable)) return false;
     const stage1_lock held(*this);
-    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate);
+    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote ? remote_invalidate : nullptr);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, false, range_end);
