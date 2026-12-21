@@ -74,6 +74,8 @@ struct layout {
     // core::leave_ask (word_kicks): the guard stores' address's extra.
     u32 leave{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
+    // run_state::spill: the x86-64 tier's scratch words (RS_SPILLS of them).
+    u32 rs_spill{};
     // Free running's count of cycles emulated (run_state::count): x15 counts native code's
     // instructions down from 0 at each entry and is added there at every way out and before a
     // call. device_cycles: what one device access costs in it (XBOX360_DEVICE_CYCLES; at most 4095).
@@ -146,8 +148,21 @@ struct site {
         // The direct tier's lazy CR: instead of a and b, host register a holds the compare's NZCV
         // (as mrs NZCV leaves it: N Z C V in bits 31-28), signed or not.
         bool nzcv{};
+        // The x86-64 tier's: the operands as the registers hold them, the compare of their low words alone (`word`), and an
+        // operand in memory (place HOME) at a host register plus a displacement.
+        bool word{};
+        u8 base_a{}, base_b{};
+        i32 disp_a{}, disp_b{};
     };
     std::vector<compare> compares;
+    // The x86-64 tier's lazy fcmp: CR field `field` (or FPSCR[FPCC], field 8) as two doubles compared, each in an XMM
+    // register or at HOME.
+    static constexpr u8 HOME = 0xfb;
+    struct fp_compare {
+        u8 field{}, a{}, b{}, base_a{}, base_b{};
+        i32 disp_a{}, disp_b{};
+    };
+    std::vector<fp_compare> fp_compares;
     // The FPRs and VRs dirty in vector registers there (the direct tier's cache, v16-v27; the MIR tier's, any of x86-64's
     // 16 XMM registers): each one's key (0-127 a VR, 128-159 an FPR) and its host vector register. Native code stores
     // none of them before an access; the fault handler writes them from the fault context's SIMD registers. (12 entries
@@ -279,6 +294,9 @@ struct native_block {
     // Made by the MIR tier (ppc_mir.cpp): the same entry layout (a prologue before its code), its
     // exits linked through link words rather than `b` slots.
     bool mir{};
+    // Made by the x86-64 tier (ppc_x64.cpp): a MIR block's prologue, its exits linked in place, each `offset` the byte
+    // offset of a jmp's 4-byte displacement (aligned, so written whole while other threads run it).
+    bool x64{};
     std::vector<site> sites;
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
@@ -327,6 +345,15 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
 // much as the direct tier (mode 1); "only", CI + MIR alone (mode 2). compile_trace chooses.
 std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
 int mir_tier_mode();
+// The x86-64 tier (ppc_x64.cpp): the same native block from an emitter of its own, or null where it declines (another
+// host, no x86-64-v3, a trace it cannot start). XBOX360_JIT_X64=0: off.
+std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
+bool x64_tier();
+// What native code calls in C (ppc_mir.cpp): hostcall, and a pure VMX instruction's interpreter handler, each with the host
+// rounding to nearest around it. trace_waits_only: a loop that only waits for another thread's store.
+u64 native_run_host_call(core *c, u64 op, u64 cia, i64 *budget);
+u64 native_run_handler(core *c, u64 op, u64 exec);
+bool trace_waits_only(const trace &t);
 // The MIR tier's prologue before its code (the budget's load, the guard's store): their sizes on this host.
 u32 mir_prologue_budget_bytes();
 u32 mir_prologue_guard_bytes(bool free_layout);
@@ -344,6 +371,7 @@ void *ret_stub();
 // The run state's words (ci::run_state's entry_sp, entry_lr) the entry stub keeps the chain's
 // entry sp and x30 in.
 constexpr u32 RS_ENTRY_SP = 104, RS_ENTRY_LR = 112;
+constexpr u32 RS_SPILLS = 24;
 // A chain's entry (preserve-none, x20-x23 the handler's arguments, x24 the handler): sp and x30
 // into x22's run state, then on to the handler. Null where no pool.
 void *entry_stub();

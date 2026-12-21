@@ -3424,4 +3424,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     return made;
 }
 
+u64 native_run_host_call(core *c, u64 op, u64 cia, i64 *budget) { return host_call_from_mir(c, op, cia, budget); }
+u64 native_run_handler(core *c, u64 op, u64 exec) { return interpret_from_mir(c, op, exec); }
+bool trace_waits_only(const trace &t) { return waits_only(t); }
+
 } // namespace PPC::jit

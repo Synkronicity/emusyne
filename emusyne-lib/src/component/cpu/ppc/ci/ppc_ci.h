@@ -81,6 +81,8 @@ struct run_state {
     // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode): for
     // data addresses (fold), for PCs (fold_pc). The FP/VEC-off states take fold alone (engine::enter).
     bool fold{}, fold_pc{};
+    // The x86-64 JIT tier's scratch words (a lazy compare's operands whose registers were written since, MXCSR).
+    u64 spill[jit::RS_SPILLS]{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
 #if defined(__APPLE__) || defined(_WIN32)
     jmp_buf jump{};
@@ -249,6 +251,8 @@ struct engine_thread_state {
 // the exits and helpers; ready where each field is within reach and the host gave a code pool. A
 // test harness takes the same (emusyne-tests' ppc-jit-diff).
 jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool profile);
+// The guest state native code held in the host's registers at a fault site, into the core.
+void restore_site(core &c, const jit::site &at, const u64 *gprs, const u64 *simd);
 // Whether native FP code may run for this core (MSR[FP] set, FPSCR[NI] clear) and native VMX code
 // (MSR[VEC] set, VSCR[NJ] set): engine::enter's choice of context, a test harness's too.
 bool fp_off(const core &c);

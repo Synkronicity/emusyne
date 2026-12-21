@@ -1659,7 +1659,9 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // FPSCR[RN] other than nearest: the chain runs the host in that mode (native FP follows it;
     // VMX's arithmetic and the devices' code set nearest around themselves).
     const u32 rn = jit && !rn_off() ? c.regs.fpscr & 3 : 0;
-    const u64 fpcr = rn ? host_fpcr() : 0;
+    // (The x86-64 tier's VMX runs in an MXCSR of its own, which a fault or a loop's guard leaves from: put back here.)
+    const bool keeps = rn || (jit && jit::x64_tier());
+    const u64 fpcr = keeps ? host_fpcr() : 0;
     if (rn) set_host_fpcr(with_guest_rounding(fpcr, rn)), ++stats.rn_entries;
     tls.in_chain = true;
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
@@ -1678,7 +1680,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     }
     std::atomic_signal_fence(std::memory_order_seq_cst);
     tls.in_chain = false;
-    if (rn) set_host_fpcr(fpcr);
+    if (keeps) set_host_fpcr(fpcr);
     stats.native_run += er->native;
     er->native = 0;
     const u32 thread_index = static_cast<u32>(c.regs.pir) & 7;
@@ -1881,7 +1883,7 @@ static void restore_vectors(core &c, const jit::site &at, const u64 *simd, const
 // A native site's dirty guest state into the register file, from the fault context (its GPRs, the
 // site's constants and compares, its SIMD registers): GPRs, LR, CTR, all of XER, then XER[CA], then
 // the CR fields (their SO is XER's there), then the FPRs and VRs (jit::site's keys).
-static void restore_site(core &c, const jit::site &at, const u64 *gprs, const u64 *simd) {
+void restore_site(core &c, const jit::site &at, const u64 *gprs, const u64 *simd) {
     using S = jit::site;
     for (u32 r = 0; r < 32; ++r)
         if (at.dirty >> r & 1) c.regs.gpr[r] = jit::site_value(at, r, gprs);
@@ -1892,6 +1894,18 @@ static void restore_site(core &c, const jit::site &at, const u64 *gprs, const u6
         c.regs.xer = (c.regs.xer & ~(1u << 29)) | static_cast<u32>(jit::site_value(at, S::KEY_CA, gprs) & 1) << 29;
     for (u32 f = 0; f < 8; ++f)
         if (at.dirty >> (S::KEY_CR + f) & 1) c.regs.crf[f] = jit::site_cr(at, f, gprs, c.regs.xer);
+    // The lazy fcmps (their operands as they are, before restore_vectors writes the register file).
+    for (const S::fp_compare &f : at.fp_compares) {
+        const auto value = [&](u8 place, u8 base, i32 disp) {
+            double v;
+            std::memcpy(&v, place == S::HOME ? reinterpret_cast<const u8 *>(gprs[base]) + disp : reinterpret_cast<const u8 *>(&simd[2 * place]), 8);
+            return v;
+        };
+        const double a = value(f.a, f.base_a, f.disp_a), b = value(f.b, f.base_b, f.disp_b);
+        const u8 bits = a < b ? 8 : a > b ? 4 : a == b ? 2 : 1;
+        if (f.field < 8) c.regs.crf[f.field] = bits;
+        else c.regs.fpscr = (c.regs.fpscr & ~0xf000u) | static_cast<u32>(bits) << 12;
+    }
     restore_vectors(c, at, simd, gprs);
 }
 
@@ -2316,6 +2330,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.guards = guards && L.fpr + 256 < 32768 && L.fpscr < 16384 && L.vr + 128 * 16 < 65536;
     L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
     L.rs_exit = rs_at(&rs.exit);
+    L.rs_spill = rs_at(&rs.spill[0]);
     L.rs_native = rs_at(&rs.native);
     L.rs_calls = rs_at(&rs.calls[0]);
     L.rs_count = rs_at(&rs.count);

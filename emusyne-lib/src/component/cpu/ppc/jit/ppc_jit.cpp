@@ -3991,6 +3991,14 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     if (!to.free_layout) skip = to.guarded && covered ? budget_bytes + guard_bytes : budget_bytes;
     else skip = (to.entry_guard && to.ea > b.ea && covered ? guard_bytes : 0) + (cycle_tally ? 4 : 0);
     const u8 *target = to.code + skip;
+    // An x86-64 tier's exit: its jmp's displacement, written whole (an aligned word).
+    if (b.x64) {
+        u8 *const at = b.code + offset;
+        const i64 distance = reinterpret_cast<i64>(target) - reinterpret_cast<i64>(at + 4);
+        if (distance != static_cast<i32>(distance)) return false;
+        __atomic_store_n(reinterpret_cast<i32 *>(at), static_cast<i32>(distance), __ATOMIC_RELEASE);
+        return true;
+    }
     // A MIR block's exit jumps to what its link word holds.
     if (b.mir) {
         if (!b.link_words) return false;
@@ -4045,7 +4053,13 @@ u8 site_cr(const site &s, u32 field, const u64 *gprs, u32 xer) {
             const bool lt = c.is_signed ? n != v : !carry, gt = c.is_signed ? !z && n == v : carry && !z;
             return static_cast<u8>((lt ? 8 : 0) | (gt ? 4 : 0) | (z ? 2 : 0) | so);
         }
-        const u64 a = site_place(s, key, c.a, c.ka, gprs), b = site_place(s, key, c.b, c.kb, gprs);
+        const auto operand = [&](u8 place, u64 constant, u8 base, i32 disp) {
+            u64 v;
+            if (place == site::HOME) std::memcpy(&v, reinterpret_cast<const u8 *>(gprs[base]) + disp, 8);
+            else v = site_place(s, key, place, constant, gprs);
+            return !c.word ? v : c.is_signed ? static_cast<u64>(static_cast<i64>(static_cast<i32>(v))) : static_cast<u64>(static_cast<u32>(v));
+        };
+        const u64 a = operand(c.a, c.ka, c.base_a, c.disp_a), b = operand(c.b, c.kb, c.base_b, c.disp_b);
         const bool lt = c.is_signed ? static_cast<i64>(a) < static_cast<i64>(b) : a < b;
         const bool gt = c.is_signed ? static_cast<i64>(a) > static_cast<i64>(b) : a > b;
         return static_cast<u8>((lt ? 8 : 0) | (gt ? 4 : 0) | (a == b ? 2 : 0) | so);
@@ -4111,6 +4125,20 @@ std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace 
 // only where MIR declines the trace outright.
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     const int mir = mir_tier_mode();
+    // x86-64: its own emitter first; where that stops before an instruction it has no form for, MIR's block if MIR goes further.
+    if (mir == 2 && x64_tier()) {
+        u32 x64_end = 0;
+        auto nb = compile_trace_x64(L, t, sf, &x64_end, free_layout);
+        if (nb && !x64_end) {
+            if (ends_at_op) *ends_at_op = 0;
+            return nb;
+        }
+        u32 mir_end = 0;
+        auto m = compile_trace_mir(L, t, sf, &mir_end, free_layout);
+        const bool take_mir = m && (!nb || m->n > nb->n);
+        if (ends_at_op) *ends_at_op = take_mir || !nb ? mir_end : x64_end;
+        return take_mir ? std::move(m) : std::move(nb);
+    }
     if (mir == 2)
         if (auto nb = compile_trace_mir(L, t, sf, ends_at_op, free_layout)) return nb;
     u32 direct_end = 0;

@@ -378,6 +378,8 @@ set(SOURCE_LIST
         "src/component/cpu/ppc/jit/ppc_jit.h"
         "src/component/cpu/ppc/jit/ppc_jit.cpp"
         "src/component/cpu/ppc/jit/ppc_mir.cpp"
+        "src/component/cpu/ppc/jit/ppc_x64.cpp"
+        "src/component/cpu/ppc/jit/x64.h"
         "src/system/xbox360/xbox360.h"
         "src/system/xbox360/xbox360.cpp"
         "src/system/xbox360/xbox360_bus.h"
