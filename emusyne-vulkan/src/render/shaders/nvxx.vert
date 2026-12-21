@@ -28,6 +28,9 @@ layout(location=7) noperspective out float v_q;
 layout(location=8) flat out vec4 v_diffuse_flat;
 layout(location=9) flat out vec4 v_specular_flat;
 layout(location=10) noperspective out float v_line;
+#ifdef NVXX_EYE_CUT
+out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[1]; };
+#endif
 // How far a scaled target's corner on the first pixel's centre was moved to the edge (below), for the fragment
 // stage's check of a draw that reads the pixel it draws.
 layout(location=12) noperspective out vec2 v_snap;
@@ -270,6 +273,13 @@ void main() {
         }
     }
     gl_Position = vec4(ndc, z, 1.0) * side;
+#ifdef NVXX_EYE_CUT
+    // Every triangle cut a little before the eye's plane, NVIDIA's own clip there being wrong at times: Mercenaries' sky,
+    // whose triangles reach from before the eye to behind it, filled half the menu with white, or a wedge along two of
+    // the screen's 64-pixel columns, by what the GPU had drawn before. What lies past the cut would be a thousand
+    // screens away.
+    gl_ClipDistance[0] = gl_Position.w - 1.0 / 1024.0;
+#endif
     // Where the rasteriser's clip by depth is off (range_by_pixel), the z the fragment stage culls by: gl_FragCoord.z may
     // come clamped to the buffer.
     if (!widened) v_line = (pc.flags & 0x400000u) != 0u ? z : 0.0;

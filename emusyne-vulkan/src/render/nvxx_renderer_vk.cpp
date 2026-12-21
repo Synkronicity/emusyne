@@ -53,6 +53,18 @@ const u32 nvxx_plane_wrap_vertex_spv[] = {
 const u32 nvxx_stereo_plane_wrap_vertex_spv[] = {
 #include "nvxx_stereo_plane_wrap.vert.spv.inc"
 };
+const u32 nvxx_cut_vertex_spv[] = {
+#include "nvxx_cut.vert.spv.inc"
+};
+const u32 nvxx_stereo_cut_vertex_spv[] = {
+#include "nvxx_stereo_cut.vert.spv.inc"
+};
+const u32 nvxx_wrap_cut_vertex_spv[] = {
+#include "nvxx_wrap_cut.vert.spv.inc"
+};
+const u32 nvxx_stereo_wrap_cut_vertex_spv[] = {
+#include "nvxx_stereo_wrap_cut.vert.spv.inc"
+};
 const u32 nvxx_fragment_spv[] = {
 #include "nvxx.frag.spv.inc"
 };
@@ -522,6 +534,10 @@ u64 shader_hash() {
     add(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv);
     add(nvxx_plane_wrap_vertex_spv, sizeof nvxx_plane_wrap_vertex_spv);
     add(nvxx_stereo_plane_wrap_vertex_spv, sizeof nvxx_stereo_plane_wrap_vertex_spv);
+    add(nvxx_cut_vertex_spv, sizeof nvxx_cut_vertex_spv);
+    add(nvxx_stereo_cut_vertex_spv, sizeof nvxx_stereo_cut_vertex_spv);
+    add(nvxx_wrap_cut_vertex_spv, sizeof nvxx_wrap_cut_vertex_spv);
+    add(nvxx_stereo_wrap_cut_vertex_spv, sizeof nvxx_stereo_wrap_cut_vertex_spv);
     add(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
     add(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
     add(nvxx_depth_plane_fragment_spv, sizeof nvxx_depth_plane_fragment_spv);
@@ -873,8 +889,15 @@ bool NVxx_renderer::setup(vk_context *context) {
         std::fprintf(stderr, "\nNVxx_renderer: stereo (two eyes a target, multiview%s)",
                      flat_2d ? "" : "; 2D at its own w too");
     }
-    vertex_shader = stereo ? load_draw_shader(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv)
-                           : load_draw_shader(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
+    // NVIDIA's rasteriser goes wrong at times on triangles that reach behind the eye, and is given none (nvxx.vert).
+    bool eye_cut = ctx->clip_distance && ctx->props.vendorID == 0x10de;
+    if (const char *value = test_env("NVXX_EYE_CUT")) eye_cut = ctx->clip_distance && std::atoi(value) != 0;
+    if (eye_cut)
+        vertex_shader = stereo ? load_draw_shader(nvxx_stereo_cut_vertex_spv, sizeof nvxx_stereo_cut_vertex_spv)
+                               : load_draw_shader(nvxx_cut_vertex_spv, sizeof nvxx_cut_vertex_spv);
+    else
+        vertex_shader = stereo ? load_draw_shader(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv)
+                               : load_draw_shader(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
     // AMD's rasterisers interpolate w wrongly across what clipping at the eye's plane leaves of a triangle
     // (Riddick's shadow volumes); NVIDIA's and Apple's draw them right, and pay nothing for the plane.
     w_plane = ctx->fragment_barycentric && ctx->props.vendorID == 0x1002; // AMD
@@ -888,8 +911,12 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (w_plane)
         plane_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv)
                                      : load_draw_shader(nvxx_plane_vertex_spv, sizeof nvxx_plane_vertex_spv);
-    wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv)
-                                : load_draw_shader(nvxx_wrap_vertex_spv, sizeof nvxx_wrap_vertex_spv);
+    if (eye_cut)
+        wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_wrap_cut_vertex_spv, sizeof nvxx_stereo_wrap_cut_vertex_spv)
+                                    : load_draw_shader(nvxx_wrap_cut_vertex_spv, sizeof nvxx_wrap_cut_vertex_spv);
+    else
+        wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv)
+                                    : load_draw_shader(nvxx_wrap_vertex_spv, sizeof nvxx_wrap_vertex_spv);
     if (plane_vertex_shader)
         plane_wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_wrap_vertex_spv, sizeof nvxx_stereo_plane_wrap_vertex_spv)
                                           : load_draw_shader(nvxx_plane_wrap_vertex_spv, sizeof nvxx_plane_wrap_vertex_spv);
