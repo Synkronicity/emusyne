@@ -1250,9 +1250,19 @@ static bool ci_watched(u64 ea) {
         const u64 a = std::strtoull(v, &end, 16);
         return std::pair<u64, u64>{a, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : a + 4};
     }();
-    static std::atomic<int> said{0};
+    // XBOX360_CI_WATCH_SKIP=n: the first n watched events passed over (a later part of the run).
+    static const long long skip = std::getenv("XBOX360_CI_WATCH_SKIP") ? std::atoll(std::getenv("XBOX360_CI_WATCH_SKIP")) : 0;
+    static std::atomic<long long> said{0};
     const u64 low = ea & 0xffffffffull;
-    return low >= range.first && low < range.second && said.fetch_add(1, std::memory_order_relaxed) < 200;
+    if (low < range.first || low >= range.second) return false;
+    const long long n = said.fetch_add(1, std::memory_order_relaxed);
+    return n >= skip && n < skip + 200;
+}
+
+// XBOX360_CI_WATCH_JOB=address (hex): that block's compile jobs, what each returned and what adopt did.
+static bool job_watched(u64 ea) {
+    static const u64 at = std::getenv("XBOX360_CI_WATCH_JOB") ? std::strtoull(std::getenv("XBOX360_CI_WATCH_JOB"), nullptr, 16) : ~0ull;
+    return (ea & 0xffffffffull) == (at & 0xffffffffull);
 }
 
 block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
@@ -1911,6 +1921,20 @@ void engine::link_native(block *b) {
     }
 }
 
+// A block that got hot inside a run the loop does not look at (the CI's run after a guard, a block run once
+// unpublished): its entry count passed HOT there and would never equal it again, so the block would never be
+// compiled (CoD2's audio loop, 2026-12-21: 79,000 entries in the CI). Its next entry, in the loop, leaves hot again.
+void engine::rearm_hot(core &c) {
+    u32 physical{};
+    if (!m.code_page(m.opaque, c, c.regs.pc, physical)) return;
+    const u64 key = (static_cast<u64>(static_cast<u32>(c.regs.pc)) << 32) | physical | (c.mode64() ? 1ull << 31 : 0);
+    const std::lock_guard held(lock);
+    if (auto found = blocks.find(key); found != blocks.end() && !found->second->native_tried) {
+        found->second->cells[0].p.entry.unused = HOT - 1;
+        ++stats.hot_rearmed;
+    }
+}
+
 void engine::run_ci_once(core &c, run_state &rs, block *b) {
     rs.exit = exit_kind::none;
     const i64 b0 = rs.budget;
@@ -1923,6 +1947,8 @@ void engine::run_ci_once(core &c, run_state &rs, block *b) {
         finish_slice(c, rs);
     } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
         step(c, rs);
+    } else if (rs.exit == exit_kind::hot) {
+        rearm_hot(c);
     }
 }
 
@@ -2160,6 +2186,11 @@ bool engine::work_one() {
         const compile_timer timed{compile_ns};
         nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
                         : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
+        if (job_watched(job.ea)) {
+            std::fprintf(stderr, "[ci-job] %08llx compiled (%s, %zu segments): %s, %u instructions, ends before %08x\n",
+                         static_cast<unsigned long long>(job.ea), job.traced ? "a trace" : "the block's words", job.t.segments.size(),
+                         nb ? "native code" : "nothing", nb ? nb->n : 0u, ended_at);
+        }
     }
     {
         const std::lock_guard held(jobs_lock);
@@ -2192,9 +2223,16 @@ void engine::adopt() {
         // Built for the other layout (free running started or stopped since it was queued): dropped.
         const bool other_layout = d.nb && d.nb->free_layout != free_layouts();
         if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed || other_layout) {
+            if (job_watched(d.store_key >> 32))
+                std::fprintf(stderr, "[ci-job] %08llx dropped: block %s, serial %s, native already %d, pages changed %d, other layout %d\n",
+                             static_cast<unsigned long long>(d.store_key >> 32), found == blocks.end() ? "gone" : "there",
+                             found != blocks.end() && found->second->serial != d.serial ? "rebuilt" : "same",
+                             found != blocks.end() && found->second->native != nullptr, pages_changed, other_layout);
             ++stats.native_stale;
             continue;
         }
+        if (job_watched(d.store_key >> 32))
+            std::fprintf(stderr, "[ci-job] %08llx adopted: %s\n", static_cast<unsigned long long>(d.store_key >> 32), d.nb ? "native code attached" : "nothing to attach");
         block *b = found->second.get();
         // A trace through other pages: dropped with its block when one of them changes.
         if (d.nb)
@@ -2393,6 +2431,8 @@ u64 engine::run(core &c, u64 budget) {
         const i64 before = rs.budget;
         if (profile) c.profile_pc = static_cast<u32>(pc);
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
+        mine.entered_code = p[-1];
+        mine.entered_pc = pc;
         enter(c, rs, reinterpret_cast<handler>(p[-1]), reinterpret_cast<const cell *>(p[-2]));
         if (mine.kicked) {
             // A kick took the budget: what it took back, and out (the chain left at its next charge,
@@ -2456,6 +2496,8 @@ u64 engine::run(core &c, u64 budget) {
                         finish_slice(c, rs);
                     } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
                         if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
+                    } else if (rs.exit == exit_kind::hot) {
+                        rearm_hot(c);
                     }
                 }
                 break;
@@ -2477,6 +2519,53 @@ u64 engine::run(core &c, u64 budget) {
                         ram && m.data_page && m.data_page(m.opaque, c, c.regs.pc, false, physical))
                         word = load_be32(ram + physical);
                     note_exit(c.regs.pc, word);
+                }
+                if (ci_watched(c.regs.pc)) {
+                    // Watched: the block at the exit, and what the aperture holds for it now.
+                    u32 physical{};
+                    const bool page = m.code_page(m.opaque, c, c.regs.pc, physical);
+                    const u64 key = (static_cast<u64>(static_cast<u32>(c.regs.pc)) << 32) | physical | (c.mode64() ? 1ull << 31 : 0);
+                    const std::lock_guard held(lock);
+                    const auto found = page ? blocks.find(key) : blocks.end();
+                    block *b = found != blocks.end() ? found->second.get() : nullptr;
+                    void *const *slot = rs.aperture ? *reinterpret_cast<void *const *const *>(rs.aperture + (static_cast<u64>(static_cast<u32>(c.regs.pc)) << 1)) : nullptr;
+                    {
+                        const auto nf = by_code.find(reinterpret_cast<uintptr_t>(mine.entered_code));
+                        std::fprintf(stderr, "[ci-watch]   the chain was entered at %08llx: %s", static_cast<unsigned long long>(mine.entered_pc),
+                                     nf != by_code.end() ? "native code" : "the CI's cells");
+                        if (nf != by_code.end()) std::fprintf(stderr, " (%u instructions, %zu segments, %zu sites)", nf->second->n, nf->second->segments.size(), nf->second->sites.size());
+                        std::fprintf(stderr, "\n");
+                    }
+                    std::fprintf(stderr, "[ci-watch] interp exit %08llx: msr %llx fpscr %x; block %s, native %d, tried %d, count %u; aperture %s\n",
+                                 static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.msr), c.regs.fpscr,
+                                 b ? "built" : "none", b && b->native, b && b->native_tried, b ? b->cells[0].p.entry.unused : 0u,
+                                 !b ? "-" : b->native && slot == b->native->P() ? "native" : slot == b->P() ? "the CI's" : "other");
+                    // The blocks that end at it (their cells, then an interpreter cell here).
+                    if (page) {
+                        if (auto bp = by_page.find(physical >> 12); bp != by_page.end())
+                            for (block *x : bp->second)
+                                if (x != b && x->physical + 4 * x->n == physical) {
+                                    void *const *xs = rs.aperture ? *reinterpret_cast<void *const *const *>(rs.aperture + (static_cast<u64>(static_cast<u32>(x->ea)) << 1)) : nullptr;
+                                    const auto cov = pending_cover.find(x->physical);
+                                    std::fprintf(stderr, "[ci-watch]   ending here: block %08llx (%u instructions), native %d, tried %d, count %u, covered %s; aperture %s\n",
+                                                 static_cast<unsigned long long>(x->ea), x->n, x->native != nullptr, x->native_tried, x->cells[0].p.entry.unused,
+                                                 cov != pending_cover.end() ? "yes" : "no",
+                                                 x->native && xs == x->native->P() ? "native" : xs == x->P() ? "the CI's" : "other");
+                                }
+                    }
+                    // The instruction before's block too (a loop's head just before a watched exit).
+                    const u64 prev = c.regs.pc - 4;
+                    u32 pphys{};
+                    if (m.code_page(m.opaque, c, prev, pphys)) {
+                        const u64 pkey = (static_cast<u64>(static_cast<u32>(prev)) << 32) | pphys | (c.mode64() ? 1ull << 31 : 0);
+                        const auto pf = blocks.find(pkey);
+                        block *pb = pf != blocks.end() ? pf->second.get() : nullptr;
+                        void *const *pslot = rs.aperture ? *reinterpret_cast<void *const *const *>(rs.aperture + (static_cast<u64>(static_cast<u32>(prev)) << 1)) : nullptr;
+                        std::fprintf(stderr, "[ci-watch]   before it %08llx: block %s, native %d, tried %d, count %u, native ends after %u of %u; aperture %s\n",
+                                     static_cast<unsigned long long>(prev), pb ? "built" : "none", pb && pb->native, pb && pb->native_tried,
+                                     pb ? pb->cells[0].p.entry.unused : 0u, pb && pb->native ? pb->native->n : 0u, pb ? static_cast<u32>(pb->jit_words.size()) : 0u,
+                                     !pb ? "-" : pb->native && pslot == pb->native->P() ? "native" : pslot == pb->P() ? "the CI's" : "other");
+                    }
                 }
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
@@ -2519,6 +2608,20 @@ u64 engine::run(core &c, u64 budget) {
                             // Inside a queued trace: hot again later, once that is in (it will not be entered then, mostly).
                             b->cells[0].p.entry.unused = 0;
                             ++stats.covered_waits;
+                            static std::atomic<int> told{0};
+                            if (std::getenv("XBOX360_CI_WATCH") && (at & 0xffffffffull) == (std::strtoull(std::getenv("XBOX360_CI_WATCH"), nullptr, 16) & 0xffffffffull) &&
+                                told.fetch_add(1) < 400) {
+                                size_t position = ~size_t{0}, length = 0;
+                                {
+                                    const std::lock_guard q(jobs_lock);
+                                    length = jobs.size();
+                                    for (size_t i = 0; i < jobs.size(); ++i)
+                                        if (jobs[i].store_key == covered->second) { position = i; break; }
+                                }
+                                std::fprintf(stderr, "[ci-watch] %08llx waits for the trace from %08llx: %s (queue %zu long)\n",
+                                             static_cast<unsigned long long>(at), static_cast<unsigned long long>(covered->second >> 32),
+                                             position == ~size_t{0} ? "being compiled or done, not adopted" : ("queued at " + std::to_string(position)).c_str(), length);
+                            }
                         } else {
                             b->native_tried = true;
                             if (!charged(b->ea)) enqueue(c, b, store_key), queued_here = true;
@@ -2877,9 +2980,17 @@ std::atomic<u64> exit_count{};
 
 // The instruction word at each address sampled (the census's), last seen; 0 where it did not translate as RAM.
 std::array<std::atomic<u64>, EXIT_RING> exit_words{};
+// The whole run's exits by instruction (one in 16, as the ring), the census's other table.
+static std::atomic<u64> g_exits_by_op[1024];
+static std::atomic<const char *> g_exit_op_names[1024];
 void engine::note_exit(u64 pc, u32 word) {
     const u64 n = exit_count.fetch_add(1, std::memory_order_relaxed);
     if (n & 15) return;
+    if (const op_entry *e = word ? decode(word) : nullptr) {
+        const unsigned id = static_cast<unsigned>(e->id) & 1023;
+        g_exits_by_op[id].fetch_add(1, std::memory_order_relaxed);
+        g_exit_op_names[id].store(e->name, std::memory_order_relaxed);
+    } else g_exits_by_op[1023].fetch_add(1, std::memory_order_relaxed);
     exit_ring[(n >> 4) & (EXIT_RING - 1)].store(pc | 1, std::memory_order_relaxed);
     exit_words[(n >> 4) & (EXIT_RING - 1)].store(u64{word} | u64{static_cast<u32>(pc)} << 32, std::memory_order_relaxed);
 }
@@ -2912,6 +3023,19 @@ void engine::dump_native_map(const char *path) {
 }
 
 void engine::print_exit_census() const {
+    {
+        std::vector<std::pair<u64, unsigned>> ops;
+        u64 all = 0;
+        for (unsigned i = 0; i < 1024; ++i)
+            if (const u64 v = g_exits_by_op[i].load(std::memory_order_relaxed)) ops.emplace_back(v, i), all += v;
+        std::sort(ops.begin(), ops.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        std::fprintf(stderr, "[ppc ci] exits to the interpreter over the run, by instruction (one in 16 sampled, %llu):", static_cast<unsigned long long>(all));
+        for (size_t i = 0; i < ops.size() && i < 24; ++i) {
+            const char *name = ops[i].second == 1023 ? "(word unread)" : g_exit_op_names[ops[i].second].load();
+            std::fprintf(stderr, "%s %s %.1f%%", i % 8 ? "" : "\n  ", name ? name : "?", 100.0 * static_cast<double>(ops[i].first) / static_cast<double>(std::max<u64>(all, 1)));
+        }
+        std::fprintf(stderr, "\n");
+    }
     std::unordered_map<u64, u64> by_pc;
     u64 total = 0;
     for (const auto &e : exit_ring)
@@ -2952,9 +3076,10 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.pc64_exits), static_cast<unsigned long long>(s.invalidated_blocks),
                  static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
-    std::fprintf(stderr, "[ppc-ci] compiles: %llu queued, %llu hot blocks waited for a queued trace, at most %llu queued at once\n",
+    std::fprintf(stderr, "[ppc-ci] compiles: %llu queued, %llu hot blocks waited for a queued trace, at most %llu queued at once; "
+                         "%llu hot exits taken up again (made outside the loop)\n",
                  static_cast<unsigned long long>(s.native_queued), static_cast<unsigned long long>(s.covered_waits),
-                 static_cast<unsigned long long>(s.most_queued));
+                 static_cast<unsigned long long>(s.most_queued), static_cast<unsigned long long>(s.hot_rearmed));
     std::fprintf(stderr, "[ppc-ci] chain ends: %llu kicks, %llu leave_soon, %llu yield exits, %llu event exits; %llu runs (%.0f instructions "
                          "given each), %llu returned with budget left\n",
                  static_cast<unsigned long long>(s.kicks_called), static_cast<unsigned long long>(s.leave_soon_called),

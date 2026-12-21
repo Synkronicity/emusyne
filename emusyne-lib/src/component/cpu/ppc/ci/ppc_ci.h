@@ -201,7 +201,7 @@ struct counters {
     u64 exit_context_kicks{}, armed_kicks{}, disarm_ticks{};
     // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls, and runs given each budget.
     u64 kicks_called{}, leave_soon_called{}, runs{}, run_budget{}, runs_with_budget_left{}; // (racy counts: a report)
-    u64 covered_waits{}, most_queued{};
+    u64 covered_waits{}, most_queued{}, hot_rearmed{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Keyed blocks built (key folding), and chains entered at a folded PC.
@@ -238,6 +238,9 @@ struct engine_thread_state {
     bool free{}, armed{};
     // A kick moved the chain's native code to the exit context.
     bool exited{};
+    // The code the run loop last entered, and its pc (XBOX360_CI_WATCH's report).
+    const void *entered_code{};
+    u64 entered_pc{};
 };
 
 // The JIT's layout from a real core and run state, as engine::run takes it: every field's offset,
@@ -449,6 +452,7 @@ struct engine {
     std::atomic<u32> queued{0};
     std::atomic<bool> any_done{false};
     void enqueue(core &c, block *b, u64 store_key);
+    void rearm_hot(core &c);
     void adopt();
     void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
     // Hard links (rule 6): a native block's slots linked to their targets' native code where it

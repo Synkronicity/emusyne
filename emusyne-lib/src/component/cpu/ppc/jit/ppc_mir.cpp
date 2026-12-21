@@ -2707,7 +2707,12 @@ bool plain_body(const u32 *w, size_t n) {
 
 } // namespace
 
+// This thread's last compile's outcome (the watch's: the global tallies mix the compile threads').
+thread_local const char *tl_outcome = "";
+thread_local char tl_outcome_detail[160];
 std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
+    tl_outcome = "declined before compiling";
+    tl_outcome_detail[0] = 0;
 #if !defined(__aarch64__) && !defined(__x86_64__)
     return nullptr; // its pinned registers and preserve-none functions: AArch64's and x86-64's
 #endif
@@ -2762,12 +2767,25 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             u64 after[6];
             read(after);
             static const char *const names[6]{"made", "MIR refused", "framed", "recipe", "moved", "empty"};
-            std::string what;
-            for (int k = 0; k < 6; ++k)
-                if (after[k] != before[k]) what += std::string(what.empty() ? "" : "+") + names[k];
-            std::fprintf(stderr, "[ppc-mir] watch #%u at %08llx: %zu segments, %zu words first; %s; stopped before op %u\n", id,
+            (void)names;
+            std::string what = std::string(tl_outcome) + (tl_outcome_detail[0] ? std::string(" (") + tl_outcome_detail + ")" : "");
+            std::fprintf(stderr, "[ppc-mir] watch #%u at %08llx: %zu segments, %zu words first; %s; stopped before op %u; segments", id,
                          static_cast<unsigned long long>(tr.segments[0].ea & 0xffffffffull), tr.segments.size(), tr.segments[0].words.size(),
                          what.empty() ? "nothing counted" : what.c_str(), ends ? *ends : 0u);
+            for (const trace_segment &sg : tr.segments)
+                std::fprintf(stderr, " %08llx+%zu", static_cast<unsigned long long>(sg.ea & 0xffffffffull), sg.words.size());
+            std::fprintf(stderr, "\n");
+            // The first few watched compiles' code (XBOX360_JIT_MIR_WATCH_DIS=n: that many).
+            static std::atomic<int> shown{0};
+            static const int show = std::getenv("XBOX360_JIT_MIR_WATCH_DIS") ? std::atoi(std::getenv("XBOX360_JIT_MIR_WATCH_DIS")) : 0;
+            if (shown.fetch_add(1) < show)
+                for (const trace_segment &sg : tr.segments)
+                    for (size_t i = 0; i < sg.words.size(); ++i) {
+                        char text[96];
+                        const u64 ea = (sg.ea & 0xffffffffull) + 4 * i;
+                        PPC::disassemble(sg.words[i], static_cast<u32>(ea), text, sizeof text);
+                        std::fprintf(stderr, "[ppc-mir]   %08llx %08x %s\n", static_cast<unsigned long long>(ea), sg.words[i], text);
+                    }
         }
     } watch_out{watched, id, t, ends_at_op, {}};
     if (watched) watch_report::read(watch_out.before);
@@ -3068,6 +3086,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 MIR_remove_module(ctx, module);
                 if (n == 0) {
                     ++g_tallies.empty;
+                    tl_outcome = "declined: empty";
                     if (ends_at_op) *ends_at_op = ended_at;
                     return nullptr;
                 }
@@ -3091,6 +3110,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             if (!code || !len || (!X86_HOST && !plain_body(code, len / 4))) {
                 MIR_remove_module(ctx, module);
                 ++g_tallies.framed;
+                tl_outcome = "declined: framed";
                 return nullptr;
             }
             made = std::make_unique<native_block>();
@@ -3192,6 +3212,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                                          static_cast<size_t>(after->offset));
                 }
                 if (!best || best->where.size() != ps.order.size() || !agree) {
+                    tl_outcome = best && best->where.size() == ps.order.size() ? "declined: a site's registers moved" : "declined: a site with no recipe";
+                    std::snprintf(tl_outcome_detail, sizeof tl_outcome_detail, "site %u, instruction %u of segment %u", a.id, ps.instruction, ps.segment);
                     MIR_remove_module(ctx, module);
                     ++(best && best->where.size() == ps.order.size() ? g_tallies.moved : g_tallies.recipe);
                     return nullptr;
@@ -3220,6 +3242,12 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     }
                     if (r >= front::FKEY) {
                         if (w.mode != MIR_OP_VAR || w.u.var < FIRST_VECTOR || w.u.var >= FIRST_VECTOR + VECTORS || s.vcount >= sizeof s.vkey) {
+                            tl_outcome = "declined: a site's FPR/VR not in a vector register or frame slot";
+                            std::snprintf(tl_outcome_detail, sizeof tl_outcome_detail, "key %u, mode %d var %u base %u index %u disp %lld, %u vector keys", r,
+                                          static_cast<int>(w.mode), w.mode == MIR_OP_VAR ? static_cast<unsigned>(w.u.var) : 0u,
+                                          w.mode == MIR_OP_VAR_MEM ? static_cast<unsigned>(w.u.var_mem.base) : 0u,
+                                          w.mode == MIR_OP_VAR_MEM ? static_cast<unsigned>(w.u.var_mem.index) : 0u,
+                                          w.mode == MIR_OP_VAR_MEM ? static_cast<long long>(w.u.var_mem.disp) : 0ll, static_cast<unsigned>(s.vcount));
                             MIR_remove_module(ctx, module);
                             ++g_tallies.recipe;
                             return nullptr;
@@ -3233,6 +3261,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                         s.host[r] = site::CONSTANT;
                         s.constants.push_back({static_cast<u8>(r), w.u.u});
                     } else {
+                        tl_outcome = "declined: a site's GPR not in a register, frame slot or constant";
+                        std::snprintf(tl_outcome_detail, sizeof tl_outcome_detail, "key %u, mode %d", r, static_cast<int>(w.mode));
                         MIR_remove_module(ctx, module);
                         ++g_tallies.recipe;
                         return nullptr;
@@ -3269,10 +3299,16 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
         if (told.fetch_add(1) < 8) std::fprintf(stderr, "[ppc-mir] a trace at %#llx declined: %s\n", static_cast<unsigned long long>(t.segments[0].ea), e.what());
         tls_mir.abandon();
         ++g_tallies.refused;
+        tl_outcome = "refused by MIR";
         return nullptr;
     }
     if (ends_at_op) *ends_at_op = closed ? 0 : ended_at;
     ++g_tallies.made;
+    tl_outcome = closed ? "made, a closed loop" : "made";
+    {
+        const op_entry *e = ended_at ? PPC::decode(ended_at) : nullptr;
+        std::snprintf(tl_outcome_detail, sizeof tl_outcome_detail, "%u instructions, ends before %s", made->n, e && e->name ? e->name : "nothing");
+    }
     if (log_made)
         std::fprintf(stderr, "[ppc-mir] #%u at %#llx: %u instructions, %zu segments%s, %zu sites\n", id,
                      static_cast<unsigned long long>(made->ea), made->n, made->segments.size(), t.loops ? ", a loop" : "",

@@ -3894,13 +3894,23 @@ void *pool_keep(const void *code, size_t bytes) {
 
 #if defined(__x86_64__)
 // x86-64 (preserve-none: the CPU in r12, the cell r13, the run state r14, the aperture r15, the handler rdi): the
-// chain's rsp (its return address on top) and rbp kept in the run state, then the handler.
+// caller's rbp pushed, the chain's rsp (the return address of the call below on top) and rbp kept in the run state,
+// the handler called; back (its own return, or the unwind stub's), the caller's rbp popped. Whatever the chain left in
+// rbp, or a stale run state's restored (the run loop read its locals through a wrong rbp: a write to 0x41, 2026-12-21),
+// the caller gets its own back.
 void *entry_stub() {
-    static void *stub = pool_bytes_stub({
-        0x49, 0x89, 0xA6, disp_byte(RS_ENTRY_SP, 0), disp_byte(RS_ENTRY_SP, 1), disp_byte(RS_ENTRY_SP, 2), disp_byte(RS_ENTRY_SP, 3), // mov [r14+sp], rsp
-        0x49, 0x89, 0xAE, disp_byte(RS_ENTRY_LR, 0), disp_byte(RS_ENTRY_LR, 1), disp_byte(RS_ENTRY_LR, 2), disp_byte(RS_ENTRY_LR, 3), // mov [r14+lr], rbp
-        0xFF, 0xE7,                                                                                                                  // jmp rdi
-    });
+    static void *stub = [] {
+        std::vector<u8> code = {
+            0x55,                                                                                                                       // push rbp
+            0x48, 0x8D, 0x44, 0x24, 0xF8,                                                                                               // lea rax, [rsp-8]
+            0x49, 0x89, 0x86, disp_byte(RS_ENTRY_SP, 0), disp_byte(RS_ENTRY_SP, 1), disp_byte(RS_ENTRY_SP, 2), disp_byte(RS_ENTRY_SP, 3), // mov [r14+sp], rax
+            0x49, 0x89, 0xAE, disp_byte(RS_ENTRY_LR, 0), disp_byte(RS_ENTRY_LR, 1), disp_byte(RS_ENTRY_LR, 2), disp_byte(RS_ENTRY_LR, 3), // mov [r14+lr], rbp
+            0xFF, 0xD7,                                                                                                                 // call rdi
+            0x5D,                                                                                                                       // pop rbp
+            0xC3,                                                                                                                       // ret
+        };
+        return pool_keep(code.data(), code.size());
+    }();
     return stub;
 }
 

@@ -146,11 +146,12 @@ struct site {
         bool nzcv{};
     };
     std::vector<compare> compares;
-    // The FPRs and VRs dirty in NEON registers there (the direct tier's cache, v16-v27): each one's
-    // key (0-127 a VR, 128-159 an FPR) and its host vector register. Native code stores none of
-    // them before an access; the fault handler writes them from the fault context's SIMD registers.
+    // The FPRs and VRs dirty in vector registers there (the direct tier's cache, v16-v27; the MIR tier's, any of x86-64's
+    // 16 XMM registers): each one's key (0-127 a VR, 128-159 an FPR) and its host vector register. Native code stores
+    // none of them before an access; the fault handler writes them from the fault context's SIMD registers. (12 entries
+    // to 2026-12-21: an FP loop keeping more than 12 FPRs in XMM registers had every trace through it declined.)
     u8 vcount{};
-    u8 vkey[12]{}, vhost[12]{};
+    u8 vkey[16]{}, vhost[16]{};
     // FPRs and VRs dirty in the native frame (a VR's 16 bytes, an FPR's 8): vkey's numbering.
     std::vector<slot> vslots;
 };
