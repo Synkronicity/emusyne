@@ -48,6 +48,7 @@ int invoke(void *, void *opaque) noexcept {
 
 BOOL WINAPI counter(LARGE_INTEGER *value) {
     if (!whp::resident()) return native_counter()(value);
+    whp::note_service_caller(2);
     request r;
     if (whp::call_host_service(time_service, &r)) return FALSE;
     *value = r.value;
@@ -56,6 +57,7 @@ BOOL WINAPI counter(LARGE_INTEGER *value) {
 
 void WINAPI system_time(LPFILETIME time) {
     if (!whp::resident()) { native_system_time()(time); return; }
+    whp::note_service_caller(2);
     request r;
     r.system_time = true;
     if (whp::call_host_service(time_service, &r)) std::abort();

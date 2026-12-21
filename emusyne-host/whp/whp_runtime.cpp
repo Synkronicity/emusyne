@@ -1522,8 +1522,34 @@ int host_function(void *, void *request) noexcept {
 }
 }
 
+namespace {
+struct host_function_count {
+    std::atomic<int (*)(void *)> fn{};
+    std::atomic<uint64_t> calls{};
+};
+host_function_count host_function_counts[32];
+}
+void report_host_functions() {
+    const auto *base = reinterpret_cast<const unsigned char *>(GetModuleHandleW(nullptr));
+    std::fprintf(stderr, "[whp] host functions from the VM:");
+    for (const auto &c : host_function_counts) {
+        int (*const fn)(void *) = c.fn.load();
+        if (!fn) break;
+        const char *name = fn == &host_nothing ? "deferred kick" : fn == &host_remote_invalidate ? "remote invalidation"
+                         : fn == &host_vp_sleep ? "VP sleep" : fn == &host_set_event ? "VP wake (event)" : fn == &host_cancel ? "VP kick" : nullptr;
+        if (name) std::fprintf(stderr, " %s %llu;", name, static_cast<unsigned long long>(c.calls.load()));
+        else std::fprintf(stderr, " exe+%llx %llu;", static_cast<unsigned long long>(reinterpret_cast<const unsigned char *>(fn) - base),
+                          static_cast<unsigned long long>(c.calls.load()));
+    }
+    std::fprintf(stderr, "\n");
+}
 int run_on_host(int (*fn)(void *), void *context) {
     if (!resident()) return fn(context);
+    for (auto &c : host_function_counts) {
+        int (*seen)(void *) = c.fn.load(std::memory_order_acquire);
+        if (!seen && c.fn.compare_exchange_strong(seen, fn, std::memory_order_acq_rel)) seen = fn;
+        if (seen == fn) { c.calls.fetch_add(1, std::memory_order_relaxed); break; }
+    }
     host_function_request request{fn, context, -1};
     return whp_host_call(host_function_service, &request) == 0 ? request.result : -1;
 }

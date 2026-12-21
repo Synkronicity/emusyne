@@ -199,6 +199,8 @@ struct counters {
     // chain's pages (the vCPU stopped outside native code), and the time disarming took after (the
     // counter's ticks).
     u64 exit_context_kicks{}, armed_kicks{}, disarm_ticks{};
+    // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls, and runs given each budget.
+    u64 kicks_called{}, leave_soon_called{}, runs{}, run_budget{}, runs_with_budget_left{}; // (racy counts: a report)
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Keyed blocks built (key folding), and chains entered at a folded PC.

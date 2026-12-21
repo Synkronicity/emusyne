@@ -914,6 +914,9 @@ void front::back_edge() {
         const u32 id = site(0);
         I2(MIR_MOV, marked(M(MIR_T_I64, 4096 * (1 + page) + 8, rs), id), R(zero));
         keep_alive(id);
+        // Free running keeps no budget (bud is not loaded): round to the head, as below.
+        jmp(head);
+        return;
     } else if (free) {
         const MIR_reg_t zero = op2(MIR_MOV, K(0));
         const u32 id = site(0);
@@ -1085,7 +1088,10 @@ front::result front::emit_branch(u32 op, std::string_view name) {
 // hostcall from MIR code: the machine's call (run_host_call), its cycles off the budget, the host
 // at nearest around it (the chain may run in the guest's FPSCR[RN] mode), as the direct tier's.
 // 1 where it ran (the PC is where it goes on), 0 where the machine has none.
+// Native code's calls into C (the report's): host calls, and VMX ops the interpreter's handler does.
+std::atomic<u64> mir_host_calls{0}, mir_interpreter_calls{0};
 u64 host_call_from_mir(core *c, u64 op, u64 cia, i64 *budget) {
+    mir_host_calls.fetch_add(1, std::memory_order_relaxed);
     u64 fpcr = 0;
 #if defined(__aarch64__)
     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
@@ -1114,6 +1120,7 @@ u64 host_call_from_mir(core *c, u64 op, u64 cia, i64 *budget) {
 // A pure VMX op's interpreter handler from MIR code, the host at nearest around it (VMX rounds so,
 // and the chain may run in FPSCR[RN]'s mode), as the direct tier's call_interpreter.
 u64 interpret_from_mir(core *c, u64 op, u64 exec) {
+    mir_interpreter_calls.fetch_add(1, std::memory_order_relaxed);
     u64 fpcr = 0;
 #if defined(__aarch64__)
     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
@@ -2675,6 +2682,8 @@ struct tallies {
                          static_cast<unsigned long long>(framed.load()), static_cast<unsigned long long>(recipe.load()),
                          static_cast<unsigned long long>(moved.load()), static_cast<unsigned long long>(empty.load()));
         if (std::getenv("XBOX360_JIT_MIR_REPORT"))
+            std::fprintf(stderr, "[ppc-mir] native code's calls into C: %llu host calls, %llu VMX handlers\n",
+                         static_cast<unsigned long long>(mir_host_calls.load()), static_cast<unsigned long long>(mir_interpreter_calls.load()));
             std::fprintf(stderr, "[ppc-mir] compiling took %.1f ms (both passes, made or declined)\n",
                          static_cast<double>(ns.load()) / 1e6);
     }

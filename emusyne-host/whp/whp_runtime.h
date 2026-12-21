@@ -67,6 +67,9 @@ bool resident();
 // fn(context) outside the VM, where Windows can be called: from resident code through a host service, otherwise at
 // once. -1 when the service cannot run it.
 int run_on_host(int (*fn)(void *), void *context);
+// WHP_SYNC_STATS: run_on_host's calls by function, and a service's callers sampled (whp_sync.cpp's tables; 2 the time service's).
+void report_host_functions();
+void note_service_caller(unsigned table);
 bool set_environment(const char *name, const char *value);
 // CR4.FSGSBASE is on in the VP: code may WRFSBASE.
 bool fsgsbase();

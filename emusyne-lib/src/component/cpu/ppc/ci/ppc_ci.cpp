@@ -1687,6 +1687,7 @@ void engine::link_fill(cell *link, void *const *p) {
 u64 engine::kick_budget(u64 live, bool native, u64 x22) {
     engine_thread_state &t = tls;
     t.kicked = true;
+    if (t.self) ++t.self->stats.kicks_called;
     if (!t.active || !t.in_chain) return 0;
     run_state *const exit_context = contexts[EXIT_CONTEXT];
     // Already on its way out through the exit context: nothing more.
@@ -1715,6 +1716,7 @@ u64 engine::kick_budget(u64 live, bool native, u64 x22) {
 void engine::leave_soon() {
     engine_thread_state &t = tls;
     t.kicked = true;
+    ++stats.leave_soon_called;
     if (!t.active || !t.in_chain) return;
     if (t.active->budget > 0) t.forfeit += t.active->budget;
     t.active->budget = 0;
@@ -2253,6 +2255,8 @@ u64 engine::run(core &c, u64 budget) {
     run_state &rs = context_run_state(engine_serial);
     rs = run_state{};
     rs.budget = static_cast<i64>(budget);
+    ++stats.runs;
+    stats.run_budget += budget;
     // A kick that came since the last run looked (between chunks: the thread's turn, a sleep) is
     // kept: this run ends at once, and the turn looks again. Cleared here, a timer's or an
     // interrupt's kick landing after the turn's look was lost, and free running's native code,
@@ -2532,6 +2536,7 @@ u64 engine::run(core &c, u64 budget) {
                 break;
         }
     }
+    if (rs.budget > 0) ++stats.runs_with_budget_left;
     return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
 }
 
@@ -2894,6 +2899,12 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.pc64_exits), static_cast<unsigned long long>(s.invalidated_blocks),
                  static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
+    std::fprintf(stderr, "[ppc-ci] chain ends: %llu kicks, %llu leave_soon, %llu yield exits, %llu event exits; %llu runs (%.0f instructions "
+                         "given each), %llu returned with budget left\n",
+                 static_cast<unsigned long long>(s.kicks_called), static_cast<unsigned long long>(s.leave_soon_called),
+                 static_cast<unsigned long long>(s.yield_exits), static_cast<unsigned long long>(s.event_exits),
+                 static_cast<unsigned long long>(s.runs), s.runs ? static_cast<double>(s.run_budget) / static_cast<double>(s.runs) : 0.0,
+                 static_cast<unsigned long long>(s.runs_with_budget_left));
     std::vector<std::pair<u64, u64>> pages(s.slow_pages.begin(), s.slow_pages.end());
     std::sort(pages.begin(), pages.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
     std::fprintf(stderr, "[ppc-ci] key folding: %llu keyed blocks built, %llu chains entered at a folded PC", static_cast<unsigned long long>(s.keyed_blocks),
