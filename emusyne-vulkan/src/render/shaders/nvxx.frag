@@ -521,7 +521,9 @@ void main(){
                                        :gl_FragCoord.z;
     depth+=pc.depth_factor*max(abs(dFdx(depth)),abs(dFdy(depth)));
     if((pc.flags&2u)!=0u)depth=clamp(depth,pc.clip_min,pc.clip_max);
-    gl_FragDepth=depth;
+    // Never past the buffer's end: a w-buffer's w rounds a step past it (2002 FIFA World Cup's menus, at the last unit),
+    // and AMD compares such a depth as it is, not clamped, so it fails LEQUAL against a cleared buffer.
+    gl_FragDepth=min(depth,1.0);
 #else
     float depth=gl_FragCoord.z;
 #endif
