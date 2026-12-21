@@ -193,7 +193,11 @@ struct NVxx_renderer {
         std::array<std::array<f32, 4>, 4> tex{};
     };
     // fog: oFog of a program that does not write it.
+    using vertex_attributes = std::array<std::array<f32, 4>, 16>;
     static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f, bool back = false);
+    static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, const vertex_attributes &attributes, f32 fog = 0.f,
+                                   bool back = false);
+    bool batch_attributes(const NVxx::graphics::draw_capture_t &draw, u32 record, vertex_attributes &attributes) const;
     bool screen_shape_draw(const NVxx::graphics::draw_capture_t &draw);
     struct screen_shape_key {
         const void *program{}, *fixed{}, *constants{};
