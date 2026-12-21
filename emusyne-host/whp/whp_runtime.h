@@ -151,9 +151,13 @@ void resident_wait_until(uint64_t counter);
 void resident_halt_until_event(uint64_t counter, const volatile bool *woken);
 struct resident_timer_stats { uint64_t interrupts{}, arms{}, waits{}, halts{}, refused_checkpoints{},
                                        checkpoint_arms{}, checkpoint_hits{}, naps{}, same_arms{},
-                                       wakes{}, wakes_requested{}, lazy_arms{}, early_fires{}, unwanted_fires{}; };
+                                       wakes{}, wakes_requested{}, lazy_arms{}, early_fires{}, unwanted_fires{}, kicks_in_vm{}, kicks_by_host{}; };
 bool resident_nap(uint64_t ticks);
 bool set_resident_wake_handler(timer_handler handler, void *opaque);
+// A kick taken inside the VM: another VP's vp_kick sends the wake vector through its local APIC, and the target's
+// interrupt runs this with the interrupted context (the host's cancel and exit only where it cannot: WHP_HOST_KICKS=1
+// always, a test switch).
+bool set_resident_kick_handler(timer_handler handler, void *opaque);
 void request_resident_wake();
 // Every VP's own APIC timer (the handler is everyone's): this VP's APIC enabled from inside; a wait until woken or
 // an interrupt; its wake cleared; another VP's wake (sticky, an IPI where it halts).

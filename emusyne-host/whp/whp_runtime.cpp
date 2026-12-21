@@ -349,6 +349,8 @@ struct resident_timer_state {
     void *opaque{};
     timer_handler wake_handler{};
     void *wake_opaque{};
+    timer_handler kick_handler{};
+    void *kick_opaque{};
     bool configured{};
     volatile uint64_t armed{};
     volatile uint64_t nap_until{};
@@ -616,6 +618,19 @@ void vp_wake(unsigned vp) {
 bool vp_kick(unsigned vp) {
     if (vp >= max_vps || !vp_slots[vp].created && vp) return false;
     vp_slots[vp].kick_pending.store(true, std::memory_order_release);
+    // Inside the VM: the wake vector through this VP's local APIC to the target's (an intercept, no exit); its interrupt
+    // takes the kick (resident_wake_interrupt). A target outside the VM takes it at its next entry (the run loop looks
+    // at kick_pending first; the interrupt then finds it taken).
+    static const bool host_kicks = test_env("WHP_HOST_KICKS") != nullptr;
+    if (resident() && !host_kicks && apic.kick_handler && apic.regs && my_apic().configured && vp_apics[vp].configured) {
+        uint64_t flags;
+        asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+        apic.regs[0x310 / 4] = vp << 24;                  // ICR high: the destination's APIC ID (its VP index)
+        apic.regs[0x300 / 4] = apic_wake_vector | 0x4000; // ICR low: fixed, physical, assert
+        if (flags & 0x200) asm volatile("sti" ::: "memory");
+        return true;
+    }
+    if (resident()) ++apic.stats.kicks_by_host;
     void *const which = reinterpret_cast<void *>(static_cast<uintptr_t>(vp));
     if (resident()) run_on_host(&host_cancel, which);
     else host_cancel(which);
@@ -922,6 +937,16 @@ bool resident_wake_interrupt(fault_context &context) {
     flush_if_put_off();
     apic.regs[0xB0 / 4] = 0; // EOI
     ++apic.stats.wakes;
+    // A kick sent this way (vp_kick): taken here, as the host's run loop would at the cancel's exit; inside this VP's
+    // own edit of the tables it waits for the edit's end (after_tables_release, the host's way).
+    if (apic.kick_handler && tl_vp != ~0u && vp_slots[tl_vp].kick_pending.load(std::memory_order_acquire)) {
+        if (own_vm_side_holds_tables()) vp_slots[tl_vp].kick_deferred.store(true, std::memory_order_release);
+        else if (vp_slots[tl_vp].kick_pending.exchange(false, std::memory_order_acq_rel)) {
+            ++apic.stats.kicks_in_vm;
+            const timer_registers registers{&context};
+            (void)apic.kick_handler(apic.kick_opaque, context.pc, __rdtsc(), registers);
+        }
+    }
     if (!apic.wake_handler) return true;
     const timer_registers registers{&context};
     const uint64_t next = apic.wake_handler(apic.wake_opaque, context.pc, __rdtsc(), registers);
@@ -931,6 +956,14 @@ bool resident_wake_interrupt(fault_context &context) {
     }
     return true;
 }
+}
+
+bool set_resident_kick_handler(timer_handler handler, void *opaque) {
+    if (state.running || !state.vp) return false;
+    if (handler && !apic.regs) return false;
+    apic.kick_handler = handler;
+    apic.kick_opaque = opaque;
+    return true;
 }
 
 bool set_resident_wake_handler(timer_handler handler, void *opaque) {
@@ -2801,6 +2834,8 @@ bool shutdown() {
                      (unsigned long long)apic.stats.lazy_arms, (unsigned long long)apic.stats.interrupts,
                      (unsigned long long)apic.stats.early_fires, (unsigned long long)apic.stats.unwanted_fires,
                      (unsigned long long)apic.stats.waits, (unsigned long long)apic.stats.halts);
+        std::fprintf(stderr, "[whp] kicks: %llu taken inside the VM, %llu through the host\n", (unsigned long long)apic.stats.kicks_in_vm,
+                     (unsigned long long)apic.stats.kicks_by_host);
         std::fprintf(stderr, "[whp] host services by id:");
         for (size_t i = 0; i != state.calls_by_service.size(); ++i)
             if (const uint64_t n = state.calls_by_service[i].load()) std::fprintf(stderr, " %zu:%llu", i, (unsigned long long)n);

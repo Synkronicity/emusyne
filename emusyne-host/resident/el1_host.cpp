@@ -95,6 +95,14 @@ void set_kick_handler(kick_handler handler, void *opaque) {
                                  whp_kick(whp_kick_opaque, pc, timer_registers{&r});
                              } : nullptr,
                              nullptr);
+    // Inside the VM too (another VP's kick through the local APICs): the interrupted context's registers.
+    whp::set_resident_kick_handler(handler ? +[](void *, uint64_t pc, uint64_t, const whp::timer_registers &interrupted) -> uint64_t {
+                                       if (!whp_kick) return 0; // cleared at a teardown (the runtime keeps its copy while running)
+                                       whp_registers r{interrupted.context, whp::current_vp()};
+                                       whp_kick(whp_kick_opaque, pc, timer_registers{&r});
+                                       return 0;
+                                   } : nullptr,
+                                   nullptr);
 }
 bool kick(unsigned vcpu) { return whp::vp_kick(vcpu); }
 unsigned current_vcpu() { return whp::current_vp(); }
