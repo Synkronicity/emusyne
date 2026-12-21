@@ -444,6 +444,7 @@ void NVxx_renderer::give_row_holder(VkCommandBuffer command, gpu_surface &inner)
 // Splinter Cell draws its scene with its zeta buffer bound and composites its bloom
 // over it with none.
 void NVxx_renderer::take_alias_colour(VkCommandBuffer command, gpu_surface *target) {
+    if (target->is_twin) return; // a console-size copy is drawn, never taken from its target
     gpu_surface *source = latest_alias(target);
     if (source == target) return;
     const VkImageLayout was = source->color_layout;
@@ -583,7 +584,56 @@ NVxx_renderer::gpu_surface *NVxx_renderer::latest_drawn(u32 offset) {
 NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics::tex_stage_t &stage) {
     if (stage.format & (1u << 2)) return nullptr;
     gpu_surface *latest = latest_drawn(stage.offset);
-    return latest && NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format) ? latest : nullptr;
+    if (!latest || !NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format)) return nullptr;
+    if (twin_reads != twin_read::none && latest->twin && latest->twin_valid) [[unlikely]]
+        if (twin_reads == twin_read::mirror ||
+            twin_reader_area > static_cast<u64>(latest->width) * latest->height)
+            return latest->twin;
+    return latest;
+}
+
+NVxx_renderer::gpu_surface *NVxx_renderer::ensure_twin(gpu_surface &surface) {
+    if (surface.twin) return surface.twin;
+    auto *twin = new gpu_surface{};
+    twin->color_offset = surface.color_offset;
+    twin->zeta_offset = surface.zeta_offset;
+    twin->width = surface.width;
+    twin->height = surface.height;
+    twin->pitch = surface.pitch;
+    twin->type = surface.type;
+    twin->format = surface.format;
+    twin->depth = surface.depth;
+    twin->tiny = twin->is_twin = true; // reads_wide: a shrink drawn into it takes the source at the console's size
+    if (!make_color_image(*twin, surface.width, surface.height, scale_one)) {
+        delete twin;
+        return nullptr;
+    }
+    surface.twin = twin;
+    surface.twin_valid = false;
+    return twin;
+}
+
+void NVxx_renderer::resync_twin(VkCommandBuffer command, gpu_surface &surface) {
+    gpu_surface &twin = *surface.twin;
+    image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(command, twin.color, VK_IMAGE_ASPECT_COLOR_BIT, twin.color_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+    blit.srcOffsets[1] = {static_cast<i32>(scaled(surface.width, surface.sixths)), static_cast<i32>(scaled(surface.height, surface.sixths)), 1};
+    blit.dstOffsets[1] = {static_cast<i32>(surface.width), static_cast<i32>(surface.height), 1};
+    vkCmdBlitImage(command, surface.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, twin.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                   &blit, VK_FILTER_LINEAR);
+    twin.drawn = ++draw_serial;
+    surface.twin_valid = true;
+}
+
+void NVxx_renderer::drop_twins() {
+    for (auto &[key, surface] : surfaces)
+        if (gpu_surface *twin = surface.twin) {
+            surface.twin = nullptr;
+            surface.twin_valid = false;
+            defer_destroy([this, twin]() { destroy_surface(*twin); delete twin; });
+        }
 }
 
 u32 NVxx_renderer::chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 color,
@@ -1736,6 +1786,11 @@ VkDescriptorSet NVxx_renderer::pixel_set_of(gpu_surface &target) {
 }
 
 void NVxx_renderer::destroy_surface(gpu_surface &surface) {
+    if (gpu_surface *twin = surface.twin) {
+        surface.twin = nullptr;
+        destroy_surface(*twin);
+        delete twin;
+    }
     if (surface.pixel_set) vkFreeDescriptorSets(ctx->device, surface.pixel_pool, 1, &surface.pixel_set);
     if (surface.color_view) vkDestroyImageView(ctx->device, surface.color_view, nullptr);
     if (surface.color_sample_view) vkDestroyImageView(ctx->device, surface.color_sample_view, nullptr);
@@ -1884,6 +1939,7 @@ bool NVxx_renderer::shares_memory(const gpu_surface &surface) const {
 // Its image again at another scale, with what it holds (blitted); the old image goes once the GPU is past it.
 bool NVxx_renderer::remake_surface(gpu_surface &surface, u32 sixths) {
     gpu_surface was = surface;
+    was.twin = nullptr; // stays with surface; the deferred destroy below takes only the old image
     surface.color = VK_NULL_HANDLE;
     surface.color_view = surface.color_sample_view = surface.color_eyes_view = surface.color_right_view = VK_NULL_HANDLE;
     surface.color_order_views = {};
@@ -1895,7 +1951,9 @@ bool NVxx_renderer::remake_surface(gpu_surface &surface, u32 sixths) {
     surface.pixel_pool = VK_NULL_HANDLE;
     forget_sample_copy(surface);
     if (!make_color_image(surface, surface.width, surface.height, sixths)) {
+        gpu_surface *const twin = surface.twin;
         surface = was;
+        surface.twin = twin;
         return false;
     }
     VkCommandBuffer command = begin_command();
@@ -1942,7 +2000,7 @@ void NVxx_renderer::render_scale_now() {
     last_surface = nullptr;
     if (!initialized) return;
     const u32 sixths = std::min(requested_sixths, fit_sixths);
-    if (sixths == render_sixths && requested_tiny_scaled == tiny_scaled) return;
+    if (sixths == render_sixths && requested_tiny_scaled == tiny_scaled && requested_draw_both == draw_both) return;
     struct census_time {
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~census_time() {
@@ -1954,6 +2012,8 @@ void NVxx_renderer::render_scale_now() {
     finish_render();
     render_sixths = sixths;
     tiny_scaled = requested_tiny_scaled;
+    draw_both = requested_draw_both;
+    drop_twins();
     std::vector<gpu_surface> old;
     VkCommandBuffer command = begin_command();
     for (auto &[key, surface] : surfaces) {
@@ -2122,6 +2182,10 @@ bool NVxx_renderer::resolve_surface(VkCommandBuffer command, gpu_surface &surfac
 }
 
 bool NVxx_renderer::load_surface_rgba(gpu_surface &surface, const u32 *pixels) {
+    // The console-size copy takes the pixels as they are (Draw both).
+    if (surface.twin)
+        surface.twin_valid = write_image_rgba(surface.twin->color, surface.twin->color_layout, surface.width, surface.height, pixels,
+                                              eye_layers());
     if (surface.sixths == scale_one)
         return write_image_rgba(surface.color, surface.color_layout, surface.width, surface.height, pixels, eye_layers());
     if (!make_resolve_image(surface) ||
@@ -2146,6 +2210,9 @@ bool NVxx_renderer::load_surface_rgba(gpu_surface &surface, const u32 *pixels) {
 }
 
 bool NVxx_renderer::read_surface_pixels(gpu_surface &surface, u32 *destination) {
+    // Draw both: what the CPU reads of a small target is its console-size copy.
+    if (surface.twin && surface.twin_valid && mirroring())
+        return read_image_rgba(surface.twin->color, surface.twin->color_layout, surface.width, surface.height, destination);
     if (surface.sixths == scale_one)
         return read_image_rgba(surface.color, surface.color_layout, surface.width, surface.height, destination);
     VkCommandBuffer command = begin_command();

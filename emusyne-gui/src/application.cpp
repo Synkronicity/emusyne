@@ -1651,7 +1651,8 @@ static int xbox_tiny_targets_choice(AppSettings &settings, const std::string &ga
 }
 std::string xbox_tiny_targets_name(AppSettings &settings, int value)
 {
-    static constexpr const char *names[xbox_tiny_targets_choices]{"Attempt to detect (testing)", "Current rule (scale all)"};
+    static constexpr const char *names[xbox_tiny_targets_choices]{"Attempt to detect (testing)", "Current rule (scale all)",
+                                                                  "Draw both (testing)"};
     if (value < 0) return std::string("Global: ") + names[xbox_tiny_targets_choice(settings, {})];
     return names[std::clamp(value, 0, xbox_tiny_targets_choices - 1)];
 }
@@ -3085,8 +3086,9 @@ void imgui_emusyne_app::follow_xbox_render_scale()
             }
         }
     }
-    xbox_host_renderer->tiny_targets_scaled.store(xbox_tiny_targets_choice(settings, xbox_game_id(fsys)) == 1,
-                                                  std::memory_order_relaxed);
+    const int tiny = xbox_tiny_targets_choice(settings, xbox_game_id(fsys));
+    xbox_host_renderer->tiny_targets_scaled.store(tiny != 0, std::memory_order_relaxed);
+    xbox_host_renderer->tiny_draw_both.store(tiny == 2, std::memory_order_relaxed);
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
     if (!xbox_scale_pending) {
@@ -7769,7 +7771,9 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                           "Global: the choice every game takes (Settings, Graphics).\n"
                                           "Current rule (scale all), the default: every picture at the render scale.\n"
                                           "Attempt to detect (testing): the small pictures glows and blurs shrink the scene into\n"
-                                          "keep the Xbox's size above 1x, as soft and as wide as on the console.");
+                                          "keep the Xbox's size above 1x, as soft and as wide as on the console.\n"
+                                          "Draw both (testing): each small picture drawn at both sizes; drawn back over the\n"
+                                          "scene at the Xbox's size, anything else at the render scale.");
                 }
             }
             if (!composite && fsys->can_hide_overscan()) {

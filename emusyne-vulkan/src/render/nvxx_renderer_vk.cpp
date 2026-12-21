@@ -1425,7 +1425,7 @@ void NVxx_renderer::add_scale_lod_biases(const NVxx::render_batch &work, std::ve
             state.params[15] |= biased_bit;
         }
         if (!stages) continue;
-        if (ctx->sampler_lod_bias) prepared.scaled_stages = stages;
+        prepared.scaled_stages = stages; // the sampler's bias where it has one, else the state's (Draw both undoes either)
         if (!said) {
             said = true;
             std::fprintf(stderr, "\nNVxx_renderer: above 1x, memory textures drawn into swizzled targets take the console's "
@@ -3086,6 +3086,13 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     }) ? static_cast<i32>(std::lround(256.0 * std::log2(render_sixths / 6.0))) : 0;
     if (scale_bias) add_scale_lod_biases(work, states, draws, scale_bias);
     find_fog_writer();
+    // Draw both: each draw's state again for its mirror pass into a console-size copy, at twin_state_base on.
+    const bool mirror_on = mirroring();
+    const size_t twin_state_base = states.size();
+    if (mirror_on) [[unlikely]] {
+        states.reserve(twin_state_base * 2);
+        for (size_t i = 0; i < twin_state_base; ++i) states.push_back(states[i]);
+    }
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();
     batch_vertex_set = vertex_set;
@@ -3145,6 +3152,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     // On the Metal path every pass loads and stores its whole attachments. A barrier, a texture read
     // from a surface drawn to earlier, cannot sit inside a pass.
     gpu_surface *open_target = nullptr;
+    bool mirror_pass = false; // Draw both: this command again, into its target's console-size copy
     const VkImageLayout drawn_layout = shader_blends() ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
                                                        : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     bool written_since_read = false;
@@ -3216,7 +3224,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
              (changes(command.rs.stencil_op_fail) || changes(command.rs.stencil_op_zfail) ||
               changes(command.rs.stencil_op_zpass))))
             target->depth->written = ++draw_serial;
-        if (composes_display(*target)) display_candidate = target;
+        if (!target->is_twin && composes_display(*target)) display_candidate = target;
     };
     struct {
         const NVxx::graphics::draw_capture_t *command{};
@@ -3261,7 +3269,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             if (next && next_draw < draws.size() && draws[next_draw].command == next &&
                 draws[next_draw].first_index == run.first_index + run.index_count &&
                 !draws[next_draw].alone && !work.sampled_targets.empty() &&
-                !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next)) {
+                !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next) &&
+                !(mirror_on && (run.target->is_twin || run.target->twin))) {
                 run.index_count += draws[next_draw++].index_count;
                 drew(*next, run.target, run.writing);
                 continue;
@@ -3273,9 +3282,36 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     report->serial});
             continue;
         }
+        // Draw both: a clear or draw into a small target is recorded twice, the second time (mirror_pass) into its
+        // console-size copy, which reads the copies of the small targets it samples (twin_reads).
+        gpu_surface *mirror_of = nullptr;
+        const size_t draw_at = next_draw;
+        for (u32 mirror = 0; mirror < 2; ++mirror) {
+        mirror_pass = mirror != 0;
+        twin_reads = twin_read::none;
+        if (mirror_pass) {
+            if (!mirror_of || !mirror_of->twin) break;
+            next_draw = draw_at;
+        }
         const auto &surface = NVxx::command_surface(recorded);
-        gpu_surface *target = get_surface(surface);
+        gpu_surface *target = mirror_pass ? mirror_of->twin : get_surface(surface);
         if (!target) continue;
+        if (!mirror_pass && mirror_on) [[unlikely]] {
+            const bool blit = std::holds_alternative<NVxx::graphics::blit_capture_t>(recorded);
+            if (!blit && twin_candidate(*target)) {
+                if (gpu_surface *twin = ensure_twin(*target)) {
+                    twin->depth = target->depth;
+                    twin->pixel_read = target->pixel_read;
+                    if (!target->twin_valid) {
+                        end_pass();
+                        resync_twin(command_buffer, *target);
+                    }
+                    mirror_of = target;
+                }
+            } else if (target->twin) {
+                target->twin_valid = false; // written once only: a blit, or no longer such a target
+            }
+        }
         // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
         // a smaller target's pixels to the larger ones at its address first, which the textures may read (X-Men:
         // The Official Game composites its 256x256 shadow mask right after blurring into its first 128x128 pixels).
@@ -3411,6 +3447,30 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto &command = std::get<NVxx::graphics::draw_capture_t>(recorded);
         if (next_draw >= draws.size() || draws[next_draw].command != &command) continue;
         prepared_draw &draw = draws[next_draw++];
+        struct state_swap {
+            prepared_draw &draw;
+            const decltype(prepared_draw::state_index) own;
+            ~state_swap() { draw.state_index = own; }
+        } state_swap_guard{draw, draw.state_index};
+        if (mirror_pass) [[unlikely]] {
+            draw.state_index = static_cast<decltype(prepared_draw::state_index)>(twin_state_base + state_swap_guard.own);
+            states[draw.state_index] = states[state_swap_guard.own];
+            // The copy is drawn at the console's size: its textures take the game's own LOD bias, not the render
+            // scale's (add_scale_lod_biases).
+            if (draw.scaled_stages && !ctx->sampler_lod_bias)
+                for (u32 stage = 0; stage < 4; ++stage)
+                    if ((draw.scaled_stages >> stage) & 1) {
+                        u32 &word = states[draw.state_index].window[18 + stage / 2];
+                        const u32 shift = stage % 2 * 16;
+                        word = (word & ~(0xffffu << shift)) |
+                               (static_cast<u32>(NVxx::lod_bias_of(command.stages[stage])) & 0xffff) << shift;
+                    }
+        }
+        twin_reads = mirror_pass ? twin_read::mirror
+                     : mirror_on && !mirror_of && command.records >= 3 && command.records <= 6 && command.parts.empty()
+                           ? twin_read::composite
+                           : twin_read::none;
+        twin_reader_area = static_cast<u64>(target->width) * target->height;
 
         for (u32 stage = 0; stage < 4; ++stage) {
             if (!((sampled >> stage) & 1) || !(command.stages[stage].control0 & (1u << 30))) continue;
@@ -3610,7 +3670,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             }
         }
         // Above 1x, FILTER's LOD bias with the render scale's (add_scale_lod_biases).
-        if (draw.scaled_stages) [[unlikely]]
+        if (draw.scaled_stages && ctx->sampler_lod_bias && !mirror_pass) [[unlikely]]
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
         if (noting) [[unlikely]] note_write(*target, command);
@@ -3677,7 +3737,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     while (alike && part + 1 < parts && command.parts[part + 1].cull_face == passes[0].rs.cull_face)
                         index_count += batch.parts[draw.first_part + ++part];
                 }
-                const bool counts = command.count_zpass && next_query + eye_layers() <= occlusion_capacity;
+                const bool counts = command.count_zpass && !mirror_pass && next_query + eye_layers() <= occlusion_capacity;
                 bool counting = false;
                 for (u32 pass = 0; pass < pass_count; ++pass) {
                     bool reads = false;
@@ -3833,7 +3893,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // Back faces' vertices, a signed blend or pulled elements: the rest are recorded with none of them in mind.
         if (draw.alone | (fragment.words[41] & signed_bit)) record_draw.template operator()<true>();
         else record_draw.template operator()<false>();
+        }
     }
+    mirror_pass = false;
+    twin_reads = twin_read::none;
     end_run();
     end_pass();
     batch_vertex_set = VK_NULL_HANDLE;
