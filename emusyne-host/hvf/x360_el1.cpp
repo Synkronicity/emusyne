@@ -54,6 +54,7 @@ extern "C" const IMAGE_DOS_HEADER __ImageBase;
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "component/timing/dynamic_host.h"
 #include "system/xbox360/xbox360.h"
+#include "system/xbox360/xbox360_bus.h"
 #include "helpers/cpu_workers.h"
 #include "helpers/host_debug.h"
 #include "helpers/mir_code_allocator.h"
@@ -987,6 +988,40 @@ bool install_x360_memory(jsm_system &machine) {
         set_kick_handler(&x360_kick, nullptr);
         start_pc_sampler();
         xbox360_set_host_timer(&machine, timer);
+    }
+    // EL1_X360_PC_WATCH=ms (a test switch): from a host thread, each PowerPC thread's pc and the machine's cycles every
+    // ms, read straight from the machine (the VM shares this process's memory), for a vCPU that never leaves its loop.
+    if (const char *ms = std::getenv("EL1_X360_PC_WATCH")) {
+        const long period = std::max(100l, std::strtol(ms, nullptr, 10));
+        std::thread([period, m = static_cast<XBOX360::core *>(&machine)] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(period));
+                std::fprintf(stderr, "[el1-x360] watch: cycles %llu;", static_cast<unsigned long long>(m->machine_cycles));
+                for (unsigned t = 0; t < XBOX360::core::THREADS; ++t)
+                    std::fprintf(stderr, " t%u %llx/%llx c%llu", t, static_cast<unsigned long long>(m->threads[t].regs.pc),
+                                 static_cast<unsigned long long>(m->threads[t].cia),
+                                 static_cast<unsigned long long>(m->threads[t].cycles));
+                const auto &k = m->ci.stats;
+                std::fprintf(stderr, "\n[el1-x360] watch: ci built %llu misses %llu budget_exits %llu interp_exits %llu chain %llu "
+                             "interpreted %llu contexts %llu event_exits %llu",
+                             static_cast<unsigned long long>(k.blocks_built), static_cast<unsigned long long>(k.misses),
+                             static_cast<unsigned long long>(k.budget_exits), static_cast<unsigned long long>(k.interp_exits),
+                             static_cast<unsigned long long>(k.chain_instructions), static_cast<unsigned long long>(k.interpreted),
+                             static_cast<unsigned long long>(k.contexts), static_cast<unsigned long long>(k.event_exits));
+                const auto &r = m->threads[0].regs;
+                std::fprintf(stderr, "\n[el1-x360] watch: t0 lr %llx ctr %llx msr %llx r3 %llx r4 %llx r5 %llx; words at pc&1fffffff:",
+                             static_cast<unsigned long long>(r.lr), static_cast<unsigned long long>(r.ctr),
+                             static_cast<unsigned long long>(r.msr), static_cast<unsigned long long>(r.gpr[3]),
+                             static_cast<unsigned long long>(r.gpr[4]), static_cast<unsigned long long>(r.gpr[5]));
+                if (m->ram)
+                    for (int k = -4; k < 8; ++k) {
+                        const uint64_t at = ((r.pc & 0x1fffffffull) & ~3ull) + static_cast<uint64_t>(k * 4);
+                        const uint8_t *w = m->ram + at;
+                        std::fprintf(stderr, " %08x", static_cast<unsigned>(w[0] << 24 | w[1] << 16 | w[2] << 8 | w[3]));
+                    }
+                std::fprintf(stderr, "\n");
+            }
+        }).detach();
     }
     std::fprintf(stderr, "[el1-x360] resident backend installed\n");
     return true;
