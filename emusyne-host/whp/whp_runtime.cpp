@@ -1219,22 +1219,60 @@ int host_fill(void *, void *request) noexcept {
     const uintptr_t address = static_cast<fill_request *>(request)->address & ~uintptr_t{4095};
     MEMORY_BASIC_INFORMATION info{};
     if (!VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof(info)) || info.State != MEM_COMMIT ||
-        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return -1;
+        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+        static std::atomic<unsigned> told{0};
+        if (told.fetch_add(1) < 8)
+            std::fprintf(stderr, "[whp] fill refused at %llx: region %llx + %llx, state %lx, protect %lx, type %lx\n",
+                         static_cast<unsigned long long>(address), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(info.BaseAddress)),
+                         static_cast<unsigned long long>(info.RegionSize), info.State, info.Protect, info.Type);
+        return -1;
+    }
     uintptr_t begin = reinterpret_cast<uintptr_t>(info.BaseAddress), end = begin + info.RegionSize;
     // VirtualQuery merges like pages.
     for (size_t i = 0; i != state.span_count; ++i) {
         const auto &s = state.spans[i];
         const uintptr_t s_end = s.address + s.bytes;
-        if (address >= s.address && address < s_end) return -1;
+        if (address >= s.address && address < s_end) {
+            static std::atomic<unsigned> told{0};
+            if (told.fetch_add(1) < 8) {
+                uint64_t *leaf = state.tables.leaf_entry(address);
+                std::fprintf(stderr, "[whp] fill refused at %llx: inside span %zu (%llx + %llx, physical %llx, %s); region %llx + %llx "
+                                     "state %lx protect %lx type %lx; its PTE %llx\n",
+                             static_cast<unsigned long long>(address), i, static_cast<unsigned long long>(s.address),
+                             static_cast<unsigned long long>(s.bytes), static_cast<unsigned long long>(s.physical),
+                             s.writable ? "writable" : "read-only", static_cast<unsigned long long>(begin),
+                             static_cast<unsigned long long>(info.RegionSize), info.State, info.Protect, info.Type,
+                             static_cast<unsigned long long>(leaf ? *leaf : ~0ull));
+            }
+            return -1;
+        }
         if (s_end <= address && s_end > begin) begin = s_end;
         if (s.address > address && s.address < end) end = s.address;
     }
+    // At most the 2 MB around the address (a region can be gigabytes: a mapped disc image's view); more on its next
+    // fault.
+    constexpr uintptr_t window = 2ull << 20;
+    begin = std::max(begin, (address & ~(window - 1)));
+    end = std::min(end, (address & ~(window - 1)) + window);
     const DWORD p = info.Protect & 0xff;
     const bool writable = p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
                           p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
     const bool executable = p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
                             p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
-    if (!add_memory(reinterpret_cast<void *>(begin), end - begin, writable, executable)) return -1;
+    // (A registration while the VPs run: this service's own, made from a VP's host side.)
+    tl_register_while_running = true;
+    const bool added = add_memory(reinterpret_cast<void *>(begin), end - begin, writable, executable);
+    tl_register_while_running = false;
+    if (!added) {
+        static std::atomic<unsigned> told{0};
+        if (told.fetch_add(1) < 8)
+            std::fprintf(stderr, "[whp] fill at %llx: mapping %llx + %llx refused (region %llx + %llx, type %lx, %zu spans)\n",
+                         static_cast<unsigned long long>(address), static_cast<unsigned long long>(begin),
+                         static_cast<unsigned long long>(end - begin),
+                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(info.BaseAddress)),
+                         static_cast<unsigned long long>(info.RegionSize), info.Type, state.span_count);
+        return -1;
+    }
     for (unsigned i = 0; i != guard_pages; ++i)
         if (guards[i].page && guards[i].wanted && !guards[i].armed && guards[i].page - begin < end - begin)
             protect_guard(i);
@@ -2578,9 +2616,19 @@ int enter(int (*fn)(void *), void *arg) {
             for (unsigned n = 0; n < 192; ++n) std::fprintf(stderr, "%02x", bytes[n]);
             std::fputc('\n', stderr);
         }
-        if (out.ExitReason == WHvRunVpExitReasonException)
+        if (out.ExitReason == WHvRunVpExitReasonException) {
             std::fprintf(stderr, "[whp] exception vector=%u error=%x\n",
                          unsigned(out.VpException.ExceptionType), unsigned(out.VpException.ErrorCode));
+            // Its TSS's IST pointers (a double fault where one is 0), and its GDT descriptor's base.
+            uint64_t ist1, ist2, d0, d1;
+            std::memcpy(&ist1, reinterpret_cast<const void *>(tss_of(vp) + 36), 8);
+            std::memcpy(&ist2, reinterpret_cast<const void *>(tss_of(vp) + 44), 8);
+            std::memcpy(&d0, state.arena + 24 + 16 * vp, 8);
+            std::memcpy(&d1, state.arena + 32 + 16 * vp, 8);
+            std::fprintf(stderr, "[whp] VP %u TSS %llx: IST1 %llx IST2 %llx; descriptor %016llx %016llx\n", vp,
+                         (unsigned long long)tss_of(vp), (unsigned long long)ist1, (unsigned long long)ist2,
+                         (unsigned long long)d0, (unsigned long long)d1);
+        }
         HMODULE module{};
         wchar_t module_path[512]{};
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
