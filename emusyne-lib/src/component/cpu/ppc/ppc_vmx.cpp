@@ -190,11 +190,9 @@ template <class F> V fp3(const core &c, const V &a, const V &b, const V &d, F f)
     return r;
 }
 
-// The vector multiply-adds: the product rounded to single, then the sum.
-inline float madd(float x, float y, float z) {
-    const float p = x * y;
-    return p + z;
-}
+// The vector multiply-adds: the product rounded to single (a denormal one flushed as any result is: a host's flush mode
+// does it to a multiply by itself), then the sum.
+inline float madd(const core &c, float x, float y, float z) { return fl(out(c, x * y)) + z; }
 
 // Book I's vmaxfp and vminfp: a NaN operand gives that NaN, quieted; +0 is above -0.
 float fmax_vmx(float a, float b) {
@@ -980,8 +978,8 @@ VX_OP(vaddfp, fp2(c, a, b, [](float x, float y) { return x + y; }))
 VX_OP(vsubfp, fp2(c, a, b, [](float x, float y) { return x - y; }))
 VX_OP(vmaxfp, fp2(c, a, b, fmax_vmx))
 VX_OP(vminfp, fp2(c, a, b, fmin_vmx))
-VA_OP(vmaddfp, fp3(c, a, cc, b, [](float x, float y, float z) { return madd(x, y, z); }))
-VA_OP(vnmsubfp, fp3(c, a, cc, b, [](float x, float y, float z) { return -madd(x, y, -z); }))
+VA_OP(vmaddfp, fp3(c, a, cc, b, [&c](float x, float y, float z) { return madd(c, x, y, z); }))
+VA_OP(vnmsubfp, fp3(c, a, cc, b, [&c](float x, float y, float z) { return -madd(c, x, y, -z); }))
 VX_OP(vrefp, fp1(c, b, [](float x) { return 1.0f / x; }))
 VX_OP(vrsqrtefp, fp1(c, b, [](float x) { return 1.0f / std::sqrt(x); }))
 VX_OP(vexptefp, fp1(c, b, [](float x) { return estimate_exp2(x); }))
@@ -1016,9 +1014,9 @@ VX128_OP(vmulfp128, fp2(c, a, b, [](float x, float y) { return x * y; }))
 VX128_OP(vmaxfp128, fp2(c, a, b, fmax_vmx))
 VX128_OP(vminfp128, fp2(c, a, b, fmin_vmx))
 // vD = vA * vB + vD; vmaddcfp128: vA * vD + vB; vnmsubfp128: -(vA * vB - vD).
-VX128_OP(vmaddfp128, fp3(c, a, b, d, [](float x, float y, float z) { return madd(x, y, z); }))
-VX128_OP(vmaddcfp128, fp3(c, a, d, b, [](float x, float y, float z) { return madd(x, y, z); }))
-VX128_OP(vnmsubfp128, fp3(c, a, b, d, [](float x, float y, float z) { return -madd(x, y, -z); }))
+VX128_OP(vmaddfp128, fp3(c, a, b, d, [&c](float x, float y, float z) { return madd(c, x, y, z); }))
+VX128_OP(vmaddcfp128, fp3(c, a, d, b, [&c](float x, float y, float z) { return madd(c, x, y, z); }))
+VX128_OP(vnmsubfp128, fp3(c, a, b, d, [&c](float x, float y, float z) { return -madd(c, x, y, -z); }))
 // The dot products, splatted: products, then summed in pairs as x86's dpps and NEON's FADDP do.
 V dot(const core &c, const V &a, const V &b, int n) {
     float p[4] = {};
