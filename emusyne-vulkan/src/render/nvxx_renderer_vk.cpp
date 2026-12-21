@@ -3043,6 +3043,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         if (!std::holds_alternative<NVxx::graphics::report_capture_t>(command))
             get_surface(NVxx::command_surface(command));
     const bool noting = detecting();
+    if (noting) [[unlikely]] look_ahead_tiny(commands, work.sampled_targets);
 
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;

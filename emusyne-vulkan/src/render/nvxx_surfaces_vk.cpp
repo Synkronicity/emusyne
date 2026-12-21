@@ -1803,6 +1803,75 @@ void NVxx_renderer::end_usage_frame() {
     for (auto &[key, surface] : surfaces) surface.used = {};
 }
 
+// end_usage_frame's rules over the batch's commands before they are drawn: a stage that reads a target reads the one
+// drawn last at its offset, in the batch so far or before it. A target the batch draws back over a larger one (itself,
+// or through the small targets it is drawn into) is tiny now; one it draws with other shapes, reads from scene geometry
+// or feeds from no shrink is not. One the batch leaves undecided (its draw-back in a later batch) keeps its verdict.
+void NVxx_renderer::look_ahead_tiny(const std::vector<NVxx::graphics::render_command> &commands,
+                                    const std::vector<u8> &sampled) {
+    struct usage {
+        bool written{}, other_shapes{}, fed{}, read{}, scene_read{}, drawn_back{};
+        gpu_surface *reader{};
+    };
+    std::unordered_map<gpu_surface *, usage> used;
+    std::unordered_map<u32, gpu_surface *> newest; // by offset, as the batch draws
+    const auto source_at = [&](const NVxx::graphics::tex_stage_t &stage) -> gpu_surface * {
+        const u32 color = NVxx::layout_of(stage).color;
+        gpu_surface *found = nullptr;
+        if (const auto at = newest.find(stage.offset); at != newest.end()) found = at->second;
+        else found = latest_drawn(stage.offset);
+        return found && found->color && NVxx::texture_reads_target(color, found->format) ? found : nullptr;
+    };
+    for (size_t i = 0; i < commands.size(); ++i) {
+        const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&commands[i]);
+        if (!draw) continue;
+        gpu_surface *target = find_surface(draw->surface_state);
+        if (!target || !target->color) continue;
+        const bool rectangle = draw->records >= 3 && draw->records <= 6 && draw->parts.empty();
+        const u8 reads = sampled.size() == commands.size() ? sampled[i] : 0xff;
+        for (u32 n = 0; n < 4; ++n) {
+            const auto &stage = draw->stages[n];
+            if (!((reads >> n) & 1) || !(stage.control0 & (1u << 30))) continue;
+            gpu_surface *source = source_at(stage);
+            if (!source) continue;
+            usage &from = used[source], &to = used[target];
+            from.read = true;
+            if (!rectangle) from.scene_read = true;
+            if (from.fed || static_cast<u64>(source->width) * 10 >= static_cast<u64>(target->width) * 19 ||
+                static_cast<u64>(source->height) * 10 >= static_cast<u64>(target->height) * 19)
+                to.fed = true;
+            if (!rectangle || source == target) continue;
+            if (static_cast<u64>(target->width) * target->height > static_cast<u64>(source->width) * source->height)
+                from.drawn_back = true;
+            else if (tiny_size(target->width, target->height, target->zeta_offset))
+                from.reader = target;
+        }
+        usage &mine = used[target];
+        mine.written = true;
+        if (!rectangle) mine.other_shapes = true;
+        newest[target->color_offset] = target;
+    }
+    for (auto &[surface, use] : used) {
+        if (!use.written) continue;
+        bool back = false;
+        const usage *at = &use;
+        for (u32 step = 0; step < 8 && at && !back; ++step) {
+            back = at->drawn_back;
+            const auto next = at->reader ? used.find(at->reader) : used.end();
+            at = next == used.end() ? nullptr : &next->second;
+        }
+        const bool fits = tiny_size(surface->width, surface->height, surface->zeta_offset) && !shares_memory(*surface);
+        bool tiny = surface->tiny;
+        if (!fits || use.other_shapes || use.scene_read) tiny = false;
+        else if (use.fed && back) tiny = true;
+        else continue; // the batch does not settle it
+        if (tiny == surface->tiny) continue;
+        surface->tiny = tiny;
+        if (surface->sixths != surface_sixths(*surface) && !remake_surface(*surface, surface_sixths(*surface)))
+            surface->tiny = !tiny;
+    }
+}
+
 bool NVxx_renderer::shares_memory(const gpu_surface &surface) const {
     if (surface.over_zeta || surface.smaller_alias || surface.format_alias || surface.row_inner) return true;
     for (const auto &[key, other] : surfaces)

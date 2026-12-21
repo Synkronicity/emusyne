@@ -206,6 +206,9 @@ struct NVxx_renderer {
     // A frame's end: what it did with its targets decides which are tiny in the next (the frontend at each frame it shows,
     // the inspector after each frame it replays).
     void end_usage_frame();
+    // The batch about to be drawn: a small target it shrinks from the scene and draws back over it, or uses otherwise,
+    // is settled before any of its draws (look_ahead_tiny), so a chain the frame before never drew is right at once.
+    void look_ahead_tiny(const std::vector<NVxx::graphics::render_command> &commands, const std::vector<u8> &sampled);
     // A capture or a game ends: the targets' records go with it.
     void forget_usage() { tiny_verdicts.clear(); }
     void set_pool_targets(bool on);
