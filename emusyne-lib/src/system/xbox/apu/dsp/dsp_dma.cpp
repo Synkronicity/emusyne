@@ -125,7 +125,7 @@ bool core::run_dma(void *context, dma_transfer transfer) {
             end = static_cast<u64>(descriptor[6] | 3) + 1;
             outside = offset >= end;
             if (outside) end = offset < 0x800000 ? 0x800000 : 0x1000000;
-        }
+        } else base = 0; // A straight run of the scratch pages starts at word 4 alone (voice probe v47).
         const auto bus = [&](u8 *bytes, u32 length) {
             if (!transfer) return false;
             while (length) {

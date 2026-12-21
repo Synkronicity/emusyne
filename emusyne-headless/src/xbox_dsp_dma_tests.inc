@@ -96,6 +96,11 @@ template<class Check> void dsp_dma_tests(Check check) {
     d->fifos[0]={0x100,0x108,0x106};for(u32 n=0;n<4;++n)d->x[0x100+n]=(n+1)<<8;
     d->write_data(false,0xffffd6,1);d->run_dma(&m,transfer);
     check(m.fifo[0x106]==1 && m.fifo[0x100]==2 && d->fifos[0].current==0x106,"output FIFO wraps through its own mapping");
+    // Voice probe v47 on a console: a copy program that gave its scratch address in word 5 read the pages' first words.
+    d->reset();m={};node(0,0x4000,(1u<<14)|(6u<<10)|(15u<<5),1,0x100,0x10,0x20);
+    m.scratch[0x10]=0x11;m.scratch[0x20]=0x22;m.scratch[0x30]=0x33;
+    d->write_data(false,0xffffd6,1);
+    check(d->run_dma(&m,transfer) && d->x[0x100]==0x11,"a plain scratch node starts at word 4 alone, whatever word 5 holds");
     // DSP address bit 14 is no memory: the Dolby EP's IEC 61937 stuffing (its loader's service 0Ch, a
     // 16-bit FIFO node at 4000h + r0) goes out as zeros; an inward node's words go nowhere.
     d->reset();m={};m.fifo.fill(0xee);node(0,0x4000,(1u<<14)|(1u<<10)|(1u<<5)|2,4,0x4100,0);
