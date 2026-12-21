@@ -154,7 +154,9 @@ PPC_CI_CC void h_entry(CI_ARGS) {
 // the loop queues the block or publishes its native code.
 PPC_CI_CC void h_entry_hot(CI_ARGS) {
     u32 &count = const_cast<cell *>(c)->p.entry.unused;
-    if (++count == engine::HOT) [[unlikely]] {
+    // Again every 65536 entries past it: a hot exit some path dropped is taken up again (the loop does nothing more
+    // for a block already tried; one exit in 65536).
+    if (++count == engine::HOT || (count & 0xffff) == 0) [[unlikely]] {
         rs->exit = exit_kind::hot;
         return;
     }
@@ -2450,6 +2452,8 @@ u64 engine::run(core &c, u64 budget) {
             c.cycles += ran;
             stats.chain_instructions += ran;
             ++stats.event_exits;
+            // The chain was leaving hot when the kick came: taken up again (the next run enters the block past HOT).
+            if (rs.exit == exit_kind::hot) rearm_hot(c);
             break;
         }
         const u64 ran = static_cast<u64>(before - rs.budget);

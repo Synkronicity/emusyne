@@ -819,8 +819,6 @@ front::result front::emit_io(u32 op, u32 index) {
 // reservation as it was, for the interpreter's run of the instruction). CR0: EQ where stored, SO.
 front::result front::emit_reservation(u32 op, std::string_view name, u32 index) {
     if (PPC::reserve_check()) return result::end_before; // XBOX360_RESERVE_CHECK: the interpreter's
-    // A wake on store-conditionals (PPC::store_wake_mask): the direct tier's, which calls it.
-    if (PPC::store_wake_mask && name[0] == 's') return result::end_before;
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const bool dword = name == "ldarx" || name == "stdcx."; // (not the second letter: stdcx.'s is a 't')
     const MIR_type_t type = dword ? MIR_T_I64 : MIR_T_U32;
@@ -857,6 +855,17 @@ front::result front::emit_reservation(u32 op, std::string_view name, u32 index) 
     bind(fail);
     I2(MIR_MOV, R(stored), K(0));
     bind(done);
+    // The wake on store-conditionals (PPC::store_wake_mask, set before any code is built), as the direct tier's: a
+    // successful one calls into C while a thread is parked on a polled word, with the address as the reservation
+    // holds it. (MIR keeps the trace's values across the call; the wake reads no guest register.)
+    if (PPC::store_wake_mask) {
+        const MIR_label_t no_wake = label();
+        br3(MIR_BEQ, no_wake, R(stored), K(0));
+        const MIR_reg_t mask_at = op2(MIR_MOV, KU(reinterpret_cast<u64>(PPC::store_wake_mask)));
+        br3(MIR_BEQ, no_wake, R(ld(MIR_T_U32, 0, mask_at)), K(0));
+        (void)call(reinterpret_cast<const void *>(PPC::store_wake), {KU(reinterpret_cast<u64>(PPC::store_wake_ctx)), R(key)});
+        bind(no_wake);
+    }
     st(MIR_T_U8, L.reserved, cpu, K(0));
     const MIR_reg_t so = op3(MIR_URSH, R(ld(MIR_T_U32, L.xer, cpu)), K(31));
     st(MIR_T_U8, L.crf, cpu, R(op3(MIR_OR, R(op3(MIR_LSH, R(stored), K(1))), R(so))));
