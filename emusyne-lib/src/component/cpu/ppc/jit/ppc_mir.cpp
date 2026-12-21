@@ -2007,8 +2007,26 @@ front::result front::emit_vmx(u32 op, std::string_view name, u32 index) {
         return result::done;
     }
     // vrlh/vrlb: each element rotated left by its vB element's low bits (n): ushl by n and n - w. (x86-64 has no
-    // variable byte or halfword shift before AVX-512: the interpreter's there.)
-    if ((bid == op_id::vrlh || bid == op_id::vrlb) && X86_HOST) return result::end_before;
+    // variable byte or halfword shift before AVX-512: vrlb the interpreter's there; vrlh through words, below.)
+    if (bid == op_id::vrlb && X86_HOST) return result::end_before;
+    // x86-64's vrlh: each word's two halfwords apart, each copied into both halves of a word (h:h), shifted left by its
+    // own count as a word (AVX2's vpsllvd): the rotated halfword is then the word's upper half. Per halfword position,
+    // so the same in any lane layout vA and vB share. (The kernel's 0x80131764: 86% of CoD2's exits at the end of a run.)
+    if (bid == op_id::vrlh && X86_HOST) {
+        uses_vec = true;
+        const MIR_reg_t x = vget(va), b = vget(vb);
+        const MIR_reg_t low_half = vconst(0x0000ffff0000ffffull, 0x0000ffff0000ffffull);
+        const MIR_reg_t high_half = vconst(0xffff0000ffff0000ull, 0xffff0000ffff0000ull);
+        const MIR_reg_t nibble = vconst(0x0000000f0000000full, 0x0000000f0000000full);
+        const MIR_reg_t low2 = v2(NE(orr_16b(0, 0, 0)), v2(NE(and_16b(0, 0, 0)), x, low_half), v1(NE(shl_4s(0, 0, 16)), x));
+        const MIR_reg_t high2 = v2(NE(orr_16b(0, 0, 0)), v2(NE(and_16b(0, 0, 0)), x, high_half), v1(NE(ushr_4s(0, 0, 16)), x));
+        const MIR_reg_t n_low = v2(NE(and_16b(0, 0, 0)), b, nibble);
+        const MIR_reg_t n_high = v2(NE(and_16b(0, 0, 0)), v1(NE(ushr_4s(0, 0, 16)), b), nibble);
+        const MIR_reg_t low = v1(NE(ushr_4s(0, 0, 16)), v2(NE(ushl_4s(0, 0, 0)), low2, n_low));
+        const MIR_reg_t high = v2(NE(and_16b(0, 0, 0)), v2(NE(ushl_4s(0, 0, 0)), high2, n_high), high_half);
+        vset(d, v2(NE(orr_16b(0, 0, 0)), high, low));
+        return result::done;
+    }
     if (bid == op_id::vrlh || bid == op_id::vrlb) {
         uses_vec = true;
         const bool bytes = bid == op_id::vrlb;
