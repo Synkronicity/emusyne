@@ -3576,12 +3576,17 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 }
                 if (noting) [[unlikely]] {
                     note_read(*source, *target, command);
-                    // A mipmapped texture's smaller levels are targets of their own (chain_levels): read with it.
+                    // A mipmapped texture's smaller levels are targets of their own (chain_levels): read with it. They
+                    // keep the scale of the level above, never tiny: a texture's levels at two scales pick the wrong
+                    // level (Karaoke Revolution draws its stage screen's mip levels 02F69000 and 02F71000 from 02F49000).
                     if (NVxx::layout_of(command.stages[stage]).levels > 1) {
                         std::array<gpu_surface *, 13> levels{};
                         const u32 count = chain_levels(command.stages[stage], (command.stages[stage].format >> 8) & 0xff, levels);
                         for (u32 level = 1; level < count; ++level)
-                            if (levels[level]) note_read(*levels[level], *target, command);
+                            if (levels[level]) {
+                                note_read(*levels[level], *target, command);
+                                levels[level]->used.scene_read = true;
+                            }
                     }
                 }
                 // A mipmapped read of a target at another scale than the draw's: its texels a pixel are the console's
