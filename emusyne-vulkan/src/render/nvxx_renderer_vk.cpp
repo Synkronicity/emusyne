@@ -878,6 +878,12 @@ bool NVxx_renderer::setup(vk_context *context) {
     // AMD's rasterisers interpolate w wrongly across what clipping at the eye's plane leaves of a triangle
     // (Riddick's shadow volumes); NVIDIA's and Apple's draw them right, and pay nothing for the plane.
     w_plane = ctx->fragment_barycentric && ctx->props.vendorID == 0x1002; // AMD
+    // NVIDIA and Intel draw what the rasteriser clips by depth wrongly: triangles on the far plane lose parts (The Cat in
+    // the Hat's clouds), and what is left of a clipped one meets its own depth at EQUAL only here and there (Halo 2's
+    // flashlight). There every draw's depth is culled pixel by pixel, as the card does; Apple's and AMD's clip right, and
+    // culling would cost Apple's up to 8% of a frame (Jade Empire).
+    range_by_pixel = ctx->props.vendorID == 0x10de || ctx->props.vendorID == 0x8086;
+    if (const char *value = test_env("NVXX_RANGE_BY_PIXEL")) range_by_pixel = std::atoi(value) != 0;
     if (const char *value = test_env("NVXX_W_PLANE")) w_plane = ctx->fragment_barycentric && std::atoi(value) != 0;
     if (w_plane)
         plane_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv)
@@ -1457,15 +1463,17 @@ void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_captur
         push.clip_max = std::clamp(high / scale, 0.f, 1.f);
         push.flags = 2;
     } else {
-        // Culled a unit past either end. A w-buffer's w is the reciprocal of an interpolated 1/w, which the card takes
-        // within about a part in 2^20 (probe v40), 16 units at the end of 24 bits: 2002 FIFA World Cup scales its menus'
-        // w to 16777215, the last unit, and a host's rounding carries it a few units past.
-        const auto slack = [&](f32 end) { return state.w_buffer ? std::max(1.f, end * 0x1p-20f) : 1.f; };
+        // Culled a unit past either end, or a part in 2^20 of it, 16 units at the end of 24 bits: the card's own w-buffer
+        // keeps to about that (probe v40), and a host's rounding carries a depth drawn on the last unit a few past it (2002
+        // FIFA World Cup's menus by w, The Cat in the Hat's clouds by z).
+        const auto slack = [](f32 end) { return std::max(1.f, end * 0x1p-20f); };
         push.clip_min = (low - slack(low)) / scale;
         push.clip_max = (high + slack(high)) / scale;
         push.flags = state.w_buffer || state.depth_clamp == 2 || low > 0.f || high < scale ? 1u : 0u;
     }
     if (state.w_buffer) push.flags |= 4u;
+    // By the pixel's own z, unless the clip range reaches past the buffer, where depth is kept and clamped.
+    if (range_by_pixel && state.depth_clamp == 2 && !clip_past_buffer(draw)) push.flags |= 0x400000u;
 }
 
 NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_gpu &state) {
@@ -3630,7 +3638,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
-            if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].rs.depth_clamp = 2;
+            if (!command.rs.depth_clamp && ((range_by_pixel && draw.assembly != topology::line_quads) || clip_past_buffer(command)))
+                passes[0].rs.depth_clamp = 2;
             u32 pass_count = 1;
             const bool two_sided = odd && draw.back_records;
             // Kelvin rasterises each face in its own polygon mode, and with two-sided colours in its own, and a

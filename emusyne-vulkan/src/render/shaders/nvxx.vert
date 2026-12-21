@@ -222,7 +222,6 @@ void main() {
         if ((pc.flags & 0x200000u) != 0u && (p.w == 1.0 || isinf(p.w))) xy = mix(xy, xy - 0.5, equal(fract(xy), vec2(0.5)));
         v_snap = xy - before;
     }
-    if (!widened) v_line = 0.0;
     vec2 ndc = vec2(2.0 * xy.x / pc.surface_size.x - 1.0,
                     2.0 * xy.y / pc.surface_size.y - 1.0);
     // The rasteriser clips what lies in front of z = 0 or beyond the depth buffer's range, or, with
@@ -271,6 +270,9 @@ void main() {
         }
     }
     gl_Position = vec4(ndc, z, 1.0) * side;
+    // Where the rasteriser's clip by depth is off (range_by_pixel), the z the fragment stage culls by: gl_FragCoord.z may
+    // come clamped to the buffer.
+    if (!widened) v_line = (pc.flags & 0x400000u) != 0u ? z : 0.0;
 #ifdef NVXX_STEREO
     if (gl_ViewIndex == 1 && pc.eye_shift != 0.0)
         gl_Position.x += side * pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) / w;
