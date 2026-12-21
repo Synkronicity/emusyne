@@ -96,8 +96,24 @@ void guest_thread_class(bool efficiency) {
 // A worker's sleep until a wake or its timer: WFI, which the runtime takes as a sleep.
 inline void idle_until_woken() { __asm__ volatile("wfi" ::: "memory"); }
 #else
-// Windows keeps no symbol table for a process's own code at run time.
-const char *symbol_name(uint64_t) { return nullptr; }
+// Windows keeps no symbol table for a process's own code at run time: a module's name and the offset in it
+// (llvm-symbolizer names an offset in this image: --adjust-vma or the image base 0x140000000 added). Called from a
+// host thread only (the profile's printer).
+const char *symbol_name(uint64_t pc) {
+    static thread_local char name[96];
+    HMODULE module{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(pc), &module))
+        return nullptr;
+    wchar_t path[MAX_PATH]{};
+    GetModuleFileNameW(module, path, MAX_PATH);
+    const wchar_t *base = std::wcsrchr(path, L'\\') ? std::wcsrchr(path, L'\\') + 1 : path;
+    char narrow[48]{};
+    for (size_t i = 0; i + 1 < sizeof narrow && base[i]; ++i) narrow[i] = static_cast<char>(base[i]);
+    std::snprintf(name, sizeof name, "%s+%llx", narrow,
+                  static_cast<unsigned long long>(pc - reinterpret_cast<uint64_t>(module)));
+    return name;
+}
 void name_this_thread(const char *name) {
     wchar_t wide[64]{};
     for (size_t i = 0; i + 1 < std::size(wide) && name[i]; ++i) wide[i] = static_cast<unsigned char>(name[i]);
@@ -317,6 +333,11 @@ bool ensure_common() {
                          static_cast<unsigned long long>(faulted_pc), static_cast<unsigned long long>(saved.pc));
         el1_resume_fault_context(&saved);
     }
+#if defined(_WIN32)
+    // Host memory the process committed after the VM started (a later heap segment, a thread's new data, ntdll's):
+    // its pages mapped from the host's own (a #PF for a page not present only).
+    if (fault.syndrome < 0x10000 && !(fault.syndrome & 1) && whp::fill_memory(fault.address)) el1_resume_fault_context(&saved);
+#endif
 #if defined(__APPLE__)
     Dl_info symbol_info{};
     dladdr(reinterpret_cast<void *>(saved.pc), &symbol_info);

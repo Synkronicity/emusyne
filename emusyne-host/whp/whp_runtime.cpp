@@ -93,6 +93,8 @@ struct runtime {
     };
     std::array<host_service_handler, 32> services{};
     uint64_t entries{}, faults{}, services_called{}, mappings{}, fills{}, fill_bytes{};
+    // Calls by service id (the report's).
+    std::array<std::atomic<uint64_t>, 64> calls_by_service{};
     std::atomic<uint64_t> remote_invalidations{};
     uint64_t service_flushes{};
 } state;
@@ -2479,6 +2481,7 @@ int enter(int (*fn)(void *), void *arg) {
             const int result = service.invoke(service.opaque, reinterpret_cast<void *>(request));
             vp_slots[vp].in_service.store(0, std::memory_order_relaxed);
             state.services_called++;
+            if (id < state.calls_by_service.size()) state.calls_by_service[id].fetch_add(1, std::memory_order_relaxed);
             if (const uint64_t now = GetTickCount64(); now - deadline_scheduled_at >= 1000) {
                 deadline_scheduled_at = now;
                 SetThreadpoolTimer(deadline.timer, &due_time, 60000, 0);
@@ -2691,6 +2694,10 @@ bool shutdown() {
         std::fprintf(stderr, "[whp] entries=%llu resident-faults=%llu host-services=%llu table-bytes=%zu\n",
             (unsigned long long)state.entries, (unsigned long long)state.faults,
             (unsigned long long)state.services_called, state.tables.used_bytes());
+        std::fprintf(stderr, "[whp] host services by id:");
+        for (size_t i = 0; i != state.calls_by_service.size(); ++i)
+            if (const uint64_t n = state.calls_by_service[i].load()) std::fprintf(stderr, " %zu:%llu", i, (unsigned long long)n);
+        std::fprintf(stderr, "\n");
         std::fprintf(stderr, "[whp] host-service-tlb-flushes=%llu fills=%llu fill-bytes=%llu remote-invalidations=%llu\n",
             (unsigned long long)state.service_flushes, (unsigned long long)state.fills,
             (unsigned long long)state.fill_bytes, (unsigned long long)state.remote_invalidations.load());
