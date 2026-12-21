@@ -472,6 +472,7 @@ private:
     // A w-buffer's depth from the plane of each triangle's own vertices (nvxx.frag pixel_w), not the
     // interpolated w.
     bool w_plane{};
+    bool range_by_pixel{}; // NVIDIA, Intel: depth outside the range is culled by the shader, never clipped (setup)
     [[nodiscard]] bool plane_depth(const NVxx::graphics::render_state_t &state) const { return w_plane && state.w_buffer; }
     bool stereo{};
     bool flat_2d{true};

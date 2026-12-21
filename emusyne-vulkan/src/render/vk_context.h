@@ -42,6 +42,7 @@ struct vk_context {
     // VK_EXT_sample_locations, able to place a 2x pixel's samples at (0.25, 0.75) and (0.75, 0.25)
     // (Xenos's 2x pattern; the host's standard one is the other diagonal).
     bool sample_locations_2x{};
+    bool clip_distance{}; // shaderClipDistance
     bool dual_source_blend{};
     // Anisotropic filtering (VkSamplerCreateInfo::anisotropyEnable), up to props.limits.maxSamplerAnisotropy.
     bool sampler_anisotropy{};

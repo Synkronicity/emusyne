@@ -310,6 +310,7 @@ bool vk_context::pick_physical_device() {
     occlusion_precise = f.occlusionQueryPrecise;
     depth_clamp = f.depthClamp;
     dual_source_blend = f.dualSrcBlend;
+    clip_distance = f.shaderClipDistance;
     sampler_anisotropy = f.samplerAnisotropy;
     texture_compression_bc = f.textureCompressionBC;
     sample_rate_shading = f.sampleRateShading;
@@ -460,6 +461,7 @@ bool vk_context::create_logical_device() {
     feats.shaderStorageImageWriteWithoutFormat = storage_write_any_format ? VK_TRUE : VK_FALSE;
     feats.occlusionQueryPrecise = occlusion_precise ? VK_TRUE : VK_FALSE;
     feats.dualSrcBlend = dual_source_blend ? VK_TRUE : VK_FALSE;
+    feats.shaderClipDistance = clip_distance ? VK_TRUE : VK_FALSE;
     feats.textureCompressionBC = texture_compression_bc ? VK_TRUE : VK_FALSE;
     feats.depthClamp = depth_clamp ? VK_TRUE : VK_FALSE;
     feats.samplerAnisotropy = sampler_anisotropy ? VK_TRUE : VK_FALSE;
