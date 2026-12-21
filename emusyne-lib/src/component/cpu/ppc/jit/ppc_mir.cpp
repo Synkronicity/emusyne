@@ -2718,6 +2718,42 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
         }
     } timer;
+    // XBOX360_JIT_MIR_WATCH=lo,hi (hex): each compile whose trace holds an instruction in [lo, hi), and how it ended
+    // (made, or the tally a decline counted, and where it stopped).
+    static const std::pair<u64, u64> watch = [] {
+        const char *v = std::getenv("XBOX360_JIT_MIR_WATCH");
+        if (!v || !*v) return std::pair<u64, u64>{1, 0};
+        char *end = nullptr;
+        const u64 a = std::strtoull(v, &end, 16);
+        return std::pair<u64, u64>{a, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : a + 4};
+    }();
+    bool watched = false;
+    for (const trace_segment &sg : t.segments)
+        watched = watched || ((sg.ea & 0xffffffffull) < watch.second && (sg.ea & 0xffffffffull) + 4 * sg.words.size() > watch.first);
+    struct watch_report {
+        bool on;
+        u32 id;
+        const trace &tr;
+        u32 *ends;
+        u64 before[6];
+        static void read(u64 *v) {
+            v[0] = g_tallies.made, v[1] = g_tallies.refused, v[2] = g_tallies.framed, v[3] = g_tallies.recipe, v[4] = g_tallies.moved,
+            v[5] = g_tallies.empty;
+        }
+        ~watch_report() {
+            if (!on) return;
+            u64 after[6];
+            read(after);
+            static const char *const names[6]{"made", "MIR refused", "framed", "recipe", "moved", "empty"};
+            std::string what;
+            for (int k = 0; k < 6; ++k)
+                if (after[k] != before[k]) what += std::string(what.empty() ? "" : "+") + names[k];
+            std::fprintf(stderr, "[ppc-mir] watch #%u at %08llx: %zu segments, %zu words first; %s; stopped before op %u\n", id,
+                         static_cast<unsigned long long>(tr.segments[0].ea & 0xffffffffull), tr.segments.size(), tr.segments[0].words.size(),
+                         what.empty() ? "nothing counted" : what.c_str(), ends ? *ends : 0u);
+        }
+    } watch_out{watched, id, t, ends_at_op, {}};
+    if (watched) watch_report::read(watch_out.before);
     // Bisecting (XBOX360_JIT_SYNC=1 keeps the compiles' order from run to run): XBOX360_JIT_MIR_KEEP=a,b
     // keeps compiles a to b-1 only (by this number); XBOX360_JIT_MIR_LOG=1 prints each one made.
     static const std::pair<u32, u32> keep = [] {
@@ -3106,8 +3142,38 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     const bool xk = x.mode == MIR_OP_INT || x.mode == MIR_OP_UINT, yk = y.mode == MIR_OP_INT || y.mode == MIR_OP_UINT;
                     return xk && yk && x.u.u == y.u.u;
                 };
+                // An after-marker at the access's own offset (MIR folded the marked operand into an instruction past it):
+                // the places exactly where the access is, the recipe itself.
+                const recipe_seen *at_access = nullptr;
+                for (const recipe_seen &r : markers.recipes)
+                    if (r.id == a.id + front::AFTER && r.offset == a.offset) at_access = &r;
+                if (at_access && at_access->where.size() == ps.order.size()) best = after = at_access;
                 bool agree = best && after && best->where.size() == after->where.size();
                 for (size_t k = 0; agree && k < best->where.size(); ++k) agree = same(best->where[k], after->where[k]);
+                if (watch_out.on && best && !after) {
+                    long nearest = -1;
+                    for (const recipe_seen &r : markers.recipes)
+                        if (r.id == a.id + front::AFTER) nearest = static_cast<long>(r.offset);
+                    std::fprintf(stderr, "[ppc-mir] watch #%u: site %u has no after-marker past its access (recipe +%zu, access +%zu, "
+                                         "an after-marker at +%ld)\n", id, a.id, static_cast<size_t>(best->offset), static_cast<size_t>(a.offset), nearest);
+                }
+                // (Watched: which key moved, from where to where.)
+                if (!agree && watch_out.on && best && after && best->where.size() == after->where.size() && watch_out.id < 0x7fffffff) {
+                    const auto where = [](const MIR_op_t &o) {
+                        char b[48];
+                        if (o.mode == MIR_OP_VAR) std::snprintf(b, sizeof b, "hr%u", static_cast<unsigned>(o.u.var));
+                        else if (o.mode == MIR_OP_VAR_MEM) std::snprintf(b, sizeof b, "[hr%u%+lld]", static_cast<unsigned>(o.u.var_mem.base), static_cast<long long>(o.u.var_mem.disp));
+                        else if (o.mode == MIR_OP_INT || o.mode == MIR_OP_UINT) std::snprintf(b, sizeof b, "#%llx", static_cast<unsigned long long>(o.u.u));
+                        else std::snprintf(b, sizeof b, "mode%d", static_cast<int>(o.mode));
+                        return std::string(b);
+                    };
+                    for (size_t k = 0; k < best->where.size(); ++k)
+                        if (!same(best->where[k], after->where[k]))
+                            std::fprintf(stderr, "[ppc-mir] watch #%u: site %u key %u %s -> %s (code +%zu, access +%zu, after +%zu)\n", id, a.id,
+                                         k < sites[a.id].order.size() ? sites[a.id].order[k] : 999u, where(best->where[k]).c_str(),
+                                         where(after->where[k]).c_str(), static_cast<size_t>(best->offset), static_cast<size_t>(a.offset),
+                                         static_cast<size_t>(after->offset));
+                }
                 if (!best || best->where.size() != ps.order.size() || !agree) {
                     MIR_remove_module(ctx, module);
                     ++(best && best->where.size() == ps.order.size() ? g_tallies.moved : g_tallies.recipe);

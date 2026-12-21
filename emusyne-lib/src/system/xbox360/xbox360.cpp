@@ -1685,6 +1685,7 @@ void core::free_stop() {
     ci.collect();
     free_dead = 0;
     iic.hold_ipis = true;
+    if (ci.exit_census) ci.print_exit_census(); // (also at the end: the periodic block is the cycle tally's)
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by idle threads, %llu by thread 0\n",
                  static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
                  static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
