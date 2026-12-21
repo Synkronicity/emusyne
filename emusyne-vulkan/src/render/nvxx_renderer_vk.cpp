@@ -1279,7 +1279,7 @@ namespace {
 // texture through the nearest filter (its coordinates snapped to the card's 1/256 texel). And, for the vertex stage
 // alone, whether a triangle draw's texture coordinates wrap around a cylinder (nvxx.vert NVXX_CYLINDER_WRAP).
 constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12,
-              wrap_bit = 1u << 13;
+              wrap_bit = 1u << 13, screen_bit = 1u << 14; // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1341,6 +1341,12 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // interpolation leaves a hair either side of a texel edge the card's 1/256 steps land on, and a host sampler's
         // own tie at an edge, would pick another (issue 22: NVIDIA's text and UI). get_texture marks the stage.
         if (nearest_reads(tex)) state.params[15] |= snap_bit;
+        // Above 1x, a textured draw in the screen's own pixels reads as the card does (nvxx_stage.glsl screen_2d), in
+        // pipelines of its own so no other draw carries the work; only where a stage could use it, a texture without
+        // mipmap reads.
+        if (!prepared.screen_shape && render_sixths != scale_one &&
+            !(((tex.filter >> 16) & 0x3f) >= 3 && ((tex.format >> 16) & 0xf) > 1) && screen_shape_draw(draw))
+            prepared.screen_shape = true;
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
         // CLAMP_TO_BORDER (address mode 4) to BORDER_COLOR (BORDER_SOURCE, format bit 3, set).
@@ -1366,6 +1372,7 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
         }
     }
+    if (prepared.screen_shape) state.params[15] |= screen_bit;
     return state;
 }
 
@@ -3043,6 +3050,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;
     draws.clear();
+    screen_shapes.clear();
     states.reserve(commands.size()); draws.reserve(commands.size());
     const auto prepare_all = [&]<bool debug, bool check, bool lod_bias>() {
         for (const auto &command : commands) {
@@ -3690,7 +3698,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         // nvxx.vert: an untextured fill's edges on pixel centres cover those pixels whole.
                         bool textured = false;
                         for (u32 stage = 0; stage < 4; ++stage) textured = textured || (command.stages[stage].control0 & (1u << 30)) != 0;
-                        if (!textured) push.flags |= 0x200000u;
                         // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
                         if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
                             command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
@@ -3703,6 +3710,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
                                 }
                         }
+                        // Not a picture drawn from another: pass_coordinates places those (Silent Hill 2's pause, a scene's copy).
+                        if ((push.flags & 0x1c0000u) == 0u && (!textured || draw.screen_shape)) push.flags |= 0x200000u;
                         // From the clip itself, not the scissor rounded to whole pixels at 5/3.
                         const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
                         const bool clipped = clip.clip_w && clip.clip_h;

@@ -52,6 +52,26 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     return output;
 }
 
+// Above 1x, a draw in the screen's own pixels: its first, middle and last vertices at a w of 1, or of infinity (an RHW of
+// 0). Games draw their pictures and text so; 3D draws fail at the first vertex.
+// Pictures and text come in small draws, and one program with one set of constants draws alike: a draw of more than 512
+// vertices is not looked at, and each program and constants pair is looked at once a batch (screen_shapes).
+bool NVxx_renderer::screen_shape_draw(const NVxx::graphics::draw_capture_t &draw) {
+    if (!draw.records || draw.records > 512 || !draw.constants || !draw.fixed_function ||
+        (draw.execution_mode != 0 && !draw.program))
+        return false;
+    const screen_shape_key key{draw.execution_mode != 0 ? draw.program.get() : nullptr, draw.fixed_function.get(),
+                               draw.constants.get(), draw.execution_mode != 0 ? draw.prog_start : 0u};
+    if (const auto known = screen_shapes.find(key); known != screen_shapes.end()) return known->second;
+    const auto screen = [&](u32 record) {
+        const f32 w = transform_vertex(draw, record).position[3];
+        return w == 1.f || std::isinf(w);
+    };
+    const bool found = screen(0) && screen(draw.records - 1) && screen((draw.records - 1) / 2);
+    screen_shapes.emplace(key, found);
+    return found;
+}
+
 void NVxx_renderer::vertex_batch::clear() {
     inputs.clear(); states.clear(); programs.clear(); constants.clear(); fixed.clear(); chunks.clear();
     raw.portions.clear(); raw.vertex_of.clear(); raw_copies.clear(); raw_bytes = 0;
