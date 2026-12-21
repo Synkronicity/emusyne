@@ -5399,7 +5399,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, picture_shape, render_scale, scaling, stats, stats_numbers, stats_graph, stats_average, hard_disk, music_folder, audio, controllers, settings, save_report, patches, game_select, quit };
+    enum menu_action { resume, save_state, load_state, view_slots, header, quick_option, present_option, rumble, fullscreen, full_gui, keep_running, game_scale, frame_limit, picture_shape, tiny_targets, render_scale, scaling, stats, stats_numbers, stats_graph, stats_average, hard_disk, music_folder, audio, controllers, settings, save_report, patches, game_select, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -5505,6 +5505,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         items.push_back({game_scale, "Resolution"});
         items.push_back({frame_limit, "Frame limit"});
         items.push_back({picture_shape, "Picture shape"});
+        items.push_back({tiny_targets, "Tiny blur targets"});
         items.push_back({patches, "Patches…"});
     }
     if (xbox) {
@@ -5541,6 +5542,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
         else if (action == picture_shape) set_xbox_picture_shape_setting(app.settings, game_id, (xbox_picture_shape_setting(app.settings, game_id) + 3 + step) % 3);
+        else if (action == tiny_targets) {
+            const int choices = xbox_tiny_targets_choices + 1; // Global first
+            set_xbox_tiny_targets_setting(app.settings, game_id, (xbox_tiny_targets_setting(app.settings, game_id) + 1 + choices + step) % choices - 1);
+        }
         else if (action == quick_option) change_setting(app, quick_row(item), step, live_options, core_key);
         else if (action == present_option) step_present(item.key, step);
         else if (action == rumble) app.settings.set<setting::deck_rumble>(app.settings.get<setting::deck_rumble>() == 1 ? 0 : 1);
@@ -5609,6 +5614,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
             value = xbox_frame_limit_name(xbox_frame_limit_setting(app.settings, game_id),
                                           app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0);
         else if (action == picture_shape) value = xbox_picture_shape_name(xbox_picture_shape_setting(app.settings, game_id));
+        else if (action == tiny_targets) value = xbox_tiny_targets_name(app.settings, xbox_tiny_targets_setting(app.settings, game_id));
         else if (action == game_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, game_id));
         else if (action == render_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, every_game));
         else if (action == quick_option) value = setting_value(app, quick_row(items[i]), nullptr, live_options, core_key);
@@ -5663,7 +5669,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     case stats: case stats_numbers: case stats_graph: case stats_average: step_item(item, 1); break;
     case game_scale: case render_scale: step_scale(action == game_scale, 1); break;
     case frame_limit: set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 1) % 4); break;
-    case picture_shape: step_item(item, 1); break;
+    case picture_shape: case tiny_targets: step_item(item, 1); break;
     case scaling: set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 1) % 3); break;
     case quick_option: case present_option: case rumble: case fullscreen: case keep_running: step_item(item, 1); break;
     case full_gui: active ? full_gui_on(app) : set_full_gui(app, false); break;

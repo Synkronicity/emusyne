@@ -68,6 +68,8 @@ struct NVxx_host_renderer {
 #endif
     std::atomic<bool> full_precision{true};
     std::atomic<u32> render_sixths{NVxx_renderer::scale_one};
+    // Tiny targets at the render scale (NVxx_renderer::set_tiny_targets_scaled), from the next batch.
+    std::atomic<bool> tiny_targets_scaled{true};
     std::atomic<bool> pool_targets{}; // render scale Auto follows the GPU's load: scale changes are expected
     std::atomic<bool> time_gpu{false};
     std::atomic<u64> vblanks{}, vblanks_behind{};

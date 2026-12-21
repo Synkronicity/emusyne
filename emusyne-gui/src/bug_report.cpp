@@ -294,6 +294,7 @@ std::vector<std::string> summary_lines(imgui_emusyne_app &app, full_system *f) {
         lines.push_back(row("render scale", xbox_render_scale_name(app.settings, game_id,
                                                                    xbox_render_scale_setting(app.settings, game_id))));
         lines.push_back(row("picture shape", xbox_picture_shape_name(xbox_picture_shape_setting(app.settings, game_id))));
+        lines.push_back(row("tiny blur targets", xbox_tiny_targets_name(app.settings, xbox_tiny_targets_setting(app.settings, game_id))));
     }
     return lines;
 }

@@ -1310,8 +1310,17 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         for (u32 k = 0; k < 6; ++k) state.shader[8 + stage * 6 + k] = draw.stages[stage].bump[k];
     // Window clipping, the rectangles' inclusive pixel bounds.
     const auto &raster = draw.raster;
-    const u32 across = NVxx::samples_across(draw.surface_state.format) * render_sixths;
-    const u32 down = NVxx::samples_down(draw.surface_state.format) * render_sixths;
+    const u32 width = draw.surface_state.clip_w ? draw.surface_state.clip_x + draw.surface_state.clip_w : 640;
+    const u32 height = draw.surface_state.clip_h ? draw.surface_state.clip_y + draw.surface_state.clip_h : 480;
+    const bool keeps_all = (raster.window_clip_horizontal[0] & 0xfff) == 0 && (raster.window_clip_vertical[0] & 0xfff) == 0 &&
+                           ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
+                           ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
+    state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
+    // In the target's pixels: a tiny one may be at the console's size (surface_sixths).
+    const gpu_surface *clipped = state.window[0] ? get_surface(draw.surface_state) : nullptr;
+    const u32 target_sixths = clipped ? clipped->sixths : render_sixths;
+    const u32 across = NVxx::samples_across(draw.surface_state.format) * target_sixths;
+    const u32 down = NVxx::samples_down(draw.surface_state.format) * target_sixths;
     const auto range = [](u32 bounds, u32 sixths) {
         const u32 low = bounds & 0xfff, high = ((bounds >> 16) & 0xfff) + 1;
         return std::min(scaled(low, sixths), 0xffffu) | std::min(scaled(high, sixths), 0xffffu) << 16;
@@ -1320,12 +1329,6 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         state.window[1 + r * 2] = range(raster.window_clip_horizontal[r], across);
         state.window[2 + r * 2] = range(raster.window_clip_vertical[r], down);
     }
-    const u32 width = draw.surface_state.clip_w ? draw.surface_state.clip_x + draw.surface_state.clip_w : 640;
-    const u32 height = draw.surface_state.clip_h ? draw.surface_state.clip_y + draw.surface_state.clip_h : 480;
-    const bool keeps_all = (raster.window_clip_horizontal[0] & 0xfff) == 0 && (raster.window_clip_vertical[0] & 0xfff) == 0 &&
-                           ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
-                           ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
-    state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
     // Colour keys and alpha kill (TEX_CONTROL0 bits 1:0 and 2) of the enabled stages that read a texture: a
     // program of NONE, PASS_THROUGH, CLIP_PLANE, DOT_ZW or DOT_PRODUCT fetches no texel to test.
     for (u32 stage = 0; stage < 4; ++stage) {
@@ -3046,6 +3049,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     for (const auto &command : commands)
         if (!std::holds_alternative<NVxx::graphics::report_capture_t>(command))
             get_surface(NVxx::command_surface(command));
+    const bool noting = detecting();
+    if (noting) [[unlikely]] look_ahead_tiny(commands, work.sampled_targets);
 
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;
@@ -3521,9 +3526,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     // first 320x240 pixels of a 512x256 target and blurs the next frame with it at coordinates up to
                     // 320/512; the target's own image, read so, stretched the scene 512/320 times across (issue 84).
                     if (source != target && texture->image == source->color && views[stage] == texture->view &&
-                        !(read.filter >> 28) && !NVxx::linear_format((read.format >> 8) & 0xff)) {
+                        !(read.filter >> 28)) {
                         const NVxx::texture_layout layout = NVxx::layout_of(read);
-                        if (layout.width > source->width || layout.height > source->height) [[unlikely]] {
+                        if (!NVxx::linear_format((read.format >> 8) & 0xff) &&
+                            (layout.width > source->width || layout.height > source->height)) [[unlikely]] {
                             if (region_stale(*source, 0, 0, layout.width, layout.height)) end_pass();
                             if (const VkImageView view = region_copy_view(command_buffer, *source, 0, 0, layout.width,
                                                                           layout.height, layout.color)) {
@@ -3531,6 +3537,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                 states[draw.state_index].tex_info[stage][0] = layout.width;
                                 states[draw.state_index].tex_info[stage][1] = layout.height;
                             }
+                        } else if (reads_wide(*source, *target, read)) {
+                            if (wide_stale(*source)) end_pass();
+                            if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
                         }
                     }
                 } else if ((source = region_surface(read, x, y))) {
@@ -3573,12 +3582,38 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     image_barrier(command_buffer, source->color, VK_IMAGE_ASPECT_COLOR_BIT,
                                   source->color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
+                if (noting) [[unlikely]] {
+                    note_read(*source, *target, command);
+                    // A mipmapped texture's smaller levels are targets of their own (chain_levels): read with it. They
+                    // keep the scale of the level above, never tiny: a texture's levels at two scales pick the wrong
+                    // level (Karaoke Revolution draws its stage screen's mip levels 02F69000 and 02F71000 from 02F49000).
+                    if (NVxx::layout_of(command.stages[stage]).levels > 1) {
+                        std::array<gpu_surface *, 13> levels{};
+                        const u32 count = chain_levels(command.stages[stage], (command.stages[stage].format >> 8) & 0xff, levels);
+                        for (u32 level = 1; level < count; ++level)
+                            if (levels[level]) {
+                                note_read(*levels[level], *target, command);
+                                levels[level]->used.scene_read = true;
+                            }
+                    }
+                }
+                // A mipmapped read of a target at another scale than the draw's: its texels a pixel are the console's
+                // times the scales' ratio, so its level of detail is offset by the ratio's log2 to take the console's
+                // level (Yager's normal map, drawn at the console's size from its height map at the render scale).
+                if (source->sixths != target->sixths && ctx->sampler_lod_bias) [[unlikely]] {
+                    const auto &read = command.stages[stage];
+                    const u32 minify = read.filter >> 16 & 0x3f;
+                    if (minify >= 3 && minify <= 6 && NVxx::layout_of(read).levels > 1)
+                        samplers[stage] = get_sampler(read, static_cast<i32>(std::lround(
+                            256.0 * std::log2(static_cast<f64>(target->sixths) / static_cast<f64>(source->sixths)))));
+                }
             }
         }
         // Above 1x, FILTER's LOD bias with the render scale's (add_scale_lod_biases).
         if (draw.scaled_stages) [[unlikely]]
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
+        if (noting) [[unlikely]] note_write(*target, command);
         std::memcpy(static_cast<u8 *>(state_map) + draw.state_index * state_stride,
                     &states[draw.state_index], sizeof(draw_state_gpu));
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),

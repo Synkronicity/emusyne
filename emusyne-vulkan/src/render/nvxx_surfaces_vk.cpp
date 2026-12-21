@@ -46,7 +46,11 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     surface.pitch = state.pitch;
     surface.type = state.type;
     surface.format = state.format & ~0xf000u;
-    if (!make_color_image(surface, width, height, render_sixths)) return nullptr;
+    // One the frame before found tiny (end_usage_frame) is made at the console's size.
+    if (const auto verdict = tiny_verdicts.find(usage_key{state.color_offset, width, height, NVxx::target_format(surface.format)});
+        verdict != tiny_verdicts.end())
+        surface.tiny = verdict->second;
+    if (!make_color_image(surface, width, height, surface_sixths(surface))) return nullptr;
     surface.depth = get_depth(state, width, height);
     if (!surface.depth) {
         destroy_surface(surface);
@@ -63,6 +67,10 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     submit_and_wait(initialize);
     last_surface = nullptr;
     auto [it, inserted] = surfaces.emplace(key, surface);
+    if (inserted) {
+        untiny_at(state.color_offset, &it->second);
+        if (it->second.tiny && shares_memory(it->second)) untiny_at(state.color_offset);
+    }
     find_zeta_pairs();
     note_alias_sizes(state.color_offset);
     note_row_aliases();
@@ -83,6 +91,7 @@ NVxx_renderer::depth_target *NVxx_renderer::get_depth(const NVxx::graphics::surf
     depth.floating = state.format & NVxx::graphics::float_zeta;
     depth.width = width;
     depth.height = height;
+    if (state.zeta_offset) untiny_at(state.zeta_offset);
     return make_depth_image(depth) ? &depth : nullptr;
 }
 
@@ -1312,6 +1321,101 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
     return view;
 }
 
+VkImageView NVxx_renderer::wide_view(VkCommandBuffer command, gpu_surface &surface, u32 color) {
+    const u32 width = surface.width, height = surface.height, layers = eye_layers();
+    const u32 image_w = scaled(width, surface.sixths), image_h = scaled(height, surface.sixths);
+    if (!surface.wide) {
+        // Halvings while the next is still no smaller than the console's size: each a 2x2 average, exact at 2x, 4x
+        // and 8x, whose last is then the console's size.
+        u32 steps = 0;
+        while ((image_w >> (steps + 1)) >= width && (image_h >> (steps + 1)) >= height) ++steps;
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R8G8B8A8_UNORM;
+        image.extent = {width, height, 1};
+        image.mipLevels = 1;
+        image.arrayLayers = layers;
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation memory{};
+        if (vmaCreateImage(allocator, &image, &allocation, &surface.wide, &memory, nullptr) != VK_SUCCESS) {
+            surface.wide = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        surface.wide_allocation = memory;
+        surface.wide_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (steps) {
+            image.extent = {std::max(image_w >> 1, 1u), std::max(image_h >> 1, 1u), 1};
+            image.mipLevels = steps;
+            image.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VmaAllocation step_memory{};
+            if (vmaCreateImage(allocator, &image, &allocation, &surface.wide_steps, &step_memory, nullptr) != VK_SUCCESS) {
+                surface.wide_steps = VK_NULL_HANDLE;
+                return VK_NULL_HANDLE;
+            }
+            surface.wide_steps_allocation = step_memory;
+        }
+        surface.wide_step_count = steps;
+        surface.wide_drawn = ~surface.drawn;
+    }
+    if (surface.wide_drawn != surface.drawn) {
+        const VkImageLayout was = surface.color_layout;
+        image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const auto level_barrier = [&](u32 level, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst) {
+            VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            barrier.srcAccessMask = src;
+            barrier.dstAccessMask = dst;
+            barrier.oldLayout = from;
+            barrier.newLayout = to;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = surface.wide_steps;
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, layers};
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                 nullptr, 1, &barrier);
+        };
+        const auto blit = [&](VkImage from, u32 from_level, u32 from_w, u32 from_h, VkImage to, u32 to_level, u32 to_w,
+                              u32 to_h) {
+            VkImageBlit region{};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, from_level, 0, layers};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, to_level, 0, layers};
+            region.srcOffsets[1] = {static_cast<i32>(from_w), static_cast<i32>(from_h), 1};
+            region.dstOffsets[1] = {static_cast<i32>(to_w), static_cast<i32>(to_h), 1};
+            vkCmdBlitImage(command, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &region, VK_FILTER_LINEAR);
+        };
+        VkImage last = surface.color;
+        u32 last_level = 0, last_w = image_w, last_h = image_h;
+        for (u32 step = 0; step < surface.wide_step_count; ++step) {
+            const u32 w = std::max(image_w >> (step + 1), 1u), h = std::max(image_h >> (step + 1), 1u);
+            level_barrier(step, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+            blit(last, last_level, last_w, last_h, surface.wide_steps, step, w, h);
+            level_barrier(step, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            last = surface.wide_steps;
+            last_level = step;
+            last_w = w;
+            last_h = h;
+        }
+        image_barrier(command, surface.wide, VK_IMAGE_ASPECT_COLOR_BIT, surface.wide_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        blit(last, last_level, last_w, last_h, surface.wide, 0, width, height);
+        image_barrier(command, surface.wide, VK_IMAGE_ASPECT_COLOR_BIT, surface.wide_layout,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        // Another stage of the same draw may read the whole.
+        if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout, was);
+        surface.wide_drawn = surface.drawn;
+    }
+    VkComponentMapping mapping{};
+    const u32 slot = sample_mapping(surface.format, color, mapping);
+    VkImageView &view = surface.wide_views[slot];
+    if (!view) view = make_swizzled_view(surface.wide, VK_FORMAT_R8G8B8A8_UNORM, slot ? mapping : VkComponentMapping{}, layers);
+    return view;
+}
+
 void NVxx_renderer::destroy_sample_copy(gpu_surface &surface) {
     if (surface.box_set) vkFreeDescriptorSets(ctx->device, copy_box_pool, 1, &surface.box_set);
     if (surface.copy_store_view) vkDestroyImageView(ctx->device, surface.copy_store_view, nullptr);
@@ -1326,6 +1430,11 @@ void NVxx_renderer::destroy_sample_copy(gpu_surface &surface) {
             if (view) vkDestroyImageView(ctx->device, view, nullptr);
         if (r.image) vmaDestroyImage(allocator, r.image, static_cast<VmaAllocation>(r.allocation));
     }
+    for (VkImageView view : surface.wide_views)
+        if (view) vkDestroyImageView(ctx->device, view, nullptr);
+    if (surface.wide) vmaDestroyImage(allocator, surface.wide, static_cast<VmaAllocation>(surface.wide_allocation));
+    if (surface.wide_steps)
+        vmaDestroyImage(allocator, surface.wide_steps, static_cast<VmaAllocation>(surface.wide_steps_allocation));
     forget_sample_copy(surface);
 }
 
@@ -1344,6 +1453,12 @@ void NVxx_renderer::forget_sample_copy(gpu_surface &surface) {
     surface.copy = VK_NULL_HANDLE;
     surface.copy_allocation = nullptr;
     surface.copy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    surface.wide = surface.wide_steps = VK_NULL_HANDLE;
+    surface.wide_allocation = surface.wide_steps_allocation = nullptr;
+    surface.wide_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    surface.wide_step_count = 0;
+    surface.wide_drawn = 0;
+    surface.wide_views = {};
 }
 
 NVxx_renderer::depth_target *NVxx_renderer::zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage, u32 *x,
@@ -1642,6 +1757,172 @@ bool NVxx_renderer::fits_device(VkExtent3D extent) const {
     return extent.width <= largest && extent.height <= largest;
 }
 
+void NVxx_renderer::note_read(gpu_surface &source, gpu_surface &target, const NVxx::graphics::draw_capture_t &draw) {
+    source.used.read = true;
+    const bool rectangle = draw.records >= 3 && draw.records <= 6 && draw.parts.empty();
+    if (!rectangle) source.used.scene_read = true;
+    if (source.used.fed || static_cast<u64>(source.width) * 10 >= static_cast<u64>(target.width) * 19 ||
+        static_cast<u64>(source.height) * 10 >= static_cast<u64>(target.height) * 19)
+        target.used.fed = true;
+    if (!rectangle || &source == &target) return;
+    if (static_cast<u64>(target.width) * target.height > static_cast<u64>(source.width) * source.height) {
+        source.used.drawn_back = true;
+    } else if (tiny_size(target.width, target.height, target.zeta_offset)) {
+        source.used.reader_offset = target.color_offset;
+        source.used.reader_width = target.width;
+        source.used.reader_height = target.height;
+    }
+}
+
+void NVxx_renderer::end_usage_frame() {
+    if (!initialized) return;
+    if (detecting()) {
+        const auto reader_of = [&](const gpu_surface &surface) -> const gpu_surface * {
+            if (!surface.used.reader_width) return nullptr;
+            for (const auto &[key, other] : surfaces)
+                if (other.color_offset == surface.used.reader_offset && other.width == surface.used.reader_width &&
+                    other.height == surface.used.reader_height && other.color)
+                    return &other;
+            return nullptr;
+        };
+        for (auto &[key, surface] : surfaces) {
+            if (!surface.used.written || !surface.color) continue;
+            bool back = false;
+            const gpu_surface *at = &surface;
+            for (u32 step = 0; step < 8 && at && !back; ++step, at = reader_of(*at)) back = at->used.drawn_back;
+            const bool probe = static_cast<u64>(surface.width) * surface.height <= 32u * 32u && !surface.used.read;
+            const bool tiny = tiny_size(surface.width, surface.height, surface.zeta_offset) && !surface.used.other_shapes &&
+                              surface.used.fed && !surface.used.scene_read && (back || probe) && !shares_memory(surface);
+            tiny_verdicts[usage_key_of(surface)] = tiny;
+            if (tiny == surface.tiny) continue;
+            surface.tiny = tiny;
+            if (surface.sixths != surface_sixths(surface) && !remake_surface(surface, surface_sixths(surface)))
+                surface.tiny = !tiny;
+        }
+    }
+    for (auto &[key, surface] : surfaces) surface.used = {};
+}
+
+// end_usage_frame's rules over the batch's commands before they are drawn: a stage that reads a target reads the one
+// drawn last at its offset, in the batch so far or before it. A target the batch draws back over a larger one (itself,
+// or through the small targets it is drawn into) is tiny now; one it draws with other shapes, reads from scene geometry
+// or feeds from no shrink is not. One the batch leaves undecided (its draw-back in a later batch) keeps its verdict.
+void NVxx_renderer::look_ahead_tiny(const std::vector<NVxx::graphics::render_command> &commands,
+                                    const std::vector<u8> &sampled) {
+    struct usage {
+        bool written{}, other_shapes{}, fed{}, read{}, scene_read{}, drawn_back{};
+        gpu_surface *reader{};
+    };
+    std::unordered_map<gpu_surface *, usage> used;
+    std::unordered_map<u32, gpu_surface *> newest; // by offset: the target drawn last there, as the batch draws
+    const auto source_at = [&](const NVxx::graphics::tex_stage_t &stage) -> gpu_surface * {
+        const u32 color = NVxx::layout_of(stage).color;
+        gpu_surface *found = nullptr;
+        if (const auto at = newest.find(stage.offset); at != newest.end()) found = at->second;
+        else found = newest[stage.offset] = latest_drawn(stage.offset); // the batch's draws there replace it
+        return found && found->color && NVxx::texture_reads_target(color, found->format) ? found : nullptr;
+    };
+    for (size_t i = 0; i < commands.size(); ++i) {
+        const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&commands[i]);
+        if (!draw) continue;
+        gpu_surface *target = find_surface(draw->surface_state);
+        if (!target || !target->color) continue;
+        const bool rectangle = draw->records >= 3 && draw->records <= 6 && draw->parts.empty();
+        const u8 reads = sampled.size() == commands.size() ? sampled[i] : 0xff;
+        for (u32 n = 0; n < 4; ++n) {
+            const auto &stage = draw->stages[n];
+            if (!((reads >> n) & 1) || !(stage.control0 & (1u << 30))) continue;
+            gpu_surface *source = source_at(stage);
+            if (!source) continue;
+            usage &from = used[source], &to = used[target];
+            from.read = true;
+            if (!rectangle) from.scene_read = true;
+            if (from.fed || static_cast<u64>(source->width) * 10 >= static_cast<u64>(target->width) * 19 ||
+                static_cast<u64>(source->height) * 10 >= static_cast<u64>(target->height) * 19)
+                to.fed = true;
+            if (!rectangle || source == target) continue;
+            if (static_cast<u64>(target->width) * target->height > static_cast<u64>(source->width) * source->height)
+                from.drawn_back = true;
+            else if (tiny_size(target->width, target->height, target->zeta_offset))
+                from.reader = target;
+        }
+        usage &mine = used[target];
+        mine.written = true;
+        if (!rectangle) mine.other_shapes = true;
+        newest[target->color_offset] = target;
+    }
+    for (auto &[surface, use] : used) {
+        if (!use.written) continue;
+        bool back = false;
+        const usage *at = &use;
+        for (u32 step = 0; step < 8 && at && !back; ++step) {
+            back = at->drawn_back;
+            const auto next = at->reader ? used.find(at->reader) : used.end();
+            at = next == used.end() ? nullptr : &next->second;
+        }
+        const bool fits = tiny_size(surface->width, surface->height, surface->zeta_offset) && !shares_memory(*surface);
+        bool tiny = surface->tiny;
+        if (!fits || use.other_shapes || use.scene_read) tiny = false;
+        else if (use.fed && back) tiny = true;
+        else continue; // the batch does not settle it
+        if (tiny == surface->tiny) continue;
+        surface->tiny = tiny;
+        if (surface->sixths != surface_sixths(*surface) && !remake_surface(*surface, surface_sixths(*surface)))
+            surface->tiny = !tiny;
+    }
+}
+
+bool NVxx_renderer::shares_memory(const gpu_surface &surface) const {
+    if (surface.over_zeta || surface.smaller_alias || surface.format_alias || surface.row_inner) return true;
+    for (const auto &[key, other] : surfaces)
+        if (&other != &surface && other.color_offset == surface.color_offset) return true;
+    for (const auto &[key, depth] : depth_targets)
+        if (depth.image && depth.zeta_offset == surface.color_offset) return true;
+    return false;
+}
+
+// Its image again at another scale, with what it holds (blitted); the old image goes once the GPU is past it.
+bool NVxx_renderer::remake_surface(gpu_surface &surface, u32 sixths) {
+    gpu_surface was = surface;
+    surface.color = VK_NULL_HANDLE;
+    surface.color_view = surface.color_sample_view = surface.color_eyes_view = surface.color_right_view = VK_NULL_HANDLE;
+    surface.color_order_views = {};
+    surface.color_allocation = nullptr;
+    surface.resolve = VK_NULL_HANDLE;
+    surface.resolve_allocation = nullptr;
+    surface.resolve_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    surface.pixel_set = VK_NULL_HANDLE;
+    surface.pixel_pool = VK_NULL_HANDLE;
+    forget_sample_copy(surface);
+    if (!make_color_image(surface, surface.width, surface.height, sixths)) {
+        surface = was;
+        return false;
+    }
+    VkCommandBuffer command = begin_command();
+    image_barrier(command, was.color, VK_IMAGE_ASPECT_COLOR_BIT, was.color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
+    blit.srcOffsets[1] = {static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
+    blit.dstOffsets[1] = {static_cast<i32>(scaled(surface.width, surface.sixths)),
+                          static_cast<i32>(scaled(surface.height, surface.sixths)), 1};
+    vkCmdBlitImage(command, was.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, surface.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                   &blit, VK_FILTER_LINEAR);
+    submit_and_wait(command);
+    if (display_surface == &surface) display_view = surface.color_view;
+    last_surface = nullptr;
+    defer_destroy([this, old = was]() mutable { destroy_surface(old); });
+    return true;
+}
+
+void NVxx_renderer::untiny_at(u32 offset, const gpu_surface *except) {
+    for (auto &[key, surface] : surfaces)
+        if (surface.tiny && surface.color_offset == offset && &surface != except) {
+            surface.tiny = false;
+            if (surface.sixths != render_sixths) remake_surface(surface, render_sixths);
+        }
+}
+
 void NVxx_renderer::fit_commands(const std::vector<NVxx::graphics::render_command> &commands) {
     if (!initialized) return;
     const u32 largest = ctx->props.limits.maxImageDimension2D;
@@ -1661,7 +1942,7 @@ void NVxx_renderer::render_scale_now() {
     last_surface = nullptr;
     if (!initialized) return;
     const u32 sixths = std::min(requested_sixths, fit_sixths);
-    if (sixths == render_sixths) return;
+    if (sixths == render_sixths && requested_tiny_scaled == tiny_scaled) return;
     struct census_time {
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~census_time() {
@@ -1672,10 +1953,12 @@ void NVxx_renderer::render_scale_now() {
     } census;
     finish_render();
     render_sixths = sixths;
+    tiny_scaled = requested_tiny_scaled;
     std::vector<gpu_surface> old;
     VkCommandBuffer command = begin_command();
     for (auto &[key, surface] : surfaces) {
-        if (!surface.color) continue;
+        const u32 sixths_now = surface_sixths(surface);
+        if (!surface.color || surface.sixths == sixths_now) continue;
         gpu_surface was = surface;
         surface.color = VK_NULL_HANDLE;
         surface.color_view = surface.color_sample_view = VK_NULL_HANDLE;
@@ -1689,7 +1972,7 @@ void NVxx_renderer::render_scale_now() {
         forget_sample_copy(surface);
         surface.pixel_set = VK_NULL_HANDLE;
         surface.pixel_pool = VK_NULL_HANDLE;
-        if (!make_color_image(surface, surface.width, surface.height, render_sixths)) {
+        if (!make_color_image(surface, surface.width, surface.height, sixths_now)) {
             surface = was;
             continue;
         }
@@ -1714,7 +1997,7 @@ void NVxx_renderer::render_scale_now() {
     std::vector<std::pair<depth_target, depth_target *>> carried;
     VkCommandBuffer carry = begin_command();
     for (auto &[key, depth] : depth_targets) {
-        if (!depth.image) continue;
+        if (!depth.image || depth.sixths == render_sixths) continue;
         const depth_target was = depth;
         depth = {};
         depth.zeta_offset = was.zeta_offset;
