@@ -99,8 +99,50 @@ int main() {
     check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2003] == 6 && cp.file[0x2004] == 7,
           "the buffer's rest, then the ring's, once memory matches");
 
+    // Occlusion queries with a renderer still at work (its jobs finished up to `gpu_done`). Direct3D marks a query's end
+    // block (0xFFFFFEED) by MEM_WRITE, then has the GPU write its counts there: the mark must be in RAM before them, however
+    // late the CP's writes are made. After them, the query reads unfinished for ever and the game waits on it.
+    {
+        static u64 jobs = 0, gpu_done = 0;
+        auto &r = cp.renderer;
+        r.flush = [](void *, XBOX360::XENOS::command_list &commands) { commands.clear(); return ++jobs; };
+        r.finished = [](void *, u64 job) { return job <= gpu_done; };
+        r.settle = [](void *, u64, u8 *, u64, char *, size_t) { gpu_done = jobs; return true; };
+        r.counts_samples = true;
+        cp.async_resolves = true;
+        constexpr u32 BEGIN = 0x6000, END = 0x6020, MARK = 0xfffffeedu, FENCE = 0x6100;
+        const auto query = [&](u32 block) { ring(type0(0x2325, 1)); ring(block | 2); ring(type3(0x5b, 1)); ring(0x15); };
+        const auto write = [&](u32 at, u32 v) { ring(type3(0x3d, 2)); ring(at | 2); ring(v); };
+        query(BEGIN);
+        write(FENCE, 1); // after the first query's counts: waits for them
+        write(END + 16, MARK);
+        query(END);
+        write(FENCE + 4, 1);
+        check(mmio(cp, REG::CP_RB_WPTR, n), "two queries in the ring");
+        check(get(FENCE) == 0, "a fence waits for the query before it");
+        check(get(END + 16) == MARK, "a query's mark is in RAM before the GPU may write its counts");
+        put(END + 16, 123); // the GPU's count
+        gpu_done = jobs;
+        check(cp.retry(why, sizeof why), "the GPU done");
+        check(get(FENCE) == 1 && get(FENCE + 4) == 1, "the fences written once it is");
+        check(get(END + 16) == 123, "and nothing written over the count");
+        // Words made leave the list of those to come: a poll of one the CPU has changed since reads RAM.
+        query(BEGIN);
+        write(FENCE, 5);
+        check(mmio(cp, REG::CP_RB_WPTR, n), "a fence behind a query");
+        gpu_done = jobs;
+        check(cp.retry(why, sizeof why) && get(FENCE) == 5, "written");
+        put(FENCE, 0);
+        ring(type3(0x3c, 5)); ring(0x13); ring(FENCE | 2); ring(5); ring(0xffffffffu); ring(0x10);
+        ring(type0(0x2005, 1)); ring(1);
+        check(mmio(cp, REG::CP_RB_WPTR, n) && !cp.idle() && cp.file[0x2005] == 0, "a wait on a word the CPU took back holds");
+        put(FENCE, 5);
+        check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2005] == 1, "until it is there again");
+        cp.async_resolves = false;
+    }
+
     // An opcode with no model stops the machine.
-    ring(type3(0x23, 1)); ring(1); // VIZ_QUERY
+    ring(type3(0x7e, 1)); ring(1); // no such packet (VIZ_QUERY, 23h, had stood here until it was modelled)
     bool handled = false;
     u32 w = n;
     check(!cp.mmio(REG::CP_RB_WPTR, true, w, handled, why, sizeof why), "an unmodelled packet stops");

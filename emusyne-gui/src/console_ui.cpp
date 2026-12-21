@@ -428,6 +428,13 @@ void console_ui::set_full_gui(imgui_emusyne_app &app, bool on) {
     }
 }
 
+bool console_ui::shows_system(jsm::systems system) const {
+    if (!family) return false;
+    for (const core_mode_description &mode : family->modes)
+        if (mode.system == system) return true;
+    return false;
+}
+
 bool console_ui::set_scope(std::string_view name) {
     hardware_catalog &catalog = get_hardware_catalog();
     const core_family_description *f = catalog.find_core_family({name});
@@ -1318,9 +1325,9 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
     const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
     dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
     const float x = a.x + 32 * s, wrap = w - 64 * s;
-    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, "Xbox hard disk");
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, app.xbox_disk_choice.x360 ? "Xbox 360 hard drive" : "Xbox hard disk");
     float y = a.y + 78 * s;
-    const char *body = imgui_emusyne_app::xbox_disk_choice_text(change);
+    const char *body = imgui_emusyne_app::xbox_disk_choice_text(change, app.xbox_disk_choice.x360);
     text(dl, 19 * s, {x, y}, COL_DIM, body, wrap);
     y += text_size(19 * s, body, wrap).y + 18 * s;
     const std::string &error = app.xbox_disk_choice.error;
@@ -1347,7 +1354,7 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
             dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
         }
         text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
-             imgui_emusyne_app::xbox_disk_answer_label(answers[i], change));
+             imgui_emusyne_app::xbox_disk_answer_label(answers[i], change, app.xbox_disk_choice.x360));
     }
     const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
         {{"A", "Choose"}, {"B", change ? "Keep this disk" : "Cancel"}}, !first);
@@ -2359,6 +2366,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
 #endif
         rows.push_back({settings_row::snap_refresh, "Sync to the display's refresh rate"});
         rows.push_back({settings_row::full_gui, "Full GUI"});
+        rows.push_back({settings_row::picture_window, "Picture in its own window"});
 #if !defined(__ANDROID__)
         rows.push_back({settings_row::notify_updates, "Notify me of updates to Emusyne"});
 #endif
@@ -3060,6 +3068,9 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         if (active) full_gui_on(app);
         else set_full_gui(app, false);
         break;
+    case settings_row::picture_window:
+        app.settings.set<setting::picture_window>(!app.settings.get<setting::picture_window>());
+        break;
     case settings_row::perf_log:
         app.settings.set<setting::perf_log>(app.settings.get<setting::perf_log>() ? 0 : 1);
         break;
@@ -3306,6 +3317,7 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         return "";
     case console_ui::settings_row::window_mode: return app.console.windowed ? "In a window" : "Fullscreen";
     case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
+    case console_ui::settings_row::picture_window: return app.settings.get<setting::picture_window>() ? "On" : "Off";
     case console_ui::settings_row::perf_log: return app.settings.get<setting::perf_log>() ? "On" : "Off";
     case console_ui::settings_row::vrr_display: return app.vrr_display ? "On" : "Off";
     case console_ui::settings_row::snap_refresh: return app.settings.get<setting::snap_refresh>() ? "On" : "Off";
@@ -3379,7 +3391,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::mouse_port: case row_t::port_device: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::game_input_flag: case row_t::game_input_percent:
-    case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
+    case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::picture_window: case row_t::perf_log:
     case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
     case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
     case row_t::voice_input: case row_t::voice_output: case row_t::map_type_choice: case row_t::lightgun_border:
@@ -3651,6 +3663,9 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::full_gui) {
             help = "The desktop version's menu bar and windows over this interface, which stays: its menu still opens "
                    "over a game, and turns them off again.";
+        } else if (row.kind == settings_row::picture_window) {
+            help = "The game's picture in a window of its own, nothing else in it (1:1 when 1:1 is on): a recorder (OBS's "
+                   "window capture) can pick it. The Xbox's, the Xbox 360's and the Dreamcast's pictures.";
         } else if (row.kind == settings_row::games_folder) {
             help = "Its games are listed, and those in its folders, " + std::to_string(library_folder_depth) +
                    " deep. A takes it off the list (the folder itself stays).";

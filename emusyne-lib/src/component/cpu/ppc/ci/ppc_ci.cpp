@@ -1,5 +1,7 @@
 #include "ppc_ci.h"
+#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "ppc_ci_fault.h"
+#include "helpers/jit_guards.h"
 
 #if defined(__APPLE__)
 #define PPC_CI_SETJMP(buffer) _setjmp(buffer)
@@ -14,9 +16,15 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <array>
+#include <unordered_map>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string_view>
 
 #if !PPC_CI_THREADED && !defined(EMUSYNE_ALLOW_SLOW_COMPILER)
@@ -31,25 +39,78 @@ namespace {
 #else
 #define CI_TAIL return
 #endif
-#define CI_ARGS core *cpu, const cell *c, run_state *rs
+#define CI_ARGS core *cpu, const cell *c, run_state *rs, u8 *ap
 // On to the next cell, or the one after an extension cell.
-#define CI_NEXT CI_TAIL c[1].fn(cpu, c + 1, rs)
-#define CI_NEXT2 CI_TAIL c[2].fn(cpu, c + 2, rs)
-// Through the aperture to the block at `next`, a 32-bit address (its upper word checked first when
-// CHECK: a runtime target in 64-bit mode).
+#define CI_NEXT CI_TAIL c[1].fn(cpu, c + 1, rs, ap)
+#define CI_NEXT2 CI_TAIL c[2].fn(cpu, c + 2, rs, ap)
+
+// Key folding (the owner's choice, 2026-12-07: the key travels with the PC). The hypervisor runs
+// in real mode through RAM's hashed view, whose EA bits 32-39 are a key the memory controller takes
+// and the emulator does not (xbox360_memory.cpp classify: every key is the same RAM): its SHA-1 at
+// 0x4_0002_27xx, its stack at 0x6_0003_xxxx, its TOC at 0x2_0000_0000. Such an address (bits 31
+// and 40-63 clear, the access's relocation off) is dispatched and accessed through the 32-bit
+// aperture and window by its low word; the PC keeps the key. Blocks built in real mode (keyed:
+// engine::build) put the entry PC's upper word back into what they write to the PC and LR (key_of;
+// an absolute branch's target has none), so one block serves every key.
+constexpr u64 KEY_BITS = 0xff'0000'0000ull;
+// Only where the machine says the key changes nothing (rs->fold, machine::fold_keys): on the 360 an
+// address below 256 MB can go through a TLB entry in real mode (CB and CD's), which a keyed one
+// never does, and HRMOR outside RAM's views makes a keyed address a device's.
+// Data also folds from an absolute real address (bit 63: HRMOR not applied) in RAM's hashed or
+// encrypted view (physical bits 40-41 01 or 11, xbox360_memory.cpp classify), its key in bits 32-39:
+// the same RAM as the low word under the gate (HRMOR in a RAM view, no VSID-0 entry). Seen among the
+// hypervisor's slow pages in Mirror's Edge (0x8000_017a_0300_f000, 2026-12-12); its page-zeroing
+// loop's (0x3D0) are keyed ones, which the gate's place in engine::run had kept from folding.
+constexpr u64 ABSOLUTE_VIEW_FREE = 0x7fff'fc00'8000'0000ull; // bits 42-62 and 31 clear
+// And from an absolute real address in RAM's plain view (bit 63, bits 29-62 clear: RAM's first 512 MB
+// at the low word), which the low word under the gate reaches through HRMOR's view of the same RAM.
+// Most of the hypervisor's slow accesses in a game were these (Mirror's Edge, 2026-12-13: its page
+// zeroing loop's dcbzl at 0x3D0 through 0x8000_0000_05xx_xxxx, ~145,000 exits to the interpreter a
+// second over the machine).
+constexpr u64 ABSOLUTE_PLAIN_FREE = 0x7fff'ffff'e000'0000ull; // bits 29-62 clear
+inline bool folds(u64 address, u64 msr, u64 relocation, const run_state *rs) {
+    if (msr & relocation) return false;
+    if (relocation == MSR_IR) return rs->fold_pc && !(address & ~(KEY_BITS | 0x7fffffffull));
+    return rs->fold && (!(address & ~(KEY_BITS | 0x7fffffffull)) ||
+                        ((address >> 63) && !(address & ABSOLUTE_VIEW_FREE) && ((address >> 40) & 1)) ||
+                        ((address >> 63) && !(address & ABSOLUTE_PLAIN_FREE)));
+}
+// The PC's upper word at a block's entry (the PC is not changed inside a block): the key, or 0 (a
+// block not entered through a fold).
+inline u64 key_of(const core *cpu) { return cpu->regs.pc & ~0xffffffffull; }
+// Through the aperture to the block at `next`, by its low word (its upper word checked first when
+// CHECK, a runtime target in 64-bit mode: a key folded, anything else out to the interpreter).
 #define CI_DISPATCH(next_value, CHECK)                                                                     \
     do {                                                                                                   \
         const u64 next_ = (next_value);                                                                    \
         cpu->regs.pc = next_;                                                                              \
         if constexpr (CHECK) {                                                                             \
-            if (next_ >> 32) {                                                                             \
+            if ((next_ >> 32) && !folds(next_, cpu->regs.msr, MSR_IR, rs)) [[unlikely]] {                  \
                 rs->exit = exit_kind::pc64;                                                                \
                 return;                                                                                    \
             }                                                                                              \
         }                                                                                                  \
-        void *const *p_ = *reinterpret_cast<void *const *const *>(rs->aperture +                         \
+        void *const *p_ = *reinterpret_cast<void *const *const *>(ap +                                   \
                                                                    (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
-        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs);        \
+        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap);    \
+    } while (0)
+
+// As CI_DISPATCH, through a static branch's link cell (rule 7: the CI links its blocks as the JIT
+// does): its raw value the target block's P once filled; 0 where the target is in the block's own
+// page and not linked yet (filled at this dispatch, engine::link_fill); 1 where it never links.
+#define CI_DISPATCH_LINK(next_value, LINK)                                                                 \
+    do {                                                                                                   \
+        const u64 next_ = (next_value);                                                                    \
+        cpu->regs.pc = next_;                                                                              \
+        cell *const l_ = const_cast<cell *>(LINK);                                                         \
+        const u64 linked_ = __atomic_load_n(&l_->p.raw, __ATOMIC_ACQUIRE);                                \
+        void *const *p_;                                                                                   \
+        if (linked_ > 1) p_ = reinterpret_cast<void *const *>(linked_);                                    \
+        else {                                                                                             \
+            p_ = *reinterpret_cast<void *const *const *>(ap + (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
+            if (!linked_) [[unlikely]] engine::link_fill(l_, p_);                                         \
+        }                                                                                                  \
+        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap);    \
     } while (0)
 
 inline u64 &gpr(core *cpu, u32 r) { return cpu->regs.gpr[r]; }
@@ -88,6 +149,41 @@ PPC_CI_CC void h_entry(CI_ARGS) {
     CI_NEXT;
 }
 
+// The JIT's tiering (X360_PPC_JIT_DESIGN.md section 6): the block's entries counted in its entry
+// cell's spare word; at HOT the chain leaves before running anything (the pc is the block's), and
+// the loop queues the block or publishes its native code.
+PPC_CI_CC void h_entry_hot(CI_ARGS) {
+    u32 &count = const_cast<cell *>(c)->p.entry.unused;
+    if (++count == engine::HOT) [[unlikely]] {
+        rs->exit = exit_kind::hot;
+        return;
+    }
+    CI_TAIL h_entry(cpu, c, rs, ap);
+}
+
+// XBOX360_KEY_STATS=1: a keyed block's entry, its first key kept in the cell after (key + 1; bit 63
+// once it has counted a second), each entry under another key counted.
+std::atomic<u64> g_key_entries{0}, g_key_blocks{0};
+PPC_CI_CC void h_entry_key(CI_ARGS) {
+    u64 &slot = const_cast<cell *>(c)[1].p.raw;
+    const u64 key = (cpu->regs.pc >> 32) + 1;
+    u64 seen = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+    if (!seen && __atomic_compare_exchange_n(&slot, &seen, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) seen = key;
+    if ((seen & ~(1ull << 63)) != key) {
+        g_key_entries.fetch_add(1, std::memory_order_relaxed);
+        if (!(seen >> 63) && __atomic_compare_exchange_n(&slot, &seen, seen | 1ull << 63, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            g_key_blocks.fetch_add(1, std::memory_order_relaxed);
+    }
+    const i64 n = c->p.entry.n;
+    rs->budget -= n;
+    if (rs->budget < 0) [[unlikely]] {
+        rs->budget += n;
+        rs->exit = exit_kind::budget;
+        return;
+    }
+    CI_NEXT2;
+}
+
 // The verify build: the block's source words, against RAM, at every entry. The extension cell holds
 // the block.
 PPC_CI_CC void h_entry_verify(CI_ARGS) {
@@ -96,7 +192,7 @@ PPC_CI_CC void h_entry_verify(CI_ARGS) {
         u32 v;
         std::memcpy(&v, rs->ram + b->physical + 4 * i, 4);
         if (std::byteswap(v) != b->words[i]) {
-            cpu->regs.pc = b->ea;
+            cpu->regs.pc = b->ea | key_of(cpu);
             rs->exit = exit_kind::stale;
             return;
         }
@@ -113,15 +209,15 @@ PPC_CI_CC void h_entry_verify(CI_ARGS) {
 
 // An instruction this CI has no handler for: the interpreter runs it.
 PPC_CI_CC void h_interp(CI_ARGS) {
-    cpu->regs.pc = c->p.exit.next;
+    cpu->regs.pc = c->p.exit.next | key_of(cpu);
     rs->at = c;
     rs->exit = exit_kind::interp;
 }
 
 // The page's end: on to the next block.
-PPC_CI_CC void h_fallthrough(CI_ARGS) { CI_DISPATCH(c->p.exit.next, false); }
+PPC_CI_CC void h_fallthrough(CI_ARGS) { CI_DISPATCH(c->p.exit.next | key_of(cpu), false); }
 
-PPC_CI_CC void h_miss(core *, const cell *, run_state *rs) { rs->exit = exit_kind::miss; }
+PPC_CI_CC void h_miss(core *, const cell *, run_state *rs, u8 *) { rs->exit = exit_kind::miss; }
 
 // ---- Integer ----
 
@@ -293,11 +389,14 @@ template<form F> inline u64 effective(core *cpu, const cell *c) {
     return base + (indexed ? gpr(cpu, c->p.r.rb) : static_cast<u64>(static_cast<i64>(c->p.r.imm)));
 }
 template<bool SF> inline u64 access_address(u64 ea) { return SF ? ea : zext32(ea); }
-// The window offset: the address itself below 4 GB; above it, in the reserved upper half that is
-// never mapped (a compare and a select, no branch).
-template<bool SF> inline u64 window_offset(u64 ea) {
+// The window offset: the address itself below 4 GB; above it a keyed real-mode address's low word
+// (folds), anything else in the reserved upper half that is never mapped.
+template<bool SF> inline u64 window_offset(const core *cpu, const run_state *rs, u64 ea) {
     if constexpr (!SF) return zext32(ea);
-    else return zext32(ea) | (static_cast<u64>((ea >> 32) != 0) << 32);
+    else {
+        if (!(ea >> 32)) [[likely]] return ea;
+        return folds(ea, cpu->regs.msr, MSR_DR, rs) ? (ea & 0x7fffffffull) : (zext32(ea) | 1ull << 32);
+    }
 }
 template<u32 SIZE> inline u64 swap(u64 v) {
     if constexpr (SIZE == 1) return v;
@@ -315,7 +414,7 @@ template<u32 SIZE> inline u64 extend(u64 v) {
 // REV: the byte-reversed forms, whose value is the bytes as they lie, read as little-endian.
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_load(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
-    const u64 raw = fault_map::load<SIZE>(cpu, c, rs->window + window_offset<SF>(ea));
+    const u64 raw = fault_map::load<SIZE>(cpu, c, rs->window + window_offset<SF>(cpu, rs, ea));
     const u64 v = REV ? raw : swap<SIZE>(raw);
     gpr(cpu, c->p.r.rd) = SIGN ? extend<SIZE>(v) : v;
     if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
@@ -324,8 +423,21 @@ template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_load(C
 template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
     const u64 v = gpr(cpu, c->p.r.rd);
-    fault_map::store<SIZE>(cpu, c, rs->window + window_offset<SF>(ea), REV ? v : swap<SIZE>(v));
+    fault_map::store<SIZE>(cpu, c, rs->window + window_offset<SF>(cpu, rs, ea), REV ? v : swap<SIZE>(v));
     if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
+    CI_NEXT;
+}
+
+// dcbz (dcbz128 with bit 21): 32 (128) zero bytes at the address aligned down to them, as the
+// interpreter's (op_dcbz), a doubleword at a time through the window. The block lies in one page, so
+// only the first store can fault, before any byte is written: a slow access leaves for the
+// interpreter at the instruction (it is not io_capable, so never demoted). The hypervisor's page
+// zeroing loop (dcbzl at 0x3D0, real mode, so the CI's) was 57% of the exits to the interpreter on
+// Dishonored's boat ride.
+template<u32 BYTES, form F, bool SF> PPC_CI_CC void h_dcbz(CI_ARGS) {
+    const u64 ea = effective<F>(cpu, c) & ~static_cast<u64>(BYTES - 1);
+    u8 *const at = rs->window + window_offset<SF>(cpu, rs, ea);
+    for (u32 i = 0; i < BYTES; i += 8) fault_map::store<8>(cpu, c, at + i, 0);
     CI_NEXT;
 }
 
@@ -335,18 +447,54 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
 // as the interpreter leaves its loop.
 PPC_CI_CC void h_io_exit(CI_ARGS) {
     rs->budget += c[1].p.exit.refund;
-    cpu->regs.pc = c[1].p.exit.next;
+    cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
     rs->at = c;
     rs->exit = exit_kind::interp;
+}
+// A device's access from a chain, its code run with the host in round to nearest (a chain in another
+// FPSCR[RN] runs the host in that mode: engine::enter), as it runs outside chains.
+struct nearest_scope {
+#if defined(__aarch64__)
+    u64 saved{};
+    nearest_scope() {
+        asm volatile("mrs %0, fpcr" : "=r"(saved));
+        if (saved & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(saved & ~(3ull << 22)));
+    }
+    ~nearest_scope() {
+        if (saved & (3ull << 22)) asm volatile("msr fpcr, %0" ::"r"(saved));
+    }
+#endif
+};
+// Free running, what one device access costs in the thread's tally of cycles emulated (not its time
+// base, which keeps to the wall clock): realistic polls, so the tally says how near 3.2 GHz the
+// thread's work runs (XBOX360_DEVICE_CYCLES; engine::run sets it). How many were charged.
+u32 device_cycles = 320;
+std::atomic<u64> device_charges{};
+inline void charge_device(run_state *rs) {
+    if (!jit::cycle_tally) return;
+    const engine_thread_state &t = engine::thread_state();
+    if (!t.self || !t.self->free_running) return;
+    rs->count -= device_cycles;
+    device_charges.fetch_add(1, std::memory_order_relaxed);
+}
+[[gnu::noinline]] bool io_read_nearest(run_state *rs, core &c, u64 at, u32 size, u64 &raw) {
+    charge_device(rs);
+    const nearest_scope nearest;
+    return rs->m->io_read(rs->m->opaque, c, at, size, raw);
+}
+[[gnu::noinline]] bool io_write_nearest(run_state *rs, core &c, u64 at, u32 size, u64 value) {
+    charge_device(rs);
+    const nearest_scope nearest;
+    return rs->m->io_write(rs->m->opaque, c, at, size, value);
 }
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_load(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
     u64 raw;
-    if (!rs->m->io_read(rs->m->opaque, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (!io_read_nearest(rs, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
     if (cpu->stopped) [[unlikely]] {
         // The machine refused the access: the instruction did not complete, as the interpreter has it.
         rs->budget += c[1].p.exit.refund;
-        cpu->regs.pc = c[1].p.exit.next;
+        cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
         rs->exit = exit_kind::interp;
         return;
     }
@@ -361,10 +509,10 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
     const u64 v = gpr(cpu, c->p.r.rd);
     // As the interpreter hands it over: the whole register (the machine writes its low bytes).
     const u64 value = REV ? swap<SIZE>(v) : v;
-    if (!rs->m->io_write(rs->m->opaque, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (!io_write_nearest(rs, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
     if (cpu->stopped) [[unlikely]] {
         rs->budget += c[1].p.exit.refund;
-        cpu->regs.pc = c[1].p.exit.next;
+        cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
         rs->exit = exit_kind::interp;
         return;
     }
@@ -372,10 +520,42 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
     CI_NEXT2;
 }
 
+// The JIT's device access (jit::layout::io_access): h_io_load's and h_io_store's work, called from
+// native code with the guest registers in memory. 1 where it completed; 0 where the translation
+// faulted or the machine refused it, the instruction then left to the interpreter.
+// The JIT's free running mftb (jit::layout::read_tb): the machine's live time base.
+u64 jit_read_tb(core *cpu) { return cpu->read_tb(); }
+
+u32 jit_io_access(core *cpu, run_state *rs, u64 shape) {
+    const u32 rd = (shape >> 16) & 31, ra = (shape >> 21) & 31, rb = (shape >> 26) & 31, size = (shape >> 31) & 15;
+    const bool sign = shape >> 35 & 1, rev = shape >> 36 & 1, store = shape >> 37 & 1, indexed = shape >> 38 & 1,
+               update = shape >> 39 & 1, zero = shape >> 40 & 1, sf = shape >> 41 & 1;
+    const u64 base = zero ? 0 : cpu->regs.gpr[ra];
+    const u64 ea = base + (indexed ? cpu->regs.gpr[rb] : static_cast<u64>(static_cast<i64>(static_cast<i16>(shape & 0xffff))));
+    const u64 at = sf ? ea : zext32(ea);
+    const jit::access_desc k{size, sign, rev, store, false, indexed, update};
+    const auto reversed = [&](u64 v) {
+        return k.size == 2 ? swap<2>(v) : k.size == 4 ? swap<4>(v) : k.size == 8 ? swap<8>(v) : v;
+    };
+    if (k.store) {
+        const u64 v = cpu->regs.gpr[rd];
+        if (!io_write_nearest(rs, *cpu, at, k.size, k.rev ? reversed(v) : v) || cpu->stopped) return 0;
+    } else {
+        u64 raw;
+        if (!io_read_nearest(rs, *cpu, at, k.size, raw) || cpu->stopped) return 0;
+        u64 v = k.rev ? reversed(raw) : raw;
+        if (k.sign) v = k.size == 2 ? extend<2>(v) : k.size == 4 ? extend<4>(v) : v;
+        cpu->regs.gpr[rd] = v;
+    }
+    if (k.update) cpu->regs.gpr[ra] = ea;
+    return 1;
+}
+
 // ---- Special registers ----
 
 template<bool UPPER> PPC_CI_CC void h_mftb(CI_ARGS) {
-    gpr(cpu, c->p.r.rd) = UPPER ? cpu->shared->tb >> 32 : cpu->shared->tb;
+    const u64 tb = cpu->read_tb();
+    gpr(cpu, c->p.r.rd) = UPPER ? tb >> 32 : tb;
     CI_NEXT;
 }
 PPC_CI_CC void h_mflr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.lr; CI_NEXT; }
@@ -383,6 +563,73 @@ PPC_CI_CC void h_mfctr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.ctr; CI_NEXT; 
 PPC_CI_CC void h_mtlr(CI_ARGS) { cpu->regs.lr = gpr(cpu, c->p.r.rd); CI_NEXT; }
 PPC_CI_CC void h_mtctr(CI_ARGS) { cpu->regs.ctr = gpr(cpu, c->p.r.rd); CI_NEXT; }
 PPC_CI_CC void h_mfcr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.cr_value(); CI_NEXT; }
+// mtcrf (and mtocrf): the fields FXM names, its mask in imm.
+PPC_CI_CC void h_mtcrf(CI_ARGS) {
+    const u32 mask = static_cast<u32>(c->p.r.imm);
+    cpu->regs.set_cr_value((cpu->regs.cr_value() & ~mask) | (static_cast<u32>(gpr(cpu, c->p.r.rd)) & mask));
+    CI_NEXT;
+}
+// SPRs that are only storage (core::read_spr and write_spr do no more than move the field): a
+// thread's own, or (read only) the core pair's shared. The hypervisor's vectors move these at every
+// interrupt and call; each had left the CI for the interpreter.
+template<u64 regs_t::*F> PPC_CI_CC void h_mfspr_own(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.*F; CI_NEXT; }
+template<u64 regs_t::*F> PPC_CI_CC void h_mtspr_own(CI_ARGS) { cpu->regs.*F = gpr(cpu, c->p.r.rd); CI_NEXT; }
+PPC_CI_CC void h_mfsprg(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.sprg[c->p.r.imm]; CI_NEXT; }
+PPC_CI_CC void h_mtsprg(CI_ARGS) { cpu->regs.sprg[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
+PPC_CI_CC void h_mfhsprg(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.hsprg[c->p.r.imm]; CI_NEXT; }
+PPC_CI_CC void h_mthsprg(CI_ARGS) { cpu->regs.hsprg[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
+PPC_CI_CC void h_mftlba(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.tlb_access[c->p.r.imm]; CI_NEXT; }
+PPC_CI_CC void h_mttlba(CI_ARGS) { cpu->regs.tlb_access[c->p.r.imm] = gpr(cpu, c->p.r.rd); CI_NEXT; }
+// TLB_Index (947): kept, then the entry it names read into TLB_VPN and TLB_RPN (core::tlb_select, a
+// read of the shared TLB), as the interpreter's write_spr. The hypervisor's software TLB reload
+// writes it on every miss: 11% of the interpreter's exits at Dishonored's boat.
+PPC_CI_CC void h_mttlb_index(CI_ARGS) {
+    cpu->regs.tlb_access[1] = gpr(cpu, c->p.r.rd);
+    cpu->tlb_select();
+    CI_NEXT;
+}
+// TLB_VPN (948): kept, then the entry TLB_Index names committed (core::tlb_commit), as the
+// interpreter's write_spr; the hypervisor's software TLB reload writes it on every miss (12% of the
+// interpreter's exits at Dishonored's boat). The commit's notices reach the machine (its pages
+// revoked, or a new generation) and the engine (device specializations). The block ends here and
+// the chain leaves for the run loop (exit_kind::mode: nothing interpreted), the PC at the next
+// instruction, so that the loop takes up what the commit changed: the context's key, the epoch, the
+// specializations, and the layer's window, which can move between views (a chain that went on
+// dispatching kept the old one: Dishonored's kernel took an access violation, 2026-12-10).
+PPC_CI_CC void h_mttlb_vpn(CI_ARGS) {
+    cpu->regs.tlb_access[2] = gpr(cpu, c->p.r.rd);
+    cpu->tlb_commit();
+    cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
+    rs->at = c;
+    rs->exit = exit_kind::mode;
+}
+// An instruction that changes the MSR (rfid, hrfid, sc with LEV 0 or 1, mtmsr, mtmsrd), run in place
+// by the interpreter's own function (its table entry's, kept in the cell) with CIA and the PC as
+// core::run sets them, then the block ends and the chain leaves for the run loop: the context the
+// loop selects next follows the new MSR, and where EE is now set the machine is asked first for a
+// pending interrupt (exit_kind::ee), as core::run asks after the instruction. None of them accesses
+// memory, so none faults; nothing is fetched or decoded again. The hypervisor's returns (rfid at
+// 0x11F0, 0xA0C, 0x578), the kernel's system calls (sc at 0x8007613C) and its mtmsr (0x8007545C) had
+// been ~45% of the interpreter's exits at Dishonored's boat. The extension cell: the word and its
+// address.
+PPC_CI_CC void h_msr_leave(CI_ARGS) {
+    const u64 here = c[1].p.jump.next | key_of(cpu);
+    cpu->cia = here;
+    cpu->regs.pc = cpu->next_address(here + 4);
+    reinterpret_cast<exec_fn>(c->p.raw)(*cpu, c[1].p.jump.target);
+    rs->at = c;
+    if (cpu->ee_check) {
+        cpu->ee_check = false;
+        rs->exit = exit_kind::ee;
+    } else rs->exit = exit_kind::mode;
+}
+PPC_CI_CC void h_mfhid(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->hid[c->p.r.imm]; CI_NEXT; }
+template<u64 core_shared::*F> PPC_CI_CC void h_mfspr_shared(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->*F; CI_NEXT; }
+// sync (lwsync, ptesync), eieio: a host fence, as the interpreter's op_sync.
+PPC_CI_CC void h_sync(CI_ARGS) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    CI_NEXT;
+}
 
 // ---- Branches: the block's last instruction; the extension cell holds the target and the next ----
 
@@ -405,32 +652,57 @@ template<cond_mode COND> inline u64 cond_ok(const core *cpu, const cell *c) {
     }
 }
 
-template<bool LK> PPC_CI_CC void h_b(CI_ARGS) {
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH(c[1].p.jump.target, false);
+// b: its link cell c[2]; bc: c[2] taken, c[3] not. KEY (a keyed block's): the entry PC's key put
+// back into the return address, the next instruction's address and a relative target (an absolute
+// one, AA, has none).
+template<bool KEY> inline u64 key_here(const core *cpu) { return KEY ? key_of(cpu) : 0; }
+template<bool KEY> inline u64 key_target(const cell *c, u64 key) { return KEY && !c->p.bc.absolute ? key : 0; }
+template<bool LK, bool KEY> PPC_CI_CC void h_b(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH_LINK(c[1].p.jump.target | key_target<KEY>(c, key), &c[2]);
 }
-template<bool SF, ctr_mode CTR, cond_mode COND, bool LK> PPC_CI_CC void h_bc(CI_ARGS) {
+template<bool SF, ctr_mode CTR, cond_mode COND, bool LK, bool KEY> PPC_CI_CC void h_bc(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
     const u64 taken = ctr_ok<SF, CTR>(cpu) & cond_ok<COND>(cpu, c);
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH(taken ? c[1].p.jump.target : c[1].p.jump.next, false);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH_LINK(taken ? c[1].p.jump.target | key_target<KEY>(c, key) : c[1].p.jump.next | key, &c[taken ? 2 : 3]);
 }
-template<bool SF, ctr_mode CTR, cond_mode COND, bool LK> PPC_CI_CC void h_bclr(CI_ARGS) {
+template<bool SF, ctr_mode CTR, cond_mode COND, bool LK, bool KEY> PPC_CI_CC void h_bclr(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
     const u64 target = SF ? cpu->regs.lr & ~3ull : zext32(cpu->regs.lr & ~3ull);
     const u64 taken = ctr_ok<SF, CTR>(cpu) & cond_ok<COND>(cpu, c);
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH(taken ? target : c[1].p.jump.next, SF);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH(taken ? target : c[1].p.jump.next | key, SF);
 }
-template<bool SF, cond_mode COND, bool LK> PPC_CI_CC void h_bcctr(CI_ARGS) {
+template<bool SF, cond_mode COND, bool LK, bool KEY> PPC_CI_CC void h_bcctr(CI_ARGS) {
+    const u64 key = key_here<KEY>(cpu);
     const u64 target = SF ? cpu->regs.ctr & ~3ull : zext32(cpu->regs.ctr & ~3ull);
     const u64 taken = cond_ok<COND>(cpu, c);
-    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next;
-    CI_DISPATCH(taken ? target : c[1].p.jump.next, SF);
+    if constexpr (LK) cpu->regs.lr = c[1].p.jump.next | key;
+    CI_DISPATCH(taken ? target : c[1].p.jump.next | key, SF);
+}
+
+// hostcall: the machine's call from the block (run_host_call, as the x86 tiers' 0F FF), then on to
+// the pc it set, as bclr goes on to LR (its upper word checked in 64-bit mode). Where the machine
+// has no such call, the interpreter runs it (and stops). The call's cycles come off the budget, as
+// the instructions it stands for would have. The extension cell: the word and its address.
+template<bool SF> PPC_CI_CC void h_hostcall(CI_ARGS) {
+    u64 cycles;
+    if (!run_host_call(*cpu, c[1].p.jump.target, c[1].p.jump.next | key_of(cpu), cycles)) [[unlikely]] {
+        rs->at = c;
+        rs->exit = exit_kind::interp;
+        return;
+    }
+    rs->budget -= static_cast<i64>(cycles); // the run loop counts it as run
+    CI_DISPATCH(cpu->regs.pc, SF);
 }
 
 // ---- The miss record: what an empty slot holds ----
 
 const cell miss_cell{&h_miss, {}};
-const block::p_record miss_record{&miss_cell, &h_miss, {0, 0}};
+// Its entry a lookup stub once the JIT's lookups enter 4 bytes in (engine::entry_of).
+block::p_record miss_record{&miss_cell, &h_miss, {0, 0}};
 
 // ---- Choosing a handler: the instruction's table entry names it; its fields fill the cell ----
 
@@ -483,36 +755,36 @@ struct access_kind {
     char shape{}; // 'd' displacement, 'x' indexed
     bool update{};
 };
-bool access_of(std::string_view name, access_kind &k) {
-    struct row { const char *name; u32 size; bool sign, rev, store, ds; char shape; bool update; };
+bool access_of(op_id id, access_kind &k) {
+    struct row { op_id id; u32 size; bool sign, rev, store, ds; char shape; bool update; };
     static constexpr row rows[] = {
-        {"lbz", 1, false, false, false, false, 'd', false}, {"lbzu", 1, false, false, false, false, 'd', true},
-        {"lbzx", 1, false, false, false, false, 'x', false}, {"lbzux", 1, false, false, false, false, 'x', true},
-        {"lhz", 2, false, false, false, false, 'd', false}, {"lhzu", 2, false, false, false, false, 'd', true},
-        {"lhzx", 2, false, false, false, false, 'x', false}, {"lhzux", 2, false, false, false, false, 'x', true},
-        {"lha", 2, true, false, false, false, 'd', false}, {"lhau", 2, true, false, false, false, 'd', true},
-        {"lhax", 2, true, false, false, false, 'x', false}, {"lhaux", 2, true, false, false, false, 'x', true},
-        {"lwz", 4, false, false, false, false, 'd', false}, {"lwzu", 4, false, false, false, false, 'd', true},
-        {"lwzx", 4, false, false, false, false, 'x', false}, {"lwzux", 4, false, false, false, false, 'x', true},
-        {"lwa", 4, true, false, false, true, 'd', false}, {"lwax", 4, true, false, false, false, 'x', false},
-        {"lwaux", 4, true, false, false, false, 'x', true},
-        {"ld", 8, false, false, false, true, 'd', false}, {"ldu", 8, false, false, false, true, 'd', true},
-        {"ldx", 8, false, false, false, false, 'x', false}, {"ldux", 8, false, false, false, false, 'x', true},
-        {"lhbrx", 2, false, true, false, false, 'x', false}, {"lwbrx", 4, false, true, false, false, 'x', false},
-        {"ldbrx", 8, false, true, false, false, 'x', false},
-        {"stb", 1, false, false, true, false, 'd', false}, {"stbu", 1, false, false, true, false, 'd', true},
-        {"stbx", 1, false, false, true, false, 'x', false}, {"stbux", 1, false, false, true, false, 'x', true},
-        {"sth", 2, false, false, true, false, 'd', false}, {"sthu", 2, false, false, true, false, 'd', true},
-        {"sthx", 2, false, false, true, false, 'x', false}, {"sthux", 2, false, false, true, false, 'x', true},
-        {"stw", 4, false, false, true, false, 'd', false}, {"stwu", 4, false, false, true, false, 'd', true},
-        {"stwx", 4, false, false, true, false, 'x', false}, {"stwux", 4, false, false, true, false, 'x', true},
-        {"std", 8, false, false, true, true, 'd', false}, {"stdu", 8, false, false, true, true, 'd', true},
-        {"stdx", 8, false, false, true, false, 'x', false}, {"stdux", 8, false, false, true, false, 'x', true},
-        {"sthbrx", 2, false, true, true, false, 'x', false}, {"stwbrx", 4, false, true, true, false, 'x', false},
-        {"stdbrx", 8, false, true, true, false, 'x', false},
+        {op_id::lbz, 1, false, false, false, false, 'd', false}, {op_id::lbzu, 1, false, false, false, false, 'd', true},
+        {op_id::lbzx, 1, false, false, false, false, 'x', false}, {op_id::lbzux, 1, false, false, false, false, 'x', true},
+        {op_id::lhz, 2, false, false, false, false, 'd', false}, {op_id::lhzu, 2, false, false, false, false, 'd', true},
+        {op_id::lhzx, 2, false, false, false, false, 'x', false}, {op_id::lhzux, 2, false, false, false, false, 'x', true},
+        {op_id::lha, 2, true, false, false, false, 'd', false}, {op_id::lhau, 2, true, false, false, false, 'd', true},
+        {op_id::lhax, 2, true, false, false, false, 'x', false}, {op_id::lhaux, 2, true, false, false, false, 'x', true},
+        {op_id::lwz, 4, false, false, false, false, 'd', false}, {op_id::lwzu, 4, false, false, false, false, 'd', true},
+        {op_id::lwzx, 4, false, false, false, false, 'x', false}, {op_id::lwzux, 4, false, false, false, false, 'x', true},
+        {op_id::lwa, 4, true, false, false, true, 'd', false}, {op_id::lwax, 4, true, false, false, false, 'x', false},
+        {op_id::lwaux, 4, true, false, false, false, 'x', true},
+        {op_id::ld, 8, false, false, false, true, 'd', false}, {op_id::ldu, 8, false, false, false, true, 'd', true},
+        {op_id::ldx, 8, false, false, false, false, 'x', false}, {op_id::ldux, 8, false, false, false, false, 'x', true},
+        {op_id::lhbrx, 2, false, true, false, false, 'x', false}, {op_id::lwbrx, 4, false, true, false, false, 'x', false},
+        {op_id::ldbrx, 8, false, true, false, false, 'x', false},
+        {op_id::stb, 1, false, false, true, false, 'd', false}, {op_id::stbu, 1, false, false, true, false, 'd', true},
+        {op_id::stbx, 1, false, false, true, false, 'x', false}, {op_id::stbux, 1, false, false, true, false, 'x', true},
+        {op_id::sth, 2, false, false, true, false, 'd', false}, {op_id::sthu, 2, false, false, true, false, 'd', true},
+        {op_id::sthx, 2, false, false, true, false, 'x', false}, {op_id::sthux, 2, false, false, true, false, 'x', true},
+        {op_id::stw, 4, false, false, true, false, 'd', false}, {op_id::stwu, 4, false, false, true, false, 'd', true},
+        {op_id::stwx, 4, false, false, true, false, 'x', false}, {op_id::stwux, 4, false, false, true, false, 'x', true},
+        {op_id::std, 8, false, false, true, true, 'd', false}, {op_id::stdu, 8, false, false, true, true, 'd', true},
+        {op_id::stdx, 8, false, false, true, false, 'x', false}, {op_id::stdux, 8, false, false, true, false, 'x', true},
+        {op_id::sthbrx, 2, false, true, true, false, 'x', false}, {op_id::stwbrx, 4, false, true, true, false, 'x', false},
+        {op_id::stdbrx, 8, false, true, true, false, 'x', false},
     };
     for (const row &r : rows)
-        if (name == r.name) {
+        if (id == r.id) {
             k = {r.size, r.sign, r.rev, r.store, r.ds, r.shape, r.update};
             return true;
         }
@@ -554,31 +826,55 @@ template<u32 SIZE, bool REV> handler pick_io_store_form(form f, bool sf) {
 struct built {
     cell first{}, extension{};
     bool uses_extension{}, terminator{};
+    // A static branch's link cells after the extension (b one, bc two): 0 linkable (its target in
+    // the block's page), 1 never.
+    u32 links{};
+    u64 link_init[2]{};
 };
 
-template<bool SF, ctr_mode CTR, cond_mode COND>
-handler pick_bc(u32 kind, bool lk) {
-    if (kind == 0) return lk ? &h_bc<SF, CTR, COND, true> : &h_bc<SF, CTR, COND, false>;
-    if (kind == 1) return lk ? &h_bclr<SF, CTR, COND, true> : &h_bclr<SF, CTR, COND, false>;
-    if constexpr (CTR == CTR_NONE) return lk ? &h_bcctr<SF, COND, true> : &h_bcctr<SF, COND, false>;
+template<bool SF, ctr_mode CTR, cond_mode COND, bool KEY>
+handler pick_bc_key(u32 kind, bool lk) {
+    if (kind == 0) return lk ? &h_bc<SF, CTR, COND, true, KEY> : &h_bc<SF, CTR, COND, false, KEY>;
+    if (kind == 1) return lk ? &h_bclr<SF, CTR, COND, true, KEY> : &h_bclr<SF, CTR, COND, false, KEY>;
+    if constexpr (CTR == CTR_NONE) return lk ? &h_bcctr<SF, COND, true, KEY> : &h_bcctr<SF, COND, false, KEY>;
     return nullptr;
 }
-template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk) {
+// Keyed blocks are 64-bit mode's only (folds needs a 64-bit address).
+template<bool SF, ctr_mode CTR, cond_mode COND>
+handler pick_bc(u32 kind, bool lk, bool keyed) {
+    if constexpr (SF)
+        if (keyed) return pick_bc_key<SF, CTR, COND, true>(kind, lk);
+    return pick_bc_key<SF, CTR, COND, false>(kind, lk);
+}
+template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk, bool keyed) {
     const bool use_ctr = kind != 2 && !(bo & 4);
     const ctr_mode ctr = !use_ctr ? CTR_NONE : (bo & 2) ? CTR_Z : CTR_NZ;
     const cond_mode cond = (bo & 0x10) ? COND_ALWAYS : (bo & 8) ? COND_SET : COND_CLEAR;
 #define PICK_COND(CTRV)                                                                                     \
-    (cond == COND_ALWAYS ? pick_bc<SF, CTRV, COND_ALWAYS>(kind, lk)                                         \
-                         : cond == COND_SET ? pick_bc<SF, CTRV, COND_SET>(kind, lk) : pick_bc<SF, CTRV, COND_CLEAR>(kind, lk))
+    (cond == COND_ALWAYS ? pick_bc<SF, CTRV, COND_ALWAYS>(kind, lk, keyed)                                  \
+                         : cond == COND_SET ? pick_bc<SF, CTRV, COND_SET>(kind, lk, keyed) : pick_bc<SF, CTRV, COND_CLEAR>(kind, lk, keyed))
     return ctr == CTR_NONE ? PICK_COND(CTR_NONE) : ctr == CTR_NZ ? PICK_COND(CTR_NZ) : PICK_COND(CTR_Z);
 #undef PICK_COND
 }
 
 // The cell for op at cia, or false where this CI has none (the interpreter runs it).
-bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
+// Whether an instruction can be an I/O cell: a plain integer load or store (access_of's), where the
+// CI's fast accesses are on. Only these are demoted (engine::demote) or built as I/O cells: an I/O
+// flag on anything else (an FP, VMX or cache instruction that reached a device, or another
+// instruction now at that physical address) would have its extension slot taken from the next
+// instruction's cell, whose operands build then overwrote with a refund (CoD2's script compile
+// error, 2026-12-06).
+bool io_capable(u32 op) {
+    const op_entry *e = decode(op);
+    access_kind k;
+    return e && fault_map::available && access_of(e->id, k);
+}
+
+bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keyed = false) {
     const op_entry *e = decode(op);
     if (!e) return false;
     const std::string_view name = e->name;
+    const op_id id = e->id;
     cell &c = out.first;
     const bool rc = f_rc(op);
     const auto r3 = [&](u32 rd, u32 ra, u32 rb) {
@@ -588,29 +884,37 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
     };
     const auto next_address = [&](u64 ea) { return sf ? ea : (ea & 0xffffffffull); };
 
-    if (name == "addi" || name == "addis") {
+    if (id == op_id::hostcall) {
+        c.fn = sf ? &h_hostcall<true> : &h_hostcall<false>;
+        out.extension.p.jump.target = op;
+        out.extension.p.jump.next = static_cast<u32>(cia);
+        out.uses_extension = true;
+        out.terminator = true;
+        return true;
+    }
+    if (id == op_id::addi || id == op_id::addis) {
         r3(f_rd(op), f_ra(op), 0);
-        c.p.r.imm = name == "addi" ? f_simm(op) : static_cast<i32>(static_cast<u32>(f_simm(op)) << 16);
-        if (name == "addis" && static_cast<i64>(static_cast<i32>(c.p.r.imm)) != static_cast<i64>(f_simm(op)) * 65536)
+        c.p.r.imm = id == op_id::addi ? f_simm(op) : static_cast<i32>(static_cast<u32>(f_simm(op)) << 16);
+        if (id == op_id::addis && static_cast<i64>(static_cast<i32>(c.p.r.imm)) != static_cast<i64>(f_simm(op)) * 65536)
             return false; // the shifted immediate does not fit 32 bits signed (it always does: -2^31..2^31-2^16)
         c.fn = f_ra(op) ? &h_addi<false> : &h_addi<true>;
         return true;
     }
-    if (name == "mulli") {
+    if (id == op_id::mulli) {
         r3(f_rd(op), f_ra(op), 0);
         c.p.r.imm = f_simm(op);
         c.fn = &h_mulli;
         return true;
     }
-    if (name == "subfic") {
+    if (id == op_id::subfic) {
         r3(f_rd(op), f_ra(op), 0);
         c.p.r.imm = f_simm(op);
         c.fn = sf ? &h_subfic<true> : &h_subfic<false>;
         return true;
     }
-    if (name == "ori" || name == "oris" || name == "xori" || name == "xoris" || name == "andi." || name == "andis.") {
+    if (id == op_id::ori || id == op_id::oris || id == op_id::xori || id == op_id::xoris || id == op_id::andi_rc || id == op_id::andis_rc) {
         r3(f_rd(op), f_ra(op), 0);
-        const bool shifted = name.back() == 's' || name == "andis.";
+        const bool shifted = name.back() == 's' || id == op_id::andis_rc;
         c.p.r.imm = static_cast<i32>(shifted ? f_uimm(op) << 16 : f_uimm(op));
         if (name[0] == 'o') c.fn = &h_logic_imm<op_or, false, false>;
         else if (name[0] == 'x') c.fn = &h_logic_imm<op_xor, false, false>;
@@ -619,28 +923,28 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
     }
     {
         handler h = nullptr;
-        if (name == "and") h = PICK_RC_SF(h_logic, op_and);
-        else if (name == "andc") h = PICK_RC_SF(h_logic, op_andc);
-        else if (name == "or") h = PICK_RC_SF(h_logic, op_or);
-        else if (name == "orc") h = PICK_RC_SF(h_logic, op_orc);
-        else if (name == "xor") h = PICK_RC_SF(h_logic, op_xor);
-        else if (name == "nand") h = PICK_RC_SF(h_logic, op_nand);
-        else if (name == "nor") h = PICK_RC_SF(h_logic, op_nor);
-        else if (name == "eqv") h = PICK_RC_SF(h_logic, op_eqv);
-        else if (name == "slw") h = PICK_RC_SF(h_logic, op_slw);
-        else if (name == "srw") h = PICK_RC_SF(h_logic, op_srw);
-        else if (name == "sld") h = PICK_RC_SF(h_logic, op_sld);
-        else if (name == "srd") h = PICK_RC_SF(h_logic, op_srd);
+        if (id == op_id::and_) h = PICK_RC_SF(h_logic, op_and);
+        else if (id == op_id::andc) h = PICK_RC_SF(h_logic, op_andc);
+        else if (id == op_id::or_) h = PICK_RC_SF(h_logic, op_or);
+        else if (id == op_id::orc) h = PICK_RC_SF(h_logic, op_orc);
+        else if (id == op_id::xor_) h = PICK_RC_SF(h_logic, op_xor);
+        else if (id == op_id::nand) h = PICK_RC_SF(h_logic, op_nand);
+        else if (id == op_id::nor) h = PICK_RC_SF(h_logic, op_nor);
+        else if (id == op_id::eqv) h = PICK_RC_SF(h_logic, op_eqv);
+        else if (id == op_id::slw) h = PICK_RC_SF(h_logic, op_slw);
+        else if (id == op_id::srw) h = PICK_RC_SF(h_logic, op_srw);
+        else if (id == op_id::sld) h = PICK_RC_SF(h_logic, op_sld);
+        else if (id == op_id::srd) h = PICK_RC_SF(h_logic, op_srd);
         if (h) {
             r3(f_rd(op), f_ra(op), f_rb(op));
             c.fn = h;
             return true;
         }
-        if (name == "extsb") h = PICK_RC_SF(h_logic1, op_extsb);
-        else if (name == "extsh") h = PICK_RC_SF(h_logic1, op_extsh);
-        else if (name == "extsw") h = PICK_RC_SF(h_logic1, op_extsw);
-        else if (name == "cntlzw") h = PICK_RC_SF(h_logic1, op_cntlzw);
-        else if (name == "cntlzd") h = PICK_RC_SF(h_logic1, op_cntlzd);
+        if (id == op_id::extsb) h = PICK_RC_SF(h_logic1, op_extsb);
+        else if (id == op_id::extsh) h = PICK_RC_SF(h_logic1, op_extsh);
+        else if (id == op_id::extsw) h = PICK_RC_SF(h_logic1, op_extsw);
+        else if (id == op_id::cntlzw) h = PICK_RC_SF(h_logic1, op_cntlzw);
+        else if (id == op_id::cntlzd) h = PICK_RC_SF(h_logic1, op_cntlzd);
         if (h) {
             r3(f_rd(op), f_ra(op), 0);
             c.fn = h;
@@ -648,25 +952,25 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
         }
         // XO forms, only without OE (OE sets OV and SO: the interpreter's).
         if (!f_oe(op)) {
-            if (name == "add") h = PICK_RC_SF(h_xo, op_add);
-            else if (name == "subf") h = PICK_RC_SF(h_xo, op_subf);
-            else if (name == "mullw") h = PICK_RC_SF(h_xo, op_mullw);
-            else if (name == "mulld") h = PICK_RC_SF(h_xo, op_mulld);
-            else if (name == "neg") h = PICK_RC_SF(h_neg);
+            if (id == op_id::add) h = PICK_RC_SF(h_xo, op_add);
+            else if (id == op_id::subf) h = PICK_RC_SF(h_xo, op_subf);
+            else if (id == op_id::mullw) h = PICK_RC_SF(h_xo, op_mullw);
+            else if (id == op_id::mulld) h = PICK_RC_SF(h_xo, op_mulld);
+            else if (id == op_id::neg) h = PICK_RC_SF(h_neg);
         }
-        if (name == "mulhdu") h = PICK_RC_SF(h_xo, op_mulhdu);
+        if (id == op_id::mulhdu) h = PICK_RC_SF(h_xo, op_mulhdu);
         if (h) {
             r3(f_rd(op), f_ra(op), f_rb(op));
             c.fn = h;
             return true;
         }
     }
-    if (name == "srawi") {
+    if (id == op_id::srawi) {
         r3(f_rd(op), f_ra(op), (op >> 11) & 31);
         c.fn = PICK_RC_SF(h_srawi);
         return true;
     }
-    if (name == "rlwinm" || name == "rlwnm" || name == "rlwimi") {
+    if (id == op_id::rlwinm || id == op_id::rlwnm || id == op_id::rlwimi) {
         const u32 mb = (op >> 6) & 31, me = (op >> 1) & 31;
         const u64 mask = mask64(mb + 32, me + 32);
         const bool wrap = (mask >> 32) != 0;
@@ -678,20 +982,20 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
 #define PICK_ROT(T)                                                                                         \
     (wrap ? (rc ? (sf ? &T<true, true, true> : &T<true, false, true>) : (sf ? &T<false, true, true> : &T<false, false, true>)) \
           : (rc ? (sf ? &T<true, true, false> : &T<true, false, false>) : (sf ? &T<false, true, false> : &T<false, false, false>)))
-        c.fn = name == "rlwinm" ? PICK_ROT(h_rlwinm) : name == "rlwnm" ? PICK_ROT(h_rlwnm) : PICK_ROT(h_rlwimi);
+        c.fn = id == op_id::rlwinm ? PICK_ROT(h_rlwinm) : id == op_id::rlwnm ? PICK_ROT(h_rlwnm) : PICK_ROT(h_rlwimi);
 #undef PICK_ROT
         return true;
     }
-    if (name == "rldicl" || name == "rldicr" || name == "rldic" || name == "rldimi" || name == "rldcl" || name == "rldcr") {
+    if (id == op_id::rldicl || id == op_id::rldicr || id == op_id::rldic || id == op_id::rldimi || id == op_id::rldcl || id == op_id::rldcr) {
         const u32 sh = ((op >> 11) & 31) | ((op & 2) << 4);
         const u32 mb = ((op >> 6) & 31) | (op & 0x20);
         u64 mask;
         bool insert = false, by_rb = false;
-        if (name == "rldicl") mask = mask64(mb, 63);
-        else if (name == "rldicr") mask = mask64(0, mb);
-        else if (name == "rldic") mask = mask64(mb, 63 - sh);
-        else if (name == "rldimi") mask = mask64(mb, 63 - sh), insert = true;
-        else if (name == "rldcl") mask = mask64(mb, 63), by_rb = true;
+        if (id == op_id::rldicl) mask = mask64(mb, 63);
+        else if (id == op_id::rldicr) mask = mask64(0, mb);
+        else if (id == op_id::rldic) mask = mask64(mb, 63 - sh);
+        else if (id == op_id::rldimi) mask = mask64(mb, 63 - sh), insert = true;
+        else if (id == op_id::rldcl) mask = mask64(mb, 63), by_rb = true;
         else mask = mask64(0, mb), by_rb = true;
         c.p.m.rs = static_cast<u8>(f_rd(op));
         c.p.m.ra = static_cast<u8>(f_ra(op));
@@ -704,33 +1008,110 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
 #undef PICK_RLD
         return true;
     }
-    if (name == "cmpi" || name == "cmpli" || name == "cmp" || name == "cmpl") {
+    if (id == op_id::cmpi || id == op_id::cmpli || id == op_id::cmp || id == op_id::cmpl) {
         const bool l = (op >> 21) & 1;
         r3(0, f_ra(op), f_rb(op));
         c.p.r.crf = static_cast<u8>(f_crf(op));
-        if (name == "cmpi") c.p.r.imm = f_simm(op), c.fn = l ? &h_cmp<true, true> : &h_cmp<false, true>;
-        else if (name == "cmp") c.fn = l ? &h_cmp<true, false> : &h_cmp<false, false>;
-        else if (name == "cmpli") c.p.r.imm = static_cast<i32>(f_uimm(op)), c.fn = l ? &h_cmpl<true, true> : &h_cmpl<false, true>;
+        if (id == op_id::cmpi) c.p.r.imm = f_simm(op), c.fn = l ? &h_cmp<true, true> : &h_cmp<false, true>;
+        else if (id == op_id::cmp) c.fn = l ? &h_cmp<true, false> : &h_cmp<false, false>;
+        else if (id == op_id::cmpli) c.p.r.imm = static_cast<i32>(f_uimm(op)), c.fn = l ? &h_cmpl<true, true> : &h_cmpl<false, true>;
         else c.fn = l ? &h_cmpl<true, false> : &h_cmpl<false, false>;
         return true;
     }
     const u32 spr = ((op >> 16) & 31) | (((op >> 11) & 31) << 5);
-    if (name == "mftb" && (spr == 268 || spr == 269)) {
+    if (id == op_id::mftb && (spr == 268 || spr == 269)) {
         r3(f_rd(op), 0, 0);
         c.fn = spr == 269 ? &h_mftb<true> : &h_mftb<false>;
         return true;
     }
-    if ((name == "mfspr" || name == "mtspr") && (spr == 8 || spr == 9)) {
+    if ((id == op_id::mfspr || id == op_id::mtspr) && (spr == 8 || spr == 9)) {
         r3(f_rd(op), 0, 0);
-        c.fn = name == "mfspr" ? (spr == 8 ? &h_mflr : &h_mfctr) : (spr == 8 ? &h_mtlr : &h_mtctr);
+        c.fn = id == op_id::mfspr ? (spr == 8 ? &h_mflr : &h_mfctr) : (spr == 8 ? &h_mtlr : &h_mtctr);
         return true;
     }
-    if (name == "mfcr") {
+    if (id == op_id::mfcr) {
         r3(f_rd(op), 0, 0);
         c.fn = &h_mfcr;
         return true;
     }
-    if (access_kind k; fault_map::available && access_of(name, k)) {
+    if (id == op_id::mtcrf) {
+        r3(f_rd(op), 0, 0);
+        const u32 fxm = (op >> 12) & 0xff;
+        u32 mask = 0;
+        for (u32 f = 0; f < 8; ++f)
+            if (fxm & (0x80u >> f)) mask |= 0xf0000000u >> (f * 4);
+        c.p.r.imm = static_cast<i32>(mask);
+        c.fn = &h_mtcrf;
+        return true;
+    }
+    if (id == op_id::sync || id == op_id::eieio) {
+        c.fn = &h_sync;
+        return true;
+    }
+    if (id == op_id::rfid || id == op_id::hrfid || id == op_id::mtmsr || id == op_id::mtmsrd || (id == op_id::sc && ((op >> 5) & 0x7f) <= 1)) {
+        c.fn = &h_msr_leave;
+        c.p.raw = reinterpret_cast<u64>(e->exec);
+        out.extension.p.jump.target = op;
+        out.extension.p.jump.next = static_cast<u32>(cia);
+        out.uses_extension = true;
+        out.terminator = true;
+        return true;
+    }
+    if (id == op_id::dcbz && fault_map::available) {
+        const bool zero = f_ra(op) == 0, line = (op >> 21) & 1;
+        r3(0, f_ra(op), f_rb(op));
+        c.p.r.imm = 0;
+        c.fn = line ? (zero ? (sf ? &h_dcbz<128, F_X0, true> : &h_dcbz<128, F_X0, false>) : (sf ? &h_dcbz<128, F_X, true> : &h_dcbz<128, F_X, false>))
+                    : (zero ? (sf ? &h_dcbz<32, F_X0, true> : &h_dcbz<32, F_X0, false>) : (sf ? &h_dcbz<32, F_X, true> : &h_dcbz<32, F_X, false>));
+        return true;
+    }
+    if (id == op_id::mfspr || id == op_id::mtspr) {
+        // Storage SPRs (core::read_spr, write_spr), TLB_Index (947), whose write selects an entry to
+        // read (h_mttlb_index), and TLB_VPN (948), whose write commits it (h_mttlb_vpn, the block's
+        // end: mappings may change under it). Not: those reported (946, 950, 951, HIDs, LPCR...),
+        // DEC, XER.
+        const bool write = id == op_id::mtspr;
+        handler h = nullptr;
+        i32 index = 0;
+        switch (spr) {
+            case 18: h = write ? &h_mtspr_own<&regs_t::dsisr> : &h_mfspr_own<&regs_t::dsisr>; break;
+            case 19: h = write ? &h_mtspr_own<&regs_t::dar> : &h_mfspr_own<&regs_t::dar>; break;
+            case 26: h = write ? &h_mtspr_own<&regs_t::srr0> : &h_mfspr_own<&regs_t::srr0>; break;
+            case 27: h = write ? &h_mtspr_own<&regs_t::srr1> : &h_mfspr_own<&regs_t::srr1>; break;
+            case 314: h = write ? &h_mtspr_own<&regs_t::hsrr0> : &h_mfspr_own<&regs_t::hsrr0>; break;
+            case 315: h = write ? &h_mtspr_own<&regs_t::hsrr1> : &h_mfspr_own<&regs_t::hsrr1>; break;
+            case 272: case 273: case 274: case 275: index = static_cast<i32>(spr - 272), h = write ? &h_mtsprg : &h_mfsprg; break;
+            case 304: case 305: index = static_cast<i32>(spr - 304), h = write ? &h_mthsprg : &h_mfhsprg; break;
+            case 946: case 947: case 948: case 949: case 950: case 951:
+                index = static_cast<i32>(spr - 946);
+                h = !write ? &h_mftlba : spr == 949 ? &h_mttlba : spr == 947 ? &h_mttlb_index : nullptr;
+                if (write && spr == 948) {
+                    r3(f_rd(op), 0, 0);
+                    c.fn = &h_mttlb_vpn;
+                    out.extension.p.exit.next = static_cast<u32>(next_address(cia + 4));
+                    out.uses_extension = true;
+                    out.terminator = true;
+                    return true;
+                }
+                break;
+            case 1008: case 1009: case 1012: case 1017:
+                index = spr == 1008 ? 0 : spr == 1009 ? 1 : spr == 1012 ? 4 : 6;
+                h = write ? nullptr : &h_mfhid;
+                break;
+            case 318: h = write ? nullptr : &h_mfspr_shared<&core_shared::lpcr>; break;
+            case 319: h = write ? nullptr : &h_mfspr_shared<&core_shared::lpidr>; break;
+            case 921: h = write ? nullptr : &h_mfspr_shared<&core_shared::tscr>; break;
+            case 922: h = write ? nullptr : &h_mfspr_shared<&core_shared::ttr>; break;
+            default: break;
+        }
+        if (h) {
+            r3(f_rd(op), 0, 0);
+            c.p.r.imm = index;
+            c.fn = h;
+            return true;
+        }
+    }
+    if (access_kind k; fault_map::available && access_of(id, k)) {
         // The interpreter's forms exactly: the update forms add to rA itself (no rA|0), and write
         // rA after rD.
         const bool zero = !k.update && f_ra(op) == 0;
@@ -774,14 +1155,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
         return h != nullptr;
     }
     // Branches end the block.
-    if (name == "b" || name == "bc" || name == "bclr" || name == "bcctr") {
+    if (id == op_id::b || id == op_id::bc || id == op_id::bclr || id == op_id::bcctr) {
         const bool lk = op & 1, aa = op & 2;
         const u64 next = next_address(cia + 4);
         u64 target = 0;
-        if (name == "b") {
+        if (id == op_id::b) {
             const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((op & 0x03fffffc) << 6) >> 6));
             target = next_address(aa ? li : cia + li);
-        } else if (name == "bc") {
+        } else if (id == op_id::bc) {
             const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(op & 0xfffc)));
             target = next_address(aa ? bd : cia + bd);
         }
@@ -789,17 +1170,26 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
         out.extension.p.jump.target = static_cast<u32>(target);
         out.extension.p.jump.next = static_cast<u32>(next);
         out.uses_extension = out.terminator = true;
-        if (name == "b") {
-            c.fn = lk ? &h_b<true> : &h_b<false>;
+        // Rule 7: a static branch's link cells; a target in this instruction's own page links (the
+        // same physical page, so the same block in every context, dropped with this one).
+        static const bool no_links = std::getenv("XBOX360_CI_NO_LINKS") != nullptr;
+        const auto link_init = [&](u64 to) { return !no_links && (to >> 12) == (cia >> 12) ? 0ull : 1ull; };
+        out.link_init[0] = link_init(target);
+        out.link_init[1] = link_init(next);
+        c.p.bc.absolute = aa;
+        if (id == op_id::b) {
+            c.fn = keyed ? (lk ? &h_b<true, true> : &h_b<false, true>) : (lk ? &h_b<true, false> : &h_b<false, false>);
+            out.links = 1;
             return true;
         }
+        if (id == op_id::bc) out.links = 2;
         const u32 bo = (op >> 21) & 31, bi = (op >> 16) & 31;
         c.p.bc.field = static_cast<u8>(bi >> 2);
         c.p.bc.bit_shift = static_cast<u8>(3 - (bi & 3));
-        const u32 kind = name == "bc" ? 0 : name == "bclr" ? 1 : 2;
+        const u32 kind = id == op_id::bc ? 0 : id == op_id::bclr ? 1 : 2;
         // bcctr that decrements CTR is an invalid form: the interpreter's.
         if (kind == 2 && !(bo & 4)) return false;
-        c.fn = sf ? pick_bc_modes<true>(bo, kind, lk) : pick_bc_modes<false>(bo, kind, lk);
+        c.fn = sf ? pick_bc_modes<true>(bo, kind, lk, keyed) : pick_bc_modes<false>(bo, kind, lk, false);
         return c.fn != nullptr;
     }
     return false;
@@ -811,23 +1201,59 @@ inline u32 load_be32(const u8 *p) {
     return std::byteswap(v);
 }
 
+// A compile's host time, added to engine::compile_ns when it ends.
+struct compile_timer {
+    std::atomic<u64> &into;
+    const std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    ~compile_timer() {
+        into.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - from).count()),
+                       std::memory_order_relaxed);
+    }
+};
+
 } // namespace
 
-void *engine::miss_p() { return const_cast<u64 *>(&miss_record.p[0]); }
+void *engine::miss_p() { return &miss_record.p[0]; }
+
+// A P's entry for a handler: as it is, or, where native code's lookups enter 4 bytes in with the
+// cycle count live (jit::lookups_past_reset), its lookup stub (made once a handler).
+void *engine::entry_of(void *fn) {
+    if (!jit || !jit::lookups_past_reset()) return fn;
+    static const u32 count_at = [] {
+        static run_state probe;
+        return static_cast<u32>(reinterpret_cast<const u8 *>(&probe.count) - reinterpret_cast<const u8 *>(&probe));
+    }();
+    if (miss_record.entry == &h_miss)
+        miss_record.entry = reinterpret_cast<handler>(jit::lookup_stub(reinterpret_cast<void *>(&h_miss), count_at));
+    return jit::lookup_stub(fn, count_at);
+}
 
 block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
+    const compile_timer timed{compile_ns};
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return nullptr;
+    if (m.code_page_first) {
+        const u32 page = physical >> 12;
+        std::atomic<u64> &w = built_pages[page >> 6];
+        const u64 bit = 1ull << (page & 63);
+        if (!(w.load(std::memory_order_relaxed) & bit) && !(w.fetch_or(bit, std::memory_order_acq_rel) & bit)) m.code_page_first(m.opaque, page);
+    }
+    // Real mode in 64-bit mode: a keyed block, built at the key-folded address (its low word: the
+    // caller's PC folds, or is below 4 GB), its branches and exits carrying the entry PC's key.
+    const bool keyed = sf && !(c.regs.msr & MSR_IR) && m.fold_keys;
+    if (keyed) ea &= 0xffffffffull;
     std::vector<cell> cells;
     std::vector<u32> words;
     std::vector<u16> cell_instruction;
     std::vector<size_t> io_extensions;
+    std::vector<bool> io_flags;
     cells.push_back({&h_entry, {}});
     cell_instruction.push_back(0);
-    if (verify) cells.push_back({}), cell_instruction.push_back(0);
+    if (verify || (keyed && key_stats)) cells.push_back({}), cell_instruction.push_back(0);
     u32 n = 0;
     u64 at = ea;
-    bool ended = false;
+    bool ended = false, interp_end = false;
     // A block stays inside its 4 KB page.
     while (!ended) {
         const u32 offset = static_cast<u32>(at - ea);
@@ -840,16 +1266,28 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         }
         const u32 op = load_be32(ram + physical + offset);
         built b;
-        const bool io = io_instructions.contains(physical + offset);
-        if ((io && !(m.io_read && m.io_write)) || !specialise(op, at, sf, b, io)) {
+        const bool flagged = io_instructions.contains(physical + offset), io = flagged && io_capable(op);
+        if (flagged && !io) {
+            // XBOX360_DEMOTE_TRACE=1: a flag left on an instruction that cannot be an I/O cell.
+            static const bool trace = std::getenv("XBOX360_DEMOTE_TRACE") != nullptr;
+            static std::unordered_set<u32> said;
+            if (trace && said.insert(physical + offset).second) {
+                const op_entry *e = decode(op);
+                std::fprintf(stderr, "[demote] flag on %08x ignored: %08x %s at %08llx\n", physical + offset, op, e ? e->name : "?",
+                             static_cast<unsigned long long>(at));
+            }
+        }
+        if ((io && !(m.io_read && m.io_write)) || !specialise(op, at, sf, b, io, keyed)) {
             cell exit{&h_interp, {}};
             exit.p.exit.next = static_cast<u32>(at);
             cells.push_back(exit);
             cell_instruction.push_back(static_cast<u16>(n));
             ++stats.interp_cells;
+            interp_end = true;
             break;
         }
         words.push_back(op);
+        io_flags.push_back(io);
         cells.push_back(b.first);
         cell_instruction.push_back(static_cast<u16>(n));
         if (io) {
@@ -859,6 +1297,12 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             ++stats.io_cells;
         }
         if (b.uses_extension) cells.push_back(b.extension), cell_instruction.push_back(static_cast<u16>(n));
+        for (u32 k = 0; k < b.links; ++k) {
+            cell l{};
+            l.p.raw = b.link_init[k];
+            cells.push_back(l);
+            cell_instruction.push_back(static_cast<u16>(n));
+        }
         ++n;
         ended = b.terminator;
         at += 4;
@@ -873,25 +1317,58 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         }
     }
     (void)c;
+    // The JIT's input: the CI's words, and where the CI stopped at an instruction it leaves to the
+    // interpreter, the words after it up to the page's end or a branch (the JIT emits what it can of
+    // them: X360_PPC_JIT_DESIGN.md section 1).
+    std::vector<u32> jit_words = words;
+    std::vector<bool> jit_io = io_flags;
+    if (jit && interp_end) {
+        for (u32 k = 0; k < 128; ++k) {
+            const u32 offset = static_cast<u32>(at - ea);
+            if (k && ((physical + offset) & 0xfff) == 0) break;
+            const u32 op = load_be32(ram + physical + offset);
+            jit_words.push_back(op);
+            jit_io.push_back(io_instructions.contains(physical + offset) && io_capable(op));
+            const u32 primary = op >> 26;
+            if (primary == 18 || primary == 16 || (primary == 19 && (((op >> 1) & 0x3ff) == 16 || ((op >> 1) & 0x3ff) == 528)))
+                break;
+            at += 4;
+            if (!sf) at &= 0xffffffffull;
+            if (at >> 32) break;
+        }
+    }
     auto b = std::make_unique<block>();
     b->ea = ea;
     b->physical = physical;
     b->n = n;
     b->sf = sf;
     b->words = std::move(words);
+    b->io = std::move(io_flags);
+    b->jit_words = std::move(jit_words);
+    b->jit_io = std::move(jit_io);
     b->cells = std::make_unique<cell[]>(cells.size());
     b->cell_count = cells.size();
     b->cell_instruction = std::move(cell_instruction);
     std::memcpy(static_cast<void *>(b->cells.get()), cells.data(), cells.size() * sizeof(cell));
     b->cells[0].p.entry.n = n;
+    // Free running, the machine's idle loop (machine::charged) charged 256 times over: a chunk
+    // spinning there ends after a dozen rounds, not FREE_CHUNK instructions of the CI's, and its
+    // turn parks the thread. Each chunk still runs a round, so a loop about to leave does.
+    if (charged(ea) && io_extensions.empty()) b->cells[0].p.entry.n = n * 256;
     // An I/O cell's refund: the instructions from it to the block's end, counted at its entry.
     for (size_t at_cell : io_extensions) b->cells[at_cell].p.exit.refund = n - b->cells[at_cell].p.exit.refund;
     if (verify) {
         b->cells[0].fn = &h_entry_verify;
         b->cells[1].p.raw = reinterpret_cast<u64>(b.get());
-    }
+    } else if (keyed && key_stats) b->cells[0].fn = &h_entry_key;
+    else if (jit && (!jit_sync || jit_sync_hot) && !keyed) b->cells[0].fn = &h_entry_hot;
+    // The JIT does not carry keys yet: a keyed block stays the CI's.
+    b->keyed = b->native_tried = keyed;
+    stats.keyed_blocks += keyed;
+    b->serial = next_serial++;
     b->rec.cells = b->cells.get();
-    b->rec.entry = b->cells[0].fn;
+    b->rec.entry = reinterpret_cast<handler>(entry_of(reinterpret_cast<void *>(b->cells[0].fn)));
+    b->rec.p[0] = jit::code_tag(physical, sf);
     ++stats.blocks_built;
     stats.cells_built += cells.size();
     block *raw = b.get();
@@ -902,54 +1379,946 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     return raw;
 }
 
+// A block that does not fit the slice: the interpreter finishes the slice exactly. Free running,
+// where counts need not be exact, the slice just ends there (the block's pc stored, nothing of it
+// run): the interpreter, a tenth of the CI's speed, ran ~2M instructions a second of the idle
+// loop's otherwise, whose block charges 256 times its count.
+void engine::finish_slice(core &c, run_state &rs) {
+    if (free_running) {
+        rs.budget = 0;
+        return;
+    }
+    const u64 n = c.run(static_cast<u64>(rs.budget));
+    stats.interpreted += n;
+    rs.budget -= static_cast<i64>(n);
+}
+
 u64 engine::step(core &c, run_state &rs) {
+    if (profile) c.profile_pc = static_cast<u32>(c.regs.pc);
     const u64 n = c.run(1);
     rs.budget -= static_cast<i64>(n);
     stats.interpreted += n;
     return n;
 }
 
+// Each host thread's run state, page-aligned, with the JIT's four guard pages after it
+// (X360_PPC_JIT_DESIGN.md section 3): native code's one guard store is `str xzr, [x22, #4096 * k]`.
+thread_local bool guards_attached{};
+
+// FP's fast path not allowed for this core: MSR[FP] clear, or FPSCR[NI], a mode native FP code does
+// not follow. FPSCR[RN] it follows: a chain entered with it other than nearest runs the host's FPCR
+// in that mode (engine::enter; XBOX360_JIT_RN_OFF=1: such a chain's FP blocks leave, as before).
+// VMX's: MSR[VEC] clear, or VSCR[NJ] clear (below).
+bool rn_off() {
+    static const bool off = std::getenv("XBOX360_JIT_RN_OFF") != nullptr;
+    return off;
+}
+bool fp_off(const core &c) { return !(c.regs.msr & MSR_FP) || (c.regs.fpscr & (rn_off() ? 7 : 4)); }
+
+// The host's counter (AArch64; elsewhere no JIT runs) and its frequency.
+inline u64 host_ticks() {
+#if defined(__aarch64__)
+    u64 v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return 0;
+#endif
+}
+inline u64 host_tick_hz() {
+#if defined(__aarch64__)
+    u64 v;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+#else
+    return 1;
+#endif
+}
+
+// The host's FPCR, read and written (AArch64; elsewhere no JIT runs).
+inline u64 host_fpcr() {
+#if defined(__aarch64__)
+    u64 v;
+    asm volatile("mrs %0, fpcr" : "=r"(v));
+    return v;
+#else
+    return 0;
+#endif
+}
+inline void set_host_fpcr(u64 v) {
+#if defined(__aarch64__)
+    asm volatile("msr fpcr, %0" ::"r"(v));
+#else
+    (void)v;
+#endif
+}
+// FPSCR[RN] (nearest, zero, +inf, -inf) as FPCR.RMode (bits 22-23: RN, RP, RM, RZ).
+constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
+// VSCR[NJ] clear: native vector floating point always flushes denormals, as non-Java mode does.
+bool vec_off(const core &c) { return !(c.regs.msr & MSR_VEC) || !(c.regs.vscr & (1u << 16)); }
+
+// Each context's slots armed for good (bit g: slot Gg): 0 (home) none; 1, FP off: G1 and G3; 2, VEC
+// off: G2 and G3; 3, both: G1, G2, G3; 4, the exit context, all four. Free running, a kick that
+// finds the vCPU in native code switches x22 to the exit context (a copy of the chain's run state):
+// its next guard store, whatever the block's class, leaves for the loop, and no page is edited.
+constexpr unsigned EXIT_CONTEXT = 4;
+static_assert(offsetof(run_state, entry_sp) == jit::RS_ENTRY_SP && offsetof(run_state, entry_lr) == jit::RS_ENTRY_LR,
+              "the entry stub's words");
+// jit::entry_stub: the handler's arguments, then the handler (x24).
+typedef void (*entry_fn)(core *cpu, const cell *c, run_state *rs, u8 *ap, handler h) PPC_CI_CC;
+constexpr u8 ARMED[5] = {0, 0b1010, 0b1100, 0b1110, 0b1111};
+thread_local run_state *contexts[5]{};
+
+// A store to an armed guard page of one of the thread's contexts: a block's entry guard (nothing of
+// it run) or, free running, a back edge's (8 bytes into the page: the loop at its start). A slot
+// armed for good: a guard exit (FP's or VMX's fast path not allowed); one a kick armed: an event.
+// The run state leaves at a `ret` (x30 is still the loop's), the exact layout's budget from x15.
+bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
+    auto *rs = reinterpret_cast<run_state *>(context.gpr[22]);
+    const u64 base = reinterpret_cast<u64>(rs);
+    if (address < base + 4096 || address >= base + 5 * 4096) return false;
+    const unsigned g = static_cast<unsigned>((address - base) / 4096 - 1);
+    unsigned k = 0;
+    while (k < EXIT_CONTEXT && contexts[k] != rs) ++k;
+    rs->exit = k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
+    const engine_thread_state &t = engine::thread_state();
+    if (!t.free) rs->budget = static_cast<i64>(context.gpr[15]);
+    // Free running, a direct block's entry guard (the count's reset, movz x15, #0, just before it:
+    // x15 is 0 or a link's live count) adds x15 to the count; a MIR block's leaves it alone (its
+    // x15 is not a count). A back edge's (offset 8) does in back_edge_event.
+    else if (jit::cycle_tally && (address & 4095) != 8 && *reinterpret_cast<const u32 *>(context.pc - 4) == 0xD280000Fu)
+        rs->count += static_cast<i64>(context.gpr[15]);
+#if defined(__aarch64__)
+    else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), context.simd_low.data(), context.pc);
+#else
+    else if ((address & 4095) == 8 && t.self) t.self->back_edge_event(context.gpr.data(), nullptr, context.pc);
+#endif
+    context.pc = reinterpret_cast<u64>(jit::unwind_stub());
+    return true;
+}
+
+run_state *new_context() {
+    void *page = std::aligned_alloc(4096, 5 * 4096);
+    std::memset(page, 0, 5 * 4096);
+    return new (page) run_state{};
+}
+
+// Each host thread's run-state contexts, page-aligned, each with its four guard slots after it
+// (X360_PPC_JIT_DESIGN.md section 3): native code's one guard store is `str xzr, [x22, #4096 * k]`.
+// The slots ARMED marks (eleven) are guard pages of the thread's vCPU, write-protected once and
+// never again: a chain is entered with x22 the context the core's state wants, so protection never
+// changes as the threads a host thread runs change (the reference mode runs all six on one).
+// The guard pages are attached to the VM of the engine they were attached for (guards_for, its
+// serial): a thread's first run of another engine (a new machine, a new VM) attaches them again.
+thread_local u64 guards_for{};
+run_state &context_run_state(u64 serial) {
+    if (!contexts[0])
+        for (run_state *&ctx : contexts) ctx = new_context();
+    if (guards_for != serial) {
+        guards_for = serial;
+        guards_attached = false;
+        if (g_jit_guards.attach && g_jit_guards.protect) {
+            void *pages[20];
+            unsigned count = 0;
+            for (unsigned k = 1; k <= EXIT_CONTEXT; ++k)
+                for (unsigned g = 0; g < 4; ++g)
+                    if (ARMED[k] >> g & 1) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
+            const unsigned armed_count = count;
+            // Every other slot after them (nine): writable until a kick arms its context's (free
+            // running: time to exit, where the vCPU stopped outside native code).
+            for (unsigned k = 0; k < EXIT_CONTEXT; ++k)
+                for (unsigned g = 0; g < 4; ++g)
+                    if (!(ARMED[k] >> g & 1)) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
+            guards_attached = g_jit_guards.attach(pages, count, &on_guard, nullptr);
+            for (unsigned i = 0; guards_attached && i < armed_count; ++i) guards_attached = g_jit_guards.protect(i);
+            if (guards_attached) g_jit_guards.event_first = armed_count, g_jit_guards.event_count = count - armed_count;
+            if (!guards_attached) std::fprintf(stderr, "[ppc-jit] this thread's guard pages could not be set\n");
+        }
+    }
+    return *contexts[0];
+}
+
+// A chain entered from the loop, with x22 the context the core's state wants: the FP-off one where
+// FP's fast path is not allowed, the home one otherwise. Whatever the chain changed in the run
+// state comes back to the home one.
+void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
+    run_state *er = &home;
+    const unsigned k = guards_attached ? (fp_off(c) ? 1u : 0u) | (vec_off(c) ? 2u : 0u) : 0u;
+    if (k) {
+        er = contexts[k];
+        er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->ram = home.ram;
+        er->m = home.m, er->exit = exit_kind::none, er->at = nullptr;
+        // Data keys folded as the loop found them. Left behind (to 2026-12-12), the hypervisor, which
+        // runs with FP and VEC off and so always here, never folded a keyed data address: every one
+        // took the slow path, its page-zeroing loop's dcbzl (0x3D0) among them, ~170,000 a second in
+        // Mirror's Edge, where the game maps and unmaps its pages that often. PCs not: folding them
+        // in these chains hung the boot at POST 69 (or 61), 2026-12-11.
+        er->fold = home.fold;
+        er->fold_pc = false;
+        ++stats.fp_off_entries;
+        ++stats.context_entries[k];
+    }
+    tls.active = er;
+    // FPSCR[RN] other than nearest: the chain runs the host in that mode (native FP follows it;
+    // VMX's arithmetic and the devices' code set nearest around themselves).
+    const u32 rn = jit && !rn_off() ? c.regs.fpscr & 3 : 0;
+    const u64 fpcr = rn ? host_fpcr() : 0;
+    if (rn) set_host_fpcr((fpcr & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22), ++stats.rn_entries;
+    tls.in_chain = true;
+    // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
+    // chain is not entered (free running's native code would not see it).
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (!tls.kicked) {
+        if (!PPC_CI_SETJMP(er->jump)) {
+#if defined(__aarch64__)
+            // Through the entry stub where there is one: sp and x30 kept for a guard's resumption.
+            static const entry_fn through = reinterpret_cast<entry_fn>(jit::entry_stub());
+            if (through) through(&c, cells, er, er->aperture, h);
+            else
+#endif
+                h(&c, cells, er, er->aperture);
+        }
+    }
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    tls.in_chain = false;
+    if (rn) set_host_fpcr(fpcr);
+    stats.native_run += er->native;
+    er->native = 0;
+    const u32 thread_index = static_cast<u32>(c.regs.pir) & 7;
+    for (u32 k = 0; k < 4; ++k)
+        stats.native_calls[k] += er->calls[k], stats.calls_by_thread[thread_index][k] += er->calls[k], er->calls[k] = 0;
+    // A kick moved the chain to the exit context: what native code counted there.
+    if (tls.exited) {
+        tls.exited = false;
+        stats.native_run += contexts[EXIT_CONTEXT]->native;
+        contexts[EXIT_CONTEXT]->native = 0;
+        for (u32 k = 0; k < 4; ++k)
+            stats.native_calls[k] += contexts[EXIT_CONTEXT]->calls[k], stats.calls_by_thread[thread_index][k] += contexts[EXIT_CONTEXT]->calls[k],
+                contexts[EXIT_CONTEXT]->calls[k] = 0;
+    }
+    // Free running's count (native code's instructions, devices' accesses), wherever native code
+    // added it (the chain's context, the exit context after a kick): into the thread's tally.
+    for (run_state *r : {er, contexts[EXIT_CONTEXT]})
+        if (r && r->count) c.cycles += static_cast<u64>(-r->count), r->count = 0;
+    if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at;
+    tls.active = &home;
+}
+
+// A compile's result attached to its block (under the lock).
+void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at) {
+    if (ended_at) {
+        const op_entry *e = decode(ended_at);
+        std::string key = e ? e->name : "(unknown)";
+        // An SPR's move: which SPR (its number), to see which to make native next.
+        if (key == "mfspr" || key == "mtspr") key += ":" + std::to_string(((ended_at >> 16) & 31) | (((ended_at >> 11) & 31) << 5));
+        ++stats.native_ends[key];
+    }
+    if (nb) {
+        nb->end_op = ended_at;
+        nb->rec.cells = b->cells.get();
+        by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
+        ++stats.native_blocks;
+        stats.native_instructions_compiled += nb->n;
+        b->native = std::move(nb);
+        link_native(b);
+    } else ++stats.native_refused;
+}
+
+void engine::link_fill(cell *link, void *const *p) {
+    engine *const e = tls.self;
+    if (!e || static_cast<const void *>(p) == static_cast<const void *>(miss_record.p)) return; // a miss: linked later
+    const std::lock_guard held(e->lock);
+    if (__atomic_load_n(&link->p.raw, __ATOMIC_ACQUIRE) != 0) return;
+    const auto found = e->by_cells.find(reinterpret_cast<uintptr_t>(p[-2]));
+    if (found == e->by_cells.end()) return;
+    block *const t = found->second;
+    t->links_in.push_back(link);
+    __atomic_store_n(&link->p.raw, reinterpret_cast<u64>(t->native ? t->native->P() : t->P()), __ATOMIC_RELEASE);
+    ++e->ci_links;
+}
+
+u64 engine::kick_budget(u64 live, bool native, u64 x22) {
+    engine_thread_state &t = tls;
+    t.kicked = true;
+    if (!t.active || !t.in_chain) return 0;
+    run_state *const exit_context = contexts[EXIT_CONTEXT];
+    // Already on its way out through the exit context: nothing more.
+    if (t.free && native && x22 == reinterpret_cast<u64>(exit_context)) return 0;
+    // The budget live where the vCPU stopped: native code's x15 (the exact layout's), or the run
+    // state's (the CI's cells charge it in either).
+    i64 left = native && !t.free ? static_cast<i64>(live) : t.active->budget;
+    if (left > t.active->budget + (i64{1} << 32)) left = t.active->budget; // not a budget: the run state's
+    if (left > 0) t.forfeit += left;
+    t.active->budget = 0;
+    if (!t.free) return 0;
+    // Free running: native code charges nothing. Stopped in native code with x22 the chain's
+    // context: x22 to the exit context (the run state copied there), so its next guard store (a
+    // block's entry or a back edge) leaves for the loop. Anywhere else in the chain (a cell, a
+    // helper native code called, whose x22 may be its own): the chain's context's pages armed.
+    if (native && x22 == reinterpret_cast<u64>(t.active) && guards_attached) {
+        std::memcpy(static_cast<void *>(exit_context), t.active, sizeof(run_state));
+        t.exited = true;
+        ++t.self->stats.exit_context_kicks;
+        return reinterpret_cast<u64>(exit_context) | 1;
+    }
+    t.armed = true;
+    return reinterpret_cast<u64>(t.active);
+}
+
+void engine::leave_soon() {
+    engine_thread_state &t = tls;
+    t.kicked = true;
+    if (!t.active || !t.in_chain) return;
+    if (t.active->budget > 0) t.forfeit += t.active->budget;
+    t.active->budget = 0;
+    if (!t.free || !g_jit_guards.protect) return;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.protect(g_jit_guards.event_first + i);
+    t.armed = true;
+}
+
+// The pages a kick armed (free running) writable again, the chain out.
+void disarm() {
+    engine_thread_state &t = engine::thread_state();
+    if (!t.armed || !g_jit_guards.unprotect) return;
+    t.armed = false;
+    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.unprotect(g_jit_guards.event_first + i);
+}
+
+void engine::describe(u64 pc) {
+    engine_thread_state &t = tls;
+    std::fprintf(stderr, "[stall]   thread state: in chain %d, kicked %d, armed %d, free %d, active %p\n", t.in_chain, t.kicked, t.armed,
+                 t.free, static_cast<void *>(t.active));
+    engine *const e = t.self;
+    if (!e) return;
+    const std::lock_guard held(e->lock);
+    if (auto found = e->by_code.upper_bound(static_cast<uintptr_t>(pc)); found != e->by_code.begin()) {
+        const jit::native_block *nb = std::prev(found)->second;
+        if (pc >= reinterpret_cast<uintptr_t>(nb->code) && pc < reinterpret_cast<uintptr_t>(nb->code) + nb->code_bytes)
+            std::fprintf(stderr, "[stall]   native block %#llx (%u instructions, %zu segments), +%llu of %u bytes, page G%u, free layout %d\n",
+                         static_cast<unsigned long long>(nb->ea), nb->n, nb->segments.size(),
+                         static_cast<unsigned long long>(pc - reinterpret_cast<uintptr_t>(nb->code)), nb->code_bytes, nb->page, nb->free_layout);
+    }
+}
+
+// A device cell just demoted (under the lock, c's registers as before the access): its site kept
+// where the machine keeps that register in host memory, in either mode (a cell the boot's fixed clock
+// demoted is specialized once free running); specs are made from it only free running (build_trace:
+// the fixed clock's device accesses stay the machine's, exact).
+void engine::note_io_spec(core &c, u32 at_physical, u32 op, bool sf) {
+    if (!m.native_io) return;
+    jit::access_desc k;
+    if (!jit::describe_access(op, k)) return;
+    const u32 ra = (op >> 16) & 31, rb = (op >> 11) & 31;
+    const u64 base = ra == 0 && !k.update ? 0 : c.regs.gpr[ra];
+    const u64 d = k.indexed ? c.regs.gpr[rb] : static_cast<u64>(static_cast<i64>(static_cast<i16>(k.ds ? (op & 0xfffc) : (op & 0xffff))));
+    const u64 ea = sf ? base + d : zext32(base + d);
+    jit::io_spec s;
+    if (!m.native_io(m.opaque, c, ea, k.size, k.store, s)) return; // not a register it keeps
+    io_sites[at_physical] = {ea, k.size, k.store};
+    // Every page of the run, for io_specs_stale (a thread's registers at the controller share one).
+    for (u32 r = 0; r < s.count; ++r) {
+        const u64 at = (s.ea + u64{r} * s.ea_stride) & ~0xfffull;
+        const u32 n = spec_ea_count.load(std::memory_order_relaxed);
+        bool known = false;
+        for (u32 i = 0; i < n && i < spec_eas.size(); ++i) known |= spec_eas[i].load(std::memory_order_relaxed) == at;
+        if (known) continue;
+        if (n < spec_eas.size()) spec_eas[n].store(at, std::memory_order_relaxed);
+        spec_ea_count.store(n + 1, std::memory_order_release);
+    }
+}
+
+// A translation changed: every specialized cell forgotten, and the blocks built from its page (under
+// the lock, at the loop's top).
+void engine::forget_io_specs() {
+    const u64 before = stats.invalidated_blocks;
+    std::unordered_set<u32> pages;
+    pages.swap(spec_pages);
+    for (u32 page : pages) {
+        invalidate_page(page);
+        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
+    }
+    ++stats.io_specs_forgotten;
+    stats.io_specs_blocks += stats.invalidated_blocks - before;
+}
+
+// The FPRs and VRs a native site held dirty in NEON registers, written from the fault context's
+// SIMD registers (its 32 low halves, then its 32 high halves: host_memory::aarch64_fault_context)
+// into the register file, as the JIT's str d / str q would have: native code stores none of them
+// before an access (the owner, 2026-12-08: no stores before accesses; the fault handler restores).
+static void restore_vectors(core &c, const jit::site &at, const u64 *simd) {
+    if (!at.vcount) return;
+    if (!simd) {
+        std::fprintf(stderr, "[ppc-jit] a native fault with %u vector registers dirty and no SIMD state saved\n", at.vcount);
+        std::abort();
+    }
+    for (u32 i = 0; i < at.vcount; ++i) {
+        const u32 k = at.vkey[i], h = at.vhost[i];
+        if (k >= 128) std::memcpy(&c.regs.fpr[k - 128], &simd[h], 8);
+        else {
+            u8 *const v = reinterpret_cast<u8 *>(&c.regs.vr[k]);
+            std::memcpy(v, &simd[h], 8);
+            std::memcpy(v + 8, &simd[32 + h], 8);
+        }
+    }
+}
+
+// A native site's dirty guest state into the register file, from the fault context (its GPRs, the
+// site's constants and compares, its SIMD registers): GPRs, LR, CTR, all of XER, then XER[CA], then
+// the CR fields (their SO is XER's there), then the FPRs and VRs (jit::site's keys).
+static void restore_site(core &c, const jit::site &at, const u64 *gprs, const u64 *simd) {
+    using S = jit::site;
+    for (u32 r = 0; r < 32; ++r)
+        if (at.dirty >> r & 1) c.regs.gpr[r] = jit::site_value(at, r, gprs);
+    if (at.dirty >> S::KEY_LR & 1) c.regs.lr = jit::site_value(at, S::KEY_LR, gprs);
+    if (at.dirty >> S::KEY_CTR & 1) c.regs.ctr = jit::site_value(at, S::KEY_CTR, gprs);
+    if (at.dirty >> S::KEY_XER & 1) c.regs.xer = static_cast<u32>(jit::site_value(at, S::KEY_XER, gprs));
+    if (at.dirty >> S::KEY_CA & 1)
+        c.regs.xer = (c.regs.xer & ~(1u << 29)) | static_cast<u32>(jit::site_value(at, S::KEY_CA, gprs) & 1) << 29;
+    for (u32 f = 0; f < 8; ++f)
+        if (at.dirty >> (S::KEY_CR + f) & 1) c.regs.crf[f] = jit::site_cr(at, f, gprs, c.regs.xer);
+    restore_vectors(c, at, simd);
+}
+
+void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
+    const std::lock_guard held(lock);
+    jit::native_block *nb = nullptr;
+    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin()) {
+        jit::native_block *candidate = std::prev(found)->second;
+        if (pc >= reinterpret_cast<uintptr_t>(candidate->code) && pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
+        jit::native_block *candidate = graveyard[g]->native.get();
+        if (candidate && pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
+            pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
+    if (!at) {
+        std::fprintf(stderr, "[ppc-jit] a back edge's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
+        std::abort();
+    }
+    core &c = *reinterpret_cast<core *>(gprs[20]);
+    restore_site(c, *at, gprs, simd);
+    // The loop's count so far (a direct block's; the round it leaves at was not yet counted).
+    if (jit::cycle_tally && !nb->mir) reinterpret_cast<run_state *>(gprs[22])->count += static_cast<i64>(gprs[15]);
+    c.regs.pc = nb->ea;
+    ++stats.back_edge_events;
+}
+
+void engine::link_native(block *b) {
+    // The CI's links to it: on to its native code.
+    for (cell *l : b->links_in) __atomic_store_n(&l->p.raw, reinterpret_cast<u64>(b->native->P()), __ATOMIC_RELEASE);
+    jit::native_block &nb = *b->native;
+    const auto key_of = [](u64 ea, u32 physical, bool sf) {
+        return (static_cast<u64>(static_cast<u32>(ea)) << 32) | physical | (sf ? 1ull << 31 : 0);
+    };
+    for (const auto &l : nb.links) {
+        const u64 key = key_of(l.ea, l.physical, b->sf);
+        if (auto f = blocks.find(key); f != blocks.end() && f->second->native) {
+            links_made += jit::link(nb, l.offset, *f->second->native);
+        } else {
+            pending_links[l.physical >> 12][key].emplace_back(&nb, l.offset);
+        }
+    }
+    if (auto page = pending_links.find(b->physical >> 12); page != pending_links.end()) {
+        if (auto p = page->second.find(key_of(b->ea, b->physical, b->sf)); p != page->second.end()) {
+            for (const auto &[from, offset] : p->second) links_made += jit::link(*from, offset, nb);
+            page->second.erase(p);
+        }
+    }
+}
+
+void engine::run_ci_once(core &c, run_state &rs, block *b) {
+    rs.exit = exit_kind::none;
+    const i64 b0 = rs.budget;
+    enter(c, rs, b->rec.entry, b->rec.cells);
+    const u64 r = static_cast<u64>(b0 - rs.budget);
+    c.cycles += r;
+    stats.chain_instructions += r;
+    if (rs.exit == exit_kind::budget) {
+        ++stats.budget_exits;
+        finish_slice(c, rs);
+    } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
+        step(c, rs);
+    }
+}
+
+void *engine::best_p(block *b) {
+    if (jit && jit_sync && !jit_sync_hot && !b->native_tried && !charged(b->ea)) {
+        b->native_tried = true;
+        u32 ended_at = 0;
+        const compile_timer timed{compile_ns};
+        note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at, free_layouts()), ended_at);
+    }
+    return b->native ? b->native->P() : b->P();
+}
+
+// A hot block's compile queued: its inputs copied, so the job shares no lifetime with the block.
+// A hot block's trace: from its start, the branches followed as X360_PPC_JIT_DESIGN.md
+// ("Traces") gives: b to its target; bl to its target, its return address pushed; an
+// unconditional blr to the address last pushed; a conditional branch forward on its fall-through
+// (predicted not taken); a branch back to the start closes a loop. Anything else ends the trace
+// with the branch compiled as a block's. A page's end without a branch goes on to the next page.
+// Device instructions end it before them. At most 24 segments and 384 instructions.
+jit::trace engine::build_trace(core &c, const block &b) {
+    jit::trace t;
+    const u8 *ram = m.ram(m.opaque);
+    if (!ram) return t;
+    const u64 start = b.ea;
+    const auto wrap = [&](u64 v) { return b.sf ? v : (v & 0xffffffffull); };
+    std::vector<u64> returns;
+    std::unordered_set<u64> seen;
+    // How hot the block at an address is: -1 no code there, 0 no block, else its entries (a block
+    // with native code, or queued for it, the hottest).
+    const auto heat = [&](u64 addr) -> int {
+        u32 at_physical{};
+        if (!m.code_page(m.opaque, c, addr, at_physical)) return -1;
+        const u64 key = (static_cast<u64>(static_cast<u32>(addr)) << 32) | at_physical | (b.sf ? 1ull << 31 : 0);
+        const auto it = blocks.find(key);
+        if (it == blocks.end()) return 0;
+        const block &x = *it->second;
+        return x.native || x.native_tried ? static_cast<int>(HOT) + 2 : static_cast<int>(x.cells[0].p.entry.unused) + 1;
+    };
+    u64 ea = start;
+    u32 total = 0;
+    while (t.segments.size() < 24 && total < 384) {
+        u32 physical{};
+        if (!m.code_page(m.opaque, c, ea, physical)) break;
+        jit::trace_segment seg{ea, physical, {}, {}};
+        u64 cia = ea;
+        u32 at = physical;
+        bool more = false;
+        u64 next_ea = 0;
+        for (;;) {
+            if (total >= 384 || (cia != start && seen.count(cia)) || (cia == start && total)) break;
+            if (cia != start && charged(cia)) break; // the CI's: the trace ends before it
+            const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
+            const bool io = io_instructions.count(at) != 0 && io_capable(word);
+            seg.words.push_back(word);
+            seg.io.push_back(io);
+            if (io && m.native_io && free_layouts())
+                if (const auto site = io_sites.find(at); site != io_sites.end()) {
+                    jit::io_spec s;
+                    if (m.native_io(m.opaque, c, site->second.ea, site->second.size, site->second.store, s)) {
+                        seg.specs.resize(seg.io.size());
+                        seg.specs.back() = s;
+                        spec_pages.insert(at >> 12);
+                        ++stats.io_specs_made;
+                    }
+                }
+            seen.insert(cia);
+            ++total;
+            if (io) break;
+            const u32 primary = word >> 26;
+            const bool lk = word & 1, aa = word & 2;
+            if (primary == 18) { // b, bl
+                const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((word & 0x03fffffc) << 6) >> 6));
+                const u64 target = wrap(aa ? li : cia + li);
+                if (target == start) {
+                    t.loops = !lk;
+                    break;
+                }
+                if (lk) returns.push_back(wrap(cia + 4));
+                next_ea = target;
+                more = true;
+                break;
+            }
+            if (primary == 16) { // bc
+                const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(word & 0xfffc)));
+                const u64 target = wrap(aa ? bd : cia + bd);
+                if (lk) break;
+                if (target == start) {
+                    t.loops = true;
+                    break;
+                }
+                // The side execution has taken: the successor with a block, or the hotter one;
+                // where neither shows, forward on the fall-through (not taken).
+                const int taken = heat(target), fall = heat(wrap(cia + 4));
+                if (taken > fall) next_ea = target, more = true;
+                else if (fall > taken || target > cia) next_ea = wrap(cia + 4), more = true;
+                break;
+            }
+            if (primary == 19) {
+                const u32 xo = (word >> 1) & 0x3ff, bo = (word >> 21) & 31;
+                if (xo == 16) { // bclr
+                    if ((bo & 0x14) == 0x14 && !lk && !returns.empty()) {
+                        next_ea = returns.back();
+                        returns.pop_back();
+                        // A return to the start (a call's return, back round a loop) closes it.
+                        if (next_ea == start) t.loops = true;
+                        else more = true;
+                    }
+                    break;
+                }
+                if (xo == 528) break; // bcctr
+            }
+            if (word >> 26 == HOST_CALL >> 26) break; // hostcall: on where the machine's call sets the pc
+            cia = wrap(cia + 4);
+            at += 4;
+            if (!(at & 0xfff)) {
+                // The page's end: on into the next.
+                next_ea = cia;
+                more = true;
+                break;
+            }
+        }
+        if (seg.words.empty()) break;
+        t.segments.push_back(std::move(seg));
+        if (!more || t.loops) break;
+        ea = next_ea;
+    }
+    // Side tails (jit::side_tail): each static exit's target not followed, where the code there is
+    // a few integer instructions ending in an unconditional b, bclr or bcctr, all in the first
+    // segment's page (whose code goes with the block), none the CI's or a device access.
+    // XBOX360_JIT_NO_TAILS=1: none, as before 2026-12-12.
+    static const bool no_tails = std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
+    if (!no_tails && !t.segments.empty()) {
+        const jit::trace_segment &first = t.segments.front();
+        std::vector<u64> exits;
+        for (size_t s = 0; s < t.segments.size(); ++s) {
+            const jit::trace_segment &ts = t.segments[s];
+            if (ts.words.empty()) continue;
+            const u32 word = ts.words.back();
+            const u64 cia = wrap(ts.ea + 4ull * (ts.words.size() - 1));
+            const u64 follow = s + 1 < t.segments.size() ? t.segments[s + 1].ea : ~0ull;
+            const u32 primary = word >> 26;
+            const bool aa = word & 2;
+            if (primary == 18) {
+                const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((word & 0x03fffffc) << 6) >> 6));
+                exits.push_back(wrap(aa ? li : cia + li));
+            } else if (primary == 16 && !(word & 1)) {
+                const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(word & 0xfffc)));
+                exits.push_back(wrap(aa ? bd : cia + bd));
+                exits.push_back(wrap(cia + 4));
+            } else if (primary == 19 && !(word & 1) && (((word >> 1) & 0x3ff) == 16 || ((word >> 1) & 0x3ff) == 528) &&
+                       (((word >> 21) & 31) & 0x14) != 0x14) {
+                // A conditional bclr or bcctr (beqlr): its fall-through.
+                exits.push_back(wrap(cia + 4));
+            }
+            std::erase(exits, follow);
+        }
+        std::erase(exits, start);
+        std::sort(exits.begin(), exits.end());
+        exits.erase(std::unique(exits.begin(), exits.end()), exits.end());
+        for (const u64 target : exits) {
+            if ((target >> 12) != (first.ea >> 12)) continue;
+            u32 physical{};
+            if (!m.code_page(m.opaque, c, target, physical) || (physical >> 12) != (first.physical >> 12)) continue;
+            jit::side_tail tail{target, physical, {}};
+            bool ended = false;
+            for (u32 i = 0; i < jit::SIDE_TAIL_MAX && !ended; ++i) {
+                const u64 at_ea = wrap(target + 4ull * i);
+                const u32 at = physical + 4 * i;
+                if ((at_ea >> 12) != (target >> 12) || charged(at_ea) || io_instructions.count(at)) break;
+                const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
+                const u32 primary = word >> 26, xo = (word >> 1) & 0x3ff, bo = (word >> 21) & 31;
+                const bool always = (bo & 0x14) == 0x14, lk = word & 1;
+                if ((primary == 18 && !lk) || (primary == 19 && (xo == 16 || xo == 528) && always && !lk)) {
+                    tail.words.push_back(word);
+                    ended = true;
+                } else if (jit::side_tail_body(word)) {
+                    tail.words.push_back(word);
+                } else {
+                    break;
+                }
+            }
+            if (ended) t.tails.push_back(std::move(tail));
+        }
+        stats.side_tails += t.tails.size();
+    }
+    return t;
+}
+
+void engine::enqueue(core &c, block *b, u64 store_key) {
+    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
+    if (traces) {
+        job.t = build_trace(c, *b);
+        job.traced = !job.t.segments.empty();
+        for (const auto &seg : job.t.segments)
+            if (const u32 page = seg.physical >> 12; page != (b->physical >> 12)) {
+                bool listed = false;
+                for (const auto &[p, g] : job.pages) listed |= p == page;
+                if (!listed) job.pages.push_back({page, page_generation[page]});
+            }
+    }
+    {
+        const std::lock_guard held(jobs_lock);
+        jobs.push_back(std::move(job));
+    }
+    queued.fetch_add(1, std::memory_order_release);
+    ++stats.native_queued;
+    if (wake_worker) wake_worker(wake_opaque);
+}
+
+bool engine::work_one() {
+    compile_job job;
+    {
+        const std::lock_guard held(jobs_lock);
+        if (jobs.empty()) return false;
+        job = std::move(jobs.front());
+        jobs.erase(jobs.begin());
+    }
+    queued.fetch_sub(1, std::memory_order_acq_rel);
+    u32 ended_at = 0;
+    std::unique_ptr<jit::native_block> nb;
+    {
+        const compile_timer timed{compile_ns};
+        nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
+                        : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
+    }
+    {
+        const std::lock_guard held(jobs_lock);
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages)});
+    }
+    any_done.store(true, std::memory_order_release);
+    return true;
+}
+
+// The finished compiles attached to their blocks, where these are still the ones compiled. The
+// entry counts are set just below HOT: each context's next CI entry of the block leaves the chain
+// once more, and that thread (in that context) publishes the native code.
+void engine::adopt() {
+    std::vector<compile_done> ready;
+    {
+        const std::lock_guard held(jobs_lock);
+        ready.swap(done);
+        any_done.store(false, std::memory_order_relaxed);
+    }
+    const std::lock_guard held(lock);
+    for (compile_done &d : ready) {
+        auto found = blocks.find(d.store_key);
+        bool pages_changed = false;
+        for (const auto &[page, generation] : d.pages) pages_changed |= page_generation[page] != generation;
+        // Built for the other layout (free running started or stopped since it was queued): dropped.
+        const bool other_layout = d.nb && d.nb->free_layout != free_layouts();
+        if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed || other_layout) {
+            ++stats.native_stale;
+            continue;
+        }
+        block *b = found->second.get();
+        // A trace through other pages: dropped with its block when one of them changes.
+        if (d.nb)
+            for (const auto &[page, generation] : d.pages) trace_cover[page].push_back(d.store_key);
+        note_compiled(b, std::move(d.nb), d.ended_at);
+        if (b->native) b->cells[0].p.entry.unused = HOT - 1;
+    }
+}
+
+// The JIT's layout from a real core and run state, as engine::run takes it (and a test harness):
+// every field's offset, the exits, the helpers; ready where each field is within its access's
+// reach and the host gave a code pool (else it says why).
+jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool profile) {
+    const auto at = [&](const void *field) {
+        return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&c));
+    };
+    const auto rs_at = [&](const void *field) {
+        return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(&rs));
+    };
+    jit::layout L{};
+    L.gpr = at(&c.regs.gpr[0]), L.pc = at(&c.regs.pc), L.lr = at(&c.regs.lr), L.ctr = at(&c.regs.ctr), L.msr = at(&c.regs.msr);
+    L.crf = at(&c.regs.crf[0]), L.xer = at(&c.regs.xer), L.shared = at(&c.shared);
+    L.tb = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->tb) - reinterpret_cast<const u8 *>(c.shared));
+    L.tb_seen = at(&c.tb_seen);
+    L.fpr = at(&c.regs.fpr[0]), L.fpscr = at(&c.regs.fpscr), L.vr = at(&c.regs.vr[0]);
+    L.vscr = at(&c.regs.vscr);
+    if (L.vscr % 4 || L.vscr >= 16384) L.vscr = 0;
+    L.reserve_ea = at(&c.regs.reserve_ea), L.reserve_value = at(&c.regs.reserve_value), L.reserved = at(&c.regs.reserved);
+    L.dsisr = at(&c.regs.dsisr), L.dar = at(&c.regs.dar), L.dec = at(&c.regs.dec), L.srr0 = at(&c.regs.srr0);
+    L.srr1 = at(&c.regs.srr1), L.sprg = at(&c.regs.sprg[0]), L.pvr = at(&c.pvr), L.hsprg = at(&c.regs.hsprg[0]);
+    L.hsrr0 = at(&c.regs.hsrr0), L.hsrr1 = at(&c.regs.hsrr1);
+    L.hrmor_staged = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->hrmor_staged) - reinterpret_cast<const u8 *>(c.shared));
+    if (L.shared % 8) L.hrmor_staged = ~0u;
+    L.tlb_access = at(&c.regs.tlb_access[0]);
+    if (L.tlb_access % 8) L.tlb_access = 0;
+    if (!(L.shared % 8)) {
+        const auto sh_at = [&](const void *field) {
+            return static_cast<u32>(reinterpret_cast<const u8 *>(field) - reinterpret_cast<const u8 *>(c.shared));
+        };
+        L.sh_hid = sh_at(&c.shared->hid[0]), L.sh_lpcr = sh_at(&c.shared->lpcr), L.sh_lpidr = sh_at(&c.shared->lpidr);
+        L.sh_tscr = sh_at(&c.shared->tscr), L.sh_ttr = sh_at(&c.shared->ttr);
+    }
+    // Only fields the scaled forms reach (a word or doubleword below 16 KB, a byte below 4 KB).
+    for (u32 *f : {&L.reserve_ea, &L.reserve_value, &L.dsisr, &L.dar, &L.srr0, &L.srr1, &L.sprg, &L.hsprg, &L.hsrr0, &L.hsrr1})
+        if (*f % 8 || *f >= 16384) *f = 0;
+    for (u32 *f : {&L.dec, &L.pvr})
+        if (*f % 4 || *f >= 16384) *f = 0;
+    if (L.reserved >= 4096 || !L.reserve_ea || !L.reserve_value) L.reserve_ea = L.reserve_value = L.reserved = 0;
+    L.guards = guards && L.fpr + 256 < 32768 && L.fpscr < 16384 && L.vr + 128 * 16 < 65536;
+    L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
+    L.rs_exit = rs_at(&rs.exit);
+    L.rs_native = rs_at(&rs.native);
+    L.rs_calls = rs_at(&rs.calls[0]);
+    L.rs_count = rs_at(&rs.count);
+    if (const char *dc = std::getenv("XBOX360_DEVICE_CYCLES")) device_cycles = static_cast<u32>(std::strtoul(dc, nullptr, 10));
+    device_cycles = std::min<u32>(device_cycles, 4095);
+    L.device_cycles = device_cycles;
+    L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
+               jit::executions_offset() < 32768 && L.rs_calls % 8 == 0 && L.rs_calls + 32 < 32768 &&
+               jit::rounds_offset() % 8 == 0 && jit::rounds_offset() < 32768;
+    L.profile_pc = at(&c.profile_pc);
+    L.irq_hint = at(&c.irq_hint);
+    // XBOX360_JIT_EE_EXIT=1: native mtmsrd leaves at every EE set, as before the hint.
+    if (L.irq_hint >= 4096 || std::getenv("XBOX360_JIT_EE_EXIT")) L.irq_hint = 0;
+    // XBOX360_NO_SPIN_YIELD=1: native code never leaves at the spin hint.
+    L.spin_yield = at(&c.spin_yield);
+    if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
+    L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
+    if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
+    L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
+    L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
+    L.exit_event = static_cast<u8>(exit_kind::yield);
+    L.exit_mode = static_cast<u8>(exit_kind::mode);
+    L.io_access = reinterpret_cast<void *>(&jit_io_access);
+    L.read_tb = reinterpret_cast<void *>(&jit_read_tb);
+    // Every field within the unsigned-offset reach of its access, and the code pool there.
+    const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
+                       L.xer < 16384 && L.rs_window < 32768 && L.rs_exit < 4096;
+    L.ready = reach && jit::code_pool_ready() && jit::ret_stub() && jit::entry_stub() && jit::unwind_stub();
+    if (!L.ready)
+        std::fprintf(stderr, "[ppc-jit] off: %s (gpr %u pc %u lr %u ctr %u crf %u xer %u; rs window %u exit %u)\n",
+                     reach ? "no code pool from the host" : "a field out of reach", L.gpr, L.pc, L.lr, L.ctr, L.crf,
+                     L.xer, L.rs_window, L.rs_exit);
+    return L;
+}
+
 u64 engine::run(core &c, u64 budget) {
-    run_state rs{};
+    // This thread's state for another engine (the last machine's) dropped: started from scratch.
+    if (tls.for_engine != engine_serial) {
+        tls = engine_thread_state{};
+        tls.for_engine = engine_serial;
+    }
+    run_state &rs = context_run_state(engine_serial);
+    rs = run_state{};
     rs.budget = static_cast<i64>(budget);
+    // A kick that came since the last run looked (between chunks: the thread's turn, a sleep) is
+    // kept: this run ends at once, and the turn looks again. Cleared here, a timer's or an
+    // interrupt's kick landing after the turn's look was lost, and free running's native code,
+    // which charges nothing, then ran on with nothing armed.
+    tls.forfeit = 0;
+    tls.free = jit && free_layouts();
+    disarm();
+    if (jit && !g_jit_guards.kick_budget && !std::getenv("XBOX360_JIT_KICK_PAGES")) g_jit_guards.kick_budget = &engine::kick_budget;
+    g_jit_guards.describe = &engine::describe;
+    if (jit && !jit_layout.ready) {
+        jit_layout = make_layout(c, rs, guards_attached, census, profile);
+        if (!jit_layout.ready) jit = false;
+    }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
-        graveyard.clear();
+        // Free running, EE set by a chain's interpreter cell (rfid, mtmsr): the machine asked now,
+        // as the interpreter asks after the instruction, not at the next chunk (whose end only a
+        // timer or a kick makes now that native code charges nothing).
+        if (free_running && c.ee_check) [[unlikely]] {
+            c.ee_check = false;
+            if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
+            if (c.stopped) break;
+        }
+        if (!shared) graveyard.clear();
+        if (any_done.load(std::memory_order_acquire)) adopt();
+        if (specs_stale.load(std::memory_order_acquire)) [[unlikely]] {
+            const std::lock_guard held(lock);
+            if (specs_stale.exchange(false, std::memory_order_acq_rel) && !spec_pages.empty()) forget_io_specs();
+        }
         if (rebuild_page != ~0u) {
-            invalidate_page(rebuild_page);
-            if (m.invalidate_code) m.invalidate_code(m.opaque, rebuild_page);
-            rebuild_page = ~0u;
-            ++stats.io_rebuilds;
+            const std::lock_guard held(lock);
+            if (rebuild_page != ~0u) {
+                invalidate_page(rebuild_page);
+                if (m.invalidate_code) m.invalidate_code(m.opaque, rebuild_page);
+                rebuild_page = ~0u;
+                ++stats.io_rebuilds;
+            }
         }
         const u64 pc = c.regs.pc;
         const u64 key = m.key(m.opaque, c);
-        if (key != current_key) {
-            aperture = m.select(m.opaque, key);
-            window = aperture && m.window ? m.window(m.opaque) : nullptr;
-            if (!window) aperture = nullptr;
-            current_key = key;
-            ++stats.contexts;
+        engine_thread_state &mine = tls;
+        mine.self = this;
+        if (mine.epoch != epoch.load(std::memory_order_acquire)) {
+            mine.epoch = epoch.load(std::memory_order_acquire);
+            mine.key = ~0ull;
         }
-        if (!aperture || (pc >> 32) || (pc & 3)) {
+        if (key != mine.key) {
+            mine.aperture = m.select(m.opaque, key);
+            mine.window = mine.aperture && m.window ? m.window(m.opaque) : nullptr;
+            if (!mine.window) mine.aperture = nullptr;
+            mine.key = key;
+            ++stats.contexts;
+            ++stats.switches_by_thread[c.regs.pir & 7];
+        }
+        // The window as the layer has it now: it can move between its views after the selection.
+        if (mine.aperture && m.window) mine.window = m.window(m.opaque);
+        u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
+        // A PC above 4 GB: a key folded (its low word dispatched, the PC kept), else the interpreter's.
+        // Asked only in real mode, where it matters (machine::fold_keys).
+        // Data: the gate at every entry, whatever the mode now, as a chain entered in translated
+        // mode reaches real mode inside it (the kernel's call into the hypervisor, a TLB miss's
+        // interrupt) and folds() checks real mode at each access; asked only in real mode (to
+        // 2026-12-12), the hypervisor's keyed data so reached never folded (Mirror's Edge's page
+        // zeroing, 0x3D0). PCs: only where the chain is entered in real mode, as before.
+        rs.fold = m.fold_keys && m.fold_keys(m.opaque, c);
+        rs.fold_pc = rs.fold && (~c.regs.msr & (MSR_IR | MSR_DR));
+        const bool folded = (pc >> 32) && folds(pc, c.regs.msr, MSR_IR, &rs);
+        if (!aperture || ((pc >> 32) && !folded) || (pc & 3)) {
             if (!step(c, rs)) break;
             continue;
         }
+        stats.folded_entries += folded;
         rs.aperture = aperture;
         rs.window = window;
         rs.ram = m.ram(m.opaque);
         rs.m = &m;
         rs.exit = exit_kind::none;
-        active = &rs;
-        void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
+        mine.active = &rs;
+        // A kick while the loop was outside a chain: the run ends here.
+        if (mine.kicked && !mine.forfeit) {
+            mine.kicked = false;
+            disarm();
+            ++stats.event_exits;
+            break;
+        }
+        // Rule 4's test (XBOX360_JIT_UNMAP_EVERY=n): every nth chain the windows' mappings dropped,
+        // so native accesses fault everywhere (with XBOX360_JIT_FAULT_SLOW_EVERY, some take the
+        // slow path).
+        static const u64 unmap_every = std::getenv("XBOX360_JIT_UNMAP_EVERY") ? std::strtoull(std::getenv("XBOX360_JIT_UNMAP_EVERY"), nullptr, 10) : 0;
+        static u64 chain_count = 0;
+        if (unmap_every && ++chain_count % unmap_every == 0) {
+            PPC::host_mmu::invalidate_all();
+            mine.key = ~0ull;
+            continue;
+        }
+        void *const *p = *reinterpret_cast<void *const *const *>(aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
         const i64 before = rs.budget;
+        if (profile) c.profile_pc = static_cast<u32>(pc);
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
-        if (!PPC_CI_SETJMP(rs.jump))
-            reinterpret_cast<handler>(p[-1])(&c, reinterpret_cast<const cell *>(p[-2]), &rs);
+        enter(c, rs, reinterpret_cast<handler>(p[-1]), reinterpret_cast<const cell *>(p[-2]));
+        if (mine.kicked) {
+            // A kick took the budget: what it took back, and out (the chain left at its next charge,
+            // or at whatever exit it was making, which the next run takes up from the pc).
+            rs.budget += mine.forfeit;
+            mine.forfeit = 0;
+            mine.kicked = false;
+            if (mine.armed) {
+                const u64 out = host_ticks();
+                disarm();
+                ++stats.armed_kicks;
+                stats.disarm_ticks += host_ticks() - out;
+            }
+            const u64 ran = static_cast<u64>(before - rs.budget);
+            c.cycles += ran;
+            stats.chain_instructions += ran;
+            ++stats.event_exits;
+            break;
+        }
         const u64 ran = static_cast<u64>(before - rs.budget);
         c.cycles += ran;
         stats.chain_instructions += ran;
         switch (rs.exit) {
             case exit_kind::miss: {
                 ++stats.misses;
+                // A chain that spent the slice to exactly 0 and then dispatched to a miss: the slice
+                // ends here, as the interpreter's does (no instruction past it: a page that does not
+                // translate would have its fetch's ISI taken a slice early). The next slice misses
+                // again and builds.
+                if (rs.budget <= 0) break;
                 const u64 at = c.regs.pc;
                 u32 physical{};
                 const bool sf = c.mode64();
@@ -959,9 +2328,14 @@ u64 engine::run(core &c, u64 budget) {
                 }
                 const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (sf ? 1ull << 31 : 0);
                 block *b = nullptr;
-                if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
-                else b = build(c, at, physical, sf);
-                if (!b || !m.publish(m.opaque, static_cast<u32>(at), physical, b->P())) {
+                bool published = false;
+                {
+                    const std::lock_guard held(lock);
+                    if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
+                    else b = build(c, at, physical, sf);
+                    published = b && m.publish(m.opaque, static_cast<u32>(at), physical, best_p(b));
+                }
+                if (!published) {
                     // Not publishable: run it once from here.
                     if (!b) {
                         if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
@@ -969,15 +2343,13 @@ u64 engine::run(core &c, u64 budget) {
                     }
                     rs.exit = exit_kind::none;
                     const i64 b0 = rs.budget;
-                    if (!PPC_CI_SETJMP(rs.jump)) b->rec.entry(&c, b->rec.cells, &rs);
+                    enter(c, rs, b->rec.entry, b->rec.cells);
                     const u64 r = static_cast<u64>(b0 - rs.budget);
                     c.cycles += r;
                     stats.chain_instructions += r;
                     if (rs.exit == exit_kind::budget) {
                         ++stats.budget_exits;
-                        const u64 n = c.run(static_cast<u64>(rs.budget));
-                        stats.interpreted += n;
-                        rs.budget -= static_cast<i64>(n);
+                        finish_slice(c, rs);
                     } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
                         if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
                     }
@@ -985,23 +2357,108 @@ u64 engine::run(core &c, u64 budget) {
                 break;
             }
             case exit_kind::budget: {
-                // The block does not fit the slice: the interpreter finishes it exactly.
                 ++stats.budget_exits;
-                const u64 n = c.run(static_cast<u64>(rs.budget));
-                stats.interpreted += n;
-                rs.budget -= static_cast<i64>(n);
+                finish_slice(c, rs);
                 break;
             }
             // The instruction the chain stopped at runs in the interpreter, if the slice has room
             // (else the next slice starts with it).
             case exit_kind::interp:
                 ++stats.interp_exits;
+                ++stats.exits_by_thread[c.regs.pir & 7];
+                if (exit_census) {
+                    // The word too, read through a data translation (which raises nothing) from RAM as it is.
+                    u32 word = 0, physical = 0;
+                    if (const u8 *ram = m.ram ? m.ram(m.opaque) : nullptr;
+                        ram && m.data_page && m.data_page(m.opaque, c, c.regs.pc, false, physical))
+                        word = load_be32(ram + physical);
+                    note_exit(c.regs.pc, word);
+                }
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             case exit_kind::pc64:
                 ++stats.pc64_exits;
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
+            case exit_kind::hot: {
+                // A block's entries reached HOT: queue it, or publish its native code here.
+                const u64 at = c.regs.pc;
+                u32 physical{};
+                if (!m.code_page(m.opaque, c, at, physical)) break;
+                const bool sf = c.mode64();
+                const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (sf ? 1ull << 31 : 0);
+                bool queued_here = false;
+                {
+                    const std::lock_guard held(lock);
+                    auto found = blocks.find(store_key);
+                    if (found == blocks.end()) break;
+                    block *b = found->second.get();
+                    if (b->native) {
+                        m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
+                        ++stats.native_published;
+                        // Another context may still hold the CI's P: its next entry leaves once too.
+                        b->cells[0].p.entry.unused = HOT - 1;
+                    } else if (!b->native_tried) {
+                        b->native_tried = true;
+                        if (!charged(b->ea)) enqueue(c, b, store_key), queued_here = true;
+                    }
+                }
+                // XBOX360_JIT_SYNC=hot: compiled here and now, then adopted as a worker's would be (its
+                // entry count just below HOT): the block's next entry publishes it.
+                if (queued_here && jit_sync_hot) {
+                    while (work_one()) {
+                    }
+                    adopt();
+                }
+                break;
+            }
+            case exit_kind::mode:
+                // Native mtfsf changed FPSCR[RN] or [NI]: the next chain is entered in the context
+                // the new modes want (engine::enter); nothing else to do.
+                break;
+            case exit_kind::ee:
+                // Native mtmsrd set EE: the machine asked for a pending interrupt, as core::run asks.
+                if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
+                break;
+            case exit_kind::yield:
+                // Native code at a spin hint, its sibling on this host thread waiting (core::spin_yield): the chunk
+                // ends after it, for the sibling's turn.
+                ++stats.yield_exits;
+                return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
+            case exit_kind::event:
+                // A kick armed this thread's event pages (free running: an interrupt for it): the
+                // chunk ends at this block's entry, nothing of it run, for the thread to take it.
+                ++stats.event_exits;
+                if (mine.armed) disarm();
+                else if (g_jit_guards.unprotect) // the host's own arming (no kick_budget)
+                    for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.unprotect(g_jit_guards.event_first + i);
+                return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
+            case exit_kind::guard: {
+                // A guard stopped a native block at its entry: it runs once as the CI's, whose
+                // interpreter cells raise what the guard stood for (FP unavailable) or follow the
+                // FPSCR's modes.
+                ++stats.guard_exits;
+                if (!(c.regs.msr & MSR_FP)) ++stats.guard_why[0];
+                if (c.regs.fpscr & 3) ++stats.guard_why[1];
+                if (c.regs.fpscr & 4) ++stats.guard_why[2];
+                if (!(c.regs.msr & MSR_VEC)) ++stats.guard_why[3];
+                if (!(c.regs.vscr & (1u << 16))) ++stats.guard_why[4];
+                const u64 at = c.regs.pc;
+                u32 physical{};
+                if (!m.code_page(m.opaque, c, at, physical)) {
+                    if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
+                    break;
+                }
+                const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (c.mode64() ? 1ull << 31 : 0);
+                block *b = nullptr;
+                {
+                    const std::lock_guard held(lock);
+                    if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
+                }
+                if (b) run_ci_once(c, rs, b);
+                else if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
+                break;
+            }
             case exit_kind::stale:
                 c.stop("cached interpreter: a block's code at %016llx changed without icbi",
                        static_cast<unsigned long long>(c.regs.pc));
@@ -1014,6 +2471,25 @@ u64 engine::run(core &c, u64 budget) {
 }
 
 void engine::invalidate_page(u32 physical_page) {
+    const std::lock_guard held(lock);
+    ++page_generation[physical_page];
+    built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
+    // Traces through this page from blocks on others: those blocks' pages go too (their aperture
+    // slots with them), so that no native code runs this page's old instructions.
+    if (auto cover = trace_cover.find(physical_page); cover != trace_cover.end()) {
+        std::vector<u32> pages;
+        for (const u64 key : cover->second)
+            if (auto it = blocks.find(key); it != blocks.end() && it->second->native && (it->second->physical >> 12) != physical_page)
+                pages.push_back(it->second->physical >> 12);
+        trace_cover.erase(cover);
+        stats.cover_pages += pages.size();
+        for (const u32 page : pages) {
+            invalidate_page(page);
+            if (m.invalidate_code) m.invalidate_code(m.opaque, page);
+        }
+    }
+    // Links waiting for a block in this page: their sources are in it too (links stay in a page).
+    pending_links.erase(physical_page);
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
     for (block *b : found->second) {
@@ -1021,6 +2497,7 @@ void engine::invalidate_page(u32 physical_page) {
             (static_cast<u64>(static_cast<u32>(b->ea)) << 32) | b->physical | (b->sf ? 1ull << 31 : 0);
         if (auto it = blocks.find(store_key); it != blocks.end()) {
             by_cells.erase(reinterpret_cast<uintptr_t>(b->cells.get()));
+            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code));
             graveyard.push_back(std::move(it->second));
             blocks.erase(it);
             ++stats.invalidated_blocks;
@@ -1030,17 +2507,64 @@ void engine::invalidate_page(u32 physical_page) {
 }
 
 void engine::invalidate_all() {
+    const std::lock_guard held(lock);
+    for (u32 i = 0; i < (1u << 20) / 64; ++i) built_pages[i].store(0, std::memory_order_relaxed);
+    pending_links.clear();
     for (auto &[key, b] : blocks) graveyard.push_back(std::move(b));
     blocks.clear();
     by_cells.clear();
+    by_code.clear();
     by_page.clear();
-    current_key = ~0ull;
-    aperture = nullptr;
+    trace_cover.clear();
+    // Every thread selects its context again before it next runs.
+    epoch.fetch_add(1, std::memory_order_acq_rel);
+    tls.key = ~0ull;
+    tls.aperture = nullptr;
 }
 
-bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
+void engine::collect() {
+    const std::lock_guard held(lock);
+    graveyard.clear();
+}
+
+size_t engine::dropped() {
+    const std::lock_guard held(lock);
+    return graveyard.size();
+}
+
+void engine::collect_first(size_t n) {
+    const std::lock_guard held(lock);
+    graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
+}
+
+// XBOX360_SLOW_DEMOTE=1: a device's access demoted after four slow accesses, as before rule 3.
+static bool slow_demote() {
+    static const bool on = std::getenv("XBOX360_SLOW_DEMOTE") != nullptr;
+    return on;
+}
+// XBOX360_DEMOTE_TRACE=1: each instruction demoted to an I/O cell printed (where, what, the address).
+static void demote_trace(const char *by, u32 at_physical, u32 word, u64 pc, u32 linear, bool write) {
+    static const bool on = std::getenv("XBOX360_DEMOTE_TRACE") != nullptr;
+    if (!on) return;
+    const op_entry *e = decode(word);
+    std::fprintf(stderr, "[demote] %s: pc %08llx (physical %08x) %08x %s, %s %08x\n", by, static_cast<unsigned long long>(pc), at_physical,
+                 word, e ? e->name : "?", write ? "write" : "read", linear);
+}
+
+// Whether a slow access's instruction becomes an I/O cell: only an instruction that can be one
+// (io_capable; anything else is the interpreter's at each slow access); a device's at once (rule 3);
+// an address the window cannot hold after four. A guest page fault is neither.
+bool engine::demote(core &c, u32 at_physical, u32 word, u32 linear, bool write, bool outside) {
+    if (!io_capable(word)) return false;
+    if (outside || slow_demote()) return ++slow_counts[at_physical] == 4;
+    return m.device && m.device(m.opaque, c, linear, write);
+}
+
+bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
     fault_map::identity who;
-    if (!active || !fault_map::lookup(static_cast<uintptr_t>(pc), gprs, who)) return false;
+    run_state *const active = tls.active;
+    if (!active) return false;
+    if (!fault_map::lookup(static_cast<uintptr_t>(pc), gprs, who)) return native_fault(linear, write, outside, gprs, simd, pc);
     core &c = *reinterpret_cast<core *>(who.cpu);
     // RAM the guest may touch here: map the page, and the access retries.
     if (u32 physical{}; !outside && m.data_page(m.opaque, c, linear, write, physical) &&
@@ -1052,13 +2576,24 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     else ++stats.slow_refused;
     // Anything else: leave the chain at this instruction, which the interpreter then runs. The
     // instructions from it on were counted at the block's entry and did not run.
+    // The lookup and the slow counts are shared: under the lock, which is let go before leaving by
+    // the longjmp (no destructor runs there). The block may be one another thread dropped while this
+    // one ran it: it waits in the graveyard until the barrier, and is looked for there too.
     const auto *at = reinterpret_cast<const cell *>(who.cell);
-    auto found = by_cells.upper_bound(reinterpret_cast<uintptr_t>(at));
-    if (found == by_cells.begin()) return false;
-    --found;
-    const block *b = found->second;
+    lock.lock();
+    const auto holds = [&](const block *candidate) {
+        return candidate && at >= candidate->cells.get() && at < candidate->cells.get() + candidate->cell_count;
+    };
+    const block *b = nullptr;
+    if (auto found = by_cells.upper_bound(reinterpret_cast<uintptr_t>(at)); found != by_cells.begin() && holds(std::prev(found)->second))
+        b = std::prev(found)->second;
+    for (size_t g = graveyard.size(); !b && g-- > 0;)
+        if (holds(graveyard[g].get())) b = graveyard[g].get();
+    if (!b) {
+        lock.unlock();
+        return false;
+    }
     const size_t index = static_cast<size_t>(at - b->cells.get());
-    if (index >= b->cell_count) return false;
     const u32 instruction = b->cell_instruction[index];
     {
         // The diagnostic page: the instruction's effective address, from its registers (not yet
@@ -1069,23 +2604,207 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         const u64 ea = (op >> 26) == 31 ? base + c.regs.gpr[rb] : base + static_cast<u64>(static_cast<i64>(static_cast<i16>(op & 0xffff)));
         const u64 key = (static_cast<u64>(write) << 63) | ((ea & ~0xfffull) & ~(1ull << 63)) | ((ea >> 63) << 62);
         if (stats.slow_pages.size() < 512 || stats.slow_pages.count(key)) ++stats.slow_pages[key];
+        // XBOX360_FOLD_TRACE=n: the first n slow accesses above 4 GB, with the run state's fold flags.
+        static const long fold_trace = std::getenv("XBOX360_FOLD_TRACE") ? std::atol(std::getenv("XBOX360_FOLD_TRACE")) : 0;
+        static long fold_traced = 0;
+        // XBOX360_FOLD_TRACE_PC=pc: only that instruction's.
+        static const u64 fold_trace_pc = std::getenv("XBOX360_FOLD_TRACE_PC") ? std::strtoull(std::getenv("XBOX360_FOLD_TRACE_PC"), nullptr, 0) : ~0ull;
+        // XBOX360_FOLD_TRACE_EVERY=n: every nth of them instead of the first (n traced at most still).
+        static const u64 fold_every = std::getenv("XBOX360_FOLD_TRACE_EVERY") ? std::strtoull(std::getenv("XBOX360_FOLD_TRACE_EVERY"), nullptr, 0) : 0;
+        static u64 fold_seen = 0;
+        if (outside && fold_traced < fold_trace && (fold_trace_pc == ~0ull || fold_trace_pc == static_cast<u32>(b->ea + 4ull * instruction)) &&
+            (!fold_every || ++fold_seen % fold_every == 0)) {
+            ++fold_traced;
+            std::fprintf(stderr, "[ci fold] pc %08llx op %08x ea %016llx msr %016llx fold %d fold_pc %d write %d\n",
+                         static_cast<unsigned long long>(b->ea + 4ull * instruction), op, static_cast<unsigned long long>(ea),
+                         static_cast<unsigned long long>(c.regs.msr), active->fold, active->fold_pc, write ? 1 : 0);
+        }
     }
-    c.regs.pc = b->sf ? b->ea + 4ull * instruction : zext32(b->ea + 4ull * instruction);
-    // A few slow accesses and the instruction is a device's (or the window cannot hold its
-    // address): its block is rebuilt, at the loop, with an interpreter exit there instead.
-    if (const u32 at_physical = b->physical + 4 * instruction; ++slow_counts[at_physical] == 4) {
+    c.regs.pc = b->sf ? (b->keyed ? key_of(&c) : 0) | (b->ea + 4ull * instruction) : zext32(b->ea + 4ull * instruction);
+    // A device's access (rule 3): its block is rebuilt, at the loop, with an I/O cell there, at
+    // once; an address the window cannot hold, after a few. A guest page fault is neither.
+    if (const u32 at_physical = b->physical + 4 * instruction; demote(c, at_physical, b->words[instruction], linear, write, outside)) {
         io_instructions.insert(at_physical);
+        demote_trace("CI", at_physical, b->words[instruction], c.regs.pc, linear, write);
+        if (!outside) note_io_spec(c, at_physical, b->words[instruction], b->sf);
         rebuild_page = at_physical >> 12;
     }
     active->budget += static_cast<i64>(b->n - instruction);
     active->at = at;
     active->exit = exit_kind::interp;
     ++stats.slow_accesses;
+    lock.unlock();
     PPC_CI_LONGJMP(active->jump);
+}
+
+// A fault at a native access site: as the CI's (a RAM page mapped and the access retried, else the
+// instruction left for the interpreter), the guest registers native code held dirty there first
+// written back from the faulting context's registers.
+bool engine::guest_pc_at(u64 native_pc, u64 &guest_pc) {
+    if (!lock.try_lock()) return false;
+    jit::native_block *nb = nullptr;
+    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(native_pc)); found != by_code.begin()) {
+        jit::native_block *candidate = std::prev(found)->second;
+        if (native_pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
+            native_pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
+        jit::native_block *candidate = graveyard[g]->native.get();
+        if (candidate && native_pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
+            native_pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    const jit::site *at = nb ? jit::site_at(*nb, native_pc) : nullptr;
+    if (at) {
+        const jit::native_block::segment sg =
+            at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
+        guest_pc = nb->sf ? sg.ea + 4ull * at->instruction : zext32(sg.ea + 4ull * at->instruction);
+    }
+    lock.unlock();
+    return at != nullptr;
+}
+
+bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
+    run_state *const active = tls.active;
+    lock.lock();
+    jit::native_block *nb = nullptr;
+    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin()) {
+        jit::native_block *candidate = std::prev(found)->second;
+        if (pc >= reinterpret_cast<uintptr_t>(candidate->code) && pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
+        jit::native_block *candidate = graveyard[g]->native.get();
+        if (candidate && pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
+            pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
+            nb = candidate;
+    }
+    const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
+    if (!at) {
+        lock.unlock();
+        return false;
+    }
+    core &c = *reinterpret_cast<core *>(gprs[20]);
+    // Rule 4's test (XBOX360_JIT_FAULT_SLOW_EVERY=n): every nth native fault takes the slow path
+    // (the interpreter runs the instruction from its start), as a device's would: where an emitter
+    // changed guest state before its access, the run leaves the CI's.
+    static const u64 slow_every = std::getenv("XBOX360_JIT_FAULT_SLOW_EVERY") ? std::strtoull(std::getenv("XBOX360_JIT_FAULT_SLOW_EVERY"), nullptr, 10) : 0;
+    static u64 fault_count = 0;
+    const bool forced_slow = slow_every && ++fault_count % slow_every == 0;
+    if (forced_slow) ++stats.forced_slow;
+    if (u32 physical{}; !forced_slow && !outside && m.data_page(m.opaque, c, linear, write, physical) &&
+                        m.map(m.opaque, linear & ~0xfffu, physical & ~0xfffu, write)) {
+        ++stats.native_window_maps;
+        lock.unlock();
+        return true;
+    }
+    if (outside) ++stats.slow_outside;
+    else ++stats.slow_refused;
+    // The exact layout's budget (x15) back to the run state, then the refund below.
+    if (!nb->free_layout) active->budget = static_cast<i64>(gprs[15]);
+    else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(gprs[15]); // free running's count
+    restore_site(c, *at, gprs, simd);
+    const u32 instruction = at->instruction;
+    // Its segment (a trace's: where it starts, its page, what it charged).
+    const jit::native_block::segment sg =
+        at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
+    c.regs.pc = nb->sf ? sg.ea + 4ull * instruction : zext32(sg.ea + 4ull * instruction);
+    // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).
+    if (const u32 at_physical = sg.physical + 4 * instruction;
+        demote(c, at_physical, m.ram(m.opaque) ? load_be32(m.ram(m.opaque) + at_physical) : 0, linear, write, outside)) {
+        io_instructions.insert(at_physical);
+        if (const u8 *ram = m.ram(m.opaque); ram && !outside) {
+            const u8 *w = ram + at_physical;
+            demote_trace("JIT", at_physical, (u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3], c.regs.pc, linear, write);
+            note_io_spec(c, at_physical, (u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3], nb->sf);
+        }
+        rebuild_page = at_physical >> 12;
+    }
+    // What the segment did not run, back (free running: to its count).
+    if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
+    else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(sg.n - instruction);
+    active->at = nullptr;
+    active->exit = exit_kind::interp;
+    ++stats.native_slow;
+    lock.unlock();
+    PPC_CI_LONGJMP(active->jump);
+}
+
+// XBOX360_EXIT_CENSUS=1: every 16th exit to the interpreter's address, in a ring of the last 64K
+// (any thread's; a lost race costs a sample).
+namespace {
+constexpr size_t EXIT_RING = 1u << 16;
+std::array<std::atomic<u64>, EXIT_RING> exit_ring{};
+std::atomic<u64> exit_count{};
+} // namespace
+
+// The instruction word at each address sampled (the census's), last seen; 0 where it did not translate as RAM.
+std::array<std::atomic<u64>, EXIT_RING> exit_words{};
+void engine::note_exit(u64 pc, u32 word) {
+    const u64 n = exit_count.fetch_add(1, std::memory_order_relaxed);
+    if (n & 15) return;
+    exit_ring[(n >> 4) & (EXIT_RING - 1)].store(pc | 1, std::memory_order_relaxed);
+    exit_words[(n >> 4) & (EXIT_RING - 1)].store(u64{word} | u64{static_cast<u32>(pc)} << 32, std::memory_order_relaxed);
+}
+
+void engine::dump_native_map(const char *path) {
+    FILE *f = std::fopen(path, "w");
+    if (!f) {
+        std::fprintf(stderr, "[ppc ci] could not write the native map %s\n", path);
+        return;
+    }
+    // XBOX360_JIT_MAP_CODE=ea[,ea...]: those blocks' code too, as path.EA.bin.
+    const char *code_of = std::getenv("XBOX360_JIT_MAP_CODE");
+    const std::lock_guard held(lock);
+    for (const auto &[code, nb] : by_code) {
+        std::fprintf(f, "%llx %x %llx %x %u\n", static_cast<unsigned long long>(code), nb->code_bytes,
+                     static_cast<unsigned long long>(nb->ea), nb->physical, nb->n);
+        char ea[24];
+        std::snprintf(ea, sizeof ea, "%llx", static_cast<unsigned long long>(nb->ea));
+        if (code_of && std::strstr(code_of, ea)) {
+            char name[600];
+            std::snprintf(name, sizeof name, "%s.%s.bin", path, ea);
+            if (FILE *b = std::fopen(name, "wb")) {
+                std::fwrite(nb->code, 1, nb->code_bytes, b);
+                std::fclose(b);
+            }
+        }
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "[ppc ci] %zu native blocks mapped to %s\n", by_code.size(), path);
+}
+
+void engine::print_exit_census() const {
+    std::unordered_map<u64, u64> by_pc;
+    u64 total = 0;
+    for (const auto &e : exit_ring)
+        if (const u64 v = e.load(std::memory_order_relaxed)) ++by_pc[v & ~1ull], ++total;
+    std::vector<std::pair<u64, u64>> top(by_pc.begin(), by_pc.end());
+    std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc ci] exits to the interpreter by address (XBOX360_EXIT_CENSUS, %llu samples of the last):",
+                 static_cast<unsigned long long>(total));
+    for (size_t i = 0; i < top.size() && i < 40; ++i)
+        std::fprintf(stderr, "%s %08llx %.1f%%", i % 8 ? "" : "\n  ", static_cast<unsigned long long>(top[i].first), 100.0 * top[i].second / std::max<u64>(1, total));
+    std::fprintf(stderr, "\n");
+    // The top ones' instructions (their words, and the decoder's names).
+    std::fprintf(stderr, "[ppc ci]   their instructions:");
+    for (size_t i = 0; i < top.size() && i < 16; ++i)
+        for (const auto &w : exit_words)
+            if (const u64 v = w.load(std::memory_order_relaxed); (v >> 32) == static_cast<u32>(top[i].first)) {
+                const u32 word = static_cast<u32>(v);
+                const op_entry *e = word ? decode(word) : nullptr;
+                std::fprintf(stderr, "%s %08llx %08x %s", i % 4 ? ";" : "\n  ", static_cast<unsigned long long>(top[i].first), word, e ? e->name : "?");
+                break;
+            }
+    std::fprintf(stderr, "\n");
 }
 
 void engine::print_stats() const {
     const counters &s = stats;
+    if (const u64 charged = device_charges.load(std::memory_order_relaxed))
+        std::fprintf(stderr, "[ppc-ci] free running: %llu device accesses through the machine charged %u cycles each (inline ones too, uncounted here)\n",
+                     static_cast<unsigned long long>(charged), device_cycles);
     std::fprintf(stderr,
                  "[ppc-ci] blocks %llu (cells %llu, interpreter cells %llu), chain instructions %llu, interpreted %llu; "
                  "exits: miss %llu budget %llu interp %llu pc64 %llu; invalidated %llu; context switches %llu; "
@@ -1099,12 +2818,185 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
     std::vector<std::pair<u64, u64>> pages(s.slow_pages.begin(), s.slow_pages.end());
     std::sort(pages.begin(), pages.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-ci] key folding: %llu keyed blocks built, %llu chains entered at a folded PC", static_cast<unsigned long long>(s.keyed_blocks),
+                 static_cast<unsigned long long>(s.folded_entries));
+    if (key_stats)
+        std::fprintf(stderr, "; %llu entries under another key than a block's first, in %llu blocks (XBOX360_KEY_STATS)",
+                     static_cast<unsigned long long>(g_key_entries.load()), static_cast<unsigned long long>(g_key_blocks.load()));
+    std::fprintf(stderr, "\n");
     std::fprintf(stderr, "[ppc-ci] slow accesses: above 4 GB %llu, refused %llu; by page:\n",
                  static_cast<unsigned long long>(s.slow_outside), static_cast<unsigned long long>(s.slow_refused));
     for (size_t i = 0; i < pages.size() && i < 12; ++i)
         std::fprintf(stderr, "[ppc-ci]   %s %016llx %llu\n", (pages[i].first >> 63) ? "write" : "read ",
                      static_cast<unsigned long long>((pages[i].first & ~(3ull << 62)) | (((pages[i].first >> 62) & 1) << 63)),
                      static_cast<unsigned long long>(pages[i].second));
+    if (!jit) return;
+    std::fprintf(stderr, "[ppc-jit] native blocks %llu (instructions %llu), refused %llu; queued %llu, stale %llu, "
+                         "published at hot exits %llu; faults: maps %llu, left %llu; side tails found %llu, compiled %llu\n",
+                 static_cast<unsigned long long>(s.native_blocks), static_cast<unsigned long long>(s.native_instructions_compiled),
+                 static_cast<unsigned long long>(s.native_refused), static_cast<unsigned long long>(s.native_queued),
+                 static_cast<unsigned long long>(s.native_stale), static_cast<unsigned long long>(s.native_published),
+                 static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow),
+                 static_cast<unsigned long long>(s.side_tails), static_cast<unsigned long long>(jit::side_tails_compiled.load()));
+    std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
+    std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-jit] spin hints that handed the core to its other thread %llu\n", static_cast<unsigned long long>(s.yield_exits));
+    std::fprintf(stderr, "[ppc-jit] guard exits %llu, event exits %llu (at back edges %llu); chains entered in the FP-off context %llu, VEC-off %llu, both %llu; with FPSCR[RN] not nearest %llu\n",
+                 static_cast<unsigned long long>(s.guard_exits), static_cast<unsigned long long>(s.event_exits),
+                 static_cast<unsigned long long>(s.back_edge_events),
+                 static_cast<unsigned long long>(s.context_entries[1]),
+                 static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]),
+                 static_cast<unsigned long long>(s.rn_entries));
+    if (s.forced_slow) std::fprintf(stderr, "[ppc-jit] rule 4's test: %llu native faults sent the slow way\n", static_cast<unsigned long long>(s.forced_slow));
+    if (s.armed_kicks || s.exit_context_kicks) {
+        const double us = s.armed_kicks ? 1e6 / static_cast<double>(host_tick_hz()) / static_cast<double>(s.armed_kicks) : 0;
+        std::fprintf(stderr, "[ppc-jit] kicks in a chain: %llu to the exit context, %llu arming pages (%.2f us disarming on average)\n",
+                     static_cast<unsigned long long>(s.exit_context_kicks), static_cast<unsigned long long>(s.armed_kicks),
+                     static_cast<double>(s.disarm_ticks) * us);
+    }
+    std::fprintf(stderr, "[ppc-jit] guard exits where: MSR[FP] clear %llu, FPSCR[RN] not nearest %llu, FPSCR[NI] %llu, MSR[VEC] clear %llu, VSCR[NJ] clear %llu\n",
+                 static_cast<unsigned long long>(s.guard_why[0]), static_cast<unsigned long long>(s.guard_why[1]),
+                 static_cast<unsigned long long>(s.guard_why[2]), static_cast<unsigned long long>(s.guard_why[3]),
+                 static_cast<unsigned long long>(s.guard_why[4]));
+    u64 reused = 0, freed = 0;
+    jit::pool_counts(reused, freed);
+    size_t waiting = 0;
+    for (const auto &[page, keys] : pending_links) waiting += keys.size();
+    std::fprintf(stderr, "[ppc-jit] hard links made %llu, waiting %zu; the CI's links %llu\n", static_cast<unsigned long long>(links_made), waiting,
+                 static_cast<unsigned long long>(ci_links));
+    std::fprintf(stderr, "[ppc-jit] code memory: blocks freed %llu, allocations reused %llu\n",
+                 static_cast<unsigned long long>(freed), static_cast<unsigned long long>(reused));
+    std::fprintf(stderr, "[ppc-jit] native code stopped before:");
+    for (size_t i = 0; i < ends.size() && i < 24; ++i)
+        std::fprintf(stderr, " %s %llu", ends[i].first.c_str(), static_cast<unsigned long long>(ends[i].second));
+    std::fprintf(stderr, "\n");    if (!census) return;
+    // The census: what ran natively, and where native code that ran ended, by its executions (the
+    // blocks alive now: those invalidated took their counts with them).
+    std::unordered_map<std::string, u64> weighted;
+    u64 entries = 0, branch_ends = 0;
+    for (const auto &[code, nb] : by_code) {
+        entries += nb->executions;
+        if (!nb->end_op) {
+            branch_ends += nb->executions;
+            continue;
+        }
+        const op_entry *e = decode(nb->end_op);
+        weighted[e ? e->name : "(unknown)"] += nb->executions;
+    }
+    std::vector<std::pair<std::string, u64>> hot(weighted.begin(), weighted.end());
+    std::sort(hot.begin(), hot.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-jit census] native %llu of %llu chain instructions (%.1f%%); native entries %llu, %llu ending at their branch\n",
+                 static_cast<unsigned long long>(s.native_run), static_cast<unsigned long long>(s.chain_instructions),
+                 s.chain_instructions ? 100.0 * static_cast<double>(s.native_run) / static_cast<double>(s.chain_instructions) : 0.0,
+                 static_cast<unsigned long long>(entries), static_cast<unsigned long long>(branch_ends));
+    // How much of it runs in 64-bit mode (MSR[SF]), where each access folds an address above 4 GB
+    // into the window's unmapped half: by entries times instructions.
+    u64 weight_all = 0, weight_sf = 0;
+    for (const auto &[code, nb] : by_code) {
+        weight_all += nb->executions * nb->n;
+        if (nb->sf) weight_sf += nb->executions * nb->n;
+    }
+    std::fprintf(stderr, "[ppc-jit census] 64-bit mode: %.1f%% of native entries by their instructions\n",
+                 weight_all ? 100.0 * static_cast<double>(weight_sf) / static_cast<double>(weight_all) : 0.0);
+    std::vector<const jit::native_block *> top;
+    for (const auto &[code, nb] : by_code) top.push_back(nb);
+    std::sort(top.begin(), top.end(), [](const auto *a, const auto *b) { return a->executions > b->executions; });
+    std::fprintf(stderr, "[ppc-jit census] hottest native blocks (address, physical, instructions, entries):");
+    for (size_t i = 0; i < top.size() && i < 16; ++i)
+        std::fprintf(stderr, " %08llx/%08x/%u/%llu", static_cast<unsigned long long>(top[i]->ea), top[i]->physical, top[i]->n,
+                     static_cast<unsigned long long>(top[i]->executions));
+    std::fprintf(stderr, "\n");
+    // What native code calls C for, by its blocks' entries (a loop's rounds not counted).
+    std::map<std::string, u64> called;
+    for (const auto &[code, nb] : by_code)
+        for (u32 op : nb->calls) {
+            const op_entry *e = decode(op);
+            called[e ? e->name : "(unknown)"] += nb->executions;
+        }
+    // The same as they ran (loop rounds included), each call's own count.
+    std::map<std::string, u64> ran;
+    for (const auto &[code, nb] : by_code)
+        for (size_t i = 0; i < nb->calls.size() && i < nb->call_slots.size(); ++i)
+            if (nb->call_slots[i] != ~0u) {
+                const op_entry *e = decode(nb->calls[i]);
+                ran[e ? e->name : "(unknown)"] += jit::call_site_counts[nb->call_slots[i]];
+            }
+    {
+        std::vector<std::pair<std::string, u64>> r(ran.begin(), ran.end());
+        std::sort(r.begin(), r.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::fprintf(stderr, "[ppc-jit census] native code's calls to C as they ran:");
+        for (size_t i = 0; i < r.size() && i < 24 && r[i].second; ++i)
+            std::fprintf(stderr, " %s %llu", r[i].first.c_str(), static_cast<unsigned long long>(r[i].second));
+        std::fprintf(stderr, "\n");
+    }
+    std::vector<std::pair<std::string, u64>> calls(called.begin(), called.end());
+    std::sort(calls.begin(), calls.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    // The device accesses native code does itself (io_spec), by its blocks' entries.
+    {
+        u64 spec_entries = 0, blocks_with = 0;
+        for (const auto &[code, nb] : by_code)
+            if (nb->specialized) spec_entries += nb->executions * nb->specialized, ++blocks_with;
+        std::fprintf(stderr, "[ppc-jit census] specialized device cells: %llu resolved in traces, their pages dropped at %llu translation changes; in %llu blocks, %llu by entries\n",
+                     static_cast<unsigned long long>(s.io_specs_made), static_cast<unsigned long long>(s.io_specs_forgotten),
+                     static_cast<unsigned long long>(blocks_with), static_cast<unsigned long long>(spec_entries));
+    }
+    // How native code's conditional branches decide, by its blocks' entries.
+    u64 on_flags = 0, on_bit = 0, on_reg = 0;
+    for (const auto &[code, nb] : by_code) {
+        on_flags += nb->executions * nb->flag_branches;
+        on_bit += nb->executions * nb->bit_branches;
+        on_reg += nb->executions * nb->reg_branches;
+    }
+    if (const u64 all = on_flags + on_bit + on_reg)
+        std::fprintf(stderr, "[ppc-jit census] conditional branches by entries: on NZCV %.1f%%, on a CR bit (tbz/tbnz) %.1f%%, on a register %.1f%%\n",
+                     100.0 * static_cast<double>(on_flags) / static_cast<double>(all), 100.0 * static_cast<double>(on_bit) / static_cast<double>(all),
+                     100.0 * static_cast<double>(on_reg) / static_cast<double>(all));
+    std::fprintf(stderr, "[ppc-jit census] native code's calls to C, by its blocks' entries:");
+    for (size_t i = 0; i < calls.size() && i < 24; ++i)
+        std::fprintf(stderr, " %s %llu", calls[i].first.c_str(), static_cast<unsigned long long>(calls[i].second));
+    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, "[ppc-jit census] native code ended before, by executions:");
+    for (size_t i = 0; i < hot.size() && i < 24; ++i)
+        std::fprintf(stderr, " %s %llu", hot[i].first.c_str(), static_cast<unsigned long long>(hot[i].second));
+    std::fprintf(stderr, "\n");
+    // Native code's calls into C as they ran (loop rounds included): divide by the run's guest
+    // seconds and frames for the rate (the owner's bound: a few thousand a second).
+    std::fprintf(stderr, "[ppc-jit census] native calls into C: device %llu, time base %llu, interpreter %llu, host call %llu\n",
+                 static_cast<unsigned long long>(s.native_calls[0]), static_cast<unsigned long long>(s.native_calls[1]),
+                 static_cast<unsigned long long>(s.native_calls[2]), static_cast<unsigned long long>(s.native_calls[3]));
+    // Each piece of guest state's reads and writes in native code, by each block's entries plus its
+    // loop's rounds (each round runs the whole trace again), the hottest first: what pinning it in
+    // a host register would save (and how much of all native traffic it is).
+    {
+        using namespace jit::use_key;
+        std::vector<u64> rd(COUNT), wr(COUNT);
+        u64 rounds = 0;
+        for (const auto &[code, nb] : by_code) {
+            rounds += nb->rounds;
+            const u64 weight = nb->executions + nb->rounds;
+            for (u32 k = 0; k < COUNT && k < nb->use_r.size(); ++k) rd[k] += weight * nb->use_r[k], wr[k] += weight * nb->use_w[k];
+        }
+        u64 all = 0;
+        std::vector<u32> keys(COUNT);
+        for (u32 k = 0; k < COUNT; ++k) keys[k] = k, all += rd[k] + wr[k];
+        std::sort(keys.begin(), keys.end(), [&](u32 x, u32 y) { return rd[x] + wr[x] > rd[y] + wr[y]; });
+        const auto name = [](u32 k) {
+            char b[8];
+            if (k < VR) std::snprintf(b, sizeof b, "r%u", k);
+            else if (k < FPR) std::snprintf(b, sizeof b, "v%u", k - VR);
+            else if (k < CR) std::snprintf(b, sizeof b, "f%u", k - FPR);
+            else if (k < LR) std::snprintf(b, sizeof b, "cr%u", k - CR);
+            else std::snprintf(b, sizeof b, "%s", k == LR ? "lr" : k == CTR ? "ctr" : "xer");
+            return std::string(b);
+        };
+        std::fprintf(stderr, "[ppc-jit census] loop rounds %llu; guest state uses by entries and rounds (reads/writes, share of all):",
+                     static_cast<unsigned long long>(rounds));
+        for (u32 i = 0; i < 24 && i < COUNT && rd[keys[i]] + wr[keys[i]]; ++i)
+            std::fprintf(stderr, " %s %llu/%llu %.1f%%", name(keys[i]).c_str(), static_cast<unsigned long long>(rd[keys[i]]),
+                         static_cast<unsigned long long>(wr[keys[i]]),
+                         all ? 100.0 * static_cast<double>(rd[keys[i]] + wr[keys[i]]) / static_cast<double>(all) : 0.0);
+        std::fprintf(stderr, "\n");
+    }
 }
 
 } // namespace PPC::ci

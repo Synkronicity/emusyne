@@ -9,31 +9,53 @@
 // Xenos microcode to SPIR-V, as NV2X's programs are made (nvxx_program_spirv.cpp): a precompiled
 // skeleton (shaders/xenos.vert, xenos.frag) whose xenos_generated() body is replaced by calls to its
 // own operations, one per instruction, with the registers as SSA values. The parse (emusyne-lib's
-// xenos_ucode) has flattened the control flow and refused what this does not translate.
+// xenos_ucode) has flattened the control flow but for loops, and refused what this does not
+// translate; each loop is a structured loop, the registers its body writes phis at its header.
 class xenos_shader_generator {
 public:
-    xenos_shader_generator(std::span<const u32> skeleton, bool pixel);
+    // `exporter`: a vertex shader's memory exports, as a compute shader (shaders/xenos_export.comp):
+    // eA and eM0-eM4 kept as values, each export's end a call to xenos_export_end; no outputs. Its
+    // module() refuses a program with loops or texture fetches (the CPU's path does too).
+    xenos_shader_generator(std::span<const u32> skeleton, bool pixel, bool exporter = false);
     [[nodiscard]] bool usable() const { return good; }
-    // interpolators: the pixel shader's registers loaded from them (r0 up).
-    [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators) const;
+    [[nodiscard]] bool depth_output() const { return exports_depth; }
+    // interpolators: the pixel shader's registers loaded from them (r0 up); param_gen: the register
+    // given the generated parameters (xenos.frag's xenos_param_gen), NO_PARAM_GEN for none.
+    static constexpr u32 NO_PARAM_GEN = 0xff;
+    // kills: a pixel shader's kill instructions discard (else they set their results alone: a
+    // depth-only draw's, whose pixel shader the chip does not run for colour or kills).
+    // hash: the shader's (XENOS::shader::hash), for XBOX360_PS_PROBE (0: none named).
+    // plain_fetches: every texture slot it samples needs no more than a scale (xenos_ops.glsl xenos_fetch_result's
+    // `plain`; the draw's, recipe::depth_export bit 2): the other cases compiled out of its fetches.
+    [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN,
+                                          bool kills = true, u64 hash = 0, bool plain_fetches = false) const;
+    // When the translator was built: a driver's pipeline cache made before is dropped (its pipelines
+    // hold another build's code, and MoltenVK would compile them all at every start).
+    static u64 build_stamp();
 
 private:
     enum function : u32 {
         constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar, pick,
-        pick_scalar,
-        vector_first, scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
+        pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
+        loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, texture_3d_grad, texture_cube_grad, vector_first,
+        scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
         // p0 after each predicate-setting operation, by its opcode.
         vector_predicate_first = scalar_first + XBOX360::XENOS::UCODE::S_COUNT,
         scalar_predicate_first = vector_predicate_first + XBOX360::XENOS::UCODE::V_COUNT,
         functions = scalar_predicate_first + XBOX360::XENOS::UCODE::S_COUNT
     };
-    bool pixel{};
+    bool pixel{}, exporter{};
     std::span<const u32> skeleton;
     std::vector<u32> declarations;
+    size_t names_at{}; // where the skeleton's names were (dropped), in `declarations`
     std::array<u32, functions> ids{};
     // The exports: the vertex shader's position and interpolators, the pixel shader's colours.
-    static constexpr u32 outputs = 17;
+    static constexpr u32 outputs = 18;
     std::array<u32, outputs> output_ids{};
-    u32 parameter{}, type_float{}, type_vec4{}, type_uint{}, declarations_end{}, body{}, body_end{};
+    // A pixel skeleton with the depth export (x_depth, gl_FragDepth).
+    bool exports_depth{};
+    u32 parameter{}, type_float{}, type_vec4{}, type_uint{}, type_bool{}, declarations_end{}, body{}, body_end{};
+    // The label of xenos_generated()'s first block, where the translated code starts.
+    u32 entry_label{};
     bool good{};
 };

@@ -23,8 +23,9 @@ enum class phase : u8 {
 };
 
 // The Mac: its CD-ROM extension only adopts drives whose INQUIRY and mode page 0x30 it recognizes;
-// the Xbox's DVD-X2 drive reports its disc authentication in mode page 0x3E.
-enum class personality : u8 { generic, apple, xbox };
+// the Xbox's DVD-X2 drive reports its disc authentication in mode page 0x3E; the Xbox 360's drive
+// answers READ DVD STRUCTURE for its game discs.
+enum class personality : u8 { generic, apple, xbox, xbox360 };
 
 struct device {
     ~device();

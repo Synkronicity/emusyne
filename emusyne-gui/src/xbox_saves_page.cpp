@@ -968,7 +968,7 @@ void imgui_emusyne_app::render_xbox_saves_window() {
     xbox_saves_page &page = xbox_saves;
     // Listed again as the window opens and as the Xbox powers on or off.
     const i32 power = fsys && fsys->machine && fsys->machine->devices ? static_cast<i32>(fsys->machine->devices->power_state()) : -1;
-    if (!xbox_saves_was_showing || power != xbox_saves_power) page.refresh(*this);
+    if (!xbox_saves_was_showing || power != xbox_saves_power) page.refresh(*this), xbox_content_listed = false;
     xbox_saves_power = power;
     xbox_saves_was_showing = true;
     ImGui::SetNextWindowSize(ImVec2(720, 460), ImGuiCond_FirstUseEver);
@@ -976,7 +976,17 @@ void imgui_emusyne_app::render_xbox_saves_window() {
         ImGui::End();
         return;
     }
-    render_xbox_saves_page(page);
+    if (ImGui::BeginTabBar("##xbox_saves_tabs")) {
+        if (ImGui::BeginTabItem("Saves")) {
+            render_xbox_saves_page(page);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Game Content")) {
+            render_xbox_content_tab();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
     ImGui::End();
 }
 

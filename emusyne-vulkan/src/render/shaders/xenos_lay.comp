@@ -1,0 +1,22 @@
+#version 450
+// Shader constants the guest loaded from memory a memory export on the GPU had still to write (LOAD_ALU_CONSTANT over a
+// pending export: xenos_cp.cpp constants_coming): laid from the export's result into each draw's constants block, with the
+// byte order the command processor loads them in (8 in 32). One invocation an entry of the plan.
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Plan { uvec4 entries[]; } plan; // from (a word of the result), to (a word of the blocks), words
+layout(std430, set = 0, binding = 1) readonly buffer Result { uint words[]; } result;
+layout(std430, set = 0, binding = 2) writeonly buffer Blocks { uint words[]; } blocks;
+
+layout(push_constant) uniform Push {
+    uint first, count; // this result's entries
+} pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x >= pc.count) return;
+    const uvec4 e = plan.entries[pc.first + gl_GlobalInvocationID.x];
+    for (uint k = 0u; k < e.z; ++k) {
+        const uint v = result.words[e.x + k];
+        blocks.words[e.y + k] = (v << 24) | ((v & 0xff00u) << 8) | ((v >> 8) & 0xff00u) | (v >> 24);
+    }
+}

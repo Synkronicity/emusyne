@@ -1,7 +1,17 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
+#include <cstring>
+#include <iterator>
 #include <memory>
+#include <span>
+#include <list>
+#include <unordered_map>
+#include <unordered_set>
+#include <set>
+#include <utility>
 #include <vector>
 
 #include "helpers/int.h"
@@ -13,7 +23,21 @@
 // function-pointer slots. emusyne-lib knows nothing of Vulkan.
 //
 // What the capture does not model yet stops the machine at the draw that uses it (capture's `why`).
+#include <atomic>
 namespace XBOX360::XENOS {
+extern std::atomic<bool> texture_census_now;
+// XBOX360_STORE_CHECK=1 (a debugging aid): every device transfer into RAM (the disk's DMA) noted with
+// a tick, and every store the renderer makes into RAM (a read-back resolve's retirement, a kept
+// resolve's release) checked against them: one landing on bytes a transfer wrote after its resolve
+// was recorded overwrites newer data. A read-back resolve's store is also checked against the CPU's writes: the
+// bytes it changes that RAM no longer holds as when the resolve was recorded. store_check_tick: the tick now (0 when
+// off).
+u64 store_check_tick();
+void note_device_write(u32 begin, u32 end);
+void check_renderer_store(u32 begin, u32 end, u64 recorded, const char *what);
+extern u32 census_at;
+extern std::vector<std::string> census_tokens;
+extern std::set<u32> census_dests;
 
 // A shader as IM_LOAD left it: its words, and its parse (or why it cannot be).
 struct shader {
@@ -22,20 +46,55 @@ struct shader {
     UCODE::program program;
     bool parsed{};
     char refused[240]{};
+    // The texture slots its fetches sample (query 0, a result from the image): a bit each.
+    u32 fetch_slots{};
+    // Whether it may discard a pixel (a kill among its instructions).
+    bool kills{};
+    // The float constants it reads of its 256: those before this one (all where it indexes them by a register).
+    u32 constants{};
+    // The constants it reads, a bit each (all where it indexes them by a register), and those as runs (first, count): a
+    // draw captures and hands on only these (in Red Dead Redemption's town a draw's shaders read ~14 of the ~228 below
+    // their highest, in ~5 runs; copying all of them twice, the command processor's and the renderer's, had been ~7%
+    // of each thread).
+    std::array<u64, 4> constants_read{};
+    std::vector<std::pair<u16, u16>> constant_runs;
+    // The steps (by their place in the program) that fetch vertices, fetch textures, and export a colour: the capture asks for
+    // each at every draw, and a shader has a few of them among tens of steps.
+    std::vector<u16> vertex_steps, texture_steps, colour_steps;
+    // fetches_by_vertex_index's last answer, and the guards met it was for (the command processor's thread's alone).
+    mutable u64 by_index_met{};
+    mutable i8 by_index{-1};
     u64 hash{};
 };
+// The machine's: parsed once, kept and shared (xenos_draw.cpp). parse_shader: a parse of one's own,
+// for a host thread (a shader pack's), whose blocks must not be freed in the VM.
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words);
+std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words);
 
 // Context registers by dword index (Xenia's register names).
+// The machine's bitmap of the RAM pages kept copies hold the newest bytes of (a bit a 4 KB page): a pending kept resolve
+// stands only for the pages of its range still set there, the CPU having taken the others back.
+void set_kept_bits(const std::atomic<u64> *bits);
+// Whether the resolves captured next will be kept on the GPU (the command processor's keep_resolves, not paused): a
+// resolve's capture may then leave its destination's old bytes to the renderer's copy (render_command::dest_left).
+void resolves_will_be_kept(bool kept);
+// Whether a kept copy holds the newest bytes of any page of [begin, end).
+bool any_page_kept(u64 begin, u64 end);
+
 namespace CTX {
-constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002, RB_STENCILREFMASK = 0x210d,
+constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002, RB_STENCILREFMASK = 0x210d, RB_STENCILREFMASK_BF = 0x210c,
               PA_SC_WINDOW_OFFSET = 0x2080,
               PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082, VGT_INDX_OFFSET = 0x2102,
               RB_COLOR_MASK = 0x2104, PA_CL_VPORT_XSCALE = 0x210f, SQ_PROGRAM_CNTL = 0x2180, RB_DEPTHCONTROL = 0x2200,
               RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202, PA_CL_CLIP_CNTL = 0x2204, PA_SU_SC_MODE_CNTL = 0x2205,
+              PA_SU_POLY_OFFSET_FRONT_SCALE = 0x2380, // then the front's offset, the back's scale and offset
               PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208, PA_SU_VTX_CNTL = 0x2302, RB_COPY_CONTROL = 0x2318,
               RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231a, RB_COPY_DEST_INFO = 0x231b, RB_DEPTH_CLEAR = 0x231d,
-              RB_COLOR_CLEAR = 0x231e, VGT_MULTI_PRIM_IB_RESET_INDX = 0x2105, RB_ALPHA_REF = 0x210e;
+              RB_COLOR_CLEAR = 0x231e, RB_COLOR_CLEAR_LO = 0x231f, VGT_MULTI_PRIM_IB_RESET_INDX = 0x2103, RB_ALPHA_REF = 0x210e, RB_COLOR1_INFO = 0x2003,
+              RB_BLENDCONTROL1 = 0x2209, SQ_CONTEXT_MISC = 0x2181;
+// Render target i's RB_COLOR_INFO (RB_COLOR1_INFO-RB_COLOR3_INFO from 1) and RB_BLENDCONTROL (RB_BLENDCONTROL1-3 at 0x2209).
+constexpr u32 color_info(u32 i) { return i ? RB_COLOR1_INFO - 1 + i : RB_COLOR_INFO; }
+constexpr u32 blend_control(u32 i) { return i ? RB_BLENDCONTROL1 - 1 + i : RB_BLENDCONTROL0; }
 } // namespace CTX
 
 // Guest memory a command reads, copied when it is recorded.
@@ -44,34 +103,568 @@ struct memory_copy {
     std::vector<u8> bytes;
 };
 
-struct render_command {
-    enum class kind : u8 { draw, resolve } what{};
-    std::shared_ptr<const shader> vs, ps;
+// A command as the capture leaves it, in four parts, so that its next use clears no more than its last one set
+// (render_command::reset): there are thousands a picture, of ~5 KB.
+//
+// By fetch slot, empty but at the slots marked used (vertex_slots, texture_slots), which are marked before anything is put there.
+struct command_slots {
+    template <size_t N>
+    static constexpr std::array<i32, N> none_of() {
+        std::array<i32, N> a{};
+        a.fill(-1);
+        return a;
+    }
+    // The draw's vertex buffers (an index into `memory`, -1 none).
+    std::array<i32, 96> vertices = none_of<96>();
+    // A vertex slot's words left out before its copy's first (the draw reaches only part of the
+    // buffer): the renderer moves the slot's base back by them.
+    std::array<u32, 96> vertex_skip{};
+    // A vertex slot's kept buffer (texture_index's held_buffers; 0 none): an XXH3 hash of its bytes
+    // and length. With no copy (vertices -1) the renderer has those bytes already; with one, it keeps
+    // them under the key from this command on. Its copy's length in bytes, kept or not (screen_extent
+    // reads a kept one's from RAM at the capture).
+    std::array<u64, 96> vertex_keys{};
+    std::array<u32, 96> vertex_bytes{};
+    // The slots the draw's shaders fetch from, a bit each: the renderer looks at no others.
+    std::array<u32, 3> vertex_slots{};
+    // The texture slots its shaders fetch from; its textures (an index into `memory`, -1 none).
+    u32 texture_slots{};
+    std::array<i32, 32> textures = none_of<32>();
+    // A texture's mip levels stored on their own (xenos_texture.h mip_levels), their bytes from the
+    // mip address: its memory entry (-1 none: the base level alone).
+    std::array<i32, 32> texture_mips = none_of<32>();
+    // A texture's cache key (its layout and an XXH3 hash of its bytes, texture_index): with no copy
+    // (textures -1) the renderer has it already.
+    std::array<u64, 32> texture_keys{};
+    // A texture read from a resolve not yet in RAM (pending_surface): its destination's address +
+    // 1 (0 none). The renderer binds the picture it keeps of that resolve.
+    std::array<u32, 32> texture_links{};
+    // With a link: the texels the texture reads from the picture's origin (bits 0-13 its width, 14-27 its height; the
+    // picture is the destination surface's whole size, so a smaller texture is cut from it) and bit 31 its bytes
+    // read in the other order of 32 (8in32 against the resolve's none, or the reverse: the components reversed).
+    std::array<u32, 32> texture_link_view{};
+    // A texture whose bytes lie in a pending resolve's destination, which the renderer keeps a copy
+    // of in GPU memory (gpu_memory): its address + 1 (0 none). Decoded there, not waited for.
+    std::array<u32, 32> texture_pending{};
+    // Where such a texture runs past the range its region's pending resolves span: its bytes copied
+    // as any texture's (textures[slot]), and [texture_overlay_begin, _end) the addresses within it
+    // whose bytes the renderer takes from its GPU copy instead (0, 0: all of them from the copy).
+    std::array<u32, 32> texture_overlay_begin{}, texture_overlay_end{};
+    void clear_slots() {
+        for (u32 w = 0; w < 3; ++w)
+            for (u32 left = std::exchange(vertex_slots[w], 0); left; left &= left - 1) {
+                const u32 n = 32 * w + static_cast<u32>(std::countr_zero(left));
+                vertices[n] = -1, vertex_skip[n] = 0, vertex_keys[n] = 0, vertex_bytes[n] = 0;
+            }
+        for (u32 left = std::exchange(texture_slots, 0); left; left &= left - 1) {
+            const u32 n = static_cast<u32>(std::countr_zero(left));
+            textures[n] = texture_mips[n] = -1, texture_keys[n] = 0;
+            texture_links[n] = texture_link_view[n] = texture_pending[n] = texture_overlay_begin[n] = texture_overlay_end[n] = 0;
+        }
+    }
+};
+
+// The registers at the command, written whole by each capture that has any.
+struct command_registers {
     // The registers at the command: the context (0x2000-0x23FF), the float constants
     // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
     // constants (0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two).
-    static constexpr u32 CONTEXT_BASE = 0x2000, CONTEXT_COUNT = 0x400, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
+    static constexpr u32 CONTEXT_BASE = 0x2000, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
                          FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
-    std::vector<u32> context, alu;
+    // (Of each 128 registers of the context only the first 64 are the chip's: those kept.)
+    static constexpr u32 context_at(u32 index) { return ((index >> 7) & 7) << 6 | (index & 63); }
+    std::array<u32, 512> context{};
+    void take_context(const u32 *file) {
+        for (u32 b = 0; b < 8; ++b) std::copy_n(file + CONTEXT_BASE + 128 * b, 64, context.begin() + 64 * b);
+    }
     std::array<u32, FETCH_COUNT> fetch{};
-    [[nodiscard]] u32 reg(u32 index) const { return context[index - CONTEXT_BASE]; }
+    // The loop constants (UCODE::LOOP_BASE), which both shaders' loops read.
+    std::array<u32, 32> loops{};
+    [[nodiscard]] u32 reg(u32 index) const { return context[context_at(index)]; }
+    [[nodiscard]] u32 &reg_of(u32 index) { return context[context_at(index)]; }
+};
+
+// The rest, put back to these values for each use.
+struct command_fields {
+    // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
+    // (renderer_port::counts_samples); it draws nothing.
+    // encode: the kept copies from export_begin on for export_bytes given their put-off conversions with this batch (a
+    // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
+    enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
+    std::shared_ptr<const shader> vs, ps;
+    // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
+    // (All 8 KB copied for each draw, twice, had been a tenth of the command processor's time in Red Dead Redemption's town.)
+    std::vector<u32> alu;
+    u32 alu_vs{};
+    // Appended, not resized and copied over: resize's zero fill was ~8% of the command processor's thread in the town.
+    // The shaders the constants were taken for (their runs say where each lies): put_constants follows these, not vs and ps.
+    const shader *taken_vs{}, *taken_ps{};
+    void take_constants(const u32 *file, const shader *vs_of, const shader *ps_of) {
+        taken_vs = vs_of, taken_ps = ps_of;
+        const u32 *vs_from = file + command_registers::ALU_BASE, *ps_from = vs_from + command_registers::ALU_COUNT / 2;
+        alu.clear();
+        u32 words = 0;
+        for (const shader *s : {vs_of, ps_of})
+            if (s)
+                for (const auto &[first, count] : s->constant_runs) words += 4u * count;
+        alu.reserve(words);
+        if (vs_of)
+            for (const auto &[first, count] : vs_of->constant_runs) alu.insert(alu.end(), vs_from + 4 * first, vs_from + 4 * (first + count));
+        alu_vs = static_cast<u32>(alu.size());
+        if (ps_of)
+            for (const auto &[first, count] : ps_of->constant_runs) alu.insert(alu.end(), ps_from + 4 * first, ps_from + 4 * (first + count));
+    }
+    // Into 512 of four words each, the vertex shader's first, each run at its place (those neither reads left as they are
+    // there).
+    void put_constants(void *to) const {
+        auto *const block = static_cast<u8 *>(to);
+        const u32 *from = alu.data();
+        if (taken_vs)
+            for (const auto &[first, count] : taken_vs->constant_runs) {
+                std::memcpy(block + 16 * size_t{first}, from, 16 * size_t{count});
+                from += 4 * count;
+            }
+        if (taken_ps)
+            for (const auto &[first, count] : taken_ps->constant_runs) {
+                std::memcpy(block + 2 * size_t{command_registers::ALU_COUNT} + 16 * size_t{first}, from, 16 * size_t{count});
+                from += 4 * count;
+            }
+    }
+    // Which of each shader's guards the boolean constants meet at the command (UCODE::guards_met).
+    u64 vs_met{}, ps_met{};
     u32 initiator{};
     // A draw: its vertex buffers and textures, by fetch slot (an index into `memory`, -1 none).
     std::vector<memory_copy> memory;
-    std::array<i32, 96> vertices{};
-    std::array<i32, 32> textures{};
+    // A screen-space draw under Direct3D's unbounded window scissor: the pixels its positions reach,
+    // x and y from 0 (exclusive; 0 where none was found: the scissor bounds it). screen_extent.
+    u32 extent_x1{}, extent_y1{};
+    // A draw of one upright rectangle in screen space: the pixels it covers whole, every sample, [x0, x1) by [y0, y1) (empty
+    // where it is no such draw, or could not be read). Direct3D's clears: what they write over need not be carried over.
+    i32 cover_x0{}, cover_y0{}, cover_x1{}, cover_y1{};
+    // XBOX360_TARGET_DUMP: the draw's order + 1 where its targets are read back before it draws.
+    u32 dump{};
+    // Textures the renderer drops once this command's batch is recorded (texture_index's choice).
+    std::vector<u64> drop_textures;
+    // Kept buffers the renderer lets go once this command is recorded (texture_index's choice).
+    std::vector<u64> drop_buffers;
+    // Ranges (first address, one past the last) whose kept copies nothing needs any more, every page of them RAM's again
+    // (core::tidy_pending): let go before this command, nothing waited for.
+    std::vector<std::pair<u32, u32>> drop_kept;
     // Indices from memory (the initiator's source 0): their copy in `memory` (-1: generated), 32
     // bits each or 16, and their endian swap (VGT_DMA_SIZE bits 30-31).
     i32 indices{-1};
     bool index_32{};
     u32 index_endian{};
+    // Indices the renderer keeps, as a kept vertex buffer (texture_index's held_buffers; 0: none): a hash of their bytes
+    // and of how they are read (their count's bytes, 16 or 32 bits, byte order, reset index). With their copy in `memory`
+    // (indices >= 0) the renderer makes its buffer of them; without it, it has them. Their least and greatest index (a
+    // reset index left out; least over greatest: none), kept with the key for index_range.
+    // (Red Dead Redemption's town: ~170,000 index buffers copied a second, 305 MB of each GB the command processor
+    // copied, of 1,400 distinct ones; each copied again, converted, into a buffer of its own by the render worker.)
+    u64 index_key{};
+    u32 index_least{~0u}, index_most{};
     // A resolve: the rectangle of the render target it copies (whole pixels), and the destination's
-    // memory as it was (memory[0]), which the renderer writes the rectangle into.
+    // memory as it was (memory[0]), which the renderer writes the rectangle into. Its extent in
+    // bytes from memory[0]'s address: memory[0]'s bytes hold it as it was, or are left out (empty)
+    // where the rectangle covers every texel of it (nothing of the old surface is kept).
     u32 rect_x{}, rect_y{}, rect_w{}, rect_h{};
+    u32 dest_extent{};
+    // memory[0]'s bytes left out though the rectangle does not cover them: the renderer's one copy of the pending resolves
+    // it carries on (chain) already holds its whole extent, so it is written into that copy in place and the old bytes
+    // are the copy's. Should the renderer find otherwise (a new copy to make), it reads them from RAM then: the
+    // destination's pages are kept from the CPU until the copy is let go. (Red Dead Redemption resolves its picture in
+    // tiles: four 5 MB surfaces copied whole a picture, 697 MB of each GB the command processor copied, and compared
+    // again once their pages were taken; none of it read by the renderer.)
+    bool dest_left{};
     // A resolve's copy (copy command 3 makes none), and its clears of the rectangle afterwards:
     // colour (RB_COLOR_CLEAR, the target's own bits) and depth and stencil (RB_DEPTH_CLEAR, D24S8:
     // depth in bits 8-31, stencil in 0-7), as Xenia's resolve clears write them.
     bool copy{true}, clear_color{}, clear_depth{};
+    // Recorded while the CP's traces were on (XBOX360_GPU_TRACE_FRAMES): the renderer writes a
+    // traced resolve's picture where XBOX360_RESOLVE_DUMP names a folder.
+    bool traced{};
+    // Memory the command reads overlaps a pending resolve it cannot read from the renderer's
+    // picture: the CP waits for the resolves and records it again.
+    bool needs_settle{};
+    const char *needs_settle_why{""};
+    // The bytes it wanted (the CP releases the kept resolves there first: core::keep_resolves).
+    u32 needs_settle_begin{}, needs_settle_end{};
+    // Its capture's time (the counter's ticks) by part, for the profile: vertex buffers, textures, the index buffer, a
+    // resolve's destination; the command's set-up (registers, fetch constants); the shaders' constants; a draw's
+    // capture whole (its vertex buffers and textures within it); a resolve's capture whole.
+    std::array<u32, 8> capture_parts{};
+    // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
+    // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
+    bool keep_picture{};
+    // A resolve that also writes its rectangle into the renderer's GPU copy of its destination
+    // (memory[0]'s address and extent), as its retirement writes RAM; `chain`: its destination
+    // overlaps pending resolves' (all GPU-kept), whose copies it joins into one region over their
+    // union, else the renderer starts a copy from memory[0]'s bytes. `serial`: the CP's count of
+    // resolves, which the renderer reports as each retires. `retired_seen`: the serials the CP had
+    // stopped counting pending when it recorded this (the renderer's copies holding none newer go).
+    bool gpu_memory{}, chain{};
+    // Kept on the GPU (the CP's keep_resolves): its copy stays its range's newest bytes and nothing
+    // is read back for RAM until the CP asks (renderer_port::release_kept).
+    bool keep{};
+    // Kept, and the CPU keeps coming back for this memory (core::early_encode): its bytes made in RAM's layout with its
+    // batch, not put off until something reads them, so a release waits only for that batch.
+    bool encode_now{};
+    // Carried on (chain): pages of its destination the CPU had taken back from the GPU copy (cp_port::keep_pages), with
+    // RAM's bytes as they were trapped again: newer than the copy's, laid over them before it is encoded.
+    struct ram_page {
+        u32 address{};
+        std::array<u8, 4096> bytes;
+    };
+    std::vector<ram_page> taken_pages;
+    u64 serial{}, retired_seen{};
+    // XBOX360_STORE_CHECK: the tick when the command processor recorded it (store_check_tick), and, for a resolve
+    // read back into RAM, its destination's bytes in RAM then.
+    u64 recorded_tick{};
+    std::vector<u8> ram_then;
+    // A vertex shader's memory exports run on the GPU (kind::memory_export, xenos_cp.cpp gpu_export):
+    // the shader over these vertices (each once, in order), its exports into the copy of RAM from
+    // export_begin (export_bytes long, its bytes as captured in memory[export_memory]), which the
+    // renderer puts into RAM when the batch retires. export_verify (XBOX360_EXPORT_VERIFY): the CPU
+    // made them too; the renderer compares its copy with theirs (export_expected: the destination as
+    // the CPU left it) and writes nothing.
+    std::vector<u8> export_expected;
+    std::vector<u32> export_indices;
+    // Its vertex slots whose stream lies in one of the renderer's copies of kept resolves, each with the stream's address:
+    // read there, not put into RAM first (vertex_bytes its length, no memory entry).
+    std::vector<std::pair<u32, u32>> export_streams;
+    // The ranges (first address, one past the last) of its destination whose old bytes are a kept resolve's, taken from the
+    // renderer's copy, which then goes: the command processor has let that resolve go (core::leave_to_export).
+    std::vector<std::pair<u32, u32>> export_over;
+    u32 export_begin{}, export_bytes{};
+    i32 export_memory{-1};
+    // What it reads of memory exports of the GPU's not in RAM yet (pending_surface::exported), in their order: `bytes` from RAM
+    // address `address`, written by the export `serial`, laid over its captured bytes `to` bytes into its stream of `slot` (as
+    // captured: from vertex_skip on), or (slot -1, an export's) into its own destination. Copied on the GPU, nothing waited for.
+    struct export_read {
+        i32 slot{};
+        u32 address{}, to{}, bytes{};
+        u64 serial{};
+    };
+    std::vector<export_read> export_reads;
+    // Float constants loaded from memory an export of the GPU's had still to write (core::constants_coming): `words` of them
+    // from word `to` of the 512 of four, from RAM address `address` of the export `serial`'s result, each word's bytes
+    // reversed. Laid over the captured ones on the GPU.
+    struct constant_read {
+        u32 to{}, words{}, address{};
+        u64 serial{};
+    };
+    std::vector<constant_read> constant_reads;
+    bool export_verify{};
+    // A draw inside an occlusion query (core::zpd_open): the renderer counts the samples that pass
+    // its depth and stencil tests into the running count the next query write writes.
+    bool count{};
+    // A query write (kind::zpd): its block's RAM offset, the GPU's endian swap for it (the block
+    // address's low bits), and samples added to the running count before it, for draws since the
+    // last write that the renderer did not count (every query they are in ends visible); the
+    // frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
+    u32 zpd_at{}, zpd_endian{}, zpd_extra{}, zpd_frame{};
+};
+
+struct render_command : command_slots, command_registers, command_fields {
+    // The colour targets it uses, bit i for target i: a draw's target 0 and each its colour mask
+    // writes; a resolve's source (RB_COPY_CONTROL bits 0-2).
+    [[nodiscard]] u32 color_targets() const {
+        if (what == kind::resolve) return resolve_source() < 4 ? 1u << resolve_source() : 0u;
+        u32 used = 1;
+        for (u32 i = 1; i < 4; ++i)
+            if ((reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf) used |= 1u << i;
+        return used;
+    }
+    // A resolve's source (RB_COPY_CONTROL bits 0-2): colour targets 0-3, or 4 the depth target (its
+    // raw words: depth in bits 8-31, stencil 0-7). The capture refused the rest.
+    [[nodiscard]] u32 resolve_source() const { return reg(CTX::RB_COPY_CONTROL) & 7; }
+    [[nodiscard]] bool depth_resolve() const { return what == kind::resolve && resolve_source() == 4; }
+    // As new but for the registers, the memory of its lists kept.
+    void reset() {
+        clear_slots();
+        auto constants = std::move(alu);
+        auto copies = std::move(memory);
+        static_cast<command_fields &>(*this) = {};
+        constants.clear(), copies.clear();
+        alu = std::move(constants), memory = std::move(copies);
+    }
+    render_command *next_spare{}; // command_list's
+};
+
+// Commands in order, each in a place of its own that it is captured into and never moved from; places are used again once
+// whoever took the list (the renderer) is done with them.
+class command_list {
+    // The places given back, linked by next_spare; any thread gives, the capturing one takes them all.
+    struct given {
+        std::atomic<render_command *> first{};
+        ~given() { free_all(first.exchange(nullptr)); }
+        static void free_all(render_command *c) {
+            while (c) delete std::exchange(c, c->next_spare);
+        }
+    };
+    std::shared_ptr<given> back_of;
+    std::vector<render_command *> list;
+    render_command *spares{}, *next{};
+
+    render_command *take() {
+        if (!back_of) back_of = std::make_shared<given>();
+        if (!spares) spares = back_of->first.exchange(nullptr, std::memory_order_acquire);
+        if (!spares) return new render_command;
+        render_command *c = spares;
+        spares = std::exchange(c->next_spare, nullptr);
+        return c;
+    }
+    void give_back(size_t from) {
+        if (from >= list.size()) return;
+        render_command *first = nullptr, *last = list[from];
+        for (size_t n = from; n < list.size(); ++n) list[n]->reset(), list[n]->next_spare = first, first = list[n];
+        list.resize(from);
+        render_command *old = back_of->first.load(std::memory_order_relaxed);
+        do last->next_spare = old;
+        while (!back_of->first.compare_exchange_weak(old, first, std::memory_order_release, std::memory_order_relaxed));
+    }
+    template <typename T, typename P>
+    struct place {
+        using iterator_category = std::bidirectional_iterator_tag;
+        using value_type = render_command;
+        using difference_type = std::ptrdiff_t;
+        using pointer = T *;
+        using reference = T &;
+        P at{};
+        T &operator*() const { return **at; }
+        T *operator->() const { return *at; }
+        place &operator++() { return ++at, *this; }
+        place operator++(int) { return {at++}; }
+        place &operator--() { return --at, *this; }
+        place operator--(int) { return {at--}; }
+        bool operator==(const place &) const = default;
+    };
+
+public:
+    using iterator = place<render_command, render_command *const *>;
+    using const_iterator = place<const render_command, render_command *const *>;
+    command_list() = default;
+    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)) { from.list.clear(); }
+    command_list &operator=(command_list &&) = delete;
+    ~command_list() {
+        clear();
+        given::free_all(spares);
+        delete next;
+    }
+    [[nodiscard]] size_t size() const { return list.size(); }
+    [[nodiscard]] bool empty() const { return list.empty(); }
+    render_command &operator[](size_t n) { return *list[n]; }
+    const render_command &operator[](size_t n) const { return *list[n]; }
+    render_command &back() { return *list.back(); }
+    iterator begin() { return {list.data()}; }
+    iterator end() { return {list.data() + list.size()}; }
+    const_iterator begin() const { return {list.data()}; }
+    const_iterator end() const { return {list.data() + list.size()}; }
+    auto rbegin() { return std::reverse_iterator(end()); }
+    auto rend() { return std::reverse_iterator(begin()); }
+    // The place the next command is captured into, as new; push_next puts it at the end.
+    render_command &next_place() {
+        if (!next) next = take();
+        return *next;
+    }
+    void push_next() {
+        if (!list.capacity()) list.reserve(256);
+        list.push_back(std::exchange(next, nullptr));
+    }
+    void push_back(render_command &&c) {
+        render_command *const to = take();
+        *to = std::move(c);
+        to->next_spare = nullptr;
+        list.push_back(to);
+    }
+    void swap_places(size_t a, size_t b) { std::swap(list[a], list[b]); }
+    void cut(size_t size) { give_back(size); } // those from `size` on given back
+    void clear() { give_back(0); }
+};
+
+// A resolve handed to the renderer and not waited for (real time): the bytes its store will write,
+// and what a texture must match to read the renderer's picture of it instead (texture_links).
+struct pending_surface {
+    u32 begin{}, end{};
+    u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
+    bool picture{}, is_float{};
+    // Its picture's red and blue swap (RB_COPY_DEST_INFO bit 24), and the rectangles of the resolves into this
+    // destination the picture holds while it stands for their bytes (the same surface, byte order, format and swap,
+    // nothing else written over them since: a resolve over the range that is not one of them empties the list). A
+    // texture within their union reads the picture (composed links); the oldest dropped past 8.
+    bool swap{};
+    u8 rects_n{};
+    std::array<std::array<u16, 4>, 8> rects{};
+    // The renderer keeps the destination in GPU memory (render_command::gpu_memory); the resolve's
+    // serial (the entry goes once it has retired). `region`: the renderer's copy it is in, shared by
+    // pending resolves whose destinations overlapped (render_command::chain), which span one range.
+    bool gpu{};
+    // Kept on the GPU (render_command::keep): pending until released, not once retired.
+    bool kept{};
+    // Stands for parts of its region no newer entry needs one for (core::tidy_pending): its range alone.
+    bool hollow{};
+    // A memory export's destination (kind::memory_export): later streams read the renderer's copy (export_reads).
+    bool exported{};
+    u64 exporter{}; // its vertex shader (shader::hash)
+    u64 serial{};
+    u32 region{};
+    u64 frame{}; // the machine's frame as it was recorded (XBOX360_KEPT_CENSUS)
+};
+
+// The command processor's pending resolves, in the order they were recorded. Read freely (its entries are const); every
+// change goes through change, push_back, erase_if or clear, so what is worked out from the list (below) is made again
+// before its next use and cannot fall behind it. Each texture, stream and constant load of each draw asked what was
+// pending over it by walking all of it, ~100 entries of 144 bytes a walk: ten such walks were ~30% of the command
+// processor's thread in Red Dead Redemption's town (a line-level sample, 2026-12-19).
+class pending_list {
+public:
+    // The fields the walks test, 24 bytes an entry, in the list's order (the same index).
+    struct slim {
+        u32 begin, end, region;
+        bool kept, gpu, exported;
+        u64 serial;
+    };
+    using const_iterator = std::vector<pending_surface>::const_iterator;
+    [[nodiscard]] const_iterator begin() const { return list.begin(); }
+    [[nodiscard]] const_iterator end() const { return list.end(); }
+    [[nodiscard]] bool empty() const { return list.empty(); }
+    [[nodiscard]] size_t size() const { return list.size(); }
+    [[nodiscard]] const pending_surface &operator[](size_t i) const { return list[i]; }
+    [[nodiscard]] std::span<const pending_surface> all() const { return list; }
+    // The list itself, to change in `f`: what is derived is stale from before `f` until after it.
+    template<class F>
+    decltype(auto) change(F &&f) {
+        struct after {
+            bool &stale;
+            ~after() { stale = true; }
+        } mark{stale};
+        stale = true;
+        return f(list);
+    }
+    void push_back(const pending_surface &p) {
+        list.push_back(p);
+        stale = true;
+    }
+    template<class P>
+    size_t erase_if(P &&gone) {
+        const size_t n = std::erase_if(list, [&](const pending_surface &p) { return gone(p); });
+        if (n) stale = true;
+        return n;
+    }
+    void clear() {
+        list.clear();
+        stale = true;
+    }
+    // Derived. The slim copies:
+    [[nodiscard]] const std::vector<slim> &slims() const {
+        if (stale) derive();
+        return slims_;
+    }
+    // Whether an entry may reach into [from, to): by 4 KB page, so false is exact (none does).
+    [[nodiscard]] bool covers(u64 from, u64 to) const {
+        if (stale) derive();
+        if (to <= from || from >= (u64{1} << 32) || first_word > last_word) return false;
+        const u64 a = from >> 12, b = (std::min<u64>(to, u64{1} << 32) - 1) >> 12;
+        for (u64 w = std::max<u64>(a >> 6, first_word); w <= std::min<u64>(b >> 6, last_word); ++w) {
+            u64 bits = covered[w];
+            if (w == a >> 6) bits &= ~u64{0} << (a & 63);
+            if (w == b >> 6) bits &= ~u64{0} >> (63 - (b & 63));
+            if (bits) return true;
+        }
+        return false;
+    }
+    // What the capture asks about a texture among pending resolves' destinations, kept until the list next changes (a
+    // scene's few render targets are read by draw after draw; each read had walked the list four times): the entries
+    // that begin at `address` (their indices, in the list's order; `more`: over 8 of them, not all listed), whether
+    // every entry reaching into [address, address + bytes) is of one region of the renderer's copies (`one` and
+    // `region`, 0 where none reaches), and that region's span. And every entry reaching into the range (`over`, in the
+    // list's order; `over_more`: over 8, not all listed), for the questions asked of each stream and texture of each draw
+    // (overlaps_pending, partly_taken, land_pending: each had walked the whole list, ~13% of the command processor's
+    // thread in Red Dead Redemption's town).
+    struct answer {
+        u32 address{}, bytes{}, version{};
+        u32 region{};
+        bool one{}, more{}, over_more{};
+        u8 starts_n{}, over_n{};
+        std::array<u32, 8> starts{}, over{};
+        u64 lo{}, hi{};
+    };
+    [[nodiscard]] const answer &about(u32 address, u32 bytes) const {
+        if (stale) derive();
+        answer &a = answers[((address >> 12) * 0x9E3779B1u) >> 26];
+        if (a.version == version && a.address == address && a.bytes == bytes) return a;
+        a = {};
+        a.address = address, a.bytes = bytes, a.version = version, a.one = true;
+        for (u32 i = 0; i < slims_.size(); ++i) {
+            const slim &p = slims_[i];
+            if (p.begin == address) {
+                if (a.starts_n < a.starts.size()) a.starts[a.starts_n++] = i;
+                else a.more = true;
+            }
+            if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+                a.one &= p.gpu && p.region && (!a.region || p.region == a.region);
+                a.region = p.region;
+                if (a.over_n < a.over.size()) a.over[a.over_n++] = i;
+                else a.over_more = true;
+            }
+        }
+        a.lo = ~0ull, a.hi = 0;
+        if (a.one && a.region)
+            for (const slim &p : slims_)
+                if (p.region == a.region) a.lo = std::min<u64>(a.lo, p.begin), a.hi = std::max<u64>(a.hi, p.end);
+        return a;
+    }
+    // Those not kept on the GPU (their bytes are RAM's once their job retires): whether any, the range they span, and the
+    // least serial among them (~0: none): none has retired while the renderer's retired serial is below it.
+    [[nodiscard]] bool any_unkept() const {
+        if (stale) derive();
+        return unkept;
+    }
+    [[nodiscard]] u64 unkept_from() const { return any_unkept() ? unkept_lo : ~0ull; }
+    [[nodiscard]] u64 unkept_to() const { return any_unkept() ? unkept_hi : 0; }
+    [[nodiscard]] u64 least_unkept_serial() const {
+        if (stale) derive();
+        return least_serial;
+    }
+
+private:
+    std::vector<pending_surface> list;
+    mutable bool stale{true};
+    mutable std::vector<slim> slims_;
+    mutable std::array<u64, 16384> covered{}; // a bit a 4 KB page of the 4 GB an address can name (RAM's: the first 2,048 words)
+    mutable u64 first_word{1}, last_word{0};  // the words of `covered` with bits set (first > last: none)
+    mutable bool unkept{};
+    mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
+    mutable u32 version{}; // counted up as the list's derived things are made again: an answer is of one version
+    mutable std::array<answer, 64> answers{};
+    void derive() const {
+        if (!++version) {
+            for (auto &a : answers) a = {};
+            version = 1;
+        }
+        for (u64 w = first_word; w <= last_word; ++w) covered[w] = 0;
+        first_word = 1, last_word = 0;
+        slims_.clear();
+        unkept = false, unkept_lo = ~0ull, unkept_hi = 0, least_serial = ~0ull;
+        for (const auto &p : list) {
+            slims_.push_back({p.begin, p.end, p.region, p.kept, p.gpu, p.exported, p.serial});
+            if (!p.kept) {
+                unkept = true, unkept_lo = std::min<u64>(unkept_lo, p.begin), unkept_hi = std::max<u64>(unkept_hi, p.end);
+                if (p.serial) least_serial = std::min(least_serial, p.serial);
+            }
+            if (p.end <= p.begin) continue;
+            const u64 a = p.begin >> 12, b = (u64{p.end} - 1) >> 12;
+            for (u64 w = a >> 6; w <= b >> 6; ++w) {
+                u64 bits = ~u64{0};
+                if (w == a >> 6) bits &= ~u64{0} << (a & 63);
+                if (w == b >> 6) bits &= ~u64{0} >> (63 - (b & 63));
+                covered[w] |= bits;
+            }
+            first_word = first_word > last_word ? a >> 6 : std::min(first_word, a >> 6);
+            last_word = std::max(last_word, b >> 6);
+        }
+        stale = false;
+    }
 };
 
 // Bytes for guest RAM, as the GPU's bus writes them (the destination's endian swap applied).
@@ -80,22 +673,252 @@ struct ram_store {
     std::vector<u8> bytes;
 };
 
+// The scan-out's picture as the host renderer composes it on the GPU (core::scan_out): the primary
+// surface (32 bits a pixel, B, G, R, A in memory, tiled in 32x32 blocks), its window from the
+// viewport, through the scaler where it is on, inside the borders, black round it.
+struct present_request {
+    u32 address{}, pitch{};     // the surface's first byte and its pitch in pixels
+    u32 x{}, y{}, width{}, height{}; // its window into the surface
+    u32 view_x{}, view_y{};     // the viewport's start in the window
+    float h_ratio{}, v_ratio{}; // source pixels an output pixel along each axis; 0: 1:1
+    u32 out_width{}, out_height{};           // the picture (the CRTC's active area)
+    u32 pic_x{}, pic_y{}, pic_w{}, pic_h{};  // the part inside the borders
+    u64 frame{};                             // the scan-out's number (XBOX360_FILM)
+    // The game's flips up to the one this picture is of, and when that one was (steady clock, ns).
+    u64 flips{}, flip_at{};
+    // When it is to be seen: its field's soft deadline (active scanout's start, after its vertical blank), or a later
+    // flip's own time up to the hard deadline (halfway through scanout); after that the next field's (steady clock, ns).
+    u64 due{};
+    // A number of the machine's own for a picture composed before its flip (hold: kept back until renderer_port::show).
+    u64 ticket{};
+    bool hold{};
+    // The same picture of the same memory: where, how it is read, scaled and looked up.
+    [[nodiscard]] bool same_picture(const present_request &o) const {
+        return address == o.address && pitch == o.pitch && x == o.x && y == o.y && width == o.width && height == o.height && view_x == o.view_x &&
+               view_y == o.view_y && h_ratio == o.h_ratio && v_ratio == o.v_ratio && out_width == o.out_width && out_height == o.out_height &&
+               pic_x == o.pic_x && pic_y == o.pic_y && pic_w == o.pic_w && pic_h == o.pic_h && format == o.format && lut == o.lut;
+    }
+    // The surface's 32-bit format (D1GRPH_CONTROL bits 8-10, AVIVO's): 0 ARGB8888, 1 ARGB2101010
+    // (Halo 3's: red bits 20-29, green 10-19, blue 0-9 of the little-endian word).
+    u32 format{};
+    // The display's colour lookup table (xbox360_gpu.h core::lut): each pixel's 8-bit red, green and
+    // blue looked up in it, before the scaler: 10-bit red in bits 20-29, green 10-19, blue 0-9. A
+    // straight line unless the machine gives its own.
+    std::array<u32, 256> lut = [] {
+        std::array<u32, 256> t{};
+        for (u32 i = 0; i < 256; ++i) {
+            const u32 v = (i * 1023 + 127) / 255;
+            t[i] = v << 20 | v << 10 | v;
+        }
+        return t;
+    }();
+};
+
 // The host renderer's slots, filled by its attach (xenos_host_renderer_vk.cpp).
 struct renderer_port {
     void *context{};
     // The recorded commands handed over (taken from the vector): the job's number.
-    u64 (*flush)(void *context, std::vector<render_command> &commands){};
+    u64 (*flush)(void *context, command_list &commands){};
     // Waits for a job and writes its resolves' bytes into RAM (on the renderer's side: nothing it
     // allocates reaches the machine's thread, which on EL1 cannot free it). False with `why`
     // where the renderer failed.
     bool (*settle)(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size){};
+    // A word for RAM at `at` (its bytes as RAM holds them), written once every job handed over
+    // before it is done, as a GPU's fence lands when the GPU gets there: the job's number.
+    u64 (*write_later)(void *context, u32 at, u32 stored){};
+    // For a profiler on the host: the render worker's time drawing jobs (nanoseconds), the jobs
+    // drawn, and the time hand-overs waited for room in its queue.
+    void (*times)(void *context, u64 &busy_ns, u64 &jobs, u64 &queue_wait_ns){};
+    // The host GPU's time on the batches done so far (nanoseconds; counted where XBOX360_RENDER_TIMES is 4 or 5).
+    u64 (*gpu_busy)(void *context){};
+    // The serial of the newest resolve whose bytes are in RAM (render_command::serial; retired in
+    // order): pending resolves up to it are pending no more.
+    u64 (*retired_serial)(void *context){};
+    // Whether a job has finished (its batch retired, its resolves in RAM): not waited for.
+    bool (*finished)(void *context, u64 job){};
+    // Whether the render worker has recorded and submitted a job (its own part: the host GPU may
+    // still be on it): not waited for.
+    bool (*recorded)(void *context, u64 job){};
+    // EDRAM as it stands written to `path` (edram_seeds, xenos_dump.h) once every job handed over is
+    // done: a dump's seeds. Waited for; false with `why` where it could not be written.
+    bool (*snapshot)(void *context, const char *path, char *why, size_t why_size){};
+    // The scan-out's picture composed on the GPU, after every job handed over before it (from the
+    // GPU's copy of the surface's memory where it holds one, else from RAM). False where it was not
+    // queued (the machine draws it from RAM itself).
+    bool (*present)(void *context, const present_request &r){};
+    // A picture composed and held (present_request::hold) shown now, or as soon as the GPU has made it. From any thread; it
+    // waits for nothing (neither the render worker nor room in its queue). False where that picture is not there any more.
+    bool (*show)(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame){};
+    // The newest composed picture's pixels (0xAARRGGBB) into `out`, `stride` pixels a row, black past
+    // it; `wait`: the one presented last, waited for. False where none is ready.
+    bool (*take_picture)(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait){};
+    // Resolves kept on the GPU: the renderer's copies that overlap [begin, end) written into RAM
+    // (after every job handed over before) and let go; [*out_begin, *out_end) the span they covered
+    // (empty: none). Waited for.
+    bool (*release_kept)(void *context, u32 begin, u32 end, u32 *out_begin, u32 *out_end, char *why, size_t why_size){};
+    // Single pages of kept copies put into RAM, on the calling thread (any), neither the command processor's lock nor the
+    // render worker waited for: those whose newest resolve (`serials`, by page) the GPU has finished. `done` says which;
+    // each is the copy's no more (no release puts it into RAM again until a resolve writes it).
+    // What keeps the others, in `wait_for`: 0 nothing that passes (a copy ending inside the page); TAKE_UNRECORDED a newest
+    // resolve the render worker has not recorded yet; TAKE_PUT_OFF its conversion put off until something reads it
+    // (kind::encode asks for it); else the submission still in flight, for wait_finished.
+    static constexpr u64 TAKE_UNRECORDED = ~0ull, TAKE_PUT_OFF = ~0ull - 1;
+    void (*take_back)(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for){};
+    // Waits for that submission alone, from any thread: false where it had not finished after `most_us`.
+    bool (*wait_finished)(void *context, u64 submission, u32 most_us){};
+    // The renderer counts occlusion queries' samples (render_command::count, kind::zpd): it writes
+    // each query block's running counts once the draws before it are done. Else the CP writes them.
+    bool counts_samples{};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where
 // it has no effect (no colour written, no depth or stencil). False with `why` where the machine stops.
 // dma_base and dma_size: VGT_DMA_BASE and VGT_DMA_SIZE, for indices from memory.
+// The textures the renderer holds, as the command processor counts them: it alone decides what
+// the renderer drops (drop_textures, applied after the batch that carries it), so a key found here
+// is in the renderer's cache when the draw that names it is drawn. Kept under the GPU's lock.
+struct texture_index {
+    struct entry {
+        u64 bytes{}, used{};
+    };
+    std::unordered_map<u64, entry> held;
+    u64 held_bytes{}, use{};
+    // Keys by address and layout: a texture read again is not hashed again. With the RAM write log
+    // (helpers/ram_write_log.h) a key stands while the log says its pages are unwritten since its
+    // stamp; without it, only within a run of the ring (cleared then, and at each resolve).
+    struct seen_key {
+        u64 key{}, stamp{};
+    };
+    // seen_key by a region's 64-bit place (kept_one_key's `where`), open addressing in one array, cleared past `limit`
+    // keys: a lookup is one miss where the node map's had been two or three (buffer_run holds up to a million, each a
+    // miss to DRAM: the lookup ~8% of the command processor's thread in Red Dead Redemption's town). Its slots made at
+    // the first key; twice the limit, a power of two.
+    class seen_table {
+    public:
+        explicit seen_table(size_t limit) : limit_(limit) {}
+        [[nodiscard]] const seen_key *find(u64 where) const {
+            if (slots_.empty()) return nullptr;
+            where = where ? where : NONZERO;
+            for (size_t i = index(where);; i = (i + 1) & mask_) {
+                const slot &s = slots_[i];
+                if (s.where == where) return &s.value;
+                if (!s.where) return nullptr;
+            }
+        }
+        void put(u64 where, seen_key value) {
+            if (slots_.empty()) {
+                slots_.resize(std::bit_ceil(2 * limit_));
+                mask_ = slots_.size() - 1;
+                shift_ = 64 - static_cast<u32>(std::countr_zero(slots_.size()));
+            }
+            if (size_ >= limit_) clear();
+            where = where ? where : NONZERO;
+            for (size_t i = index(where);; i = (i + 1) & mask_) {
+                slot &s = slots_[i];
+                if (s.where == where || !s.where) {
+                    size_ += !s.where;
+                    s = {where, value};
+                    return;
+                }
+            }
+        }
+        void clear() {
+            if (size_) std::fill(slots_.begin(), slots_.end(), slot{});
+            size_ = 0;
+        }
+        [[nodiscard]] size_t size() const { return size_; }
+
+    private:
+        static constexpr u64 NONZERO = 0x9E3779B97F4A7C15ull; // where 0 is (0 marks an empty slot)
+        struct slot {
+            u64 where{};
+            seen_key value{};
+        };
+        [[nodiscard]] size_t index(u64 where) const { return static_cast<size_t>((where * 0xD6E8FEB86659FD93ull) >> shift_); }
+        std::vector<slot> slots_;
+        size_t size_{}, limit_, mask_{};
+        u32 shift_{};
+    };
+    seen_table run{65536};
+    // The RAM write log's session for this run of the ring: opened by its first texture.
+    bool session_open{};
+    // Textures hashed, kept by the log, and kept by it wrongly (XBOX360_VERIFY_WRITE_LOG).
+    u64 hashed{}, log_kept{}, log_missed{};
+    // kept_region_key's calls, their chunks (a large region's 64 KB pieces) and its time (the counter's ticks), for the profile.
+    u64 key_calls{}, key_chunks{}, key_ticks{};
+    // Dropped since the last command recorded: carried by the next one.
+    std::vector<u64> dropped;
+    // Counted as held by the capture in progress (its bytes in its copy): taken back where that
+    // capture is made again (needs_settle), its copy gone.
+    std::vector<u64> added;
+    // Vertex buffers kept the same way (copy_vertices): a draw copies a buffer's bytes only where the
+    // renderer lacks them. A game draws the same buffers frame after frame (Tomb Raider's storm:
+    // ~750 MB of vertex copies a gigabyte copied, ~30 MB of them distinct); every draw had copied
+    // its own, on the device thread and again on the render worker. Their keys, the bytes they
+    // hold, and those dropped and added as above.
+    // They are many (tens of thousands: a draw's copy is the part of a buffer its indices reach), so
+    // their least recently used order is a list (touched and dropped in constant time), and their
+    // keys by place a map of their own, cleared past a million.
+    struct buffer_entry {
+        u64 bytes{};
+        std::list<u64>::iterator at;
+        u32 least{~0u}, most{}; // an index buffer's least and greatest index (render_command::index_least)
+    };
+    std::unordered_map<u64, buffer_entry> held_buffers;
+    std::list<u64> buffer_order; // least recently used first
+    u64 held_buffer_bytes{};
+    std::vector<u64> buffers_dropped, buffers_added;
+    static constexpr size_t BUFFER_RUN_LIMIT = size_t{1} << 20;
+    seen_table buffer_run{BUFFER_RUN_LIMIT};
+    // Keys seen once and not kept: a buffer is kept from its second sight. Dynamic vertex data
+    // (rain, particles: new bytes every frame) is never drawn twice, and keeping each had made and
+    // dropped a GPU buffer for it (Tomb Raider's storm: 122,000 in 17 s, the cache at its limit).
+    std::unordered_set<u64> buffers_seen_once;
+    // Vertex buffers kept by the RAM write log, and hashed.
+    u64 buffers_kept{}, buffers_hashed{};
+    static constexpr u64 BUFFER_LIMIT = u64{256} << 20;
+    void touch_buffer(buffer_entry &e) { buffer_order.splice(buffer_order.end(), buffer_order, e.at); }
+    // RAM may have changed where the log cannot say: every region's key made again at its next read.
+    void forget_reads() {
+        run.clear();
+        buffer_run.clear();
+    }
+    void take_back() {
+        for (u64 key : added)
+            if (const auto it = held.find(key); it != held.end()) {
+                held_bytes -= it->second.bytes;
+                held.erase(it);
+            }
+        added.clear();
+        for (u64 key : buffers_added)
+            if (const auto it = held_buffers.find(key); it != held_buffers.end()) {
+                held_buffer_bytes -= it->second.bytes;
+                buffer_order.erase(it->second.at);
+                held_buffers.erase(it);
+            }
+        buffers_added.clear();
+    }
+    // The decoded bytes the renderer may hold before the least recently used go.
+    static constexpr u64 LIMIT = u64{1} << 30;
+};
+
+// `pending`: resolves not in RAM yet; where the command reads their bytes it is linked to their
+// pictures or marked needs_settle (and not recorded). `textures`: the renderer's textures, where
+// the command processor keeps count (a draw's copy is then made only of those it lacks).
+// Draws captured so far, by the order XBOX360_EXTENT_LOG and XBOX360_TARGET_DUMP number them (a
+// replay's results.txt gives each draw event its number so).
+[[nodiscard]] long captured_draws();
+// XBOX360_TARGET_DUMP's draws numbered from this captured draw on (as a dump's replay numbers them from its first).
+void dump_draws_from(long draw);
 bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs,
              const std::shared_ptr<const shader> &ps, u32 initiator, u32 dma_base, u32 dma_size, render_command &out,
-             bool &recorded, char *why, size_t why_size);
+             bool &recorded, char *why, size_t why_size, const pending_list *pending = nullptr,
+             texture_index *textures = nullptr);
+// A memory export for the GPU (render_command::kind::memory_export): the vertex shader's state and
+// vertex streams as a draw's, the destination's bytes from `begin` (`bytes` long), the vertices
+// `indices`. needs_settle where a stream or the destination is in a pending resolve.
+bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
+                    u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
+                    const pending_list *pending = nullptr);
 
 } // namespace XBOX360::XENOS

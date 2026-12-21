@@ -10,14 +10,19 @@
 // This first version runs the reference mode: one host thread, exact slices, its runs identical to
 // the interpreter's. An instruction it has no handler for ends its block, and the interpreter runs
 // it (core::run(1)), so every instruction runs from the start.
+#include <cstdlib>
 #include <csetjmp>
 #include <map>
+#include <mutex>
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 #include <vector>
 
 #include "component/cpu/ppc/ppc.h"
+#include "component/cpu/ppc/jit/ppc_jit.h"
 
 #if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 21
 #define PPC_CI_CC [[clang::preserve_none]]
@@ -32,7 +37,9 @@ namespace PPC::ci {
 struct cell;
 struct run_state;
 struct machine;
-typedef void (*handler)(core *cpu, const cell *c, run_state *rs) PPC_CI_CC;
+// A handler: preserve-none, so its arguments are x20 (the CPU), x21 (the cell), x22 (the run state)
+// and x23 (the context's aperture, pinned for the chain: the dispatch needs no load of it).
+typedef void (*handler)(core *cpu, const cell *c, run_state *rs, u8 *ap) PPC_CI_CC;
 
 // 16 bytes: the handler and 8 bytes of operands, a layout per form. Four to a 64-byte line.
 struct alignas(16) cell {
@@ -44,12 +51,12 @@ struct alignas(16) cell {
         struct { u32 n, unused; } entry;                      // a block's first cell: its length
         struct { u32 next, refund; } exit;                    // an exit: where, and the cells not run
         struct { u32 target, next; } jump;                    // a branch's extension cell
-        struct { u8 field, bit_shift, unused[2]; u32 unused2; } bc; // a conditional branch's CR bit
+        struct { u8 field, bit_shift, absolute, unused; u32 unused2; } bc; // a branch's CR bit; AA (a target with no key)
     } p{};
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
 
-enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale };
+enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale, hot, guard, ee, event, mode, yield };
 
 struct run_state {
     i64 budget{};
@@ -59,6 +66,21 @@ struct run_state {
     const machine *m{};
     exit_kind exit{};
     const cell *at{};
+    // Instructions run natively (the JIT's census only).
+    u64 native{};
+    // Free running's count of cycles emulated that the budget does not hold: native code's
+    // instructions (x15, added here at its ways out) and every device access's cost (the time base
+    // keeps to the wall clock; this is the tally's). Negative; engine::enter adds it to core::cycles.
+    i64 count{};
+    // Native code's calls into C by kind (the JIT's census only): a device's access, the time base,
+    // the interpreter's handler, a host call.
+    u64 calls[4]{};
+    // sp and x30 at the chain's entry (jit::entry_stub's), restored where a guard fault resumes
+    // (jit::unwind_stub): native code with a frame leaves cleanly.
+    u64 entry_sp{}, entry_lr{};
+    // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode): for
+    // data addresses (fold), for PCs (fold_pc). The FP/VEC-off states take fold alone (engine::enter).
+    bool fold{}, fold_pc{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
 #if defined(__APPLE__) || defined(_WIN32)
     jmp_buf jump{};
@@ -83,6 +105,9 @@ struct machine {
     // ea's data page in RAM, for a read or a write the guest may make there without anything else
     // happening (a report, a device): its RAM offset.
     bool (*data_page)(void *opaque, core &c, u64 ea, bool write, u32 &physical){};
+    // ea is a device's (it translates, to something other than RAM): its access is demoted to an I/O
+    // cell at once. A guest page fault (no translation, or a protection refusal) is not.
+    bool (*device)(void *opaque, core &c, u64 ea, bool write){};
     // Maps a window page: linear's page to physical's.
     bool (*map)(void *opaque, u32 linear, u32 physical, bool write){};
     // Every aperture slot of the blocks built from a physical page back to the miss record.
@@ -91,6 +116,21 @@ struct machine {
     // translation faults, whose interrupt the interpreter then raises. These never throw.
     bool (*io_read)(void *opaque, core &c, u64 ea, u32 size, u64 &value){};
     bool (*io_write)(void *opaque, core &c, u64 ea, u32 size, u64 value){};
+    // Free running, a device access the machine keeps a register of in host memory (jit::io_spec):
+    // at effective address `ea`, as thread c translates it now; false for any other.
+    bool (*native_io)(void *opaque, core &c, u64 ea, u32 size, bool store, jit::io_spec &s){};
+    // Free running, code the machine wants charged (its idle loop, where a turn parks the thread):
+    // left to the CI's cells, which charge the budget, as free running's native code does not, so
+    // a chunk spinning there ends and its turn parks it. Null: none.
+    bool (*charged)(void *opaque, u64 ea){};
+    // Real mode: whether an address's bits 32-39 (a key the memory controller takes) can be dropped,
+    // the address its low word's memory as the thread translates now (ppc_ci.cpp folds). Asked at a
+    // chain's entry; an mtspr or a TLB write ends a chain. Null: never.
+    bool (*fold_keys)(void *opaque, const core &c){};
+    // The first block built from a physical page since its code last changed (engine::invalidate_page):
+    // the machine may rewrite the page's code first (its patches found by pattern), before any block
+    // of it reads a word. Null: none.
+    void (*code_page_first)(void *opaque, u32 physical_page){};
 };
 
 struct block {
@@ -109,53 +149,319 @@ struct block {
     size_t cell_count{};
     // Each cell's instruction: its index in the block.
     std::vector<u16> cell_instruction;
+    // Instruction i is a device's (its cell an I/O one): native code stops before it.
+    std::vector<bool> io;
+    // The JIT's input: the words above, then those after an instruction left to the interpreter.
+    std::vector<u32> jit_words;
+    std::vector<bool> jit_io;
+    // Its native code (the JIT, X360_PPC_JIT_DESIGN.md), once compiled; tried once.
+    std::unique_ptr<jit::native_block> native;
+    bool native_tried{};
+    // Built in real mode in 64-bit mode: its branches and exits carry the entry PC's key (key
+    // folding, ppc_ci.cpp folds). Left to the CI: the JIT does not carry keys yet.
+    bool keyed{};
+    // Its identity for an async compile's adoption (a block built later at the same key differs).
+    u64 serial{};
+    // The CI's links to this block (rule 7): link cells in other blocks of its page holding its P,
+    // repointed to its native P when it gets native code.
+    std::vector<cell *> links_in;
     void *P() { return &rec.p[0]; }
 };
 
 struct counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, budget_exits{}, interp_exits{},
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
-        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{};
+        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
+        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
+        native_stale{}, native_published{}, guard_exits{}, event_exits{}, yield_exits{}, fp_off_entries{}, native_run{};
+    // Native code's calls into C by kind (census): device, time base, interpreter, host call.
+    u64 native_calls[4]{};
+    // The same by thread (PIR), with each thread's exits to the interpreter and context switches.
+    u64 calls_by_thread[8][4]{}, exits_by_thread[8]{}, switches_by_thread[8]{};
+    u64 context_entries[4]{};
+    // Chains entered with FPSCR[RN] other than nearest (the host's FPCR set to it).
+    u64 rn_entries{};
+    // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
+    // MSR[VEC] clear, VSCR[NJ] clear.
+    u64 guard_why[5]{};
+    // Rule 4's test: native faults sent the slow way on purpose.
+    u64 forced_slow{};
+    // Free running's events taken at a loop's back edge (the rest at a block's entry).
+    u64 back_edge_events{};
+    // Device cells specialized (jit::io_spec), and the times a translation change forgot them all.
+    u64 io_specs_made{}, io_specs_forgotten{};
+    // Side tails found by the trace builder (jit::side_tail).
+    u64 side_tails{};
+    // The blocks those forgettings invalidated, and the pages invalidated because a trace ran
+    // through a page that changed (invalidate_page's cover).
+    u64 io_specs_blocks{}, cover_pages{};
+    // Free running's kicks: those that moved native code to the exit context, those that armed a
+    // chain's pages (the vCPU stopped outside native code), and the time disarming took after (the
+    // counter's ticks).
+    u64 exit_context_kicks{}, armed_kicks{}, disarm_ticks{};
+    // Where native code stopped short, by the instruction's mnemonic (what to emit next).
+    std::unordered_map<std::string, u64> native_ends;
+    // Keyed blocks built (key folding), and chains entered at a folded PC.
+    u64 keyed_blocks{}, folded_entries{};
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
     std::unordered_map<u64, u64> slow_pages;
 };
 
+// A cached interpreter engine's state on each host thread: the translation context it last selected
+// (its aperture and window), valid while the engine's epoch holds (invalidate_all moves it), and its
+// run in progress.
+struct engine;
+struct engine_thread_state {
+    // The engine all of this is for (its serial). A host thread outlives its machine (the GUI's
+    // emulation thread runs the next game's): another engine's state is dropped whole when this
+    // thread first runs a new one, else the old machine's freed aperture was taken (an unowned
+    // fault at the second game's first chain, 2026-12-10).
+    u64 for_engine{};
+    u64 key{~0ull}, epoch{};
+    u8 *aperture{}, *window{};
+    run_state *active{};
+    // The engine running on this thread (a CI link's first fill reaches it here).
+    engine *self{};
+    // A kick (engine::kick_budget) took the chain's remaining budget: given back when the chain
+    // returns, and the run ends there.
+    i64 forfeit{};
+    bool kicked{};
+    // Inside a chain (engine::enter's call): only then does a kick take the budget; outside one
+    // it only marks the run to end at its next turn.
+    bool in_chain{};
+    // Free running's layout (the engine's free_layouts() for this run): native code keeps no budget,
+    // and a kick arms the chain's context's pages (time to exit); armed: such a kick came, its
+    // pages to be made writable again once the chain is out.
+    bool free{}, armed{};
+    // A kick moved the chain's native code to the exit context.
+    bool exited{};
+};
+
+// The JIT's layout from a real core and run state, as engine::run takes it: every field's offset,
+// the exits and helpers; ready where each field is within reach and the host gave a code pool. A
+// test harness takes the same (emusyne-tests' ppc-jit-diff).
+jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool profile);
+// Whether native FP code may run for this core (MSR[FP] set, FPSCR[NI] clear) and native VMX code
+// (MSR[VEC] set, VSCR[NJ] set): engine::enter's choice of context, a test harness's too.
+bool fp_off(const core &c);
+bool vec_off(const core &c);
+
 struct engine {
     machine m{};
     bool verify{};
+    // XBOX360_KEY_STATS=1 (debug): keyed blocks count entries under another key than their first
+    // (key_entries, in key_blocks blocks): one block serves every key now; many such entries would
+    // say a block per key could be wanted (were the key baked into code).
+    bool key_stats{};
     counters stats{};
+    // Host nanoseconds spent compiling, on any thread: blocks built and native code made (the
+    // direct tier and MIR). A JIT is judged by a span's time less its compiles (the bench lines
+    // beside XBOX360_STATE_HASH's hashes).
+    std::atomic<u64> compile_ns{0};
+    // The physical pages a block has been built from since their last invalidation (a bit each, 4 GB of
+    // physical addresses): machine::code_page_first is asked at a page's first.
+    std::unique_ptr<std::atomic<u64>[]> built_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
 
     // Runs c for up to budget instructions, as core::run(budget) would; returns those run.
     u64 run(core &c, u64 budget);
+    // The calling thread's chain leaves soon, as a kick makes it (its budget taken; free running,
+    // every event page of the thread armed, so its next block entry or back edge leaves): for the
+    // thread's turn to look at its state. From a host call in that chain (the machine's park, whose
+    // sleep may have taken a ring meant for an interrupt).
+    void leave_soon();
     // The blocks built from a physical page are gone (icbi, or RAM rewritten).
     void invalidate_page(u32 physical_page);
     void invalidate_all();
     void print_stats() const;
+    // XBOX360_EXIT_CENSUS: where native code and the CI's chains leave for the interpreter.
+    bool exit_census{};
+    static void note_exit(u64 pc, u32 word);
+    void print_exit_census() const;
+    // Each native block's code, its bytes and guest address, a line each.
+    void dump_native_map(const char *path);
     // What an empty aperture slot holds: the miss record's P.
     static void *miss_p();
+    // A P's entry for handler fn (ppc_ci.cpp).
+    void *entry_of(void *fn);
     // A fault in the data window, from the host memory layer: linear and the direction (outside:
     // an address above 4 GB). Maps a RAM page and returns true, so the access retries; leaves the
     // chain at the instruction (it then runs in the interpreter) where the access is anything else;
     // false where the host pc is not a CI access site.
-    bool window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
+    bool demote(core &c, u32 at_physical, u32 word, u32 linear, bool write, bool outside);
+    // `simd`: the fault context's SIMD registers (32 low halves, then 32 high halves), or null.
+    bool window_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc);
+
+    // Threaded mode (the machine's threads on host threads of their own): building, publishing and
+    // invalidating blocks, and the window-fault lookup, take `lock`; running published blocks does
+    // not. Blocks dropped meanwhile are kept until collect(), which the machine calls where no thread
+    // is inside a block (its quantum barrier).
+    bool shared{};
+    void collect();
+    // Free running, with no barrier: the blocks dropped so far, and the first n of them freed once
+    // every thread has left the blocks it was in when they were counted.
+    size_t dropped();
+    void collect_first(size_t n);
+
+    // The JIT (XBOX360_JIT=1 for now). Async (the default): a block's entries are counted, and at
+    // HOT it is queued; whoever has nothing better to do compiles (work_one), and the CPU threads
+    // adopt the results at their loops. jit_sync: compiled as each block is built. jit_sync_hot
+    // (XBOX360_JIT_SYNC=hot): the default's tiering and traces, each compile done at once on the
+    // thread that queued it and adopted there, no workers: the code the default runs, made at a fixed
+    // point (speed benches take compile time out of the run).
+    bool jit{}, jit_sync{}, jit_sync_hot{};
+    // XBOX360_JIT_CENSUS: native code counts what it runs (jit::layout::census).
+    bool census{};
+    // XBOX360_GUEST_PROFILE: core::profile_pc kept as blocks are entered (jit::layout::profile).
+    bool profile{};
+    // Traces (jit::trace): a hot block compiled along the branches it follows; off with
+    // XBOX360_JIT_NO_TRACES (to bisect).
+    bool traces{true};
+    static constexpr u32 HOT = 8;
+    // One queued compile, on the calling thread: false where the queue is empty.
+    bool work_one();
+    bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0; }
+    // A CI link's first fill (a static branch's target in its own page): the target's P into the
+    // link cell, the cell noted on the target block. From a cell, on the chain's thread.
+    static void link_fill(cell *link, void *const *p);
+    // jit_guards::kick_budget: on the kicked thread, its vCPU stopped. Returns the run state whose
+    // guard pages the host arms (free running's layout), else 0.
+    static u64 kick_budget(u64 live, bool native, u64 x22);
+    // Free running, code the machine wants left to the CI's charging cells (machine::charged).
+    bool charged(u64 ea) const { return free_running && m.charged && m.charged(m.opaque, ea); }
+    // A stall watch's question (jit_guards::describe): the native block at pc, the thread's state.
+    static void describe(u64 pc);
+    // A translation changed: where it can reach a specialized device cell's address (a TLB entry's
+    // range within its segment covering one's offset, that one's segment, or a wider change), their
+    // pages are dropped at the loop's next look. Called under the machine's lock: the addresses are
+    // read from spec_eas, without the engine's.
+    void io_specs_stale(const mapping_change &change) {
+        const u32 n = spec_ea_count.load(std::memory_order_acquire);
+        bool hit = n > spec_eas.size() || (change.kind != mapping_change::tlb_entry && change.kind != mapping_change::segment);
+        for (u32 i = 0; !hit && i < n; ++i) {
+            const u64 ea = spec_eas[i].load(std::memory_order_relaxed);
+            if (change.kind == mapping_change::segment) hit = ((ea >> 28) & 0xfffffffffull) == change.begin;
+            else hit = (ea & 0x0fffffffull) >= change.begin && (ea & 0x0fffffffull) < change.end;
+        }
+        if (hit) specs_stale.store(true, std::memory_order_release);
+    }
+    // A change the machine found reaches a specialized cell's page (its own, finer test).
+    void io_specs_hit() { specs_stale.store(true, std::memory_order_release); }
+    // The specialized cells' effective addresses' pages (up to 64; past that, every change counts).
+    std::array<std::atomic<u64>, 64> spec_eas{};
+    std::atomic<u32> spec_ea_count{};
+    // The calling thread's state (the guard handler's and the kick's, outside the engine).
+    static engine_thread_state &thread_state() { return tls; }
+    // A back edge's guard (free running's layout) took an event: the registers its loop held back
+    // to the core from the faulting context, the guest at the loop's start.
+    void back_edge_event(const u64 *gprs, const u64 *simd, u64 pc);
+    // Native code built now takes free running's entry layout (the engine shared between threads;
+    // XBOX360_JIT_EXACT_LAYOUT=1: never).
+    bool free_layouts() const {
+        static const bool exact = std::getenv("XBOX360_JIT_EXACT_LAYOUT") != nullptr;
+        return free_running && !exact;
+    }
+    // Set by the machine while its threads free run (real time: counts need not be exact); not by
+    // the fixed clock's threaded mode, which shares the engine too.
+    bool free_running{};
+    u64 ci_links{};
+    // Asked of the machine when a job is queued: wake a thread that could take it.
+    void (*wake_worker)(void *opaque){};
+    void *wake_opaque{};
 
   private:
+    std::recursive_mutex lock;
+    static inline thread_local engine_thread_state tls{};
+    std::atomic<u64> epoch{1};
+    // This engine's number among every engine made (never 0): a host thread's state for another
+    // engine (engine_thread_state::for_engine, the guard pages' VM) is dropped when it first runs this one.
+    const u64 engine_serial{engine_made()};
+    static u64 engine_made() {
+        static std::atomic<u64> made{0};
+        return made.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
     std::unordered_map<u64, std::unique_ptr<block>> blocks;
     std::unordered_map<u32, std::vector<block *>> by_page;
     std::vector<std::unique_ptr<block>> graveyard;
     std::map<uintptr_t, block *> by_cells;
-    run_state *active{};
     // Instructions (by physical address) whose window access keeps taking the slow path, a device
     // or an address the window cannot hold: built as interpreter exits, not faults. Their slow
     // accesses so far, and the page whose blocks are to be rebuilt.
     std::unordered_set<u32> io_instructions;
+    // Device cells to specialize (jit::io_spec, free running), by the instruction's physical address:
+    // the effective address, size and direction it was demoted at (kept), the spec resolved each
+    // time a trace is built, on the building thread (machine::native_io). The pages blocks with specs
+    // were built from: invalidated at any translation change (io_specs_stale, from the machine), at
+    // the loop's next look, so their rebuilds resolve them again.
+    struct io_site {
+        u64 ea;
+        u32 size;
+        bool store;
+    };
+    std::unordered_map<u32, io_site> io_sites;
+    std::unordered_set<u32> spec_pages;
+    std::atomic<bool> specs_stale{};
+    void note_io_spec(core &c, u32 at_physical, u32 op, bool sf);
+    void forget_io_specs();
     std::unordered_map<u32, u32> slow_counts;
     u32 rebuild_page{~0u};
-    u64 current_key{~0ull};
-    u8 *aperture{};
-    u8 *window{};
     block *build(core &c, u64 ea, u32 physical, bool sf);
+    // The native code for b, compiled if not yet tried (under the lock); its P or b's.
+    void *best_p(block *b);
+    jit::layout jit_layout{};
+    std::map<uintptr_t, jit::native_block *> by_code;
+    u64 next_serial{1};
+    struct compile_job {
+        u64 serial{}, store_key{}, ea{};
+        u32 physical{};
+        bool sf{};
+        // Free running's entry layout (the engine shared when it was queued).
+        bool free_layout{};
+        std::vector<u32> words;
+        std::vector<bool> io;
+        // A trace instead, and the other pages it reads with their generations then.
+        bool traced{};
+        jit::trace t;
+        std::vector<std::pair<u32, u64>> pages;
+    };
+    struct compile_done {
+        u64 serial{}, store_key{};
+        std::unique_ptr<jit::native_block> nb;
+        u32 ended_at{};
+        std::vector<std::pair<u32, u64>> pages;
+    };
+    // The path a hot block's trace takes (jit::trace), read from RAM through c's translation.
+    jit::trace build_trace(core &c, const block &b);
+    // Each page's invalidations so far (a trace compiled from a page since changed is dropped),
+    // and the blocks whose traces run through a page other than their own (by store key).
+    std::unordered_map<u32, u64> page_generation;
+    std::unordered_map<u32, std::vector<u64>> trace_cover;
+    std::mutex jobs_lock;
+    std::vector<compile_job> jobs;
+    std::vector<compile_done> done;
+    std::atomic<u32> queued{0};
+    std::atomic<bool> any_done{false};
+    void enqueue(core &c, block *b, u64 store_key);
+    void adopt();
+    void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
+    // Hard links (rule 6): a native block's slots linked to their targets' native code where it
+    // exists, else waiting for it (by the target's store key); and the slots waiting for b, linked.
+    // By the target's page (a page's go with it at once), then its store key.
+    std::unordered_map<u32, std::unordered_map<u64, std::vector<std::pair<jit::native_block *, u32>>>> pending_links;
+    void link_native(block *b);
+  public:
+    u64 links_made{};
+    // The guest instruction native code at `native_pc` runs (a site's: a memory access's), or false
+    // where it is no native block's (the interpreter's own code, say) or the engine's lock is held
+    // elsewhere (tried, not waited for: a hardware watchpoint's handler asks, wherever it stopped).
+    bool guest_pc_at(u64 native_pc, u64 &guest_pc);
+  private:
+    bool native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc);
+    // A chain entered with x22 the run-state context the core's state wants (section 3).
+    void enter(core &c, run_state &home, handler h, const cell *cells);
+    // A block run once as the CI's (a guard stopped its native code).
+    void run_ci_once(core &c, run_state &rs, block *b);
     u64 step(core &c, run_state &rs);
+    void finish_slice(core &c, run_state &rs);
 };
 
 } // namespace PPC::ci

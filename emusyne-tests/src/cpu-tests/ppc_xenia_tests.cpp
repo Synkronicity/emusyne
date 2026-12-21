@@ -1,6 +1,6 @@
 // Xenia's PowerPC instruction tests, run on emusyne's PPC core.
 //
-// usage: ppc-xenia-tests [DIR] [--only TEXT] [--verbose]
+// usage: ppc-xenia-tests [DIR] [--only TEXT] [--verbose] [--jit]
 //
 // DIR (default ~/dev/ppc_xenia) holds the .ppctest files tools/ppc_xenia_tests.py makes from
 // xenia's src/xenia/cpu/ppc/testing. Each test runs as Xenia's runner runs it: fresh zeroed
@@ -14,6 +14,18 @@
 // decode counts as unimplemented. Only a
 // wrong result, or any other stop, is a failure. Exit status: 0 when nothing failed, 1 when
 // something did, 77 when there are no vectors.
+//
+// --jit (AArch64): each test also runs with the direct tier's native code wherever it compiles (the
+// interpreter for the instructions it stops before), and its result is compared with Xenia's
+// expectations and with the interpreter's own run, every register and every byte of memory either
+// touched. A difference is a failure. The JIT's code runs in this process as engine::enter runs it at
+// EL1: guest memory a 4 GB window, dispatch an aperture whose slots for the test's code and the
+// return address end the native run (jit::ret_stub, entered through jit::entry_stub), a run state with its guard pages writable (none
+// armed), the engine's own layout (ci::make_layout) and its choice of FP and VMX contexts.
+// mir-code-alloc.h defines MAP_FAILED as NULL: taken first, and its definition dropped for mman's.
+#include <cstddef>
+#include "vendor/mir/mir-code-alloc.h"
+#undef MAP_FAILED
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -31,6 +43,17 @@
 #include <vector>
 
 #include "component/cpu/ppc/ppc.h"
+#if defined(__aarch64__)
+#include <new>
+#include <pthread.h>
+#include <csetjmp>
+#include <csignal>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "component/cpu/ppc/ci/ppc_ci.h"
+#include "component/cpu/ppc/jit/ppc_jit.h"
+#include "helpers/mir_code_allocator.h"
+#endif
 
 namespace {
 
@@ -198,17 +221,11 @@ std::string disassembly(const test_case &t) {
     return text;
 }
 
-result run_test(const test_case &t) {
-    if (!t.skip.empty()) return {outcome::skipped, t.skip};
-    test_memory memory;
-    for (size_t i = 0; i < t.code->size(); ++i) memory.at(START_ADDRESS + static_cast<u32>(i)) = (*t.code)[i];
-    for (const auto &[address, bytes] : t.mem_in)
-        for (size_t i = 0; i < bytes.size(); ++i) memory.at(address + static_cast<u32>(i)) = bytes[i];
-    PPC::core cpu;
+// The test's inputs into a fresh core, as Xenia's runner starts a test (its memory set by the caller).
+std::string prepare(PPC::core &cpu, const test_case &t) {
     cpu.reset();
     cpu.regs.msr &= ~PPC::MSR_SF;
     cpu.regs.msr |= PPC::MSR_FP | PPC::MSR_VEC;
-    cpu.mem = {&memory, test_memory::read, test_memory::write, test_memory::fetch};
     // Xenia's thread: a stack below the code, the processor control region below that.
     cpu.regs.gpr[1] = START_ADDRESS - 0x100;
     cpu.regs.gpr[13] = START_ADDRESS - 0x10000 - 0x1000;
@@ -216,29 +233,27 @@ result run_test(const test_case &t) {
         u64 v{};
         u32 n{};
         if (is_fpr(reg, n)) {
-            if (!parse_fpr(value, v)) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
+            if (!parse_fpr(value, v)) return "cannot read REGISTER_IN " + reg + " " + value;
             cpu.regs.fpr[n] = v;
             continue;
         }
         if (is_vr(reg, n)) {
-            if (!parse_vr(value, cpu.regs.vr[n])) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
+            if (!parse_vr(value, cpu.regs.vr[n])) return "cannot read REGISTER_IN " + reg + " " + value;
             continue;
         }
-        if (!parse_value(value, v)) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
+        if (!parse_value(value, v)) return "cannot read REGISTER_IN " + reg + " " + value;
         if (is_gpr(reg, n)) cpu.regs.gpr[n] = v;
         else if (reg == "cr") cpu.regs.set_cr_value(static_cast<u32>(v));
-        else return {outcome::fail, "REGISTER_IN names " + reg + ", which the runner does not set"};
+        else return "REGISTER_IN names " + reg + ", which the runner does not set";
     }
     cpu.regs.lr = RETURN_ADDRESS;
     cpu.regs.pc = START_ADDRESS + t.entry;
-    u64 steps = 0;
-    while (static_cast<u32>(cpu.regs.pc) != RETURN_ADDRESS && !cpu.stopped && steps < STEP_LIMIT) steps += cpu.run(1);
-    if (cpu.stopped) {
-        const bool unknown = !std::strncmp(cpu.stop_reason, "unknown instruction", 19);
-        return {unknown ? outcome::unimplemented : outcome::fail, cpu.stop_reason};
-    }
-    if (steps >= STEP_LIMIT) return {outcome::fail, "did not return within a million instructions"};
+    return {};
+}
 
+// Its REGISTER_OUT and MEMORY_OUT against a finished core and its memory (byte_at): what is wrong,
+// or nothing.
+template<typename ByteAt> result check(const test_case &t, const PPC::core &cpu, ByteAt byte_at) {
     std::string wrong;
     for (const auto &[reg, value] : t.out) {
         u64 want{}, got{};
@@ -273,7 +288,7 @@ result run_test(const test_case &t) {
     }
     for (const auto &[address, bytes] : t.mem_out)
         for (size_t i = 0; i < bytes.size(); ++i) {
-            const u8 got = memory.at(address + static_cast<u32>(i));
+            const u8 got = byte_at(address + static_cast<u32>(i));
             if (got != bytes[i]) {
                 char line[96];
                 std::snprintf(line, sizeof line, "    mem %08x want %02x got %02x\n", address + static_cast<u32>(i), bytes[i], got);
@@ -284,17 +299,342 @@ result run_test(const test_case &t) {
     return {outcome::pass, {}};
 }
 
+// The interpreter's run of a test (the reference), its core and memory left for a comparison.
+result run_interpreted(const test_case &t, PPC::core &cpu, test_memory &memory) {
+    for (size_t i = 0; i < t.code->size(); ++i) memory.at(START_ADDRESS + static_cast<u32>(i)) = (*t.code)[i];
+    for (const auto &[address, bytes] : t.mem_in)
+        for (size_t i = 0; i < bytes.size(); ++i) memory.at(address + static_cast<u32>(i)) = bytes[i];
+    if (std::string error = prepare(cpu, t); !error.empty()) return {outcome::fail, error};
+    cpu.mem = {&memory, test_memory::read, test_memory::write, test_memory::fetch};
+    u64 steps = 0;
+    while (static_cast<u32>(cpu.regs.pc) != RETURN_ADDRESS && !cpu.stopped && steps < STEP_LIMIT) steps += cpu.run(1);
+    if (cpu.stopped) {
+        const bool unknown = !std::strncmp(cpu.stop_reason, "unknown instruction", 19);
+        return {unknown ? outcome::unimplemented : outcome::fail, cpu.stop_reason};
+    }
+    if (steps >= STEP_LIMIT) return {outcome::fail, "did not return within a million instructions"};
+    return check(t, cpu, [&](u32 a) { return memory.at(a); });
+}
+
+result run_test(const test_case &t) {
+    if (!t.skip.empty()) return {outcome::skipped, t.skip};
+    test_memory memory;
+    PPC::core cpu;
+    return run_interpreted(t, cpu, memory);
+}
+
+#if defined(__aarch64__)
+namespace jit_mode {
+
+// The JIT's code memory: MAP_JIT where macOS asks for it, writable around compiles (write_mode).
+void write_mode(bool on) {
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(on ? 0 : 1);
+#else
+    (void)on;
+#endif
+}
+void *code_map(size_t len, void *) {
+#if defined(__APPLE__)
+    void *p = mmap(nullptr, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#else
+    void *p = mmap(nullptr, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
+    return p == reinterpret_cast<void *>(-1) ? nullptr : p;
+}
+int code_unmap(void *p, size_t len, void *) { return munmap(p, len); }
+int code_protect(void *p, size_t len, MIR_mem_protect_t prot, void *) {
+    write_mode(prot == PROT_WRITE_EXEC);
+    if (prot != PROT_WRITE_EXEC) __builtin___clear_cache(static_cast<char *>(p), static_cast<char *>(p) + len);
+    return 0;
+}
+MIR_code_alloc allocator{code_map, code_unmap, code_protect, nullptr, nullptr};
+
+constexpr u64 WINDOW_BYTES = 4ull << 30, APERTURE_BYTES = 8ull << 30;
+
+void *map_zeroed(u64 bytes) {
+    void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    return p == reinterpret_cast<void *>(-1) ? nullptr : p;
+}
+
+// What every native run shares: the aperture, the run state (its four guard pages after it), the
+// layout, and the record the test's dispatch slots hold (its code a ret: the native run ends).
+struct env {
+    u8 *aperture{};
+    PPC::ci::run_state *rs{};
+    PPC::jit::layout L{};
+    struct alignas(16) record {
+        const void *cells{};
+        const void *entry{};
+        u64 p[2]{};
+    } stop{};
+    bool ready{};
+};
+env &shared() {
+    static env e = [] {
+        env v;
+        jsm::mir_code::select_allocator(&allocator);
+        v.aperture = static_cast<u8 *>(map_zeroed(APERTURE_BYTES));
+        void *page = std::aligned_alloc(4096, 5 * 4096);
+        std::memset(page, 0, 5 * 4096);
+        v.rs = new (page) PPC::ci::run_state{};
+        PPC::core probe;
+        write_mode(true);
+        v.L = PPC::ci::make_layout(probe, *v.rs, true, false, false);
+        v.stop.entry = PPC::jit::ret_stub();
+        write_mode(false);
+        v.ready = v.aperture && v.L.ready && v.stop.entry;
+        return v;
+    }();
+    return e;
+}
+
+// Guest memory in the window (bytes in the guest's order, as native code reads them).
+struct window_memory {
+    u8 *base;
+    static u64 read(void *ctx, u64 ea, u32 size) {
+        const u8 *b = static_cast<window_memory *>(ctx)->base;
+        u64 v = 0;
+        for (u32 i = 0; i < size; ++i) v = (v << 8) | b[static_cast<u32>(ea + i)];
+        return v;
+    }
+    static void write(void *ctx, u64 ea, u32 size, u64 value) {
+        u8 *b = static_cast<window_memory *>(ctx)->base;
+        for (u32 i = 0; i < size; ++i) b[static_cast<u32>(ea + i)] = static_cast<u8>(value >> (8 * (size - 1 - i)));
+    }
+    static u32 fetch(void *ctx, u64 ea) { return static_cast<u32>(read(ctx, ea, 4)); }
+};
+
+struct tally {
+    u64 compared{}, differ{}, native_instructions{}, interpreted{}, blocks{}, tests_native{};
+    std::map<std::string, u64> stopped_before;
+};
+
+// FPSCR[RN] as the host's FPCR rounding (engine::enter's: RN nearest, zero, +inf, -inf).
+constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
+
+// A fault inside native code (a wild access, a dispatch to an address the test has no slot for) is
+// that test's failure, not the run's end: back to the call, the host pc noted.
+sigjmp_buf native_jump;
+volatile sig_atomic_t in_native = 0;
+volatile u64 fault_pc = 0;
+void on_native_fault(int sig, siginfo_t *, void *uc) {
+    if (!in_native) {
+        std::signal(sig, SIG_DFL);
+        std::raise(sig);
+        return;
+    }
+#if defined(__APPLE__)
+    fault_pc = static_cast<ucontext_t *>(uc)->uc_mcontext->__ss.__pc;
+#else
+    fault_pc = static_cast<ucontext_t *>(uc)->uc_mcontext.pc;
+#endif
+    in_native = 0;
+    siglongjmp(native_jump, 1);
+}
+void catch_native_faults() {
+    static const bool done = [] {
+        struct sigaction sa{};
+        sa.sa_sigaction = &on_native_fault;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, nullptr);
+        sigaction(SIGBUS, &sa, nullptr);
+        sigaction(SIGILL, &sa, nullptr);
+        return true;
+    }();
+    (void)done;
+}
+
+// A test run natively where the JIT compiles it. Its core and window are left for the comparison.
+result run_native(const test_case &t, PPC::core &cpu, u8 *window, tally &n) {
+    env &e = shared();
+    window_memory memory{window};
+    for (size_t i = 0; i < t.code->size(); ++i) window[START_ADDRESS + i] = (*t.code)[i];
+    for (const auto &[address, bytes] : t.mem_in)
+        for (size_t i = 0; i < bytes.size(); ++i) window[static_cast<u32>(address + i)] = bytes[i];
+    const auto slot = [&](u32 pc) { *reinterpret_cast<u64 *>(e.aperture + (static_cast<u64>(pc) << 1)) = reinterpret_cast<u64>(&e.stop.p); };
+    for (u32 at = 0; at <= t.code->size(); at += 4) slot(START_ADDRESS + at);
+    slot(RETURN_ADDRESS);
+    if (std::string error = prepare(cpu, t); !error.empty()) return {outcome::fail, error};
+    cpu.mem = {&memory, window_memory::read, window_memory::write, window_memory::fetch};
+    e.rs->window = window;
+    e.rs->aperture = e.aperture;
+    std::vector<std::unique_ptr<PPC::jit::native_block>> blocks;
+    const u32 code_end = START_ADDRESS + static_cast<u32>(t.code->size());
+    u64 steps = 0, native = 0;
+    while (static_cast<u32>(cpu.regs.pc) != RETURN_ADDRESS && !cpu.stopped && steps < STEP_LIMIT) {
+        const u32 pc = static_cast<u32>(cpu.regs.pc);
+        std::unique_ptr<PPC::jit::native_block> nb;
+        if (pc >= START_ADDRESS && pc < code_end) {
+            std::vector<u32> words;
+            for (u32 at = pc; at + 4 <= code_end && words.size() < 64; at += 4)
+                words.push_back(u32{window[at]} << 24 | u32{window[at + 1]} << 16 | u32{window[at + 2]} << 8 | window[at + 3]);
+            const std::vector<bool> io(words.size(), false);
+            u32 ended = 0;
+            write_mode(true);
+            nb = PPC::jit::compile(e.L, words, io, pc, pc - START_ADDRESS + 0x100000u, false, &ended, false);
+            write_mode(false);
+            if (ended) {
+                const PPC::op_entry *op = PPC::decode(ended);
+                ++n.stopped_before[op ? op->name : "(unknown)"];
+            }
+        }
+        // The engine's contexts: FP or VMX code only where its context allows it.
+        if (nb && (((nb->page & PPC::jit::G_FP) && PPC::ci::fp_off(cpu)) || ((nb->page & PPC::jit::G_VEC) && PPC::ci::vec_off(cpu)))) nb.reset();
+        if (nb) {
+            // The step limit as its budget: a loop that never ends leaves when it is spent.
+            constexpr i64 BUDGET = static_cast<i64>(STEP_LIMIT);
+            e.rs->budget = BUDGET;
+            e.rs->exit = PPC::ci::exit_kind::none;
+            u64 fpcr;
+            asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+            if (const u32 rn = cpu.regs.fpscr & 3) asm volatile("msr fpcr, %0" ::"r"((fpcr & ~(3ull << 22)) | RMODE_OF_RN[rn] << 22));
+            catch_native_faults();
+            if (sigsetjmp(native_jump, 1)) {
+                asm volatile("msr fpcr, %0" ::"r"(fpcr));
+                char text[160];
+                std::snprintf(text, sizeof text, "native code faulted at host pc %#llx (block at %08x, +%#llx)",
+                              static_cast<unsigned long long>(fault_pc), pc,
+                              static_cast<unsigned long long>(fault_pc - reinterpret_cast<u64>(nb->code)));
+                return {outcome::fail, text};
+            }
+            in_native = 1;
+            // Through the entry stub, as engine::enter: the exit stub takes sp and x30 back from it.
+            typedef void (*entry_fn)(PPC::core *, const PPC::ci::cell *, PPC::ci::run_state *, u8 *, PPC::ci::handler) PPC_CI_CC;
+            reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(&cpu, nullptr, e.rs, e.aperture, reinterpret_cast<PPC::ci::handler>(nb->code));
+            in_native = 0;
+            asm volatile("msr fpcr, %0" ::"r"(fpcr));
+            const u64 ran = static_cast<u64>(BUDGET - e.rs->budget);
+            native += ran, steps += ran, ++n.blocks;
+            blocks.push_back(std::move(nb));
+            if (ran) continue;
+        }
+        steps += cpu.run(1);
+        ++n.interpreted;
+    }
+    n.native_instructions += native;
+    if (native) ++n.tests_native;
+    if (cpu.stopped) {
+        const bool unknown = !std::strncmp(cpu.stop_reason, "unknown instruction", 19);
+        return {unknown ? outcome::unimplemented : outcome::fail, cpu.stop_reason};
+    }
+    if (steps >= STEP_LIMIT) return {outcome::fail, "did not return within a million instructions"};
+    return check(t, cpu, [&](u32 a) { return window[a]; });
+}
+
+// Every register the two runs could differ in, and every byte of memory either touched (the
+// interpreter's pages, and the window's resident pages, which must be zero where it has none).
+std::string compare(const PPC::core &ref, const test_memory &ref_memory, const PPC::core &got, u8 *window) {
+    std::string out;
+    char line[200];
+    const auto word = [&](const char *name, u64 a, u64 b) {
+        if (a == b) return;
+        std::snprintf(line, sizeof line, "    %-6s interpreter %016llx native %016llx\n", name, static_cast<unsigned long long>(a),
+                      static_cast<unsigned long long>(b));
+        out += line;
+    };
+    char name[16];
+    for (u32 r = 0; r < 32; ++r) std::snprintf(name, sizeof name, "r%u", r), word(name, ref.regs.gpr[r], got.regs.gpr[r]);
+    for (u32 r = 0; r < 32; ++r) std::snprintf(name, sizeof name, "f%u", r), word(name, ref.regs.fpr[r], got.regs.fpr[r]);
+    word("cr", ref.regs.cr_value(), got.regs.cr_value());
+    word("xer", ref.regs.xer, got.regs.xer);
+    word("lr", ref.regs.lr, got.regs.lr);
+    word("ctr", ref.regs.ctr, got.regs.ctr);
+    word("msr", ref.regs.msr, got.regs.msr);
+    word("fpscr", ref.regs.fpscr, got.regs.fpscr);
+    word("vscr", ref.regs.vscr, got.regs.vscr);
+    for (u32 v = 0; v < 128; ++v)
+        if (std::memcmp(ref.regs.vr[v].w, got.regs.vr[v].w, sizeof ref.regs.vr[v].w)) {
+            const PPC::vr128 &a = ref.regs.vr[v], &b = got.regs.vr[v];
+            std::snprintf(line, sizeof line, "    v%-5u interpreter [%08X %08X %08X %08X] native [%08X %08X %08X %08X]\n", v, a.w[0], a.w[1],
+                          a.w[2], a.w[3], b.w[0], b.w[1], b.w[2], b.w[3]);
+            out += line;
+        }
+    u32 bytes_wrong = 0;
+    for (const auto &[page, data] : ref_memory.pages)
+        for (u32 i = 0; i < 4096; ++i) {
+            const u32 a = page << 12 | i;
+            if ((*data)[i] != window[a] && bytes_wrong++ < 16) {
+                std::snprintf(line, sizeof line, "    mem %08x interpreter %02x native %02x\n", a, (*data)[i], window[a]);
+                out += line;
+            }
+        }
+    // The window's other resident pages: written only by native code, so zero if it matches.
+    const u64 host_page = static_cast<u64>(getpagesize());
+#if defined(__APPLE__)
+    std::vector<char> resident(WINDOW_BYTES / host_page);
+    const int got_resident = mincore(reinterpret_cast<char *>(window), WINDOW_BYTES, resident.data());
+#else
+    std::vector<unsigned char> resident(WINDOW_BYTES / host_page);
+    const int got_resident = mincore(window, WINDOW_BYTES, resident.data());
+#endif
+    if (got_resident == 0)
+        for (u64 hp = 0; hp < WINDOW_BYTES / host_page; ++hp) {
+            if (!(resident[hp] & 1)) continue;
+            for (u64 a = hp * host_page; a < (hp + 1) * host_page; a += 4096) {
+                if (ref_memory.pages.count(static_cast<u32>(a >> 12))) continue;
+                for (u32 i = 0; i < 4096; ++i)
+                    if (window[a + i] && bytes_wrong++ < 16) {
+                        std::snprintf(line, sizeof line, "    mem %08llx interpreter 00 native %02x\n", static_cast<unsigned long long>(a + i), window[a + i]);
+                        out += line;
+                    }
+            }
+        }
+    if (bytes_wrong > 16) {
+        std::snprintf(line, sizeof line, "    ... %u bytes differ\n", bytes_wrong);
+        out += line;
+    }
+    return out;
+}
+
+// --jit's run of one test: the interpreter's (the reference), then native, then the two compared.
+result run_jit_test(const test_case &t, tally &n) {
+    if (!t.skip.empty()) return {outcome::skipped, t.skip};
+    env &e = shared();
+    if (!e.ready) return {outcome::fail, "the JIT could not be set up in this process"};
+    test_memory ref_memory;
+    PPC::core ref;
+    const result want = run_interpreted(t, ref, ref_memory);
+    if (want.kind == outcome::unimplemented) return want;
+    u8 *window = static_cast<u8 *>(map_zeroed(WINDOW_BYTES));
+    if (!window) return {outcome::fail, "no 4 GB window"};
+    PPC::core got;
+    const result native = run_native(t, got, window, n);
+    std::string diff = compare(ref, ref_memory, got, window);
+    munmap(window, WINDOW_BYTES);
+    ++n.compared;
+    if (!diff.empty()) ++n.differ;
+    if (native.kind == outcome::pass && diff.empty()) return native;
+    std::string detail = native.kind == outcome::pass ? "" : "  natively: " + native.detail + "\n";
+    if (want.kind != outcome::pass) detail += "  (the interpreter fails it too: " + want.detail.substr(0, want.detail.find('\n')) + ")\n";
+    if (!diff.empty()) detail += "  native against the interpreter:\n" + diff + disassembly(t);
+    return {outcome::fail, detail};
+}
+
+} // namespace jit_mode
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
     std::string dir;
     std::string only;
-    bool verbose = false;
+    bool verbose = false, jit = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
         else if (!std::strcmp(argv[i], "--verbose")) verbose = true;
+        else if (!std::strcmp(argv[i], "--jit")) jit = true;
         else dir = argv[i];
     }
+#if !defined(__aarch64__)
+    if (jit) {
+        std::printf("ppc-xenia-tests: --jit needs an AArch64 host: skipped\n");
+        return 77;
+    }
+#else
+    jit_mode::tally tally;
+#endif
     if (dir.empty()) {
         const char *home = std::getenv("HOME");
         dir = std::string(home ? home : ".") + "/dev/ppc_xenia";
@@ -320,7 +660,11 @@ int main(int argc, char **argv) {
         for (const test_case &t : load_file(dir + "/" + file, stem)) {
             const std::string full = stem + ":" + t.name;
             if (!only.empty() && full.find(only) == std::string::npos) continue;
+#if defined(__aarch64__)
+            const result r = jit ? jit_mode::run_jit_test(t, tally) : run_test(t);
+#else
             const result r = run_test(t);
+#endif
             ++counts[r.kind];
             switch (r.kind) {
                 case outcome::pass:
@@ -348,5 +692,19 @@ int main(int argc, char **argv) {
         std::printf("\n");
     }
     for (const auto &[reason, n] : skipped_by_reason) std::printf("  skipped: %u, %s\n", n, reason.c_str());
+#if defined(__aarch64__)
+    if (jit) {
+        std::printf("  jit: %llu tests compared with the interpreter, %llu differ; %llu ran native code (%llu blocks, %llu instructions), "
+                    "%llu instructions interpreted\n",
+                    static_cast<unsigned long long>(tally.compared), static_cast<unsigned long long>(tally.differ),
+                    static_cast<unsigned long long>(tally.tests_native), static_cast<unsigned long long>(tally.blocks),
+                    static_cast<unsigned long long>(tally.native_instructions), static_cast<unsigned long long>(tally.interpreted));
+        std::vector<std::pair<std::string, u64>> stops(tally.stopped_before.begin(), tally.stopped_before.end());
+        std::sort(stops.begin(), stops.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::printf("  jit: native code stopped before:");
+        for (size_t i = 0; i < stops.size() && i < 40; ++i) std::printf(" %s %llu", stops[i].first.c_str(), static_cast<unsigned long long>(stops[i].second));
+        std::printf("\n");
+    }
+#endif
     return counts[outcome::fail] ? 1 : 0;
 }

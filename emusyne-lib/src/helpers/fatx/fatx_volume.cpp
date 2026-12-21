@@ -14,15 +14,6 @@ constexpr u8 end_mark = 0xFF;
 constexpr u8 end_mark_zero = 0x00;
 constexpr u8 deleted_mark = 0xE5;
 
-u32 le32(const u8 *p) { return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24; }
-
-void put_le32(u8 *p, u32 v) {
-    p[0] = static_cast<u8>(v);
-    p[1] = static_cast<u8>(v >> 8);
-    p[2] = static_cast<u8>(v >> 16);
-    p[3] = static_cast<u8>(v >> 24);
-}
-
 bool power_of_two(u64 v) { return v && !(v & (v - 1)); }
 
 } // namespace
@@ -35,6 +26,17 @@ bool volume::fail(std::string why) {
     return false;
 }
 
+u32 volume::get32(const u8 *p) const {
+    if (fam == family::xbox360)
+        return static_cast<u32>(p[0]) << 24 | static_cast<u32>(p[1]) << 16 | static_cast<u32>(p[2]) << 8 | p[3];
+    return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24;
+}
+
+void volume::put32(u8 *p, u32 v) const {
+    for (u32 i = 0; i < 4; ++i)
+        p[fam == family::xbox360 ? 3 - i : i] = static_cast<u8>(v >> 8 * i);
+}
+
 bool volume::open(block_io &disk, u64 offset, u64 size, u32 sector_bytes) {
     io = nullptr;
     fat_pages.clear();
@@ -45,25 +47,33 @@ bool volume::open(block_io &disk, u64 offset, u64 size, u32 sector_bytes) {
     if (size < superblock_bytes) return fail("the volume is too small to hold one");
     u8 super[18];
     if (!disk.read(offset, super)) return fail("its superblock could not be read");
-    if (std::memcmp(super, "FATX", 4) != 0) return fail("it is not a FATX volume");
-    const u32 spc = le32(super + 8);
+    if (std::memcmp(super, "FATX", 4) == 0)
+        fam = family::xbox;
+    else if (std::memcmp(super, "XTAF", 4) == 0)
+        fam = family::xbox360;
+    else
+        return fail("it is not a FATX volume");
+    const u32 spc = get32(super + 8);
     if (!power_of_two(spc) || !power_of_two(sector_bytes) || static_cast<u64>(spc) * sector_bytes > (static_cast<u64>(1) << 20))
         return fail("its cluster size is not one FATX uses");
     const u32 cs = spc * sector_bytes;
+    // The chain map's entries: the original Xbox's one per cluster the partition could hold (cluster
+    // numbers from 1, so the last can't be used), the 360's one more.
     const u64 raw = size / cs;
     if (raw < 2) return fail("the volume is too small for its clusters");
-    const u32 entry = raw < 65525 ? 2 : 4;
-    if (raw >= 0xFFFFFFF0) return fail("the volume has more clusters than FATX numbers");
-    const u64 table = (raw * entry + fat_page_bytes - 1) / fat_page_bytes * fat_page_bytes;
+    const u64 entries = fam == family::xbox360 ? raw + 1 : raw;
+    const u32 entry = entries < (fam == family::xbox360 ? 0xFFF0u : 65525u) ? 2 : 4;
+    if (entries >= 0xFFFFFFF0) return fail("the volume has more clusters than FATX numbers");
+    const u64 table = (entries * entry + fat_page_bytes - 1) / fat_page_bytes * fat_page_bytes;
     const u64 first_data = superblock_bytes + table;
     if (first_data + cs > size) return fail("the volume is too small for its FAT");
-    const u64 count = std::min<u64>(raw - 1, (size - first_data) / cs);
-    const u32 root_cluster = le32(super + 12);
+    const u64 count = std::min<u64>(entries - 1, (size - first_data) / cs);
+    const u32 root_cluster = get32(super + 12);
     if (root_cluster < 1 || root_cluster > count) return fail("its root directory is outside the volume");
     io = &disk;
     base = offset;
     bytes = size;
-    id = le32(super + 4);
+    id = get32(super + 4);
     cluster_size = cs;
     clusters = static_cast<u32>(count);
     root = root_cluster;
@@ -84,6 +94,15 @@ bool volume::open_partition(block_io &disk, char letter) {
 
 bool volume::open_memory_unit(block_io &disk) { return open(disk, 0, disk.size(), memory_unit_sector_bytes); }
 
+bool volume::open_xbox360_partition(block_io &disk, std::string_view name) {
+    const xbox360_partition *p = find_xbox360_partition(name);
+    if (!p) return fail("there is no 360 partition \"" + std::string(name) + "\"");
+    if (p->offset >= disk.size()) return fail("the drive ends before its " + std::string(p->name) + " partition");
+    if (!open(disk, p->offset, p->size ? p->size : disk.size() - p->offset, hdd_sector_bytes)) return false;
+    if (fam != family::xbox360) return fail("the " + std::string(p->name) + " partition is not a 360 volume (XTAF)");
+    return true;
+}
+
 u64 volume::cluster_offset(u32 cluster) const { return base + data + static_cast<u64>(cluster - 1) * cluster_size; }
 
 bool volume::fat_page(u32 page, u8 *&out) {
@@ -103,7 +122,10 @@ bool volume::fat_get(u32 cluster, u32 &value) {
     u8 *page = nullptr;
     if (!fat_page(static_cast<u32>(at / fat_page_bytes), page)) return false;
     const u8 *p = page + at % fat_page_bytes;
-    value = fat_entry_bytes == 2 ? (static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8) : le32(p);
+    if (fat_entry_bytes == 4)
+        value = get32(p);
+    else
+        value = fam == family::xbox360 ? (static_cast<u32>(p[0]) << 8 | p[1]) : (static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8);
     return true;
 }
 
@@ -114,10 +136,10 @@ bool volume::fat_set(u32 cluster, u32 value) {
     if (!fat_page(page_index, page)) return false;
     u8 *p = page + at % fat_page_bytes;
     if (fat_entry_bytes == 2) {
-        p[0] = static_cast<u8>(value);
-        p[1] = static_cast<u8>(value >> 8);
+        p[fam == family::xbox360] = static_cast<u8>(value);
+        p[fam != family::xbox360] = static_cast<u8>(value >> 8);
     } else
-        put_le32(p, value);
+        put32(p, value);
     fat_dirty[page_index] = 1;
     return true;
 }
@@ -166,9 +188,9 @@ bool volume::read_directory(u32 first, std::vector<FOUND> &out) {
             FOUND found;
             found.e.name.assign(reinterpret_cast<const char *>(e + 2), e[0]);
             found.e.attributes = e[1];
-            found.e.first_cluster = le32(e + 44);
-            found.e.size = le32(e + 48);
-            found.e.stamps = {le32(e + 52), le32(e + 56), le32(e + 60)};
+            found.e.first_cluster = get32(e + 44);
+            found.e.size = get32(e + 48);
+            found.e.stamps = {get32(e + 52), get32(e + 56), get32(e + 60)};
             found.at = {c, index};
             found.parent_cluster = first;
             out.push_back(std::move(found));
@@ -292,11 +314,11 @@ bool volume::write_entry(const LOCATION &at, const entry &e) {
     raw[0] = static_cast<u8>(e.name.size());
     raw[1] = e.attributes;
     std::memcpy(raw + 2, e.name.data(), e.name.size());
-    put_le32(raw + 44, e.first_cluster);
-    put_le32(raw + 48, e.size);
-    put_le32(raw + 52, e.stamps.created);
-    put_le32(raw + 56, e.stamps.written);
-    put_le32(raw + 60, e.stamps.accessed);
+    put32(raw + 44, e.first_cluster);
+    put32(raw + 48, e.size);
+    put32(raw + 52, e.stamps.created);
+    put32(raw + 56, e.stamps.written);
+    put32(raw + 60, e.stamps.accessed);
     if (!io->write(cluster_offset(at.cluster) + static_cast<u64>(at.index) * entry_bytes, raw))
         return fail("a directory entry could not be written");
     return true;

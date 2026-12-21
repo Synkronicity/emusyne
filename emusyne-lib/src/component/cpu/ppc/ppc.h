@@ -1,10 +1,13 @@
 #pragma once
 #include <array>
+#include <atomic>
+#include <vector>
 #include <unordered_set>
 #include <unordered_map>
 #include <cstddef>
 
 #include "helpers/int.h"
+#include "ppc_op_ids.h"
 
 // A 64-bit PowerPC core: Book I's user instruction set and the parts of Book III the Xbox 360's
 // Xenon boot chain uses. Named for the architecture, not the chip, so a 32-bit Gekko/Espresso core
@@ -15,8 +18,24 @@
 // same functions.
 namespace PPC {
 
+// A wake on store-conditionals (the machine's poll park): where set (once, before any code is built),
+// every successful store-conditional, the interpreter's and native code's, calls
+// store_wake(store_wake_ctx, ea) while *store_wake_mask is not zero (threads parked until a store to a
+// word they poll). ea: the reservation's address as reserve_ea holds it (the mode's width). Null:
+// nothing built for it, nothing called.
+inline std::atomic<u32> *store_wake_mask{};
+inline void (*store_wake)(void *, u64 ea){};
+inline void *store_wake_ctx{};
+
 struct core;
 using exec_fn = void (*)(core &cpu, u32 op);
+
+// XBOX360_RESERVE_CHECK (a test of the reservation's value compare, ppc_ops.cpp reserve_load): 1 counts
+// each store-conditional that succeeded although another thread's store-conditional to the same
+// doubleword came between it and its load-and-reserve (an ABA the hardware would have failed), 2 fails
+// those as the hardware does. Either sends lwarx and stwcx. to the interpreter (the JIT's tiers end
+// before them). 0: off (the default).
+int reserve_check();
 
 // The operand forms the disassembler prints.
 enum class form : u8 {
@@ -98,6 +117,7 @@ enum class form : u8 {
     v128_sh,        // vD, vA, vB, SH (VX128_5)
     v128_permwi,    // vD, vB, PERM (VX128_P)
     v128_imm_z,     // vD, vB, IMM, z (VX128_4)
+    host_call,      // N (the emulator's own: HOST_CALL)
 };
 
 struct op_entry {
@@ -105,12 +125,25 @@ struct op_entry {
     const char *name{};
     form fmt{};
     exec_fn exec{};
+    // Its id (ppc_op_ids.h, generated from the tables by tools/ppc_op_ids.py): what the cached
+    // interpreter and the JIT switch on; the name is for text.
+    op_id id{};
 };
 
 // The opcode's entry, or nullptr where the table has none.
 const op_entry *decode(u32 op);
 // One instruction as text: its mnemonic and operands, or ".long 0x..." for an unknown word.
 void disassemble(u32 op, u64 pc, char *out, size_t out_size);
+// hostcall (HOST_CALL) at cia, as the cached interpreter and native code run it, from the block
+// (the x86 tiers' 0F FF, h_hypercall): the machine's call (bus::host_call) with the PC past it.
+// True where the machine ran it: the PC is where it goes on. False where the machine has no such
+// call: the PC is cia again, for the interpreter, which stops there. `cycles`: the call's charge
+// beyond its own instruction (bus::host_call), for the tier to take off its budget.
+bool run_host_call(struct core &c, u32 op, u64 cia, u64 &cycles);
+// Set while native code's host call runs (the JIT's and MIR's): a guest exception cannot be thrown through native code,
+// so a host call that would raise one declines instead (returns false: native code leaves to the interpreter at the
+// call, which runs it again, where the exception is taken).
+inline thread_local bool native_host_call{};
 
 // What made translations stop holding, for whoever caches them (the shared host memory layer, in
 // time): a TLB entry replaced or invalidated (its VSID and its range of segment offsets), a
@@ -119,6 +152,13 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size);
 struct mapping_change {
     enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset, context } kind{};
     u64 vsid{}, begin{}, end{}; // tlb_entry: VSID and [begin, end) within its segment; segment: ESID in begin
+    // context: the SPR in begin, the bits its write changed in end (0: the same value again).
+    // tlb_entry: the change took the core's count of VSID-0 entries (core_shared::tlb_vsid0) to or from
+    // zero (real mode below 256 MB starts or stops going through the TLB).
+    bool vsid0_edge{};
+    // tlb_entry, VSID 0: only real mode's view of the page goes (the entry moved into the victims,
+    // which translated lookups still see and real mode's do not).
+    bool real_mode_only{};
 };
 
 // Big-endian accesses through the machine. The CPU hands over effective addresses; the machine
@@ -131,6 +171,12 @@ struct bus {
     u32 (*fetch)(void *ctx, u64 ea){};
     // A translation the machine may have cached stopped holding (see mapping_change).
     void (*mapping_changed)(void *ctx, const mapping_change &change){};
+    // The time base as mftb reads it, where the machine keeps it live between its own ticks (its
+    // threads on host threads of their own, timed by the host clock). Optional: else the shared TB.
+    u64 (*time_base)(void *ctx, struct core &c){};
+    // The thread's decrementer written (dec_live): the machine arms the thread's own timer for its
+    // expiry. Optional.
+    void (*dec_written)(void *ctx, struct core &c){};
     // icbi: the instruction cache block holding ea is invalidated (a cached interpreter's blocks
     // built from it are stale). Optional.
     void (*code_invalidated)(void *ctx, u64 ea){};
@@ -141,6 +187,17 @@ struct bus {
     // A CTRL write (SPR 152) by thread `who`: the machine suspends and resumes threads. Without one,
     // the write is kept and reported.
     void (*ctrl_written)(void *ctx, struct core &who, u32 value){};
+    // stwcx./stdcx.: store `value` at ea if the word there still holds `expected`, as one atomic step
+    // where other host threads run the machine's other threads. True when the machine handled it
+    // (stored says whether the store happened); false sends it down the read, compare and write.
+    // Optional.
+    bool (*store_conditional)(void *ctx, core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored){};
+    // hostcall N (HOST_CALL): the machine runs call N for thread `who`, whose PC is past the
+    // instruction, and sets where it goes on; `cycles` what the guest's own code would have taken
+    // beyond this one instruction (one cycle an instruction, as the core counts), which the tiers
+    // charge as if run. False where the machine has no call N: the word is an unknown instruction.
+    // Optional.
+    bool (*host_call)(void *ctx, core &who, u32 n, u64 &cycles){};
 };
 
 // The Cell-family PPE's TLB, which the Xenon shares: 256 congruence classes of 4 ways, loaded by
@@ -148,6 +205,23 @@ struct bus {
 // entry is tagged with the LPID it was written under. CBE Registers v1.5 12.1.10-12.1.12; CBE
 // Programming Handbook v1.1 4.2.7.
 static constexpr u32 TLB_CLASSES = 256, TLB_WAYS = 4;
+// The TLB's events, all cores (a profiler's deltas, XBOX360_GUEST_PROFILE): commits (the hypervisor's
+// reloads) by page size (4 KB, 64 KB, 1 MB, 16 MB) and those of a page its class's victims still held,
+// invalidations (tlbie/tlbiel) and those of a whole class.
+struct tlb_event_counts {
+    std::atomic<u64> commits{}, commits_of_victims{}, invalidations{}, class_invalidations{};
+    std::array<std::atomic<u64>, 4> commits_by_size{};
+};
+extern tlb_event_counts tlb_counts;
+// XBOX360_TLB_CENSUS=from,to (frames; the Xbox 360 machine starts it and prints it, ppc_tlb.cpp): every
+// commit and drop of a TLB entry in the window, by page, thread, address and code. A test switch.
+extern std::atomic<bool> tlb_census_on;
+void tlb_census_start();
+void tlb_census_report();
+// The machine's guest read for the census's stack walks: a 32-bit word at a guest address through
+// the calling thread's translation, ok false where it does not map to RAM (no interrupt raised).
+extern u32 (*tlb_census_peek)(u64 ea, bool &ok);
+
 struct tlb_entry {
     u64 vpn{}, rpn{};  // the TLB_VPN and TLB_RPN words as committed; V is vpn's low bit
     u64 vsid{};        // VA[15:51]
@@ -203,6 +277,10 @@ static constexpr u32 XER_CA = 0x20000000u;
 // Falcon or Jasper, up to 0x710800 (Vejle) a Trinity or Corona. 0x710700 is Xenia's default, a
 // slim's CPU.
 static constexpr u32 XENON_DD3_PVR = 0x00710300u;
+// The emulator's own instruction, hostcall N: primary opcode 1, which neither the architecture nor
+// the Xenon defines, with N in the low 26 bits. A machine puts it in guest code to run something
+// there natively (bus::host_call); no guest code has it.
+static constexpr u32 HOST_CALL = 1u << 26;
 
 // A vector register: four words, element 0 (the most significant, at the lowest address) first,
 // each as its own value (ppc_vmx.cpp reads bytes and halfwords out of them).
@@ -242,6 +320,7 @@ struct regs_t {
     // lwarx/ldarx: the reserved address and the value read there, while a reservation is held.
     u64 reserve_ea{}, reserve_value{};
     bool reserved{};
+    u32 reserve_gen{}; // XBOX360_RESERVE_CHECK: the doubleword's store-conditional count at the load
     // The segment lookaside buffer as slbmte writes it: ESID word (with V) and VSID word (with Ks,
     // Kp, N, L and the PPE's LP). core::segment_lookup reads it.
     struct slb_entry { u64 esid{}, vsid{}; };
@@ -272,19 +351,49 @@ struct core_shared {
     u64 tscr{}, ttr{};
     u64 tb{};
     u32 hdec{};
+    // The TLB's writers (a commit, an invalidation) serialised, and its lookups retried around them,
+    // for the machine's threads on host threads of their own: a sequence count (odd while written)
+    // and a writers' lock. Copying the struct (reset) leaves both clear.
+    struct tlb_sync_state {
+        u32 sequence{}, lock{};
+        tlb_sync_state() = default;
+        tlb_sync_state(const tlb_sync_state &) {}
+        tlb_sync_state &operator=(const tlb_sync_state &) {
+            sequence = lock = 0;
+            return *this;
+        }
+    } tlb_sync{};
     // CTRL's TE0 (bit 23 of the value), TE1 (22), TH (15, 14) and RUN (0); CT is per reader.
     u32 ctrl{};
     // The TLB (ppc_tlb.cpp). Slots are class * TLB_WAYS + way; tlb_valid lists the valid ones.
     tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
     u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
     u32 tlb_valid_count{};
+    // The valid entries of VSID 0 (any LPID): real mode's below 256 MB (the 360's tlb_translate(0, ...)).
+    u32 tlb_vsid0{};
     // Each class's 3-bit pseudo-LRU tree (CBE Handbook 4.2.7.3, Figure 4-7): bit 0 picks the pair
     // (0 ways A/B, 1 ways C/D), bit 1 within A/B, bit 2 within C/D.
     u8 tlb_lru[TLB_CLASSES]{};
+    // Entries a commit pushes out of their class for another go on translating from here, for
+    // translated lookups only (a segment's: VSID 0's too, the 17559 kernel's segment 0, Dishonored's
+    // heap; real mode below 256 MB sees only the TLB's own VSID-0 entries, as the hardware's), until
+    // an invalidation reaches them or more push them out: a victim buffer beside
+    // the TLB, not the hardware's (a larger TLB, which Book III leaves to the implementation; the
+    // hypervisor's reloads were mostly of entries the class had lost moments before: 91% at
+    // Dishonored's boat, which ran four times faster with it). The TLB's own ways, LRU and reads are
+    // as before. On by default; XBOX360_TLB_VICTIMS=0 turns it off. 64 a class (16,384 entries,
+    // 1 GB of 64 KB pages: past the 360's RAM) where 8 had been: at Dishonored's boat, TLB entry
+    // changes 41,000 a second to 27,600, the memory layer's faults 52,000 to 32,500, the main
+    // thread's speed 9-13% of the Xenon's to 27-29% (2026-12-09, the game at its 30 a second).
+    static constexpr u32 TLB_VICTIMS = 64;
+    tlb_entry tlb_victim[TLB_CLASSES][TLB_VICTIMS]{};
+    u8 tlb_victim_next[TLB_CLASSES]{};
 
     void reset() { *this = {}; }
     // One time base tick: the time base counts up and the hypervisor decrementer down.
     void tick();
+    // n ticks at once, as n calls of tick().
+    void tick(u64 n);
 };
 
 static constexpr u32 CTRL_TE0 = 1u << 23, CTRL_TE1 = 1u << 22, CTRL_RUN = 1u;
@@ -295,6 +404,24 @@ struct core {
     core &operator=(const core &) = delete;
 
     regs_t regs{};
+    // XBOX360_GUEST_PROFILE: the guest address of the block this thread entered last (native code's
+    // trace and segment entries, the CI's chain entries and the interpreter's steps store it), for a
+    // sampler on another thread. Written only while the CI's `profile` is set.
+    u32 profile_pc{};
+    // Whether an interrupt may be pending for this thread: set by whatever can make one pending (the
+    // decrementer here, the machine's interrupt controller there), cleared by the machine where it
+    // looks and finds none (its external_check). Native mtmsrd that sets EE leaves for the loop to
+    // take one only while this is set; 1 (look) until the machine has looked.
+    u8 irq_hint{1};
+    // A Xenon core's two threads on one host thread (the machine's three-core mode): 1 for a turn where this thread's
+    // sibling had work at its last, and native code then leaves at a spin loop's very-low-priority hint (or
+    // r31,r31,r31, the kernel's spin locks and rendezvous), its chunk ended so the sibling runs, as the core gives the
+    // other thread the issue slots; native code sets 2 as it leaves so. 0: never.
+    u8 spin_yield{};
+    // While core::run executes one instruction: an access may abandon it (interrupt_taken thrown, as for a page fault) and
+    // have it run again. Never in native code or a block's cells, nor in a host call's own accesses.
+    bool abandonable{};
+    void hint_interrupt() { std::atomic_ref<u8>(irq_hint).store(1, std::memory_order_release); }
     // This thread's core's shared state: its own, unless the machine pairs it with a sibling.
     core_shared own_shared{};
     core_shared *shared{&own_shared};
@@ -310,9 +437,14 @@ struct core {
 
     // Instructions run since reset: one cycle each until there is a timing model.
     u64 cycles{};
+    // A host call's cycles beyond its own instruction (bus::host_call), which run() counts after it
+    // as instructions retired.
+    u64 charge{};
     // Instructions to print as they run (a count), for following a boot, from this thread's
     // trace_from'th instruction on.
     u64 trace{}, trace_from{};
+    // Each sc, and each return from hypervisor state to another, printed (the machine's XBOX360_HV_TRACE).
+    bool hv_trace{};
     // Addresses to report each time this thread reaches one (pc, lr, r3, r4), for following a boot:
     // hits_left caps the lines. Interpreter only.
     std::array<u64, 32> hit_pcs{};
@@ -335,10 +467,14 @@ struct core {
     void system_reset(u32 reason);
     // One time base tick for this thread: its decrementer counts down.
     void tick();
+    // n ticks at once, as n calls of tick(); true where DEC passed zero in them.
+    bool tick(u64 n);
     // Takes an interrupt (Book III 5.4): SRR0 and SRR1 (cause bits in 33:36 and 42:47, the MSR's in
     // the rest), the MSR as Figure 35 sets it, and the vector. raise() also throws interrupt_taken,
     // for an interrupt in the middle of an instruction.
     void interrupt(u32 vector, u64 srr0, u64 cause);
+    // XBOX360_TLB_CENSUS: a system call into the hypervisor (op_sc), by its site, LR, r0 and r3.
+    void census_sc();
     void deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor);
     [[noreturn]] void raise(u32 vector, u64 srr0, u64 cause);
     u64 interrupts_taken{};
@@ -356,9 +492,11 @@ struct core {
     // when LPCR[LPES0] is 0 (Figure 28, "e"). The request stays until the interrupt controller's
     // acknowledge.
     void take_external_interrupt();
-    // The Decrementer interrupt (vector 0x900), MSR[HV] as the External interrupt's: the Xenon's
-    // hypervisor handles 0x900 as it does 0x500 (HSPRG0, SRR0/SRR1) and forwards it to the kernel.
-    // Inferred from that code; the machine takes it where it takes external interrupts.
+    // The Decrementer interrupt (Book III 5.5.11, PowerPC Operating Environment Architecture 2.02):
+    // taken where MSR[EE] is 1, SRR0 the next instruction, SRR1 33:36 and 42:47 0, vector 0x900;
+    // MSR[HV] by Figure 28's "m": set where LPCR[LPES1] is 0, else unchanged (not the External
+    // interrupt's LPES0). The Xenon's hypervisor handles 0x900 with HSPRG0 and forwards it to the
+    // kernel. The machine takes it where it takes external interrupts.
     void take_decrementer_interrupt();
     // DEC's bit 0 changed from 0 to 1 and the interrupt has not been taken.
     bool dec_pending{};
@@ -389,15 +527,50 @@ struct core {
     // The entry that maps (vsid, ea's offset in its segment) under the current LPID, with pages of
     // 1 << shift bytes (0: any size). `fetch` keeps instruction and data lookups' last hits apart.
     bool tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
+    // The lookup itself, between tlb_translate's checks of the TLB's sequence.
+    bool tlb_lookup(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
+    void tlb_victim_drop(u32 cls, u32 i);
     // The SLB entry for ea's segment: its VSID, page size and keys.
     struct segment { u64 vsid{}; u32 shift{}; bool ks{}, kp{}, no_execute{}; };
     bool segment_lookup(u64 ea, bool fetch, segment &out);
+    // The ESIDs (EA >> 28) of this thread's valid SLB entries for `vsid`, up to `most`: where a TLB
+    // entry of that VSID is reached from. Returns how many.
+    u32 esids_for_vsid(u64 vsid, u64 *out, u32 most) const;
     void tlb_commit();      // a TLB_VPN write
     void tlb_select();      // a TLB_Index write: TLB_VPN and TLB_RPN read the entry it names
     void tlb_invalidate(u64 rb, bool large, bool local);
     // A TLB miss for (vsid, ea) in pages of 1 << shift bytes: the index hint (SPR 946) gets the class
     // and the way the replacement policy would choose (CBE Registers 12.1.10.1).
     void tlb_miss_hint(u64 vsid, u64 ea, u32 shift);
+    // mftb's value: the shared time base, or the machine's live one (bus::time_base).
+    u64 read_tb() { return mem.time_base ? mem.time_base(mem.ctx, *this) : shared->tb; }
+    // The last live time base this thread read: it never reads one lower.
+    u64 tb_seen{};
+    // The decrementer kept by the live time base (a machine whose threads keep their own timers):
+    // DEC = dec0 - (TB - dec_tb0), regs.dec unused; it passes zero at TB dec_deadline (~0: not
+    // again until the next mtdec, the crossing already raised).
+    bool dec_live{};
+    u32 dec0{};
+    u64 dec_tb0{}, dec_deadline{~0ull};
+    u32 read_dec() { return dec_live ? dec0 - static_cast<u32>(read_tb() - dec_tb0) : regs.dec; }
+    void start_live_dec() {
+        dec0 = regs.dec;
+        dec_tb0 = read_tb();
+        dec_deadline = dec_tb0 + dec0 + 1;
+        dec_live = true;
+    }
+    void stop_live_dec() {
+        regs.dec = read_dec();
+        dec_live = false;
+    }
+    // Where the live decrementer has passed zero since it was last set: its exception pending.
+    bool check_live_dec() {
+        if (!dec_live || dec_deadline == ~0ull || read_tb() < dec_deadline) return false;
+        dec_deadline = ~0ull;
+        std::atomic_ref<bool>(dec_pending).store(true, std::memory_order_release);
+        hint_interrupt();
+        return true;
+    }
     void mapping_changed(const mapping_change &change) {
         if (mem.mapping_changed) mem.mapping_changed(mem.ctx, change);
     }
@@ -409,6 +582,17 @@ private:
     u32 slb_last[2]{};
     u32 large_page_shift(bool lp);
     void tlb_drop(u32 slot);
+    // The TLB's writes (under the shared TLB's writer: a reader on the other host thread waits for
+    // it) only note what they change; the notices go out once the write is over. Sent inside it,
+    // they take the machine's lock while a reader holding that lock waits on the write.
+    void tlb_commit_held();
+    // XBOX360_TLB_CENSUS's records (ppc_tlb.cpp): a commit about to be made at class `ti`, a tlbie.
+    void census_commit(const tlb_entry &e, u32 ti);
+    void census_tlbie(bool whole_class);
+    void tlb_invalidate_held(u64 rb, bool large);
+    void tlb_changed(const mapping_change &change) { tlb_notices.push_back(change); }
+    void send_tlb_notices();
+    std::vector<mapping_change> tlb_notices;
 };
 
 } // namespace PPC

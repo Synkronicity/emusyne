@@ -1,8 +1,11 @@
+#include "helpers/host_call.h"
 #include "headless.h"
 #if EMUSYNE_HAS_CORE(xbox360)
 #include "system/xbox360/xbox360_bus.h"
 #endif
 #include "helpers/test_env.h"
+#include "xbox360_game_content.h"
+#include "xbox_game_content.h"
 #include "helpers/xbe_patch.h"
 #include <filesystem>
 #include <fstream>
@@ -154,8 +157,9 @@ static bool apply_replay_topology(jsm_system *system, emulation_session *devices
 }
 
 static i32 serve_shot_png(void *, void *request) noexcept {
+    // Queued for the writer thread (headless.h write_png_later): the encode off the guest's thread.
     auto &r = *static_cast<shot_png_request *>(request);
-    r.ok = stbi_write_png(r.path, r.width, r.height, 4, r.rgba, r.width * 4);
+    r.ok = r.width > 0 && r.height > 0 && write_png_later(r.path, static_cast<u32>(r.width), static_cast<u32>(r.height), r.rgba);
     return 0;
 }
 
@@ -267,6 +271,10 @@ static bool unbind_headless_resource(machine_instance &machine, const run_config
 
 i32 run_game(const run_config &input_config)
 {
+    // Every still queued (write_png_later) on disk before the run returns.
+    struct flush_stills {
+        ~flush_stills() { flush_png_writes(); }
+    } stills_written;
     run_config cfg = input_config;
     if (!el1::allow_execution_mode(!cfg.el1)) return 1;
     if (el1::x86_machines_cannot_run() && (jsm::pc_system(cfg.kind) || cfg.kind == jsm::systems::XBOX)) {
@@ -445,6 +453,27 @@ i32 run_game(const run_config &input_config)
         }
     }
 
+#if EMUSYNE_HAS_CORE(xbox)
+    // The game content library onto the Xbox's disk before the machine opens it (xbox_game_content).
+    if (cfg.kind == jsm::systems::XBOX && !cfg.game_content.empty()) {
+        std::string disk;
+        for (const auto &[slot, path] : cfg.resource_values)
+            if (slot == "hard_disk") disk = path;
+        if (disk.empty() && cfg.rom_path.ends_with(".qcow2")) disk = cfg.rom_path;
+        std::vector<std::string> done;
+        std::string error;
+        if (cfg.session_disk) {
+            printf("[game content] not brought onto the disk: --session-disk keeps it as it is\n");
+        } else if (!xbox_game_content::sync_disk(disk, cfg.game_content, done, error)) {
+            printf("[game content] the disk could not be brought in line: %s\n", error.c_str());
+            return 1;
+        } else {
+            for (const std::string &line : done) printf("[game content] %s\n", line.c_str());
+            if (done.empty()) printf("[game content] the disk already holds the library's content (or it has none)\n");
+        }
+    }
+#endif
+
     std::vector<std::unique_ptr<multi_file_set>> resource_backings;
     for (const auto &binding : cfg.resource_values) {
         const resource_description *resource = launch_resource_description(cfg, binding.first);
@@ -548,6 +577,21 @@ i32 run_game(const run_config &input_config)
         printf("[attach] %s <- %s\n", attachment.first.c_str(), attachment.second.c_str());
     }
 
+    if (cfg.kind == jsm::systems::XBOX360 && !cfg.game_content.empty()) {
+        std::string drive, disc, error;
+        for (const auto &[slot, path] : cfg.resource_values) {
+            if (slot == "hard_disk") drive = path;
+            if (slot == "disc") disc = path;
+        }
+        std::vector<std::string> done;
+        if (!xbox360_game_content::sync_for_disc(drive, disc, cfg.game_content, done, error)) {
+            printf("[game content] the drive could not be brought in line: %s\n", error.c_str());
+            return 1;
+        }
+        for (const std::string &line : done) printf("[game content] %s\n", line.c_str());
+        if (done.empty()) printf("[game content] the drive already holds the game's content (or the library has none)\n");
+    }
+
     session_error power_error;
     if (!machine.cataloged->devices->power_on(power_error)) {
         printf("cannot power on machine: %s\n", power_error.message.c_str());
@@ -637,6 +681,7 @@ i32 run_game(const run_config &input_config)
         fprintf(stderr, "[el1] dynamic timing is unavailable here; the Xbox keeps the fixed clock\n");
     }
 #endif
+    if (cfg.el1) g_vcpu_sampling = &el1::vcpu_sampling;
     if (cfg.el1 && !el1::set_host_service(el1::host_service::shot_png,
                                           {nullptr, sizeof(shot_png_request), &serve_shot_png}))
         fprintf(stderr, "[el1] could not install the shot service\n");
@@ -686,8 +731,17 @@ i32 run_game(const run_config &input_config)
         return 1;
     }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    // The machine's own host calls (helpers/host_call.h: its profiler's thread).
+    if (cfg.el1 && cfg.kind == jsm::XBOX360)
+        g_host_call = +[](int (*fn)(void *), void *context) {
+            el1::host_call_request request{fn, context};
+            el1::call_host_service(el1::host_service::host_call, &request);
+        };
+#endif
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
     if (cfg.kind == jsm::XBOX360 && !cfg.no_render) {
+        static_cast<XBOX360::core *>(sys)->xenos_gpu.cp.shader_pack_folder = headless_x360_shader_pack(cfg);
         xenos_live = std::make_unique<xenos_host_renderer>();
         xenos_live->attach(static_cast<XBOX360::core *>(sys)->xenos_gpu.cp, !cfg.el1 ? nullptr : +[](int (*fn)(void *), void *context) {
             el1::host_call_request request{fn, context};
@@ -1132,6 +1186,8 @@ i32 run_game(const run_config &input_config)
     } window{bench_t0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     XBOX::auto_scale auto_scale;
 #endif
+    // The 360's dump of the run's last pictures (the frame loop): pictures counted from a second before it.
+    struct { u64 mark{}, frames{}, at{~0ull}; } end_dump;
     auto el1_frame_loop = [&]() -> i32 {
     for (u64 f = 0; f < cfg.frames; f++) {
         if (frame_cycles_log) {
@@ -1186,6 +1242,31 @@ i32 run_game(const run_config &input_config)
             bool shown = f + 1 == cfg.frames || (cfg.interval && f % cfg.interval == 0);
             for (u64 s : cfg.shots) shown = shown || s == f;
             static_cast<XBOX::core *>(sys)->skip_frame_output = !shown && !g_xbox_scans_every_frame;
+        }
+#endif
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+        // A 360 run's last pictures dumped by default (xenos_dump.h, beside the stills as <out>_end.x3d): their
+        // draws replayed with xenos-replay or the Render Inspector, without booting again. A dump is tens of MB
+        // a frame, so it covers two of the game's pictures and a frame: its pictures (flips and resolves into
+        // the front buffer) counted over the second before, k frames a picture (at most 30), 2k + 1 frames
+        // dumped, ending a frame before the last so it closes whole. XBOX360_DUMP_END=0: none; not where
+        // XBOX360_DUMP names its own.
+        if (cfg.kind == jsm::XBOX360 && xenos_live && !cfg.out_prefix.empty() && !test_env("XBOX360_DUMP") &&
+            !(test_env("XBOX360_DUMP_END") && !std::strcmp(test_env("XBOX360_DUMP_END"), "0")) && cfg.frames > 130) {
+            auto *x = static_cast<XBOX360::core *>(sys);
+            const u64 pictures = x->perf_flips.load(std::memory_order_relaxed) + x->xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
+            if (f == cfg.frames - 130) end_dump.mark = pictures;
+            if (f == cfg.frames - 70) {
+                const u64 seen = pictures - end_dump.mark;
+                const u64 k = seen ? std::clamp<u64>((60 + seen - 1) / seen, 1, 30) : 30;
+                end_dump.frames = 2 * k + 1;
+                end_dump.at = cfg.frames - 3 - end_dump.frames;
+            }
+            if (end_dump.frames && f == end_dump.at) {
+                const std::string path = cfg.out_prefix + "_end.x3d";
+                if (!x->xenos_gpu.cp.request_capture(path.c_str(), static_cast<u32>(end_dump.frames)))
+                    std::fprintf(stderr, "[xenos dump] the run's last pictures not dumped: a capture is already running\n");
+            }
         }
 #endif
         auto ft_t0 = std::chrono::steady_clock::now();
@@ -1346,6 +1427,8 @@ i32 run_game(const run_config &input_config)
             save_shot(sys, disps, cfg, f, rgba.data(), w, h);
             if (!cfg.views.empty()) save_debug_views(dbgr, cfg, f);
         }
+        static const bool frame_means = test_env("FRAME_MEANS") != nullptr;
+        if (frame_means && !want) frame_mean(sys, disps, cfg, f, rgba.data());
 
         if (stuck == 1) { // report the first time the frame counter fails to move
             printf("  [frame %llu] master_frame stuck at %llu (scanline=%u, cycle=%llu)\n",
@@ -1367,6 +1450,10 @@ i32 run_game(const run_config &input_config)
     const bool verify_in_el1 = false;
 #endif
     const auto finish_el1 = [&]() {
+#if EMUSYNE_HAS_CORE(xbox360)
+        // The 360's CPU workers leave the VM before it closes.
+        if (cfg.kind == jsm::XBOX360) el1::stop_x360_workers();
+#endif
         const bool ok = el1::shutdown();
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
         if (el1_pc_memory) el1::remove_pc_memory();
@@ -1384,7 +1471,14 @@ i32 run_game(const run_config &input_config)
         if (cfg.el1) {
             printf("[el1] entering guest for the frame loop\n");
             fflush(stdout);
-            auto tramp = [](void *p) -> i32 { return (*static_cast<decltype(&el1_frame_loop)>(p))(); };
+            auto tramp = [](void *p) -> i32 {
+                const i32 rc = (*static_cast<decltype(&el1_frame_loop)>(p))();
+#if EMUSYNE_HAS_CORE(xbox360)
+                // The 360's CPU workers, if any, leave the VM with the frame loop.
+                el1::leave_x360_workers();
+#endif
+                return rc;
+            };
             g_shots_through_host = true;
             loop_rc = el1::enter(tramp, &el1_frame_loop);
             g_shots_through_host = false;

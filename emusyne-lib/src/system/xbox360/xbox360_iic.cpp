@@ -4,30 +4,54 @@
 namespace XBOX360::IIC {
 
 u8 core::deliverable(u32 t) const {
+    const held lock(*this);
+    return deliverable_held(t);
+}
+
+u8 core::deliverable_held(u32 t) const {
     const thread_block &b = blocks[t];
+    const u32 ready = pending(b) & ~b.fresh;
     for (u32 v = 31; v > 0; --v)
-        if ((b.pending >> v) & 1) return (v << 2) > (b.task_priority & 0xff) ? static_cast<u8>(v << 2) : VECTOR_NONE;
+        if ((ready >> v) & 1) return (v << 2) > (priority(b) & 0xff) ? static_cast<u8>(v << 2) : VECTOR_NONE;
     return VECTOR_NONE;
 }
 
 u32 core::chip_event(u32 i, bool raise_vector) {
+    const held lock(*this);
     misc_done[i] = true;
     const u8 vector = misc[i] & 0x7c;
     const u32 mask = (misc[i] >> 16) & 0xff;
-    return raise_vector && vector && mask ? raise(vector, mask) : 0;
+    return raise_vector && vector && mask ? raise_held(vector, mask) : 0;
 }
 
 u32 core::raise(u8 vector, u32 mask) {
+    const held lock(*this);
+    return raise_held(vector, mask);
+}
+
+u32 core::reassert(u8 vector, u32 mask) {
+    const held lock(*this);
+    const u32 bit = 1u << (vector >> 2);
+    for (u32 t = 0; t < THREADS; ++t)
+        if ((blocks[t].logical_id & mask) &&
+            ((pending(blocks[t]) & bit) || std::atomic_ref<u32>(blocks[t].in_service_count).load(std::memory_order_acquire)))
+            return 0;
+    return raise_held(vector, mask);
+}
+
+u32 core::raise_held(u8 vector, u32 mask) {
     u32 targets = 0;
     for (u32 t = 0; t < THREADS; ++t)
         if (blocks[t].logical_id & mask) {
-            blocks[t].pending |= 1u << (vector >> 2);
+            set_pending(blocks[t], 1u << (vector >> 2));
             targets |= 1u << t;
+            touched(t);
         }
     return targets;
 }
 
 bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
+    const held lock(*this);
     if (size != 8) {
         why = "the interrupt controller takes doubleword accesses only here";
         return false;
@@ -43,6 +67,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];
+    touched(offset / BLOCK);
     switch (offset % BLOCK) {
         case 0x00:
             if (!b.id_written)
@@ -52,18 +77,18 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         case 0x08:
             if (!b.priority_written)
                 report_unmodelled("xbox360 interrupt controller", "task priority read before written: reads 0");
-            value = b.task_priority;
+            value = priority(b);
             return true;
         // Acknowledge: the highest deliverable vector moves from pending to in service; with none,
         // 0x7C (Linux's init reads this until it returns PRIO_NONE).
         case 0x50: {
-            const u8 v = deliverable(offset / BLOCK);
+            const u8 v = deliverable_held(offset / BLOCK);
             // 0x7C is also a vector a chip source can be routed to: the 4532 hypervisor wakes thread 0
             // with it after a clock change (HV+0x63BC routes source 2 to 0x7C with its priority at
             // 0x78) and acknowledges it here. Taken like any other where pending above the priority.
-            if (v == VECTOR_NONE && ((b.pending >> 31) & 1) && VECTOR_NONE > (b.task_priority & 0xff)) {
-                b.pending &= ~(1u << 31);
-                if (b.in_service_count < b.in_service.size()) b.in_service[b.in_service_count++] = VECTOR_NONE;
+            if (v == VECTOR_NONE && ((pending(b) >> 31) & 1) && VECTOR_NONE > (priority(b) & 0xff)) {
+                clear_pending(b, 1u << 31);
+                ++b.in_service_count;
                 value = VECTOR_NONE;
                 return true;
             }
@@ -71,8 +96,8 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
                 value = VECTOR_NONE;
                 return true;
             }
-            b.pending &= ~(1u << (v >> 2));
-            if (b.in_service_count < b.in_service.size()) b.in_service[b.in_service_count++] = v;
+            clear_pending(b, 1u << (v >> 2));
+            ++b.in_service_count;
             value = v;
             return true;
         }
@@ -84,6 +109,7 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
 }
 
 bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *&why) {
+    const held lock(*this);
     ipi_targets = 0;
     if (size != 8) {
         why = "the interrupt controller takes doubleword accesses only here";
@@ -109,9 +135,10 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];
+    touched(offset / BLOCK);
     switch (offset % BLOCK) {
         case 0x00: b.logical_id = value; b.id_written = true; return true;
-        case 0x08: b.task_priority = value; b.priority_written = true; return true;
+        case 0x08: set_priority(b, value); b.priority_written = true; return true;
         // IPI generation: bits 16-23 the target threads (by LogicalIdentification), the low byte the
         // vector (libxenon and the hypervisor write 0x140078: vector 0x78 to IDs 0x04 and 0x10).
         case 0x10: {
@@ -121,7 +148,10 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
                 why = "an IPI with no vector";
                 return false;
             }
-            ipi_targets = raise(v, mask);
+            ipi_targets = raise_held(v, mask);
+            // At the other threads, deliverable from the next round (thread_block::fresh).
+            for (u32 t = 0; t < THREADS; ++t)
+                if (hold_ipis && ((ipi_targets >> t) & 1) && t != offset / BLOCK) blocks[t].fresh |= 1u << (v >> 2);
             return true;
         }
         // End of interrupt: the most recent vector in service leaves; +0x68 also sets the priority.
@@ -130,7 +160,7 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
             if (b.in_service_count) --b.in_service_count;
             else report_unmodelled("xbox360 interrupt controller", "an end of interrupt with none in service");
             if (offset % BLOCK == 0x68) {
-                b.task_priority = value;
+                set_priority(b, value);
                 b.priority_written = true;
             }
             return true;

@@ -1,32 +1,24 @@
 #version 450
 // Xenos's pixel shader skeleton: xenos_shader_spirv.cpp puts a translated program in place of
 // xenos_generated()'s body, which reads the interpolators (xenos_interpolator) and writes the colour
-// exports (x_c0-x_c3).
+// exports (x_c0-x_c3). Built twice: with XENOS_DEPTH, for the shaders that export their depth
+// (x_depth.x, which starts as the rasterised depth), and without, so the rest keep early depth tests.
+
+// The draw's vertex memory: a pixel shader's vertex fetches read buffers from it by an index they
+// compute (Rise of the Tomb Raider's), as a vertex shader's do.
+layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint words[]; } xenos_vertex_memory;
 
 #include "xenos_ops.glsl"
 
-layout(location = 0) in vec4 i_interpolators[16];
-layout(location = 0) out vec4 o_color0;
+#include "xenos_pixel_head.glsl"
 
-vec4 x_c0, x_c1, x_c2, x_c3;
-
-vec4 xenos_interpolator(const uint i) { return i_interpolators[i]; }
+#include "xenos_vertex_fetch.glsl"
 
 void xenos_generated() {
-    x_c0 = xenos_every_op(xenos_interpolator(0u));
+    x_c0 = xenos_every_op(xenos_interpolator(0u)) + xenos_param_gen() + xenos_vertex_fetch(0.0, 0u, 0u, 0u, 0u, 0u);
+#ifdef XENOS_DEPTH
+    x_depth = x_c0;
+#endif
 }
 
-void main() {
-    x_c0 = vec4(0.0); x_c1 = x_c0; x_c2 = x_c0; x_c3 = x_c0;
-    xenos_generated();
-    // The alpha test, on colour 0's alpha before blending: the functions are Vulkan's order.
-    const uint test = xenos_constants.alpha_test;
-    if ((test & 8u) != 0u) {
-        const float a = x_c0.a, ref = xenos_constants.alpha_ref;
-        const uint f = test & 7u;
-        const bool pass = f == 0u ? false : f == 1u ? a < ref : f == 2u ? a == ref : f == 3u ? a <= ref :
-                          f == 4u ? a > ref : f == 5u ? a != ref : f == 6u ? a >= ref : true;
-        if (!pass) discard;
-    }
-    o_color0 = x_c0;
-}
+#include "xenos_pixel_main.glsl"

@@ -22,7 +22,13 @@ struct image;
 // 64-byte entries: name length (E5h deleted; 00h or FFh ends the directory), attributes, the name in
 // 42 bytes, first cluster, size, then the creation, last-write and last-access times. A hard disk's
 // sectors are 512 bytes; a memory unit's file system sees 4 KiB pages as its sectors.
+//
+// The Xbox 360's FATX ("XTAF") is the same file system big-endian, with its own sums (Free60's FATX
+// page, aerosoul94's write-up): the chain map has an entry per cluster and one more, 16-bit below
+// 0xFFF0 entries, and its times count years from 1980 (as the 17559 dashboard writes them).
 namespace fatx {
+
+enum class family : u8 { xbox, xbox360 };
 
 struct block_io {
     virtual ~block_io() = default;
@@ -71,8 +77,9 @@ struct reader_io final : block_io {
     disc_reader reader;
 };
 
-// A FATX time: bits 31-25 the year from 2000, 24-21 month, 20-16 day, 15-11 hour, 10-5 minute, 4-0
-// seconds in 2 s steps. Local time, as the Xbox keeps it.
+// A FATX time: bits 31-25 the year from 2000 (the 360's from 1980), 24-21 month, 20-16 day, 15-11
+// hour, 10-5 minute, 4-0 seconds in 2 s steps. Local time, as the Xbox keeps it.
+constexpr u32 xbox_epoch = 2000, xbox360_epoch = 1980;
 struct date_time {
     u32 year{2000};
     u32 month{1};
@@ -81,9 +88,9 @@ struct date_time {
     u32 minute{};
     u32 second{};
 };
-[[nodiscard]] date_time decode_time(u32 stamp);
-[[nodiscard]] u32 encode_time(const date_time &when);
-[[nodiscard]] std::string time_text(u32 stamp);
+[[nodiscard]] date_time decode_time(u32 stamp, u32 epoch = xbox_epoch);
+[[nodiscard]] u32 encode_time(const date_time &when, u32 epoch = xbox_epoch);
+[[nodiscard]] std::string time_text(u32 stamp, u32 epoch = xbox_epoch);
 
 struct times {
     u32 created{};
@@ -118,6 +125,19 @@ constexpr partition retail_partitions[]{
 constexpr u64 retail_disk_bytes = 0xABE80000 + 0x1312D6000;
 [[nodiscard]] const partition *find_partition(char letter);
 
+// A retail Xbox 360 drive's FATX partitions, also at fixed offsets (the layout the emulator prepares,
+// XBOX360::hdd in xbox360_hdd.h): the two caches, the compatibility partition and the data partition
+// (Partition1, Hdd1:), which runs to the drive's end (size 0 here).
+struct xbox360_partition {
+    const char *name{};
+    u64 offset{};
+    u64 size{};
+};
+constexpr xbox360_partition xbox360_partitions[]{
+    {"data", 0x130EB0000, 0}, {"compat", 0x120EB0000, 0x10000000}, {"cache0", 0x80000, 0x80000000},
+    {"cache1", 0x80080000, 0x80000000}};
+[[nodiscard]] const xbox360_partition *find_xbox360_partition(std::string_view name);
+
 // A name FATX accepts: 1 to 42 printable ASCII characters, none of "*/:<>?\|, and not "." or "..".
 [[nodiscard]] bool valid_name(std::string_view name);
 // Names compare without regard to ASCII case.
@@ -128,6 +148,7 @@ struct format_options {
     u32 sector_bytes{hdd_sector_bytes};
     u32 sectors_per_cluster{32};
     bool zeroed{};
+    family kind{family::xbox};
 };
 // A new volume: its superblock, its FAT and an empty root directory in cluster 1.
 [[nodiscard]] bool format(block_io &io, u64 offset, u64 size, const format_options &options, std::string &error);
@@ -166,12 +187,17 @@ struct volume {
     [[nodiscard]] bool open(block_io &io, u64 offset, u64 size, u32 sector_bytes);
     [[nodiscard]] bool open_partition(block_io &io, char letter);
     [[nodiscard]] bool open_memory_unit(block_io &io);
+    // One of a 360 drive's partitions by name (xbox360_partitions).
+    [[nodiscard]] bool open_xbox360_partition(block_io &io, std::string_view name);
     [[nodiscard]] const std::string &error() const { return last_error; }
 
     [[nodiscard]] u32 volume_id() const { return id; }
     [[nodiscard]] u32 cluster_bytes() const { return cluster_size; }
     [[nodiscard]] u32 cluster_count() const { return clusters; }
     [[nodiscard]] bool wide() const { return fat_entry_bytes == 4; }
+    [[nodiscard]] family kind() const { return fam; }
+    // The year its times count from.
+    [[nodiscard]] u32 epoch() const { return fam == family::xbox360 ? xbox360_epoch : xbox_epoch; }
     [[nodiscard]] bool writable() const { return io && io->writable(); }
 
     [[nodiscard]] bool stat(std::string_view path, entry &out);
@@ -209,6 +235,9 @@ private:
     struct CHECKER;
 
     [[nodiscard]] bool fail(std::string why);
+    // A 32-bit field in the volume's byte order.
+    [[nodiscard]] u32 get32(const u8 *p) const;
+    void put32(u8 *p, u32 v) const;
     [[nodiscard]] u64 cluster_offset(u32 cluster) const;
     [[nodiscard]] bool fat_page(u32 page, u8 *&bytes);
     [[nodiscard]] bool fat_get(u32 cluster, u32 &value);
@@ -232,6 +261,7 @@ private:
     [[nodiscard]] bool remove_found(const FOUND &found);
 
     block_io *io{};
+    family fam{family::xbox};
     u64 base{};
     u64 bytes{};
     u32 id{};

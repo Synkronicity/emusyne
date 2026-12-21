@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <bit>
 #include <vector>
 #include <cstddef>
@@ -38,7 +39,16 @@ struct core {
     u64 ram_size{};
     // XBOX360_MC_TRACE set: every raw command printed.
     bool trace{};
-    // +0xE0, whose role has no source. Register values, little-endian (the CPU sees them swapped):
+    // XBOX360_DISPLAY_TRACE set: every display register write (+0x6000-0x65FF) printed, its value
+    // as the CPU wrote it.
+    bool display_trace{};
+    // +0xE0: CONFIG_CNTL on ATI's parts (Linux's radeon_reg.h and r128_reg.h, as documentation),
+    // whose bits 0-1 and 2-3 swap the bytes of the frame buffer apertures for a big-endian host
+    // (r128_reg.h's APER_0_BIG_ENDIAN_16BPP_SWAP 1, _32BPP_SWAP 2; QEMU's ati-vga APER_0_ENDIAN 3,
+    // APER_1_ENDIAN 0xC). What bit 4, the one written here, does has no source: taken as the
+    // register aperture's byte-order switch below (inferred; a Radeon register reference giving
+    // CONFIG_CNTL's bits 4-5, or a read of a CB-written register on hardware before and after the
+    // write, would settle it). Register values, little-endian (the CPU sees them swapped):
     // libxenon's xenos_init_phase0 and the 4532 kernel (0x80109610) write 0x00000010 (0x10000000
     // as the CPU stores it); libxenon's Xe_pReset then requires it to read 0x10000000 (0x10 to the
     // CPU, "value after reset not ok" otherwise), and the kernel (0x80109604) skips that write
@@ -49,10 +59,13 @@ struct core {
     // XDVO_REGISTER_INDEX (+0x7950) and _DATA (+0x7954), the Xenon emulator's names: the GPU's
     // own path to the ANA's registers. libxenon's xenos_ana_write and the 1888 kernel (0x8009D0C4)
     // write the index, then the data, and wait while the index still reads the address. Each
-    // transfer is done at once; what the index then reads has no source (the owner's decision,
-    // pending): 0xFF, an address neither the kernel's tables nor libxenon's use (both write ANA
-    // register 0 this way too, so 0 would never read done). The register reaches the ANA the SMC's
-    // I2C reaches too (ana_write, the board's).
+    // transfer is done at once; what the index then reads has no source: 0xFF, an address neither
+    // the kernel's tables nor libxenon's use (both write ANA register 0 this way too, so 0 would
+    // never read done). Both readers only need it to differ from the address written; an index
+    // that moves on by one after each data write (as the display's DC_LUT_RW_INDEX does with its
+    // colour writes on AVIVO) would satisfy them too. A read of +0x7950 after a transfer on
+    // hardware (libxenon on a console) would settle it. The register reaches the ANA the SMC's I2C
+    // reaches too (ana_write, the board's).
     static constexpr u32 XDVO_INDEX = 0x7950, XDVO_DATA = 0x7954, XDVO_DONE = 0xff;
     bool xdvo_done{};
     u32 xdvo_index{};
@@ -64,21 +77,67 @@ struct core {
     // each back whole, discarding what it reads. Nothing runs the microcode.
     static constexpr u32 PFP_WORDS = 288, ME_WORDS = 2304;
     std::vector<u32> pfp_ucode = std::vector<u32>(PFP_WORDS), me_ucode = std::vector<u32>(ME_WORDS);
+    // +0x14000-0x1FFFF: 0x3000 dwords, 4096 96-bit shader instructions' worth, which CB_B 1942 clears
+    // (its table at 0x6A60) between +0x3408 writes of 0x800 and 0x1000800. Taken for a window on the
+    // shader instruction memory (inferred from its size); kept and read back, nothing else.
+    static constexpr u32 SHADER_WINDOW = 0x14000, SHADER_WINDOW_END = 0x20000;
+    std::vector<u32> shader_window = std::vector<u32>((SHADER_WINDOW_END - SHADER_WINDOW) / 4);
     u32 pfp_addr{}, me_waddr{}, me_raddr{};
 
     // The display controller (D1, AMD's AVIVO layout as the 1888 kernel uses it, 0x80093F28 and
     // 0x80094068): the scan-out draws its primary surface (scanout); its timing, scaler and the rest are
     // not modelled. Its line counter (+0x6530, read as the kernel's vertical
-    // blank wait, 0x80093F00, reads it) is derived from where the machine's time falls in its frame:
-    // frame_cycles long, lines from the programmed vertical total (+0x6010, the line count less one;
-    // NTSC's 525 in the kernel's boot mode 0).
-    u64 frame_cycles{};
+    // blank wait, 0x80093F00, reads it) is derived from where the machine's time falls in its frame,
+    // lines from the programmed vertical total (+0x6010, the line count less one; NTSC's 525 in the
+    // kernel's boot mode 0).
+    // The frame: frame_num / frame_den machine cycles (3.2 GHz) long, frames from frame_origin on.
+    // Not a whole number of cycles at every rate: NTSC's 1001/60000 s is 160,160,000/3. Its rate
+    // from the programmed mode (frame_rate_from_mode), NTSC's before one is set, unless the rate is
+    // set (set_rate: rate_num / rate_den cycles, 0 for the mode's; kept across a reset). One
+    // schedule: the vertical blank and the line compare fall in these frames, and the board's frame
+    // ends at their starts (frame_end_after). Under the display's lock; frame_period is the period
+    // for readers without it (the frontend's pacing): frame_num << 16 | frame_den.
+    static constexpr u64 NTSC_FRAME_NUM = 160'160'000, NTSC_FRAME_DEN = 3, PAL_FRAME_NUM = 64'000'000, PAL_FRAME_DEN = 1;
+    u64 frame_num{NTSC_FRAME_NUM}, frame_den{NTSC_FRAME_DEN}, frame_origin{};
+    u64 rate_num{}, rate_den{};
+    std::atomic<u64> frame_period{NTSC_FRAME_NUM << 16 | NTSC_FRAME_DEN};
+    // A machine time as a time into the frames, in 1/frame_den cycles (0 before frame_origin), and
+    // such a time back to the first machine cycle at or after it.
+    [[nodiscard]] u64 frame_time(u64 t) const { return (t > frame_origin ? t - frame_origin : 0) * frame_den; }
+    [[nodiscard]] u64 machine_time(u64 ft) const { return frame_origin + (ft + frame_den - 1) / frame_den; }
+    void frame_rate_from_mode();
+    void set_frame_period(u64 num, u64 den);
+    // The rate set (num / den cycles a frame, den below 65,536; 0, 0 for the mode's), at once.
+    void set_rate(u64 num, u64 den);
+    // The machine time the frame after the one `now` falls in starts.
+    [[nodiscard]] u64 frame_end_after(u64 now) const;
     // The display controller's block, +0x6000-0x65FF: kept as written, and every register reads 0
     // until written (the owner's decision, 2026-12-02: no source gives their power-on values; where
     // the code wants another, adjust that register). Each first such read is reported.
     static constexpr u32 DISPLAY_BASE = 0x6000, DISPLAY_END = 0x6600;
     std::array<u32, (DISPLAY_END - DISPLAY_BASE) / 4> display{};
     std::array<bool, (DISPLAY_END - DISPLAY_BASE) / 4> display_written{};
+    // The display's colour lookup table (libxenon's DC_LUT_* names, at AVIVO's offsets): 256 entries
+    // of 10-bit red, green and blue (DC_LUT_30_COLOR: red in bits 20-29, green 10-19, blue 0-9),
+    // each written at DC_LUT_RW_INDEX (+0x6488), which moves on by one after each; DC_LUT_AUTOFILL
+    // (+0x64A0) bit 0 fills it as a straight line. The scan-out looks each pixel's 8-bit red, green
+    // and blue up in it before the scaler. The kernel loads one at boot (a 2.5/2.2 power, about) and
+    // games load their own (Dishonored's fades, frame by frame). A straight line until written.
+    static constexpr u32 LUT_ENTRIES = 256;
+    std::array<u32, LUT_ENTRIES> lut = [] {
+        std::array<u32, LUT_ENTRIES> t{};
+        for (u32 i = 0; i < LUT_ENTRIES; ++i) {
+            const u32 v = (i * 1023 + 127) / 255;
+            t[i] = v << 20 | v << 10 | v;
+        }
+        return t;
+    }();
+    u32 lut_index{};
+    // The table as the scan-out takes it (under the display's lock).
+    void lut_copy(std::array<u32, LUT_ENTRIES> &out) const {
+        const display_hold hold(*this);
+        out = lut;
+    }
 
     // The command processor (xenos_cp.h): its registers in BAR0 go to it, and its writes to the
     // display block come back here (board_register).
@@ -91,7 +150,14 @@ struct core {
     // the CP's INTERRUPT packets: kept across resets.
     void *machine{};
     bool (*interrupt)(void *machine, u32 cpu_mask, char *why, size_t why_size){};
-    // The display's vertical blank, and a held ring tried again: each millisecond.
+    // The command processor's resolves kept on the GPU (XENOS::cp_port::kept_pages), to the machine.
+    void (*kept_pages)(void *machine, u32 begin, u32 end, bool on){};
+    bool (*kept_page)(void *machine, u32 physical){};
+    void (*keep_pages)(void *machine, u32 begin, u32 end, u64 serial, std::vector<u32> *taken){};
+    bool (*take_back)(void *machine, u32 begin, u32 end){};
+    // A write the CPU can see is in RAM (XENOS::cp_port::memory_written), to the machine. Any thread.
+    void (*memory_written)(void *machine){};
+    // The display's events looked for, and a held ring tried again: each millisecond.
     bool tick(u64 now, char *why, size_t why_size);
     // A ring held by a WAIT_REG_MEM tried again: the board calls it every WAIT_POLL cycles while the
     // ring is held. The packet's own poll interval (its last word, 0x100 in Direct3D's) is GPU clocks,
@@ -103,16 +169,31 @@ struct core {
         return cp.retry(why, why_size);
     }
     // The display's vertical blank interrupt (AVIVO's names, AMD's register documentation):
-    // D1MODE_VBLANK_STATUS (+0x6534) bit 0 set at each frame's start, acknowledged by writing its
+    // D1MODE_VBLANK_STATUS (+0x6534) bit 0 set where the vertical blank starts, acknowledged by writing its
     // bit 4; the summary at +0x6544 bit 0; D1MODE_INT_MASK (+0x6540) bit 0 raises the graphics
     // interrupt (the board's, `graphics_interrupt`).
     static constexpr u32 VBLANK_STATUS = 0x6534, VLINE_STATUS = 0x653c, INT_MASK = 0x6540, INT_STATUS = 0x6544;
     bool vblank_occurred{};
-    u64 vblank_frame{};
+    // The primary surface's address (+0x6110) written: the machine told after it, the display's lock let go (`changed`: to
+    // another address). A game's flip.
+    void (*surface_written)(void *machine, u32 address, bool changed){};
+    // The display's events (display_events): the times each was last looked for, and the machine
+    // time of the next (the board calls display_events when it passes).
+    // display_due is read without the display's lock (the timeline asks whether it has passed).
+    u64 vblank_checked{}, vline_checked{};
+    std::atomic<u64> display_due{};
+    // The vertical blanks raised, the machine time the last was due at (frame_origin + n periods + its line's offset), and
+    // those that fell together with a later one (two due between two looks: one interrupt for both).
+    u64 vblanks{}, vblank_at{}, vblanks_merged{}, vblanks_unseen{}; // unseen: raised with the last not acknowledged yet
+    bool display_events(u64 now, char *why, size_t why_size);
+    [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
+    // The soft deadline (active scanout's start) of the field a flip at `now` is for: the one whose hard deadline (halfway
+    // through scanout) is still to come, so before `now` where the flip is late for it.
+    [[nodiscard]] u64 soft_deadline(u64 now) const;
+    [[nodiscard]] bool vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset) const;
     // The line compare (+0x6538): set when the line counter enters it, D1MODE_VLINE_STATUS
     // (+0x653C) bit 0 until bit 4 is written there; the summary at +0x6544 bit 16.
     bool vline_occurred{};
-    u64 vline_last{};
     // The display line counter at a machine time (xbox360_gpu.cpp); `lines`, the vertical total.
     [[nodiscard]] u64 line_counter(u64 now, u64 &lines) const;
     bool (*graphics_interrupt)(void *machine, char *why, size_t why_size){};
@@ -121,8 +202,25 @@ struct core {
     // surface offsets (+0x6124, +0x6128) and the start and end (+0x612C-0x6138), and the control word
     // (+0x6104; its bits 0-1, the depth, 2 for 32 bits). The CPU's numbers. False until
     // D1GRPH_ENABLE (+0x6100) bit 0.
+    // The display path after it (AVIVO's layout; the values the 1888 kernel writes): the CRTC's
+    // active area from its blank start and end (+0x6004 horizontal, +0x6014 vertical: start in
+    // bits 16-28, end in 0-12), the output; the viewport into the surface's window (+0x6580 start,
+    // +0x6584 size: x or width in bits 16-28, y or height in 0-12); and the scaler (+0x6590 bit 0
+    // enables it), its ratios source pixels per output pixel in 2.24 fixed point (+0x65B4
+    // horizontal, +0x65C4 vertical: 0x01800000, 1.5, for the dashboard's 960x720 on 640x480).
+    // The borders round the picture inside the active area (black), inferred from Ridge Racer 6's
+    // letterbox: with its 1280x720 at 2.0 on 640x480 it writes 60 to +0x6044 and +0x6048 (60 lines
+    // above and below a 360-line picture) and 0 to +0x604C and +0x6050; with the dashboard's 1.5
+    // crop, all four 0. Which of the first two is the top is not seen (both alike); the last two as
+    // left and right is the pattern's guess (zero in all seen). AVIVO's own (D1MODE_EXT_OVERSCAN at
+    // +0x6588, +0x658C) are not written.
     struct surface {
         u32 address, pitch, x, y, width, height, control;
+        u32 out_width, out_height;
+        u32 view_x, view_y, view_width, view_height;
+        bool scaled;
+        u32 h_ratio, v_ratio;
+        u32 border_left, border_right, border_top, border_bottom;
     };
     [[nodiscard]] bool scanout(surface &s) const;
     // A display register (+0x6000-0x65FF) as the CPU wrote it: false where never written.
@@ -133,7 +231,24 @@ struct core {
     }
     // The machine's time at the latest access or tick: for the command processor's reads of the
     // display's line counter.
-    u64 clock{};
+    std::atomic<u64> clock{};
+    // The display block's own lock (a leaf: nothing is called out of it): its registers, its events'
+    // state and the scan-out's reads. The CPUs reach the block without the GPU's lock (the kernel's
+    // vertical blank handler acknowledges it while the device thread runs the ring and waits for the
+    // renderer under that lock); the CP's writes to it (board_register) and the device thread's
+    // events take this one inside the GPU's.
+    mutable std::atomic<bool> display_busy{false};
+    struct display_hold {
+        const core &g;
+        explicit display_hold(const core &k) : g(k) {
+            while (g.display_busy.exchange(true, std::memory_order_acquire)) __builtin_arm_yield();
+        }
+        ~display_hold() { g.display_busy.store(false, std::memory_order_release); }
+        display_hold(const display_hold &) = delete;
+        display_hold &operator=(const display_hold &) = delete;
+    };
+    // Whether a BAR0 offset is the display block's: reached under its own lock only.
+    static bool is_display(u32 offset) { return offset >= DISPLAY_BASE && offset < DISPLAY_END; }
 
     void reset();
     // now: the machine's cycle count, for the display's line counter.
@@ -142,6 +257,9 @@ struct core {
 
 private:
     bool command(int ch, u32 value, char *why, size_t why_size);
+    // The display block's registers, under its lock (read and write come here first).
+    bool display_read(u32 offset, u32 &value, u64 now, char *why, size_t why_size);
+    bool display_write(u32 offset, u32 value, char *why, size_t why_size);
     // A display register by the command processor (its value the CPU's number): `handled` false
     // where the index is not the display block's.
     bool display_access(u32 index, bool writing, u32 &value, bool &handled, char *why, size_t why_size);

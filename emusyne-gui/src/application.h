@@ -31,7 +31,9 @@
 #include "bios_service.h"
 #include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
 #include "console_ui.h"
+#include "xbox_content_page.h"
 #include "xbox_saves_page.h"
+#include "xbox360_title_updates_page.h"
 #include "xbox_patches.h"
 #include "bug_report.h"
 #include "voice_audio.h"
@@ -176,7 +178,7 @@ struct imgui_emusyne_app {
     bool draw_load_progress_bar(float frac, const char *label, const char *verb = "Loading");
     // The Xbox renderer's generic pipelines, built before the machine runs: true (drawing the
     // progress) while they are, so the main loop holds the machine.
-    bool preparing_xbox_shaders();
+    bool preparing_shaders();
     // Record a just-loaded medium in the shared frontend state (Recent list, last-used dir,
     // initial-media path). Called by every load path so they all populate Recent identically.
     void remember_media(jsm::systems system, const char *path, bool is_folder);
@@ -209,8 +211,11 @@ struct imgui_emusyne_app {
     enum class xbox_disk_answer { new_or_keep, use_xemu, cancel };
     void render_xbox_disk_choice();
     void answer_xbox_disk_choice(xbox_disk_answer answer);
-    static const char *xbox_disk_choice_text(bool change);
-    static const char *xbox_disk_answer_label(xbox_disk_answer answer, bool change);
+    // x360: the Xbox 360's question (a hard drive for its profiles and saves), not the Xbox's.
+    static const char *xbox_disk_choice_text(bool change, bool x360 = false);
+    static const char *xbox_disk_answer_label(xbox_disk_answer answer, bool change, bool x360 = false);
+    void answer_x360_disk_choice(xbox_disk_answer answer);
+    static std::string own_x360_drive_path(const AppSettings &settings);
     // 5.1 surround sound, asked once at the first Xbox start (not after a skip): preselected to the platform's
     // default. answer: 1 yes, 0 no, -1 skipped (the default stays, unset).
     bool surround_question_open{};
@@ -337,7 +342,7 @@ struct imgui_emusyne_app {
         bool shared_answered{};
         std::string shared_folder; // empty: without it
     } bundle_answers;
-    // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
+    // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder ("" in a build without the Xbox).
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
     [[nodiscard]] bool can_change_xbox_disk() const;
@@ -449,6 +454,8 @@ struct imgui_emusyne_app {
     // The performance line under the display (the Xbox's, for now): host and guest frame rates, speed,
     // and each emulated frame's CPU and GPU time.
     void update_perf_line();
+    void update_perf_line_others();
+    void update_perf_line_x360();
     void tick_perf_log(const ImGuiIO &io);
     [[nodiscard]] std::string perf_log_file() const;
     void open_perf_log_folder() const;
@@ -484,6 +491,11 @@ struct imgui_emusyne_app {
     struct NVxx_host_renderer *xbox_host_renderer{};
     void *xbox_host_renderer_core{};  // the machine it draws for
     void retire_xbox_host_renderer(); // deletes it with its display imports and inspector frames
+    // The Xbox 360's Xenos: drawn by its host renderer (headless's) into guest RAM, shown by the
+    // machine's scan-out. Retired before its machine goes.
+    struct xenos_host_renderer *x360_host_renderer{};
+    void *x360_host_renderer_core{};
+    void retire_x360_host_renderer();
     // A screenshot of a picture rendered above 1x, written on its own thread, which is joined before the renderer goes.
     // Each joins the one before it.
     std::thread screenshot_writer;
@@ -508,6 +520,11 @@ struct imgui_emusyne_app {
     void take_xbox_capture(bool window_open);
     void render_xbox_inspector();
     void destroy_xbox_inspector();
+    // The Xbox 360's Render Inspector (x360_render_inspector.cpp): captures of the next frames (the
+    // command processor's dumps, with EDRAM's seeds) drawn again on a renderer of its own.
+    struct x360_inspector_state *x360_inspector{};
+    void render_x360_inspector();
+    void destroy_x360_inspector();
     void forget_xbox_inspector_frames();  // its machine's renderer going
     // Under dynamic timing the host renderer composes the display itself, and this window shows its
     // newest frame from an image of its own, copied on the GPU: each of the renderer's display slots
@@ -915,9 +932,10 @@ struct imgui_emusyne_app {
     void gui_mt_start();                                       // set the machine up + spawn the emu thread (idempotent)
     void el1_start_failed(std::string reason);                 // a resident start that failed: why, for the log and the window
     bool el1_stop_ends_app();                                  // a stopped resident run: true where Emusyne ends here
-    // An Xbox's emu thread waits for its renderer's generic pipelines: gui_mt_start set up
-    // everything else, and preparing_xbox_shaders starts it (start_emu_thread) once they are built.
+    // An Xbox's emu thread waits for its renderer's generic pipelines, a 360's for the game's saved shaders: gui_mt_start
+    // set up everything else, and preparing_shaders starts it (start_emu_thread) once they are built.
     bool emu_start_pending{};
+    u64 shaders_from_ns{}; // when a 360's began
     void start_emu_thread();
     void gui_mt_stop();                                        // park+join the emu thread
 
@@ -1031,10 +1049,13 @@ struct imgui_emusyne_app {
     struct {
         bool open{};
         bool change{};
+        bool x360{}; // the Xbox 360's drive (answer_x360_disk_choice)
         std::string error;
         std::string media;
     } xbox_disk_choice;
     std::string xbox_disk_override;
+    // The Xbox 360's hard drive the question just chose, for the start it asked for.
+    std::string x360_disk_override;
     std::string pending_xbox_launch;
     // A machine is built only once the one before it is torn down (reap_fsys, at the top of the next
     // frame): its VM, memory, disc copies, renderer and files go first, then this starts the new one.
@@ -1067,8 +1088,20 @@ struct imgui_emusyne_app {
     // The Xbox's game saves (xbox_saves_page): System > Xbox Saves.
     void render_xbox_saves_window();
     void render_xbox_save_manager();
+    // The Xbox 360's title updates and downloads (xbox360_title_updates_page): System > Game Content.
+    void render_xbox360_title_updates_window();
+    // Before a 360 starts: the disc's game brought in line on its drive from the game content library.
+    void sync_xbox360_game_content();
+    xbox360_title_updates_page xbox360_updates;
+    bool show_xbox360_updates{};
+    bool xbox360_updates_was_showing{};
+    int xbox360_updates_power{-1};
     void render_xbox_saves_page(xbox_saves_page &page);
     xbox_saves_page xbox_saves;
+    // Its Game Content tab (xbox_content_page): the library's content and updates and what the disk holds.
+    void render_xbox_content_tab();
+    xbox_content_page xbox_content;
+    bool xbox_content_listed{}; // read since the window opened or the Xbox powered on or off
     bool show_xbox_saves{};
     bool xbox_saves_was_showing{};
     int xbox_saves_power{-1}; // the machine's power state when the list was read

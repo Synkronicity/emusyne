@@ -1792,7 +1792,20 @@ void AppSettings::set_xbox_hard_disk(const std::string &path)
     else if (m_ini.has("xbox_hard_disk")) m_ini["xbox_hard_disk"].remove("path");
     save();
 }
-
+std::string AppSettings::get_xbox360_hard_disk() const
+{
+    if (!m_ini.has("xbox360_hard_disk")) return {};
+    const auto &section = ini_section("xbox360_hard_disk");
+    return section.has("path") ? section.get("path") : std::string();
+}
+void AppSettings::set_xbox360_hard_disk(const std::string &path)
+{
+    const std::string kept = usage_path(path.c_str());
+    if (kept.find_first_of("\r\n") != std::string::npos || kept == get_xbox360_hard_disk()) return;
+    if (!kept.empty()) m_ini["xbox360_hard_disk"]["path"] = kept;
+    else if (m_ini.has("xbox360_hard_disk")) m_ini["xbox360_hard_disk"].remove("path");
+    save();
+}
 void AppSettings::choose_xbox_hard_disk(const std::string &path)
 {
     if (path.find_first_of("\r\n") != std::string::npos) return;
@@ -2706,6 +2719,15 @@ Binding AppSettings::get_default_kbd(const char* core_key, int dbcid) const
             case DBCID_co_fire2: return kb(ImGuiKey_X); // A
             case DBCID_co_fire3: return kb(ImGuiKey_A); // Y
             case DBCID_co_fire4: return kb(ImGuiKey_S); // X
+            case DBCID_co_shoulder_left: return kb(ImGuiKey_Q);
+            case DBCID_co_shoulder_right: return kb(ImGuiKey_W);
+            default: break;
+        }
+    } else if (family_id == "xbox360") {
+        // Its Guide button is fire1 (xbox360_controller.cpp): G, not the fallback's Z, the X button's
+        // (face west) key.
+        switch (dbcid) {
+            case DBCID_co_fire1: return kb(ImGuiKey_G); // Guide
             case DBCID_co_shoulder_left: return kb(ImGuiKey_Q);
             case DBCID_co_shoulder_right: return kb(ImGuiKey_W);
             default: break;

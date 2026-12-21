@@ -1,0 +1,609 @@
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <thread>
+
+#ifndef _WIN32
+#include <csignal>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+#endif
+
+#include "disc_image.h"
+#include "game_content.h"
+#include "xbox360_game_content.h"
+
+namespace fs = std::filesystem;
+
+namespace xbox360_game_content {
+
+namespace {
+
+bool fail(std::string &error, std::string why) {
+    error = std::move(why);
+    return false;
+}
+
+int seek(std::FILE *f, u64 at) {
+#ifdef _WIN32
+    return _fseeki64(f, static_cast<__int64>(at), SEEK_SET);
+#else
+    return fseeko(f, static_cast<off_t>(at), SEEK_SET);
+#endif
+}
+
+
+std::string hex8(u32 v) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%08X", v);
+    return text;
+}
+
+// A file on the host read through xbox360_content's reader.
+struct host_file {
+    std::FILE *f{};
+    u64 bytes{};
+    ~host_file() {
+        if (f) std::fclose(f);
+    }
+    bool open(const fs::path &path) {
+        f = std::fopen(path.string().c_str(), "rb");
+        std::error_code ec;
+        bytes = f ? fs::file_size(path, ec) : 0;
+        return f && !ec;
+    }
+    xbox360_content::reader reader() {
+        return [this](u64 offset, std::span<u8> out) {
+            return offset <= bytes && out.size() <= bytes - offset && !seek(f, offset) &&
+                   std::fread(out.data(), 1, out.size(), f) == out.size();
+        };
+    }
+};
+
+xbox360_content::reader memory_reader(const std::vector<u8> &bytes) {
+    return [&bytes](u64 offset, std::span<u8> out) {
+        if (offset > bytes.size() || out.size() > bytes.size() - offset) return false;
+        std::memcpy(out.data(), bytes.data() + offset, out.size());
+        return true;
+    };
+}
+
+// A small JSON reader: XboxUnity's listing is all it reads.
+struct json {
+    enum kind_t { null_v, bool_v, number_v, string_v, array_v, object_v } kind{null_v};
+    std::string text; // a string's, or a number's digits
+    std::vector<json> items;              // an array's
+    std::vector<std::string> keys;        // an object's, with its values in items
+
+    [[nodiscard]] const json *get(std::string_view key) const {
+        for (size_t i = 0; i < keys.size() && i < items.size(); ++i)
+            if (keys[i] == key) return &items[i];
+        return nullptr;
+    }
+    // A member as text: a string's own, a number's digits.
+    [[nodiscard]] std::string str(std::string_view key) const {
+        const json *v = get(key);
+        return v && (v->kind == string_v || v->kind == number_v) ? v->text : std::string();
+    }
+};
+
+struct json_parser {
+    const std::string &s;
+    size_t at{};
+    u32 depth{};
+
+    void space() {
+        while (at < s.size() && (s[at] == ' ' || s[at] == '\t' || s[at] == '\n' || s[at] == '\r')) ++at;
+    }
+    bool literal(const char *word) {
+        const size_t n = std::strlen(word);
+        if (s.compare(at, n, word)) return false;
+        at += n;
+        return true;
+    }
+    bool string(std::string &out) {
+        if (at >= s.size() || s[at] != '"') return false;
+        ++at;
+        while (at < s.size() && s[at] != '"') {
+            char c = s[at++];
+            if (c != '\\') {
+                out += c;
+                continue;
+            }
+            if (at >= s.size()) return false;
+            c = s[at++];
+            switch (c) {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                if (at + 4 > s.size()) return false;
+                const u32 code = static_cast<u32>(std::strtoul(s.substr(at, 4).c_str(), nullptr, 16));
+                at += 4;
+                if (code < 0x80) {
+                    out += static_cast<char>(code);
+                } else if (code < 0x800) {
+                    out += static_cast<char>(0xC0 | code >> 6);
+                    out += static_cast<char>(0x80 | (code & 0x3F));
+                } else {
+                    out += static_cast<char>(0xE0 | code >> 12);
+                    out += static_cast<char>(0x80 | (code >> 6 & 0x3F));
+                    out += static_cast<char>(0x80 | (code & 0x3F));
+                }
+                break;
+            }
+            default: out += c;
+            }
+        }
+        if (at >= s.size()) return false;
+        ++at;
+        return true;
+    }
+    bool value(json &out) {
+        if (++depth > 32) return false;
+        space();
+        if (at >= s.size()) return false;
+        const char c = s[at];
+        bool ok = true;
+        if (c == '{') {
+            out.kind = json::object_v;
+            ++at;
+            space();
+            if (at < s.size() && s[at] == '}') {
+                ++at;
+            } else {
+                for (;;) {
+                    std::string key;
+                    json v;
+                    space();
+                    if (!string(key)) return false;
+                    space();
+                    if (at >= s.size() || s[at++] != ':' || !value(v)) return false;
+                    out.keys.push_back(std::move(key));
+                    out.items.push_back(std::move(v));
+                    space();
+                    if (at < s.size() && s[at] == ',') {
+                        ++at;
+                        continue;
+                    }
+                    if (at < s.size() && s[at] == '}') {
+                        ++at;
+                        break;
+                    }
+                    return false;
+                }
+            }
+        } else if (c == '[') {
+            out.kind = json::array_v;
+            ++at;
+            space();
+            if (at < s.size() && s[at] == ']') {
+                ++at;
+            } else {
+                for (;;) {
+                    json v;
+                    if (!value(v)) return false;
+                    out.items.push_back(std::move(v));
+                    space();
+                    if (at < s.size() && s[at] == ',') {
+                        ++at;
+                        continue;
+                    }
+                    if (at < s.size() && s[at] == ']') {
+                        ++at;
+                        break;
+                    }
+                    return false;
+                }
+            }
+        } else if (c == '"') {
+            out.kind = json::string_v;
+            ok = string(out.text);
+        } else if (literal("true") || literal("false")) {
+            out.kind = json::bool_v;
+        } else if (literal("null")) {
+            out.kind = json::null_v;
+        } else {
+            out.kind = json::number_v;
+            const size_t start = at;
+            while (at < s.size() && std::strchr("+-0123456789.eE", s[at])) ++at;
+            out.text = s.substr(start, at - start);
+            ok = at > start;
+        }
+        --depth;
+        return ok;
+    }
+};
+
+bool offer_from(const json &u, u32 media_id, xboxunity::offer &out) {
+    if (u.kind != json::object_v) return false;
+    out = {};
+    out.media_id = media_id;
+    out.id = u.str("TitleUpdateID");
+    out.number = static_cast<u32>(std::strtoul(u.str("Version").c_str(), nullptr, 10));
+    out.base_version = u.str("BaseVersion");
+    out.kib = std::strtoull(u.str("Size").c_str(), nullptr, 10);
+    out.content_id = u.str("hash");
+    std::transform(out.content_id.begin(), out.content_id.end(), out.content_id.begin(),
+                   [](char c) { return static_cast<char>(std::toupper(static_cast<u8>(c))); });
+    out.uploaded = u.str("UploadDate").substr(0, 10);
+    out.name = u.str("Name");
+    // Only digits in an ID that goes into a URL.
+    return !out.id.empty() && std::all_of(out.id.begin(), out.id.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+} // namespace
+
+raw_file_io::~raw_file_io() {
+    if (file) std::fclose(file);
+}
+
+bool raw_file_io::open(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
+    file = std::fopen(path.c_str(), writable ? "r+b" : "rb");
+    if (!file) return fail(error, std::string("it could not be opened") + (writable ? " to write" : ""));
+    std::error_code ec;
+    const u64 whole = fs::file_size(path, ec);
+    can_write = writable;
+    if (ec) return fail(error, "its size could not be read");
+    if (offset > whole || (length && length > whole - offset)) return fail(error, "the drive's place in the file is past its end");
+    base = offset;
+    bytes = length ? length : whole - offset;
+    return true;
+}
+
+bool raw_file_io::read(u64 offset, std::span<u8> out) {
+    return file && offset <= bytes && out.size() <= bytes - offset && !seek(file, base + offset) &&
+           std::fread(out.data(), 1, out.size(), file) == out.size();
+}
+
+bool raw_file_io::write(u64 offset, std::span<const u8> in) {
+    return file && can_write && offset <= bytes && in.size() <= bytes - offset && !seek(file, base + offset) &&
+           std::fwrite(in.data(), 1, in.size(), file) == in.size();
+}
+
+bool raw_file_io::flush() { return file && !std::fflush(file); }
+
+std::unique_ptr<opened_drive> open_drive(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
+    auto drive = std::make_unique<opened_drive>();
+    if (!drive->io.open(path, writable, error, offset, length)) return nullptr;
+    if (!drive->data.open_xbox360_partition(drive->io, "data")) {
+        error = drive->data.error();
+        return nullptr;
+    }
+    return drive;
+}
+
+bool close_drive(opened_drive &drive, std::string &error) {
+    if (!drive.io.writable()) return true;
+    if (!drive.data.flush() || !drive.io.flush()) return fail(error, drive.data.error().empty() ? "the image could not be written" : drive.data.error());
+    return true;
+}
+
+bool disc_title(const std::string &path, xbox360_content::execution &out, std::string &error) {
+    const std::unique_ptr<disc_image> image = open_disc_image(path.c_str(), error);
+    if (!image) return false;
+    for (const u64 sectors : {u64(0), u64(16640), u64(129824)}) {
+        const u64 partition = sectors * 2048;
+        u8 magic[20];
+        if (partition + 33 * 2048 > image->size() || !image->read(partition + 32 * 2048, magic, sizeof magic) ||
+            std::memcmp(magic, "MICROSOFT*XBOX*MEDIA", 20))
+            continue;
+        const disc_image *img = image.get();
+        return xbox360_content::read_disc_title(
+            [img, partition](u64 offset, std::span<u8> o) { return img->read(partition + offset, o.data(), o.size()); },
+            image->size() - partition, out, error);
+    }
+    return fail(error, "no Xbox 360 game partition on it");
+}
+
+bool read_package(const std::string &path, std::vector<u8> &bytes, xbox360_content::content_info &out, std::string &error) {
+    std::error_code ec;
+    const u64 size = fs::file_size(path, ec);
+    if (ec) return fail(error, "it could not be read");
+    if (size > 0xFFFFFFFFull) return fail(error, "larger than the 360's drive holds in a file");
+    std::ifstream in(path, std::ios::binary);
+    bytes.resize(size);
+    if (!in.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size))) return fail(error, "it could not be read");
+    xbox360_content::package p;
+    return p.open(memory_reader(bytes), bytes.size(), error) && p.verify(error) &&
+           xbox360_content::describe_content(p, bytes.size(), fs::path(path).filename().string(), out, error);
+}
+
+bool list_library(const std::string &root, std::vector<library_item> &out, std::vector<std::string> &skipped) {
+    out.clear();
+    skipped.clear();
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return true;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.starts_with(".")) {
+            if (it->is_directory(ec)) it.disable_recursion_pending();
+            continue;
+        }
+        if (it.depth() >= 4) it.disable_recursion_pending();
+        if (!it->is_regular_file(ec) || name == game_content::choices_file) continue;
+        host_file f;
+        u8 magic[4]{};
+        if (!f.open(it->path()) || f.bytes < xbox360_content::PACKAGE_HEADER_BYTES || !f.reader()(0, magic) ||
+            (std::memcmp(magic, "CON ", 4) && std::memcmp(magic, "LIVE", 4) && std::memcmp(magic, "PIRS", 4)))
+            continue; // not a 360 package: another console's, or notes
+        xbox360_content::package p;
+        library_item item;
+        std::string why;
+        if (!p.open(f.reader(), f.bytes, why) || !xbox360_content::describe_content(p, f.bytes, name, item.info, why)) {
+            skipped.push_back(it->path().string() + ": " + why);
+            continue;
+        }
+        item.path = it->path().string();
+        out.push_back(std::move(item));
+    }
+    // Each title's folder: the deepest holding all of its files.
+    std::map<u32, std::vector<std::string>> files;
+    for (const library_item &item : out) files[item.info.title_id].push_back(item.path);
+    for (library_item &item : out) item.game_folder = game_content::common_folder(root, files[item.info.title_id]);
+    std::sort(out.begin(), out.end(), [](const library_item &a, const library_item &b) {
+        if (a.info.title_id != b.info.title_id) return a.info.title_id < b.info.title_id;
+        if (a.info.content_type != b.info.content_type) return a.info.content_type > b.info.content_type; // updates first
+        if (a.info.target_version != b.info.target_version) return a.info.target_version > b.info.target_version;
+        return a.info.file_name < b.info.file_name;
+    });
+    return true;
+}
+
+std::string game_folder_for(const std::string &root, const std::vector<library_item> &items, u32 title_id,
+                            const std::string &title_name) {
+    for (const library_item &item : items)
+        if (item.info.title_id == title_id && item.game_folder != fs::path(root).string()) return item.game_folder;
+    return (fs::path(root) / game_content::folder_name(title_name, title_id)).string();
+}
+
+bool add_to_library(const std::string &root, const std::vector<u8> &bytes, const std::string &file_name, library_item &out,
+                    std::string &error) {
+    if (!fatx::valid_name(file_name)) return fail(error, "\"" + file_name + "\" is not a name the 360's drive takes");
+    xbox360_content::package p;
+    if (!p.open(memory_reader(bytes), bytes.size(), error) || !p.verify(error) ||
+        !xbox360_content::describe_content(p, bytes.size(), file_name, out.info, error))
+        return false;
+    std::vector<library_item> items;
+    std::vector<std::string> skipped;
+    static_cast<void>(list_library(root, items, skipped));
+    for (const library_item &item : items)
+        if (item.info.content_id == out.info.content_id) {
+            out = item; // already in the library
+            return true;
+        }
+    out.game_folder = game_folder_for(root, items, out.info.title_id, out.info.title_name);
+    const fs::path dir = out.game_folder;
+    fs::path target = dir / file_name;
+    std::error_code ec;
+    for (u32 n = 2; fs::exists(target, ec); ++n) target = dir / (file_name + "_" + std::to_string(n));
+    out.path = target.string();
+    out.info.file_name = target.filename().string();
+    fs::create_directories(dir, ec);
+    if (ec) return fail(error, dir.string() + " could not be made");
+    const fs::path partial = dir / ("." + target.filename().string() + ".partial");
+    {
+        std::ofstream o(partial, std::ios::binary | std::ios::trunc);
+        if (!o.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+            return fail(error, partial.string() + " could not be written");
+    }
+    fs::rename(partial, target, ec);
+    if (ec) return fail(error, target.string() + " could not be written");
+    return true;
+}
+
+bool remove_from_library(const library_item &item, std::string &error) {
+    std::error_code ec;
+    fs::remove(item.path, ec);
+    if (ec) return fail(error, item.path + " could not be removed");
+    return true;
+}
+
+wanted wanted_for(const std::string &root, const std::vector<library_item> &items, u32 title_id) {
+    wanted out;
+    std::vector<const library_item *> updates;
+    std::string folder;
+    for (const library_item &item : items) {
+        if (item.info.title_id != title_id) continue;
+        if (folder.empty()) folder = item.game_folder;
+        if (item.info.title_update()) updates.push_back(&item);
+    }
+    if (folder.empty()) return out;
+    const game_content::choices chosen = game_content::read_choices(root, folder);
+    if (chosen.update_chosen && chosen.update.empty()) {
+        out.update_none = true;
+    } else {
+        for (const library_item *u : updates) // newest first (list_library's order)
+            if (!chosen.update_chosen || u->info.file_name == chosen.update) {
+                out.update = u;
+                break;
+            }
+        if (!out.update && !updates.empty()) out.update = updates.front(); // the chosen one gone: the newest
+    }
+    for (const library_item &item : items)
+        if (item.info.title_id == title_id && item.info.downloadable())
+            (chosen.off.count(item.info.file_name) ? out.downloads_off : out.downloads).push_back(&item);
+    return out;
+}
+
+bool sync_title(fatx::volume &data, const std::string &root, const std::vector<library_item> &items, u32 title_id,
+                const fatx::times &stamps, std::vector<std::string> &done, std::string &error) {
+    const wanted want = wanted_for(root, items, title_id);
+    if (!want.update && !want.update_none && want.downloads.empty() && want.downloads_off.empty()) return true;
+    std::vector<xbox360_content::installed_content> there;
+    std::vector<std::string> skipped;
+    if (!xbox360_content::list_content(data, there, skipped, error)) return false;
+    const auto on_drive = [&](const library_item &item) {
+        for (const xbox360_content::installed_content &c : there)
+            if (c.info.content_id == item.info.content_id) return true;
+        return false;
+    };
+    const auto install = [&](const library_item &item) {
+        std::vector<u8> bytes;
+        xbox360_content::content_info checked;
+        xbox360_content::installed_content placed;
+        if (!read_package(item.path, bytes, checked, error) ||
+            !xbox360_content::install_content(data, bytes, item.info.file_name, stamps, placed, error)) {
+            error = item.path + ": " + error;
+            return false;
+        }
+        done.push_back("on the drive: " + placed.path);
+        return true;
+    };
+    // The update: the wanted one on (install_content takes the title's others off), or none.
+    if (want.update && !on_drive(*want.update)) {
+        if (!install(*want.update)) return false;
+    } else {
+        for (const xbox360_content::installed_content &c : there)
+            if (c.info.title_update() && c.info.title_id == title_id &&
+                (want.update_none || (want.update && c.info.content_id != want.update->info.content_id))) {
+                if (!xbox360_content::remove_content(data, c.path, error)) return false;
+                done.push_back("off the drive: " + c.path);
+            }
+    }
+    for (const library_item *d : want.downloads)
+        if (!on_drive(*d) && !install(*d)) return false;
+    for (const library_item *d : want.downloads_off)
+        for (const xbox360_content::installed_content &c : there)
+            if (c.info.content_id == d->info.content_id) {
+                if (!xbox360_content::remove_content(data, c.path, error)) return false;
+                done.push_back("off the drive: " + c.path);
+            }
+    return true;
+}
+
+bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, const std::string &root,
+                   std::vector<std::string> &done, std::string &error, u64 drive_offset, u64 drive_length) {
+    done.clear();
+    if (drive_path.empty() || disc_path.empty() || root.empty()) return true;
+    xbox360_content::execution title;
+    std::string why;
+    if (!disc_title(disc_path, title, why)) return true; // not a 360 game disc: nothing of a game to bring
+    std::vector<library_item> items;
+    std::vector<std::string> skipped;
+    if (!list_library(root, items, skipped)) return true;
+    if (std::none_of(items.begin(), items.end(), [&](const library_item &i) { return i.info.title_id == title.title_id; }))
+        return true;
+    std::unique_ptr<opened_drive> drive = open_drive(drive_path, true, error, drive_offset, drive_length);
+    if (!drive) return false;
+    return sync_title(drive->data, root, items, title.title_id, now_stamps(), done, error) && close_drive(*drive, error);
+}
+
+fatx::times now_stamps() {
+    const std::time_t t = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &t);
+#else
+    localtime_r(&t, &local);
+#endif
+    const u32 stamp = fatx::encode_time({u32(local.tm_year + 1900), u32(local.tm_mon + 1), u32(local.tm_mday),
+                                         u32(local.tm_hour), u32(local.tm_min), u32(local.tm_sec)},
+                                        fatx::xbox360_epoch);
+    return {stamp, stamp, stamp};
+}
+
+namespace xboxunity {
+
+std::string list_url(u32 title_id) { return "https://xboxunity.net/Resources/Lib/TitleUpdateInfo.php?titleid=" + hex8(title_id); }
+
+std::string download_url(const std::string &update_id) {
+    return "https://xboxunity.net/Resources/Lib/TitleUpdate.php?tuid=" + update_id;
+}
+
+bool parse_listing(const std::string &text, std::vector<offer> &out, std::string &error) {
+    out.clear();
+    json root;
+    json_parser parser{text};
+    if (text.find_first_not_of(" \t\r\n") == std::string::npos) return true; // nothing listed
+    if (!parser.value(root) || root.kind != json::object_v) return fail(error, "XboxUnity's answer is not the JSON it gives");
+    const std::string type = root.str("Type");
+    if (type == "1") {
+        const json *medias = root.get("MediaIDS");
+        if (!medias || medias->kind != json::array_v) return true;
+        for (const json &m : medias->items) {
+            const u32 media = static_cast<u32>(std::strtoul(m.str("MediaID").c_str(), nullptr, 16));
+            if (const json *updates = m.get("Updates"); updates && updates->kind == json::array_v)
+                for (const json &u : updates->items)
+                    if (offer o; offer_from(u, media, o)) out.push_back(std::move(o));
+        }
+    } else if (type == "2") {
+        const json *updates = root.get("Updates");
+        if (updates && updates->kind == json::array_v)
+            for (const json &u : updates->items)
+                if (offer o; offer_from(u, static_cast<u32>(std::strtoul(u.str("MediaID").c_str(), nullptr, 16)), o))
+                    out.push_back(std::move(o));
+    } else if (!type.empty() || root.get("MediaIDS") || root.get("Updates")) {
+        return fail(error, "XboxUnity answered in a shape not known here (Type " + type + ")");
+    }
+    std::stable_sort(out.begin(), out.end(), [](const offer &a, const offer &b) {
+        return a.media_id != b.media_id ? a.media_id < b.media_id : a.number > b.number;
+    });
+    return true;
+}
+
+bool fetch(const std::string &url, const std::string &path, const std::string &headers_path,
+           const std::atomic<bool> *cancel, std::string &error) {
+    std::vector<std::string> args{"curl", "-fsSL", "--retry", "2", "--connect-timeout", "15", "-A", "emusyne",
+                                  "-e", "https://xboxunity.net/", "-o", path};
+    if (!headers_path.empty()) args.insert(args.end(), {"-D", headers_path});
+    args.push_back(url);
+#ifndef _WIN32
+    std::vector<char *> argv;
+    for (std::string &a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, "curl", nullptr, nullptr, argv.data(), environ)) return fail(error, "curl could not be started");
+    int status = 0;
+    for (;;) {
+        const pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) break;
+        if (done < 0) return fail(error, "curl was lost");
+        if (cancel && cancel->load()) {
+            kill(pid, SIGTERM);
+            waitpid(pid, &status, 0);
+            return fail(error, "cancelled");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+        return fail(error, "the download failed (curl " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")");
+#else
+    std::string command;
+    for (const std::string &a : args) command += "\"" + a + "\" ";
+    if (std::system(command.c_str())) return fail(error, "the download failed (network error, or curl is missing)");
+    if (cancel && cancel->load()) return fail(error, "cancelled");
+#endif
+    return true;
+}
+
+std::string file_name_from_headers(const std::string &headers_path) {
+    std::ifstream in(headers_path);
+    std::string line, name;
+    while (std::getline(in, line)) {
+        std::string lower = line;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<u8>(c))); });
+        if (!lower.starts_with("content-disposition:")) continue;
+        const size_t at = lower.find("filename=");
+        if (at == std::string::npos) continue;
+        name = line.substr(at + 9);
+        while (!name.empty() && (name.back() == '\r' || name.back() == ' ' || name.back() == ';')) name.pop_back();
+        if (name.size() >= 2 && name.front() == '"' && name.back() == '"') name = name.substr(1, name.size() - 2);
+        name = fs::path(name).filename().string();
+    }
+    return fatx::valid_name(name) ? name : std::string();
+}
+
+} // namespace xboxunity
+
+} // namespace xbox360_game_content

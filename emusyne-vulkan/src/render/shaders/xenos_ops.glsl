@@ -9,11 +9,55 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint texture_binding[32]; // each texture slot's image among the draw's (Metal binds 16 a stage)
     uint alpha_test;          // bit 3 on, bits 0-2 the function (RB_COLORCONTROL's)
     float alpha_ref;          // RB_ALPHA_REF
+    uint guards_met[2];       // the vertex shader's guards the boolean constants meet, the pixel shader's
+    int window_offset[2];     // PA_SC_WINDOW_OFFSET where the draw's positions are moved by it, else 0
+    uint primitive;           // 1 points, 2 lines, 0 the rest (the generated parameters' signs)
+    float color_scale[4];     // each colour target's 2^(RB_COLORn_INFO's exponent bias): its output times it
+    uint loops[32];           // the loop constants (0x4908-0x4927): count bits 0-7, aL's start 8-15, its step 16-23
+    uint color_clamp;         // target i held as half floats, its colour as its own format holds it: bit i 2:10:10:10 unsigned normalised, 4 + i 7e3, 8 + i 16:16:16:16 fixed; 12 + i an 8:8:8:8 gamma target's (its colour gamma-encoded)
+    uint guards_met_hi[2];    // each stage's guards 32-63 met (guards_met: 0-31)
+    uvec4 fetch_fast[32];     // each texture slot's fetch worked out once a draw (xenos_fetch_result, xenos_lod)
 } xenos_constants;
 
-layout(set = 0, binding = 2) uniform sampler2D xenos_textures[16];
+layout(set = 1, binding = 0) uniform sampler2D xenos_textures[16];
 
 vec4 xenos_constant(const uint index) { return xenos_constants.alu[index]; }
+// A constant addressed by a0: its index (the pixel shader's from 256) plus a0, wrapped within the
+// stage's 256 (inferred: what the chip does past them has no source).
+vec4 xenos_constant_relative(const uint index, const float a0) {
+    return xenos_constants.alu[(index & 256u) | (uint(int(index & 255u) + int(a0)) & 255u)];
+}
+// The address register a0 as maxa and maxas set it (rounded) and maxasf (floored), clamped to
+// -256..255 (Xenia's ucode.h definitions).
+float xenos_a0_round(const float a) { return clamp(floor(a + 0.5), -256.0, 255.0); }
+float xenos_a0_floor(const float a) { return clamp(floor(a), -256.0, 255.0); }
+// 1 where guard `bit % 32` of the shader's (bit / 32: 0 the vertex shader's, 1 the pixel shader's)
+// is met at the draw, else 0.
+// Guard n of a stage (0 vertex, 1 pixel) at bit 64 stage + n: its first 32 in guards_met, the next in
+// guards_met_hi.
+float xenos_guard(const uint bit) {
+    const uint stage = bit >> 6u, n = bit & 63u;
+    const uint word = n < 32u ? xenos_constants.guards_met[stage] : xenos_constants.guards_met_hi[stage];
+    return float((word >> (n & 31u)) & 1u);
+}
+// Loops (the translator makes each a structured loop, its counter i a float from 0): iteration i of
+// loop constant `id` runs where i is below the constant's count and `live` (its guard) is not 0.
+bool xenos_loop_runs(const uint id, const float i, const float live) {
+    // id 32: a do-while (UCODE::DO_WHILE), up to 256 iterations, ended by its predicated break.
+    return live != 0.0 && i < (id >= 32u ? 256.0 : float(xenos_constants.loops[id] & 255u));
+}
+// aL at iteration i: the constant's start, or `outer` (the enclosing loop's aL) where the loop
+// repeats it, plus i times its step (signed).
+float xenos_loop_address(const uint id, const float i, const float outer, const float repeat) {
+    if (id >= 32u) return outer; // a do-while: the enclosing loop's aL
+    const uint c = xenos_constants.loops[id];
+    return (repeat != 0.0 ? outer : float((c >> 8) & 255u)) + i * float(int(c << 8) >> 24);
+}
+// The next iteration, or 256 (past any count) where the loop_end's predicated break holds: brk 1
+// where p0 is 0, 2 where it is 1. Per pixel: the chip breaks only once all 64 of a vector's do.
+float xenos_loop_next(const float i, const float p0, const uint brk) {
+    return brk != 0u && p0 == float(brk - 1u) ? 256.0 : i + 1.0;
+}
 vec4 xenos_abs(const vec4 a) { return abs(a); }
 vec4 xenos_saturate(const vec4 a) { return clamp(a, 0.0, 1.0); }
 
@@ -46,6 +90,17 @@ vec4 xenos_v_dp4(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_d
 vec4 xenos_v_dp3(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 3u)); }
 vec4 xenos_v_dp2add(const vec4 a, const vec4 b, const vec4 c) { return vec4(xenos_dot_legacy(a, b, 2u) + c.x); }
 vec4 xenos_v_max4(const vec4 a, const vec4 b, const vec4 c) { return vec4(max(max(a.x, a.y), max(a.z, a.w))); }
+// dst: (1, a.y * b.y, a.z, b.w). maxa: the per-component maximum (it also sets a0, from a.w).
+vec4 xenos_v_dst(const vec4 a, const vec4 b, const vec4 c) { return vec4(1.0, xenos_mul_legacy(a, b).y, a.z, b.w); }
+vec4 xenos_v_maxa(const vec4 a, const vec4 b, const vec4 c) { return mix(b, a, greaterThanEqual(a, b)); }
+// cube (written `cube r, v.zzxy, v.yxzz`): the direction (x, y, z) is a's .z, .w, .x; the result
+// (T, S, 2 |major axis|, face 0-5: +x -x +y -y +z -z), by the face selection AMD's R600 ISA gives.
+vec4 xenos_v_cube(const vec4 a, const vec4 b, const vec4 c) {
+    const vec3 v = vec3(a.z, a.w, a.x), m = abs(v);
+    if (m.z >= m.x && m.z >= m.y) return vec4(-v.y, v.z < 0.0 ? -v.x : v.x, 2.0 * m.z, v.z < 0.0 ? 5.0 : 4.0);
+    if (m.y >= m.x) return vec4(v.y < 0.0 ? -v.z : v.z, v.x, 2.0 * m.y, v.y < 0.0 ? 3.0 : 2.0);
+    return vec4(-v.y, v.x < 0.0 ? v.z : -v.z, 2.0 * m.x, v.x < 0.0 ? 1.0 : 0.0);
+}
 
 // Scalar operations (Xenia's ucode.h gives each one's definition): `a`, `b` and the previous
 // scalar result `ps`.
@@ -82,6 +137,8 @@ float xenos_s_rsqc(const float a, const float b, const float ps) { return xenos_
 float xenos_s_rsqf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), 0.0); }
 float xenos_s_rsq(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : inversesqrt(a); }
 float xenos_s_subs(const float a, const float b, const float ps) { return a - b; }
+float xenos_s_maxas(const float a, const float b, const float ps) { return a >= b ? a : b; }
+float xenos_s_maxasf(const float a, const float b, const float ps) { return a >= b ? a : b; }
 float xenos_s_subs_prev(const float a, const float b, const float ps) { return a - ps; }
 float xenos_s_sqrt(const float a, const float b, const float ps) { return sqrt(a); }
 float xenos_s_mulsc(const float a, const float b, const float ps) { return xenos_mul_scalar(a, b); }
@@ -100,7 +157,8 @@ float xenos_every_scalar(const float v) {
            xenos_s_log(v, v, v) + xenos_s_rcpc(v, v, v) + xenos_s_rcpf(v, v, v) + xenos_s_rcp(v, v, v) +
            xenos_s_rsqc(v, v, v) + xenos_s_rsqf(v, v, v) + xenos_s_rsq(v, v, v) + xenos_s_subs(v, v, v) +
            xenos_s_subs_prev(v, v, v) + xenos_s_sqrt(v, v, v) + xenos_s_mulsc(v, v, v) + xenos_s_addsc(v, v, v) +
-           xenos_s_subsc(v, v, v) + xenos_s_sin(v, v, v) + xenos_s_cos(v, v, v) + xenos_saturate_scalar(v);
+           xenos_s_subsc(v, v, v) + xenos_s_sin(v, v, v) + xenos_s_cos(v, v, v) + xenos_saturate_scalar(v) +
+           xenos_s_maxas(v, v, v) + xenos_s_maxasf(v, v, v) + xenos_a0_round(v) + xenos_a0_floor(v);
 }
 
 // The predicate p0 (0 or 1) and the operations that set it (Xenia's ucode.h definitions): each one's
@@ -129,6 +187,23 @@ float xenos_sp_setp_inv(const float a) { return a == 1.0 ? 1.0 : 0.0; }
 float xenos_sp_setp_pop(const float a) { return a - 1.0 <= 0.0 ? 1.0 : 0.0; }
 float xenos_sp_setp_clr(const float a) { return 0.0; }
 float xenos_sp_setp_rstr(const float a) { return a == 0.0 ? 1.0 : 0.0; }
+// The pixel kills (vector 24-27 against b, scalar 35-39 against 0 or 1): 1 where they compare true,
+// else 0; the pixel discarded there where the gate (the vector's c.x, the scalar's b: 1 where the
+// instruction runs) is set. Not in vertex shaders (the parser refuses them there).
+#ifdef XENOS_VERTEX
+#define XENOS_KILL(k, gate)
+#else
+#define XENOS_KILL(k, gate) if ((k) && (gate) != 0.0) discard
+#endif
+vec4 xenos_v_kill_eq(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(equal(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+vec4 xenos_v_kill_gt(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(greaterThan(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+vec4 xenos_v_kill_ge(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(greaterThanEqual(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+vec4 xenos_v_kill_ne(const vec4 a, const vec4 b, const vec4 c) { const bool k = any(notEqual(a, b)); XENOS_KILL(k, c.x); return vec4(k ? 1.0 : 0.0); }
+float xenos_s_kills_eq(const float a, const float b, const float ps) { const bool k = a == 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_gt(const float a, const float b, const float ps) { const bool k = a > 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_ge(const float a, const float b, const float ps) { const bool k = a >= 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_ne(const float a, const float b, const float ps) { const bool k = a != 0.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
+float xenos_s_kills_one(const float a, const float b, const float ps) { const bool k = a == 1.0; XENOS_KILL(k, b); return k ? 1.0 : 0.0; }
 // A predicated instruction's result: the new value where p0 is its condition, else the old.
 vec4 xenos_pick(const vec4 n, const vec4 o, const float p, const float want) { return p == want ? n : o; }
 float xenos_pick_scalar(const float n, const float o, const float p, const float want) { return p == want ? n : o; }
@@ -149,26 +224,291 @@ float xenos_select(const vec4 v, const uint s) {
     return s == 0u ? v.x : s == 1u ? v.y : s == 2u ? v.z : s == 3u ? v.w : s == 5u ? 1.0 : 0.0;
 }
 
-// A 2D texture fetch: the constant's swizzle (dword 3, bits 1-12) applied to what the image holds.
-vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized) {
-    vec2 uv = coord.xy;
-    if (denormalized != 0u) uv /= vec2(textureSize(xenos_textures[xenos_constants.texture_binding[slot]], 0));
-#ifdef XENOS_VERTEX
-    const vec4 t = textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, 0.0);
-#else
-    const vec4 t = texture(xenos_textures[xenos_constants.texture_binding[slot]], uv);
-#endif
-    const uint swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
+// The fetch constant's component signs (dword 0, bits 2-9: X, Y, Z, W, two bits each) and number
+// format (dword 3, bit 0: integer), on what the image holds (8 bits a component, read as unsigned):
+// 0 unsigned; 1 signed (the stored byte as two's complement, over 127 and clamped at -1 unless
+// integer); 2 unsigned biased (2 v - 1); 3 gamma (xenos_gamma_to_linear). Integer:
+// the stored byte itself, not over 255. After filtering, so texels either side of 0x80 filter as
+// unsigned. Then the exponent adjust (dword 3 bits 13-18, signed): times 2^n.
+// The renderer decodes 16:16, 16:16:16:16 and 2:10:10:10 (and as 16:16:16:16) to floats with
+// their signs and exponent adjust already; float formats (16-bit float and _EXPAND, 32-bit float,
+// 24:8 depth) carry their own sign and value, so the signs mean nothing there.
+// Xenos's gamma (a component's sign 3) to linear: a piecewise-linear curve over the 8-bit code g,
+// each segment twice the slope of the one before (Xenia's notes give the curve): g / 1024 below 64,
+// (g - 32) / 512 to 95, (g - 64) / 256 to 191, (g - 128) / 128 from 192. Near linear in the darks,
+// where 2.2 (taken here before, to 2026-12-09) made them up to four times darker. Applied after
+// filtering (the hardware converts each texel before): exact within a segment.
+float xenos_gamma_to_linear(const float t) {
+    const float g = clamp(t, 0.0, 1.0) * 255.0;
+    return g < 64.0 ? g / 1024.0 : g < 96.0 ? (g - 32.0) / 512.0 : g < 192.0 ? (g - 64.0) / 256.0 : (g - 128.0) / 128.0;
+}
+
+// What the chip returns in a format's missing components (Xenia's host swizzles for its formats):
+// a one-component format's X in all four (RRRR: 8, 16, 32-bit, the depth formats, DXT3A, DXT5A), a
+// two-component format's X Y Y Y (RGGG: 8:8, 16:16, 32:32, DXN, CTX1), the three-component packed
+// formats' X Y Z Z (RGBB: 5:6:5, 6:5:5, 10:11:11, 11:11:10, 32:32:32 float). The host's images hold
+// 0 and 1 there: a greyscale texture read red (Halo 3's bark and ground).
+vec4 xenos_format_channels(const uint format, const vec4 t) {
+    if (format <= 2u || format == 8u || format == 9u || (format >= 22u && format <= 24u) || format == 27u || format == 30u ||
+        format == 33u || format == 36u || format == 58u || format == 59u)
+        return t.xxxx;
+    if (format == 10u || format == 25u || format == 28u || format == 31u || format == 34u || format == 37u || format == 49u || format == 60u)
+        return t.xyyy;
+    if (format == 4u || format == 5u || format == 16u || format == 17u || format == 55u || format == 56u || format == 57u) return t.xyzz;
+    return t;
+}
+
+vec4 xenos_texel_signs(const uint slot, const vec4 texel) {
+    const uint format = xenos_constants.fetch[6u * slot + 1u] & 0x3fu;
+    const vec4 t = xenos_format_channels(format, texel);
+    if (format == 24u || format == 25u || format == 26u || format == 7u || format == 54u || format == 16u || format == 17u || format == 55u || format == 56u) return t;
+    const int adjust = int(xenos_constants.fetch[6u * slot + 3u] << 13) >> 26;
+    const float scale = adjust != 0 ? exp2(float(adjust)) : 1.0;
+    const uint signs = (xenos_constants.fetch[6u * slot] >> 2) & 0xffu;
+    const bool integer = (xenos_constants.fetch[6u * slot + 3u] & 1u) != 0u;
+    const bool float_format = format == 22u || format == 23u || format == 27u || format == 28u || format == 29u || format == 30u || format == 31u || format == 32u ||
+                              format == 36u || format == 37u || format == 38u;
+    if ((signs == 0u && !integer) || float_format) return t * scale;
+    vec4 r = t;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint m = (signs >> (2u * i)) & 3u;
+        const float b = floor(t[i] * 255.0 + 0.5);
+        if (m == 0u && integer) {
+            r[i] = b;
+        } else if (m == 1u) {
+            const float s = b >= 128.0 ? b - 256.0 : b;
+            r[i] = integer ? s : max(s / 127.0, -1.0);
+        } else if (m == 2u) {
+            r[i] = t[i] * 2.0 - 1.0;
+        } else if (m == 3u) {
+            r[i] = xenos_gamma_to_linear(t[i]);
+        }
+    }
+    return r * scale;
+}
+
+// A texture fetch's result from what was sampled: the constant's component signs and exponent adjust
+// (xenos_texel_signs), then its swizzle (dword 3, bits 1-12). The renderer works each slot out once a
+// draw (fetch_fast; xenos_renderer_vk.cpp fetch_fast_of): x bit 0 where the signs only scale (no
+// signs and not integer, a float format, or one decoded with its signs already), bits 1-12 then the
+// swizzle over the image's own components (the format's missing ones folded in); y that scale. That
+// case is one multiply here, the rest as before. Far Cry 3's lighting shader (~126 fetches a pixel)
+// spent more than half its time on them. `plain` (a constant the translator gives: every slot the draw's
+// pixel shader samples is that case, recipe::depth_export bit 2): the rest compiled out, as its code
+// inlined at each fetch still cost those shaders about half their time.
+vec4 xenos_fetch_result(const uint slot, const vec4 sampled, const uint plain) {
+    const uvec4 f = xenos_constants.fetch_fast[slot];
+    vec4 t;
+    uint swizzle;
+    if (plain != 0u || (f.x & 1u) != 0u) {
+        t = sampled * uintBitsToFloat(f.y);
+        swizzle = f.x >> 1;
+    } else {
+        t = xenos_texel_signs(slot, sampled);
+        swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
+    }
     return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
                 xenos_select(t, (swizzle >> 9) & 7u));
 }
 
+// A sample at the fetch's level of detail (Xenia's notes): the fetch constant's bias (dword 4 bits
+// 12-21, signed, 1/32nds: fetch_fast's z), the fetch's own (lod.x), and set_tex_lod's register LOD where the fetch asks
+// (lod.z; reg.x); explicit where the fetch does not use the computed LOD (lod.y, and always in a vertex
+// shader), else a bias on the computed one. The constant's mip range (dword 4 bits 2-9) is the sampler's.
+float xenos_lod(const uint slot, const vec4 lod, const vec4 reg) {
+    return uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + lod.x + (lod.z != 0.0 ? reg.x : 0.0);
+}
+vec4 xenos_sample(const uint b, const uint slot, const vec2 uv, const vec4 lod, const vec4 reg) {
+    const float l = xenos_lod(slot, lod, reg);
+#ifdef XENOS_VERTEX
+    return textureLod(xenos_textures[b], uv, l);
+#else
+    return lod.y != 0.0 ? textureLod(xenos_textures[b], uv, l) : texture(xenos_textures[b], uv, l);
+#endif
+}
+
+// A 2D texture fetch: the constant's swizzle (dword 3, bits 1-12) applied to what the image holds.
+// `offset`: the fetch's, in texels, added to the texel address before sampling (3D: z in slices).
+vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg, const uint plain) {
+    const vec2 size = vec2(textureSize(xenos_textures[xenos_constants.texture_binding[slot]], 0));
+    vec2 uv = coord.xy;
+    if (denormalized != 0u) uv /= size;
+    uv += offset.xy / size;
+    return xenos_fetch_result(slot, xenos_sample(xenos_constants.texture_binding[slot], slot, uv, lod, reg), plain);
+}
+
+// A 2D fetch with the gradients setGradientH (along x) and setGradientV (along y) set, in the
+// coordinates' units (texels where denormalised).
+vec4 xenos_texture_2d_grad(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 gh, const vec4 gv, const uint plain) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    vec2 uv = coord.xy, dx = gh.xy, dy = gv.xy;
+    if (denormalized != 0u) {
+        uv /= size;
+        dx /= size;
+        dy /= size;
+    }
+    uv += offset.xy / size;
+    return xenos_fetch_result(slot, textureGrad(xenos_textures[b], uv, dx, dy), plain);
+}
+
+// getCompTexLOD (fetch opcode 17): the LOD the texture unit computes at the coordinates, in x
+// (Xenia's notes: for the quad, from implicit gradients, likely unclamped): the host's, unclamped.
+// Pixel shaders only (the parse refuses a vertex shader's); 0 in the vertex skeleton.
+vec4 xenos_texture_lod(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+#ifdef XENOS_VERTEX
+    return vec4(0.0);
+#else
+    const uint b = xenos_constants.texture_binding[slot];
+    vec2 uv = coord.xy;
+    if (denormalized != 0u) uv /= vec2(textureSize(xenos_textures[b], 0));
+    return vec4(textureQueryLod(xenos_textures[b], uv).y, 0.0, 0.0, 0.0);
+#endif
+}
+
+// getGradients (fetch opcode 18): the source's derivatives across the screen (Xenia's notes: XZ its x
+// and y along x, YW along y), the host's own; no texture read. Pixel shaders only (0 in the vertex
+// skeleton).
+vec4 xenos_gradients(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+#ifdef XENOS_VERTEX
+    return vec4(0.0);
+#else
+    const vec2 dx = dFdx(coord.xy), dy = dFdy(coord.xy);
+    return vec4(dx.x, dy.x, dx.y, dy.y);
+#endif
+}
+
+// getWeights (fetch opcode 19): a bilinear fetch's lerp factors at the coordinates (Xenia's notes:
+// x horizontal, y vertical, z depth, w between levels), the offsets applied: each axis's fraction
+// past the texel centre before it, at the base level; z and w 0.
+vec4 xenos_texture_weights(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const vec2 t = (denormalized != 0u ? coord.xy : coord.xy * size) + offset.xy;
+    return vec4(fract(t - 0.5), 0.0, 0.0);
+}
+
+// A cube map's fetch: the coordinates are (s, t, face), s and t in [1, 2] (the shader's scale and
+// bias of the cube operation's results: s - 1 is the face's u). The renderer stacks the six faces
+// in one image, face n in its rows n h to (n + 1) h - 1; v is kept within the face's own rows'
+// centres, so filtering takes nothing from the next face (seams are not filtered across faces).
+// Its levels stacked the same way (the renderer's), so a sample's level comes from the face's own
+// coordinates: in a pixel shader their gradients (v's a sixth, the image six faces tall), where the
+// quad stays on one face; where it crosses to another along one axis, the other axis's gradient
+// stands for both (along both, none: the top level). The stacked image's own gradient jumps a face
+// there, and with it the level, which drew the seams of the coarsest. v is kept half a texel of the
+// coarser level sampled from the face's edges, so a level does not blend in the next face's rows.
+vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg, const uint plain) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const float rows = size.y / 6.0, top = float(textureQueryLevels(xenos_textures[b]) - 1);
+    const float face = clamp(floor(coord.z + 0.5), 0.0, 5.0);
+    const float l = xenos_lod(slot, lod, reg);
+#ifdef XENOS_VERTEX
+    const float level = clamp(l, 0.0, top);
+#else
+    vec2 dx = vec2(dFdx(coord.x), dFdx(coord.y) / 6.0), dy = vec2(dFdy(coord.x), dFdy(coord.y) / 6.0);
+    const bool across_x = dFdx(face) != 0.0, across_y = dFdy(face) != 0.0;
+    const vec2 own_x = dx;
+    if (across_x) dx = across_y ? vec2(0.0) : dy;
+    if (across_y) dy = across_x ? vec2(0.0) : own_x;
+    const float level = clamp(lod.y != 0.0 ? l : l + log2(max(max(length(dx * size), length(dy * size)), 1e-8)), 0.0, top);
+#endif
+    const float margin = min(0.5 * exp2(ceil(level)) / rows, 0.5);
+    // The fetch's offset, in texels, moves the coordinates on the face and not off it (the chip adds it to the texel's
+    // address before sampling, the face already chosen; that it stays on the face inferred): Red Dead Redemption's opening
+    // reads a cube's neighbouring texels so.
+    const vec2 st = vec2(clamp(coord.x - 1.0 + offset.x / size.x, 0.0, 1.0), clamp(coord.y - 1.0 + offset.y / rows, margin, 1.0 - margin));
+    const vec2 uv = vec2(st.x, (face + st.y) / 6.0);
+#ifdef XENOS_VERTEX
+    const vec4 sampled = textureLod(xenos_textures[b], uv, l);
+#else
+    const vec4 sampled = lod.y != 0.0 ? textureLod(xenos_textures[b], uv, l) : textureGrad(xenos_textures[b], uv, dx * exp2(l), dy * exp2(l));
+#endif
+    return xenos_fetch_result(slot, sampled, plain);
+}
+
+// A 3D or stacked texture's fetch: the renderer stacks its slices as the cube's faces (slice n in
+// rows n h to (n + 1) h - 1; the depth from the constant's dword 2, bits 22-31, or a stacked
+// texture's (dword 1 bit 10) bits 26-31); filtered across slices by blending the two nearest
+// (clamped at the ends) where the volume filters (dword 4 bits 0-1, the minifying one) are linear,
+// else the nearest; v kept within each slice's own rows.
+vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg, const uint plain) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const uint d2 = xenos_constants.fetch[6u * slot + 2u];
+    const bool stacked = ((xenos_constants.fetch[6u * slot + 1u] >> 10) & 1u) != 0u && ((xenos_constants.fetch[6u * slot + 5u] >> 9) & 3u) == 1u;
+    const float depth = float(stacked ? ((d2 >> 26) & 0x3fu) + 1u : ((d2 >> 22) & 0x3ffu) + 1u);
+    const bool between = ((xenos_constants.fetch[6u * slot + 4u] >> 1) & 1u) != 0u;
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const float rows = size.y / depth;
+    vec3 c = coord.xyz;
+    if (denormalized != 0u) c /= vec3(size.x, rows, depth);
+    c += offset.xyz / vec3(size.x, rows, depth);
+    const float w = clamp(c.z * depth - 0.5, 0.0, depth - 1.0), s0 = between ? floor(w) : floor(w + 0.5), s1 = min(s0 + 1.0, depth - 1.0);
+    // A stacked texture's levels are stacked the same way: v half a texel of the coarser level
+    // sampled from its slice's edges (the level the image's own gradients give; within a slice
+    // they are the slice's).
+    float level = 0.0;
+    if (textureQueryLevels(xenos_textures[b]) > 1) {
+#ifdef XENOS_VERTEX
+        level = xenos_lod(slot, lod, reg);
+#else
+        level = lod.y != 0.0 ? xenos_lod(slot, lod, reg) : textureQueryLod(xenos_textures[b], vec2(c.x, (s0 + c.y) / depth)).y + xenos_lod(slot, lod, reg);
+#endif
+        level = clamp(level, 0.0, float(textureQueryLevels(xenos_textures[b]) - 1));
+    }
+    const float margin = min(0.5 * exp2(ceil(level)) / rows, 0.5);
+    const float v = clamp(c.y, margin, 1.0 - margin);
+    const vec2 uv0 = vec2(c.x, (s0 + v) / depth), uv1 = vec2(c.x, (s1 + v) / depth);
+    return xenos_fetch_result(slot, mix(xenos_sample(b, slot, uv0, lod, reg), xenos_sample(b, slot, uv1, lod, reg), between ? w - s0 : 0.0), plain);
+}
+
+// A 3D or cube fetch with the gradients setGradientH and setGradientV set (Just Cause's 3D): the level from them, over
+// the texture's own extent (a 3D texture's slices, a cube's face), sampled at it as an explicit level. As the 2D
+// gradient fetch, no bias (the constant's taken back out of the explicit level's).
+float xenos_grad_level(const vec3 extent, const uint denormalized, const vec4 gh, const vec4 gv, const uint n) {
+    vec3 dx = gh.xyz, dy = gv.xyz;
+    if (denormalized == 0u) {
+        dx *= extent;
+        dy *= extent;
+    }
+    if (n == 2u) {
+        dx.z = 0.0;
+        dy.z = 0.0;
+    }
+    return log2(max(max(length(dx), length(dy)), 1e-8));
+}
+vec4 xenos_texture_3d_grad(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 gh, const vec4 gv, const uint plain) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const uint d2 = xenos_constants.fetch[6u * slot + 2u];
+    const bool stacked = ((xenos_constants.fetch[6u * slot + 1u] >> 10) & 1u) != 0u && ((xenos_constants.fetch[6u * slot + 5u] >> 9) & 3u) == 1u;
+    const float depth = float(stacked ? ((d2 >> 26) & 0x3fu) + 1u : ((d2 >> 22) & 0x3ffu) + 1u);
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const float l = xenos_grad_level(vec3(size.x, size.y / depth, depth), denormalized, gh, gv, 3u);
+    const float bias = float(int(xenos_constants.fetch[6u * slot + 4u] << 10) >> 22) / 32.0;
+    return xenos_texture_3d(slot, coord, denormalized, offset, vec4(l - bias, 1.0, 0.0, 0.0), vec4(0.0), plain);
+}
+vec4 xenos_texture_cube_grad(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 gh, const vec4 gv, const uint plain) {
+    const uint b = xenos_constants.texture_binding[slot];
+    const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+    const float l = xenos_grad_level(vec3(size.x, size.y / 6.0, 1.0), denormalized, gh, gv, 2u);
+    const float bias = float(int(xenos_constants.fetch[6u * slot + 4u] << 10) >> 22) / 32.0;
+    return xenos_texture_cube(slot, coord, denormalized, offset, vec4(l - bias, 1.0, 0.0, 0.0), vec4(0.0), plain);
+}
+
 // Calls every operation, so that glslang keeps them for the translator.
 vec4 xenos_every_op(const vec4 v) {
-    return xenos_constant(0u) + xenos_abs(v) + xenos_saturate(v) + xenos_v_add(v, v, v) + xenos_v_mul(v, v, v) +
+    return xenos_constant(0u) + xenos_constant_relative(0u, v.x) + xenos_v_dst(v, v, v) + xenos_v_maxa(v, v, v) +
+           xenos_loop_address(0u, v.x, v.y, v.z) + xenos_loop_next(v.x, v.y, 1u) + (xenos_loop_runs(0u, v.x, v.y) ? 1.0 : 0.0) +
+           xenos_guard(0u) + xenos_abs(v) + xenos_saturate(v) + xenos_v_add(v, v, v) + xenos_v_mul(v, v, v) +
            xenos_v_max(v, v, v) + xenos_v_min(v, v, v) + xenos_v_seq(v, v, v) + xenos_v_sgt(v, v, v) + xenos_v_sge(v, v, v) +
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
-           xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) +
-           xenos_texture_2d(0u, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v));
+           xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
+           xenos_texture_2d(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d(0u, v, 0u, v, v, v, 0u) +
+           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube_grad(0u, v, 0u, v, v, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
+           xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
+           xenos_v_kill_ne(v, v, vec4(0.0)) +
+           xenos_splat(xenos_s_kills_eq(v.x, 0.0, v.x) + xenos_s_kills_gt(v.x, 0.0, v.x) + xenos_s_kills_ge(v.x, 0.0, v.x) +
+                       xenos_s_kills_ne(v.x, 0.0, v.x) + xenos_s_kills_one(v.x, 0.0, v.x));
 }

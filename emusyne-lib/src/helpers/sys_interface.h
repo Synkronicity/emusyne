@@ -80,6 +80,30 @@ struct framevars {
     u8 drive_activity{};
 };
 
+// A frontend's on-screen stats, as any core gives them (jsm_system::get_perf): counts since
+// power-on, read from the frontend's thread while the machine runs; the frontend takes their
+// changes over its window. Pictures: each way the guest can show one (a flip, a copy into the
+// buffer on screen, ...); the rate is the largest change. CPU: each hardware thread's cycles
+// emulated (time asleep credited at its own rate, as the real thread spends it) and the cycles the
+// real thread could have run in the same time (its capacity: its share of its core), in the same
+// unit: its speed is the one's change over the other's.
+struct perf_report {
+    static constexpr u32 MAX_PICTURE_COUNTS = 3, MAX_THREADS = 8;
+    u32 picture_counts{};
+    u64 pictures[MAX_PICTURE_COUNTS]{};
+    u32 threads{}; // 0: no CPU speed (the core is not counting cycles)
+    struct cpu_thread {
+        u64 cycles{}, capacity{};
+    } thread[MAX_THREADS]{};
+    // Each new picture the player sees (one a frame, however the guest showed it): the machine's time
+    // since the one before, in ms (a steady 30 fps game on a 59.94 Hz display: 33.37), into a ring;
+    // frame_seq counts every one written since power-on, the newest at (frame_seq - 1) % FRAME_RING.
+    // The frontend takes those newer than the last it saw (a frame-time graph). 0: the core keeps none.
+    static constexpr u32 FRAME_RING = 128;
+    u64 frame_seq{};
+    float frame_ms[FRAME_RING]{};
+};
+
 struct deserialize_ret {
     char reason[50]{};
     u32 success{};
@@ -150,6 +174,8 @@ public:
     virtual void describe_io() {};
     virtual bool populate_hardware_session(emulation_session &session, u64 root_device_id, session_error &error);
     virtual void get_framevars(framevars &out) {};
+    // The on-screen stats' counts (perf_report), read from any thread; false: the core gives none.
+    virtual bool get_perf(perf_report & /*out*/) { return false; }
 
     virtual bool get_current_rtc_epoch(i64 & /*epoch_out*/) { return false; }
 

@@ -37,6 +37,13 @@ extern char **environ;
 #include "pc_process.h"
 #endif
 #include "dc_el1.h"
+#if EMUSYNE_HAS_CORE(xbox360)
+#include "x360_el1.h"
+#include "system/xbox360/xbox360_bus.h"
+#ifdef JSM_VULKAN
+#include "render/xenos_host_renderer_vk.h"
+#endif
+#endif
 #if defined(EMUSYNE_HAS_WHP)
 #include "whp_heap_memory.h"
 #if EMUSYNE_HAS_CORE(pc)
@@ -58,6 +65,7 @@ extern char **environ;
 #include "native_pc_sample.h"
 #include "helpers/debugger/dbglog.h" // trace-log-to-file sink
 #include "helpers/hardware_catalog.h"
+#include "helpers/host_call.h"
 #include "helpers/input_record.h" // .einp deterministic input recording
 #include "helpers/machine_container.h"
 #include "helpers/media_creation.h"
@@ -83,7 +91,7 @@ extern char **environ;
 #include "render/vk_external_memory.h"
 #include "vma/vk_mem_alloc.h"
 #ifdef __APPLE__
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 #include <vulkan/vulkan_metal.h>  // a host renderer's display, shared from its own device
 #endif
 #endif
@@ -1298,6 +1306,57 @@ static std::vector<std::string> g_launch_args;  // the activity's, for the heads
 // window is not focused (a mouse-button hotkey, or right after launch from another app), so
 // engaging capture brings the window forward first.
 static SDL_Window *g_main_window{};
+// Set when the main window grew for a 1:1 picture: the play window takes the room on a later frame.
+static bool g_main_window_grown{};
+// The Play window's size last frame (it sits under the display window): room 1:1 leaves for it.
+static float g_play_window_h{}, g_play_window_w{};
+// The main window made dx by dy points bigger, within the display's usable area, and kept on the display.
+// False where the display had no room for all of it (what room it had is taken).
+// The largest work area the main window can have on its display: the display's usable area (less the menu bar
+// and the Dock) less the window's frame and its menu row. A 1:1 play window bigger than this cannot be shown whole
+// (a 720p picture on a screen that looks like 1280x828 points, 707 of them usable): it is fitted to this instead.
+static ImVec2 main_work_most(ImVec2 work) {
+    if (!g_main_window) return work;
+    SDL_Rect usable{};
+    if (!SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(g_main_window), &usable) || usable.w <= 0 || usable.h <= 0) return work;
+    int w = 0, h = 0, top = 0, left = 0, bottom = 0, right = 0;
+    SDL_GetWindowSize(g_main_window, &w, &h);
+    SDL_GetWindowBordersSize(g_main_window, &top, &left, &bottom, &right);
+    const float chrome_x = static_cast<float>(w) - work.x + static_cast<float>(left + right);
+    const float chrome_y = static_cast<float>(h) - work.y + static_cast<float>(top + bottom);
+    return ImVec2(std::max(work.x, static_cast<float>(usable.w) - chrome_x), std::max(work.y, static_cast<float>(usable.h) - chrome_y));
+}
+
+// 1:1's size in a window's points, per picture pixel: a point each (on a Retina screen two real pixels each way,
+// sharp at a whole scale), or with Device pixels (the core option lock_1to1_pixels) one of the screen's real pixels
+// each, so the picture window's image is the game's own resolution (a recording of it, 720p for a 720p game).
+static float one_to_one_scale(const AppSettings &settings, const char *core_key, SDL_Window *window) {
+    if (!core_key || !window || !settings.get_core_option(core_key, "lock_1to1_pixels", 0)) return 1.0f;
+    const float density = SDL_GetWindowPixelDensity(window);
+    return density > 0.0f ? 1.0f / density : 1.0f;
+}
+
+static bool grow_main_window_by(int dx, int dy) {
+    if (!g_main_window || (dx <= 0 && dy <= 0)) return false;
+    int w = 0, h = 0;
+    SDL_GetWindowSize(g_main_window, &w, &h);
+    int want_w = w + std::max(0, dx), want_h = h + std::max(0, dy);
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(g_main_window), &usable)) {
+        want_w = std::min(want_w, usable.w);
+        want_h = std::min(want_h, usable.h);
+    }
+    if (want_w <= w && want_h <= h) return false;
+    SDL_SetWindowSize(g_main_window, want_w, want_h);
+    int x = 0, y = 0;
+    SDL_GetWindowPosition(g_main_window, &x, &y);
+    if (usable.w > 0 && usable.h > 0) {
+        const int nx = std::max(usable.x, std::min(x, usable.x + usable.w - want_w));
+        const int ny = std::max(usable.y, std::min(y, usable.y + usable.h - want_h));
+        if (nx != x || ny != y) SDL_SetWindowPosition(g_main_window, nx, ny);
+    }
+    return want_w >= w + std::max(0, dx) && want_h >= h + std::max(0, dy);
+}
 // The window's Vulkan context: the settings list its GPUs ("GPU to use").
 static const vk_context *g_vk{};
 static void focus_for_capture() {
@@ -1749,10 +1808,130 @@ void imgui_emusyne_app::update_pc_glide_output_views() {}
 // The performance lines render_emu_window shows under the display (rates, then per-frame costs);
 // the first empty for none.
 static char g_perf_lines[2][256];
-static double g_perf_guest_fps, g_perf_cpu_speed, g_perf_late_ms, g_perf_idle = -1.0;
-// A machine without the lines (not an Xbox): the overlay shows its frame rate alone, g_perf_guest_fps.
+// The overlay's figures: the guest's frame rate; the CPU's speed (-1: none), with its best and worst
+// thread's where it has more than one (-1: none); how late it runs (-1: not measured); its idle share.
+static double g_perf_guest_fps, g_perf_cpu_speed = -1.0, g_perf_best = -1.0, g_perf_worst = -1.0, g_perf_late_ms = -1.0,
+              g_perf_idle = -1.0;
+// A machine without the lines (not an Xbox): the overlay shows its frame rate, and its CPU's speed
+// where its core gives one (jsm_system::get_perf).
 static bool g_perf_fps_only;
+// The overlay's middle figure's name (the CPU's speed; the 360's threads' busy share without the
+// cycle tally), and whether the render scale follows it (the Xbox's).
+static const char *g_perf_speed_label = "CPU speed";
+static bool g_perf_show_scale = true;
 static char g_perf_small[256];
+
+namespace {
+// Any core's on-screen stats (jsm_system::get_perf) over half-second windows: the guest's pictures a
+// second (the largest change of its counts), and each CPU thread's speed, its cycles emulated over
+// the real thread's capacity, and that capacity as GHz (a 360 thread's 3.2 alone on its core, 1.6
+// sharing it). The CPU's speed: the threads' mean, each capped at 100% (one running ahead does not
+// make up for another behind); best and worst uncapped.
+struct perf_generic {
+    bool have{};
+    double fps{};
+    u32 threads{};
+    std::array<double, perf_report::MAX_THREADS> speed{}, target_ghz{};
+    double mean{}, best{}, worst{};
+};
+struct perf_generic_state {
+    const jsm_system *sys{};
+    u64 ns{}, threads_ns{}; // when `last`'s pictures were counted, and its threads
+    perf_report last{};
+    perf_generic shown{};
+};
+perf_generic_state g_perf_generic;
+
+// The core's frame times (perf_report::frame_ms: the Xbox 360's, each new picture's machine time) into the
+// frame-time graph, those since the last look (at most the ring's worth: a long gap loses its oldest). Called
+// from the overlay's numbers and from the graph's own frames, each frame taken once.
+static void feed_core_frames(const jsm_system *sys, const perf_report &now) {
+    static const jsm_system *frames_of = nullptr;
+    static u64 frames_seen = 0;
+    if (frames_of != sys || now.frame_seq < frames_seen) frames_of = sys, frames_seen = now.frame_seq;
+    const u64 from = std::max<u64>(frames_seen, now.frame_seq > perf_report::FRAME_RING ? now.frame_seq - perf_report::FRAME_RING : 0);
+    for (u64 f = from; f < now.frame_seq; ++f) note_game_frame_time(now.frame_ms[f % perf_report::FRAME_RING]);
+    frames_seen = now.frame_seq;
+}
+
+const perf_generic &perf_generic_update(jsm_system *sys) {
+    perf_generic_state &st = g_perf_generic;
+    perf_report now{};
+    if (!sys || !sys->get_perf(now)) {
+        st = {};
+        return st.shown;
+    }
+    now.picture_counts = std::min(now.picture_counts, perf_report::MAX_PICTURE_COUNTS);
+    now.threads = std::min(now.threads, perf_report::MAX_THREADS);
+    feed_core_frames(sys, now);
+    const u64 ns = SDL_GetTicksNS();
+    // A new machine, a reset or a change of what it counts starts again.
+    bool again = st.sys != sys || !st.ns || now.picture_counts != st.last.picture_counts;
+    for (u32 i = 0; !again && i < now.picture_counts; ++i) again = now.pictures[i] < st.last.pictures[i];
+    if (again) {
+        st.sys = sys;
+        st.ns = st.threads_ns = ns;
+        st.last = now;
+        st.shown = {};
+        st.shown.have = true;
+        return st.shown;
+    }
+    // The threads' counts alone start again where they changed or went back: the pictures a second are the pictures'
+    // alone. (A thread's cycles going back had started both again, many times a second: the Xbox 360's read 0.)
+    bool threads_again = now.threads != st.last.threads;
+    for (u32 t = 0; !threads_again && t < now.threads; ++t)
+        threads_again = now.thread[t].cycles < st.last.thread[t].cycles || now.thread[t].capacity < st.last.thread[t].capacity;
+    if (threads_again) {
+        st.last.threads = now.threads;
+        std::copy(std::begin(now.thread), std::end(now.thread), std::begin(st.last.thread));
+        st.threads_ns = ns;
+    }
+    if (ns < st.ns + 500'000'000ull) return st.shown;
+    perf_generic g = st.shown;
+    g.have = true;
+    u64 most = 0;
+    for (u32 i = 0; i < now.picture_counts; ++i) most = std::max(most, now.pictures[i] - st.last.pictures[i]);
+    g.fps = static_cast<double>(most) / (static_cast<double>(ns - st.ns) / 1e9);
+    st.ns = ns;
+    std::copy(std::begin(now.pictures), std::end(now.pictures), std::begin(st.last.pictures));
+    if (ns < st.threads_ns + 250'000'000ull) return st.shown = g; // too short a stretch: the speeds as they were
+    const double seconds = static_cast<double>(ns - st.threads_ns) / 1e9;
+    g.best = g.worst = 0.0;
+    double sum = 0.0;
+    for (u32 t = 0; t < now.threads; ++t) {
+        const u64 capacity = now.thread[t].capacity - st.last.thread[t].capacity;
+        const double speed = capacity ? 100.0 * static_cast<double>(now.thread[t].cycles - st.last.thread[t].cycles) /
+                                            static_cast<double>(capacity)
+                                      : 0.0;
+        g.speed[t] = speed;
+        g.target_ghz[t] = static_cast<double>(capacity) / seconds / 1e9;
+        g.best = t ? std::max(g.best, speed) : speed;
+        g.worst = t ? std::min(g.worst, speed) : speed;
+        sum += std::min(speed, 100.0);
+    }
+    g.threads = now.threads;
+    g.mean = now.threads ? sum / now.threads : 0.0;
+    st.threads_ns = ns;
+    st.last = now;
+    st.shown = g;
+    return st.shown;
+}
+
+// A machine without its own lines: its frame rate (its pictures where its core counts them, else
+// the frontend's frames) and its CPU's speed where its core gives one.
+void perf_generic_show(full_system *fsys) {
+    g_perf_lines[0][0] = g_perf_lines[1][0] = g_perf_small[0] = 0;
+    g_perf_cpu_speed = g_perf_best = g_perf_worst = g_perf_late_ms = g_perf_idle = -1.0;
+    g_perf_show_scale = false;
+    g_perf_fps_only = fsys && fsys->sys;
+    if (!g_perf_fps_only) return;
+    const perf_generic &g = perf_generic_update(fsys->sys);
+    g_perf_guest_fps = g.have && g_perf_generic.last.picture_counts ? g.fps : fsys->actual_fps;
+    if (!g.threads) return;
+    g_perf_cpu_speed = g.mean;
+    if (g.threads > 1) g_perf_best = g.best, g_perf_worst = g.worst;
+}
+}
 
 #if EMUSYNE_HAS_CORE(xbox)
 namespace {
@@ -1808,10 +1987,26 @@ xbox_perf_rates xbox_perf_between(const XBOX::core &xbox, const xbox_perf_counts
 
 void imgui_emusyne_app::update_perf_line()
 {
+    g_perf_speed_label = "CPU speed";
+    g_perf_show_scale = true;
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (fsys && fsys->sys && which == jsm::systems::XBOX360) {
+        update_perf_line_x360();
+        return;
+    }
+#endif
+    update_perf_line_others();
+}
+
+void imgui_emusyne_app::update_perf_line_others()
+{
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) {
+        perf_generic_show(fsys);
+        return;
+    }
     g_perf_lines[0][0] = g_perf_lines[1][0] = 0;
-    g_perf_fps_only = fsys && fsys->sys && which != jsm::systems::XBOX;
-    if (g_perf_fps_only) g_perf_guest_fps = fsys->actual_fps;
-    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return;
+    g_perf_fps_only = false;
+    g_perf_best = g_perf_worst = -1.0;
     const auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
     const u64 now = SDL_GetTicksNS();
     // Guest frames: what the game queued for display (Direct3D's FLIP_INCREMENT_WRITE, one per
@@ -1942,9 +2137,138 @@ void imgui_emusyne_app::update_perf_line()
 #else
 void imgui_emusyne_app::update_perf_line()
 {
+    g_perf_speed_label = "CPU speed";
+    g_perf_show_scale = true;
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (fsys && fsys->sys && which == jsm::systems::XBOX360) {
+        update_perf_line_x360();
+        return;
+    }
+#endif
+    update_perf_line_others();
+}
+
+void imgui_emusyne_app::update_perf_line_others()
+{
+    perf_generic_show(fsys);
+}
+#endif
+
+#if EMUSYNE_HAS_CORE(xbox360)
+// The 360's lines, as the Xbox's: guest frames (resolves into the displayed surface, or the
+// surface changing, whichever there are more of), the six threads' busy share (host time running
+// their chunks; free running), machine time against the clock (sim speed) and how far it was
+// behind at the latest frame's end, the guest's instruction rate, and per emulated frame the
+// renderer's drawing and the machine's wait on it, draws and resolves; and kicks a second.
+// Half-second windows.
+void imgui_emusyne_app::update_perf_line_x360()
+{
     g_perf_lines[0][0] = g_perf_lines[1][0] = 0;
-    g_perf_fps_only = fsys && fsys->sys;
-    if (g_perf_fps_only) g_perf_guest_fps = fsys->actual_fps;
+    g_perf_fps_only = false;
+    auto &m = *static_cast<XBOX360::core *>(fsys->sys);
+    struct counts {
+        u64 ns{}, frames{}, front{}, flips{}, draws{}, resolves{}, kicks{}, instructions{}, busy{}, wait{}, machine{};
+        std::array<u64, XBOX360::core::THREADS> run{};
+    };
+    static counts last;
+    static double guest_fps, busy_avg, sim_speed, mips, gpu_ms, wait_ms, kicks_s, draws_f, resolves_f;
+    static std::array<double, XBOX360::core::THREADS> busy{};
+    counts now;
+    now.ns = SDL_GetTicksNS();
+    now.frames = m.frames;
+    now.front = m.xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
+    now.flips = m.perf_flips.load(std::memory_order_relaxed);
+    now.draws = m.xenos_gpu.cp.draws_done.load(std::memory_order_relaxed);
+    now.resolves = m.xenos_gpu.cp.resolves_done.load(std::memory_order_relaxed);
+    now.kicks = m.free_kicks.load(std::memory_order_relaxed);
+    now.machine = std::atomic_ref<u64>(m.machine_cycles).load(std::memory_order_relaxed);
+    for (u32 t = 0; t < XBOX360::core::THREADS; ++t) {
+        now.instructions += std::atomic_ref<u64>(m.threads[t].cycles).load(std::memory_order_relaxed);
+        now.run[t] = m.perf_run_ticks[t].load(std::memory_order_relaxed);
+    }
+#ifdef JSM_VULKAN
+    if (x360_host_renderer) {
+        now.busy = x360_host_renderer->busy_ns.load(std::memory_order_relaxed);
+        now.wait = x360_host_renderer->wait_ns.load(std::memory_order_relaxed);
+    }
+#endif
+    const bool free = m.free_running.load(std::memory_order_relaxed);
+    if (!last.ns || now.frames < last.frames || now.instructions < last.instructions) {
+        last = now;  // first sample, or a reset rewound the counts
+        guest_fps = busy_avg = sim_speed = mips = gpu_ms = wait_ms = kicks_s = draws_f = resolves_f = 0.0;
+        busy = {};
+    } else if (now.ns >= last.ns + 500'000'000ull) {
+        const double seconds = static_cast<double>(now.ns - last.ns) / 1e9;
+        const double frames = static_cast<double>(now.frames - last.frames);
+        guest_fps = static_cast<double>(std::max(now.front - last.front, now.flips - last.flips)) / seconds;
+        sim_speed = static_cast<double>(now.machine - last.machine) / 3.2e9 / seconds * 100.0;
+        mips = static_cast<double>(now.instructions - last.instructions) / seconds / 1e6;
+        kicks_s = static_cast<double>(now.kicks - last.kicks) / seconds;
+        const double hz = static_cast<double>(m.host_clock.counter_hz ? m.host_clock.counter_hz : 1);
+        busy_avg = 0.0;
+        for (u32 t = 0; t < XBOX360::core::THREADS; ++t) {
+            busy[t] = std::min(100.0, static_cast<double>(now.run[t] - last.run[t]) / hz / seconds * 100.0);
+            busy_avg += busy[t] / XBOX360::core::THREADS;
+        }
+        if (frames > 0) {
+            gpu_ms = static_cast<double>(now.busy - last.busy) / 1e6 / frames;
+            wait_ms = static_cast<double>(now.wait - last.wait) / 1e6 / frames;
+            draws_f = static_cast<double>(now.draws - last.draws) / frames;
+            resolves_f = static_cast<double>(now.resolves - last.resolves) / frames;
+        }
+        last = now;
+    }
+    const double late_ms = static_cast<double>(m.perf_late_cycles.load(std::memory_order_relaxed)) / 3.2e6;
+    // Free running with the cycle tally, the CPU's speed (perf_generic: each thread's cycles over
+    // its capacity, 3.2 GHz alone on its core and 1.6 sharing it); without it, the threads' busy
+    // share; taking turns on one host thread, the machine's speed.
+    const perf_generic &g = perf_generic_update(fsys->sys);
+    if (g.have) guest_fps = g.fps;
+    g_perf_guest_fps = guest_fps;
+    g_perf_late_ms = late_ms;
+    g_perf_idle = -1.0;
+    g_perf_show_scale = false;
+    g_perf_best = g_perf_worst = -1.0;
+    char threads[160] = "-", targets[160] = "";
+    if (g.threads == XBOX360::core::THREADS) {
+        g_perf_speed_label = "CPU speed";
+        g_perf_cpu_speed = g.mean;
+        g_perf_best = g.best;
+        g_perf_worst = g.worst;
+        snprintf(threads, sizeof threads, "%.0f %.0f %.0f %.0f %.0f %.0f%%", g.speed[0], g.speed[1], g.speed[2], g.speed[3],
+                 g.speed[4], g.speed[5]);
+        snprintf(targets, sizeof targets, "  |  targets %.1f %.1f %.1f %.1f %.1f %.1f GHz", g.target_ghz[0], g.target_ghz[1],
+                 g.target_ghz[2], g.target_ghz[3], g.target_ghz[4], g.target_ghz[5]);
+    } else {
+        g_perf_speed_label = free ? "busy" : "speed";
+        g_perf_cpu_speed = free ? busy_avg : sim_speed;
+        if (free)
+            snprintf(threads, sizeof threads, "%.0f %.0f %.0f %.0f %.0f %.0f%% busy", busy[0], busy[1], busy[2], busy[3], busy[4],
+                     busy[5]);
+    }
+    snprintf(g_perf_small, sizeof g_perf_small, "Host %.1f fps  |  Sim speed %.0f%%  |  threads %s%s", fsys->actual_fps,
+             sim_speed, threads, targets);
+    snprintf(g_perf_lines[0], sizeof g_perf_lines[0],
+             "Host %.1f fps  |  Guest %.1f fps  |  %s %.0f%% (threads %s)  |  Busy %.0f%%  |  Sim speed %.0f%%  |  %.1f ms late",
+             fsys->actual_fps, guest_fps, g_perf_speed_label, g_perf_cpu_speed, threads, busy_avg, sim_speed, late_ms);
+    // With the tally, a thread's cycles count its time asleep too: no instruction rate.
+    if (g.threads)
+        snprintf(g_perf_lines[1], sizeof g_perf_lines[1], "GPU %.1f ms (wait %.1f)  |  %.0f draws, %.1f resolves a frame  |  %.0f kicks/s",
+                 gpu_ms, wait_ms, draws_f, resolves_f, kicks_s);
+    else
+        snprintf(g_perf_lines[1], sizeof g_perf_lines[1],
+                 "CPU %.0f MIPS  |  GPU %.1f ms (wait %.1f)  |  %.0f draws, %.1f resolves a frame  |  %.0f kicks/s", mips, gpu_ms,
+                 wait_ms, draws_f, resolves_f, kicks_s);
+    // EMUSYNE_PERF_PRINT=1: the lines to the log every 5 s (checking them unattended).
+    if (static const bool print = std::getenv("EMUSYNE_PERF_PRINT") != nullptr; print) {
+        static u64 printed_ns;
+        if (now.ns >= printed_ns + 5'000'000'000ull) {
+            printed_ns = now.ns;
+            std::fprintf(stderr, "[perf] %s\n[perf] %s\n[perf] overlay: %.1f  |  %s %03.0f%% (best %.0f%% worst %.0f%%)  |  %.1f ms late  ||  %s\n",
+                         g_perf_lines[0], g_perf_lines[1], g_perf_guest_fps, g_perf_speed_label, g_perf_cpu_speed, g_perf_best,
+                         g_perf_worst, g_perf_late_ms, g_perf_small);
+        }
+    }
 }
 #endif
 
@@ -2133,12 +2457,14 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
     }
     if (!disc_title.empty()) title = disc_title;
 #endif
+    // A machine without a title is logged as "(no title)": compared as logged, it stays one game.
+    if (title.empty()) title = "(no title)";
     if (f != game.machine || (f && title != game.title)) {
         if (game.machine) g_perf_log.end_game(f ? "another game" : "closed");
         game = {};
         if (!f) return;
         game.machine = f;
-        game.title = title.empty() ? "(no title)" : title;
+        game.title = title;
         game.started = game.sampled = game.power_checked = perf_log_seconds();
         game.options = perf_log_options(*f);
         game.fullscreen = fullscreen_mode;
@@ -2255,11 +2581,14 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
     g_perf_log.add_second(second);
 }
 // The performance overlay across the top, `top` below the window's: the guest's frame rate big, on the left;
-// from level 2 the CPU's speed and how late it runs beside it; at level 3 the rest small, cut down to fit. A
-// machine without the lines, its frame rate alone.
+// from level 2 the CPU's speed (with its best and worst thread's where it has several) and how late it
+// runs beside it; at level 3 the rest small, cut down to fit. A machine with neither, its frame rate alone.
+// Returns where it stopped drawing (the frame-time graph goes below it).
 static float draw_console_perf_lines(int level, float top) {
-    if (!level || (!g_perf_lines[0][0] && !g_perf_fps_only)) return top;
-    if (!g_perf_lines[0][0]) level = 1;
+    const bool middle_figures = g_perf_cpu_speed >= 0.0 || g_perf_late_ms >= 0.0;
+    if (!level || (!g_perf_lines[0][0] && !g_perf_fps_only && !middle_figures)) return top;
+    if (!middle_figures) level = 1;
+    else if (!g_perf_lines[0][0] && !g_perf_small[0]) level = std::min(level, 2);
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const ImVec2 at{vp->Pos.x, vp->Pos.y + top};
     ImDrawList *dl = ImGui::GetForegroundDrawList();
@@ -2272,11 +2601,20 @@ static float draw_console_perf_lines(int level, float top) {
     char fps[32];
     snprintf(fps, sizeof fps, "%.1f", g_perf_guest_fps);
     const float height = big + 2.0f * pad, right = at.x + vp->Size.x;
-    // Three digits for the CPU's speed (099%), so the line doesn't jump at 100; then the idle share and the render scale.
-    char idle[24] = "", line[128];
-    if (g_perf_idle >= 0.0) snprintf(idle, sizeof idle, "  |  %02.0f%% idle", std::min(g_perf_idle, 99.0));
-    snprintf(line, sizeof line, level >= 3 ? "  |  %03.0f%% CPU speed  |  %.1f ms late%s  |  %.3gx  |  " : "  |  %03.0f%% CPU speed  |  %.1f ms late%s  |  %.3gx",
-             g_perf_cpu_speed, g_perf_late_ms, idle, g_xbox_render_scale_shown / 6.0);  // the scale in sixths
+    // Three digits for the CPU's speed (099%), so the line doesn't jump at 100; then how late, the idle
+    // share and the render scale.
+    char line[192];
+    int used = 0;
+    const auto add = [&](const char *format, auto... values) {
+        if (used >= 0 && used < int(sizeof line)) used += snprintf(line + used, sizeof line - used, format, values...);
+    };
+    line[0] = 0;
+    if (g_perf_cpu_speed >= 0.0) add("  |  %s %03.0f%%", g_perf_speed_label, g_perf_cpu_speed);
+    if (g_perf_best >= 0.0 && g_perf_worst >= 0.0) add(" (best %.0f%% worst %.0f%%)", g_perf_best, g_perf_worst);
+    if (g_perf_late_ms >= 0.0) add("  |  %.1f ms late", g_perf_late_ms);
+    if (g_perf_idle >= 0.0) add("  |  %02.0f%% idle", std::min(g_perf_idle, 99.0));
+    if (g_perf_show_scale) add("  |  %.3gx", g_xbox_render_scale_shown / 6.0); // the scale in sixths
+    if (level >= 3) add("  |  ");
     const float strip = level >= 3 ? right : at.x + width(big, fps) + (level >= 2 ? width(middle, line) : 0.0f) + 2.0f * pad;
     dl->AddRectFilled(at, {strip, at.y + height}, IM_COL32(0, 0, 0, 170));
     float x = at.x + pad;
@@ -2365,7 +2703,7 @@ static void note_presents(vk_context &vk, VkPresentTimeGOOGLE *time, u32 &id, bo
 }
 
 // Each window frame while the graph shows: whether it carries a new frame of the machine's, and the produced frames.
-static void note_frame_times(full_system *fsys, double now, bool new_frame) {
+static void note_frame_times(full_system *fsys, jsm::systems which, double now, bool new_frame) {
     static double last_new = 0.0, last_noted = 0.0;
     static const void *for_sys = nullptr;
     const void *sys = fsys ? fsys->sys : nullptr;
@@ -2383,6 +2721,11 @@ static void note_frame_times(full_system *fsys, double now, bool new_frame) {
     last_noted = now;
     g_graph_wants_presents = true;
     g_window_frame_new = new_frame;
+    // A core with a frame-time ring of its own (the Xbox 360's): its frames, the overlay's numbers on or not.
+    if (fsys && fsys->sys && which != jsm::systems::XBOX) {
+        perf_report report{};
+        if (fsys->sys->get_perf(report) && report.frame_seq) feed_core_frames(fsys->sys, report);
+    }
     // A core that notes its own frames (note_game_frame_time) keeps the produced series to itself.
     if (new_frame && now - g_core_noted_at > 1.0) {
         if (last_new > 0.0 && now > last_new) g_game_frames.push(static_cast<float>((now - last_new) * 1e3), now);
@@ -2715,7 +3058,13 @@ void imgui_emusyne_app::follow_xbox_render_scale()
                                                   std::memory_order_relaxed);
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
-    if (wanted != xbox_scale_pending) {
+    if (!xbox_scale_pending) {
+        // The renderer's first scale. A fixed one is set at once, before the game makes its targets; an Auto one
+        // still waits for the window to hold it, as any change does.
+        xbox_scale_pending = wanted;
+        xbox_scale_held = fixed ? 6 : 0;
+        if (fixed) xbox_host_renderer->render_sixths.store(wanted, std::memory_order_relaxed);
+    } else if (wanted != xbox_scale_pending) {
         xbox_scale_pending = wanted;
         xbox_scale_held = 0;
     } else if (xbox_scale_held < 6 && ++xbox_scale_held == 6) {
@@ -2734,6 +3083,10 @@ bool imgui_emusyne_app::host_display_sharing() const
     if (which == jsm::systems::XBOX && xbox_host_renderer)
         return xbox_host_renderer->share_display.load(std::memory_order_relaxed);
 #endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer)
+        return x360_host_renderer->share_display.load(std::memory_order_relaxed);
+#endif
 #if EMUSYNE_HAS_CORE(dreamcast)
     if (which == jsm::systems::DREAMCAST && dc_host && dc_host->attached())
         return dc_host->share_display.load(std::memory_order_relaxed);
@@ -2743,6 +3096,12 @@ bool imgui_emusyne_app::host_display_sharing() const
 
 bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display &shown)
 {
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer && x360_host_renderer->acquire_display(shown)) {
+        host_display_owner = jsm::systems::XBOX360;
+        return true;
+    }
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX && xbox_host_renderer && xbox_host_renderer->acquire_display(shown, host_display_due_by)) {
         host_display_owner = jsm::systems::XBOX;
@@ -2760,6 +3119,9 @@ bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display
 
 void imgui_emusyne_app::release_host_display_slot([[maybe_unused]] u32 slot)
 {
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (host_display_owner == jsm::systems::XBOX360 && x360_host_renderer) x360_host_renderer->release_display(slot);
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (host_display_owner == jsm::systems::XBOX && xbox_host_renderer) xbox_host_renderer->release_display(slot);
 #endif
@@ -2770,6 +3132,13 @@ void imgui_emusyne_app::release_host_display_slot([[maybe_unused]] u32 slot)
 
 void imgui_emusyne_app::stop_sharing_host_display()
 {
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) {
+        x360_host_renderer->share_display.store(false, std::memory_order_relaxed);
+        if (fsys && fsys->sys)
+            static_cast<XBOX360::core *>(fsys->sys)->frontend_shows_renderer_display.store(false, std::memory_order_relaxed);
+    }
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX && xbox_host_renderer) {
         xbox_host_renderer->share_display.store(false, std::memory_order_relaxed);
@@ -2789,7 +3158,7 @@ void imgui_emusyne_app::stop_sharing_host_display()
 // The host renderer's newest display frame, copied from its own device through the slot image's
 // Metal texture into the window's image (record_host_display_copy), which is what the window samples.
 // A slot this window copied from three frames ago is done on the GPU: it goes back.
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 static void destroy_display_image(vk_context *device, imgui_emusyne_app::host_display_image &image)
 {
     if (image.descriptor) ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(image.descriptor));
@@ -3263,7 +3632,7 @@ bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return fa
 void imgui_emusyne_app::record_host_display_copy(void *) {}
 #endif
 
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 void imgui_emusyne_app::release_host_display()
 {
     for (int &held : host_display_held) {
@@ -3277,7 +3646,7 @@ void imgui_emusyne_app::release_host_display()
 void imgui_emusyne_app::release_host_display() {}
 #endif
 
-#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 void imgui_emusyne_app::destroy_host_display_imports()
 {
     release_host_display();
@@ -4459,6 +4828,13 @@ void imgui_emusyne_app::run_dc_mt_benchmark_batch()
 // and otherwise the PC, as far as this build has them (cmake/EmusyneCores.cmake).
 static int el1_run_frame(jsm::systems which, jsm_system *sys)
 {
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (which == jsm::systems::XBOX360)
+        return el1::enter([](void *opaque) -> int {
+            static_cast<XBOX360::core *>(opaque)->finish_frame();
+            return 0;
+        }, static_cast<XBOX360::core *>(sys));
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX)
         return el1::enter([](void *opaque) -> int {
@@ -4515,7 +4891,8 @@ void imgui_emusyne_app::emu_thread_produce()
     const bool dc_mt = which == jsm::systems::DREAMCAST;
     const bool pc_mt = jsm::pc_system(which);
     const bool xbox_mt = which == jsm::systems::XBOX;
-    if (!dc_mt && !pc_mt && !xbox_mt) {
+    const bool x360_mt = which == jsm::systems::XBOX360;
+    if (!dc_mt && !pc_mt && !xbox_mt && !x360_mt) {
         SDL_DelayNS(2'000'000ull);
         return;
     }
@@ -4542,7 +4919,7 @@ void imgui_emusyne_app::emu_thread_produce()
         const u64 consumed = mt_cons.load(std::memory_order_acquire);
         if (produced == consumed) {
             // The PC handoff slot is free.
-        } else if ((pc_mt || xbox_mt) && (real_time() || (!benchmark_mode && mt_ff.load(std::memory_order_relaxed))) &&
+        } else if ((pc_mt || xbox_mt || x360_mt) && (real_time() || (!benchmark_mode && mt_ff.load(std::memory_order_relaxed))) &&
                    (!benchmark_mode || (xbox_mt && !bench_spec.render_off))) {
             // An uncapped Xbox benchmark measures real time as it is played: likewise. Fast forward too: waiting
             // for each present would hold it to the display's refresh rate.
@@ -4787,6 +5164,9 @@ void imgui_emusyne_app::set_xbox_display_sync([[maybe_unused]] u64 period_ns, [[
 
 bool imgui_emusyne_app::real_time() const
 {
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (which == jsm::systems::XBOX360 && fsys && fsys->sys) return static_cast<const XBOX360::core *>(fsys->sys)->real_time;
+#endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (which == jsm::systems::XBOX && fsys && fsys->sys &&
         static_cast<const XBOX::core *>(fsys->sys)->dynamic.enabled)
@@ -4978,13 +5358,14 @@ void imgui_emusyne_app::gui_mt_start()
         const bool pc_el1 = jsm::pc_system(which);
         const bool xbox_el1 = which == jsm::systems::XBOX;
         const bool dc_el1 = which == jsm::systems::DREAMCAST;
+        const bool x360_el1 = which == jsm::systems::XBOX360;
         if (el1_installed) {
             // The last machine's VM did not shut down cleanly (or this host cannot make a second).
             el1_start_failed("the resident VM of the machine before could not be let go of; quit and start Emusyne "
                              "again to run another machine");
             return;
         }
-        if (!fsys || !fsys->sys || (!pc_el1 && !xbox_el1 && !dc_el1)) {
+        if (!fsys || !fsys->sys || (!pc_el1 && !xbox_el1 && !dc_el1 && !x360_el1)) {
             el1_start_failed("this machine has no resident backend in this build");
             return;
         }
@@ -5018,6 +5399,26 @@ void imgui_emusyne_app::gui_mt_start()
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (dc_el1) installed = el1::install_dc_memory(*static_cast<DREAMCAST::core *>(fsys->sys));
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (x360_el1) {
+            // Its six vCPUs and their workers (before its VM is made), its resident backend, and the
+            // host-call service its renderer reaches the host through.
+            installed = el1::prepare_x360_machine() && el1::install_x360_memory(*fsys->sys) &&
+                        el1::set_host_service(el1::host_service::host_call,
+                            {nullptr, sizeof(el1::host_call_request), +[](void *, void *request) noexcept {
+                                const auto &call = *static_cast<el1::host_call_request *>(request);
+                                return call.fn(call.context);
+                            }});
+        }
+        // The machine's own host calls (helpers/host_call.h: its hard disk's QCOW2 reader, its
+        // profiler's thread) out of the VM through that service, as headless runs do; any other
+        // machine calls them in place. Without it a QCOW2 disk's first read ran inside the VM and
+        // stopped the machine (the image's file mapping is host memory the VM does not have).
+        g_host_call = x360_el1 && installed ? +[](int (*fn)(void *), void *context) {
+            el1::host_call_request request{fn, context};
+            el1::call_host_service(el1::host_service::host_call, &request);
+        } : nullptr;
 #endif
 #if EMUSYNE_HAS_CORE(pc)
         if (pc_el1) {
@@ -5095,6 +5496,46 @@ void imgui_emusyne_app::gui_mt_start()
     mt_pace_ns = 0; mt_pace_next_ns = 0; // live + fps_cap pacing deadlines both restart with the worker
     // The Dreamcast's renders go to its host renderer from the thread's first frame.
     attach_dc_host();
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (fsys && fsys->sys && which == jsm::systems::XBOX360) {
+        // Xenos draws through its host renderer, as in headless, which also composes the scan-out's
+        // picture (renderer_port::present): the window shows that image itself where the devices can
+        // share one, as the OG Xbox's (the machine still copies each picture into its display
+        // buffers, for screenshots and recordings). A renderer holds its machine's targets: another
+        // machine gets one of its own.
+        if (x360_host_renderer && x360_host_renderer_core != fsys->sys) retire_x360_host_renderer();
+        const bool made_now = !x360_host_renderer;
+        if (made_now) {
+            // The game's shader pack: the pipelines it drew with before built ahead, the new ones kept.
+            auto &cp = static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp;
+            const std::u8string pack = fsys->game_folder(std::filesystem::path(settings.ini_folder_path()) / "shaders").u8string();
+            cp.shader_pack_folder.assign(pack.begin(), pack.end());
+            x360_host_renderer = new xenos_host_renderer();
+            x360_host_renderer->attach(static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp,
+                                       !el1_requested ? nullptr : +[](int (*fn)(void *), void *context) {
+                                           el1::host_call_request request{fn, context};
+                                           el1::call_host_service(el1::host_service::host_call, &request);
+                                       }, true);
+            x360_host_renderer_core = fsys->sys;
+            // The window shows the renderer's own display image (no pixels copied out each frame,
+            // take_picture); EMUSYNE_X360_COPIED_DISPLAY=1 copies them instead, as headless runs do.
+            static const bool copied_display = std::getenv("EMUSYNE_X360_COPIED_DISPLAY") != nullptr;
+            const bool share = !copied_display && device && (device->metal_objects || device->external_memory_fd) &&
+                               x360_host_renderer->attached();
+            x360_host_renderer->share_display.store(share, std::memory_order_relaxed);
+            static_cast<XBOX360::core *>(fsys->sys)->frontend_shows_renderer_display.store(share, std::memory_order_relaxed);
+            fsys->host_display = share;
+        }
+        // The machine runs once the game's saved shaders are read and its pipelines built ahead (preparing_shaders shows how
+        // far they are), as the OG Xbox's. Read they must be, before any draw.
+        if (const xenos_shader_progress p = x360_host_renderer->shader_progress(); p.reading || (made_now && p.done < p.total)) {
+            x360_host_renderer->hurry_shaders(true);
+            shaders_from_ns = SDL_GetTicksNS();
+            emu_start_pending = true;
+            return;
+        }
+    }
+#endif
 #if EMUSYNE_HAS_CORE(pc)
     if (fsys && fsys->sys && jsm::pc_system(which)) {
         static_cast<PC::core *>(fsys->sys)->frame_input_mutex =
@@ -5142,6 +5583,9 @@ void imgui_emusyne_app::gui_mt_start()
             app_trace::mark("the Xbox renderer is being made");
             jsm::waiting w("making the Xbox renderer");
             xbox_host_renderer = new NVxx_host_renderer();
+            // A new renderer starts at 1x: nothing is pending for it yet, so the first scale asked is set at once.
+            xbox_scale_pending = 0;
+            xbox_scale_held = 0;
         }
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
         // "Rendering", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first set up.
@@ -5177,7 +5621,7 @@ void imgui_emusyne_app::gui_mt_start()
         // never waits for one (XBOX::core::exact_frame_output).
         xbox.exact_frame_output = false;
         start_host_vsync(device ? device->window : nullptr);
-        // The machine runs once the renderer's generic pipelines are built (preparing_xbox_shaders
+        // The machine runs once the renderer's generic pipelines are built (preparing_shaders
         // shows their progress): no draw waits for one, and under dynamic timing no such wait
         // becomes guest time (an SMC boot challenge expiring).
         u32 total = 0;
@@ -5193,6 +5637,17 @@ void imgui_emusyne_app::gui_mt_start()
 void imgui_emusyne_app::start_emu_thread()
 {
     emu_thread.start([this]{ emu_thread_produce(); }, [this] {
+#if EMUSYNE_HAS_CORE(xbox360)
+        // The 360's CPU workers leave the VM (from inside it), and their threads are joined, before
+        // it closes.
+        if (el1_requested && which == jsm::systems::XBOX360) {
+            el1::enter([](void *) -> int {
+                el1::leave_x360_workers();
+                return 0;
+            }, nullptr);
+            el1::stop_x360_workers();
+        }
+#endif
         if (el1_requested && !el1::shutdown()) el1_failed.store(true);
     }, [this] { service_pc_lfb_access(); }, [this] {
         if (el1_requested) { el1::poll_profile(); run_el1_step(); }
@@ -5261,14 +5716,32 @@ void imgui_emusyne_app::gui_mt_stop()
     mt_cons.store(mt_prod.load(std::memory_order_acquire),
                   std::memory_order_release);
     mt_cons.notify_all();
-    emu_thread.stop();
+    // The machine stops at its frame's end. One that does not get there in 5 s (a worker it waits on
+    // gone: a 360 device worker's EL1 fault, 2026-12-12, left the GUI's close waiting for ever) has its
+    // vCPUs forced out of the VM, its run ending as after a fault, and is torn down; said in the log.
+    emu_thread.stop(std::chrono::milliseconds(el1_installed ? 5000 : 0), [] {
+        std::fprintf(stderr, "[emusyne] the machine did not reach its frame's end within 5 s of being stopped: its vCPUs "
+                             "forced out of the VM\n");
+        el1::abandon_guest("stopped while its frame could not end (a vCPU the frame waits on did not come back)");
+    });
     detach_dc_host();
     if (el1_installed) {
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (which == jsm::systems::DREAMCAST) el1::remove_dc_memory();
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (which == jsm::systems::XBOX360) {
+            // A machine stopped before its thread ran leaves its workers waiting outside the VM.
+            el1::stop_x360_workers();
+            el1::remove_x360_memory();
+            // Its host calls went out of its VM (gui_mt_start): with the VM gone they are made in
+            // place again. Left set, the next machine's hard drive, attached on this thread before
+            // its own VM is made, called out of a VM it was not in (an hvc at EL0: SIGILL).
+            g_host_call = nullptr;
+        }
+#endif
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
-        if (which != jsm::systems::DREAMCAST) el1::remove_pc_memory();
+        if (which != jsm::systems::DREAMCAST && which != jsm::systems::XBOX360) el1::remove_pc_memory();
 #endif
         // Its VM shut down cleanly (on the emulation thread as it ended; a machine stopped before its thread
         // started made none, and lets go of its registrations here): the next machine installs and creates
@@ -5382,6 +5855,24 @@ void imgui_emusyne_app::retire_xbox_host_renderer()
 #endif
 }
 
+void imgui_emusyne_app::retire_x360_host_renderer()
+{
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (x360_host_renderer && fsys && fsys->sys == x360_host_renderer_core) fsys->host_display = false;
+    // The window's imports of its display slots go with it, as the Xbox's (retire_xbox_host_renderer):
+    // the next machine's renderer numbers its slots and their generations from the start again, so its
+    // frames matched the old imports and the window went on showing the last game's last picture.
+    if (x360_host_renderer) {
+        wait_gpu_idle();
+        destroy_host_display_imports();
+    }
+    if (x360_host_renderer) x360_host_renderer->detach();
+    delete x360_host_renderer;
+#endif
+    x360_host_renderer = nullptr;
+    x360_host_renderer_core = nullptr;
+}
+
 // Destroy cores deferred from a prior frame's system-switch. We can't free a core's GPU textures the
 // moment the switch happens: ImGui draw data for the in-flight frame may still reference those texture
 // descriptors, and freeing them mid-frame faults at vkQueueSubmit. So switches stash the old fsys here
@@ -5394,6 +5885,7 @@ void imgui_emusyne_app::reap_fsys()
         // What holds a machine by its address goes with it: the next machine's core may take the same
         // address, and would inherit the old one's renderer (its targets, textures and job counts).
         if (f->sys && f->sys == xbox_host_renderer_core) retire_xbox_host_renderer();
+        if (f->sys && f->sys == x360_host_renderer_core) retire_x360_host_renderer();
         if (f->sys && f->sys == pc_glide_core) pc_glide_core = nullptr;
         f->destroy_system();
         delete f;
@@ -5542,8 +6034,11 @@ static std::optional<std::string> create_blank_media_dialog(const resource_descr
     else if (machine_container && std::filesystem::path(output).extension() != extension)
         output = std::filesystem::path(output).replace_extension(extension).string();
     std::string error;
-    const bool created = machine_container
-        ? create_blank_machine_container(output, profile, error) : create_blank_media_file(output, profile, error);
+    // A QCOW2 disk's blank (the Xbox 360's): an empty image of that size, as qemu-img makes one.
+    const bool qcow2 = !machine_container && std::string_view(profile.file_extension) == ".qcow2";
+    const bool created = machine_container ? create_blank_machine_container(output, profile, error)
+                         : qcow2           ? qcow2_host::create_disk(output, profile.size_bytes, {}, error)
+                                           : create_blank_media_file(output, profile, error);
     if (!created) {
         tinyfd_messageBox("Could not create blank media", error.c_str(), "ok", "error", 0);
         return std::nullopt;
@@ -6885,19 +7380,43 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
     const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
     if (native.x > 0 && native.y > 0) {
         float zoom = settings.get_play_window_zoom(fsys->sys->kind);
-        bool locked_1to1 = false;
-#ifdef _WIN32
-        locked_1to1 = jsm::pc_system(fsys->sys->kind) && core_key &&
-                      settings.get_core_option(core_key, "lock_1to1", 0);
-        if (locked_1to1) zoom = 1.0f;
-#endif
+        // 1:1 locked: the window opens at the picture's own size, every system on every platform (it had
+        // been the PC's on Windows alone, so a Mac's Xbox 360 opened at its last zoom, 1:1 checked). The
+        // main window's work area still bounds it.
+        const bool locked_1to1 = core_key && settings.get_core_option(core_key, "lock_1to1", 0);
+        if (locked_1to1) {
+            // The main window grows to hold it, after Begin (where it is known), within its display: where the
+            // picture cannot be shown whole at 1:1 there, the most the screen can hold.
+            const ImVec2 reach = main_work_most(work);
+            const float most = std::min((reach.x - style.WindowPadding.x * 2.0f) / native.x, (reach.y - deco_h) / native.y);
+            const float px = one_to_one_scale(settings, core_key, g_main_window);
+            zoom = most > 0.0f ? std::min(px, most) : px;
+        }
         const float fit = std::min((work.x - style.WindowPadding.x * 2.0f) / native.x, (work.y - deco_h) / native.y);
         if (!locked_1to1 && fit > 0.0f) zoom = std::min(zoom, fit);
         ImGui::SetNextWindowSize(
             ImVec2(native.x * zoom + style.WindowPadding.x * 2.0f, native.y * zoom + deco_h),
             ImGuiCond_Appearing);
     }
-    if (work.x > 0.0f && work.y > 0.0f) ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), work);
+    // Held within the main window's work area; a 1:1 window not below its picture's size (the main window
+    // grows to hold it on its first frame, so it opens at 1:1 rather than shrunk for a frame and grown after).
+    if (work.x > 0.0f && work.y > 0.0f) {
+        ImVec2 most = work;
+        if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) && native.x > 0.0f && native.y > 0.0f) {
+            // Never past what the main window can reach on its display (it was let grow past the screen).
+            const ImVec2 reach = main_work_most(work);
+            const float px = one_to_one_scale(settings, core_key, g_main_window);
+            const ImVec2 whole(native.x * px + style.WindowPadding.x * 2.0f, native.y * px + deco_h);
+            most = ImVec2(std::max(work.x, std::min(whole.x, reach.x)), std::max(work.y, std::min(whole.y, reach.y)));
+            static ImVec2 said_for{};
+            if ((whole.x > reach.x || whole.y > reach.y) && (said_for.x != whole.x || said_for.y != whole.y)) {
+                said_for = whole;
+                std::fprintf(stderr, "[play window] 1:1 needs %.0fx%.0f points; the screen holds at most %.0fx%.0f: fitted, the picture below 1:1\n",
+                             whole.x, whole.y, reach.x, reach.y);
+            }
+        }
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), most);
+    }
 
     if (ImGui::Begin(window_title, nullptr,
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
@@ -6929,17 +7448,50 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
 #endif
 
         // 1:1 lock: while enabled, a guest video-mode switch resizes the window to the new
-        // native size instead of scaling the new mode into the old window.
+        // native size instead of scaling the new mode into the old window. The main window grows to hold
+        // the picture at its own size where it is too small (within the display's usable area: the work
+        // area had bounded the window, so a Mac's Xbox 360 opened below 720p, 1:1 checked), once for each
+        // picture size; the window takes the room on a later frame, moved back where it would run past
+        // the main window's edge.
         if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) &&
             native.x > 0.0f && native.y > 0.0f) {
             static float last_native_w = 0.0f, last_native_h = 0.0f;
+            static ImVec2 fitted_for{}, last_whole{};
+            const float px = one_to_one_scale(settings, core_key, g_main_window);
+            const ImVec2 whole(native.x * px + style.WindowPadding.x * 2.0f, native.y * px + deco_h);
+            const ImGuiViewport *main_vp = ImGui::GetMainViewport();
+            const ImVec2 lo = main_vp->WorkPos, hi(main_vp->WorkPos.x + main_vp->WorkSize.x, main_vp->WorkPos.y + main_vp->WorkSize.y);
+            // Keyed on the whole window, not the picture alone: the rows round the picture change too (the
+            // performance lines come half a second after the window opens), and the picture stays 1:1.
+            if (fitted_for.x != whole.x || fitted_for.y != whole.y) {
+                fitted_for = whole;
+                const float dx = win_pos.x + whole.x - hi.x, dy = win_pos.y + whole.y - hi.y;
+                if (dx > 0.0f || dy > 0.0f) {
+                    grow_main_window_by(dx > 0.0f ? static_cast<int>(std::ceil(dx)) + 2 : 0, dy > 0.0f ? static_cast<int>(std::ceil(dy)) + 2 : 0);
+                    g_main_window_grown = true;
+                }
+            }
+            if (g_main_window_grown && !window_appearing && (win_size.x < whole.x - 0.5f || win_size.y < whole.y - 0.5f) &&
+                whole.x <= hi.x - lo.x && whole.y <= hi.y - lo.y) {
+                ImGui::SetWindowSize(whole);
+                const ImVec2 at(std::max(lo.x, std::min(win_pos.x, hi.x - whole.x)), std::max(lo.y, std::min(win_pos.y, hi.y - whole.y)));
+                if (at.x != win_pos.x || at.y != win_pos.y) ImGui::SetWindowPos(at);
+                g_main_window_grown = false;
+            }
             if ((native.x != last_native_w || native.y != last_native_h) && !window_appearing) {
-                ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
+                ImGui::SetWindowSize(whole);
                 settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
                 reset_zoom_clicked = true;
+            } else if ((whole.x != last_whole.x || whole.y != last_whole.y) && !window_appearing && last_whole.x > 0.0f) {
+                // The same picture, rows round it added or gone: the window follows, the picture kept at 1:1.
+                ImGui::SetWindowSize(whole);
             }
+            if (std::getenv("EMUSYNE_LOG_PLAY_WINDOW") && (whole.x != last_whole.x || whole.y != last_whole.y))
+                std::fprintf(stderr, "[play window] 1:1: picture %.0fx%.0f, window %.0fx%.0f (was %.0fx%.0f), at %.0f,%.0f\n",
+                             native.x, native.y, whole.x, whole.y, win_size.x, win_size.y, win_pos.x, win_pos.y);
             last_native_w = native.x;
             last_native_h = native.y;
+            last_whole = whole;
         }
 
         // Layout controls — shown whenever a second display exists
@@ -7012,6 +7564,14 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                                ImVec2(native.x * picture_scale, native.y * picture_scale), g_uv0, g_uv1);
             g_play_pixels_per_frame_pixel = picture_scale * io.DisplayFramebufferScale.y;
             g_play_frame_height = native.y;
+            if (std::getenv("EMUSYNE_LOG_PLAY_WINDOW")) {
+                static float logged_scale = -1.0f;
+                if (std::fabs(picture_scale - logged_scale) > 1e-4f) {
+                    std::fprintf(stderr, "[play window] picture %.0fx%.0f shown at %.4f (window %.0fx%.0f)\n", native.x, native.y,
+                                 picture_scale, win_size.x, win_size.y);
+                    logged_scale = picture_scale;
+                }
+            }
             end_perceptual_color(perceptual_color);
             if (fsys->output.nearest_neighbor) pop_sampler();
             ImGui::PopStyleVar();
@@ -7073,17 +7633,34 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             ImGui::SameLine();
             {
                 bool lock11 = core_key && settings.get_core_option(core_key, "lock_1to1", 0) != 0;
+                const auto fit_1to1 = [&] {
+                    const float px = one_to_one_scale(settings, core_key, g_main_window);
+                    settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
+                    ImGui::SetWindowSize(ImVec2(native.x * px + style.WindowPadding.x * 2.0f, native.y * px + deco_h));
+                    reset_zoom_clicked = true;
+                };
                 if (ImGui::Checkbox("1:1", &lock11)) {
                     if (core_key) settings.set_core_option(core_key, "lock_1to1", lock11 ? 1 : 0);
-                    if (lock11 && native.x > 0 && native.y > 0) {
-                        settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
-                        ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
-                        reset_zoom_clicked = true;
-                    }
+                    if (lock11 && native.x > 0 && native.y > 0) fit_1to1();
                 }
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Pin the window to the guest's native size:\n"
                                       "video mode changes resize the window to match.");
+                // On a screen with more than one real pixel to a point (a Retina screen): 1:1 in those pixels.
+                if (core_key && g_main_window && SDL_GetWindowPixelDensity(g_main_window) > 1.0f) {
+                    ImGui::SameLine();
+                    bool pixels = settings.get_core_option(core_key, "lock_1to1_pixels", 0) != 0;
+                    if (ImGui::Checkbox("Device pixels", &pixels)) {
+                        settings.set_core_option(core_key, "lock_1to1_pixels", pixels ? 1 : 0);
+                        if (lock11 && native.x > 0 && native.y > 0) fit_1to1();
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("1:1 in the screen's real pixels: a game pixel to each (on this screen %.0f of them to a point\n"
+                                          "each way, so the picture is 1/%.0f the size each way). The picture in its own window is then\n"
+                                          "the game's own resolution: a recording of it (OBS) is 720p for a 720p game.\n"
+                                          "Off: a game pixel to each point (sharp blocks of real pixels).",
+                                          SDL_GetWindowPixelDensity(g_main_window), SDL_GetWindowPixelDensity(g_main_window));
+                }
             }
             ImGui::SameLine();
             if (fsys->sys->kind == jsm::systems::XBOX && core_key) {
@@ -7273,6 +7850,43 @@ static void render_emu_window2(full_system *fsys, ImGuiIO& io, void *nearest_sam
 
 // menu_visible: the menu bar's strip is kept clear above the picture. pointer_live false: a console menu or panel is
 // over the game, and the pointer aims or presses nothing in it.
+// The picture's size on screen, said for 2 s at its bottom right (over everything: the paused notice takes the
+// middle) whenever it changes (the window resized, full screen
+// entered or left, the game's resolution changed) and when the view opens: the game's resolution, the window's real
+// pixels it fills (what a recording of the window gets), and the scale between (the owner: "a notification ... says
+// what resolution you're at"; in this view the picture fills the window, so 1:1 has no say).
+static void draw_picture_size_notice(ImDrawList *dl, ImVec2 at, ImVec2 size, ImVec2 game, ImVec2 fb_scale) {
+    static int shown_w = 0, shown_h = 0, game_w = 0, game_h = 0;
+    static double since = -10.0;
+    if (game.x <= 0.0f || game.y <= 0.0f || size.x <= 0.0f || size.y <= 0.0f) return;
+    const int w = static_cast<int>(std::lround(size.x * fb_scale.x)), h = static_cast<int>(std::lround(size.y * fb_scale.y));
+    const int gw = static_cast<int>(game.x), gh = static_cast<int>(game.y);
+    const double now = ImGui::GetTime();
+    if (w != shown_w || h != shown_h || gw != game_w || gh != game_h) {
+        shown_w = w;
+        shown_h = h;
+        game_w = gw;
+        game_h = gh;
+        since = now;
+    }
+    const double age = now - since;
+    if (age >= 2.5) return;
+    const float alpha = age > 2.0 ? static_cast<float>(1.0 - (age - 2.0) * 2.0) : 1.0f;
+    const float scale = static_cast<float>(h) / static_cast<float>(gh);
+    char text[128];
+    if (std::fabs(scale - std::round(scale)) < 0.005f)
+        std::snprintf(text, sizeof text, "%dx%d shown at %dx%d pixels (%.0fx)", gw, gh, w, h, std::round(scale));
+    else std::snprintf(text, sizeof text, "%dx%d shown at %dx%d pixels (%.2fx)", gw, gh, w, h, scale);
+    ImFont *font = ImGui::GetFont();
+    const float font_size = ImGui::GetFontSize() * 1.4f;
+    const ImVec2 t = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, text);
+    const float pad = font_size * 0.6f, margin = font_size;
+    const ImVec2 hi(std::floor(at.x + size.x - margin), std::floor(at.y + size.y - margin));
+    const ImVec2 lo(hi.x - t.x - pad * 2.0f, hi.y - t.y - pad * 2.0f);
+    dl->AddRectFilled(lo, hi, ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 0.7f * alpha)), pad * 0.5f);
+    dl->AddText(font, font_size, ImVec2(lo.x + pad, lo.y + pad), ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha)), text);
+}
+
 static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_sampler,
     AppSettings &settings, bool menu_visible, ImTextureID hw_tex = 0, bool pointer_live = true)
 {
@@ -7376,6 +7990,8 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true, pointer_live);
         draw_microphone_indicator(fsys, settings, picture_min, picture_size);
         draw_lightgun_border(ImGui::GetWindowDrawList(), picture_min, picture_size, border);
+        draw_picture_size_notice(ImGui::GetForegroundDrawList(), picture_min, picture_size, ImVec2(v.x_size, v.y_size),
+                                 io.DisplayFramebufferScale);
 
         // Status message overlay (bottom-left of the image)
         if (fsys->status_msg[0]) {
@@ -12246,10 +12862,18 @@ void imgui_emusyne_app::render_main_menu_bar()
             ImGui::MenuItem("Configuration", nullptr, show_machine_configuration, has_sys))
             show_machine_configuration = !show_machine_configuration;
 #if EMUSYNE_HAS_CORE(xbox)
-        if (which == jsm::systems::XBOX && ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
+        // With no machine, on the Xbox's screens too: saves and content are seen to before a game starts.
+        if ((has_sys ? which == jsm::systems::XBOX : console.shows_system(jsm::systems::XBOX)) &&
+            ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
             show_xbox_saves = !show_xbox_saves;
         if (which == jsm::systems::XBOX && ImGui::MenuItem("Controllers and Peripherals", nullptr, show_xbox_peripherals, has_sys))
             show_xbox_peripherals = !show_xbox_peripherals;
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        // With no machine, on the 360's screens too: content is chosen before a game starts.
+        if ((has_sys ? which == jsm::systems::XBOX360 : console.shows_system(jsm::systems::XBOX360)) &&
+            ImGui::MenuItem("Game Content", nullptr, show_xbox360_updates))
+            show_xbox360_updates = !show_xbox360_updates;
 #endif
 
         // Debugging (trace) toggle — mirrors the "Trace enabled" checkbox in the Play window
@@ -12271,6 +12895,15 @@ void imgui_emusyne_app::render_main_menu_bar()
                             fullscreen_mode, fsys != nullptr)) {
             fullscreen_mode = !fullscreen_mode;
             settings.set_fullscreen(fullscreen_mode);
+        }
+        {
+            // The picture in an OS window of its own (picture_window): what a recorder's window capture picks.
+            const bool picture_window = settings.get<setting::picture_window>();
+            if (ImGui::MenuItem("Picture in its own window", nullptr, picture_window))
+                settings.set<setting::picture_window>(!picture_window);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The game's picture in a window of its own, nothing else in it: a recorder (OBS's window\n"
+                                  "capture) can pick it. The Xbox's, the Xbox 360's and the Dreamcast's pictures.");
         }
         ImGui::Separator();
         {
@@ -15468,34 +16101,70 @@ bool imgui_emusyne_app::draw_load_progress_bar(float frac, const char *label, co
     return cancel;
 }
 
-bool imgui_emusyne_app::preparing_xbox_shaders()
+bool imgui_emusyne_app::preparing_shaders()
 {
+#if EMUSYNE_HAS_CORE(xbox) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
+    if (!emu_start_pending) return false;
+    // gui_mt_start left the machine's thread for when they are all built (emu_start_pending), so no draw waits.
+    const char *title = nullptr, *note = "";
+    char count[64] = "";
+    float part = 0.0f;
+    bool done = false, may_skip = false;
 #if EMUSYNE_HAS_CORE(xbox)
-    // Once per driver and shader version (the pipeline cache keeps them): about ten seconds on a
-    // cold cache, milliseconds after. gui_mt_start left the machine's thread for when they are all
-    // built (emu_start_pending), so no draw waits.
-    if (!emu_start_pending || !xbox_host_renderer) return false;
-    u32 total = 0;
-    const u32 built = xbox_host_renderer->pipeline_progress(total);
-    if (built >= total) {
-        emu_start_pending = false;
-        start_emu_thread();
-        return false;
-    }
-    const ImGuiViewport *vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.95f);
-    if (ImGui::Begin("##shaderprep", nullptr,
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
-        ImGui::TextUnformatted("Preparing shaders...");
-        ImGui::TextDisabled("Only the first time after an update.");
-        char count[32];
+    if (which == jsm::systems::XBOX && xbox_host_renderer) {
+        // Once per driver and shader version (the pipeline cache keeps them): about ten seconds on a
+        // cold cache, milliseconds after.
+        u32 total = 0;
+        const u32 built = xbox_host_renderer->pipeline_progress(total);
+        done = built >= total;
+        title = "Preparing shaders...", note = "Only the first time after an update.";
         snprintf(count, sizeof(count), "%u / %u", built, total);
-        ImGui::ProgressBar(total ? float(built) / float(total) : 0.0f, ImVec2(360.0f, 0.0f), count);
+        part = total ? float(built) / float(total) : 0.0f;
     }
-    ImGui::End();
-    return true;
+#endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) {
+        // First the driver's saved caches (each part's bytes as it is in: a part is one call of the driver's, which compiles
+        // all its shaders), then the pipelines the game drew with before, one by one; those may go on behind the game.
+        const xenos_shader_progress p = x360_host_renderer->shader_progress();
+        done = !p.reading && p.done >= p.total;
+        may_skip = !p.reading;
+        const unsigned seconds = static_cast<unsigned>((SDL_GetTicksNS() - shaders_from_ns) / 1'000'000'000ull);
+        if (p.reading) {
+            title = "Loading this game's saved shaders...", note = "A minute or two where macOS has not compiled them yet.";
+#if !defined(__APPLE__)
+            note = "";
+#endif
+            snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
+        } else {
+            title = "Preparing shaders...", note = "Or start now: those left are built as the game runs.";
+            snprintf(count, sizeof(count), "%llu / %llu, %u s", static_cast<unsigned long long>(p.done), static_cast<unsigned long long>(p.total), seconds);
+        }
+        part = p.total ? static_cast<float>(static_cast<double>(p.done) / static_cast<double>(p.total)) : 0.0f;
+    }
+#endif
+    if (!title) return false;
+    if (!done) {
+        const ImGuiViewport *vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowBgAlpha(0.95f);
+        if (ImGui::Begin("##shaderprep", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+            ImGui::TextUnformatted(title);
+            if (*note) ImGui::TextDisabled("%s", note);
+            ImGui::ProgressBar(part, ImVec2(360.0f, 0.0f), count);
+            if (may_skip && ImGui::Button("Start now")) done = true;
+        }
+        ImGui::End();
+    }
+    if (!done) return true;
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) x360_host_renderer->hurry_shaders(false);
+#endif
+    emu_start_pending = false;
+    start_emu_thread();
+    return false;
 #else
     return false;
 #endif
@@ -17086,6 +17755,15 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         if (!machine_can_run(which)) return 0; // the GUI stays up to say why
         if (!check_required_bios_or_warn(which))
             return 0;
+        // SYSTEM:- powers the machine on with no media, as the menu's boot of its BIOS does (a
+        // console to its dashboard).
+        if (!std::strcmp(startup_load_path, "-")) {
+            boot_bios_for_system(which);
+            if (!fsys || !fsys->sys) return -1;
+            do_play();
+            fsys->has_played_once = false;
+            return 0;
+        }
         // As File → Load: an Xbox game disc opens in the most recently used Xbox machine, unless a
         // hard disk (--resource hard_disk=...) or a replay says otherwise; with none, Play asks
         // which disk (do_play).
@@ -17644,10 +18322,21 @@ bool imgui_emusyne_app::tick_machine_import()
     return true;
 }
 
+// The Xbox 360's own hard drive: xbox360.lle/Xbox360.qcow2 in the saves folder (none in a build without it).
+std::string imgui_emusyne_app::own_x360_drive_path(const AppSettings &settings)
+{
+    const char *key = AppSettings::sys_to_core_key(jsm::systems::XBOX360);
+    if (!key) return {};
+    return (std::filesystem::path(settings.saves_dir_in_use()) / key / "Xbox360.qcow2").string();
+}
+
 std::string imgui_emusyne_app::own_xbox_machine_path(const AppSettings &settings)
 {
+    // A build without the Xbox core has no Xbox (its key is null), so no disk of its own.
+    const char *xbox = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!xbox) return {};
     const std::string saves = settings.saves_dir_in_use();
-    return (std::filesystem::path(saves) / AppSettings::sys_to_core_key(jsm::systems::XBOX) / "Xbox.qcow2").string();
+    return (std::filesystem::path(saves) / xbox / "Xbox.qcow2").string();
 }
 
 #if EMUSYNE_HAS_CORE(xbox)
@@ -17674,6 +18363,10 @@ static bool make_xbox_disk(AppSettings &settings, const std::string &path, std::
                      why.c_str());
     return true;
 }
+
+#endif
+
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(xbox360)
 
 static std::string disk_size_text(u64 bytes)
 {
@@ -17892,8 +18585,12 @@ static std::string machine_game_disc(const imgui_emusyne_app &app)
     return {};
 }
 
-const char *imgui_emusyne_app::xbox_disk_choice_text(bool change)
+const char *imgui_emusyne_app::xbox_disk_choice_text(bool change, bool x360)
 {
+    if (x360)
+        return "This Xbox 360 has no hard drive yet. Emusyne can make one: a 20 GB drive that takes little space on "
+               "your computer until it fills; the console formats it at its first start. Gamer profiles and saves go "
+               "on it, so a game can't save without one.\n\nOr use an Xbox 360 hard drive you already have (.qcow2).";
     return change
         ? "This game plays on the hard disk Emusyne made. To play your xemu saves, use xemu's hard disk "
           "(.qcow2 or .bin) instead. The game starts again on that disk; this one is kept."
@@ -17902,8 +18599,15 @@ const char *imgui_emusyne_app::xbox_disk_choice_text(bool change)
           "your xemu saves, use xemu's hard disk (.qcow2 or .bin) instead.";
 }
 
-const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change)
+const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change, bool x360)
 {
+    if (x360) {
+        switch (answer) {
+        case xbox_disk_answer::new_or_keep: return "Make a new hard drive";
+        case xbox_disk_answer::use_xemu: return "Use another hard drive (.qcow2)…";
+        case xbox_disk_answer::cancel: return "Cancel";
+        }
+    }
     switch (answer) {
     case xbox_disk_answer::new_or_keep:
         return change ? "Keep this hard disk" : "Make a new hard disk";
@@ -17932,6 +18636,10 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
 {
     auto &choice = xbox_disk_choice;
     choice.error.clear();
+    if (choice.x360) {
+        answer_x360_disk_choice(answer);
+        return;
+    }
 #if EMUSYNE_HAS_CORE(xbox)
     if (answer == xbox_disk_answer::cancel || (answer == xbox_disk_answer::new_or_keep && choice.change) || !fsys) {
         choice.open = false;
@@ -18050,6 +18758,60 @@ void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
 #endif
 }
 
+// The Xbox 360's drive question answered: a new drive (a blank, sparse QCOW2 of the launch drive's 20 GB, which the
+// console formats at its first start), or one the player has; the game then starts on it, and its games play on it
+// from then on (do_play keeps it in the settings).
+void imgui_emusyne_app::answer_x360_disk_choice(xbox_disk_answer answer)
+{
+    auto &choice = xbox_disk_choice;
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (answer == xbox_disk_answer::cancel || !fsys) {
+        choice.open = false;
+        return;
+    }
+    std::string path;
+    if (answer == xbox_disk_answer::new_or_keep) {
+        const std::string own = own_x360_drive_path(settings);
+        std::error_code exists_error;
+        std::filesystem::path suggested(own);
+        for (u32 n = 2; std::filesystem::exists(suggested, exists_error) && n < 1000; ++n)
+            suggested = std::filesystem::path(own).parent_path() / ("Xbox360 " + std::to_string(n) + ".qcow2");
+        // Sparse: a few MB on this computer until the console fills it.
+        path = pick_xbox_machine_path("Save the new Xbox 360 hard drive", suggested.string(), u64(64) << 20, choice.error);
+        if (path.empty()) return;
+        constexpr u64 launch_drive_bytes = 39070080ull * 512; // the catalog's blank (xbox360_catalog.cpp)
+        std::string why;
+        if (!qcow2_host::create_disk(path, launch_drive_bytes, {}, why)) {
+            choice.error = "The hard drive could not be made: " + why + ".";
+            return;
+        }
+        std::fprintf(stderr, "[xbox360] a new hard drive: %s\n", path.c_str());
+    } else {
+        const std::string last = settings.get_xbox360_hard_disk();
+        const std::string start = existing_dialog_dir(last.empty() ? own_x360_drive_path(settings) : last, true);
+        const char *patterns[]{"*.qcow2"};
+        std::string picked; // a UI script's answer (ui_script_answer), else the dialog's
+        if (!ui_script_answer(picked)) {
+            const char *chosen = tinyfd_openFileDialog("Choose the Xbox 360 hard drive", start.c_str(), 1, patterns,
+                                                       "Xbox 360 hard drive (.qcow2)", 0);
+            picked = chosen ? chosen : "";
+        }
+        if (picked.empty()) return;
+        if (std::filesystem::path(picked).extension() != ".qcow2") {
+            choice.error = "That file is not an Xbox 360 hard drive (a .qcow2).";
+            return;
+        }
+        path = picked;
+    }
+    choice.open = false;
+    x360_disk_override = path;
+    do_play();
+#else
+    (void)answer;
+    choice.open = false;
+#endif
+}
+
 void imgui_emusyne_app::render_xbox_disk_choice()
 {
     if (console.active) {
@@ -18058,12 +18820,14 @@ void imgui_emusyne_app::render_xbox_disk_choice()
     }
     // An app notice over it (Use an xemu hard disk's question) answers first: then this comes back as it was.
     if (!xbox_disk_choice.open || app_notice_open()) return;
-    ImGui::OpenPopup("Xbox hard disk");
-    if (!ImGui::BeginPopupModal("Xbox hard disk", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const bool x360 = xbox_disk_choice.x360;
+    const char *title = x360 ? "Xbox 360 hard drive" : "Xbox hard disk";
+    ImGui::OpenPopup(title);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
     const bool change = xbox_disk_choice.change;
     const float width = ImGui::GetFontSize() * 30.0f;
     ImGui::PushTextWrapPos(width);
-    ImGui::TextUnformatted(xbox_disk_choice_text(change));
+    ImGui::TextUnformatted(xbox_disk_choice_text(change, x360));
     if (!xbox_disk_choice.error.empty()) {
         ImGui::Spacing();
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.3f, 1.0f), "%s", xbox_disk_choice.error.c_str());
@@ -18073,7 +18837,7 @@ void imgui_emusyne_app::render_xbox_disk_choice()
     for (const xbox_disk_answer answer : {xbox_disk_answer::new_or_keep, xbox_disk_answer::use_xemu,
                                           xbox_disk_answer::cancel}) {
         if (change && answer == xbox_disk_answer::cancel) continue;
-        if (ImGui::Button(xbox_disk_answer_label(answer, change), ImVec2(width, 0))) {
+        if (ImGui::Button(xbox_disk_answer_label(answer, change, x360), ImVec2(width, 0))) {
             answer_xbox_disk_choice(answer);
             break;
         }
@@ -18325,6 +19089,39 @@ void imgui_emusyne_app::do_play()
                     break;
                 }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+                if ((!binding || binding->backing_path.empty()) && which == jsm::systems::XBOX360) {
+                    // A game started with no hard drive (without one it can't save, and the sign-in screen's Create
+                    // Profile is greyed out): the drive just chosen, else the one the 360 last played on, else its
+                    // own (xbox360.lle/Xbox360.qcow2 in the saves folder); none there yet, the Xbox's question: a
+                    // new drive, or one the player has (answer_x360_disk_choice).
+                    std::string path = std::move(x360_disk_override);
+                    x360_disk_override.clear();
+                    std::error_code exists_error;
+                    if (path.empty()) {
+                        path = settings.get_xbox360_hard_disk();
+                        if (!path.empty() && !std::filesystem::exists(path, exists_error)) {
+                            std::fprintf(stderr, "[xbox360] the hard drive it last played on is gone: %s\n", path.c_str());
+                            path.clear();
+                        }
+                    }
+                    if (path.empty()) path = own_x360_drive_path(settings);
+                    if (!std::filesystem::exists(path, exists_error)) {
+                        xbox_disk_choice = {};
+                        xbox_disk_choice.x360 = true;
+                        xbox_disk_choice.open = true;
+                        return;
+                    }
+                    if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
+                        const std::string detail =
+                            fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";
+                        show_app_notice("Could not attach the Xbox 360 hard drive", detail);
+                        return;
+                    }
+                    if (!fsys->bench_isolate_saves) settings.set_xbox360_hard_disk(path);
+                    break;
+                }
+#endif
                 if (!binding || binding->backing_path.empty()) continue;
                 u64 disk_offset{};
                 u64 disk_size{};
@@ -18334,6 +19131,11 @@ void imgui_emusyne_app::do_play()
                 if (qcow2_host::is_xbox_hard_disk(binding->backing_path)) {
                     if (which == jsm::systems::XBOX && !fsys->bench_isolate_saves)
                         settings.set_xbox_hard_disk(binding->backing_path);
+#if EMUSYNE_HAS_CORE(xbox360)
+                    // The 360's drive chosen by hand: its games play on it from now on.
+                    if (which == jsm::systems::XBOX360 && !fsys->bench_isolate_saves)
+                        settings.set_xbox360_hard_disk(binding->backing_path);
+#endif
                     break;
                 }
                 if (machine_container_disk_region(binding->backing_path, disk_offset, disk_size)) break;
@@ -18379,6 +19181,16 @@ void imgui_emusyne_app::do_play()
             show_app_notice("Hard disk not written", detail);
             fsys->media_notes.clear();
         }
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (which == jsm::systems::XBOX360) sync_xbox360_game_content();
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+        // The game content library's content and updates onto the Xbox's disk, signed for its console.
+        if (which == jsm::systems::XBOX) {
+            xbox_content.sync_at_start(*this, xbox_saves);
+            xbox_content_listed = false;
+        }
+#endif
         session_error error;
         if (!fsys->machine->devices->power_on(error)) {
             std::fprintf(stderr, "\nCould not power on emulation session: %s\n", error.message.c_str());
@@ -19063,7 +19875,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     }
 
     if (tick_machine_import()) return;
-    if (preparing_xbox_shaders()) return; // the machine starts once its renderer's pipelines are built
+    if (preparing_shaders()) return; // the machine starts once its renderer's pipelines are built
     if (!pending_machine_open.machine.empty()) {
         const auto open = std::move(pending_machine_open);
         pending_machine_open = {};
@@ -19107,9 +19919,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         const bool pc_want = fsys && fsys->sys &&
             jsm::pc_system(which);
         const bool xbox_want = fsys && fsys->sys &&
-            which == jsm::systems::XBOX;
-        // The Xbox runs on the emulation thread whatever the setting: its machine lives in the
-        // resident host's VM (EL1, WHP), which that thread sets up and owns (gui_mt_start).
+            (which == jsm::systems::XBOX || which == jsm::systems::XBOX360);
+        // The Xbox and the 360 run on the emulation thread whatever the setting: their machines live
+        // in the resident host's VM (EL1, WHP), which that thread sets up and owns (gui_mt_start).
         bool want = fsys && !fsys->is_loading() &&
             (xbox_want || (settings.get<setting::mt_ui_split>() && (dc_want || pc_want)));
         if (gui_mt && !want) { gui_mt_stop(); gui_mt = false; }
@@ -19237,7 +20049,12 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     }
     if (!pc_gui_mt) render_pc_glide_view();
     render_xbox_gpu_view();
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    // The Xbox 360's display: its host renderer's newest composed picture, where the window shares it.
+    if (device && fsys && fsys->sys && which == jsm::systems::XBOX360 && x360_host_renderer) show_host_display();
+#endif
     render_xbox_inspector();
+    render_x360_inspector();
     if (!(benchmark_mode && pc_gui_mt))
         perf_gpu_ms = perf_gpu_ms * 0.9 +
             static_cast<double>(SDL_GetTicksNS() - perf_gpu_t0) * 1e-6 * 0.1; // EMA (DC render ~ GPU)
@@ -19393,6 +20210,16 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 head_tracking::recenter();
             if (hotkey_state.pressed(hotkey::screenshot))
                 fsys->screenshot = true;
+            // EMUSYNE_SHOT_EVERY_S=N: a screenshot every N seconds (checking a run unattended).
+            if (static const char *every = std::getenv("EMUSYNE_SHOT_EVERY_S"); every && std::atoi(every) > 0) {
+                static u64 next_shot_ns;
+                const u64 now = SDL_GetTicksNS(), period = static_cast<u64>(std::atoi(every)) * 1'000'000'000ull;
+                if (!next_shot_ns) next_shot_ns = now + period;
+                if (now >= next_shot_ns) {
+                    next_shot_ns += period;
+                    fsys->screenshot = true;
+                }
+            }
             if (hotkey_state.pressed(hotkey::save_state)) {
                 EmuThread::Guard g(emu_thread);
                 fsys->save_state_to_slot(slot);
@@ -19852,8 +20679,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             pc_gui_mt && benchmark_mode && bench_spec.present_skip;
         if (!pc_gui_mt) {
             fsys->present();
-            if (gui_mt && (which == jsm::systems::XBOX || (which == jsm::systems::DREAMCAST && !dc_mt_batch))) {
-                // The Xbox and the Dreamcast run on the EL1 worker; release its produced-frame token here
+            if (gui_mt && (which == jsm::systems::XBOX || which == jsm::systems::XBOX360 ||
+                           (which == jsm::systems::DREAMCAST && !dc_mt_batch))) {
+                // The Xbox, the 360 and the Dreamcast run on the EL1 worker; release its produced-frame token here
                 // (the PC path releases it in render_pc_glide_view, a DC present-skip benchmark in its batch).
                 const u64 produced = mt_prod.load(std::memory_order_acquire);
                 if (mt_cons.load(std::memory_order_acquire) < produced)
@@ -20110,7 +20938,8 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                                    ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel));
             if (gun) show_ui = gun_menu_bar;
 
-            ImTextureID fs_tex = fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST)
+            ImTextureID fs_tex = fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST ||
+                                               which == jsm::systems::XBOX360)
                                  ? (ImTextureID)host_display_ds : 0;
             // In the headset the eyes' frames (the right's put in as that eye draws: xr_vulkan_main).
             if (g_xr_mode && g_xr_eye_textures[0] && fsys->sys && which == jsm::systems::XBOX)
@@ -20136,7 +20965,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                         new_frame = frames != graph_frames;
                         graph_frames = frames;
                     }
-                    note_frame_times(fsys, now, new_frame);
+                    note_frame_times(fsys, which, now, new_frame);
                 }
                 const float below = draw_console_perf_lines(stats, top);
                 if (graph)
@@ -20188,8 +21017,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             fsys->sys && which == jsm::systems::XBOX)
             hw_main = (ImTextureID)xbox_hw_ds;
 #endif
-        // A host renderer's display (the Xbox's, the Dreamcast's).
-        if (host_display_ds && fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST))
+        // A host renderer's display (the Xbox's, the Xbox 360's, the Dreamcast's).
+        if (host_display_ds && fsys->sys &&
+            (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST || which == jsm::systems::XBOX360))
             hw_main = (ImTextureID)host_display_ds;
         render_pc_vga_view();
         u64 _uw0 = SDL_GetTicksNS();
@@ -20199,12 +21029,48 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (!fsys->uses_composite_layout())
             render_emu_window2(fsys, io, nearest_sampler, settings, w1_pos, w1_size);
 
-        {
-            ImVec2 vp = ImGui::GetMainViewport()->Size;
-            ImGui::SetNextWindowPos(ImVec2(vp.x - 270.0f, 30.0f), ImGuiCond_FirstUseEver);
+        // The Play window placed under the display window as a game's window appears, so it does not cover the
+        // picture (the owner, 2026-12-11: it had opened at the main window's top right, over the picture, and had
+        // to be moved each time); placed for its first 2 s (the display window's size settles: 1:1 grows the main
+        // window), or until dragged, then left where it is put. Where the main window
+        // is too short for both, it grows once for the Play window (each time the display window's size
+        // changes, so a main window made smaller by hand is not fought); where the display has no room for
+        // that, the Play window sits to the display window's right, else over its bottom edge.
+        static const void *placed_for{};
+        static double placing_since{};
+        static bool placing{};
+        if (w1_size.x > 0.0f && w1_size.y > 0.0f && placed_for != fsys->sys) {
+            placed_for = fsys->sys;
+            placing_since = ImGui::GetTime();
+            placing = true;
+        }
+        if (const ImGuiWindow *moving = ImGui::GetCurrentContext()->MovingWindow; moving && !std::strcmp(moving->Name, "Play"))
+            placing = false;
+        if (placing && ImGui::GetTime() - placing_since > 2.0) placing = false;
+        if (w1_size.x > 0.0f && w1_size.y > 0.0f && placing) {
+            const ImGuiViewport *main_vp = ImGui::GetMainViewport();
+            const float bottom = main_vp->WorkPos.y + main_vp->WorkSize.y, right_edge = main_vp->WorkPos.x + main_vp->WorkSize.x;
+            static ImVec4 grown_for{}; // the display window's size and the Play window's it last grew for
+            ImVec2 at(w1_pos.x, w1_pos.y + w1_size.y + 4.0f);
+            if (g_play_window_h > 0.0f && at.y + g_play_window_h > bottom) {
+                const ImVec4 sizes(w1_size.x, w1_size.y, g_play_window_w, g_play_window_h);
+                if (grown_for.x != sizes.x || grown_for.y != sizes.y || grown_for.z != sizes.z || grown_for.w != sizes.w) {
+                    grown_for = sizes;
+                    // Taller first; where the display has no room for that, wider for it beside the picture.
+                    if (!grow_main_window_by(0, static_cast<int>(std::ceil(at.y + g_play_window_h - bottom)) + 2)) {
+                        const float dx = w1_pos.x + w1_size.x + 4.0f + g_play_window_w - right_edge;
+                        if (dx > 0.0f) grow_main_window_by(static_cast<int>(std::ceil(dx)) + 24, 0); // room for its text to widen
+                    }
+                }
+                if (w1_pos.x + w1_size.x + 4.0f + g_play_window_w <= right_edge) at = ImVec2(w1_pos.x + w1_size.x + 4.0f, w1_pos.y);
+                else at.y = std::max(main_vp->WorkPos.y, bottom - g_play_window_h);
+            }
+            ImGui::SetNextWindowPos(at, ImGuiCond_Always);
         }
         u64 _pl0 = SDL_GetTicksNS();
         if (ImGui::Begin("Play", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            g_play_window_h = ImGui::GetWindowSize().y;
+            g_play_window_w = ImGui::GetWindowSize().x;
             static int steps[4] = { 100, 1, 1, 1 };
             bool play_pause = false;
             bool step_clocks = false, step_scanlines = false, step_frames = false, step_render = false;
@@ -20401,6 +21267,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_save_manager();
         render_xbox_saves_window();
         render_xbox_save_manager();
+        render_xbox360_title_updates_window();
 #if EMUSYNE_HAS_CORE(xbox)
         render_xbox_patches_window();
 #endif
@@ -20535,6 +21402,7 @@ void imgui_emusyne_app::at_end()
     destroy_host_display_imports();
 #if EMUSYNE_HAS_CORE(xbox)
     destroy_xbox_inspector();
+    destroy_x360_inspector();
     if (xbox_renderer) {
         wait_gpu_idle();
         xbox_renderer->teardown();
@@ -20553,6 +21421,11 @@ void imgui_emusyne_app::at_end()
     delete gf3_renderer;
     gf3_renderer = nullptr;
 #endif
+    // The 360's host renderer too: its render worker stopped (the shader pack's compile threads joined
+    // with it) and its device let go, after its machine. Left, the pack's threads ran on into the
+    // process's exit, still building the pipelines a new translator had them rebuild, under MoltenVK's
+    // statics (a segfault in SPIRV-Cross on quitting 15 s after a game started, 2026-12-15).
+    retire_x360_host_renderer();
 #if EMUSYNE_HAS_CORE(dreamcast)
     // The Dreamcast's host renderer stops its thread and lets its device go, after its machine.
     delete dc_host;
@@ -20625,6 +21498,35 @@ struct window_shot {
     u32 width{}, height{};
     bool bgr{};
 };
+// `image` (TRANSFER_SRC_OPTIMAL already) to memory the host reads.
+static bool record_image_shot(vk_context &vk, VkCommandBuffer cb, VkImage image, VkFormat format, VkExtent2D extent, window_shot &shot) {
+    const bool bgr = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+    if (!bgr && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) {
+        std::fprintf(stderr, "[ui-script] a window's images cannot be copied (format %d)\n", int(format));
+        return false;
+    }
+    shot.width = extent.width;
+    shot.height = extent.height;
+    shot.bgr = bgr;
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.size = VkDeviceSize(shot.width) * shot.height * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(vk.allocator, &bci, &aci, &shot.buffer, &shot.memory, &info) != VK_SUCCESS) return false;
+    shot.pixels = info.pMappedData;
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.imageExtent = { shot.width, shot.height, 1 };
+    vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.buffer, 1, &copy);
+    VkMemoryBarrier host = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    return true;
+}
 static bool record_window_shot(vk_context &vk, VkCommandBuffer cb, VkImage image, window_shot &shot) {
     const VkFormat format = vk.swapchain_format;
     const bool bgr = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
@@ -20675,6 +21577,294 @@ static void write_window_shot(vk_context &vk, window_shot &shot, const std::stri
     vmaDestroyBuffer(vk.allocator, shot.buffer, shot.memory);
     shot = {};
 }
+
+// The picture in its own window (View: Picture in its own window): an OS window of its own, so a recorder
+// (OBS's window capture) can pick it, holding the machine's newest frame and nothing else. Its swapchain is its
+// own; each window frame the host display's image (the one the play window samples) is blitted into it, fitted
+// with black bars, after the main window's frame on the same queue. A frame whose image is not free is skipped:
+// the main window's pacing is never held. A 1:1-locked machine's picture window is sized to the picture's own
+// size (in points, as the play window's 1:1). Only a host renderer's display (the Xbox's, the Xbox 360's, the
+// Dreamcast's); its title stays the game's name (a recorder finds its window by title).
+struct picture_window {
+    static constexpr u32 FRAMES = 2;
+    SDL_Window *window{};
+    SDL_WindowID id{};
+    VkSurfaceKHR surface{};
+    VkSwapchainKHR swapchain{};
+    VkFormat format{VK_FORMAT_UNDEFINED};
+    VkExtent2D extent{};
+    bool readable{}, stale{}, hidden{};
+    std::vector<VkImage> images;
+    std::vector<VkSemaphore> done;  // per image
+    VkCommandPool pool{};
+    VkCommandBuffer cmds[FRAMES]{};
+    VkSemaphore acquired[FRAMES]{};
+    VkFence fences[FRAMES]{};
+    u32 frame{};
+    std::string title;
+    ImVec2 sized_for{};
+
+    bool make_swapchain(vk_context &vk) {
+        i32 w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window, &w, &h);
+        if (w <= 0 || h <= 0) return false;
+        vkWaitForFences(vk.device, FRAMES, fences, VK_TRUE, UINT64_MAX);
+        VkSurfaceCapabilitiesKHR caps{};
+        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, surface, &caps);
+        u32 count = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, surface, &count, nullptr);
+        if (!count) return false;
+        std::vector<VkSurfaceFormatKHR> formats(count);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, surface, &count, formats.data());
+        VkSurfaceFormatKHR chosen = formats[0];
+        for (const auto &f : formats)
+            if (f.format == vk.swapchain_format && f.colorSpace == vk.swapchain_colorspace) { chosen = f; break; }
+        format = chosen.format;
+        extent = caps.currentExtent;
+        if (extent.width == 0xFFFFFFFFu) extent = {u32(w), u32(h)};
+        if (!extent.width || !extent.height) return false;
+        readable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        u32 want = std::max(caps.minImageCount, 3u);
+        if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
+        VkSwapchainCreateInfoKHR sci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        sci.surface = surface;
+        sci.minImageCount = want;
+        sci.imageFormat = chosen.format;
+        sci.imageColorSpace = chosen.colorSpace;
+        sci.imageExtent = extent;
+        sci.imageArrayLayers = 1;
+        sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (readable ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+        sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                                                              : caps.currentTransform;
+        sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        sci.clipped = VK_TRUE;
+        sci.oldSwapchain = swapchain;
+        VkSwapchainKHR made{};
+        if (vkCreateSwapchainKHR(vk.device, &sci, nullptr, &made) != VK_SUCCESS) {
+            std::fprintf(stderr, "[picture window] its swapchain could not be made (%ux%u)\n", extent.width, extent.height);
+            return false;
+        }
+        vkQueueWaitIdle(vk.queue);  // the old images' presents and semaphores done with
+        for (VkSemaphore semaphore : done) vkDestroySemaphore(vk.device, semaphore, nullptr);
+        done.clear();
+        if (swapchain) vkDestroySwapchainKHR(vk.device, swapchain, nullptr);
+        swapchain = made;
+        vkGetSwapchainImagesKHR(vk.device, swapchain, &count, nullptr);
+        images.resize(count);
+        vkGetSwapchainImagesKHR(vk.device, swapchain, &count, images.data());
+        done.resize(count);
+        VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (VkSemaphore &semaphore : done) vkCreateSemaphore(vk.device, &sem, nullptr, &semaphore);
+        stale = false;
+        return true;
+    }
+
+    bool open(vk_context &vk, const std::string &name, int w, int h, bool scripted) {
+        title = name;
+        hidden = scripted;
+        SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN;
+        if (scripted) flags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;  // a test never shows a window
+        window = SDL_CreateWindow(title.c_str(), std::max(64, w), std::max(64, h), flags);
+        if (!window) {
+            std::fprintf(stderr, "[picture window] SDL_CreateWindow: %s\n", SDL_GetError());
+            return false;
+        }
+        id = SDL_GetWindowID(window);
+        if (!SDL_Vulkan_CreateSurface(window, vk.instance, nullptr, &surface)) {
+            std::fprintf(stderr, "[picture window] its surface: %s\n", SDL_GetError());
+            close(vk);
+            return false;
+        }
+        VkBool32 can_present = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(vk.phys, vk.queue_family, surface, &can_present);
+        if (!can_present) {
+            std::fprintf(stderr, "[picture window] the device's queue cannot present to it\n");
+            close(vk);
+            return false;
+        }
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = vk.queue_family;
+        vkCreateCommandPool(vk.device, &pci, nullptr, &pool);
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = FRAMES;
+        vkAllocateCommandBuffers(vk.device, &ai, cmds);
+        VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        for (u32 i = 0; i < FRAMES; ++i) {
+            vkCreateSemaphore(vk.device, &sem, nullptr, &acquired[i]);
+            vkCreateFence(vk.device, &fci, nullptr, &fences[i]);
+        }
+        if (!make_swapchain(vk)) {
+            close(vk);
+            return false;
+        }
+        if (!scripted) {
+            // Shown without taking the focus: the keys stay where they were (the game reads the keyboard either way).
+            const char *was = SDL_GetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
+            const std::string before = was ? was : "";
+            SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+            SDL_ShowWindow(window);
+            SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, was ? before.c_str() : nullptr);
+        }
+        std::fprintf(stderr, "[picture window] open: \"%s\", %ux%u pixels\n", title.c_str(), extent.width, extent.height);
+        return true;
+    }
+
+    void close(vk_context &vk) {
+        if (!window) return;
+        vkQueueWaitIdle(vk.queue);
+        for (u32 i = 0; i < FRAMES; ++i) {
+            if (acquired[i]) vkDestroySemaphore(vk.device, acquired[i], nullptr);
+            if (fences[i]) vkDestroyFence(vk.device, fences[i], nullptr);
+            acquired[i] = VK_NULL_HANDLE;
+            fences[i] = VK_NULL_HANDLE;
+        }
+        for (VkSemaphore semaphore : done) vkDestroySemaphore(vk.device, semaphore, nullptr);
+        done.clear();
+        images.clear();
+        if (pool) vkDestroyCommandPool(vk.device, pool, nullptr);  // its command buffers with it
+        pool = VK_NULL_HANDLE;
+        if (swapchain) vkDestroySwapchainKHR(vk.device, swapchain, nullptr);
+        swapchain = VK_NULL_HANDLE;
+        if (surface) vkDestroySurfaceKHR(vk.instance, surface, nullptr);
+        surface = VK_NULL_HANDLE;
+        SDL_DestroyWindow(window);
+        window = nullptr;
+        id = 0;
+        sized_for = {};
+        std::fprintf(stderr, "[picture window] closed\n");
+    }
+
+    // Its own window's events; true when it asked to close (the setting goes off).
+    bool handle_event(const SDL_Event &event) {
+        if (!window) return false;
+        if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST && event.window.windowID == id) {
+            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return true;
+            if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type == SDL_EVENT_WINDOW_RESIZED) stale = true;
+        }
+        return false;
+    }
+
+    // The window at the picture's own size (a 1:1-locked machine), once for each picture size.
+    // `sized_for`: the size 1:1 asked for last (in points: the picture's, or with device pixels its size over this
+    // window's pixel density).
+    void follow_size(ImVec2 native, bool locked_1to1, bool device_pixels) {
+        if (!window || native.x <= 0.0f || native.y <= 0.0f) return;
+        if (device_pixels) {
+            const float density = SDL_GetWindowPixelDensity(window);
+            if (density > 0.0f) native = ImVec2(native.x / density, native.y / density);
+        }
+        if (locked_1to1 && (native.x != sized_for.x || native.y != sized_for.y)) {
+            // 1:1, within the display's usable area (less this window's title bar): where the picture is bigger
+            // than that, the most it can hold, the picture's shape kept.
+            float scale = 1.0f;
+            SDL_Rect usable{};
+            if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &usable) && usable.w > 0 && usable.h > 0) {
+                int top = 0, left = 0, bottom = 0, right = 0;
+                SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);
+                scale = std::min({1.0f, static_cast<float>(usable.w - left - right) / native.x,
+                                  static_cast<float>(usable.h - top - bottom) / native.y});
+            }
+            SDL_SetWindowSize(window, std::max(64, static_cast<int>(native.x * scale)), std::max(64, static_cast<int>(native.y * scale)));
+            stale = true;
+        }
+        sized_for = native;
+    }
+
+    // The frame: `source` (the host display's image, SHADER_READ_ONLY_OPTIMAL, its usage TRANSFER_SRC) fitted to
+    // the picture's shape (`native`'s) with black bars. `shot`: a script's still of this window too (its path).
+    void draw(vk_context &vk, VkImage source, u32 source_w, u32 source_h, ImVec2 native, bool nearest, const std::string &shot) {
+        if (!window || !source || !source_w || !source_h) return;
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) return;
+        if (stale && !make_swapchain(vk)) return;
+        if (vkGetFenceStatus(vk.device, fences[frame]) != VK_SUCCESS) return;  // its last use of this slot not done
+        u32 image = 0;
+        const VkResult got = vkAcquireNextImageKHR(vk.device, swapchain, 0, acquired[frame], VK_NULL_HANDLE, &image);
+        if (got == VK_ERROR_OUT_OF_DATE_KHR) { stale = true; return; }
+        if (got != VK_SUCCESS && got != VK_SUBOPTIMAL_KHR) return;  // no image free: skipped, nothing held
+        VkCommandBuffer cb = cmds[frame];
+        vkResetFences(vk.device, 1, &fences[frame]);
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &bi);
+        const VkImage target = images[image];
+        // The display image read here after the main window's frame drew from it (and the next frame's copy into it
+        // waits on this read: its barrier's first scope, the fragment shader, chains with this one's second).
+        vk_swap_barrier(cb, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, VK_ACCESS_TRANSFER_READ_BIT);
+        vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+        vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT);
+        // Fitted: the picture's shape (native's), as large as the window holds, centred.
+        const double shape = native.x > 0.0f && native.y > 0.0f ? double(native.x) / native.y : double(source_w) / source_h;
+        double dw = extent.width, dh = dw / shape;
+        if (dh > extent.height) { dh = extent.height; dw = dh * shape; }
+        const i32 x0 = i32((extent.width - dw) / 2.0), y0 = i32((extent.height - dh) / 2.0);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {i32(source_w), i32(source_h), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[0] = {x0, y0, 0};
+        blit.dstOffsets[1] = {x0 + std::max(1, i32(dw)), y0 + std::max(1, i32(dh)), 1};
+        vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                       nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        vk_swap_barrier(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_ACCESS_SHADER_READ_BIT);
+        // A script's still of this window: its image copied out as the main window's are.
+        window_shot still;
+        bool shooting = false;
+        if (!shot.empty() && readable) {
+            vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_TRANSFER_READ_BIT);
+            shooting = record_image_shot(vk, cb, target, format, extent, still);
+            vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0);
+        } else {
+            vk_swap_barrier(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+        }
+        vkEndCommandBuffer(cb);
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &acquired[frame];
+        si.pWaitDstStageMask = &wait_stage;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &done[image];
+        vkQueueSubmit(vk.queue, 1, &si, fences[frame]);
+        if (shooting) {
+            vkWaitForFences(vk.device, 1, &fences[frame], VK_TRUE, UINT64_MAX);
+            write_window_shot(vk, still, shot.substr(0, shot.size() >= 4 && shot.compare(shot.size() - 4, 4, ".png") == 0
+                                                             ? shot.size() - 4 : shot.size()) + "_picture.png");
+        }
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &done[image];
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &swapchain;
+        pi.pImageIndices = &image;
+        const VkResult presented = vkQueuePresentKHR(vk.queue, &pi);
+        if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR || got == VK_SUBOPTIMAL_KHR) stale = true;
+        frame = (frame + 1) % FRAMES;
+    }
+};
+static picture_window g_picture_window;
 
 // A library that ends the process itself while the machine runs (Xlib's exit when its display's connection is
 // lost: the compositor ended under the app) would run the exit handlers and the allocator's teardown under the
@@ -20829,6 +22019,9 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // Android's Back (a phone's gesture, some pads' button) otherwise ends the activity.
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
+    // Controllers drive the game with the window in the background too (another app in front, the
+    // window on another screen): SDL otherwise drops their events while no window of ours has focus.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     // A Flatpak's windows carry its app ID (Wayland's app_id, X11's class), so the desktop matches them to
     // its desktop entry and icon.
     if (const char *flatpak_id = std::getenv("FLATPAK_ID"); flatpak_id && *flatpak_id && host().flatpak)
@@ -20867,7 +22060,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // that way round, either way up.
     if (!android_headset()) SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
-    // A UI test script's window does not take the focus from what the user is doing.
+    // A UI test script's window does not take the focus from what the user is doing, nor show over it: it
+    // is drawn without being shown.
     const char *ui_script_path = test_env("EMUSYNE_UI_SCRIPT");
     const bool scripted = ui_script_path && *ui_script_path;
     if (scripted) {
@@ -20881,7 +22075,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     set_window_icon(window);
 #endif
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-    SDL_ShowWindow(window);
+    if (!scripted) SDL_ShowWindow(window);
 
     static vk_context vk;
     vk.preferred_device = app.settings.get_setting_string("gpu_device", "");
@@ -20890,6 +22084,19 @@ static int vulkan_main(imgui_emusyne_app &app) {
     if (scripted && ui.load(ui_script_path)) {
         vk.swapchain_readable = true;
         audiowrap::mute_all(); // a scripted run plays its sound unheard
+        ui.guest_frame = [&app]() -> u64 {
+            framevars fv{};
+            if (app.fsys && app.fsys->sys) app.fsys->sys->get_framevars(fv);
+            return fv.master_frame;
+        };
+        ui.load_game = [&app](const std::string &spec) {
+            jsm::systems system;
+            char path[sizeof(app.startup_load_path)];
+            if (!parse_load_spec(spec.c_str(), system, path, sizeof(path))) return false;
+            std::fprintf(stderr, "[ui-script] loading %s\n", path);
+            app.load_path_for_system(system, path, false);
+            return true;
+        };
     }
     app.update_checks_allowed = !scripted; // a scripted run neither asks GitHub nor stops at quit to tell
 #if defined(VK_NO_PROTOTYPES) && defined(__ANDROID__)
@@ -21257,6 +22464,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             gp::handle_event(event); // open/close gamepads on hotplug
             if (event.type == SDL_EVENT_QUIT) quit = true;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) quit = true;
+            if (g_picture_window.handle_event(event)) app.settings.set<setting::picture_window>(false); // its own close
 
             if (fps_camera::mouse_captured()) fps_camera::handle_event(event);
             // While input is captured for the DC, feed the host mouse into the accumulator the guest drains.
@@ -21484,6 +22692,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             vk.CmdEndRendering(cb);
         }
 
+        const std::string picture_shot = ui.shot();  // the picture window's still too, after this frame
         window_shot shot;
         const bool shooting = !ui.shot().empty() && record_window_shot(vk, cb, vk.swapchain_images[img], shot);
         if (!ui.shot().empty() && !shooting) ui.taken();
@@ -21603,6 +22812,38 @@ static int vulkan_main(imgui_emusyne_app &app) {
 #if defined(__ANDROID__)
         if (pres == VK_ERROR_SURFACE_LOST_KHR) surface_stale = true;
 #endif
+        // The picture in its own window: opened and closed with its setting and the host display's frames.
+        {
+            const auto &copy = app.host_display_copy;
+            const bool want = app.settings.get<setting::picture_window>() && app.fsys && app.fsys->sys &&
+                              copy.written && copy.image && app.host_display_ds;
+            if (!want && g_picture_window.window) g_picture_window.close(vk);
+            if (want) {
+                const ImVec2 native = app.fsys->output_size();
+                const char *key = AppSettings::sys_to_core_key(app.fsys->sys->kind);
+                const bool locked = key && app.settings.get_core_option(key, "lock_1to1", 0);
+                const bool pixels = key && app.settings.get_core_option(key, "lock_1to1_pixels", 0);
+                if (!g_picture_window.window) {
+                    std::string name = app.fsys->display_name();
+                    name += name.empty() ? "" : " \u2014 ";
+                    name += app.fsys->sys->label;
+                    const float zoom = locked ? one_to_one_scale(app.settings, key, g_main_window)
+                                              : std::clamp(app.settings.get_play_window_zoom(app.fsys->sys->kind), 0.25f, 4.0f);
+                    const int w = native.x > 0.0f ? int(native.x * zoom) : 1280, h = native.y > 0.0f ? int(native.y * zoom) : 720;
+                    if (!g_picture_window.open(vk, name, w, h, ui_script_path && *ui_script_path)) {
+                        app.settings.set<setting::picture_window>(false);  // said why above; not tried each frame
+                    } else {
+                        // Locked, 1:1 is applied on the first frame (follow_size: within the screen's usable area).
+                        g_picture_window.sized_for = locked ? ImVec2{} : ImVec2(native.x * zoom, native.y * zoom);
+                    }
+                }
+                if (g_picture_window.window) {
+                    g_picture_window.follow_size(native, locked, pixels);
+                    g_picture_window.draw(vk, static_cast<VkImage>(copy.image), copy.width, copy.height, native, copy.nearest,
+                                          picture_shot);
+                }
+            }
+        }
 
         frame = (frame + 1) % FIF;
     }
@@ -21623,6 +22864,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     app.tell_update_at_quit(window); // a newer release, or a week without an answer: the machine is stopped by now
     for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
     for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
+    g_picture_window.close(vk);
     ImGui_ImplVulkan_Shutdown();
     menus.destroy(vk);
     ImGui_ImplSDL3_Shutdown();
@@ -22194,6 +23436,11 @@ int main(int argc, char** argv)
 #if defined(__APPLE__) && defined(__aarch64__) && EMUSYNE_HAS_CORE(dreamcast)
         // The resident Dreamcast backend exists only on Apple Silicon; WHP hosts PC only.
         if (!el1::prepare_dc_memory()) return 1;
+#endif
+#if defined(__APPLE__) && defined(__aarch64__) && EMUSYNE_HAS_CORE(xbox360)
+        // The Xbox 360's host layer reserves its windows here; its six vCPUs are set up as a 360
+        // machine starts (el1::prepare_x360_machine).
+        if (!el1::prepare_x360_layout()) return 1;
 #endif
         // What a machine's clean stop returns to, so the next machine gets a VM of its own.
         el1::mark_process_layout();

@@ -1,6 +1,6 @@
+#include <cstdio>
 #include <vector>
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -236,6 +236,16 @@ u8 device::read_command(u64 lba, u32 count, std::vector<u8> &out)
         if (answer == DA_done) return STATUS_GOOD;
         if (answer == DA_started) return status_late;
     } else if (read_blocks(lba, count, out)) return STATUS_GOOD;
+    // A read the medium cannot answer: LOGICAL BLOCK ADDRESS OUT OF RANGE, and said so (each of the first 64).
+    static int told = 0;
+    if (told < 64) {
+        ++told;
+        std::fprintf(stderr, "[scsi] a read past the medium: LBA %llu, %u blocks of %u bytes, the medium %llu bytes (%llu blocks): "
+                             "LOGICAL BLOCK ADDRESS OUT OF RANGE\n",
+                     static_cast<unsigned long long>(lba), count, block_size, static_cast<unsigned long long>(size_bytes),
+                     static_cast<unsigned long long>(block_size ? size_bytes / block_size : 0));
+    }
+    report_unmodelled("SCSI device", "a read past the medium's end: LOGICAL BLOCK ADDRESS OUT OF RANGE (each logged as [scsi])");
     set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00); // LBA out of range
     return STATUS_CHECK_CONDITION;
 }
@@ -245,6 +255,7 @@ u8 device::take_read(std::vector<u8> &data_in)
     const disc_answers answer = take_at(read_context, data_in.data(), data_in.size());
     if (answer == DA_started) return status_late;
     if (answer == DA_done) return STATUS_GOOD;
+    report_unmodelled("SCSI device", "a started read the disc could not finish: LOGICAL BLOCK ADDRESS OUT OF RANGE");
     set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
     return STATUS_CHECK_CONDITION;
 }
@@ -380,7 +391,7 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
         }
 
         case 0x12: { // INQUIRY
-            if (ident == personality::generic) {
+            if (ident == personality::generic || ident == personality::xbox360) {
                 data_in.assign(36, 0);
                 data_in[0] = is_cdrom ? 0x05 : 0x00;
                 data_in[1] = is_cdrom ? 0x80 : 0x00; // removable
@@ -703,6 +714,45 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
             return STATUS_GOOD;
 
         case 0xAD: { // READ DVD STRUCTURE
+            if (ident == personality::xbox360 && cdb_len >= 12) {
+                const u8 format = cdb[7];
+                if (format != 0x00 || cdb[6] != 0) {
+                    report_unmodelled("SCSI device", "READ DVD STRUCTURE: a format or layer not modelled (only format 0, layer 0): "
+                                                     "ILLEGAL REQUEST (by format)", format);
+                    set_sense(SENSE_ILLEGAL_REQUEST, 0x24, 0x00); // INVALID FIELD IN CDB
+                    return STATUS_CHECK_CONDITION;
+                }
+                // Format 0, the physical format information (MMC; ECMA-267's layer descriptor): a
+                // pressed dual-layer DVD-ROM read through opposite track paths, as a game disc. The
+                // 1888 kernel checks the layer type (byte 2's low nibble, 1: embossed) and the layer
+                // count (0x800628B0). The data area from PSN 30000h. Layer 0 holds the format's layer break:
+                // XGD2's 1,913,760 sectors and XGD3's 2,133,520 for images of their sizes (3,827,488 and
+                // 4,267,015 sectors; burning guides' values for each format). A game may check it: Dragon's
+                // Dogma (XGD3) reads this structure at start and showed "This disc is unreadable" when the
+                // layers were split evenly (its break 12 sectors short). Other sizes: split evenly, inferred.
+                const u32 sectors = static_cast<u32>(size_bytes / 2048);
+                u32 layer0 = (sectors + 1) / 2;
+                if (sectors == 3827488) layer0 = 1913760;
+                else if (sectors == 4267015) layer0 = 2133520;
+                else
+                    report_unmodelled("SCSI device", "READ DVD STRUCTURE's physical format: a disc of no known Xbox 360 format's size, "
+                                                     "its layers split evenly (inferred)", sectors);
+                const u32 end0 = 0x030000 + layer0 - 1, end = ((~end0) & 0xffffff) + (sectors - layer0) - 1;
+                data_in.assign(4 + 2048, 0);
+                data_in[0] = 0x08, data_in[1] = 0x02; // 2050 bytes follow the length
+                u8 *d = &data_in[4];
+                d[0] = 0x01; // DVD-ROM, part version 1
+                d[1] = 0x02; // 120 mm, 10.08 Mbit/s
+                d[2] = 0x31; // two layers, opposite track path, embossed
+                d[3] = 0x10; // 0.293 um a bit (dual layer), 0.74 um tracks
+                const auto put24 = [](u8 *at, u32 v) { at[0] = u8(v >> 16), at[1] = u8(v >> 8), at[2] = u8(v); };
+                put24(d + 5, 0x030000);
+                put24(d + 9, end);
+                put24(d + 13, end0);
+                const u32 want = (static_cast<u32>(cdb[8]) << 8) | cdb[9];
+                if (data_in.size() > want) data_in.resize(want);
+                return STATUS_GOOD;
+            }
             if (!dvd_video || cdb_len < 12) {
                 report_unmodelled("SCSI device", "a command no drive model here answers: ILLEGAL REQUEST, invalid operation code (by opcode)", cdb[0]);
                 set_sense(SENSE_ILLEGAL_REQUEST, 0x20, 0x00); // invalid command operation code

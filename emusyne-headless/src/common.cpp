@@ -2,9 +2,18 @@
 #include "stb_image_write.h"
 
 #include "headless.h"
+#include "helpers/test_env.h"
 #include "audio_cd_folder.h"
 #include "disc_image.h"
 #include "qcow2_host.h"
+
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace headless {
 
@@ -231,8 +240,101 @@ const bool g_xbox_scans_every_frame = [] {
     return eyes && std::atoi(eyes) > 0;
 }();
 #endif
+namespace {
+struct png_job {
+    std::string path;
+    u32 width{}, height{};
+    std::vector<u8> rgba;
+};
+// The writer: one thread, started at the first still, never torn down (flushed at exit). At most
+// MAX_QUEUED stills wait (~3.7 MB each at 720p); more, and the caller waits for room.
+struct png_writer {
+    static constexpr size_t MAX_QUEUED = 24;
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<png_job> jobs;
+    bool writing{};
+    png_writer() {
+        std::thread([this] { run(); }).detach();
+        std::atexit([] { flush_png_writes(); });
+    }
+    void run() {
+        for (;;) {
+            png_job job;
+            {
+                std::unique_lock held(lock);
+                changed.wait(held, [&] { return !jobs.empty(); });
+                job = std::move(jobs.front());
+                jobs.pop_front();
+                writing = true;
+            }
+            changed.notify_all();
+            // EMUSYNE_SHOTS_PPM=1: binary PPM (RGB, no encoding) in place of PNG (the name's .png made
+            // .ppm): stills of every frame without the writer falling behind (a 720p PNG ~100 ms, run-
+            // length TGA ~40, this ~3).
+            static const bool ppm = std::getenv("EMUSYNE_SHOTS_PPM") != nullptr;
+            bool ok;
+            if (ppm) {
+                std::string path = job.path;
+                if (path.size() > 4 && path.compare(path.size() - 4, 4, ".png") == 0) path.replace(path.size() - 4, 4, ".ppm");
+                const size_t pixels = size_t{job.width} * job.height;
+                std::vector<u8> rgb(pixels * 3);
+                for (size_t i = 0; i < pixels; ++i) {
+                    rgb[3 * i] = job.rgba[4 * i];
+                    rgb[3 * i + 1] = job.rgba[4 * i + 1];
+                    rgb[3 * i + 2] = job.rgba[4 * i + 2];
+                }
+                ok = false;
+                if (FILE *f = std::fopen(path.c_str(), "wb")) {
+                    std::fprintf(f, "P6\n%u %u\n255\n", job.width, job.height);
+                    ok = std::fwrite(rgb.data(), 1, rgb.size(), f) == rgb.size();
+                    ok = std::fclose(f) == 0 && ok;
+                }
+            } else {
+                ok = stbi_write_png(job.path.c_str(), static_cast<i32>(job.width), static_cast<i32>(job.height), 4, job.rgba.data(),
+                                    static_cast<i32>(job.width * 4)) != 0;
+            }
+            if (!ok) fprintf(stderr, "[headless] could not write the still %s\n", job.path.c_str());
+            {
+                const std::lock_guard held(lock);
+                writing = false;
+            }
+            changed.notify_all();
+        }
+    }
+};
+png_writer &writer() {
+    static png_writer *w = new png_writer; // never destroyed: its thread outlives static destruction
+    return *w;
+}
+} // namespace
+
+bool write_png_later(const char *path, u32 width, u32 height, const void *rgba) {
+    if (!path || !rgba || !width || !height) return false;
+    png_job job;
+    job.path = path;
+    job.width = width;
+    job.height = height;
+    job.rgba.resize(size_t{width} * height * 4);
+    std::memcpy(job.rgba.data(), rgba, job.rgba.size());
+    png_writer &w = writer();
+    {
+        std::unique_lock held(w.lock);
+        w.changed.wait(held, [&] { return w.jobs.size() < png_writer::MAX_QUEUED; });
+        w.jobs.push_back(std::move(job));
+    }
+    w.changed.notify_all();
+    return true;
+}
+
+void flush_png_writes() {
+    png_writer &w = writer();
+    std::unique_lock held(w.lock);
+    w.changed.wait(held, [&] { return w.jobs.empty() && !w.writing; });
+}
+
 bool write_png(const char *path, u32 width, u32 height, const void *rgba) {
-    if (!g_shots_through_host) return stbi_write_png(path, static_cast<i32>(width), static_cast<i32>(height), 4, rgba, static_cast<i32>(width * 4)) != 0;
+    if (!g_shots_through_host) return write_png_later(path, width, height, rgba);
     shot_png_request request{};
     snprintf(request.path, sizeof(request.path), "%s", path);
     request.rgba = rgba;
@@ -244,6 +346,36 @@ bool write_png(const char *path, u32 width, u32 height, const void *rgba) {
 // Render the current frame to a PNG (+ optional CRC). Cores with multiple displays (NDS: Top +
 // Bottom) are composited stacked vertically into one image (they share a common width). out_w/out_h
 // receive the composited size.
+// FRAME_MEANS=1 (a debugging aid): every frame's picture, its mean red, green and blue and the share of
+// its pixels strongly red, green or blue (one channel over 120 and twice the others), from every 8th
+// pixel: brief full-screen flashes a still every so many frames misses.
+void frame_mean(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg, u64 frame, void *rgba)
+{
+    u32 W = 0, y = 0;
+    for (auto *d : disps) {
+        u32 w = 0, h = 0;
+        present_dims(d, cfg.kind, w, h);
+        if (W == 0) W = w;
+        u32 outcols = 0, outrows = 0; bool updated_uv = false;
+        jsm_present(sys, cfg.kind, *d, static_cast<u8 *>(rgba) + static_cast<size_t>(y) * W * 4, 0, 0, W, h, nullptr, outcols, outrows, updated_uv);
+        y += h;
+    }
+    const u8 *px = static_cast<const u8 *>(rgba);
+    u64 sum[3]{}, strong[3]{}, n = 0;
+    for (u64 i = 0; i < static_cast<u64>(W) * y; i += 8, ++n) {
+        const u8 c[3] = {px[4 * i], px[4 * i + 1], px[4 * i + 2]};
+        for (u32 k = 0; k < 3; ++k) {
+            sum[k] += c[k];
+            if (c[k] > 120 && c[k] > 2 * c[(k + 1) % 3] && c[k] > 2 * c[(k + 2) % 3]) ++strong[k];
+        }
+    }
+    if (!n) return;
+    printf("[frame-mean] f%05llu rgb %3llu %3llu %3llu strong %3llu%% %3llu%% %3llu%%\n", static_cast<unsigned long long>(frame),
+           static_cast<unsigned long long>(sum[0] / n), static_cast<unsigned long long>(sum[1] / n), static_cast<unsigned long long>(sum[2] / n),
+           static_cast<unsigned long long>(100 * strong[0] / n), static_cast<unsigned long long>(100 * strong[1] / n),
+           static_cast<unsigned long long>(100 * strong[2] / n));
+}
+
 void save_shot(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg,
                u64 frame, void *rgba, u32 &out_w, u32 &out_h)
 {
@@ -430,6 +562,18 @@ bool resolve_headless_construction(run_config &cfg)
     }
     cfg.construction_request = request;
     cfg.has_construction_request = true;
+    // No --bios: the firmware library's folder for this machine (~/Documents/emu/bios/<id>, as the
+    // GUI's settings lay them out; else ~/Documents/<id>, the GUI's own default), where it exists.
+    if (cfg.bios_dir.empty() && request.mode->firmware) {
+        const char *home = std::getenv("HOME");
+        const std::string id(request.mode->firmware->directory_id);
+        for (const char *under : {"/Documents/emu/bios/", "/Documents/"})
+            if (home && std::filesystem::is_directory(std::string(home) + under + id)) {
+                cfg.bios_dir = std::string(home) + under + id;
+                printf("firmware from %s (the library's; --bios picks another)\n", cfg.bios_dir.c_str());
+                break;
+            }
+    }
     printf("machine %.*s schema %u config=%016llx construction=%016llx\n",
            static_cast<i32>(request.mode->id.value.size()), request.mode->id.value.data(),
            request.configuration.schema_version,
@@ -631,6 +775,41 @@ void apply_live_rtc_epoch(headless_machine_owner &machine, i64 epoch) {
     pio->rtc.source = RTC_SOURCE_USER;
     pio->rtc.wall_valid = true;
     pio->rtc.reseed = true;
+}
+
+std::string headless_x360_shader_pack(const run_config &cfg) {
+    if (const char *given = test_env("XBOX360_SHADER_PACK")) return std::strcmp(given, "0") ? given : "";
+    // The GUI's: <its settings folder>/shaders/<the system's label>/<the disc's name>, each name with
+    // what a file name cannot hold made '_' (full_sys.cpp game_folder), so both build ahead what
+    // either drew. A boot with no disc has none.
+    std::string disc, dir, name, stem;
+    for (const auto &[slot, path] : cfg.resource_values)
+        if (slot == "disc") disc = path;
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(cfg.kind);
+    if (disc.empty() || !mode) return {};
+    // app_settings.cpp installed_ini_path's folder.
+#if defined(_WIN32)
+    const char *base = std::getenv("APPDATA");
+    if (!base || !*base) return {};
+    std::string folder = std::string(base) + "/emusyne-emu/shaders";
+#elif defined(__APPLE__)
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    std::string folder = std::string(home) + "/Library/Application Support/emusyne-emu/shaders";
+#else
+    const char *xdg = std::getenv("XDG_CONFIG_HOME"), *home = std::getenv("HOME");
+    if ((!xdg || !*xdg) && (!home || !*home)) return {};
+    std::string folder = xdg && *xdg ? std::string(xdg) + "/emusyne-emu/shaders" : std::string(home) + "/.config/emusyne-emu/shaders";
+#endif
+    split_path(disc, dir, name, stem);
+    for (const std::string_view piece : {std::string_view(mode->label), std::string_view(stem)}) {
+        std::string out;
+        for (const char c : piece) out += static_cast<u8>(c) < 0x20 || c == 0x7f || std::strchr("<>:\"/\\|?*", c) ? '_' : c;
+        out.erase(0, out.find_first_not_of(' ') == std::string::npos ? out.size() : out.find_first_not_of(' '));
+        if (out.size() > 100) out.resize(100);
+        if (!out.empty()) folder += "/" + out;
+    }
+    return folder;
 }
 
 std::string headless_game_stem(const run_config &cfg) {

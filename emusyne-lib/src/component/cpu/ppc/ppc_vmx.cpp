@@ -25,7 +25,8 @@
 //   to single before adding (Xenia's vmaddfp test expects that rounding; Xenia turned its fused
 //   form off for it, and the Xenon emulator does the same; Book I 3.1 fuses them, so the Xenon's
 //   unit is taken to differ). NaNs are the host's.
-// - The estimates (vrefp, vrsqrtefp, vexptefp, vlogefp) are the host's exact functions, not the
+// - The estimates vrefp and vrsqrtefp are the host's exact functions (vexptefp and vlogefp: a shared
+//   polynomial, estimate_exp2 and estimate_log2), not the
 //   hardware's 12-bit estimates (as Xenia, and as this core's fres and frsqrte).
 // - Where Book I leaves results undefined, Xenia's choice: lvebx, lvehx and lvewx load the whole
 //   aligned quadword (the element lands where Book I puts it).
@@ -128,6 +129,61 @@ template <class F> V fp1(const core &c, const V &b, F f) {
     for (int i = 0; i < 4; ++i) r.w[i] = out(c, f(in(c, b, i)));
     return r;
 }
+// vexptefp's and vlogefp's estimates (2026-12-06): one algorithm, here and in the JIT's NEON
+// (ppc_jit.cpp emit_vmx), operation for operation, so the two tiers agree bit for bit (rule 7) and
+// native code needs no call (rule 2). Cephes' single-precision exp2f and log2f polynomials: 2^x
+// within 0.64 ulp, log2 within 6e-8 (the architecture asks 1/16 and 1/32). Each multiply-add is a
+// fused one (fmaf, fmla), everything else one rounding at a time: no contraction here.
+inline float estimate_exp2(float x) {
+#pragma clang fp contract(off)
+    const u32 xb = bits(x);
+    if (nan(xb)) return fl(xb | 0x00400000u);
+    if (x >= 128.0f) return fl(0x7f800000u);
+    if (x < -126.0f) return 0.0f; // below the normal range (Java mode's denormals not given)
+    const float n = std::floor(x + 0.5f);
+    const float f = x - n; // in [-0.5, 0.5], exact
+    float q = 1.535336188319500E-4f;
+    q = std::fmaf(q, f, 1.339887440266574E-3f);
+    q = std::fmaf(q, f, 9.618437357674640E-3f);
+    q = std::fmaf(q, f, 5.550332471162809E-2f);
+    q = std::fmaf(q, f, 2.402264791363012E-1f);
+    q = std::fmaf(q, f, 6.931472028550421E-1f);
+    const float p = std::fmaf(q, f, 1.0f);
+    return fl(bits(p) + (static_cast<u32>(static_cast<i32>(n)) << 23));
+}
+inline float estimate_log2(float x) {
+#pragma clang fp contract(off)
+    u32 xb = bits(x);
+    if (nan(xb)) return fl(xb | 0x00400000u);
+    if (xb == 0x7f800000u) return x;
+    if (!(xb & 0x7fffffffu)) return fl(0xff800000u); // a zero: -inf
+    if (xb & 0x80000000u) return fl(0x7fc00000u);   // below zero: the default NaN
+    i32 adjust = 0;
+    if (!(xb & 0x7f800000u)) xb = bits(x * 8388608.0f), adjust = -23; // a denormal (Java mode only)
+    i32 e = static_cast<i32>((xb >> 23) & 0xff) - 127 + adjust;
+    u32 mb = (xb & 0x007fffffu) | 0x3f800000u;
+    if (mb > 0x3fb504f3u) mb -= 0x00800000u, ++e; // the mantissa in [sqrt(1/2), sqrt(2)]
+    const float t = fl(mb) - 1.0f;
+    const float z = t * t;
+    float q = 7.0376836292E-2f;
+    q = std::fmaf(q, t, -1.1514610310E-1f);
+    q = std::fmaf(q, t, 1.1676998740E-1f);
+    q = std::fmaf(q, t, -1.2420140846E-1f);
+    q = std::fmaf(q, t, 1.4249322787E-1f);
+    q = std::fmaf(q, t, -1.6668057665E-1f);
+    q = std::fmaf(q, t, 2.0000714765E-1f);
+    q = std::fmaf(q, t, -2.4999993993E-1f);
+    q = std::fmaf(q, t, 3.3333331174E-1f);
+    float y = t * (z * q);
+    y = std::fmaf(z, -0.5f, y);
+    constexpr float LOG2EA = 0.44269504088896340736f;
+    float w = y * LOG2EA;
+    w = std::fmaf(t, LOG2EA, w);
+    w = w + y;
+    w = w + t;
+    return w + static_cast<float>(e);
+}
+
 template <class F> V fp3(const core &c, const V &a, const V &b, const V &d, F f) {
     V r{};
     for (int i = 0; i < 4; ++i) r.w[i] = out(c, f(in(c, a, i), in(c, b, i), in(c, d, i)));
@@ -928,8 +984,8 @@ VA_OP(vmaddfp, fp3(c, a, cc, b, [](float x, float y, float z) { return madd(x, y
 VA_OP(vnmsubfp, fp3(c, a, cc, b, [](float x, float y, float z) { return -madd(x, y, -z); }))
 VX_OP(vrefp, fp1(c, b, [](float x) { return 1.0f / x; }))
 VX_OP(vrsqrtefp, fp1(c, b, [](float x) { return 1.0f / std::sqrt(x); }))
-VX_OP(vexptefp, fp1(c, b, [](float x) { return std::exp2(x); }))
-VX_OP(vlogefp, fp1(c, b, [](float x) { return std::log2(x); }))
+VX_OP(vexptefp, fp1(c, b, [](float x) { return estimate_exp2(x); }))
+VX_OP(vlogefp, fp1(c, b, [](float x) { return estimate_log2(x); }))
 VX_OP(vrfin, fp1(c, b, [](float x) { return std::nearbyint(x); }))
 VX_OP(vrfiz, fp1(c, b, [](float x) { return std::trunc(x); }))
 VX_OP(vrfip, fp1(c, b, [](float x) { return std::ceil(x); }))
@@ -1038,8 +1094,8 @@ void op_vcmpbfp128(core &c, u32 op) {
     }
 VX128_3_OP(vrefp128, fp1(c, b, [](float x) { return 1.0f / x; }))
 VX128_3_OP(vrsqrtefp128, fp1(c, b, [](float x) { return 1.0f / std::sqrt(x); }))
-VX128_3_OP(vexptefp128, fp1(c, b, [](float x) { return std::exp2(x); }))
-VX128_3_OP(vlogefp128, fp1(c, b, [](float x) { return std::log2(x); }))
+VX128_3_OP(vexptefp128, fp1(c, b, [](float x) { return estimate_exp2(x); }))
+VX128_3_OP(vlogefp128, fp1(c, b, [](float x) { return estimate_log2(x); }))
 VX128_3_OP(vrfin128, fp1(c, b, [](float x) { return std::nearbyint(x); }))
 VX128_3_OP(vrfiz128, fp1(c, b, [](float x) { return std::trunc(x); }))
 VX128_3_OP(vrfip128, fp1(c, b, [](float x) { return std::ceil(x); }))
@@ -1107,7 +1163,7 @@ constexpr u32 M_128 = 0xfc0003d0u, M_128_1 = 0xfc0007f3u, M_128_2 = 0xfc000210u,
 
 } // namespace
 
-#define E(mask, match, name, fmt) {mask, match, #name, form::fmt, op_##name}
+#define E(mask, match, name, fmt) {mask, match, #name, form::fmt, op_##name, op_id::name}
 extern const op_entry table[] = {
     // VMX128 loads and stores (primary 4, VX128_1).
     E(M_128_1, 0x10000003u, lvsl128, v128_mem),

@@ -34,14 +34,22 @@ struct vk_context {
     std::string preferred_device;
     std::vector<std::string> devices;
     bool frag_stores_atomics{};
+    bool storage_write_any_format{}; // storage images written without their format named in the shader
     // Occlusion queries count exactly the samples that pass (VK_QUERY_CONTROL_PRECISE_BIT).
     bool occlusion_precise{};
     // Depth clamping instead of clipping (VkPipelineRasterizationStateCreateInfo::depthClampEnable).
     bool depth_clamp{};
+    // VK_EXT_sample_locations, able to place a 2x pixel's samples at (0.25, 0.75) and (0.75, 0.25)
+    // (Xenos's 2x pattern; the host's standard one is the other diagonal).
+    bool sample_locations_2x{};
     bool dual_source_blend{};
     // Anisotropic filtering (VkSamplerCreateInfo::anisotropyEnable), up to props.limits.maxSamplerAnisotropy.
     bool sampler_anisotropy{};
     bool texture_compression_bc{};
+    // A fragment shader run for each sample (gl_SampleID), and one that writes its stencil
+    // (VK_EXT_shader_stencil_export): the Xenos renderer's MSAA EDRAM copies.
+    bool sample_rate_shading{};
+    bool stencil_export{};
     bool frag_shader_interlock{};
     // VK_KHR_fragment_shader_barycentric: a fragment reads each of its primitive's vertices' values.
     bool fragment_barycentric{};
@@ -68,6 +76,10 @@ struct vk_context {
     // device of the same GPU and driver, its device and driver UUIDs, through a handle for their
     // memory: a file descriptor, an NT handle.
     bool external_memory_fd{};
+    // VK_EXT_external_memory_host: a host allocation (a guest's RAM) imported as device memory, its
+    // pointer and size multiples of host_pointer_alignment.
+    bool external_memory_host{};
+    VkDeviceSize host_pointer_alignment{};
     std::array<u8, 32> device_uuid{};
     PFN_vkCmdBeginRenderingKHR CmdBeginRendering{};
     PFN_vkCmdEndRenderingKHR CmdEndRendering{};

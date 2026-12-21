@@ -178,6 +178,9 @@ struct run_config {
     bool gpu_load = false;
     CHD_LOAD_MODE chd_mode = CHD_ASYNC;
     bool session_disk = false;
+    // --game-content: the game content library; an Xbox 360's drive gets the disc's title's updates and
+    // downloads from it before power-on (game_content.h).
+    std::string game_content;
 #if DC_LOCKSTEP_DIAG
     bool dc_lockstep_null = false;
     i32 dc_lockstep_reference = 1;
@@ -297,6 +300,13 @@ void apply_inputs(const std::vector<physical_io_device *> &pads, const run_confi
 void apply_inputs(const std::vector<physical_io_device *> &pads, const run_config &cfg, u64 frame);
 void apply_inputs(physical_io_device *pad, const run_config &cfg, u64 frame);
 bool write_png(const char *path, u32 width, u32 height, const void *rgba);
+// A still's PNG encoded and written on a writer thread of its own (the pixels copied first): a
+// 720p deflate took ~100 ms of the thread that called it, which for the 360 is the host thread
+// running its thread 0, so stills every few frames slowed the game being watched. Failures print.
+// write_png_later queues it (false: not queued); flush_png_writes waits for every queued one.
+bool write_png_later(const char *path, u32 width, u32 height, const void *rgba);
+void flush_png_writes();
+void frame_mean(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg, u64 frame, void *rgba);
 void save_shot(jsm_system *sys, const std::vector<physical_io_device *> &disps, const run_config &cfg,
                u64 frame, void *rgba, u32 &out_w, u32 &out_h);
 bool build_rom_mfs(multi_file_set *mfs, const std::string &path, chd_async_owner *owner = nullptr);
@@ -314,6 +324,8 @@ bool set_headless_port_device(emulation_session &devices, device_instance_id roo
     const std::string &device_type_id, session_error &error);
 void apply_live_rtc_epoch(headless_machine_owner &machine, i64 epoch);
 std::string headless_game_stem(const run_config &cfg);
+// The 360 game's shader pack folder: XBOX360_SHADER_PACK (0: none), else the GUI's for its disc.
+std::string headless_x360_shader_pack(const run_config &cfg);
 std::vector<std::pair<std::string, i32>> recording_options(const run_config &cfg);
 i32 run_option_value(const run_config &cfg, std::string_view id, i32 fallback);
 void reconcile_headless_stores(headless_machine_owner &machine, const run_config &cfg,
@@ -354,6 +366,10 @@ i32 inspect_geometry(i32 argc, char **argv);
 i32 inspect_pick(i32 argc, char **argv);
 i32 inspect_replay(i32 argc, char **argv);
 i32 inspect_replay_many(i32 argc, char **argv);
+#endif
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
+// A Xenos draw dump (XBOX360_DUMP) drawn again: xenos_replay.cpp.
+i32 xenos_replay(i32 argc, char **argv);
 #endif
 
 void usage(const char *argv0);

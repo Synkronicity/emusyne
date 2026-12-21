@@ -23,16 +23,18 @@ bool core::irq() const {
     return false;
 }
 
+bool core::held(const engine &e) { return e.unanswered >= HOLD_AFTER && (e.control & (DONE << 24)); }
+
 void core::load(engine &e, const memory &m) {
     u32 word = 0;
-    if (!m.read32 || !m.read32(m.context, e.list + e.index * 8 + 4, word)) {
+    if (!m.read32 || !m.read32(m.context, e.list + e.index * 8 + 4, word) || !m.read32(m.context, e.list + e.index * 8, e.buffer)) {
         report_unmodelled("xbox360 audio", "a descriptor outside RAM: the engine plays nothing from it (by index)", e.index);
-        e.remaining = 0;
+        e.remaining = e.length = 0;
         return;
     }
     if (!(word & 0x80000000u))
         report_unmodelled("xbox360 audio", "a descriptor without bit 31 (both drivers set it; its meaning is not known): played as one with it", word);
-    e.remaining = word & 0xffff;
+    e.remaining = e.length = word & 0xffff;
 }
 
 void core::play(engine &e, u64 now, const memory &m) {
@@ -40,15 +42,30 @@ void core::play(engine &e, u64 now, const memory &m) {
     const u64 elapsed = now - e.at;
     e.at = now;
     if (!(e.control & RUN) || e.waiting) return;
+    if (held(e)) {
+        // The time held is not played later: the engine falls behind the machine's clock.
+        e.fraction = 0;
+        return;
+    }
     e.fraction += elapsed * BYTES_NUM;
     u64 bytes = e.fraction / BYTES_DEN;
     e.fraction %= BYTES_DEN;
+    const u32 which = static_cast<u32>(&e - engines);
     while (bytes) {
         const u64 take = bytes < e.remaining ? bytes : e.remaining;
+        // The frames played: each 32-bit word of the buffer once its last byte is.
+        if (m.frame && m.read32) {
+            const u32 from = e.length - e.remaining, to = from + static_cast<u32>(take);
+            for (u32 end = (from / 4 + 1) * 4; end <= to; end += 4) {
+                u32 v = 0;
+                if (m.read32(m.context, e.buffer + end - 4, v)) m.frame(m.context, which, v);
+            }
+        }
         e.remaining -= static_cast<u32>(take);
         bytes -= take;
         if (e.remaining) break;
         // A descriptor finished: the next, unless this was the last valid one.
+        if (e.control & DONE) ++e.unanswered;
         e.control |= DONE;
         if (e.index == e.last_valid) {
             e.control |= WAITING;
@@ -57,6 +74,15 @@ void core::play(engine &e, u64 now, const memory &m) {
         }
         e.index = (e.index + 1) & 31;
         load(e, m);
+        if (held(e)) {
+            ++e.holds;
+            report_unmodelled("xbox360 audio",
+                              "an engine held: its \"descriptor finished\" interrupt unanswered through 16 descriptors (a host stall; "
+                              "the hardware plays on), by engine",
+                              which);
+            e.fraction = 0;
+            break;
+        }
         if (!e.remaining && bytes) {
             // An empty descriptor finishes at once.
             continue;
@@ -140,6 +166,7 @@ bool core::write(u32 offset, u32 value, u64 now, const memory &m, char *why, siz
         }
         case 0x8: {
             const bool was = e.control & RUN;
+            if (value & DONE) e.unanswered = 0;
             const u32 status = e.control & STATUS & ~(value & STATUS);
             e.control = (value & ~STATUS) | status;
             e.control_written = true;
@@ -147,6 +174,7 @@ bool core::write(u32 offset, u32 value, u64 now, const memory &m, char *why, siz
                 // Set running: from descriptor 0.
                 e.index = 0;
                 e.waiting = false;
+                e.unanswered = 0;
                 e.fraction = 0;
                 e.at = now;
                 e.control &= ~(STOPPED | WAITING);

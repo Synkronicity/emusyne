@@ -59,6 +59,7 @@ bool read_tree(fatx::volume &v, const std::string &dir, std::vector<tree_item> &
 //                 the fixture's saves exported and imported into a new E:
 //   signing DIR [IMAGE] save signatures: SHA-1 and HMAC, the keys, layouts found, signed again for another
 //                 console on import and restore (in DIR); the fixture's saves verified
+//   content FILE  a ContentMeta.xbx (an Xbox game's downloadable content or update) read and described
 //   patches       XBE patches: IPS and BPS applied and refused, their changes as RAM sites
 //   soundtracks   ST.DB written and read, WMA headers, soundtracks added, exported and removed
 int main(int argc, char **argv) {
@@ -71,9 +72,10 @@ int main(int argc, char **argv) {
     if (mode == "fixture") return fatx_test::run_fixture(argc > 2 ? argv[2] : "");
     if (mode == "saves" && argc > 2) return fatx_test::run_saves(argv[2], argc > 3 ? argv[3] : "");
     if (mode == "signing" && argc > 2) return fatx_test::run_signing(argv[2], argc > 3 ? argv[3] : "");
+    if (mode == "content" && argc > 2) return fatx_test::run_content(argv[2]);
     if (mode == "patches") return fatx_test::run_patches();
     if (mode == "soundtracks") return fatx_test::run_soundtracks();
     std::fprintf(stderr, "usage: %s unit | model[-long] | hostile[-long] | fixture IMAGE | saves DIR [IMAGE] | "
-                         "signing DIR [IMAGE] | patches | soundtracks\n", argv[0]);
+                         "signing DIR [IMAGE] | content CONTENTMETA | patches | soundtracks\n", argv[0]);
     return 2;
 }

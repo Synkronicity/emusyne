@@ -416,6 +416,20 @@ if(_tests_xbox360)
     if(BUILD_TESTING)
         add_test(NAME ppc-xenia COMMAND ppc-xenia-tests)
         set_tests_properties(ppc-xenia PROPERTIES LABELS "cpu;offline" TIMEOUT 300 SKIP_RETURN_CODE 77)
+        # The same vectors with the direct JIT tier's native code, against the interpreter (--jit:
+        # AArch64 hosts; elsewhere it skips).
+        add_test(NAME ppc-xenia-jit COMMAND ppc-xenia-tests --jit)
+        set_tests_properties(ppc-xenia-jit PROPERTIES LABELS "cpu;offline" TIMEOUT 300 SKIP_RETURN_CODE 77)
+    endif()
+    # The hypervisors' SHA-1 run natively: SHA-1 itself, and with hypervisor images (X360_HV_IMAGES)
+    # their own update and transform on the interpreter against the native ones and the cycle model.
+    add_executable(x360-sha-hook-tests "src/cpu-tests/x360_sha_hook_tests.cpp")
+    target_link_libraries(x360-sha-hook-tests PRIVATE emusyne-lib)
+    target_include_directories(x360-sha-hook-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET x360-sha-hook-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME x360-sha-hook COMMAND x360-sha-hook-tests)
+        set_tests_properties(x360-sha-hook PROPERTIES LABELS "cpu;offline" TIMEOUT 120)
     endif()
     # The PowerPC core's floating point: the FPSCR, rounding, NaNs, conversions and interrupts.
     add_executable(ppc-fpu-tests "src/cpu-tests/ppc_fpu_tests.cpp")
@@ -453,6 +467,42 @@ if(_tests_xbox360)
         add_test(NAME xbox360-audio COMMAND xbox360-audio-tests)
         set_tests_properties(xbox360-audio PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
     endif()
+    # The Xbox 360's settings written into its flash.
+    add_executable(xbox360-settings-tests "src/system-tests/xbox360_settings_tests.cpp")
+    target_link_libraries(xbox360-settings-tests PRIVATE emusyne-lib)
+    target_include_directories(xbox360-settings-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET xbox360-settings-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME xbox360-settings COMMAND xbox360-settings-tests)
+        set_tests_properties(xbox360-settings PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
+    endif()
+    # The Xbox 360's hard drive image preparation.
+    add_executable(xbox360-hdd-tests "src/system-tests/xbox360_hdd_tests.cpp")
+    target_link_libraries(xbox360-hdd-tests PRIVATE emusyne-lib)
+    target_include_directories(xbox360-hdd-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET xbox360-hdd-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME xbox360-hdd COMMAND xbox360-hdd-tests)
+        set_tests_properties(xbox360-hdd PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
+    endif()
+    # The XMA decoder: frames built from known coefficients, and the decoder's contexts.
+    add_executable(xma-tests "src/system-tests/xma_tests.cpp")
+    target_link_libraries(xma-tests PRIVATE emusyne-lib)
+    target_include_directories(xma-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET xma-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME xma COMMAND xma-tests)
+        set_tests_properties(xma PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
+    endif()
+    # The Xbox 360 wired controller as a USB device.
+    add_executable(xbox360-controller-tests "src/system-tests/xbox360_controller_tests.cpp")
+    target_link_libraries(xbox360-controller-tests PRIVATE emusyne-lib)
+    target_include_directories(xbox360-controller-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET xbox360-controller-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME xbox360-controller COMMAND xbox360-controller-tests)
+        set_tests_properties(xbox360-controller PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
+    endif()
     # The Xbox 360's Fast Ethernet controller with its cable unplugged.
     add_executable(xbox360-ethernet-tests "src/system-tests/xbox360_ethernet_tests.cpp")
     target_link_libraries(xbox360-ethernet-tests PRIVATE emusyne-lib)
@@ -489,6 +539,15 @@ if(_tests_xbox360)
         add_test(NAME xbox360-xenos-edram COMMAND xbox360-xenos-edram-tests)
         set_tests_properties(xbox360-xenos-edram PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
     endif()
+    # Xenos's DXT textures: blocks built with known texels, every endian mode, tiled and linear.
+    add_executable(xbox360-xenos-texture-tests "src/system-tests/xbox360_xenos_texture_tests.cpp")
+    target_link_libraries(xbox360-xenos-texture-tests PRIVATE emusyne-lib)
+    target_include_directories(xbox360-xenos-texture-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET xbox360-xenos-texture-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME xbox360-xenos-texture COMMAND xbox360-xenos-texture-tests)
+        set_tests_properties(xbox360-xenos-texture PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
+    endif()
     # Xenos's microcode parse and tiled layout: the 1888 kernel's EDRAM training shaders.
     add_executable(xbox360-xenos-ucode-tests "src/system-tests/xbox360_xenos_ucode_tests.cpp")
     target_link_libraries(xbox360-xenos-ucode-tests PRIVATE emusyne-lib)
@@ -498,6 +557,15 @@ if(_tests_xbox360)
         add_test(NAME xbox360-xenos-ucode COMMAND xbox360-xenos-ucode-tests)
         set_tests_properties(xbox360-xenos-ucode PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
     endif()
+    # The SMC's clock interrupt: one for every millisecond, however late the timeline steps.
+    add_executable(xbox360-smc-clock-tests "src/system-tests/xbox360_smc_clock_tests.cpp")
+    target_link_libraries(xbox360-smc-clock-tests PRIVATE emusyne-lib)
+    target_include_directories(xbox360-smc-clock-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET xbox360-smc-clock-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME xbox360-smc-clock COMMAND xbox360-smc-clock-tests)
+        set_tests_properties(xbox360-smc-clock PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
+    endif()
     # The PPE's TLB and SLB, loaded with the second boot stage's own entries.
     add_executable(ppc-tlb-tests "src/cpu-tests/ppc_tlb_tests.cpp")
     target_link_libraries(ppc-tlb-tests PRIVATE emusyne-lib)
@@ -506,6 +574,15 @@ if(_tests_xbox360)
     if(BUILD_TESTING)
         add_test(NAME ppc-tlb COMMAND ppc-tlb-tests)
         set_tests_properties(ppc-tlb PROPERTIES LABELS "cpu;offline" TIMEOUT 60)
+    endif()
+    # The PowerPC binding of the host memory layer: a physical page revoked leaves every context's window.
+    add_executable(ppc-host-mmu-tests "src/cpu-tests/ppc_host_mmu_tests.cpp")
+    target_link_libraries(ppc-host-mmu-tests PRIVATE emusyne-lib)
+    target_include_directories(ppc-host-mmu-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET ppc-host-mmu-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME ppc-host-mmu COMMAND ppc-host-mmu-tests)
+        set_tests_properties(ppc-host-mmu PROPERTIES LABELS "cpu;offline" TIMEOUT 60)
     endif()
 endif()
 
@@ -691,6 +768,7 @@ endif()
 set(EMUSYNE_FATX_FIXTURE "" CACHE FILEPATH "A qcow2 Xbox disk whose E: holds kernel-written saves (fatx-fixture)")
 set(_fatx_dir ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/fatx)
 add_executable(fatx-tests
+    src/system-tests/fatx/content_tests.cpp
     src/system-tests/fatx/fatx_tests.cpp
     src/system-tests/fatx/fixture_tests.cpp
     src/system-tests/fatx/hostile_tests.cpp
@@ -709,9 +787,13 @@ add_executable(fatx-tests
     ${_fatx_dir}/xbox_saves.cpp
     ${_fatx_dir}/xbox_save_signing.cpp
     ${_fatx_dir}/xpr_icon.cpp
+    ${_fatx_dir}/xbox360_content.cpp
+    ${_fatx_dir}/xbox_content.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/sha1.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/gpu/nvxx/texture/format.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xbox_save_files.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/game_content.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xbox_game_content.cpp
     ${_qcow2_dir}/qcow2_cache.cpp
     ${_qcow2_dir}/qcow2_check.cpp
     ${_qcow2_dir}/qcow2_create.cpp

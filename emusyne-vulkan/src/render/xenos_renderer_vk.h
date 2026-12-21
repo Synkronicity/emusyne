@@ -2,10 +2,19 @@
 
 #ifdef JSM_VULKAN
 #include <array>
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <cstdlib>
 #include <map>
+#include <mutex>
+#include <tuple>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -14,30 +23,75 @@
 #include "render/render_worker.h"
 #include "render/xenos_shader_spirv.h"
 #include "system/xbox360/xenos_draw.h"
+#include "system/xbox360/xenos_dump.h"
 
 struct vk_context;
+namespace XBOX360::XENOS {
+struct cp_port;
+}
 struct VmaAllocation_T;
 using VmaAllocation = VmaAllocation_T *;
+struct VmaVirtualBlock_T;
+using VmaVirtualBlock = VmaVirtualBlock_T *;
+VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation) // as vk_mem_alloc.h defines it
+
+// A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count).
+struct xenos_shader_progress {
+    bool reading{};
+    u64 done{}, total{};
+};
 
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
 // draws into the EDRAM's render targets and resolves them into guest memory's layout. A render
 // target is a Vulkan image per (EDRAM base, pitch), kept between batches as the EDRAM keeps its
-// contents. Each batch is one submission the renderer waits for before it returns, so the resolves'
-// bytes are ready when its job finishes.
+// contents. Each batch is one submission, not waited for: up to IN_FLIGHT run at once, and each
+// retires once its fence passes, its resolves' bytes written into RAM then (`memory`). The worker
+// counts a job finished only when its batch has retired, so a wait for a job is a wait for its
+// bytes in RAM.
 struct xenos_renderer {
     bool setup(vk_context *context);
     void teardown();
+    // The game's shader pack folder, before setup (xenos_shader_pack_vk.cpp): none, no pack.
+    std::atomic<u64> gpu_busy_ns{0}; // the batches' GPU time (XBOX360_RENDER_TIMES=4 or 5)
+    void set_shader_pack(std::string folder) { shader_pack_folder = std::move(folder); }
+    // How far the game's saved shaders are, and whether they are built on the faster cores (a frontend holding the machine
+    // until they are). Any thread, between setup and the end.
+    [[nodiscard]] xenos_shader_progress shader_progress() const;
+    void hurry_pack(bool on);
+    // Until the saved driver caches are in (read by threads of their own): before the first draw.
+    void wait_pack();
     // A batch drawn; its resolves' bytes for RAM, in order. False with `error` where it failed.
-    bool draw(std::vector<XBOX360::XENOS::render_command> &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
+    bool draw(XBOX360::XENOS::command_list &commands, std::vector<XBOX360::XENOS::ram_store> &stores,
               std::string &error);
 
-    // render_worker's interface: each batch waits for its own submission.
-    [[nodiscard]] bool busy() const { return false; }
-    void complete(bool) {}
-    void complete_within(u64) {}
+    // render_worker's interface: batches in flight; those whose fences passed retired (all of
+    // them, waiting, with `wait`); complete_within waits up to that long for the oldest.
+    [[nodiscard]] bool busy() const { return completed < submissions; }
+    void complete(bool wait);
+    void complete_within(u64 timeout_ns);
     [[nodiscard]] u64 submissions_made() const { return submissions; }
-    [[nodiscard]] u64 submissions_completed() const { return submissions; }
+    [[nodiscard]] u64 submissions_completed() const { return completed; }
     size_t queued_behind{};
+    // Where a retired batch's resolves are written: the CP's view of RAM (set before each batch).
+    const XBOX360::XENOS::cp_port *memory{};
+    // A word for RAM (as RAM holds it) once every batch submitted so far has retired: at once
+    // where none is in flight.
+    void write_after(u32 at, u32 stored);
+    // Where retire publishes the last resolve (render_command::serial) whose bytes are in RAM.
+    std::atomic<u64> *retired_out{};
+    // A resolve kept on the GPU (render_command::keep) is not read back into RAM when its batch
+    // retires; its copy (memories, kept) stays the newest bytes of its range, which draws and the
+    // display read, until release_kept puts the copies overlapping a range into RAM and lets them go
+    // (the command processor's release_kept: a CPU's or device's access).
+    bool release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_end, std::string &error);
+    // From any thread: the pages of kept copies whose newest resolve (`serials`, by page) is there and finished, put into
+    // RAM, and RAM's from then on (renderer_port::take_back). `done` says which.
+    void take_back(u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 &wait_for);
+    // From any thread: waits for submission `number` to be retired, `most_us` at most.
+    bool wait_finished(u64 number, u32 most_us) const;
+    // Retires the batches up to submission `number` (waited for), none after it.
+    void complete_to(u64 number);
+    u64 kept_released{}, kept_bytes_released{};
 
 private:
     struct buffer {
@@ -45,64 +99,832 @@ private:
         VmaAllocation allocation{};
         void *mapped{};
         VkDeviceSize size{};
+        VkBufferUsageFlags usage{};
+        u64 pooled_at{};
     };
     struct image {
         VkImage handle{};
         VmaAllocation allocation{};
         VkImageView view{};
+        u32 width{}, height{};
+        VkFormat format{};
+        VkSampleCountFlagBits samples{};
+        VkImageUsageFlags usage{};
+        u64 pooled_at{};
+        u32 levels{1}; // mip levels (a texture's: never pooled)
     };
+    // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
+    // samples and usage: allocating afresh in every job made each submission make new memory
+    // resident (Metal's submit thread in the kernel most of the time). Everything is freed only
+    // once its job's fence has passed, so a pooled one is idle. Bounded in bytes.
+    std::map<std::pair<VkBufferUsageFlags, VkDeviceSize>, std::vector<buffer>> buffer_pool;
+    std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags>, std::vector<image>> image_pool;
+    size_t pooled_bytes{};
+    // XBOX360_POOL_MB=n: the bound (1 GB by default; 256 MB before 2026-12-08, when the helper and
+    // this together took BioShock Infinite's title screen from 12.2 to 17.7 resolves a second).
+    const size_t pool_limit = [] {
+        const char *mb = std::getenv("XBOX360_POOL_MB");
+        return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 1024} << 20;
+    }();
+    void drain_pools();
+    // Past the bound the longest pooled go first (they had filled it with sizes no job asked for
+    // again, and every buffer freed after was destroyed: ~13% of this thread at a menu).
+    u64 pool_clock{};
+    bool pool_room(size_t bytes);
+    // XBOX360_POOL_LOG=1: reuses, makes and destroys, now and then.
+    bool pool_log{};
+    u64 pool_counts[5]{}; // buffers reused, made, freed into the pool, destroyed, evicted
     // A render target in EDRAM: colour or depth and stencil, by base, pitch and samples.
     struct target {
         image img;
         u32 width{}, height{};
         VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
         bool depth{};
+        // A colour target's format (RB_COLOR_INFO bits 16-19; 0 for depth).
+        u32 format{};
+        // A depth target's format as its last draw had it (RB_DEPTH_INFO bit 16: 1 the 20e4 float).
+        u32 depth_format{};
+        // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
+        u64 key{};
+        u32 base{}, pitch{}, msaa{};
+        // Its last edram_sync's rectangle, every tile of it its own then, and edram_generation at
+        // that time (0 once another target takes one of its tiles): while it stands, a rectangle
+        // within it is its own still.
+        u64 synced_at{};
+        i32 synced_x0{}, synced_y0{}, synced_x1{}, synced_y1{};
     };
     // What a batch made for itself, released once it is done.
     struct batch_resources {
         std::vector<buffer> buffers;
+        // Kept vertex buffers' slices of the vertex arenas, let go with the batch (as `buffers` are): (arena, slice).
+        std::vector<std::pair<u32, VmaVirtualAllocation>> slices;
         std::vector<image> images;
+        std::vector<VkImageView> views;
+        // A grown target's old framebuffers (target_for), which the batch being recorded may use.
+        std::vector<VkFramebuffer> framebuffers;
     };
 
     bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);
     void free_buffer(buffer &b);
-    bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out);
+    bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out,
+                    u32 levels = 1);
     void free_image(image &i);
     // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
     // contents kept).
-    target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 rows, std::string &error);
-    VkFramebuffer framebuffer_for(const target &color, const target &depth, VkExtent2D &extent, std::string &error);
-    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, std::string &error);
-    VkPipeline pipeline(const XBOX360::XENOS::render_command &c, VkShaderModule vs, VkShaderModule ps, std::string &error);
-    VkSampler sampler(const u32 *fetch);
-    static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa) {
-        return u64{depth} << 63 | u64{msaa} << 60 | u64{base} << 32 | pitch;
+    target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 format, u32 rows, std::string &error);
+    // A command's colour targets (by index, null where unused) and its depth target.
+    using colors = std::array<target *, 4>;
+    // The framebuffer of those colour targets and the depth target, its extent the least of theirs.
+    VkFramebuffer framebuffer_for(const colors &color, const target &depth, VkExtent2D &extent, std::string &error);
+    // A shader's module: interpolators and the generated parameters' register (a pixel shader's), and
+    // whether its depth export is on (recipe::depth_export).
+    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, std::string &error);
+    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, u32 depth_export) {
+        return (shader_hash ^ (interpolators | param_gen << 8 | depth_export << 16)) * 0x100000001b3ull;
     }
+    // What makes a draw's pipeline, on any device: its shaders by their hashes (load_shader's), the
+    // pixel shader's module's parameters, and the state the pipeline bakes in. A shader pack keeps
+    // these (xenos_shader_pack_vk.cpp); 88 bytes, no padding, written as they are.
+    struct recipe {
+        u64 vs{}, ps{};
+        u32 interpolators{}, param_gen{};
+        u32 prim{}, mode{}, mask{}, depth{}, msaa{}, restart{}, wire{};
+        // The pixel shader writes the depth it exports: it has a depth export and the draw's
+        // SQ_PROGRAM_CNTL PS_EXPORT_MODE (bits 27-30) has bit 0 set (recipe_of). 0 in packs made before
+        // 2026-12-09 (the field was unused): their depth-exporting draws are made again. Bit 1: a
+        // depth-only draw (RB_MODECONTROL 5) without that export, its pixel shader's kills not
+        // discarding (recipe_of). Bit 2: every texture slot the pixel shader samples needs no more than
+        // a scale (fetch_plain), its fetches compiled without the other cases.
+        u32 depth_export{};
+        std::array<u32, 4> blend{}, color{}; // RB_BLENDCONTROL0-3; each colour attachment's VkFormat
+        [[nodiscard]] u64 key() const;
+    };
+    recipe recipe_of(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen,
+                     const std::array<VkFormat, 4> *in_pass) const;
+    // A draw's pipeline, its shaders' modules made with it; `in_pass`: for the pass open with those
+    // colour formats, where the draw writes no colour to the targets it differs in (those attachments
+    // masked off).
+    VkPipeline pipeline(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
+                        const std::array<VkFormat, 4> *in_pass = nullptr);
+    // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
+    // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
+    VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
+                             VkPipelineCache cache, VkPipelineLayout with = VK_NULL_HANDLE) const;
+    // The targets of a recipe the device cannot blend into while it asks to blend (reported).
+    u32 unblended_of(const recipe &r);
+    // The game's shader pack (shader_pack_folder, set before setup): the pipelines the game drew with
+    // in earlier runs built by compile threads from the start, the new ones kept. With it, the
+    // driver's pipeline caches, saved per game and device. xenos_shader_pack_vk.cpp.
+    std::string shader_pack_folder;
+    struct shader_pack;
+    std::shared_ptr<shader_pack> pack;
+    VkPipelineCache pipeline_cache{}; // the worker's
+    u64 translator_stamp{};           // the skeletons and the translator's build: a cache made by another is dropped
+    void open_pack();
+    void close_pack();
+    // A pipeline the pack's compile threads built or are building: theirs, waited for; null where
+    // the worker is to build it (they then will not).
+    // `async` (a draw's own pipeline, async_pipelines): one not begun goes to the front of its
+    // thread's queue, one being built is waited for `wait_ms` at most, and `not_ready` says the draw
+    // is to go without it. `interp`: an interpreter's state (its own lane), one not begun waited for
+    // too.
+    VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2);
+    void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
+    // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
+    // compile threads' queues, so a level's first pipelines build side by side rather than one at a
+    // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
+    // taken from the threads as the pack's (pack_take).
+    void pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr);
+    u64 ahead_queued{};
+    // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
+    static void draw_inputs(const XBOX360::XENOS::render_command &c, u32 &interpolators, u32 &param_gen);
+    // Pipelines the worker built at a draw (each a stall) and their time; those the pack's threads
+    // built, and the waits for them (XBOX360_PIPELINE_REPORT=1 prints them at teardown).
+    u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};
+    u64 stall_lines{}; // draws' pipeline stalls logged, stamped (the first 2000)
+    // Draws never wait for their pipeline (XBOX360_ASYNC_PIPELINES=0: they do): one not built yet
+    // is queued for the pack's compile threads and the draw left out until it is (a moment's missing
+    // effect, where waiting had stood the game still: Deus Ex's walks, 0.8-1.3 s a pipeline on the
+    // efficiency cores, gaps of up to 5 s). pipeline() sets pipeline_not_ready for such a draw.
+    bool async_pipelines = [] {
+        const char *v = std::getenv("XBOX360_ASYNC_PIPELINES");
+        return !(v && v[0] == '0');
+    }();
+    bool pipeline_async{}, pipeline_not_ready{};
+    u64 draws_left_out{}, left_out_lines{};
+    // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
+    // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
+    // left out, its shaders run from their steps (interp_steps, each shader's written once), the
+    // interpreter's pipeline built once for the draw's state. XBOX360_SHADER_INTERP=0: off (left out,
+    // as before); =all: every draw through it (to compare with the translated shaders).
+    int interp_mode = [] {
+        const char *v = std::getenv("XBOX360_SHADER_INTERP");
+        return !v ? 1 : v[0] == '0' ? 0 : std::strcmp(v, "all") == 0 ? 2 : 1;
+    }();
+    VkShaderModule interp_vs{}, interp_fs{}, interp_fs_depth{};
+    VkDescriptorSetLayout interp_set_layout{};
+    VkPipelineLayout interp_layout{};
+    VkDescriptorPool interp_pool{};
+    VkDescriptorSet interp_set{};
+    static constexpr VkDeviceSize INTERP_STEP_BYTES = 16ull << 20;
+    buffer interp_steps;
+    u32 interp_used{}; // steps written
+    struct interp_entry {
+        u32 first{}, count{};
+        bool ok{};
+    };
+    std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
+    std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
+    u64 interp_draws{}, interp_builds{}, interp_build_ns{}, interp_refused{}, interp_lines{};
+    u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
+    bool interp_setup();
+    void interp_teardown();
+    // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
+    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count);
+    // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
+    // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
+    // pack's compile threads have not built yet is left to them (queued first where new), null
+    // returned and the draw left out, never waited for; without it (a pass of other targets, or
+    // XBOX360_SHADER_INTERP=all) built here.
+    VkPipeline interp_pipeline(const XBOX360::XENOS::render_command &c, bool &kills, std::string &error,
+                               const std::array<VkFormat, 4> *in_pass = nullptr, bool *not_ready = nullptr);
+    // A recipe as the interpreter's pipeline is keyed: its state alone (the shaders, their inputs and
+    // the kills left to the steps and push constants).
+    static recipe interp_recipe(recipe r) {
+        r.vs = r.ps = 0;
+        r.interpolators = r.param_gen = 0;
+        r.depth_export &= 1;
+        return r;
+    }
+    // The interpreter's pipeline for a recipe's state (interp_recipe's) queued on the pack's threads
+    // (`ahead`: at the front, a draw waiting on it soon); false where they have it already or it cannot
+    // be made. On the worker (it makes the state's render pass).
+    bool interp_queue(const recipe &state, bool ahead);
+    u64 interp_prebuilt{}, interp_seeded{}, interp_left_out{};
+    VkSampler sampler(const u32 *fetch, bool nearest_only = false);
+    bool float_filterable();
+    // The host format of the "as 16:16:16:16" textures: 16-bit unsigned normalised where the device
+    // filters it, else 16-bit float (reported).
+    VkFormat as16_format();
+    int as16_filter{-1};
+    // Whether the host filters the format linearly (asked once a format).
+    bool filterable(VkFormat format);
+    std::map<VkFormat, bool> filterable_formats;
+    int float_filter{-1};
+    static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa, u32 format) {
+        return u64{depth} << 63 | u64{msaa} << 60 | u64{format & 0xf} << 52 | u64{base} << 32 | pitch;
+    }
+    // A colour target format's image format (the capture refused the rest).
+    static VkFormat color_format(u32 format);
+    // 16:16 and 16:16:16:16 fixed-point targets (-32 to 32 in 16 bits) as 32-bit floats, which hold
+    // each of their values exactly, where the device blends and multisamples those (setup); else as
+    // half floats (reported), whose steps near 32 are 1/32.
+    static inline bool fixed_as_float32 = false;
+    // 8:8:8:8 gamma targets (format 1) as 16-bit normalised linear values where the device blends and
+    // multisamples those (setup; XBOX360_GAMMA_AS_BYTES=1 keeps EDRAM's bytes): the chip blends such a
+    // target in linear space (Xenia's notes: gamma_render_target_as_unorm16), the piecewise-linear
+    // encoding applied on the way into EDRAM's bytes (xenos_edram_copy.frag, kind 6). Held as the
+    // encoded bytes, blending added encoded values: Rise of the Tomb Raider adds its bloom so (ONE,
+    // ONE) and its frames came out a stop too bright and washed white (to 2026-12-15).
+    static inline bool gamma_as_linear = false;
+    // edram_sync: a colour target's bits into another of the other 2:10:10:10 encoding (xenos_edram_copy.frag's code; 0 none).
+    // A colour target's kind of EDRAM word, where its host format holds that word's values exactly
+    // (xenos_edram_copy.frag word_of): 1 2:10:10:10, 2 7e3, 3 8:8:8:8 (and 8:8:8:8 gamma held as its
+    // bytes), 4 16:16 float, 5 32-bit float, 6 8:8:8:8 gamma held linear (gamma_as_linear); 0 none
+    // modelled (a depth target, a 64-bit one, 16:16 fixed).
+    u32 word_kind(const target &t);
+    // Two colour targets of other kinds of word: the source's kind, the destination's above it (0: none).
+    u32 colour_recode(const target &from, const target &to);
+    // XBOX360_RESOLVE_DUMP: a traced resolve's picture written to that folder (the count numbers them).
+    struct readback;
+    void dump_resolve(const readback &r, const u32 *pixels);
+    void dump_wide_resolve(const readback &r, const u16 *halves, float scale);
+    u32 dumped_resolves{};
+    // Resolves stored into RAM from the GPU's encoding of their destinations where it made one
+    // (XBOX360_RESOLVE_ON_CPU=1: converted from their pixels here, as before); XBOX360_VERIFY_ENCODE=1
+    // does both and compares them (resolves checked, those that differed).
+    bool encoded_readback{true}, verify_encode{};
+    u64 encode_checks[2]{};
+    u32 store_encoded(const readback &r, u8 *out, const u8 *check);
+    // Textures decoded once: by their layout (format, endian, pitch, tiling, size, faces) and a hash
+    // of their bytes as the draw captured them. Dropped once unused for TEXTURE_IDLE batches, and
+    // the least recently used first past TEXTURE_CACHE_LIMIT bytes (trim_textures, between batches,
+    // when nothing in flight reads them).
+    struct cached_texture {
+        image img;
+        u64 used{};
+        size_t bytes{};
+    };
+    std::unordered_map<u64, cached_texture> texture_cache;
+    // Textures decoded from a resolve's GPU copy, kept across batches (Red Dead's town decodes the same textures again
+    // batch after batch: 62% of its decodes, ~15 ms of a picture's 95): by the copy's base and write serial, the
+    // texture's address and its layout, as a batch's own (decoded). Dropped once the copy is written again or gone,
+    // and past the budget the least recently used, each freed with the batch then recording (after every batch that
+    // read it). XBOX360_DECODE_CACHE_MB (256; 0 none).
+    struct cached_decode {
+        image img;
+        VkFormat host{};
+        u64 bytes{}, used{};
+        u32 begin{}, end{}; // the texture's bytes
+        u64 looked{};       // range_writes_ever when last compared with the writes
+    };
+    // The GPU copies' writes as the batches' walks meet them (a resolve's destination range, or a whole copy made or
+    // joined), newest last, with their write serials: a texture's bytes are as they were while no write since overlaps
+    // them, so a decode is keyed by the newest write over its own bytes (range_version), not the copy's (a joined
+    // copy's serial changes with every resolve into any part of it: Far Cry 3's depth, read five times a frame, was
+    // decoded each time). The oldest go past 4,096, raising the floor every version is at least.
+    struct range_write {
+        u32 begin{}, end{};
+        u64 serial{};
+    };
+    std::deque<range_write> range_writes;
+    u64 range_floor{}, range_writes_ever{};
+    u64 range_version(u32 begin, u32 end) const {
+        for (auto it = range_writes.rbegin(); it != range_writes.rend(); ++it)
+            if (it->begin < end && it->end > begin) return std::max(it->serial, range_floor);
+        return range_floor;
+    }
+    void note_range_write(u32 begin, u32 end, u64 serial) {
+        range_writes.push_back({begin, end, serial});
+        ++range_writes_ever;
+        if (range_writes.size() > 4096) range_floor = std::max(range_floor, range_writes.front().serial), range_writes.pop_front();
+    }
+    std::map<std::tuple<u32, u64, u32, u64>, cached_decode> decode_cache;
+    u64 decode_cache_bytes{}, decode_cache_budget{256ull << 20}, decode_cache_hits{}, decode_cache_made{};
+    // Vertex buffers kept by their key (render_command::vertex_keys, the command processor's
+    // texture_index held_buffers): made once from the command that brings their bytes, bound as
+    // they are by draws whose streams are all in one, let go with the batch that drops them
+    // (drop_buffers). Never written once made.
+    struct kept_buffer {
+        buffer b;
+        u32 bytes{};
+        // A vertex buffer's slice of a vertex arena: `b` is the arena's buffer seen from `offset` (its handle the arena's,
+        // its mapped pointer the slice's; never freed as a buffer). arena -1: a buffer of its own (index buffers, and
+        // vertex buffers too large for an arena), offset 0.
+        i32 arena = -1;
+        u32 offset{};
+        VmaVirtualAllocation slice{};
+    };
+    // The vertex arenas: kept vertex buffers as slices of a few large buffers, so a draw binds its arena with the slice's
+    // place folded into its vertex bases, and the draws of a batch share a set (vertices, constants) instead of each
+    // writing its own (a batch's draws seldom share a kept buffer: a third of them did). MoltenVK holds a few buffers
+    // for them, not tens of thousands. A slice's space from a VMA virtual block over the arena.
+    struct vertex_arena {
+        buffer b;
+        VmaVirtualBlock block{};
+    };
+    std::vector<vertex_arena> vertex_arenas;
+    static constexpr VkDeviceSize ARENA_BYTES = VkDeviceSize{64} << 20, ARENA_LARGEST = VkDeviceSize{4} << 20;
+    // A slice of `bytes` for a kept vertex buffer (false where it is too large for one, or no arena can be made).
+    bool make_slice(u32 bytes, kept_buffer &k);
+    // A batch's slices let go (with its buffers).
+    void free_slices(batch_resources &r);
+    u64 slices_made{};
+    std::unordered_map<u64, kept_buffer> kept_buffers;
+    // Index buffers kept the same way (render_command::index_key): the draw's indices as the host draws them (32 bits each,
+    // swapped, the reset index made Vulkan's), made once from the command that brings their bytes and bound by every draw
+    // that names them. Those made, draws bound to one, and draws that named one it lacked.
+    std::unordered_map<u64, kept_buffer> kept_index_buffers;
+    u64 index_made{}, index_binds{}, index_missing{};
+    // Draws bound to a kept buffer as it is, and those whose streams were put in a buffer of their own
+    // (several buffers, or none kept); kept buffers made, and draws that named one it lacked.
+    u64 kept_binds{}, kept_gathered{}, kept_made{}, kept_missing{};
+    // Resolves whose destination's old bytes the command processor left to the copy they carry on (render_command::
+    // dest_left): written in place as it expected, and those that made a new copy after all, its bytes read from RAM.
+    u64 dest_left_in_place{}, dest_left_read{};
+    // Draws' sets (vertices, constants) made, and draws that bound one an earlier draw of the batch had made.
+    u64 draw_sets_made{}, draw_sets_reused{};
+    // Whether a batch's writes the host reads get a barrier to the host stage (setup: not where the driver's only work for
+    // it is a walk of every resource that changes nothing), and how many were left out.
+    bool host_barriers{true};
+    u64 host_barriers_left{};
+    size_t texture_cache_bytes{};
+    u64 batch_number{};
+    static constexpr u64 TEXTURE_IDLE = 4096;
+    static constexpr size_t TEXTURE_CACHE_LIMIT = size_t{1} << 30;
+    void trim_textures();
+    // Each resolve destination's last 8:8:8:8 picture (keep_picture), by its address: a draw's
+    // texture linked to a resolve not yet in RAM (texture_links) reads it.
+    // A picture: its image, and a view of it with red and blue swapped, bound where its resolve
+    // swaps them (RB_COPY_DEST_INFO bit 24).
+    struct picture {
+        image img;
+        VkImageView swapped{};
+        // Views with the components reversed (a texture reading its bytes in the other order of 32), unswapped and
+        // swapped, made when first bound.
+        std::array<VkImageView, 2> reversed{};
+        bool swap{};
+        // Written by a resolve yet (its layout shader-readable); a new one is undefined.
+        bool written{};
+    };
+    // A picture for `dest` of this size and format, made (or remade) where it has none such; false
+    // where it could not be made. What it replaces goes with the batch (`made`).
+    // The picture is the destination surface's whole size (each resolve's rectangle copied to its place: composed
+    // links), remade where its size, format or red and blue swap change.
+    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made);
+    // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
+    // (`reverse`); null where it could not be made.
+    VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
+    u64 links_cropped{}, links_reversed{};
+    std::unordered_map<u32, picture> pictures;
+    // The renderer's copies of GPU-kept resolve destinations' memory (render_command::gpu_memory),
+    // by base: the captured bytes, each resolve's rectangle encoded into them as retire writes it
+    // into RAM (xenos_resolve.comp), so a texture read from them before it is in RAM
+    // (render_command::texture_pending) is decoded on the GPU (xenos_untile.comp), not waited for.
+    // A resolve over others' destinations (chain) joins their copies into one region over the
+    // union. `written` numbers each resolve into it (the newest copy holding an address is the
+    // pending one); `serial` is its newest resolve's (render_command::serial): the copy goes once
+    // the command processor counts that one retired (render_command::retired_seen).
+    // A kept resolve's encode into its copy, put off until something reads the copy's bytes (XBOX360_LAZY_ENCODE;
+    // =0 each at once, as before): the resolve's pixels (its readback buffer, a depth resolve's stencil), owned here
+    // until the encode is recorded or dropped; the encode's push constants and workgroups; and its destination and
+    // rectangle, by which a later resolve that writes every texel it wrote drops it unrun.
+    struct deferred_encode {
+        buffer pixels, stencil;
+        std::array<u8, 48> push{};
+        u32 groups_x{}, groups_y{};
+        u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
+    };
+    struct gpu_memory {
+        buffer bytes;
+        u32 size{};
+        u64 written{}, serial{};
+        // XBOX360_STORE_CHECK: the earliest tick a resolve in it was recorded (render_command::recorded_tick).
+        u64 recorded{};
+        // Holding a kept resolve's bytes (render_command::keep): let go only by release_kept.
+        bool kept{};
+        // Its encodes put off, oldest first: its bytes are these applied over `bytes` in order.
+        std::vector<deferred_encode> pending;
+        // The newest submission that writes its bytes (an encode, a copy it was joined from): once that has completed
+        // they can be read, whatever is in flight after it.
+        u64 writer{};
+    };
+    bool lazy_encodes = true;
+    u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
+    // A copy's put-off encodes recorded into `cb` (outside a render pass; descriptor sets from `pool`, their pixels freed
+    // with `made`), its bytes then readable by compute, transfers and shaders. `timed`: inside XBOX360_RENDER_TIMES=5's
+    // timed batch (marked as encodes).
+    bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed);
+    // A copy's put-off encodes dropped unrun (the copy itself let go, or its bytes replaced without being read).
+    void drop_encodes(batch_resources &made, gpu_memory &m);
+    std::map<u32, gpu_memory> memories;
+    u64 memory_writes{};
+    // XBOX360_RENDER_TIMES=5: a timestamp wherever the batch's work changes kind with no render pass
+    // open (one inside a pass splits it on a tiling GPU): what each interval did, and its note (a
+    // pass's target and draws, an EDRAM copy's regions).
+    enum phase_kind : u8 { PHASE_OTHER, PHASE_PASS, PHASE_CLEAR, PHASE_EDRAM, PHASE_READBACK, PHASE_ENCODE, PHASE_DECODE, PHASE_UPLOAD, PHASE_KINDS };
+    struct phase_note {
+        u8 kind{};
+        u8 samples{};
+        u16 width{}, height{};
+        u32 count{}; // a pass's draws, an EDRAM copy's regions
+        u32 formats{}; // a pass's: its attachments' Vulkan formats, folded
+    };
+    static constexpr u32 PHASE_QUERIES = 2046; // the pool 2048 (MoltenVK times nothing in one of 4098)
+    VkCommandBuffer phase_cb{};
+    VkQueryPool phase_pool{};
+    std::vector<phase_note> phase_notes;
+    phase_note phase_now{};
+    // Why the next edram_sync runs, for its note: 1 a resolve's copy of colour, 2 a colour clear
+    // alone, 3 a depth resolve, 4 a depth clear alone, 5 a draw's colour, 6 a draw's depth.
+    u8 sync_cause{};
+    const XBOX360::XENOS::render_command *sync_command{}; // XBOX360_SYNC_LOG's
+    // Stamps the end of the interval now running and starts one of `next` (no pass may be open).
+    void phase(phase_note next);
+    void phase(phase_kind next) { phase(phase_note{next}); }
+    VkDescriptorSetLayout resolve_set_layout{}, untile_set_layout{};
+    VkPipelineLayout resolve_layout{}, untile_layout{};
+    VkPipeline resolve_pipeline{}, untile_pipeline{};
+    // Occlusion query blocks written by the GPU (shaders/xenos_zpd.comp, at a batch's end): guest
+    // RAM imported as a buffer (VK_EXT_external_memory_host), the running Z pass count kept in a
+    // buffer of its own. Without the import (or with XBOX360_ZPD_ON_CPU=1), settle_samples writes
+    // them at retirement.
+    VkDescriptorSetLayout zpd_set_layout{};
+    VkPipelineLayout zpd_layout{};
+    VkPipeline zpd_pipeline{};
+    struct imported_ram {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        const u8 *base{};
+        u64 size{};
+        bool failed{};
+    } ram_import;
+    bool import_ram();
+    void release_ram_import();
+    bool counts_on_gpu{};
+    // A draw marked for a target dump recorded (XBOX360_SYNC_AFTER_DUMP's start).
+    bool dump_recorded{};
+    // Memory exports (render_command::kind::memory_export): the vertex shader translated into the
+    // export skeleton (shaders/xenos_export.comp) by its hash; its set: the vertex words, constants,
+    // indices, the destination's copy.
+    VkDescriptorSetLayout export_set_layout{};
+    VkDescriptorSetLayout export_texture_set_layout{}; // its textures, as a draw's set 1
+    VkPipelineLayout export_layout{};
+    std::unordered_map<u64, VkPipeline> export_pipelines;
+    VkPipeline export_pipeline(const XBOX360::XENOS::shader &vs, std::string &error);
+    // Each export's destination as it left it, in order, for the later draws and exports that read it before it is in RAM
+    // (render_command::export_reads): kept until the command processor has seen it retired, no later command naming it then.
+    struct export_output {
+        u64 serial{};
+        u32 begin{}, bytes{};
+        buffer data;
+    };
+    std::vector<export_output> export_outputs;
+    u64 export_copies{}, export_copies_lacking{}, export_constants{}, kept_dropped{};
+    VkDescriptorSetLayout lay_set_layout{}; // xenos_lay.comp: their results as constants
+    VkPipelineLayout lay_layout{};
+    VkPipeline lay_pipeline{};
+    // XBOX360_EXPORT_VERIFY: exports compared with the CPU's (in RAM) at retirement; bytes that differed.
+    u64 export_checks[3]{};
+    // A multisampled depth target's resolve: one sample's depth and stencil read out
+    // (xenos_depth_sample.comp): the target's depth and stencil views, the two readback buffers.
+    VkDescriptorSetLayout depth_sample_set_layout{};
+    VkPipelineLayout depth_sample_layout{};
+    VkPipeline depth_sample_pipeline{};
+    // A kept resolve's conversion reading its target itself (xenos_resolve.comp's SOURCE 1-4: colour, multisampled colour,
+    // depth, multisampled depth), and a texture's writing its image itself (xenos_untile.comp's TO_IMAGE): one compute pass
+    // where a copy out of the image, or into one, stood beside it. XBOX360_DIRECT_RESOLVES=0, XBOX360_DIRECT_DECODES=0: the
+    // copies, as before 2026-12-16.
+    VkDescriptorSetLayout resolve_direct_set_layout{}, untile_direct_set_layout{};
+    VkPipelineLayout resolve_direct_layout{}, untile_direct_layout{};
+    std::array<VkPipeline, 4> resolve_direct_pipelines{};
+    VkPipeline untile_direct_pipeline{};
+    bool direct_resolves{}, direct_decodes{};
+    // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.
+    bool storable(VkFormat format, u32 &image_format);
+    // A multisampled colour target's one-sample resolve (shaders/xenos_colour_sample.comp).
+    VkDescriptorSetLayout colour_sample_set_layout{};
+    VkPipelineLayout colour_sample_layout{};
+    VkPipeline colour_sample_pipeline{};
 
     vk_context *vk{};
     VkDevice device{};
-    VkDescriptorSetLayout set_layout{};
+    // A draw's two sets: its vertices and constants (set 0), its textures (set 1: one a batch for
+    // each set of images and samplers its draws bind, written once).
+    VkDescriptorSetLayout set_layout{}, texture_set_layout{};
     VkPipelineLayout layout{};
-    // A render pass per MSAA mode (1, 2, 4 samples): colour and depth-stencil, both loaded and kept.
-    std::array<VkRenderPass, 3> passes{};
+    // A render pass per colour targets' formats (VK_FORMAT_UNDEFINED where unused) and MSAA mode (1,
+    // 2, 4 samples): colours and depth-stencil, all loaded and kept; colour attachment i at fragment
+    // output i (unused ones VK_ATTACHMENT_UNUSED), up to the last used. Made when first needed.
+    using formats = std::array<VkFormat, 4>;
+    std::map<std::pair<formats, u32>, VkRenderPass> passes;
+    VkRenderPass pass_for(const formats &color, u32 msaa);
+    VkRenderPass pass_for(VkFormat color, u32 msaa) { return pass_for(formats{color}, msaa); }
+    static formats formats_of(const colors &color) {
+        formats f{};
+        for (u32 i = 0; i < 4; ++i) f[i] = color[i] ? color[i]->img.format : VK_FORMAT_UNDEFINED;
+        return f;
+    }
+    // Colour formats the device cannot blend into (a draw that blends is drawn unblended, reported).
+    bool blendable(VkFormat color);
+    std::map<VkFormat, bool> blend_support;
     VkFormat depth_format{};
-    std::map<std::pair<VkImage, VkImage>, VkFramebuffer> framebuffers;
-    VkDescriptorPool pool{};
-    VkCommandBuffer commands_buffer{};
-    VkFence fence{};
-    std::optional<xenos_shader_generator> vertex_generator, pixel_generator;
+    // By their colour images (null where unused) and the depth image.
+    std::map<std::array<VkImage, 5>, VkFramebuffer> framebuffers;
+    // A submission and what it holds until it retires: its command buffer, fence, descriptor
+    // pool and timestamps, the buffers and images it made, and its resolves' readbacks (each with
+    // its destination as captured, the rectangle written into it at retirement).
+    struct readback {
+        buffer data;
+        u32 extent{}; // the destination's extent from address (render_command::dest_extent)
+        u64 recorded{}; // XBOX360_STORE_CHECK's tick (render_command::recorded_tick)
+        std::vector<u8> ram_then; // and the destination's bytes in RAM then (render_command::ram_then)
+        u32 address{}, info{}, pitch{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
+        bool traced{}, is_float{};
+        bool float32{}; // a wide target's pixels four 32-bit floats, not halves
+        bool pair32{};  // a 32:32 float target's: two 32-bit floats a pixel
+        // A depth resolve: `data` the depth aspect (the host's depth format), `stencil` a byte a
+        // pixel; made into the guest's words (depth bits 8-31, 20e4 where float_depth) at retirement.
+        bool depth{}, float_depth{};
+        buffer stencil;
+        // A 64-bit target's: four half floats a pixel, converted into the destination's format.
+        bool wide{};
+        // Kept on the GPU (render_command::keep): nothing for RAM at retirement.
+        bool kept{};
+        // A memory export's destination copy (render_command::kind::memory_export): its bytes into
+        // RAM as they are at retirement, or (export_verify) compared with RAM's.
+        bool exported{}, export_verify{};
+        std::vector<u8> export_expected;
+        // The destination's bytes as captured (the copy's start): only the bytes the export changed
+        // go into RAM, so the CPU's writes there since the capture stand.
+        std::vector<u8> export_base;
+        // ... and where it began from earlier exports' bytes (export_reads, slot -1): theirs, over the captured ones.
+        struct export_started {
+            const u8 *from{};
+            u32 to{}, bytes{};
+        };
+        std::vector<export_started> export_starts;
+        u64 export_vs{};
+        // ... from a 2:10:10:10 unsigned normalised target: its pixels the host's 10:10:10:2 words, 4 bytes, not halves.
+        bool packed10{};
+        // The GPU's encoding of the destination over the rectangle's macro tiles (from byte
+        // encoded_from), where it made one: copied into RAM as it is, the pixels not converted.
+        buffer encoded;
+        u32 encoded_from{};
+        // Its number from the command processor (render_command::serial).
+        u64 serial{};
+    };
+    struct in_flight {
+        VkCommandBuffer cb{};
+        VkFence fence{};
+        VkDescriptorPool pool{};
+        VkQueryPool queries{};
+        bool used{};
+        u64 number{};
+        batch_resources made;
+        std::vector<readback> readbacks;
+        // XBOX360_TARGET_DUMP: a draw's depth (floats), stencil and first colour target (8:8:8:8),
+        // copied out before it draws and written as files once the batch is done.
+        struct target_dump {
+            buffer depth, stencil, colour;
+            u32 width{}, height{}, colour_width{}, colour_height{}, draw{};
+            bool colour_half{}; // 16:16:16:16 float (else 8:8:8:8)
+            bool colour_packed10{}; // 10:10:10:2 words
+            bool colour_f32{};      // four 32-bit floats (16:16 and 16:16:16:16 fixed point held so)
+            bool colour_gamma16{};  // four 16-bit normalised linear values (8:8:8:8 gamma, gamma_as_linear)
+        };
+        std::vector<target_dump> dumps;
+        // For XBOX360_RENDER_TIMES: each command's kind (0 draw, 1 resolve with a copy, 2 clear).
+        std::vector<u8> kinds;
+        // XBOX360_RENDER_TIMES=3: each draw's shaders (pixel, vertex) and its pixel shader's words.
+        struct draw_key { u64 ps{}, vs{}; u32 ps_words{}; };
+        std::vector<draw_key> draw_keys;
+        bool traced{};
+        // XBOX360_BATCH_LOG: what the batch's command buffer holds (draws, resolves, render passes
+        // begun, EDRAM copy regions and copies, texture decodes, resolve encodes, texture uploads).
+        std::array<u32, 8> makeup{};
+        // XBOX360_RENDER_TIMES=5: the intervals between the batch's timestamps, each's kind and note.
+        std::vector<phase_note> phases;
+        // Run once it is done, at its retirement (a composed picture's publication).
+        std::vector<std::function<void()>> on_retire;
+        // Occlusion queries (render_command::count, kind::zpd): the batch's pool and its size, and
+        // in order each counted draw's query and each query block to write (settle_samples).
+        VkQueryPool samples{};
+        u32 samples_capacity{};
+        struct zpd_step {
+            bool write{}; // a query block written (else a draw's samples added)
+            u32 query{}, at{}, endian{}, extra{}, frame{};
+        };
+        std::vector<zpd_step> zpd;
+        // Its blocks written by the GPU at the batch's end (draw's count pass): nothing left for
+        // settle_samples but, with XBOX360_ZPD_VERIFY=1, the CPU's sums compared with the GPU's
+        // (zpd_results: the draws' results, then from zpd_queries each block's count).
+        bool zpd_on_gpu{};
+        buffer zpd_results{};
+        u32 zpd_queries{};
+    };
+    // A batch's occlusion queries into the running count, and its query blocks written with it, in
+    // the order the CP gave them, as the GPU's counter and its EVENT_WRITE_ZPD (at retirement).
+    void settle_samples(in_flight &slot);
+    // The samples counted in every batch so far (the GPU's running Z pass count).
+    u64 zpass_count{};
+    // The GPU's (counts_on_gpu): the running count, eight bytes. XBOX360_ZPD_VERIFY=1: the CPU's
+    // own sums alongside (zpass_count), each block's compared.
+    buffer zpd_running;
+    bool zpd_verify{};
+    u64 zpd_checked{}, zpd_mismatched{};
+    template <typename F>
+    void dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass);
+    void write_dumps(in_flight &slot);
+
+public:
+    // The 360 Render Inspector's: EDRAM as it stands written to `path` as a dump's seeds (edram_seeds,
+    // xenos_dump.h) once every batch before is done; and a replay's EDRAM set from such seeds before
+    // its first batch. On the render worker.
+    bool snapshot_edram(const std::string &path, std::string &error);
+    bool seed_edram(const XBOX360::XENOS::edram_seeds &seeds, std::string &error);
+    // The inspector's wireframe: a draw of triangles over more than six vertices (not a screen's
+    // quad: post-processing and the like stay whole) drawn as their edges. Set before any draw.
+    bool wireframe{};
+
+    // The scan-out's picture composed on the GPU (xenos_display_vk.cpp): display slot `slot` drawn as
+    // a batch of its own after every batch before it, from the GPU's copy of the front buffer's memory
+    // where the renderer holds one, else from RAM's bytes; `ready` runs on this thread once it is done
+    // (at its retirement). `share`: the slot's image one the frontend imports (a Metal texture on
+    // Apple, an exported memory handle elsewhere), as the OG Xbox's display slots are.
+    static constexpr u32 display_slots = 6;
+    bool present(const XBOX360::XENOS::present_request &r, u32 slot, bool share, std::function<void()> ready, std::string &error);
+    struct display_image {
+        u32 width{}, height{};
+        u64 generation{};
+        void *texture{};
+        i32 memory_fd{-1};
+        u64 memory_size{};
+        u32 memory_type{};
+        std::array<u8, 32> device_uuid{};
+        const u32 *pixels{}; // width x height, 0xAARRGGBB
+    };
+    [[nodiscard]] display_image display_info(u32 slot) const;
+    // Composed pictures, and those whose source was the GPU's copy (not RAM).
+    u64 presents{}, presents_from_gpu{};
+    // XBOX360_ENCODE_CENSUS: of the resolves kept on the GPU, how many encodes into their copies are read (by a
+    // texture's decode, the display, a release into RAM) before the next resolve into the same destination with the
+    // same rectangle replaces them: those not read are work a lazy encode would skip. By destination address.
+    struct encode_mark {
+        u32 end{}, pitch{}, info{}, rx{}, ry{}, rw{}, rh{};
+        bool read{};
+    };
+    bool encode_census = std::getenv("XBOX360_ENCODE_CENSUS") != nullptr;
+    std::map<u32, encode_mark> encode_marks;
+    u64 census_encodes{}, census_kept{}, census_dead{}, census_reads_decode{}, census_reads_display{}, census_reads_release{};
+    void census_read(u32 begin, u32 end, u64 &counter) {
+        if (!encode_census || end <= begin) return;
+        ++counter;
+        for (auto it = encode_marks.begin(); it != encode_marks.end() && it->first < end; ++it)
+            if (it->second.end > begin) it->second.read = true;
+    }
+
+private:
+    static constexpr u32 IN_FLIGHT = 8;
+    // The display slots (present): each an image the size of the picture, its framebuffer, and a
+    // host-visible copy of its pixels.
+    struct display_slot {
+        VkImage image{};
+        VmaAllocation allocation{};
+        VkDeviceMemory shared_memory{};
+        i32 memory_fd{-1};
+        u64 shared_size{};
+        u32 shared_type{};
+        VkImageView view{};
+        VkFramebuffer framebuffer{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        void *texture{};
+        buffer pixels;
+        u32 width{}, height{};
+        u64 generation{};
+        bool shared{};
+    };
+    std::array<display_slot, display_slots> displays;
+    u64 display_generation{};
+    VkShaderModule display_modules[2]{};
+    VkDescriptorSetLayout display_set_layout{};
+    VkPipelineLayout display_layout{};
+    VkPipeline display_pipeline{};
+    bool make_display_pipeline();
+    bool make_display_image(display_slot &d, u32 width, u32 height, bool share);
+    void release_display_image(display_slot &d);
+    void destroy_displays();
+    // write_after's words, each with the submission it follows, in order.
+    struct later_write {
+        u64 after{};
+        u32 at{}, stored{};
+    };
+    std::vector<later_write> later_writes;
+    // later_writes made early, into a query block the GPU was about to write (the count pass).
+    u64 zpd_marks_early{};
+    void write_now(u32 at, u32 stored);
+    // A query's eight-word count block, its pass counts last and whole (xenos_renderer_vk.cpp).
+    void write_count_block(u32 at, const u32 (&w)[8]);
+    std::array<in_flight, IN_FLIGHT> slots{};
+    // The kept copies (memories) by 4 KB page, for take_back: changed by the render worker under the lock. A page's
+    // newest resolve, the submission after which its bytes are in the copy (NOT_READY: an encode put off), and whether the
+    // CPU has it back.
+    struct kept_copy {
+        static constexpr u64 NOT_READY = ~0ull;
+        struct page_state {
+            u64 serial{}, ready{};
+            bool taken{};
+        };
+        u32 size{};
+        buffer bytes{};
+        std::vector<page_state> pages;
+    };
+    std::mutex kept_lock;
+    std::map<u32, kept_copy> kept_copies;
+    std::atomic<u64> finished_submission{0};
+    // take_back's pages: taken, and not (none holds its newest resolve yet, an encode put off, still in flight).
+    std::array<std::atomic<u64>, 4> take_counts{};
+    u32 next_slot{};
+    u64 completed{};
+    // A retirement's failure (a store outside RAM), returned by the next batch.
+    std::string deferred_error;
+    // The submissions' thread (XBOX360_SUBMIT_THREAD, on unless 0): MoltenVK encodes a command
+    // buffer's Metal commands in vkQueueSubmit (~a quarter of the render worker's time at BioShock
+    // Infinite's title screen), so each batch goes to a thread of its own to submit, in order,
+    // while the next is recorded. Whatever else submits to the queue drains it first.
+    struct submitter {
+        std::thread thread;
+        std::mutex lock;
+        std::condition_variable wake, idle;
+        std::deque<std::pair<VkCommandBuffer, VkFence>> queue;
+        bool busy{}, stop{};
+        std::string error;
+    };
+    std::unique_ptr<submitter> submits;
+    // XBOX360_PASS_CENSUS=1: render passes begun by kind (0 EDRAM copies drawn, 1 a resolve's clear,
+    // 2 draws) and their attachments' bytes over the framebuffer (what a tiled GPU loads and stores
+    // each), printed each 600 batches.
+    void census_pass(u32 kind, VkExtent2D extent, const target *const *attachments, u32 count);
+    void submit_start();
+    void submit_stop();
+    void submit_drain();
+    bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
+    void retire(in_flight &s);
+    // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
+    std::optional<xenos_shader_generator> vertex_generator, pixel_generator, depth_pixel_generator, export_generator;
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;
     std::map<u64, target> targets;
+    // EDRAM is one memory of 2048 tiles (5120 bytes each: 80x16 samples of 32 bits), and every
+    // target is a view of it from its base: targets at overlapping tiles alias. Here each target
+    // is its own image, so each tile records which target holds its latest contents (its key; 0:
+    // none yet). Before a target is drawn into, cleared or resolved, the tiles it covers there are
+    // copied in from the targets that wrote them last (edram_sync), and become its.
+    static constexpr u32 EDRAM_TILES = 2048;
+    std::array<u64, EDRAM_TILES> edram_owner{};
+    // Bumped where every tile's owner is forgotten (target::synced_at).
+    u64 edram_generation = 1;
+    // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one
+    // pass, each pixel (each sample) from the source's (xenos_edram_copy.vert/.frag), not a copy a
+    // region (Metal's ~5 us a region, ~45 us a multisampled depth target's).
+    VkDescriptorSetLayout copy_set_layout{};
+    VkPipelineLayout copy_layout{};
+    std::array<VkShaderModule, 17> copy_modules{}; // the vertex stage, then fragment by kind * 4 + MSAA * 2 + source MSAA (kind: colour, depth, depth into colour, colour into depth)
+    std::map<std::tuple<bool, u32, VkFormat, bool, bool>, VkPipeline> copy_pipelines;
+    std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
+    std::unordered_map<VkImage, VkImageView> stencil_views;
+    // The pipeline drawing a copy into a depth target, or a colour target of `format`.
+    // other_kind: the source's bits, it the other kind: a depth source's into a colour target, or an
+    // 8:8:8:8 colour source's into a depth target (its depth and stencil).
+    VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind = false);
+    // A render pass of one colour target alone (an EDRAM copy into it).
+    VkRenderPass colour_pass(VkFormat format, u32 msaa);
+    // A depth target's stencil, for sampling.
+    VkImageView stencil_view(const target &t);
+    // The batch being recorded's descriptor pool and resources (edram_sync's draws).
+    VkDescriptorPool recording_pool{};
+    batch_resources *recording_made{};
+    // The rectangle [x0, x1) x [y0, y1) of t brought up to date. `end_pass` is called before the first
+    // command it records (no render pass may be open across a copy). `over`: the pixels
+    // about to be written over whole: the tiles wholly inside them become t's without their contents.
+    struct pixel_rect {
+        i32 x0, y0, x1, y1;
+    };
+    template <typename F>
+    void edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, pixel_rect over);
+    u64 tiles_written_over{}; // left uncopied so
     image dummy_texture;
     buffer dummy_vertices;
     u64 submissions{};
 };
 
 struct xenos_render_worker : render_worker<xenos_renderer> {
-    xenos_render_worker() : render_worker(4) {}
-    bool start(vk_context *context);
+    // 256 jobs queued before a hand-over waits (XBOX360_RENDER_QUEUE=n): every fence the command
+    // processor writes after the renderer is a job of its own, and with 4 a long batch with those
+    // behind it stalled the command processor (2026-12-07). The command processor puts a posted ring
+    // off once 32 are behind (xenos_cp.cpp run_posted), and one run of the ring may hand over many:
+    // with 64 a run still met a full queue, and the device thread's wait stopped the machine's clock.
+    // The guest stays a frame or two ahead at most (it waits on the fences the renderer writes).
+    xenos_render_worker() : render_worker(queue_depth()) {}
+    static size_t queue_depth() {
+        const char *n = std::getenv("XBOX360_RENDER_QUEUE");
+        return n ? std::max<size_t>(1, std::strtoull(n, nullptr, 10)) : 256;
+    }
+    // `shader_pack`: the game's shader pack folder (none: no pack, no saved pipeline cache).
+    // `background`: it returns while the saved driver caches are still being read (xenos_renderer::shader_progress); no draw may
+    // come before they are in.
+    bool start(vk_context *context, const std::string &shader_pack = {}, bool background = false);
     ~xenos_render_worker() { stop(); }
 };
 extern template struct render_worker<xenos_renderer>;

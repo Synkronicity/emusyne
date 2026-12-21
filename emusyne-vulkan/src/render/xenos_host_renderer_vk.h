@@ -1,11 +1,18 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "render/host_display.h"
 
 #include "render/xenos_renderer_vk.h"
 #include "system/xbox360/xenos_cp.h"
@@ -20,10 +27,32 @@ struct vk_context;
 struct xenos_host_renderer {
     ~xenos_host_renderer();
     // False where there is no Vulkan device: the slots stay empty and draws are reported, not drawn.
-    bool attach(XBOX360::XENOS::core &cp, void (*call_host)(int (*fn)(void *), void *context) = nullptr);
+    // `background`: it returns while the game's saved shaders are still being read; the machine must not run until
+    // shader_progress says they are in.
+    bool attach(XBOX360::XENOS::core &cp, void (*call_host)(int (*fn)(void *), void *context) = nullptr, bool background = false);
+    [[nodiscard]] xenos_shader_progress shader_progress() const { return worker ? worker->settled_renderer().shader_progress() : xenos_shader_progress{}; }
+    void hurry_shaders(bool on) { if (worker) worker->settled_renderer().hurry_pack(on); }
     void detach();
     [[nodiscard]] bool attached() const { return cp != nullptr; }
     bool vk_validation{};
+    // For a frontend's metrics: the render worker's time drawing jobs, and the machine's time
+    // waiting on them to settle (host nanoseconds), and the jobs drawn.
+    std::atomic<u64> busy_ns{0}, wait_ns{0}, jobs_done{0};
+    // The last resolve (render_command::serial) whose bytes are in RAM (xenos_renderer::retire).
+    std::atomic<u64> retired_serial{0};
+    // A replay's (the 360 Render Inspector's, xenos-replay's), before its first draw: EDRAM from a
+    // dump's seeds, and draws as their edges (xenos_renderer::wireframe). Waited for.
+    bool seed(std::shared_ptr<const XBOX360::XENOS::edram_seeds> seeds, std::string &error);
+    void set_wireframe(bool on);
+
+    // The scan-out's picture, composed on the GPU (renderer_port::present): a frontend that imports
+    // the display slot's image (the GUI, as the OG Xbox's) sets share_display; acquire_display gives
+    // the newest published slot, held until release_display. Headless takes its pixels
+    // (take_picture). Pictures composed and those drawn from the GPU's copy, for metrics.
+    std::atomic<bool> share_display{false};
+    bool acquire_display(host_shown_display &shown);
+    void release_display(u32 slot);
+    std::atomic<u64> presented{0}, presented_from_gpu{0};
 
 private:
     struct job_result {
@@ -31,8 +60,68 @@ private:
         std::string error;
         std::vector<XBOX360::XENOS::ram_store> stores;
     };
-    static u64 flush_hook(void *context, std::vector<XBOX360::XENOS::render_command> &commands);
+    static u64 flush_hook(void *context, XBOX360::XENOS::command_list &commands);
     static bool settle_hook(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size);
+    static u64 write_later_hook(void *context, u32 at, u32 stored);
+    static void times_hook(void *context, u64 &busy, u64 &jobs, u64 &queue_wait);
+    static u64 retired_serial_hook(void *context);
+    static bool finished_hook(void *context, u64 job);
+    static bool recorded_hook(void *context, u64 job);
+    static bool snapshot_hook(void *context, const char *path, char *why, size_t why_size);
+    static bool present_hook(void *context, const XBOX360::XENOS::present_request &r);
+    static bool show_hook(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame);
+    static bool take_picture_hook(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait);
+    static void take_back_hook(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for);
+    static bool wait_finished_hook(void *context, u64 submission, u32 most_us);
+    static bool release_kept_hook(void *context, u32 begin, u32 end, u32 *out_begin, u32 *out_end, char *why, size_t why_size);
+    // The display slots: composing (on the worker), held (by the frontend), their pictures.
+    struct display_record {
+        bool composing{};
+        u32 held{};
+        u64 sequence{};
+        u64 ticket{}, due{}; // a picture composed before its flip (present_request::hold), and when the one shown is to be seen
+        u32 address{};
+        bool waiting{};      // composed and held: no flip to it yet
+        xenos_renderer::display_image image;
+    };
+    std::mutex display_lock;
+    std::condition_variable display_published;
+    std::array<display_record, xenos_renderer::display_slots> displays{};
+    i32 newest_display{-1};
+    u64 present_sequence{}, published_sequence{};
+    // From a game's flip to its picture's publishing here (ready for the window), in microseconds, and the flips whose
+    // picture never came (a newer one's did): printed at the end, and every 600 pictures where XBOX360_FLIP_STATS is set.
+    struct flip_stats {
+        u64 last{}, pictures{}, skipped{};
+        std::vector<u32> us;
+        void print(const char *when);
+    } flip_times;
+    // Flips to pictures the GPU is still making (show): published as they are done.
+    struct flip {
+        u64 ticket{}, sequence{}, flips{}, flip_at{}, due{}, frame{};
+    };
+    std::vector<flip> flips_wanted;
+    void publish(i32 slot, const flip &f); // under display_lock
+    void note_published(u64 flips, u64 flip_at, u64 frame); // under display_lock
+    i32 claim_display(const XBOX360::XENOS::present_request &r);
+    // XBOX360_FILM=path,from,to,every (a debugging aid): each composed picture of scan-outs `from` to `to`, every `every`th,
+    // appended to `path` as it is (a header of four words: the scan-out, width, height, 0; then the pixels), by a thread of
+    // its own: neither the machine's threads nor the render worker wait, as they do for a still.
+    struct film_state {
+        std::string path;
+        u64 from{}, to{}, every{}, slots_done{};
+        std::deque<std::pair<i32, u64>> queue; // a slot held, its scan-out
+        std::condition_variable ready;
+        std::thread writer;
+        bool quit{};
+        u64 written{}, missed{};
+    } film;
+    void film_picture(i32 slot, u64 frame); // under display_lock
+    void film_loop();
+    void film_end();
+    // A job of the renderer's own on the worker, numbered with the hand-overs, waited for: false with
+    // `error` where it failed.
+    bool run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error);
     void host(int (*fn)(void *), void *context);
 
     XBOX360::XENOS::core *cp{};
@@ -41,6 +130,21 @@ private:
     std::unique_ptr<xenos_render_worker> worker;
     std::mutex results_lock;
     std::map<u64, job_result> results;
+    // The last job a settle took the result of (its "missing" report says it).
+    u64 last_settled{};
     u64 queued{};
+    // Held while a job is numbered and queued: the CP's hand-overs and the scan-out's pictures come
+    // from different threads, and the worker numbers jobs in the order they are queued.
+    std::mutex submit_lock;
+    // Words written once the batches before them are done, a job's worth: those that come one after
+    // another with no batch between share the one job still waiting (a menu's ~10,000 a second had
+    // each been a job, filling the queue behind a long batch and holding the command processor).
+    struct later_writes {
+        std::mutex lock;
+        bool started{};
+        std::vector<std::pair<u32, u32>> writes;
+    };
+    std::shared_ptr<later_writes> open_writes;
+    u64 open_writes_job{};
 };
 #endif

@@ -30,7 +30,17 @@ void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
 bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    ctl = cval = counter = 0;
+    masked = false;
+}
 void set_in_place_service(in_place_service, void *) {}
+// No hardware watchpoints here yet (el1_host.h): set_watchpoint refuses.
+unsigned watchpoint_count() { return 0; }
+bool set_watchpoint(unsigned, uint64_t, uint64_t, bool, bool) { return false; }
+void clear_watchpoint(unsigned) {}
+void set_watch_handler(watch_handler, void *) {}
+void set_watch_vcpus(uint64_t) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
@@ -80,6 +90,7 @@ resident_memory_stats get_resident_memory_stats() {
 }
 
 void flush_linear_memory() {}
+void settle_resident_edits() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return whp::available(); }
 bool shutdown() { return whp::shutdown(); }
@@ -97,6 +108,9 @@ int enter(int (*fn)(void *), void *arg) {
 
 void note_progress() { whp::note_progress(); }
 const char *abandoned_reason() { return whp::abandoned_reason(); }
+void abandon_guest(const char *reason) {
+    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
+}
 
 namespace {
 // The host interface's table, over WHP's own API.
@@ -145,7 +159,17 @@ void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
 bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    ctl = cval = counter = 0;
+    masked = false;
+}
 void set_in_place_service(in_place_service, void *) {}
+// No hardware watchpoints here yet (el1_host.h): set_watchpoint refuses.
+unsigned watchpoint_count() { return 0; }
+bool set_watchpoint(unsigned, uint64_t, uint64_t, bool, bool) { return false; }
+void clear_watchpoint(unsigned) {}
+void set_watch_handler(watch_handler, void *) {}
+void set_watch_vcpus(uint64_t) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
@@ -196,6 +220,7 @@ resident_memory_stats get_resident_memory_stats() {
 }
 
 void flush_linear_memory() {}
+void settle_resident_edits() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return kvm::available(); }
 bool shutdown() { return kvm::shutdown(); }
@@ -204,6 +229,9 @@ bool restartable() { return !kvm::initialized(); }
 int enter(int (*fn)(void *), void *arg) { return kvm::enter(fn, arg); }
 void note_progress() {}
 const char *abandoned_reason() { return kvm::abandoned_reason(); }
+void abandon_guest(const char *reason) {
+    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
+}
 
 namespace {
 // The host interface's table, over KVM's own API.
@@ -235,6 +263,7 @@ const host_memory::host &host_table() { return table; }
 #include "el1_profile.h"
 #include "helpers/host_memory/process_capabilities.h"
 #include "helpers/host_memory/process_host.h"
+#include <cstdio>
 #include <cstdlib>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -250,7 +279,17 @@ void set_timer_handler(timer_handler, void *) {}
 bool timer_registers::protect_checkpoint() const { return false; }
 bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
+void timer_registers::timer_state(uint64_t &ctl, uint64_t &cval, uint64_t &counter, bool &masked) const {
+    ctl = cval = counter = 0;
+    masked = false;
+}
 void set_in_place_service(in_place_service, void *) {}
+// No hardware watchpoints here yet (el1_host.h): set_watchpoint refuses.
+unsigned watchpoint_count() { return 0; }
+bool set_watchpoint(unsigned, uint64_t, uint64_t, bool, bool) { return false; }
+void clear_watchpoint(unsigned) {}
+void set_watch_handler(watch_handler, void *) {}
+void set_watch_vcpus(uint64_t) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
@@ -286,6 +325,7 @@ bool unmap_resident_memory(uint64_t, size_t) { return false; }
 bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
 resident_memory_stats get_resident_memory_stats() { return {}; }
 void flush_linear_memory() {}
+void settle_resident_edits() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return false; }
 bool shutdown() { return true; }
@@ -294,6 +334,9 @@ bool restartable() { return false; }
 int enter(int (*)(void *), void *) { return -1; }
 void note_progress() {}
 const char *abandoned_reason() { return nullptr; }
+void abandon_guest(const char *reason) {
+    std::fprintf(stderr, "[el1] the guest left as it runs (%s): not supported by this runtime, its vCPUs run on\n", reason);
+}
 } // namespace el1
 #endif
 

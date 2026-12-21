@@ -50,6 +50,13 @@ set(DC_SHADER_SRCS
         src/render/shaders/nvxx_kept_gather.comp
         src/render/shaders/nvxx_copy_box.comp
         src/render/shaders/nvxx_copy_bounds.comp
+        src/render/shaders/xenos_resolve.comp
+        src/render/shaders/xenos_untile.comp
+        src/render/shaders/xenos_depth_sample.comp
+        src/render/shaders/xenos_colour_sample.comp
+        src/render/shaders/xenos_edram_copy.vert
+        src/render/shaders/xenos_display.vert
+        src/render/shaders/xenos_display.frag
         src/render/shaders/nvxx_display.vert
         src/render/shaders/nvxx_display.frag
         src/render/shaders/nvxx_clear.vert
@@ -83,6 +90,37 @@ foreach(_sh ${DC_SHADER_SRCS})
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_texel.glsl"
             COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
+# The Xenos renderer's EDRAM copies by drawing: colour, depth and stencil, a depth source's bits into
+# colour, or a colour source's bits into depth and stencil; the destination multisampled or not, the
+# source multisampled or not.
+foreach(_depth 0 1 2 3)
+    foreach(_ms 0 1)
+        foreach(_src 0 1)
+            set(_out "${DC_SHADER_GEN_DIR}/xenos_edram_copy_d${_depth}m${_ms}s${_src}.frag.spv.inc")
+            add_custom_command(OUTPUT "${_out}"
+                    COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DDEPTH=${_depth} -DMS=${_ms} -DSOURCE_MS=${_src}
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag" -o "${_out}"
+                    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_edram_copy.frag"
+                    COMMENT "glslc xenos_edram_copy.frag (depth ${_depth}, MSAA ${_ms}, source MSAA ${_src}) -> SPIR-V" VERBATIM)
+            list(APPEND DC_SHADER_OUTS "${_out}")
+        endforeach()
+    endforeach()
+endforeach()
+# The Xenos resolves' conversion reading the render target itself (colour, multisampled colour, depth, multisampled
+# depth), and a texture's writing its image itself.
+foreach(_variant "xenos_resolve;1;-DSOURCE=1" "xenos_resolve;2;-DSOURCE=2" "xenos_resolve;3;-DSOURCE=3" "xenos_resolve;4;-DSOURCE=4"
+                 "xenos_untile;1;-DTO_IMAGE=1")
+    list(GET _variant 0 _name)
+    list(GET _variant 1 _number)
+    list(GET _variant 2 _define)
+    set(_out "${DC_SHADER_GEN_DIR}/${_name}_${_number}.comp.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp ${_define}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_name}.comp" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_name}.comp"
+            COMMENT "glslc ${_name}.comp (${_define}) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
 # The NVxx vertex stage for stereo (NVxx_renderer::set_stereo): multiview's second view, the right eye's,
@@ -249,7 +287,74 @@ foreach(_stage vert frag)
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}" -o "${_out}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_main.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
             COMMENT "glslc xenos.${_stage} (skeleton) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
+# The memory export skeleton (a vertex shader's exports to memory, run as a compute shader).
+set(_out "${DC_SHADER_GEN_DIR}/xenos_export.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_export.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_export.comp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+        COMMENT "glslc xenos_export.comp (skeleton) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# Occlusion query blocks written by the GPU (EVENT_WRITE_ZPD's, at a batch's end).
+set(_out "${DC_SHADER_GEN_DIR}/xenos_zpd.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_zpd.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_zpd.comp"
+        COMMENT "glslc xenos_zpd.comp -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# Constants a memory export wrote, laid into the draws that loaded them.
+set(_out "${DC_SHADER_GEN_DIR}/xenos_lay.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_lay.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_lay.comp"
+        COMMENT "glslc xenos_lay.comp -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# The pixel skeleton for shaders that export their depth (gl_FragDepth).
+set(_out "${DC_SHADER_GEN_DIR}/xenos_depth.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num -DXENOS_DEPTH
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+        COMMENT "glslc xenos.frag (depth-exporting skeleton) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# Xenos's shader interpreter (xenos_interp.glsl): a draw's shaders run from their steps while its own
+# pipeline is built. Unoptimised, as the skeletons: -O inlines the interpreter into each of a
+# rectangle's three vertex runs (1.1 MB of SPIR-V); the driver optimises it.
+foreach(_variant vert frag frag_depth)
+    if(_variant STREQUAL "frag_depth")
+        set(_src "xenos_interp.frag")
+        set(_def "-DXENOS_DEPTH")
+    else()
+        set(_src "xenos_interp.${_variant}")
+        set(_def "")
+    endif()
+    set(_out "${DC_SHADER_GEN_DIR}/xenos_interp_${_variant}.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num ${_def}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_interp.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_main.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
+            COMMENT "glslc ${_src} (the shader interpreter, ${_variant}) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
 add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
@@ -312,10 +417,16 @@ if(_xenos_renderer)
     list(APPEND EMUSYNE_VULKAN_SOURCES
         src/render/xenos_shader_spirv.cpp
         src/render/xenos_shader_spirv.h
+        src/render/xenos_shader_interp.cpp
+        src/render/xenos_shader_interp.h
         src/render/xenos_renderer_vk.cpp
         src/render/xenos_renderer_vk.h
         src/render/xenos_host_renderer_vk.cpp
-        src/render/xenos_host_renderer_vk.h)
+        src/render/xenos_host_renderer_vk.h
+        src/render/xenos_replay_vk.cpp
+        src/render/xenos_shader_pack_vk.cpp
+        src/render/xenos_display_vk.cpp
+        src/render/xenos_replay_vk.h)
 endif()
 if(ANDROID)
     list(APPEND EMUSYNE_VULKAN_SOURCES src/render/vk_dispatch.cpp src/render/vk_dispatch.h src/render/vk_dispatch_list.inc

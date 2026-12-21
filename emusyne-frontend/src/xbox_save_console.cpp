@@ -441,7 +441,7 @@ signing signing_for_disk(const std::string &disk_path, std::vector<std::string> 
     std::array<u8, 256> eeprom{};
     xbox_saves::key16 hdd_key{};
     out.console = eeprom_of_disk(disk_path, eeprom) && hdd_key_of(eeprom, hdd_key);
-    if (out.console) out.hdd_key = xbox_saves::console_key(hdd_key, eeprom);
+    if (out.console) out.hdd_key = xbox_saves::console_key(hdd_key, eeprom), out.kernel_hdd_key = hdd_key;
     out.title_key = title_keys(std::move(places));
     return out;
 }
@@ -450,7 +450,7 @@ signing signing_for(const console_eeprom &eeprom, std::vector<std::string> place
     signing out;
     xbox_saves::key16 hdd_key{};
     out.console = eeprom.where != EW_none && hdd_key_of(eeprom.bytes, hdd_key);
-    if (out.console) out.hdd_key = xbox_saves::console_key(hdd_key, eeprom.bytes);
+    if (out.console) out.hdd_key = xbox_saves::console_key(hdd_key, eeprom.bytes), out.kernel_hdd_key = hdd_key;
     out.no_eeprom = eeprom.where == EW_none;
     out.title_key = title_keys(std::move(places));
     return out;
