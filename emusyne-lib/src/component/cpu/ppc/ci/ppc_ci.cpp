@@ -1388,6 +1388,8 @@ void engine::finish_slice(core &c, run_state &rs) {
         rs.budget = 0;
         return;
     }
+    // Spent past zero (a host call's cycles come off unchecked): nothing left to run. As a count it would be ~2^64.
+    if (rs.budget <= 0) return;
     const u64 n = c.run(static_cast<u64>(rs.budget));
     stats.interpreted += n;
     rs.budget -= static_cast<i64>(n);
