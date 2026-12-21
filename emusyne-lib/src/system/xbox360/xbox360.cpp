@@ -2512,6 +2512,28 @@ static u64 state_hash(const PPC::core &c) {
     mix(c.regs.xer), mix(c.regs.dec), mix(c.regs.srr0), mix(c.regs.srr1), mix(c.dec_pending);
     return h;
 }
+// The vector registers and the floating-point status, apart (a NaN's bits may differ between the tiers).
+static u64 vector_hash(const PPC::core &c) {
+    u64 h = 0xcbf29ce484222325ull;
+    auto mix = [&](u64 v) { h = (h ^ v) * 0x100000001b3ull; };
+    for (const auto &v : c.regs.vr)
+        for (u32 w : v.w) mix(w);
+    mix(c.regs.fpscr), mix(c.regs.vscr);
+    return h;
+}
+// Memory's, a megabyte at a time: four lanes of 8 bytes, so that 512 MB takes a moment.
+static u32 memory_hash(const u8 *p, size_t bytes) {
+    u64 h[4] = {1, 2, 3, 4};
+    for (size_t at = 0; at + 32 <= bytes; at += 32)
+        for (u32 k = 0; k < 4; ++k) {
+            u64 v;
+            std::memcpy(&v, p + at + 8 * k, 8);
+            h[k] = (h[k] ^ v) * 0x9e3779b97f4a7c15ull;
+            h[k] ^= h[k] >> 32;
+        }
+    const u64 all = ((h[0] * 31 + h[1]) * 31 + h[2]) * 31 + h[3];
+    return static_cast<u32>(all ^ (all >> 32));
+}
 
 void core::log_state(const PPC::core &c, const char *what) const {
     std::fprintf(stderr, "[xbox360 state] %s %llu t%u pc %016llx msr %016llx lr %016llx dec %08x%s %016llx i%llu\n", what,
@@ -2816,6 +2838,20 @@ void core::run_cpu(u64 budget) {
             for (const auto &c : threads) h = h * 31 + state_hash(c);
             std::fprintf(stderr, "[xbox360 state] hash %llu %016llx\n", static_cast<unsigned long long>(machine_cycles),
                          static_cast<unsigned long long>(h));
+            // XBOX360_STATE_HASH_RAM=1: each thread's registers and vectors, and each megabyte of memory, by itself: what two
+            // runs (two tiers) first differ in.
+            static const bool with_memory = test_env("XBOX360_STATE_HASH_RAM") != nullptr;
+            if (with_memory) {
+                std::string line;
+                char text[40];
+                for (const auto &c : threads)
+                    std::snprintf(text, sizeof text, " %016llx/%016llx", static_cast<unsigned long long>(state_hash(c)),
+                                  static_cast<unsigned long long>(vector_hash(c))),
+                        line += text;
+                line += " ram";
+                for (size_t at = 0; at < RAM_SIZE; at += 1u << 20) std::snprintf(text, sizeof text, " %08x", memory_hash(ram + at, 1u << 20)), line += text;
+                std::fprintf(stderr, "[xbox360 state] parts %llu%s\n", static_cast<unsigned long long>(machine_cycles), line.c_str());
+            }
             // The bench line: host time since the first hash, and the time spent compiling. A span's
             // speed is its time less its compiles, exact with compiles synchronous (XBOX360_JIT_SYNC=1):
             // compile_ms sums every thread's, so with async compiles it overlaps the run.
