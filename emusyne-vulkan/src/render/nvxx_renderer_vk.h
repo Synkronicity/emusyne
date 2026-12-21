@@ -194,6 +194,19 @@ struct NVxx_renderer {
     };
     // fog: oFog of a program that does not write it.
     static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f, bool back = false);
+    bool screen_shape_draw(const NVxx::graphics::draw_capture_t &draw);
+    struct screen_shape_key {
+        const void *program{}, *fixed{}, *constants{};
+        u32 start{};
+        bool operator==(const screen_shape_key &) const = default;
+    };
+    struct screen_shape_hash {
+        size_t operator()(const screen_shape_key &k) const {
+            return std::hash<const void *>{}(k.program) ^ std::hash<const void *>{}(k.constants) * 31 ^
+                   std::hash<const void *>{}(k.fixed) * 131 ^ k.start;
+        }
+    };
+    std::unordered_map<screen_shape_key, bool, screen_shape_hash> screen_shapes; // a batch's (draw: cleared each batch)
     void set_fog_carry(f32 fog);
 
     void publish_reports_to(NVxx::report_ring *ring) { reports = ring; }
@@ -260,6 +273,9 @@ private:
     static constexpr u32 stage_eye_layer = 32u;
     // tex_info[2]: the stage picks its texel as the card's nearest filter does, in the shader (nearest_texel).
     static constexpr u32 stage_nearest = 1u << 24;
+    // A stage whose MIN filter reads mipmap levels of a texture that has them (nvxx_stage.glsl: a sprite is read at its
+    // pixel's centre only without them).
+    static constexpr u32 stage_mipmapped = 1u << 20;
     // And the image it reads may have more texels than the console's texture: above 1x, bits 25-31 hold the scale the
     // image was drawn at, in sixths (one for a texture of the console's size). A target drawn at 13/6 is 1387 texels
     // for the console's 640 (whole pixels), but its picture lies at 13/6 of a texel per the console's: read by its
@@ -302,6 +318,7 @@ private:
         u8 scaled_stages{}; // stages whose sampler adds the render scale's LOD bias (add_scale_lod_biases)
         u16 wrap{}; // the cylinder-wrapped coordinates (make_state), 4 bits a stage: s, t, r, q
         u32 back_records{}; // that many after the front ones'
+        bool screen_shape{}; // above 1x, drawn in the screen's own pixels (screen_shape_draw): its own pipelines
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
     void draw(NVxx::render_batch &work, finish_step finish);

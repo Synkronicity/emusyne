@@ -213,12 +213,12 @@ void main() {
     } else if ((pc.flags & 32u) != 0u) {
         const vec2 before = xy;
         xy = mix(xy, vec2(0.0), equal(xy, vec2(0.5)));
-        // So does any edge of an untextured fill drawn in the screen's own pixels (w of 1, or an RHW of 0): on a pixel
-        // centre (k + 0.5) at the card's size it covers that pixel whole, a top or left edge, or leaves it, a bottom or
-        // right one; finer pixels split it, and the fill pulled half a pixel away from a neighbour whose edge lies
-        // between pixels. Grabbed by the Ghoulies' prompt panels are a fill with a one-pixel line along the top and
-        // bottom: above 1x a dark row opened under the top line and the bottom row doubled. Untextured, so no texture
-        // coordinate moves with it.
+        // So does any edge of a fill drawn in the screen's own pixels (w of 1, or an RHW of 0), untextured or found so
+        // (screen_shape_draw): on a pixel centre (k + 0.5) at the card's size it covers that pixel whole, a top or left
+        // edge, or leaves it, a bottom or right one; finer pixels split it, and the fill pulled half a pixel away from a
+        // neighbour whose edge lies between pixels. Grabbed by the Ghoulies' prompt panels are a fill with a one-pixel
+        // line along the top and bottom (a dark row opened under the top line above 1x); Alter Echo's dialog box,
+        // pieces at 163.5 and 164 side by side. A textured one's coordinates move back in nvxx_stage.glsl.
         if ((pc.flags & 0x200000u) != 0u && (p.w == 1.0 || isinf(p.w))) xy = mix(xy, xy - 0.5, equal(fract(xy), vec2(0.5)));
         v_snap = xy - before;
     }
