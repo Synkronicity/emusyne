@@ -2729,16 +2729,24 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     } timer;
     // XBOX360_JIT_MIR_WATCH=lo,hi (hex): each compile whose trace holds an instruction in [lo, hi), and how it ended
     // (made, or the tally a decline counted, and where it stopped).
-    static const std::pair<u64, u64> watch = [] {
+    // (Several ranges: lo,hi;lo,hi.)
+    static const std::vector<std::pair<u64, u64>> watch = [] {
+        std::vector<std::pair<u64, u64>> ranges;
         const char *v = std::getenv("XBOX360_JIT_MIR_WATCH");
-        if (!v || !*v) return std::pair<u64, u64>{1, 0};
-        char *end = nullptr;
-        const u64 a = std::strtoull(v, &end, 16);
-        return std::pair<u64, u64>{a, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : a + 4};
+        while (v && *v) {
+            char *end = nullptr;
+            const u64 a = std::strtoull(v, &end, 16);
+            u64 b = a + 4;
+            if (end && *end == ',') b = std::strtoull(end + 1, &end, 16);
+            ranges.emplace_back(a, b);
+            v = end && *end == ';' ? end + 1 : nullptr;
+        }
+        return ranges;
     }();
     bool watched = false;
     for (const trace_segment &sg : t.segments)
-        watched = watched || ((sg.ea & 0xffffffffull) < watch.second && (sg.ea & 0xffffffffull) + 4 * sg.words.size() > watch.first);
+        for (const auto &[lo, hi] : watch)
+            watched = watched || ((sg.ea & 0xffffffffull) < hi && (sg.ea & 0xffffffffull) + 4 * sg.words.size() > lo);
     struct watch_report {
         bool on;
         u32 id;

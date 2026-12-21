@@ -201,6 +201,7 @@ struct counters {
     u64 exit_context_kicks{}, armed_kicks{}, disarm_ticks{};
     // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls, and runs given each budget.
     u64 kicks_called{}, leave_soon_called{}, runs{}, run_budget{}, runs_with_budget_left{}; // (racy counts: a report)
+    u64 covered_waits{}, most_queued{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
     // Keyed blocks built (key folding), and chains entered at a folded PC.
@@ -437,6 +438,11 @@ struct engine {
     // and the blocks whose traces run through a page other than their own (by store key).
     std::unordered_map<u32, u64> page_generation;
     std::unordered_map<u32, std::vector<u64>> trace_cover;
+    // The instructions a queued compile's trace holds (physical address -> its job's store key), until it is adopted: a
+    // block there that gets hot (a fragment: the CI stopped at an instruction it has no cell for) waits for that trace
+    // rather than queueing another of the same code (XBOX360_JIT_FRAGMENTS=1: queued as before).
+    std::unordered_map<u32, u64> pending_cover;
+    std::unordered_map<u64, std::vector<u32>> pending_cover_of;
     std::mutex jobs_lock;
     std::vector<compile_job> jobs;
     std::vector<compile_done> done;

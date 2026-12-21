@@ -1241,6 +1241,20 @@ void *engine::entry_of(void *fn) {
     return jit::lookup_stub(fn, count_at);
 }
 
+// XBOX360_CI_WATCH=lo,hi (hex): blocks built there and their HOT exits printed (at most 200 lines).
+static bool ci_watched(u64 ea) {
+    static const std::pair<u64, u64> range = [] {
+        const char *v = std::getenv("XBOX360_CI_WATCH");
+        if (!v || !*v) return std::pair<u64, u64>{1, 0};
+        char *end = nullptr;
+        const u64 a = std::strtoull(v, &end, 16);
+        return std::pair<u64, u64>{a, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : a + 4};
+    }();
+    static std::atomic<int> said{0};
+    const u64 low = ea & 0xffffffffull;
+    return low >= range.first && low < range.second && said.fetch_add(1, std::memory_order_relaxed) < 200;
+}
+
 block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     const compile_timer timed{compile_ns};
     const u8 *ram = m.ram(m.opaque);
@@ -1349,6 +1363,10 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             if (at >> 32) break;
         }
     }
+    if (ci_watched(ea))
+        std::fprintf(stderr, "[ci-watch] built %08llx: %u instructions in cells, %zu words for the JIT, %s, first cell %s\n",
+                     static_cast<unsigned long long>(ea), n, jit_words.size(), interp_end ? "ends at an interpreter cell" : "ends by itself",
+                     cells.size() > 1 && cells[1].fn == &h_interp ? "interp" : "other");
     auto b = std::make_unique<block>();
     b->ea = ea;
     b->physical = physical;
@@ -2107,10 +2125,22 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
             }
     }
     {
+        // Its instructions covered while it waits (the engine's lock is held: the hot exit's).
+        std::vector<u32> &mine = pending_cover_of[store_key];
+        const auto cover = [&](u32 physical, size_t count) {
+            for (size_t i = 0; i < count; ++i)
+                if (pending_cover.try_emplace(physical + 4 * static_cast<u32>(i), store_key).second) mine.push_back(physical + 4 * static_cast<u32>(i));
+        };
+        if (job.traced)
+            for (const auto &seg : job.t.segments) cover(seg.physical, seg.words.size());
+        else cover(b->physical, b->jit_words.size());
+    }
+    {
         const std::lock_guard held(jobs_lock);
         jobs.push_back(std::move(job));
     }
-    queued.fetch_add(1, std::memory_order_release);
+    const u64 now_queued = queued.fetch_add(1, std::memory_order_release) + 1;
+    stats.most_queued = std::max(stats.most_queued, now_queued);
     ++stats.native_queued;
     if (wake_worker) wake_worker(wake_opaque);
 }
@@ -2151,6 +2181,11 @@ void engine::adopt() {
     }
     const std::lock_guard held(lock);
     for (compile_done &d : ready) {
+        if (auto covered = pending_cover_of.find(d.store_key); covered != pending_cover_of.end()) {
+            for (const u32 at : covered->second)
+                if (auto it = pending_cover.find(at); it != pending_cover.end() && it->second == d.store_key) pending_cover.erase(it);
+            pending_cover_of.erase(covered);
+        }
         auto found = blocks.find(d.store_key);
         bool pages_changed = false;
         for (const auto &[page, generation] : d.pages) pages_changed |= page_generation[page] != generation;
@@ -2453,23 +2488,41 @@ u64 engine::run(core &c, u64 budget) {
                 // A block's entries reached HOT: queue it, or publish its native code here.
                 const u64 at = c.regs.pc;
                 u32 physical{};
-                if (!m.code_page(m.opaque, c, at, physical)) break;
+                if (!m.code_page(m.opaque, c, at, physical)) {
+                    if (ci_watched(at)) std::fprintf(stderr, "[ci-watch] hot %08llx: no code page\n", static_cast<unsigned long long>(at));
+                    break;
+                }
                 const bool sf = c.mode64();
                 const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (sf ? 1ull << 31 : 0);
                 bool queued_here = false;
                 {
                     const std::lock_guard held(lock);
                     auto found = blocks.find(store_key);
-                    if (found == blocks.end()) break;
+                    if (found == blocks.end()) {
+                        if (ci_watched(at))
+                            std::fprintf(stderr, "[ci-watch] hot %08llx: no block under key %016llx (physical %08x, sf %d)\n",
+                                         static_cast<unsigned long long>(at), static_cast<unsigned long long>(store_key), physical, sf);
+                        break;
+                    }
                     block *b = found->second.get();
+                    if (ci_watched(at))
+                        std::fprintf(stderr, "[ci-watch] hot %08llx: native %d, tried %d, charged %d, %zu JIT words\n",
+                                     static_cast<unsigned long long>(at), b->native != nullptr, b->native_tried, charged(b->ea), b->jit_words.size());
                     if (b->native) {
                         m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
                         ++stats.native_published;
                         // Another context may still hold the CI's P: its next entry leaves once too.
                         b->cells[0].p.entry.unused = HOT - 1;
                     } else if (!b->native_tried) {
-                        b->native_tried = true;
-                        if (!charged(b->ea)) enqueue(c, b, store_key), queued_here = true;
+                        static const bool fragments = std::getenv("XBOX360_JIT_FRAGMENTS") != nullptr;
+                        if (auto covered = pending_cover.find(physical); !fragments && covered != pending_cover.end() && covered->second != store_key) {
+                            // Inside a queued trace: hot again later, once that is in (it will not be entered then, mostly).
+                            b->cells[0].p.entry.unused = 0;
+                            ++stats.covered_waits;
+                        } else {
+                            b->native_tried = true;
+                            if (!charged(b->ea)) enqueue(c, b, store_key), queued_here = true;
+                        }
                     }
                 }
                 // XBOX360_JIT_SYNC=hot: compiled here and now, then adopted as a worker's would be (its
@@ -2899,6 +2952,9 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.pc64_exits), static_cast<unsigned long long>(s.invalidated_blocks),
                  static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
+    std::fprintf(stderr, "[ppc-ci] compiles: %llu queued, %llu hot blocks waited for a queued trace, at most %llu queued at once\n",
+                 static_cast<unsigned long long>(s.native_queued), static_cast<unsigned long long>(s.covered_waits),
+                 static_cast<unsigned long long>(s.most_queued));
     std::fprintf(stderr, "[ppc-ci] chain ends: %llu kicks, %llu leave_soon, %llu yield exits, %llu event exits; %llu runs (%.0f instructions "
                          "given each), %llu returned with budget left\n",
                  static_cast<unsigned long long>(s.kicks_called), static_cast<unsigned long long>(s.leave_soon_called),
