@@ -156,10 +156,13 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         if(finer_stage(ti)&&(pc.flags&0x1c0020u)==32u){
             // A picture read texel for pixel moves by the whole texels the card moves it by, which its pixels' centres say:
             // half a texel or a hair under an edge is none of them, or one. Read at any other size it has no such step.
+            // So does one read within 1/16 of texel for pixel, tiles a hair larger than their squares: a finer pixel at a
+            // tile's far edge would reach the next tile's first texel, a line along every tile above 1x.
             float samples=2.0*pc.edge_half;
             vec2 gx=dFdx(texel)*samples,gy=dFdy(texel)*samples;
-            if(all(lessThan(abs(vec4(gx.x-1.0,gy.y-1.0,gx.y,gy.x)),vec4(1.0/1024.0)))){
-                vec2 centre=texel-(fract(gl_FragCoord.xy/samples)-0.5);
+            if(all(lessThan(abs(vec2(gx.x-1.0,gy.y-1.0)),vec2(1.0/16.0)))&&all(lessThan(abs(vec2(gx.y,gy.x)),vec2(1.0/1024.0)))){
+                vec2 off=fract(gl_FragCoord.xy/samples)-0.5;
+                vec2 centre=texel-gx*off.x-gy*off.y;
                 texel+=floor(centre+1.0/1024.0)+0.5-centre;
             }
         }
