@@ -3,13 +3,28 @@
 #include <initializer_list>
 
 namespace whp {
+// Inside the VM held with interrupts off: a VP's timer interrupt arms guard pages (an edit here), and one landing
+// while the same VP held the lock spun on it forever.
 struct stage1_lock {
     stage1_tables &t;
+    uint64_t flags{};
+    bool in_vm{};
     explicit stage1_lock(stage1_tables &tables) : t(tables) {
-        while (t.lock_.exchange(true, std::memory_order_acquire))
+        uint16_t cs;
+        asm volatile("mov %%cs, %0" : "=r"(cs));
+        in_vm = (cs & 3) == 0;
+        if (in_vm) asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+        uint64_t teb;
+        asm volatile("mov %%gs:0x30, %0" : "=r"(teb));
+        for (uint64_t free = 0; !t.lock_.compare_exchange_weak(free, teb, std::memory_order_acquire); free = 0)
             while (t.lock_.load(std::memory_order_relaxed)) __builtin_ia32_pause();
+        t.lock_owner_site.store(reinterpret_cast<uint64_t>(__builtin_return_address(0)), std::memory_order_relaxed);
     }
-    ~stage1_lock() { t.lock_.store(false, std::memory_order_release); }
+    ~stage1_lock() {
+        t.lock_.store(0, std::memory_order_release);
+        if (in_vm && (flags & 0x200)) asm volatile("sti" ::: "memory");
+        if (in_vm && t.after_release) t.after_release();
+    }
 };
 namespace {
 constexpr uint64_t address_mask = 0x000ffffffffff000ull;
@@ -33,11 +48,15 @@ public:
         entry = value;
         // Non-present translations are not cached on x86.
         if (!was_present) return;
-        // A right taken away or the page moved: other VPs' cached translations must go before the edit returns.
-        if (!(value & 1) || ((old & 2) && !(value & 2)) || (!(old & nx) && (value & nx)) ||
-            ((old ^ value) & (address_mask | large_page)))
+        // A right taken away or the page moved: other VPs' cached translations must go before the edit returns, and
+        // each VP flushes as it next enters (the generation). A right added needs neither (a stale entry's fault is
+        // spurious and invalidates it); nor does an edit made with no remote invalidation (a VP's own guard page,
+        // whose VP the caller flushes).
+        if (remote_invalidate_ && (!(value & 1) || ((old & 2) && !(value & 2)) || (!(old & nx) && (value & nx)) ||
+                                   ((old ^ value) & (address_mask | large_page)))) {
             remote_ = true;
-        generation_.fetch_add(1, std::memory_order_acq_rel);
+            generation_.fetch_add(1, std::memory_order_acq_rel);
+        }
         if (!resident_) { host_pending_ = true; return; }
         if (full_) changed_ = true;
         else asm volatile("invlpg (%0)" : : "r"(va) : "memory");

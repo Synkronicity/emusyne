@@ -77,7 +77,9 @@ void unprotect_checkpoint() {}
 bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
 bool protect_checkpoint() { return false; }
 bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque) {
-    return whp::set_vp_guard_page(vcpu, index, page, handler, opaque);
+    // EL1_NO_GUARDS=1 (a test switch): no guard pages, as before WHP had them.
+    static const bool none = std::getenv("EL1_NO_GUARDS") != nullptr;
+    return !none && whp::set_vp_guard_page(vcpu, index, page, handler, opaque);
 }
 bool protect_guard(unsigned index) { return whp::protect_vp_guard(index); }
 void unprotect_guard(unsigned index) { whp::unprotect_vp_guard(index); }

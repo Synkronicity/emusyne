@@ -27,9 +27,18 @@ public:
     // with the edit's generation, under the tables' lock, before the edit returns. A right added needs nothing: a stale
     // entry's fault is spurious, and the fault invalidates it.
     void (*remote_invalidate)(uint64_t generation){};
+    // Called inside the VM after the lock's release (a kick deferred while this thread's VM side held it).
+    void (*after_release)(){};
 private:
     // Edits from several VPs, and from the host while a VP runs: one at a time (a spin: no OS call in the VM).
-    std::atomic<bool> lock_{false};
+    // The holder's TEB (0 free), taken in one compare-and-swap: a VP stopped just after taking it still shows as its
+    // holder (its host side must not take it then).
+    std::atomic<uint64_t> lock_{0};
+public:
+    uint64_t lock_owner() const { return lock_.load(std::memory_order_acquire); }
+    // Where the holder took the lock (a stall's diagnosis).
+    std::atomic<uint64_t> lock_owner_site{0};
+private:
     std::atomic<uint64_t> generation_{0};
     friend struct stage1_lock;
     uint64_t *pool_{};
