@@ -244,7 +244,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         // CLIP_PLANE: each coordinate culls the fragment when negative (mode bit clear) or when not
         // (set); the stage's own result is zero.
         uint planes=(clip_plane_modes()>>(s*4u))&15u;
-        for(uint c=0u;c<4u;++c){bool culls=((planes>>c)&1u)!=0u?p[c]>=0.0:p[c]<0.0;if(culls)discard;}
+        for(uint c=0u;c<4u;++c){bool culls=((planes>>c)&1u)!=0u?p[c]>=0.0:p[c]<0.0;if(culls)culled=true;}
         t[s]=vec4(0);
     } else if(mode==6u||mode==7u){
         // BUMPENVMAP: the input texel's (du,dv) through the stage's bump matrix offsets (s,t); the

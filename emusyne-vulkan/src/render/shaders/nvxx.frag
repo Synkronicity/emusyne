@@ -64,6 +64,8 @@ uvec4 tex_info(uint s){return state_words[16u+s];}
 // MoltenVK's MSL passes a built-in a helper reads as a mutable argument, which its constant view
 // index cannot bind to in a pipeline without multiview.
 int view_index;
+// The pixel is culled, by its depth, the window clip or a clip plane: discarded once every texture is read (main).
+bool culled;
 float eye_layer(uint s){return (tex_info(s).z&32u)!=0u?float(view_index):0.0;}
 #if defined(NVXX_TARGET_BLEND)||defined(NVXX_READS_TARGET)
 layout(std430,set=0,binding=13) buffer FarReads { uint far_reads[]; };
@@ -522,11 +524,16 @@ void main(){
                                        :gl_FragCoord.z;
     depth+=pc.depth_factor*max(abs(dFdx(depth)),abs(dFdy(depth)));
     if((pc.flags&2u)!=0u)depth=clamp(depth,pc.clip_min,pc.clip_max);
-    gl_FragDepth=depth;
+    // Never past the buffer's end: a w-buffer's w rounds a step past it (2002 FIFA World Cup's menus, at the last unit),
+    // and AMD compares such a depth as it is, not clamped, so it fails LEQUAL against a cleared buffer.
+    gl_FragDepth=min(depth,1.0);
 #else
     float depth=gl_FragCoord.z;
 #endif
-    if((pc.flags&1u)!=0u&&(depth<pc.clip_min||depth>pc.clip_max))discard;
+    // Culled only once the textures are read: a pixel beside a triangle's edge takes its level of detail from
+    // neighbours outside the triangle, whose depth can be anything (Intel's), and one culled before its texture
+    // coordinates are used leaves the pixel a level at random (Tomb Raider: Legend's and Kung Fu Chaos's edges).
+    culled=(pc.flags&1u)!=0u&&(depth<pc.clip_min||depth>pc.clip_max);
     // Window clipping (SET_WINDOW_CLIP_*): the pixel must lie in one of the eight rectangles (mode
     // 1) or in none of them (2).
     FRAG_CONST uint window=window_mode();
@@ -536,7 +543,7 @@ void main(){
             uint h=sw(112u+(1u+r*2u)),v=sw(112u+(2u+r*2u));
             if(at.x>=(h&0xffffu)&&at.x<(h>>16)&&at.y>=(v&0xffffu)&&at.y<(v>>16)){inside=true;break;}
         }
-        if(inside==(window==2u))discard;
+        culled=culled||inside==(window==2u);
     }
     t=vec4[4](vec4(0),vec4(0),vec4(0),vec4(0));
     dots=float[4](0.0,0.0,0.0,0.0);
@@ -545,6 +552,7 @@ void main(){
 #else
     texture_stage(0u);texture_stage(1u);texture_stage(2u);texture_stage(3u);
 #endif
+    if(culled)discard;
 #ifdef NVXX_WRITES_DEPTH
     // DOT_ZW (mode 10, after a DOT_PRODUCT stage) replaces the depth: the stage before's dot product
     // over this one's, z/w, 1 where w is 0, clamped into the buffer's range (Direct3D's texm3x2depth,
