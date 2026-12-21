@@ -422,6 +422,10 @@ struct core {
     // r31,r31,r31, the kernel's spin locks and rendezvous), its chunk ended so the sibling runs, as the core gives the
     // other thread the issue slots; native code sets 2 as it leaves so. 0: never.
     u8 spin_yield{};
+    // What native code adds to its guard stores' address (free running, jit::word_kicks): 0, or jit::LEAVE_SHIFT, which
+    // any thread may set (jit::ask_leave) to have this one leave its chain at its next block entry or back edge; the
+    // loop clears it before it looks at what it was asked for.
+    u64 leave_ask{};
     // While core::run executes one instruction: an access may abandon it (interrupt_taken thrown, as for a page fault) and
     // have it run again. Never in native code or a block's cells, nor in a host call's own accesses.
     bool abandonable{};
@@ -598,5 +602,25 @@ private:
     void send_tlb_notices();
     std::vector<mapping_change> tlb_notices;
 };
+
+namespace jit {
+// Free running on x86-64 hosts, a thread is asked to leave its chain by a word of its core's (core::leave_ask), no
+// interrupt sent: each guard store adds the word to its address, which then lies in a second run of the contexts' guard
+// slots, every one armed for good. An interrupt between two of WHP's virtual processors costs its sender some 14 us, and
+// the kernel's clock alone sends five a millisecond; the word costs native code a load at each guard. The contexts lie one
+// after another (five pages each), their second run after them. AArch64 keeps its kicks (the exit context).
+#if defined(__x86_64__)
+inline constexpr bool word_kicks = true;
+#else
+inline constexpr bool word_kicks = false;
+#endif
+inline constexpr u64 LEAVE_SHIFT = 5 * 5 * 4096;
+inline void ask_leave(core &c) { std::atomic_ref<u64>(c.leave_ask).store(LEAVE_SHIFT, std::memory_order_release); }
+// Whether it was asked, the word cleared: a full barrier where it was, so what the asker wrote before is seen after.
+inline bool leave_asked(core &c) {
+    std::atomic_ref<u64> word(c.leave_ask);
+    return word.load(std::memory_order_relaxed) && word.exchange(0, std::memory_order_seq_cst);
+}
+} // namespace jit
 
 } // namespace PPC

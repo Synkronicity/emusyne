@@ -1684,7 +1684,14 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     // their wakes at once, as ever.
     if (t.physical >= IIC::BASE && t.physical < IIC::BASE + IIC::END &&
         (((t.physical - IIC::BASE) % IIC::BLOCK) != 0x10 || free_running.load(std::memory_order_acquire)) && !iic_machine_locked)
-        if (u64 v = value; iic_access(t.physical, size, true, v)) return;
+    {
+        const bool ipi = (t.physical - IIC::BASE) % IIC::BLOCK == 0x10;
+        const u64 from = ipi ? machine_lock::ticks() : 0;
+        u64 v = value;
+        const bool taken = iic_access(t.physical, size, true, v);
+        if (ipi) ipi_writes.fetch_add(1, std::memory_order_relaxed), ipi_ticks.fetch_add(machine_lock::ticks() - from, std::memory_order_relaxed);
+        if (taken) return;
+    }
     // The GPU's registers: its own lock, not the machine's (a write of the ring's write pointer
     // runs the command processor; its interrupts go to the interrupt controller, its own lock).
     if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io)) {

@@ -3986,7 +3986,7 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     if (cycle_tally && (b.mir || to.mir)) return false;
     const bool covered = (b.page & to.page) == to.page;
     // The prologue's sizes: AArch64's words; a MIR block's on x86-64 its own (mir_prologue_*).
-    const u32 budget_bytes = to.mir ? mir_prologue_budget_bytes() : 4, guard_bytes = to.mir ? mir_prologue_guard_bytes() : 4;
+    const u32 budget_bytes = to.mir ? mir_prologue_budget_bytes() : 4, guard_bytes = to.mir ? mir_prologue_guard_bytes(to.free_layout) : 4;
     u32 skip;
     if (!to.free_layout) skip = to.guarded && covered ? budget_bytes + guard_bytes : budget_bytes;
     else skip = (to.entry_guard && to.ea > b.ea && covered ? guard_bytes : 0) + (cycle_tally ? 4 : 0);

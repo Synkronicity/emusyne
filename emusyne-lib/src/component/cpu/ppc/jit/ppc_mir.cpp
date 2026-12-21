@@ -63,11 +63,11 @@ namespace {
 constexpr bool X86_HOST = true;
 constexpr const char *PIN_CPU = "r12", *PIN_WIN = "r13", *PIN_RS = "r14", *PIN_AP = "r15", *PIN_BUD = "rbx";
 // The prologue's two instructions: mov rbx, [r14 + rs_budget] (7 bytes); mov qword [r14 + guard], 0 (11).
-constexpr u32 PROLOGUE_BUDGET_BYTES = 7, PROLOGUE_GUARD_BYTES = 11;
+constexpr u32 PROLOGUE_BUDGET_BYTES = 7, PROLOGUE_GUARD_BYTES = 11, PROLOGUE_WORD_GUARD_BYTES = 20;
 #else
 constexpr bool X86_HOST = false;
 constexpr const char *PIN_CPU = "r20", *PIN_WIN = "r21", *PIN_RS = "r22", *PIN_AP = "r23", *PIN_BUD = "r15";
-constexpr u32 PROLOGUE_BUDGET_BYTES = 4, PROLOGUE_GUARD_BYTES = 4;
+constexpr u32 PROLOGUE_BUDGET_BYTES = 4, PROLOGUE_GUARD_BYTES = 4, PROLOGUE_WORD_GUARD_BYTES = 4;
 #endif
 } // namespace
 
@@ -98,7 +98,7 @@ constexpr bool host_vmx_lowering() { return true; }
 #endif
 
 u32 mir_prologue_budget_bytes() { return PROLOGUE_BUDGET_BYTES; }
-u32 mir_prologue_guard_bytes() { return PROLOGUE_GUARD_BYTES; }
+u32 mir_prologue_guard_bytes(bool free_layout) { return word_kicks && free_layout ? PROLOGUE_WORD_GUARD_BYTES : PROLOGUE_GUARD_BYTES; }
 
 int mir_tier_mode() {
     static const int mode = [] {
@@ -255,6 +255,8 @@ struct front {
     // The trace being compiled, as compile_pass keeps it.
     u32 seg{};
     bool has_follow{}, loop_back{}, went_round{};
+    // The trace only waits: each round loads and compares, and nothing it keeps changes (waits_only).
+    bool waits{};
     u64 follow_ea{}, trace_start{};
     MIR_label_t head{};
     // The charges, known from the dry pass: each segment's instruction count.
@@ -658,6 +660,7 @@ struct front {
     }
     result emit_branch(u32 op, std::string_view name);
     void back_edge();
+    void hand_over(u64 at);
 };
 
 // A device's access (the CI's I/O cell, the direct tier's machine path): the layout's io_access
@@ -914,14 +917,16 @@ front::result front::emit_access(u32 op, const access_desc &k, u32 index) {
 // the registers still in their variables (the head's dirty set is the loop's written).
 void front::back_edge() {
     went_round = true;
+    if (waits && free) hand_over(trace_start);
     // XBOX360_GUEST_PROFILE: the trace's address again at each round, as the direct tier's.
     if (L.profile) st(MIR_T_U32, L.profile_pc, cpu, KU(trace_start & 0xffffffffull));
     if (free && X86_HOST) {
         // x86-64: no MIR_FAULT_STORE yet; the same store, marked (its fault's handler resumes at the
         // unwind stub, as the exceptional edge's never-taken path would).
-        const MIR_reg_t zero = op2(MIR_MOV, K(0));
+        // Its address with core::leave_ask added (word_kicks).
+        const MIR_reg_t ask = ld(MIR_T_I64, L.leave, cpu);
         const u32 id = site(0);
-        I2(MIR_MOV, marked(M(MIR_T_I64, 4096 * (1 + page) + 8, rs), id), R(zero));
+        I2(MIR_MOV, marked(MIR_new_mem_op(ctx, MIR_T_I64, 4096 * (1 + page) + 8, rs, ask, 1), id), R(ask));
         keep_alive(id);
         // Free running keeps no budget (bud is not loaded): round to the head, as below.
         jmp(head);
@@ -951,6 +956,71 @@ void front::back_edge() {
     leave_with(L.exit_budget, trace_start);
     bind(ok);
     jmp(head);
+}
+
+// Where the machine says this thread's sibling on its host thread has work (core::spin_yield), out at `at` with the
+// chunk ended, 2 noted for the machine, so the sibling runs rather than this spinning out its slice. Else nothing.
+void front::hand_over(u64 at) {
+    if (!L.spin_yield) return;
+    const MIR_label_t stay = label();
+    br3(MIR_BNE, stay, R(ld(MIR_T_U8, L.spin_yield, cpu)), K(1));
+    st(MIR_T_U8, L.spin_yield, cpu, K(2));
+    write_back();
+    leave_with(L.exit_event, at);
+    bind(stay);
+}
+
+// Whether a loop's trace only waits for another thread's store (or for time to pass): loads, compares, integer work and
+// branches, no register's value kept from one round to the next. CoD2's main thread waits so for its render thread
+// (0x82380114: lwz, cmpwi, bne), 5-11% of its time, its sibling's turn wanting the host thread.
+static bool waits_only(const trace &t) {
+    if (!t.loops) return false;
+    struct use { u32 reads, writes; };
+    std::vector<use> uses;
+    for (const trace_segment &sg : t.segments)
+        for (size_t i = 0; i < sg.words.size(); ++i) {
+            const u32 op = sg.words[i], major = op >> 26, x = (op >> 1) & 0x3ff;
+            const u32 d = 1u << f_rd(op), a = 1u << f_ra(op), b = 1u << f_rb(op), a0 = f_ra(op) ? a : 0;
+            if (uses.size() >= 24 || (i < sg.io.size() && sg.io[i])) return false;
+            use u{};
+            switch (major) {
+                case 10: case 11: u = {a, 0}; break;                                                   // cmpli, cmpi
+                case 14: case 15: u = {a0, d}; break;                                                  // addi, addis
+                case 16: if ((op & 1) || !((op >> 21) & 4)) return false; break;                       // bc on CR alone
+                case 18: if (op & 1) return false; break;                                              // b
+                case 19: if (x != 150) return false; break;                                            // isync
+                case 20: u = {d | a, a}; break;                                                        // rlwimi
+                case 21: case 24: case 25: case 26: case 27: case 28: case 29: u = {d, a}; break;      // rlwinm, ori ... andis.
+                case 23: u = {d | b, a}; break;                                                        // rlwnm
+                case 30: u = {d | (((op >> 2) & 7) == 3 ? a : 0) | (((op >> 4) & 1) ? b : 0), a}; break; // rld*
+                case 32: case 34: case 40: case 42: u = {a0, d}; break;                                // lwz, lbz, lhz, lha
+                case 58: if ((op & 3) == 1) return false; u = {a0, d}; break;                          // ld, lwa
+                case 31:
+                    switch (x) {
+                        case 0: case 32: u = {a | b, 0}; break;                                        // cmp, cmpl
+                        case 21: case 23: case 87: case 279: case 341: case 343: case 534: case 790: u = {a0 | b, d}; break; // loads
+                        case 28: case 60: case 124: case 284: case 316: case 412: case 444: case 476: u = {d | b, a}; break; // logical
+                        case 40: case 266: u = {a | b, d}; break;                                      // subf, add
+                        case 26: case 58: case 922: case 954: case 986: u = {d, a}; break;             // cntlz*, exts*
+                        case 598: case 854: break;                                                     // sync, eieio
+                        case 339: case 371:                                                            // the time base
+                            if (const u32 spr = ((op >> 16) & 31) | ((op >> 6) & 0x3e0); spr != 268 && spr != 269) return false;
+                            u = {0, d};
+                            break;
+                        default: return false;
+                    }
+                    break;
+                default: return false;
+            }
+            uses.push_back(u);
+        }
+    u32 all = 0, before = 0;
+    for (const use &u : uses) all |= u.writes;
+    for (const use &u : uses) {
+        if (u.reads & all & ~before) return false;
+        before |= u.writes;
+    }
+    return true;
 }
 
 front::result front::emit_branch(u32 op, std::string_view name) {
@@ -1166,6 +1236,12 @@ front::result front::emit(u32 op, u32 index) {
     if (refused_by_name(name)) return result::end_before;
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const bool rc = op & 1, oe = (op >> 10) & 1;
+
+    // or r31,r31,r31, the very-low-priority hint at the top of the kernel's spin loops (the direct tier's): the same.
+    if (op == 0x7ffffb78u) {
+        if (free) hand_over(sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
+        return result::done;
+    }
 
     if (name == "b" || name == "bc" || name == "bclr" || name == "bcctr") return emit_branch(op, name);
     if (access_desc k; describe_access(op, k)) return emit_access(op, k, index);
@@ -3016,6 +3092,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             c.bind(c.head);
             c.entry_at = c.head; // a VR's load goes before it
             c.trace_start = t.segments[0].ea;
+            c.waits = waits_only(t);
             if (t.loops) { // the head's: what the loop writes, written back on any exit
                 c.dirty = loop_written, c.fdirty = loop_fwritten;
                 c.vdirty[0] = loop_vwritten[0], c.vdirty[1] = loop_vwritten[1];
@@ -3162,9 +3239,13 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             };
             const bool prologue_guard = guarded || fp_used || vec_used;
             if (X86_HOST) {
-                // mov rbx, [r14 + rs_budget]; mov qword [r14 + 4096 * (1 + page)], 0.
+                // mov rbx, [r14 + rs_budget]; mov qword [r14 + 4096 * (1 + page)], 0; free running, mov rax, [r12 + leave];
+                // mov qword [r14 + rax + 4096 * (1 + page)], 0.
                 if (!free_layout) bytes.insert(bytes.end(), {0x49, 0x8B, 0x9E}), put32(static_cast<u32>(L.rs_budget));
-                if (prologue_guard) bytes.insert(bytes.end(), {0x49, 0xC7, 0x86}), put32(4096u * (1 + c.page)), put32(0);
+                if (prologue_guard && free_layout) {
+                    bytes.insert(bytes.end(), {0x49, 0x8B, 0x84, 0x24}), put32(L.leave);
+                    bytes.insert(bytes.end(), {0x49, 0xC7, 0x84, 0x06}), put32(4096u * (1 + c.page)), put32(0);
+                } else if (prologue_guard) bytes.insert(bytes.end(), {0x49, 0xC7, 0x86}), put32(4096u * (1 + c.page)), put32(0);
                 // MIR's code at a 16-byte boundary, as MIR laid it out: its constants' SSE operands are aligned ones
                 // (the pool's blocks are). The padding's NOPs run where the prologue does, and a link's entry past
                 // the prologue lands in them.

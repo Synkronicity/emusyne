@@ -1545,11 +1545,14 @@ constexpr unsigned HOST_CPU_REG = 20, HOST_RS_REG = 22, HOST_BUDGET_REG = 15;
 bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     auto *rs = reinterpret_cast<run_state *>(context.gpr[HOST_RS_REG]);
     const u64 base = reinterpret_cast<u64>(rs);
-    if (address < base + 4096 || address >= base + 5 * 4096) return false;
-    const unsigned g = static_cast<unsigned>((address - base) / 4096 - 1);
+    // Asked to leave by its core's word (jit::word_kicks): the slot's second run.
+    const bool asked = jit::word_kicks && address - (base + jit::LEAVE_SHIFT) < 5 * 4096;
+    const u64 at = asked ? address - jit::LEAVE_SHIFT : address;
+    if (at < base + 4096 || at >= base + 5 * 4096) return false;
+    const unsigned g = static_cast<unsigned>((at - base) / 4096 - 1);
     unsigned k = 0;
     while (k < EXIT_CONTEXT && contexts[k] != rs) ++k;
-    rs->exit = k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
+    rs->exit = !asked && k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
     // Free running, a direct block's entry guard (the count's reset, movz x15, #0, just before it:
@@ -1567,6 +1570,19 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     context.pc = reinterpret_cast<u64>(jit::unwind_stub());
     return true;
 }
+
+run_state *new_context();
+void new_contexts() {
+    // (word_kicks: the five in one block, their guard slots' second run after them, as large.)
+    constexpr size_t bytes = 5 * 4096;
+    u8 *all = nullptr;
+    if (jit::word_kicks) {
+        all = static_cast<u8 *>(::operator new(10 * bytes, std::align_val_t{4096}));
+        std::memset(all, 0, 10 * bytes);
+    }
+    for (unsigned k = 0; k <= EXIT_CONTEXT; ++k) contexts[k] = all ? new (all + k * bytes) run_state{} : new_context();
+}
+static_assert(jit::LEAVE_SHIFT == 5 * 5 * 4096);
 
 run_state *new_context() {
 #if defined(_WIN32)
@@ -1589,21 +1605,24 @@ run_state *new_context() {
 // serial): a thread's first run of another engine (a new machine, a new VM) attaches them again.
 thread_local u64 guards_for{};
 run_state &context_run_state(u64 serial) {
-    if (!contexts[0])
-        for (run_state *&ctx : contexts) ctx = new_context();
+    if (!contexts[0]) new_contexts();
     if (guards_for != serial) {
         guards_for = serial;
         guards_attached = false;
         if (g_jit_guards.attach && g_jit_guards.protect) {
-            void *pages[20];
+            void *pages[24];
             unsigned count = 0;
-            for (unsigned k = 1; k <= EXIT_CONTEXT; ++k)
+            for (unsigned k = 1; k < (jit::word_kicks ? EXIT_CONTEXT : EXIT_CONTEXT + 1); ++k)
                 for (unsigned g = 0; g < 4; ++g)
                     if (ARMED[k] >> g & 1) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
+            // word_kicks: the second run's, sixteen (no exit context, and none armed later).
+            if (jit::word_kicks)
+                for (unsigned k = 0; k < EXIT_CONTEXT; ++k)
+                    for (unsigned g = 0; g < 4; ++g) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + jit::LEAVE_SHIFT + 4096 * (1 + g);
             const unsigned armed_count = count;
             // Every other slot after them (nine): writable until a kick arms its context's (free
             // running: time to exit, where the vCPU stopped outside native code).
-            for (unsigned k = 0; k < EXIT_CONTEXT; ++k)
+            for (unsigned k = 0; k < EXIT_CONTEXT && !jit::word_kicks; ++k)
                 for (unsigned g = 0; g < 4; ++g)
                     if (!(ARMED[k] >> g & 1)) pages[count++] = reinterpret_cast<u8 *>(contexts[k]) + 4096 * (1 + g);
             guards_attached = g_jit_guards.attach(pages, count, &on_guard, nullptr);
@@ -1636,6 +1655,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         ++stats.context_entries[k];
     }
     tls.active = er;
+    tls.running = &c;
     // FPSCR[RN] other than nearest: the chain runs the host in that mode (native FP follows it;
     // VMX's arithmetic and the devices' code set nearest around themselves).
     const u32 rn = jit && !rn_off() ? c.regs.fpscr & 3 : 0;
@@ -1729,6 +1749,7 @@ u64 engine::kick_budget(u64 live, bool native, u64 x22) {
     if (left > 0) t.forfeit += left;
     t.active->budget = 0;
     if (!t.free) return 0;
+    if (jit::word_kicks) return jit::ask_leave(*t.running), 0;
     // Free running: native code charges nothing. Stopped in native code with x22 the chain's
     // context: x22 to the exit context (the run state copied there), so its next guard store (a
     // block's entry or a back edge) leaves for the loop. Anywhere else in the chain (a cell, a
@@ -1750,6 +1771,7 @@ void engine::leave_soon() {
     if (!t.active || !t.in_chain) return;
     if (t.active->budget > 0) t.forfeit += t.active->budget;
     t.active->budget = 0;
+    if (t.free && jit::word_kicks) return jit::ask_leave(*t.running);
     if (!t.free || !g_jit_guards.protect) return;
     for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.protect(g_jit_guards.event_first + i);
     t.armed = true;
@@ -2310,6 +2332,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     // XBOX360_NO_SPIN_YIELD=1: native code never leaves at the spin hint.
     L.spin_yield = at(&c.spin_yield);
     if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
+    L.leave = at(&c.leave_ask);
     L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
     L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
@@ -2421,6 +2444,7 @@ u64 engine::run(core &c, u64 budget) {
         rs.exit = exit_kind::none;
         mine.active = &rs;
         // A kick while the loop was outside a chain: the run ends here.
+        if (jit::word_kicks && jit::leave_asked(c)) mine.kicked = true;
         if (mine.kicked && !mine.forfeit) {
             mine.kicked = false;
             disarm();
@@ -2444,6 +2468,7 @@ u64 engine::run(core &c, u64 budget) {
         mine.entered_code = p[-1];
         mine.entered_pc = pc;
         enter(c, rs, reinterpret_cast<handler>(p[-1]), reinterpret_cast<const cell *>(p[-2]));
+        if (jit::word_kicks && jit::leave_asked(c)) mine.kicked = true;
         if (mine.kicked) {
             // A kick took the budget: what it took back, and out (the chain left at its next charge,
             // or at whatever exit it was making, which the next run takes up from the pc).
@@ -3013,10 +3038,14 @@ void engine::dump_native_map(const char *path) {
         std::fprintf(stderr, "[ppc ci] could not write the native map %s\n", path);
         return;
     }
-    // XBOX360_JIT_MAP_CODE=ea[,ea...]: those blocks' code too, as path.EA.bin.
+    // XBOX360_JIT_MAP_CODE=ea[,ea...]: those blocks' code too, as path.EA.bin; =all: every block's, one after another in
+    // the map's order, as path.code.bin.
     const char *code_of = std::getenv("XBOX360_JIT_MAP_CODE");
     const std::lock_guard held(lock);
+    FILE *all = nullptr;
+    if (code_of && !std::strcmp(code_of, "all")) all = std::fopen((std::string(path) + ".code.bin").c_str(), "wb");
     for (const auto &[code, nb] : by_code) {
+        if (all) std::fwrite(nb->code, 1, nb->code_bytes, all);
         std::fprintf(f, "%llx %x %llx %x %u\n", static_cast<unsigned long long>(code), nb->code_bytes,
                      static_cast<unsigned long long>(nb->ea), nb->physical, nb->n);
         char ea[24];
@@ -3031,6 +3060,7 @@ void engine::dump_native_map(const char *path) {
         }
     }
     std::fclose(f);
+    if (all) std::fclose(all);
     std::fprintf(stderr, "[ppc ci] %zu native blocks mapped to %s\n", by_code.size(), path);
 }
 

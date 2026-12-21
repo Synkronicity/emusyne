@@ -146,7 +146,8 @@ using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_contex
 // Twenty: the PowerPC JIT's five contexts' four slots each, eleven armed for good (FP and VEC off,
 // and the exit context's) and nine a kick arms (time to exit, where the vCPU stopped outside native
 // code; X360_PPC_JIT_DESIGN.md section 3).
-constexpr unsigned guard_pages = 20;
+// (x86-64: twenty-three, all armed for good, seven of the contexts' and their second run's sixteen, PPC::jit::word_kicks.)
+constexpr unsigned guard_pages = 24;
 bool set_guard_page(unsigned vcpu, unsigned index, void *page, checkpoint_handler handler, void *opaque);
 bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
 // vCPU 0's checkpoint page.

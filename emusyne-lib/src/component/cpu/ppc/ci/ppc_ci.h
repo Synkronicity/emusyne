@@ -238,6 +238,8 @@ struct engine_thread_state {
     bool free{}, armed{};
     // A kick moved the chain's native code to the exit context.
     bool exited{};
+    // The guest thread of the chain under way.
+    core *running{};
     // The code the run loop last entered, and its pc (XBOX360_CI_WATCH's report).
     const void *entered_code{};
     u64 entered_pc{};
@@ -332,6 +334,8 @@ struct engine {
     // jit_guards::kick_budget: on the kicked thread, its vCPU stopped. Returns the run state whose
     // guard pages the host arms (free running's layout), else 0.
     static u64 kick_budget(u64 live, bool native, u64 x22);
+    // Whether a thread running native code is asked to leave by its word alone (jit::word_kicks), no kick sent.
+    bool asks_by_word() const { return jit::word_kicks && jit && free_layouts(); }
     // Free running, code the machine wants left to the CI's charging cells (machine::charged).
     bool charged(u64 ea) const { return free_running && m.charged && m.charged(m.opaque, ea); }
     // A stall watch's question (jit_guards::describe): the native block at pc, the thread's state.

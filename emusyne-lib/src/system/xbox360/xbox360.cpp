@@ -1521,8 +1521,11 @@ void core::free_wake(u32 t) {
         if (tls_core == static_cast<int>(w)) {
             if (tls_cpu && tls_cpu != &threads[t]) ci.leave_soon();
         } else if (g_cpu_workers.kick && !kicks_off) {
-            g_cpu_workers.kick(g_cpu_workers.host, w);
             ++free_kicks;
+            // Whichever of the two runs leaves at its next guard store by its word, with no interrupt sent; a chain of the
+            // CI's at its chunk's end.
+            if (ci.asks_by_word()) PPC::jit::ask_leave(threads[t]), PPC::jit::ask_leave(threads[t ^ 1]);
+            else g_cpu_workers.kick(g_cpu_workers.host, w);
         }
         return;
     }
@@ -1531,8 +1534,9 @@ void core::free_wake(u32 t) {
         // unless the caller is that thread (it looks between its chunks). Without kicks it takes
         // the interrupt at its chunk's end.
         if (t < THREADS && g_cpu_workers.kick && !kicks_off && tls_cpu != &threads[t]) {
-            g_cpu_workers.kick(g_cpu_workers.host, t);
             ++free_kicks;
+            if (ci.asks_by_word()) PPC::jit::ask_leave(threads[t]);
+            else g_cpu_workers.kick(g_cpu_workers.host, t);
         }
         return;
     }
@@ -1689,6 +1693,8 @@ void core::free_stop() {
     std::fprintf(stderr, "[xbox360] free running stopped at %llu machine cycles (%llu kicks); the audio's milliseconds: %llu by idle threads, %llu by thread 0\n",
                  static_cast<unsigned long long>(machine_cycles), static_cast<unsigned long long>(free_kicks.load()),
                  static_cast<unsigned long long>(audio_by_pool.load()), static_cast<unsigned long long>(audio_by_thread0.load()));
+    if (const u64 n = ipi_writes.load()) std::fprintf(stderr, "[xbox360] IPIs written: %llu, %.0f host ticks each\n",
+                                                      static_cast<unsigned long long>(n), static_cast<double>(ipi_ticks.load()) / static_cast<double>(n));
     hw_watch_report();
     std::fprintf(stderr, "[xbox360] clock interrupts: %llu milliseconds passed, %llu of their interrupts made up after a late step, %llu still owed\n",
                  static_cast<unsigned long long>(smc.elapsed_ms), static_cast<unsigned long long>(smc.clock_made_up),
@@ -3892,6 +3898,7 @@ void core::core_loop(u32 w, u64 end) {
         for (const u32 t : {a, b}) {
             // This thread's bell taken before it looks at what rang it: one after that is for its next turn.
             free_bells[t].rung.exchange(0, std::memory_order_seq_cst);
+            if (PPC::jit::word_kicks) (void)PPC::jit::leave_asked(threads[t]); // (it looks now at what it was asked for)
             // The other thread runnable at its last turn, or rung since (an interrupt for it, or it was resumed): this one's
             // chunk ends at the slice. Rung while this host thread slept, it is only woken, not kicked (free_wake): this
             // thread, with work of its own by then, had run first and with no end to its chunk but its own timers, the

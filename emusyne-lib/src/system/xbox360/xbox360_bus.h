@@ -335,6 +335,8 @@ struct core final : jsm_system {
     bool iic_machine_locked{std::getenv("XBOX360_IIC_MACHINE_LOCK") != nullptr};
     bool arm_running{};
     std::atomic<u64> free_kicks{0};
+    // Free running, the threads' writes of the interrupt controller's IPI register and their host time.
+    std::atomic<u64> ipi_writes{0}, ipi_ticks{0};
     // For a frontend's metrics, read from its own thread: each thread's host time running its chunks
     // (host counter ticks; free running), the scan-out surface's changes (a guest's flips), and how
     // far machine time was behind the clock at the latest frame's end (machine cycles).

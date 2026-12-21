@@ -71,6 +71,8 @@ struct layout {
     u32 irq_hint{};
     // core::spin_yield: native or r31,r31,r31 leaves while it is set (0: never).
     u32 spin_yield{};
+    // core::leave_ask (word_kicks): the guard stores' address's extra.
+    u32 leave{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
     // Free running's count of cycles emulated (run_state::count): x15 counts native code's
     // instructions down from 0 at each entry and is added there at every way out and before a
@@ -327,7 +329,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
 int mir_tier_mode();
 // The MIR tier's prologue before its code (the budget's load, the guard's store): their sizes on this host.
 u32 mir_prologue_budget_bytes();
-u32 mir_prologue_guard_bytes();
+u32 mir_prologue_guard_bytes(bool free_layout);
 // A native block's code into the pool behind its 16-byte header, its P record filled (the MIR
 // tier's copy of MIR's code).
 bool place_code(native_block &b, const void *code, size_t bytes);
