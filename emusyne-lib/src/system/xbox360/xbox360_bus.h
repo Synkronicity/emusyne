@@ -1057,6 +1057,35 @@ struct core final : jsm_system {
     // (system/xbox/xbox_timing.cpp). The CPU gets what the host manages. No pacing.
     bool real_time{true};
     DYNAMIC::host_timer host_clock{};
+    // floor(x * num / den) and its ceiling, exactly as a 128-bit product divided, with no division: the whole part,
+    // then the remainder's share by a 64.64 reciprocal (floor or one below) and one step. The machine's cycles a host
+    // counter tick and the ticks a cycle, set with the host clock: the free-running board converts at every turn, and
+    // a 128-bit division (a library call) was a sixth of a busy core's time.
+    struct exact_ratio {
+        u64 whole{}, rem{}, den{1}, k{};
+        void set(u64 num, u64 d) {
+            den = d ? d : 1;
+            whole = num / den;
+            rem = num % den;
+            k = static_cast<u64>((static_cast<unsigned __int128>(rem) << 64) / den);
+        }
+        u64 fraction_floor(u64 x) const {
+            u64 q = static_cast<u64>((static_cast<unsigned __int128>(x) * k) >> 64);
+            if (static_cast<unsigned __int128>(q + 1) * den <= static_cast<unsigned __int128>(x) * rem) ++q;
+            return q;
+        }
+        u64 floor(u64 x) const { return x * whole + fraction_floor(x); }
+        u64 ceil(u64 x) const {
+            u64 q = fraction_floor(x);
+            if (static_cast<unsigned __int128>(q) * den < static_cast<unsigned __int128>(x) * rem) ++q;
+            return x * whole + q;
+        }
+    };
+    exact_ratio mc_per_tick, tick_per_mc;
+    void host_clock_rates() {
+        mc_per_tick.set(3'200'000'000ull, host_clock.counter_hz);
+        tick_per_mc.set(host_clock.counter_hz, 3'200'000'000ull);
+    }
     void default_host_clock();
     u64 rt_anchor_counter{}, rt_anchor_machine{};
     u64 rt_suspend_counter{}, rt_waits{}, rt_wait_ticks{};

@@ -48,6 +48,7 @@ struct Dl_info { const char *dli_sname = nullptr; void *dli_saddr = nullptr; };
 void xbox360_set_host_timer(jsm_system *machine, const DYNAMIC::host_timer &timer) {
     auto &c = *static_cast<XBOX360::core *>(machine);
     c.host_clock = timer;
+    c.host_clock_rates();
     if (c.real_time) c.real_time_start();
 }
 
@@ -1016,7 +1017,7 @@ u64 core::rt_tally(u32 t, u64 now) {
     const u64 cycles = perf_cycles[t].load(std::memory_order_acquire);
     const u64 since = std::atomic_ref<u64>(tally_idle_since[t]).load(std::memory_order_acquire);
     if (!since || now <= since) return cycles;
-    return cycles + static_cast<u64>(static_cast<unsigned __int128>(now - since) * 3'200'000'000ull / host_clock.counter_hz);
+    return cycles + mc_per_tick.floor(now - since);
 }
 
 // A page's translation the TLB does not hold (a memory dump's): the hypervisor's own miss handler
@@ -1335,7 +1336,7 @@ bool core::free_turn(PPC::core &c) {
     // The real-time stats read the time since it went idle as asleep too (rt_tally): cleared before
     // the credit is published, so they can miss it for an instant but never count it twice.
     if (PPC::jit::cycle_tally && tally_idle_since[t]) {
-        c.cycles += static_cast<u64>(static_cast<unsigned __int128>(run_from - tally_idle_since[t]) * 3'200'000'000ull / host_clock.counter_hz);
+        c.cycles += mc_per_tick.floor(run_from - tally_idle_since[t]);
         std::atomic_ref<u64>(tally_idle_since[t]).store(0, std::memory_order_release);
         perf_cycles[t].store(c.cycles, std::memory_order_release);
     }
@@ -1446,7 +1447,9 @@ u64 core::dec_counter(PPC::core &c) {
     const u64 now = host_clock.counter(), tb = c.read_tb();
     if (c.dec_deadline <= tb) return now;
     // A time base tick is 64 machine cycles at 3.2 GHz.
-    return now + static_cast<u64>(static_cast<unsigned __int128>(c.dec_deadline - tb) * 64 * host_clock.counter_hz / 3'200'000'000ull);
+    const u64 ticks = c.dec_deadline - tb;
+    if (ticks >> 57) return now + static_cast<u64>(static_cast<unsigned __int128>(ticks) * 64 * host_clock.counter_hz / 3'200'000'000ull);
+    return now + tick_per_mc.floor(ticks * 64);
 }
 
 // The calling thread's own vCPU timer, for its decrementer (free running at EL1): its handler
@@ -2591,6 +2594,7 @@ void core::default_host_clock() {
     host_clock.wait_until = &process_wait_until;
     host_clock.arm = &no_timer;
     host_clock.disarm = &no_disarm;
+    host_clock_rates();
 }
 
 void core::real_time_start() {
@@ -2627,14 +2631,12 @@ void core::set_wait_ticks() {
 
 u64 core::rt_machine_at(u64 counter) const {
     if (counter <= rt_anchor_counter) return rt_anchor_machine;
-    return rt_anchor_machine +
-           static_cast<u64>(static_cast<unsigned __int128>(counter - rt_anchor_counter) * 3'200'000'000ull / host_clock.counter_hz);
+    return rt_anchor_machine + mc_per_tick.floor(counter - rt_anchor_counter);
 }
 
 u64 core::rt_counter_at(u64 m) const {
     if (m <= rt_anchor_machine) return rt_anchor_counter;
-    return rt_anchor_counter + static_cast<u64>((static_cast<unsigned __int128>(m - rt_anchor_machine) * host_clock.counter_hz +
-                                                 3'200'000'000ull - 1) / 3'200'000'000ull);
+    return rt_anchor_counter + tick_per_mc.ceil(m - rt_anchor_machine);
 }
 
 // A reboot the SMC was asked for (82h 04): the machine powered on again, as at the start, with the
@@ -3980,7 +3982,7 @@ void core::note_event() {
 
 u64 core::slept(u32 t, u64 ticks) {
     slept_in_run[t] += ticks;
-    return PPC::jit::cycle_tally ? static_cast<u64>(static_cast<unsigned __int128>(ticks) * 3'200'000'000ull / host_clock.counter_hz) : 0;
+    return PPC::jit::cycle_tally ? mc_per_tick.floor(ticks) : 0;
 }
 
 u64 core::park(u32 t) {

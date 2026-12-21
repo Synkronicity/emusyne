@@ -1175,7 +1175,8 @@ void xenos_renderer::submit_start() {
             if (r != VK_SUCCESS) vkQueueSubmit(queue, 0, nullptr, fence);
             held.lock();
             s.busy = false;
-            if (r != VK_SUCCESS && s.error.empty()) s.error = "xenos renderer: a batch's submission failed";
+            if (r != VK_SUCCESS && s.error.empty())
+                s.error = "xenos renderer: a batch's submission failed (VkResult " + std::to_string(static_cast<int>(r)) + ")";
             if (s.queue.empty()) s.idle.notify_all();
         }
     });
