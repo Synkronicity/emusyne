@@ -1457,8 +1457,12 @@ void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_captur
         push.clip_max = std::clamp(high / scale, 0.f, 1.f);
         push.flags = 2;
     } else {
-        push.clip_min = (low - 1.f) / scale;
-        push.clip_max = (high + 1.f) / scale;
+        // Culled a unit past either end. A w-buffer's w is the reciprocal of an interpolated 1/w, which the card takes
+        // within about a part in 2^20 (probe v40), 16 units at the end of 24 bits: 2002 FIFA World Cup scales its menus'
+        // w to 16777215, the last unit, and a host's rounding carries it a few units past.
+        const auto slack = [&](f32 end) { return state.w_buffer ? std::max(1.f, end * 0x1p-20f) : 1.f; };
+        push.clip_min = (low - slack(low)) / scale;
+        push.clip_max = (high + slack(high)) / scale;
         push.flags = state.w_buffer || state.depth_clamp == 2 || low > 0.f || high < scale ? 1u : 0u;
     }
     if (state.w_buffer) push.flags |= 4u;
