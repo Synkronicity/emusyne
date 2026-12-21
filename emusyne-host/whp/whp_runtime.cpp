@@ -365,12 +365,23 @@ struct vp_apic_state {
     // 90 thousand times a second a core); that interrupt, early, arms for the wanted one and goes no further.
     volatile uint64_t armed{}, nap_until{}, wanted{};
     std::atomic<bool> woken{}, halted{};
+    uint32_t icr_high{~0u}; // the destination its ICR's high half holds (send_wake_vector)
 };
 std::array<vp_apic_state, max_vps> vp_apics{};
 // Per VP: guard faults taken (armed), stale ones retried, arms, disarms (WHP_GUARD_STATS=1 prints them every 5 s).
 struct vp_guard_counts { std::atomic<uint64_t> faults{}, stale{}, arms{}, disarms{}, host_arms{}; };
 std::array<vp_guard_counts, max_vps> vp_guard_stats{};
 void program_service_timer(uint64_t compare);
+vp_apic_state &my_apic();
+// The wake vector from this VP to another through its local APIC. Each write of an APIC register is an intercept, so
+// the high half (the destination's APIC ID: its VP index) only where it changes.
+void send_wake_vector(unsigned vp) {
+    uint64_t flags;
+    asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+    if (vp_apic_state &a = my_apic(); a.icr_high != vp << 24) apic.regs[0x310 / 4] = a.icr_high = vp << 24;
+    apic.regs[0x300 / 4] = apic_wake_vector | 0x4000; // ICR low: fixed, physical, assert
+    if (flags & 0x200) asm volatile("sti" ::: "memory");
+}
 vp_apic_state &my_apic() {
     if (tl_vp != ~0u) return vp_apics[tl_vp];
     static thread_local vp_apic_state host_thread_apic; // a host thread's: never armed (resident() is false there)
@@ -617,17 +628,18 @@ void vp_wake(unsigned vp) {
 }
 bool vp_kick(unsigned vp) {
     if (vp >= max_vps || !vp_slots[vp].created && vp) return false;
-    vp_slots[vp].kick_pending.store(true, std::memory_order_release);
+    // One not taken yet stands for this one too: its signal is on the way, or its target outside the VM takes it at its
+    // next entry, and whichever takes it looks at everything rung before (an IPI to both threads of a core: one kick).
+    if (vp_slots[vp].kick_pending.exchange(true, std::memory_order_acq_rel) && resident()) {
+        ++apic.stats.kicks_joined;
+        return true;
+    }
     // Inside the VM: the wake vector through this VP's local APIC to the target's (an intercept, no exit); its interrupt
     // takes the kick (resident_wake_interrupt). A target outside the VM takes it at its next entry (the run loop looks
     // at kick_pending first; the interrupt then finds it taken).
     static const bool host_kicks = test_env("WHP_HOST_KICKS") != nullptr;
     if (resident() && !host_kicks && apic.kick_handler && apic.regs && my_apic().configured && vp_apics[vp].configured) {
-        uint64_t flags;
-        asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
-        apic.regs[0x310 / 4] = vp << 24;                  // ICR high: the destination's APIC ID (its VP index)
-        apic.regs[0x300 / 4] = apic_wake_vector | 0x4000; // ICR low: fixed, physical, assert
-        if (flags & 0x200) asm volatile("sti" ::: "memory");
+        send_wake_vector(vp);
         return true;
     }
     if (resident()) ++apic.stats.kicks_by_host;
@@ -1133,11 +1145,7 @@ void resident_wake_vp(unsigned vp) {
         return;
     }
     if (resident()) {
-        uint64_t flags;
-        asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
-        apic.regs[0x310 / 4] = vp << 24;                // ICR high: the destination's APIC ID (its VP index)
-        apic.regs[0x300 / 4] = apic_wake_vector | 0x4000; // ICR low: fixed, physical, assert
-        if (flags & 0x200) asm volatile("sti" ::: "memory");
+        send_wake_vector(vp);
         ++apic.stats.wakes_requested;
         return;
     }
@@ -2834,8 +2842,9 @@ bool shutdown() {
                      (unsigned long long)apic.stats.lazy_arms, (unsigned long long)apic.stats.interrupts,
                      (unsigned long long)apic.stats.early_fires, (unsigned long long)apic.stats.unwanted_fires,
                      (unsigned long long)apic.stats.waits, (unsigned long long)apic.stats.halts);
-        std::fprintf(stderr, "[whp] kicks: %llu taken inside the VM, %llu through the host\n", (unsigned long long)apic.stats.kicks_in_vm,
-                     (unsigned long long)apic.stats.kicks_by_host);
+        std::fprintf(stderr, "[whp] kicks: %llu taken inside the VM, %llu through the host, %llu joined one not taken yet\n",
+                     (unsigned long long)apic.stats.kicks_in_vm, (unsigned long long)apic.stats.kicks_by_host,
+                     (unsigned long long)apic.stats.kicks_joined);
         std::fprintf(stderr, "[whp] host services by id:");
         for (size_t i = 0; i != state.calls_by_service.size(); ++i)
             if (const uint64_t n = state.calls_by_service[i].load()) std::fprintf(stderr, " %zu:%llu", i, (unsigned long long)n);
