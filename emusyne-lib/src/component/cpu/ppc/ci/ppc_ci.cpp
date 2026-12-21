@@ -2206,7 +2206,10 @@ u64 engine::run(core &c, u64 budget) {
     tls.forfeit = 0;
     tls.free = jit && free_layouts();
     disarm();
-    if (jit && !g_jit_guards.kick_budget && !std::getenv("XBOX360_JIT_KICK_PAGES")) g_jit_guards.kick_budget = &engine::kick_budget;
+    // The cached interpreter's kicks too (no JIT: x86-64 hosts, XBOX360_NO_JIT): its cells charge the run state's budget,
+    // which a kick takes, so the chain leaves at its next block. Without it a kick armed event pages it has none of, and
+    // a running thread saw its interrupt only when its chain ended by itself.
+    if (!g_jit_guards.kick_budget && (!jit || !std::getenv("XBOX360_JIT_KICK_PAGES"))) g_jit_guards.kick_budget = &engine::kick_budget;
     g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
         jit_layout = make_layout(c, rs, guards_attached, census, profile);
