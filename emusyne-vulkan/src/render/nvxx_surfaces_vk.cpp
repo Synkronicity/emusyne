@@ -1814,12 +1814,12 @@ void NVxx_renderer::look_ahead_tiny(const std::vector<NVxx::graphics::render_com
         gpu_surface *reader{};
     };
     std::unordered_map<gpu_surface *, usage> used;
-    std::unordered_map<u32, gpu_surface *> newest; // by offset, as the batch draws
+    std::unordered_map<u32, gpu_surface *> newest; // by offset: the target drawn last there, as the batch draws
     const auto source_at = [&](const NVxx::graphics::tex_stage_t &stage) -> gpu_surface * {
         const u32 color = NVxx::layout_of(stage).color;
         gpu_surface *found = nullptr;
         if (const auto at = newest.find(stage.offset); at != newest.end()) found = at->second;
-        else found = latest_drawn(stage.offset);
+        else found = newest[stage.offset] = latest_drawn(stage.offset); // the batch's draws there replace it
         return found && found->color && NVxx::texture_reads_target(color, found->format) ? found : nullptr;
     };
     for (size_t i = 0; i < commands.size(); ++i) {
