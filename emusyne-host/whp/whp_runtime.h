@@ -27,9 +27,28 @@ struct host_service_handler {
 bool available();
 bool initialize();
 bool add_memory(void *address, size_t bytes, bool writable, bool executable = false);
+bool add_memory_uncovered(void *address, size_t bytes, bool writable);
 bool add_module(const void *symbol);
 bool add_object(void *address, size_t bytes, bool writable = true);
 bool attach_current_thread();
+// A thread that will enter while another VP runs: its VP made and the thread attached now, while none runs.
+bool prepare_vcpu_thread();
+// The VPs' counter as a host thread reads it, and its rate (calibrated once on the host; false where it cannot be).
+bool counter_ready();
+uint64_t counter_hz();
+uint64_t host_counter();
+// From inside the VM, once: the offset host threads read the counter through, measured against the VPs' RDTSC.
+void calibrate_counter_in_vm();
+// Per-VP sleeps, wakes and kicks (el1's): a sleep waits on the host until a wake or the VP's deadline (the
+// counter's, 0 none); a wake that comes first ends the next sleep at once; a kick stops the VP and runs the handler on
+// its own thread before it enters again.
+void vp_sleep();
+void vp_wake(unsigned vp);
+bool vp_kick(unsigned vp);
+void vp_set_deadline(uint64_t counter);
+void set_vp_kick_handler(void (*fn)(void *opaque, uint64_t pc), void *opaque);
+// The calling thread's VP (0 before it is bound), and whether it is bound.
+unsigned current_vp();
 bool set_fault_handler(void *opaque, fault_handler handler);
 bool set_host_service(unsigned id, host_service_handler handler);
 int call_host_service(unsigned id, void *request);
@@ -133,5 +152,14 @@ struct resident_timer_stats { uint64_t interrupts{}, arms{}, waits{}, halts{}, r
 bool resident_nap(uint64_t ticks);
 bool set_resident_wake_handler(timer_handler handler, void *opaque);
 void request_resident_wake();
+// Every VP's own APIC timer (the handler is everyone's): this VP's APIC enabled from inside; a wait until woken or
+// an interrupt; its wake cleared; another VP's wake (sticky, an IPI where it halts).
+// The allocator's memory registered from a host thread while VPs run (new spans only).
+bool register_allocations_while_running();
+void prepare_resident_vp();
+bool resident_timer_ready();
+void resident_idle_until_woken();
+void resident_woke();
+void resident_wake_vp(unsigned vp);
 resident_timer_stats get_resident_timer_stats();
 }

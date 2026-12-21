@@ -43,6 +43,9 @@ unsigned stage1_va_bits();
 bool set_tso_memory_model(bool enabled);
 // Before the VM exists: how many threads will enter it, each on its own vCPU. One by default.
 bool set_vcpu_count(unsigned count);
+// A thread that will enter while another vCPU runs, set up for it beforehand where the host needs that (WHP: its VP
+// made and the thread attached while no VP runs). True where nothing is needed.
+bool prepare_vcpu_thread();
 
 // The host CPU's (fault_contexts.h): AArch64 under HVF, x86-64 under WHP.
 using fault_context = host_memory::host_fault_context;
@@ -166,6 +169,9 @@ void set_kick_handler(kick_handler handler, void *opaque);
 bool kick(unsigned vcpu);
 // EL1_LATE_LOG: from the guest, right after a WFI: logs an entry that took long to reach guest code.
 void woke();
+// The calling vCPU waits until woken or its service timer's deadline, where the host has no sleep instruction for it
+// (WHP: a host wait; HVF's WFI is the board's own).
+void wait_for_wake();
 // The calling thread's vCPU: 0 for the VM's first thread, then in the order threads first
 // entered; ~0u for a thread with none. WHP and KVM: 0.
 unsigned current_vcpu();

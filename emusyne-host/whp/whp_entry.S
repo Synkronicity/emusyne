@@ -151,6 +151,19 @@ whp_wake_interrupt:
 whp_spurious_interrupt:
     iretq
 
+.global whp_tlb_flush
+whp_tlb_flush:
+    /* Entered only because the host redirected a stopped VP whose TLB predates another VP's (or the
+       host's) edit of a present entry: the host pushed where it was. Its TLB flushed here, inside
+       (a CR3 write through the register interface is not one that need flush), every register and
+       flag preserved, two qwords below RSP borrowed (Win64 has no red zone). A redirect stopping it
+       here again pushes this place and comes back through it. */
+    push rax
+    mov rax, cr3
+    mov cr3, rax
+    pop rax
+    ret
+
 .global whp_checkpoint_flush
 whp_checkpoint_flush:
     /* Entered only because the host's dynamic timer handler redirected a VP stopped in

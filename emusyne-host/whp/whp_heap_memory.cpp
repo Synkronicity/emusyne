@@ -120,7 +120,7 @@ bool register_allocations() {
             mi_is_in_heap_region(reinterpret_cast<void *>(current + 1))) {
             auto *segment = reinterpret_cast<mi_segment_t *>(current & ~uintptr_t{MI_SEGMENT_SIZE - 1});
             if (segment->memid.memkind != MI_MEM_ARENA) segment->dont_free = true;
-            if (!add_memory(reinterpret_cast<void *>(current), info.RegionSize, true)) return false;
+            if (!add_memory_uncovered(reinterpret_cast<void *>(current), info.RegionSize, true)) return false;
             ++spans;
         }
         current = next;

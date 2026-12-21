@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,7 +19,18 @@ public:
     uint64_t large_leaf_splits() const { return large_splits_; }
     bool host_invalidation_pending() const { return host_invalidation_pending_; }
     void acknowledge_host_invalidation() { host_invalidation_pending_ = false; }
+    // Bumped by every change to a present entry, whoever made it: a VP whose TLB was filled at an older
+    // generation reloads CR3 before it runs again (the VP that made a resident edit invalidated its own).
+    uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
+    // Other VPs' TLBs after an edit that took a right away or moved a page (x86 has no broadcast invalidation): called
+    // with the edit's generation, under the tables' lock, before the edit returns. A right added needs nothing: a stale
+    // entry's fault is spurious, and the fault invalidates it.
+    void (*remote_invalidate)(uint64_t generation){};
 private:
+    // Edits from several VPs, and from the host while a VP runs: one at a time (a spin: no OS call in the VM).
+    std::atomic<bool> lock_{false};
+    std::atomic<uint64_t> generation_{0};
+    friend struct stage1_lock;
     uint64_t *pool_{};
     uint64_t physical_{};
     size_t capacity_{}, used_{};

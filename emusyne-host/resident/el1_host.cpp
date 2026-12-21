@@ -19,6 +19,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 namespace el1 {
 bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
 void stop_profile() {}
@@ -26,7 +27,20 @@ profile_status get_profile_status() { return {}; }
 void poll_profile() {}
 uint64_t timer_registers::get(unsigned) const { return 0; }
 void timer_registers::set(unsigned, uint64_t) const {}
-void set_timer_handler(timer_handler, void *) {}
+namespace {
+timer_handler whp_timer{};
+void *whp_timer_opaque{};
+}
+// Each VP's own local APIC timer: its expiry an interrupt inside, where the handler runs (HVF's: a timer exit).
+void set_timer_handler(timer_handler handler, void *opaque) {
+    whp_timer = handler;
+    whp_timer_opaque = opaque;
+    whp::set_resident_timer_handler(
+        handler ? +[](void *, uint64_t pc, uint64_t counter, const whp::timer_registers &) {
+            return whp_timer(whp_timer_opaque, pc, counter, timer_registers{});
+        } : nullptr,
+        nullptr);
+}
 bool timer_registers::protect_checkpoint() const { return false; }
 bool timer_registers::protect_guard(unsigned) const { return false; }
 bool timer_registers::enter_in_place() const { return false; }
@@ -48,18 +62,40 @@ bool protect_checkpoint() { return false; }
 bool set_guard_page(unsigned, unsigned, void *, checkpoint_handler, void *) { return false; }
 bool protect_guard(unsigned) { return false; }
 void unprotect_guard(unsigned) {}
-void set_kick_handler(kick_handler, void *) {}
-bool kick(unsigned) { return false; }
-unsigned current_vcpu() { return 0; }
+namespace {
+kick_handler whp_kick{};
+void *whp_kick_opaque{};
+}
+void set_kick_handler(kick_handler handler, void *opaque) {
+    whp_kick = handler;
+    whp_kick_opaque = opaque;
+    whp::set_vp_kick_handler(handler ? +[](void *, uint64_t pc) { whp_kick(whp_kick_opaque, pc, timer_registers{}); } : nullptr,
+                             nullptr);
+}
+bool kick(unsigned vcpu) { return whp::vp_kick(vcpu); }
+unsigned current_vcpu() { return whp::current_vp(); }
 void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
-void wake(unsigned) {}
-void woke() {}
+void wake(unsigned vcpu) {
+    if (whp::resident_timer_ready()) whp::resident_wake_vp(vcpu);
+    else whp::vp_wake(vcpu);
+}
+void woke() { whp::resident_woke(); }
 void set_lax_sleep(bool) {}
-uint64_t guest_counter() { return 0; }
-uint64_t guest_counter_frequency() { return 0; }
-uint64_t host_thread_counter() { return 0; }
-void schedule_service_timer(uint64_t) {}
-void unschedule_service_timer() {}
+void wait_for_wake() {
+    if (whp::resident_timer_ready() && whp::resident()) whp::resident_idle_until_woken();
+    else whp::vp_sleep();
+}
+uint64_t guest_counter() { return whp::resident() ? __rdtsc() : whp::host_counter(); }
+uint64_t guest_counter_frequency() { return whp::counter_ready() ? whp::counter_hz() : 0; }
+uint64_t host_thread_counter() { return whp::host_counter(); }
+void schedule_service_timer(uint64_t compare) {
+    if (whp::resident_timer_ready()) whp::resident_schedule_service_timer(compare);
+    whp::vp_set_deadline(compare);
+}
+void unschedule_service_timer() {
+    if (whp::resident_timer_ready()) whp::resident_unschedule_service_timer();
+    whp::vp_set_deadline(0);
+}
 
 bool set_host_service(host_service id, host_service_handler h) {
     return whp::set_host_service(static_cast<unsigned>(id), {h.opaque, h.request_bytes, h.invoke});
@@ -72,12 +108,13 @@ const host_memory::capabilities &host_capabilities() {
         .resident = true, .isa = host_memory::instruction_set::x86_64,
         .remap = host_memory::remap_cost::page_table_edit,
         .ordering = host_memory::memory_ordering::tso_inherent,
-        .host_page_bytes = 4096, .granule_bytes = 4096, .address_bits = 47, .vcpus = 1,
+        .host_page_bytes = 4096, .granule_bytes = 4096, .address_bits = 47, .vcpus = 16,
         .wake = true, .exception_reflection = true, .fault_direction = true};
     return capabilities;
 }
 bool set_tso_memory_model(bool enabled) { return enabled; }
-bool set_vcpu_count(unsigned count) { return count == 1; }
+bool set_vcpu_count(unsigned count) { return count >= 1 && count <= 16; }
+bool prepare_vcpu_thread() { return whp::prepare_vcpu_thread(); }
 // el1's fault context is the runtime's own (x86-64's), so a handler's context resumes as it is.
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *context) { whp::resume_fault_context(context); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
@@ -115,10 +152,29 @@ bool restartable() { return !whp::initialized(); }
 int enter(int (*fn)(void *), void *arg) {
     static uint64_t prepared{};
     if (prepared != whp::generation()) {
-        if (!whp::heap_memory::register_allocations() || !whp::add_runtime_modules()) return -1;
+        if (!whp::heap_memory::register_allocations() || !whp::add_runtime_modules()) {
+            std::fprintf(stderr, "[el1] the heap or the runtime's modules could not be registered with the VM\n");
+            return -1;
+        }
         prepared = whp::generation();
     }
-    return whp::enter(fn, arg);
+    // The counter's offset for host threads measured from inside, before the payload reads the counter.
+    // In the thread's TLS block, which the VM holds: a thread set up for the VM before it enters (prepare_vcpu_thread)
+    // had its stack registered only as deep as it was then.
+    struct payload {
+        int (*fn)(void *);
+        void *arg;
+    };
+    static thread_local payload p;
+    p = {fn, arg};
+    return whp::enter(+[](void *opaque) {
+        const auto &q = *static_cast<payload *>(opaque);
+        static const bool trace = std::getenv("WHP_TRACE_VPS") != nullptr;
+        if (trace) std::fprintf(stderr, "[el1] payload starts on VP %u\n", whp::current_vp());
+        whp::calibrate_counter_in_vm();
+        whp::prepare_resident_vp();
+        return q.fn(q.arg);
+    }, &p);
 }
 
 void note_progress() { whp::note_progress(); }
@@ -199,6 +255,7 @@ void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
 void woke() {}
 void set_lax_sleep(bool) {}
+void wait_for_wake() {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -223,6 +280,7 @@ const host_memory::capabilities &host_capabilities() {
 }
 bool set_tso_memory_model(bool enabled) { return enabled; } // x86 is TSO
 bool set_vcpu_count(unsigned count) { return count == 1; }
+bool prepare_vcpu_thread() { return true; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
@@ -322,6 +380,7 @@ void vcpu_sampling(bool) {} // no per-vCPU sampler on this host
 void wake(unsigned) {}
 void woke() {}
 void set_lax_sleep(bool) {}
+void wait_for_wake() {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -335,6 +394,7 @@ const host_memory::capabilities &host_capabilities() { return host_memory::proce
 const host_memory::host &host_table() { return host_memory::process_host(); }
 bool set_tso_memory_model(bool) { return false; }
 bool set_vcpu_count(unsigned count) { return count == 1; }
+bool prepare_vcpu_thread() { return true; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }

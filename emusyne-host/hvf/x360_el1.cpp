@@ -69,7 +69,7 @@ namespace el1 {
 // modules at its first entry (el1::enter), so there is no start-up capture here.
 namespace heap_memory {
 inline bool initialize() { return whp::heap_memory::initialize(); }
-inline bool register_current_allocations() { return whp::heap_memory::register_allocations(); }
+inline bool register_current_allocations() { return whp::register_allocations_while_running(); }
 }
 namespace code_memory {
 // The partition first: the pool is mapped into it (el1_host.cpp's prepare_runtime, in this order).
@@ -104,8 +104,8 @@ void name_this_thread(const char *name) {
     SetThreadDescription(GetCurrentThread(), wide);
 }
 void guest_thread_class(bool) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
-// No sleep instruction the WHP runtime takes as a wait yet: the caller's loop polls.
-inline void idle_until_woken() { __builtin_ia32_pause(); }
+// A host wait until a wake or the vCPU's deadline (the WHP runtime has no sleep instruction it takes as one).
+inline void idle_until_woken() { wait_for_wake(); }
 #endif
 // A fault being handled, one per vCPU: the fault arrives on the faulting vCPU's own thread, and
 // several may be handled at once (the 360's threads on vCPUs of their own).
@@ -312,7 +312,7 @@ bool ensure_common() {
     if (PPC::host_mmu::active() &&
         PPC::host_mmu::handle_resident_fault(fault.address, saved.gpr.data(), saved.pc, &saved.pc, direction, simd)) {
         if (trace)
-            std::fprintf(stderr, "[el1-x360] fault %llx (syndrome %llx) at pc %llx: resumed at %llx\n",
+            std::fprintf(stderr, "[el1-x360] fault vCPU %u %llx (syndrome %llx) at pc %llx: resumed at %llx\n", current_vcpu(),
                          static_cast<unsigned long long>(fault.address), static_cast<unsigned long long>(fault.syndrome),
                          static_cast<unsigned long long>(faulted_pc), static_cast<unsigned long long>(saved.pc));
         el1_resume_fault_context(&saved);
@@ -386,6 +386,8 @@ struct worker_hosts {
     std::array<std::atomic<unsigned>, WORKERS + 1> vcpu_of{};
     // Workers whose worker function has returned (each then leaves the VM).
     std::atomic<unsigned> left{};
+    // WHP: workers set up for the VM (VP, thread, heap) before any VP runs; a failed one counts too.
+    std::atomic<unsigned> prepared{}, prepare_failed{};
 } workers;
 
 bool start_workers(void *, unsigned count, int (*worker)(void *, unsigned), void *arg) {
@@ -394,6 +396,7 @@ bool start_workers(void *, unsigned count, int (*worker)(void *, unsigned), void
     if (count > WORKERS || count == 0 || workers.go.load()) return false;
     workers.worker = worker;
     workers.arg = arg;
+    std::fprintf(stderr, "[el1-x360] the machine starts %u CPU workers\n", count);
     workers.go.store(true, std::memory_order_release);
     // Each has entered and named its vCPU before any is woken. A bounded spin: reading a clock
     // here would leave the VM.
@@ -493,9 +496,26 @@ void prepare_workers() {
     workers.abandon.store(false);
     workers.started.store(false);
     workers.left.store(0);
+    workers.prepared.store(0);
+    workers.prepare_failed.store(0);
     for (auto &v : workers.vcpu_of) v.store(0);
     for (unsigned k = 1; k <= WORKERS; ++k)
         workers.threads[k - 1] = std::thread([k] {
+#if !defined(__APPLE__)
+            // WHP registers memory with the VM only while no VP runs, and the machine starts the workers from
+            // inside one: each worker's VP, thread and heap set up now, before the first VP enters.
+            {
+                std::free(std::malloc(16));
+                try {
+                    throw 0;
+                } catch (int) {
+                }
+                const bool ready = prepare_vcpu_thread() && heap_memory::register_current_allocations();
+                if (!ready) workers.prepare_failed.fetch_add(1, std::memory_order_release);
+                workers.prepared.fetch_add(1, std::memory_order_release);
+                if (!ready) return;
+            }
+#endif
             // Outside the VM until the machine starts the workers from inside it.
             while (!workers.go.load(std::memory_order_acquire)) {
                 if (workers.abandon.load(std::memory_order_acquire)) return;
@@ -522,19 +542,40 @@ void prepare_workers() {
                 throw 0;
             } catch (int) {
             }
+#if defined(__APPLE__)
             if (!heap_memory::register_current_allocations()) {
                 std::fprintf(stderr, "[el1-x360] worker %u: its heap could not be registered with the VM\n", k);
                 return;
             }
+#endif
             if (k == CLOCK_WORKER) clock_priority();
-            enter([](void *) -> int {
+            const int entered = enter([](void *) -> int {
                 workers.vcpu_of[index].store(current_vcpu(), std::memory_order_release);
                 workers.started.store(true, std::memory_order_release);
+                if (std::getenv("WHP_TRACE_VPS")) std::fprintf(stderr, "[el1-x360] worker %u runs on vCPU %u\n", index, current_vcpu());
                 const int rc = workers.worker(workers.arg, index);
                 workers.left.fetch_add(1, std::memory_order_release);
                 return rc;
             }, nullptr);
+            if (entered < 0) std::fprintf(stderr, "[el1-x360] worker %u could not enter the VM\n", k);
         });
+#if !defined(__APPLE__)
+    // Every worker set up before the machine's VP first runs (see above).
+    for (unsigned n = 0; workers.prepared.load(std::memory_order_acquire) < WORKERS; ++n) {
+        if (n == 10000) {
+            std::fprintf(stderr, "[el1-x360] the CPU workers were not set up for the VM in time\n");
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (const unsigned failed = workers.prepare_failed.load()) {
+        std::fprintf(stderr, "[el1-x360] %u CPU workers could not be set up for the VM: the threads run on one vCPU\n", failed);
+        workers.abandon.store(true, std::memory_order_release);
+        for (auto &t : workers.threads)
+            if (t.joinable()) t.join();
+        return;
+    }
+#endif
     g_cpu_workers.host = &workers;
     g_cpu_workers.available = WORKERS;
     g_cpu_workers.start = &start_workers;
@@ -543,7 +584,14 @@ void prepare_workers() {
     g_cpu_workers.kick = &kick_worker;
     g_cpu_workers.name = &name_worker;
     g_cpu_workers.lax_sleep = [](void *, bool lax) { set_lax_sleep(lax); };
+#if defined(__APPLE__)
     g_cpu_workers.host_thread_setup = &host_thread_setup;
+#else
+    // WHP: the command processor stays on its vCPU (XBOX360_GPU_HOST's other way). On a host thread of its own the
+    // boot's EDRAM training read its resolves stale (E74): the CPU's traps on kept resolves released nothing into RAM.
+    // EL1_X360_GPU_HOST=1 (a test switch): on a host thread, to work on that.
+    if (std::getenv("EL1_X360_GPU_HOST")) g_cpu_workers.host_thread_setup = &host_thread_setup;
+#endif
     g_guest_abandoned = &abandoned_reason;
     // The host CPU's watchpoints, for the machine's debugging switches (helpers/host_debug.h).
     g_host_debug.watchpoints = &watchpoint_count;
@@ -971,7 +1019,9 @@ bool install_x360_memory(jsm_system &machine) {
     if (!set_resident_memory_backend(&memory)) return false;
     // Real-time timing's clock and wait (as the Xbox board's el1_host_timer): the VM's counter, and a
     // wait that arms the service timer and sleeps in WFI until the counter passes.
-    if (const uint64_t hz = guest_counter_frequency()) {
+    // EL1_X360_PROCESS_CLOCK=1 (a test switch): the machine's process clock (the host's steady clock) in place of the VM's.
+    static const bool process_clock = std::getenv("EL1_X360_PROCESS_CLOCK") != nullptr;
+    if (const uint64_t hz = process_clock ? 0 : guest_counter_frequency()) {
         DYNAMIC::host_timer timer;
         timer.counter = &guest_counter;
 #if defined(__aarch64__)

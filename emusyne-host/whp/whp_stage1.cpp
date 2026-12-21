@@ -3,6 +3,14 @@
 #include <initializer_list>
 
 namespace whp {
+struct stage1_lock {
+    stage1_tables &t;
+    explicit stage1_lock(stage1_tables &tables) : t(tables) {
+        while (t.lock_.exchange(true, std::memory_order_acquire))
+            while (t.lock_.load(std::memory_order_relaxed)) __builtin_ia32_pause();
+    }
+    ~stage1_lock() { t.lock_.store(false, std::memory_order_release); }
+};
 namespace {
 constexpr uint64_t address_mask = 0x000ffffffffff000ull;
 constexpr uint64_t nx = 1ull << 63;
@@ -10,16 +18,26 @@ constexpr uint64_t accessed_dirty = (1ull << 5) | (1ull << 6);
 constexpr uint64_t large_page = 1ull << 7, large_bytes = 1ull << 21;
 
 class tlb_updates {
-    bool resident_, full_, changed_{};
+    bool resident_, full_, changed_{}, remote_{};
     bool &host_pending_;
+    std::atomic<uint64_t> &generation_;
+    void (*remote_invalidate_)(uint64_t);
 public:
-    tlb_updates(size_t bytes, bool resident, bool &host_pending)
-        : resident_(resident), full_(bytes > 16 * 4096), host_pending_(host_pending) {}
+    tlb_updates(size_t bytes, bool resident, bool &host_pending, std::atomic<uint64_t> &generation,
+                void (*remote_invalidate)(uint64_t))
+        : resident_(resident), full_(bytes > 16 * 4096), host_pending_(host_pending), generation_(generation),
+          remote_invalidate_(remote_invalidate) {}
     void replace(uint64_t &entry, uint64_t value, uint64_t va) {
-        const bool was_present = (entry & 1) != 0;
+        const uint64_t old = entry;
+        const bool was_present = (old & 1) != 0;
         entry = value;
         // Non-present translations are not cached on x86.
         if (!was_present) return;
+        // A right taken away or the page moved: other VPs' cached translations must go before the edit returns.
+        if (!(value & 1) || ((old & 2) && !(value & 2)) || (!(old & nx) && (value & nx)) ||
+            ((old ^ value) & (address_mask | large_page)))
+            remote_ = true;
+        generation_.fetch_add(1, std::memory_order_acq_rel);
         if (!resident_) { host_pending_ = true; return; }
         if (full_) changed_ = true;
         else asm volatile("invlpg (%0)" : : "r"(va) : "memory");
@@ -30,6 +48,7 @@ public:
             uint64_t root;
             asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
         }
+        if (remote_ && remote_invalidate_) remote_invalidate_(generation_.load(std::memory_order_acquire));
     }
 };
 }
@@ -107,7 +126,8 @@ uint64_t *stage1_tables::leaf_table(uint64_t &entry, bool create, bool &allocati
 bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, bool executable,
                        bool resident, bool large_backing) {
     if (!valid_range(va, bytes) || (pa & 4095) || pa >= (1ull << 48) || bytes > (1ull << 48) - pa) return false;
-    tlb_updates updates(bytes, resident, host_invalidation_pending_);
+    const stage1_lock held(*this);
+    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, true, range_end);
@@ -145,7 +165,8 @@ bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, b
 
 bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident) {
     if (!valid_range(va, bytes) || (writable && !readable)) return false;
-    tlb_updates updates(bytes, resident, host_invalidation_pending_);
+    const stage1_lock held(*this);
+    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, false, range_end);
@@ -177,7 +198,8 @@ bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writa
 
 bool stage1_tables::unmap(uint64_t va, size_t bytes, bool resident) {
     if (!valid_range(va, bytes)) return false;
-    tlb_updates updates(bytes, resident, host_invalidation_pending_);
+    const stage1_lock held(*this);
+    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, false, range_end);

@@ -423,6 +423,9 @@ static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
     if (s.woken.exchange(false)) kevent64(s.queue, nullptr, 0, &event, 1, KEVENT_FLAG_IMMEDIATE, nullptr);
 }
 
+// HVF needs nothing before a thread first enters (its vCPU is made as it enters).
+bool prepare_vcpu_thread() { return true; }
+
 bool set_vcpu_count(unsigned count) {
     if (vm_ever_created || !count || count > max_vcpus) return false;
     vcpu_count = count;
