@@ -1651,7 +1651,7 @@ static int xbox_tiny_targets_choice(AppSettings &settings, const std::string &ga
 }
 std::string xbox_tiny_targets_name(AppSettings &settings, int value)
 {
-    static constexpr const char *names[xbox_tiny_targets_choices]{"Attempt to detect", "Current rule (scale all)"};
+    static constexpr const char *names[xbox_tiny_targets_choices]{"Attempt to detect (testing)", "Current rule (scale all)"};
     if (value < 0) return std::string("Global: ") + names[xbox_tiny_targets_choice(settings, {})];
     return names[std::clamp(value, 0, xbox_tiny_targets_choices - 1)];
 }
@@ -7767,9 +7767,9 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("Scaling tiny blur targets for this game.\n"
                                           "Global: the choice every game takes (Settings, Graphics).\n"
-                                          "Attempt to detect: the small pictures glows and blurs shrink the scene into keep the\n"
-                                          "Xbox's size above 1x, as soft and as wide as on the console.\n"
-                                          "Current rule (scale all): every picture at the render scale.");
+                                          "Current rule (scale all), the default: every picture at the render scale.\n"
+                                          "Attempt to detect (testing): the small pictures glows and blurs shrink the scene into\n"
+                                          "keep the Xbox's size above 1x, as soft and as wide as on the console.");
                 }
             }
             if (!composite && fsys->can_hide_overscan()) {

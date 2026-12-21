@@ -1068,7 +1068,7 @@ private:
     bool fits_device(VkExtent3D extent) const;
     bool make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths);
     u32 render_sixths{scale_one}, requested_sixths{scale_one};
-    bool tiny_scaled{}, requested_tiny_scaled{};
+    bool tiny_scaled{true}, requested_tiny_scaled{true}; // "Scaling tiny blur targets": scale all by default
     void render_scale_now();
     // maxImageDimension2D: 16384 on Apple's GPUs, 32768 on desktop NVIDIA and AMD ones.
     u32 fit_sixths{scale_most};
