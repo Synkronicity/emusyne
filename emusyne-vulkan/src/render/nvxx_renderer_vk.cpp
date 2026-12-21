@@ -3687,6 +3687,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                     if (target->sixths != scale_one) {
                         push.flags |= 32u;
+                        // nvxx.vert: an untextured fill's edges on pixel centres cover those pixels whole.
+                        bool textured = false;
+                        for (u32 stage = 0; stage < 4; ++stage) textured = textured || (command.stages[stage].control0 & (1u << 30)) != 0;
+                        if (!textured) push.flags |= 0x200000u;
                         // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
                         if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
                             command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
