@@ -117,6 +117,13 @@ struct site {
     // A key's place, past a host register's number: CONSTANT, the value the tier knew there (in
     // `constants`); COMPARE, a CR field as the compare that sets it (in `compares`).
     static constexpr u8 CONSTANT = 0xfe, COMPARE = 0xfc, NONE = 0xff;
+    // STACK: in the native frame, at a host register (its stack or frame pointer) plus a displacement (in `slots`):
+    // the MIR tier's spilled registers (x86-64's few).
+    static constexpr u8 STACK = 0xfd;
+    struct slot {
+        u8 key{}, base{};
+        i32 disp{};
+    };
     u32 code_offset{};
     u16 instruction{};
     u16 segment{};
@@ -126,6 +133,7 @@ struct site {
     // evicted.
     u8 host[KEYS]{};
     std::vector<std::pair<u8, u64>> constants;
+    std::vector<slot> slots; // the keys at STACK
     // A CR field held as "a compared with b": each operand a host register or CONSTANT (then ka, kb),
     // already narrowed to the compare's width (so compared as 64-bit values), signed or not. LT GT EQ
     // from it; SO is XER's at the site. The MIR tier's fused bc keeps exactly these operands live.
@@ -143,6 +151,8 @@ struct site {
     // them before an access; the fault handler writes them from the fault context's SIMD registers.
     u8 vcount{};
     u8 vkey[12]{}, vhost[12]{};
+    // FPRs and VRs dirty in the native frame (a VR's 16 bytes, an FPR's 8): vkey's numbering.
+    std::vector<slot> vslots;
 };
 // A dirty key's value at a site (a GPR, LR, CTR, all of XER, or CA), from the fault context's GPRs
 // (x0-x30) or the site's constant. A key with no place the tier reported, or a constant it did not

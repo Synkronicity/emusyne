@@ -1792,7 +1792,13 @@ void engine::forget_io_specs() {
 // SIMD registers (its 32 low halves, then its 32 high halves: host_memory::aarch64_fault_context)
 // into the register file, as the JIT's str d / str q would have: native code stores none of them
 // before an access (the owner, 2026-12-08: no stores before accesses; the fault handler restores).
-static void restore_vectors(core &c, const jit::site &at, const u64 *simd) {
+static void restore_vectors(core &c, const jit::site &at, const u64 *simd, const u64 *gprs) {
+    // Those in the native frame (spilled there).
+    for (const jit::site::slot &slot : at.vslots) {
+        const u8 *from = reinterpret_cast<const u8 *>(gprs[slot.base]) + slot.disp;
+        if (slot.key >= 128) std::memcpy(&c.regs.fpr[slot.key - 128], from, 8);
+        else std::memcpy(&c.regs.vr[slot.key], from, 16);
+    }
     if (!at.vcount) return;
     if (!simd) {
         std::fprintf(stderr, "[ppc-jit] a native fault with %u vector registers dirty and no SIMD state saved\n", at.vcount);
@@ -1832,7 +1838,7 @@ static void restore_site(core &c, const jit::site &at, const u64 *gprs, const u6
         c.regs.xer = (c.regs.xer & ~(1u << 29)) | static_cast<u32>(jit::site_value(at, S::KEY_CA, gprs) & 1) << 29;
     for (u32 f = 0; f < 8; ++f)
         if (at.dirty >> (S::KEY_CR + f) & 1) c.regs.crf[f] = jit::site_cr(at, f, gprs, c.regs.xer);
-    restore_vectors(c, at, simd);
+    restore_vectors(c, at, simd, gprs);
 }
 
 void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {

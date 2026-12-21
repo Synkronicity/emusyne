@@ -3999,6 +3999,13 @@ bool link(native_block &b, u32 offset, const native_block &to) {
 static u64 site_place(const site &s, u32 key, u8 place, u64 constant, const u64 *gprs) {
     if (place < 31) return gprs[place];
     if (place == site::CONSTANT) return constant;
+    if (place == site::STACK)
+        for (const site::slot &slot : s.slots)
+            if (slot.key == key) {
+                u64 v;
+                std::memcpy(&v, reinterpret_cast<const u8 *>(gprs[slot.base]) + slot.disp, 8);
+                return v;
+            }
     std::fprintf(stderr, "[ppc-jit] a fault site (instruction %u, segment %u) has key %u dirty with no place (%#x)\n", s.instruction,
                  s.segment, key, place);
     std::abort();

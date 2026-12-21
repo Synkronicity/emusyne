@@ -80,6 +80,23 @@ bool host_has_fma() {
 constexpr bool host_has_fma() { return true; }
 #endif
 
+// FPCTL's rounding mode field: AArch64 FPCR.RMode (bits 22-23), x86-64 MXCSR.RC (bits 13-14); 3 rounds toward
+// zero in both.
+constexpr u64 HOST_RMODE = X86_HOST ? 3ull << 13 : 3ull << 22;
+
+// x86-64 lowers the VMX emitter's NEON words to AVX (MIR's x86 backend): AVX2 (the variable shifts), FMA3 (fmla)
+// and F16C (fcvtn) as well; without them, VMX stays the interpreter's there.
+#if defined(__x86_64__)
+bool host_vmx_lowering() {
+    // XBOX360_JIT_X86_VMX=0 (a test switch): VMX the interpreter's.
+    static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
+                           !(std::getenv("XBOX360_JIT_X86_VMX") && *std::getenv("XBOX360_JIT_X86_VMX") == '0');
+    return ok;
+}
+#else
+constexpr bool host_vmx_lowering() { return true; }
+#endif
+
 u32 mir_prologue_budget_bytes() { return PROLOGUE_BUDGET_BYTES; }
 u32 mir_prologue_guard_bytes() { return PROLOGUE_GUARD_BYTES; }
 
@@ -137,7 +154,14 @@ struct mir_thread {
             ctx = MIR_init2(nullptr, jsm::mir_code::allocator());
             MIR_set_error_func(ctx, on_mir_error);
             MIR_gen_init(ctx);
-            MIR_gen_set_optimize_level(ctx, 2);
+            // XBOX360_JIT_MIR_OPT=n (a test switch, 0-3): MIR's optimization level (default 2).
+            static const unsigned level = [] {
+                const char *v = std::getenv("XBOX360_JIT_MIR_OPT");
+                return v && *v >= '0' && *v <= '3' ? static_cast<unsigned>(*v - '0') : 2u;
+            }();
+            MIR_gen_set_optimize_level(ctx, level);
+            // x86-64: the lowerings of the NEON words and FMAs use the V128 scratch registers (kept out of allocation).
+            if (X86_HOST) MIR_gen_set_x86_vector_scratch(ctx, 1);
             compiles = 0;
         }
         ++compiles;
@@ -1554,7 +1578,7 @@ front::result front::emit(u32 op, u32 index) {
             const result r = emit_fp(op, name, index);
             if (r != result::end_before) return r;
         }
-        return X86_HOST ? result::end_before : emit_vmx(op, name, index);
+        return X86_HOST && !host_vmx_lowering() ? result::end_before : emit_vmx(op, name, index);
     }
     return result::end_before;
 }
@@ -1791,7 +1815,17 @@ front::result front::emit_fp(u32 op, std::string_view name, u32 index) {
 // direct tier keeps it: words in element order, each word host-endian, so a quadword in memory
 // (big-endian) is its bytes rev32'd; a halfword element i is NEON lane i ^ 1, a byte i lane i ^ 3.
 #define NE(call) enc([&](a64::buffer &b) { b.call; })
+// XBOX360_JIT_SKIP=name,name,... (the direct tier's too): native code stops before those instructions.
+bool mir_skipped(std::string_view name) {
+    static const std::string list = [] {
+        const char *v = std::getenv("XBOX360_JIT_SKIP");
+        return v ? "," + std::string(v) + "," : std::string();
+    }();
+    return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
+}
+
 front::result front::emit_vmx(u32 op, std::string_view name, u32 index) {
+    if (mir_skipped(name)) return result::end_before;
     const op_entry *e = PPC::decode(op);
     if (!e || name.empty() || (name[0] != 'v' && !name.starts_with("lv") && !name.starts_with("stv"))) return result::end_before;
     const op_id id = e->id;
@@ -1956,7 +1990,9 @@ front::result front::emit_vmx(u32 op, std::string_view name, u32 index) {
         vset(d, order(r));
         return result::done;
     }
-    // vrlh/vrlb: each element rotated left by its vB element's low bits (n): ushl by n and n - w.
+    // vrlh/vrlb: each element rotated left by its vB element's low bits (n): ushl by n and n - w. (x86-64 has no
+    // variable byte or halfword shift before AVX-512: the interpreter's there.)
+    if ((bid == op_id::vrlh || bid == op_id::vrlb) && X86_HOST) return result::end_before;
     if (bid == op_id::vrlh || bid == op_id::vrlb) {
         uses_vec = true;
         const bool bytes = bid == op_id::vrlb;
@@ -2071,10 +2107,10 @@ front::result front::emit_vmx(u32 op, std::string_view name, u32 index) {
     const auto nearest_begin = [&] {
         fpcr_kept = T();
         put(MIR_new_insn(ctx, MIR_FPCTL, R(fpcr_kept)));
-        fpcr_mode = op3(MIR_AND, R(fpcr_kept), KU(3ull << 22));
+        fpcr_mode = op3(MIR_AND, R(fpcr_kept), KU(HOST_RMODE));
         const MIR_label_t skip = label();
         br3(MIR_BEQ, skip, R(fpcr_mode), K(0));
-        put(MIR_new_insn(ctx, MIR_FPCTLSET, R(op3(MIR_AND, R(fpcr_kept), KU(~(3ull << 22))))));
+        put(MIR_new_insn(ctx, MIR_FPCTLSET, R(op3(MIR_AND, R(fpcr_kept), KU(~HOST_RMODE)))));
         bind(skip);
     };
     const auto nearest_end = [&] {
@@ -2549,7 +2585,7 @@ front::result front::emit_vmx(u32 op, std::string_view name, u32 index) {
             // lanes (5, 4, 7, 6), or FLOAT16_2's two to (7, 6).
             const MIR_reg_t kept = T();
             put(MIR_new_insn(ctx, MIR_FPCTL, R(kept)));
-            put(MIR_new_insn(ctx, MIR_FPCTLSET, R(op3(MIR_OR, R(kept), KU(3ull << 22)))));
+            put(MIR_new_insn(ctx, MIR_FPCTLSET, R(op3(MIR_OR, R(kept), KU(HOST_RMODE)))));
             x.o1(NE(fcvtn_4h(0, 0)), 2, 0);
             put(MIR_new_insn(ctx, MIR_FPCTLSET, R(kept)));
             x.o1(NE(rev32_8h(0, 0)), 2, 2);
@@ -2709,7 +2745,16 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
         const char *v = std::getenv("XBOX360_JIT_MIR_DUMP_AT");
         return v && *v ? std::strtoull(v, nullptr, 16) : ~0ull;
     }();
-    const bool dumping = dump_id == static_cast<i64>(id) || (dump_at != ~0ull && (t.segments[0].ea & 0xffffffffull) == dump_at) ||
+    // XBOX360_JIT_MIR_DUMP_OP=name: the first 3 compiles of traces holding that instruction.
+    static const char *const dump_op = std::getenv("XBOX360_JIT_MIR_DUMP_OP");
+    static std::atomic<u32> dump_op_count{0};
+    bool has_dump_op = false;
+    if (dump_op)
+        for (const trace_segment &sg : t.segments)
+            for (u32 w : sg.words)
+                if (const op_entry *oe = PPC::decode(w); oe && std::string_view(oe->name) == dump_op) has_dump_op = true;
+    const bool dumping = (has_dump_op && dump_op_count.fetch_add(1) < 3) || dump_id == static_cast<i64>(id) ||
+                         (dump_at != ~0ull && (t.segments[0].ea & 0xffffffffull) == dump_at) ||
                          (dump_id == -2 && free_layout && spec_trace && spec_dumps.fetch_add(1, std::memory_order_relaxed) < 12);
     // A dump in one piece (compile threads print at once): into memory, out to stderr at the end.
     struct dump_buffer {
@@ -3055,6 +3100,9 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 // fault at the access would read what MIR put there in between.
                 const auto same = [](const MIR_op_t &x, const MIR_op_t &y) {
                     if (x.mode == MIR_OP_VAR || y.mode == MIR_OP_VAR) return x.mode == y.mode && x.u.var == y.u.var;
+                    if (x.mode == MIR_OP_VAR_MEM || y.mode == MIR_OP_VAR_MEM)
+                        return x.mode == y.mode && x.u.var_mem.base == y.u.var_mem.base && x.u.var_mem.index == y.u.var_mem.index &&
+                               x.u.var_mem.disp == y.u.var_mem.disp && x.u.var_mem.scale == y.u.var_mem.scale;
                     const bool xk = x.mode == MIR_OP_INT || x.mode == MIR_OP_UINT, yk = y.mode == MIR_OP_INT || y.mode == MIR_OP_UINT;
                     return xk && yk && x.u.u == y.u.u;
                 };
@@ -3074,6 +3122,19 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     // vector map; else (a frame slot, a constant) declined.
                     // MIR's hard registers: AArch64 x0-x30 then V0-V31 from 32; x86-64 rax-r15 then XMM0-15 from 16.
                     constexpr u32 FIRST_VECTOR = X86_HOST ? 16 : 32, VECTORS = X86_HOST ? 16 : 32, GPRS = X86_HOST ? 16 : 31;
+                    // In the native frame (spilled): a slot at its base register (the stack or frame pointer).
+                    const bool in_frame = w.mode == MIR_OP_VAR_MEM && w.u.var_mem.base < GPRS && w.u.var_mem.index == MIR_NON_VAR &&
+                                          w.u.var_mem.disp >= INT32_MIN && w.u.var_mem.disp <= INT32_MAX;
+                    if (r >= front::FKEY && in_frame) {
+                        s.vslots.push_back({static_cast<u8>(r >= front::VKEY ? r - front::VKEY : r), static_cast<u8>(w.u.var_mem.base),
+                                            static_cast<i32>(w.u.var_mem.disp)});
+                        continue;
+                    }
+                    if (r < front::FKEY && in_frame) {
+                        s.host[r] = site::STACK;
+                        s.slots.push_back({static_cast<u8>(r), static_cast<u8>(w.u.var_mem.base), static_cast<i32>(w.u.var_mem.disp)});
+                        continue;
+                    }
                     if (r >= front::FKEY) {
                         if (w.mode != MIR_OP_VAR || w.u.var < FIRST_VECTOR || w.u.var >= FIRST_VECTOR + VECTORS || s.vcount >= sizeof s.vkey) {
                             MIR_remove_module(ctx, module);
