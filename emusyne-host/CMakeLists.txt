@@ -231,7 +231,7 @@ int main() {
     if(_whp_library)
         message(STATUS "Windows Hypervisor Platform: ${_whp_source}")
         add_library(emusyne-whp-runtime STATIC
-            whp/whp_runtime.cpp whp/whp_profile_stack.cpp whp/whp_stage1.cpp whp/whp_entry.S whp/whp_environment.cpp whp/whp_crt_thread.cpp whp/whp_stdio.cpp whp/whp_time.cpp whp/whp_sync.cpp whp/whp_crt_lifetime.cpp)
+            whp/whp_runtime.cpp whp/whp_profile_stack.cpp whp/whp_stage1.cpp whp/whp_entry.S whp/whp_environment.cpp whp/whp_crt_thread.cpp whp/whp_stdio.cpp whp/whp_time.cpp whp/whp_sync.cpp whp/whp_exceptions.cpp whp/whp_crt_lifetime.cpp)
         target_compile_features(emusyne-whp-runtime PUBLIC cxx_std_23)
         target_include_directories(emusyne-whp-runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/whp")
         target_include_directories(emusyne-whp-runtime PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})

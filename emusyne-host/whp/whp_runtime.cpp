@@ -33,6 +33,7 @@ bool install_stdio_service();
 bool install_time_service();
 bool install_sync_service();
 bool install_allocation_redirects();
+bool install_exception_dispatch();
 bool install_lifetime_service();
 extern "C" void whp_guest_entry();
 extern "C" void whp_payload_return();
@@ -1221,7 +1222,7 @@ bool initialize() {
     if (console_diagnostics)
         std::fprintf(stderr, "[whp] large stable-backing leaves=%s; guest aliases remain 4 KiB\n",
                      state.large_backing ? "on" : "off");
-    if (!install_stdio_service() || !install_time_service() || !install_lifetime_service() || !install_sync_service() || !install_allocation_redirects()) return false;
+    if (!install_stdio_service() || !install_time_service() || !install_lifetime_service() || !install_sync_service() || !install_allocation_redirects() || !install_exception_dispatch()) return false;
     HANDLE token{};
     TOKEN_ELEVATION elevation{}; DWORD got{};
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
