@@ -13,6 +13,14 @@
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include "helpers/test_env.h"
@@ -165,6 +173,22 @@ struct xenos_renderer::shader_pack {
         return queue_of(key, interp);
     }
     u32 interp_waiting{}; // the interpreter's states queued as the pack opened, not built yet
+    // The queue a thread takes its next job from: its own (a pipeline's driver cache is its thread's), or, where all
+    // share one cache, any whose first is wanted soon, its own, then the longest: with a queue each by the keys, a few
+    // slow shaders held theirs while the other threads ran dry (three of seven busy, over a game's list). None: queues.size().
+    size_t next_queue(size_t which) {
+        for (auto &q : queues)
+            while (!q.empty() && !pending.count(q.front().key)) q.pop_front();
+        if (queues[which].empty() ? !shared_cache : (!shared_cache || queues[which].front().ahead)) return queues[which].empty() ? queues.size() : which;
+        size_t longest = queues.size();
+        for (size_t k = 0; k < queues.size(); ++k) {
+            if (queues[k].empty()) continue;
+            if (queues[k].front().ahead) return k;
+            if (longest == queues.size() || queues[k].size() > queues[longest].size()) longest = k;
+        }
+        return queues[which].empty() ? longest : which;
+    }
+    bool shared_cache{}; // every thread's caches[] is the one
     std::unordered_set<u64> pending, building;
     std::unordered_map<u64, VkPipeline> built;
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
@@ -212,7 +236,14 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     const auto &generator = !s->pixel                     ? *renderer.vertex_generator
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
-    const std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, s->pixel && (depth_export & 4));
+    std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, s->pixel && (depth_export & 4));
+    // XBOX360_SPIRV_LOAD=folder (a test's): a shader there by its hash in place of the translator's.
+    if (static const char *from = test_env("XBOX360_SPIRV_LOAD"); from) {
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/%016llx.spv", from, static_cast<unsigned long long>(s->hash));
+        std::vector<u8> bytes;
+        if (read_file(path, bytes) && bytes.size() >= 20 && !(bytes.size() & 3)) code.resize(bytes.size() / 4), std::memcpy(code.data(), bytes.data(), bytes.size());
+    }
     // XBOX360_SPIRV_DUMP=folder[,hash]: as the renderer's own (xenos_renderer::shader_module).
     if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
         const char *comma = std::strchr(dump, ',');
@@ -252,11 +283,11 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         [[maybe_unused]] bool fast = false;
         {
             std::unique_lock held(lock);
+            size_t from = which;
             for (;;) {
                 if (stopping) return;
-                auto &queue = queues[which];
-                while (!queue.empty() && !pending.count(queue.front().key)) queue.pop_front();
-                if (!queue.empty()) break;
+                from = next_queue(which);
+                if (from < queues.size()) break;
                 // Idle: the first thread writes the pack (and the driver's caches) half a minute
                 // after it grew.
                 if (which == 0 && dirty && clock_type::now() - grew >= std::chrono::seconds(30)) {
@@ -267,8 +298,8 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                 }
                 changed.wait_for(held, std::chrono::seconds(5));
             }
-            j = queues[which].front();
-            queues[which].pop_front();
+            j = queues[from].front();
+            queues[from].pop_front();
             pending.erase(j.key);
             building.insert(j.key);
             fast = j.ahead || j.interp || hurry;
@@ -277,9 +308,20 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         // A lookahead's job, or an interpreter's state, on the faster cores where it can be: a draw is
         // about to wait for it.
         pthread_set_qos_class_self_np(fast ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
+#elif defined(_WIN32)
+        // Behind the emulation's threads, but where something waits for it.
+        SetThreadPriority(GetCurrentThread(), fast ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
 #endif
         const auto start = clock_type::now();
         VkPipeline p{};
+        // XBOX360_PIPELINE_ONLY=vs hash (a test's): the others of the pack left out.
+        static const u64 only = test_env("XBOX360_PIPELINE_ONLY") ? std::strtoull(test_env("XBOX360_PIPELINE_ONLY"), nullptr, 16) : 0;
+        if (only && !j.interp && j.r.vs != only) {
+            const std::lock_guard held(lock);
+            building.erase(j.key);
+            changed.notify_all();
+            continue;
+        }
         if (j.interp) {
             // (Metal's own cache keeps what it compiled: none of ours there.)
             p = renderer.make_pipeline(j.r, renderer.interp_vs, j.r.depth_export ? renderer.interp_fs_depth : renderer.interp_fs, j.pass,
@@ -292,6 +334,11 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                    : VK_NULL_HANDLE;
         }
         const auto end = clock_type::now();
+        // XBOX360_PIPELINE_TIMES=1: each pipeline a compile thread built, how long it took and its shaders.
+        static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
+        if (each)
+            std::fprintf(stderr, "[xenos pipeline] %.1f ms thread %zu %s vs %016llx ps %016llx\n", nanoseconds(end - start) / 1e6, which, j.interp ? "interpreter" : "draws",
+                         static_cast<unsigned long long>(j.r.vs), static_cast<unsigned long long>(j.r.ps));
         bool opened = false; // the last of the states an opening pack built ahead: their cache saved now, not only at the end
         {
         const std::lock_guard held(lock);
@@ -499,6 +546,7 @@ void xenos_renderer::open_pack() {
     if (interp_mode && INTERP_BUILT_AHEAD) open_interp_cache();
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
+    p.shared_cache = !own_caches;
     p.queues.resize(threads + (interp_mode ? 1 : 0));
     size_t queued = 0;
     // First, the shader interpreter's pipelines for every state the game drew with (few: a draw's
@@ -652,6 +700,13 @@ void xenos_renderer::wait_interp() {
     const double seconds = std::chrono::duration<double>(clock_type::now() - start).count();
     if (seconds > 1) std::fprintf(stderr, "[xenos] the shader interpreter's %u commonest pipelines built in %.1f s, before the machine starts (kept for every game: %s)\n", states,
                                   seconds, interp_cache_path.empty() ? "nowhere" : interp_cache_path.c_str());
+    // XBOX360_PACK_WAIT=1 (a benchmark): the pack's pipelines all built before the machine starts, how long said.
+    if (test_env("XBOX360_PACK_WAIT")) {
+        std::unique_lock held(p.lock);
+        p.changed.wait(held, [&] { return (p.pending.empty() && p.building.empty()) || p.stopping; });
+        std::fprintf(stderr, "[xenos] the pack's pipelines all built %.2f s after it opened: %llu, %.1f s of work on %zu threads\n",
+                     std::chrono::duration<double>(p.finished - p.began).count(), static_cast<unsigned long long>(p.thread_builds), p.thread_ns / 1e9, p.threads.size());
+    }
 }
 
 xenos_shader_progress xenos_renderer::shader_progress() const {
