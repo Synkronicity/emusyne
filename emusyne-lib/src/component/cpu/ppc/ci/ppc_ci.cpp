@@ -1639,7 +1639,7 @@ void engine::finish_slice(core &c, run_state &rs) {
     // Spent past zero (a host call's cycles come off unchecked): nothing left to run. As a count it would be ~2^64.
     if (rs.budget <= 0) return;
     const u64 n = c.run(static_cast<u64>(rs.budget));
-    stats.interpreted += n;
+    tls.hot.interpreted += n;
     rs.budget -= static_cast<i64>(n);
 }
 
@@ -1647,7 +1647,7 @@ u64 engine::step(core &c, run_state &rs) {
     if (profile) c.profile_pc = static_cast<u32>(c.regs.pc);
     const u64 n = c.run(1);
     rs.budget -= static_cast<i64>(n);
-    stats.interpreted += n;
+    tls.hot.interpreted += n;
     return n;
 }
 
@@ -1671,6 +1671,8 @@ inline u64 host_ticks() {
     u64 v;
     asm volatile("mrs %0, cntvct_el0" : "=r"(v));
     return v;
+#elif defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
 #else
     return 0;
 #endif
@@ -1762,7 +1764,13 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
 #if defined(__x86_64__)
-    if (rs->exit == exit_kind::guard && (address & 4095) == jit::UNIT_GUARD && t.self) {
+    if (rs->exit == exit_kind::guard && (address & 4095) == jit::MOVE_GUARD &&
+        (reinterpret_cast<const core *>(context.gpr[HOST_CPU_REG])->regs.msr & MSR_VEC)) {
+        rs->exit = exit_kind::none;
+        context.pc += jit::UNIT_GUARD_BYTES;
+        return true;
+    }
+    if (rs->exit == exit_kind::guard && ((address & 4095) == jit::UNIT_GUARD || (address & 4095) == jit::MOVE_GUARD) && t.self) {
         t.self->unit_guard(context.gpr.data(), reinterpret_cast<const u64 *>(context.fxsave.data() + 160), context.pc);
         rs->exit = exit_kind::none;
         context.pc = g == jit::G_FP ? reinterpret_cast<u64>(&h_unit_off<MSR_FP, VEC_FP_UNAVAILABLE>)
@@ -1879,8 +1887,8 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         // in these chains hung the boot at POST 69 (or 61), 2026-12-11.
         er->fold = home.fold;
         er->fold_pc = false;
-        ++stats.fp_off_entries;
-        ++stats.context_entries[k];
+        ++tls.hot.fp_off_entries;
+        ++tls.hot.context_entries[k];
     }
     tls.active = tls.last = er;
     tls.jump = &er->jump;
@@ -1892,7 +1900,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // (The x86-64 tier's VMX runs in an MXCSR of its own, which a fault or a loop's guard leaves from: put back here.)
     const bool keeps = rn || (jit && jit::x64_tier());
     const u64 fpcr = keeps ? host_fpcr() : 0;
-    if (rn) set_host_fpcr(with_guest_rounding(fpcr, rn)), ++stats.rn_entries;
+    if (rn) set_host_fpcr(with_guest_rounding(fpcr, rn)), ++tls.hot.rn_entries;
     tls.fpcr = !keeps ? host_fpcr() : rn ? with_guest_rounding(fpcr, rn) : fpcr;
     tls.in_chain = true;
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
@@ -1915,8 +1923,8 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // The run states it was in besides the one it ended in (go_on): what native code counted there.
     const u32 thread_index = static_cast<u32>(c.regs.pir) & 7;
     const auto counted = [&](run_state *r) {
-        stats.native_run += r->native, r->native = 0;
-        for (u32 k = 0; k < 4; ++k) stats.native_calls[k] += r->calls[k], stats.calls_by_thread[thread_index][k] += r->calls[k], r->calls[k] = 0;
+        tls.hot.native_run += r->native, r->native = 0;
+        for (u32 k = 0; k < 4; ++k) tls.hot.native_calls[k] += r->calls[k], tls.hot.calls_by_thread[thread_index][k] += r->calls[k], r->calls[k] = 0;
         if (r->count) {
             const u64 ran = static_cast<u64>(-r->count);
             r->count = 0, c.cycles += ran;
@@ -1928,17 +1936,17 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
             if (contexts[i] && contexts[i] != tls.last) counted(contexts[i]);
         er = tls.last;
     }
-    stats.native_run += er->native;
+    tls.hot.native_run += er->native;
     er->native = 0;
     for (u32 k = 0; k < 4; ++k)
-        stats.native_calls[k] += er->calls[k], stats.calls_by_thread[thread_index][k] += er->calls[k], er->calls[k] = 0;
+        tls.hot.native_calls[k] += er->calls[k], tls.hot.calls_by_thread[thread_index][k] += er->calls[k], er->calls[k] = 0;
     // A kick moved the chain to the exit context: what native code counted there.
     if (tls.exited) {
         tls.exited = false;
-        stats.native_run += contexts[EXIT_CONTEXT]->native;
+        tls.hot.native_run += contexts[EXIT_CONTEXT]->native;
         contexts[EXIT_CONTEXT]->native = 0;
         for (u32 k = 0; k < 4; ++k)
-            stats.native_calls[k] += contexts[EXIT_CONTEXT]->calls[k], stats.calls_by_thread[thread_index][k] += contexts[EXIT_CONTEXT]->calls[k],
+            tls.hot.native_calls[k] += contexts[EXIT_CONTEXT]->calls[k], tls.hot.calls_by_thread[thread_index][k] += contexts[EXIT_CONTEXT]->calls[k],
                 contexts[EXIT_CONTEXT]->calls[k] = 0;
     }
     // Free running's count (native code's instructions, devices' accesses), wherever native code
@@ -1954,6 +1962,15 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     home.aperture = er->aperture, home.window = er->window, home.fold = er->fold;
     home.fold_pc = er->fold && (~c.regs.msr & (MSR_IR | MSR_DR));
     tls.active = &home;
+}
+
+// This thread's counts of what happens thousands of times a second, into the engine's.
+void engine::merge_hot() {
+    hot_counters &h = tls.hot;
+    const std::lock_guard held(lock);
+    static_assert(sizeof(hot_counters) % sizeof(u64) == 0);
+    u64 *const from = reinterpret_cast<u64 *>(&h), *const to = reinterpret_cast<u64 *>(static_cast<hot_counters *>(&stats));
+    for (size_t i = 0; i < sizeof(hot_counters) / sizeof(u64); ++i) to[i] += from[i], from[i] = 0;
 }
 
 bool engine::in_place() {
@@ -1974,12 +1991,12 @@ void engine::step_in_place(core &c, run_state *rs) {
     if (e->exit_census) [[unlikely]] note_exit(c.regs.pc, e->census_word(c, c.regs.pc));
     const u64 n = c.run(1);
     rs->budget -= static_cast<i64>(n);
-    e->stats.interpreted += n;
-    e->stats.chain_instructions -= n; // (the budget's part of the chain's count is the interpreter's)
+    tls.hot.interpreted += n;
+    tls.hot.chain_instructions -= n; // (the budget's part of the chain's count is the interpreter's)
     c.cycles -= n;                    // (which counted them itself)
 }
 
-void engine::note_guarded() { ++tls.self->stats.went_on[static_cast<u8>(exit_kind::guard)]; }
+void engine::note_guarded() { ++tls.hot.went_on[static_cast<u8>(exit_kind::guard)]; }
 
 bool engine::fill_in_place(core &c, run_state *rs) {
     engine_thread_state &t = tls;
@@ -1988,7 +2005,7 @@ bool engine::fill_in_place(core &c, run_state *rs) {
     const u64 at = c.regs.pc;
     u32 physical{};
     if (!e->m.code_page(e->m.opaque, c, at, physical)) {
-        ++e->stats.misses_stepped;
+        ++tls.hot.misses_stepped;
         step_in_place(c, rs);
         return true;
     }
@@ -2002,6 +2019,15 @@ bool engine::fill_in_place(core &c, run_state *rs) {
 }
 
 engine::onward engine::go_on(core &c, run_state *rs, exit_kind was) {
+    engine *const e = tls.self;
+    if (!e || !e->exit_census) [[likely]] return go_on_now(c, rs, was);
+    const u64 from = host_ticks();
+    const onward on = go_on_now(c, rs, was);
+    tls.hot.go_on_ticks += host_ticks() - from;
+    return on;
+}
+
+engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     engine_thread_state &t = tls;
     engine *const e = t.self;
     if (!e || !in_place() || c.stopped || c.suspended || rs->budget <= 0 || t.kicked || t.exited || (jit::word_kicks && jit::leave_waits(c)) ||
@@ -2020,8 +2046,8 @@ engine::onward engine::go_on(core &c, run_state *rs, exit_kind was) {
     if (const u64 key = e->m.key(e->m.opaque, c); key != t.key) {
         t.aperture = e->m.select(e->m.opaque, key);
         t.key = key;
-        ++e->stats.contexts;
-        ++e->stats.switches_by_thread[c.regs.pir & 7];
+        ++tls.hot.contexts;
+        ++tls.hot.switches_by_thread[c.regs.pir & 7];
     }
     t.window = t.aperture && e->m.window ? e->m.window(e->m.opaque) : nullptr;
     if (!t.window) {
@@ -2037,8 +2063,8 @@ engine::onward engine::go_on(core &c, run_state *rs, exit_kind was) {
         to->entry_sp = rs->entry_sp, to->entry_lr = rs->entry_lr;
         to->exit = exit_kind::none, to->left_op = 0;
         t.active = t.last = to;
-        if (k) ++e->stats.fp_off_entries;
-        ++e->stats.context_entries[k];
+        if (k) ++tls.hot.fp_off_entries;
+        ++tls.hot.context_entries[k];
     }
     to->at = nullptr;
     to->aperture = t.aperture, to->window = t.window;
@@ -2046,7 +2072,7 @@ engine::onward engine::go_on(core &c, run_state *rs, exit_kind was) {
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
     t.entered_code = p[-1], t.entered_pc = pc;
-    ++e->stats.went_on[static_cast<u8>(was) & 15];
+    ++tls.hot.went_on[static_cast<u8>(was) & 15];
     return {to, t.aperture, p};
 }
 
@@ -2353,9 +2379,9 @@ void engine::run_ci_once(core &c, run_state &rs, block *b) {
     enter(c, rs, b->rec.entry, b->rec.cells);
     const u64 r = static_cast<u64>(b0 - rs.budget);
     c.cycles += r;
-    stats.chain_instructions += r;
+    tls.hot.chain_instructions += r;
     if (rs.exit == exit_kind::budget) {
-        ++stats.budget_exits;
+        ++tls.hot.budget_exits;
         finish_slice(c, rs);
     } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
         step(c, rs);
@@ -2752,8 +2778,10 @@ u64 engine::run(core &c, u64 budget) {
     run_state &rs = context_run_state(engine_serial);
     rs = run_state{};
     rs.budget = static_cast<i64>(budget);
-    ++stats.runs;
-    stats.run_budget += budget;
+    if (++tls.hot.unmerged >= 64) merge_hot();
+    tls.left_at = 0; // (between runs is the machine's: turns, sleeps)
+    ++tls.hot.runs;
+    tls.hot.run_budget += budget;
     // A kick that came since the last run looked (between chunks: the thread's turn, a sleep) is
     // kept: this run ends at once, and the turn looks again. Cleared here, a timer's or an
     // interrupt's kick landing after the turn's look was lost, and free running's native code,
@@ -2807,8 +2835,8 @@ u64 engine::run(core &c, u64 budget) {
             mine.window = mine.aperture && m.window ? m.window(m.opaque) : nullptr;
             if (!mine.window) mine.aperture = nullptr;
             mine.key = key;
-            ++stats.contexts;
-            ++stats.switches_by_thread[c.regs.pir & 7];
+            ++tls.hot.contexts;
+            ++tls.hot.switches_by_thread[c.regs.pir & 7];
         }
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
@@ -2827,7 +2855,7 @@ u64 engine::run(core &c, u64 budget) {
             if (!step(c, rs)) break;
             continue;
         }
-        stats.folded_entries += folded;
+        tls.hot.folded_entries += folded;
         rs.aperture = aperture;
         rs.window = window;
         rs.ram = m.ram(m.opaque);
@@ -2840,7 +2868,7 @@ u64 engine::run(core &c, u64 budget) {
         if (mine.kicked && !mine.forfeit) {
             mine.kicked = false;
             disarm();
-            ++stats.event_exits;
+            ++tls.hot.event_exits;
             break;
         }
         // Rule 4's test (XBOX360_JIT_UNMAP_EVERY=n): every nth chain the windows' mappings dropped,
@@ -2859,8 +2887,10 @@ u64 engine::run(core &c, u64 budget) {
         // A window fault the CI cannot finish there comes back here, rs set for an exit.
         mine.entered_code = p[-1];
         mine.entered_pc = pc;
+        if (exit_census && mine.left_at) tls.hot.between_ticks += host_ticks() - mine.left_at;
         enter(c, rs, reinterpret_cast<handler>(p[-1]), reinterpret_cast<const cell *>(p[-2]));
-        ++stats.chains_ended[static_cast<u8>(rs.exit) & 15];
+        if (exit_census) mine.left_at = host_ticks();
+        ++tls.hot.chains_ended[static_cast<u8>(rs.exit) & 15];
         if (exit_census) {
             if (rs.exit == exit_kind::mode || rs.exit == exit_kind::ee) note_mode_exit(rs.left_op);
             // Where the others happened, by kind: the PC each left at.
@@ -2876,23 +2906,23 @@ u64 engine::run(core &c, u64 budget) {
             if (mine.armed) {
                 const u64 out = host_ticks();
                 disarm();
-                ++stats.armed_kicks;
-                stats.disarm_ticks += host_ticks() - out;
+                ++tls.hot.armed_kicks;
+                tls.hot.disarm_ticks += host_ticks() - out;
             }
             const u64 ran = static_cast<u64>(before - rs.budget);
             c.cycles += ran;
-            stats.chain_instructions += ran;
-            ++stats.event_exits;
+            tls.hot.chain_instructions += ran;
+            ++tls.hot.event_exits;
             // The chain was leaving hot when the kick came: taken up again (the next run enters the block past HOT).
             if (rs.exit == exit_kind::hot) rearm_hot(c);
             break;
         }
         const u64 ran = static_cast<u64>(before - rs.budget);
         c.cycles += ran;
-        stats.chain_instructions += ran;
+        tls.hot.chain_instructions += ran;
         switch (rs.exit) {
             case exit_kind::miss: {
-                ++stats.misses;
+                ++tls.hot.misses;
                 // A chain that spent the slice to exactly 0 and then dispatched to a miss: the slice
                 // ends here, as the interpreter's does (no instruction past it: a page that does not
                 // translate would have its fetch's ISI taken a slice early). The next slice misses
@@ -2902,7 +2932,7 @@ u64 engine::run(core &c, u64 budget) {
                 u32 physical{};
                 const bool sf = c.mode64();
                 if (!m.code_page(m.opaque, c, at, physical)) {
-                    ++stats.misses_stepped;
+                    ++tls.hot.misses_stepped;
                     if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
                     break;
                 }
@@ -2927,9 +2957,9 @@ u64 engine::run(core &c, u64 budget) {
                     enter(c, rs, b->rec.entry, b->rec.cells);
                     const u64 r = static_cast<u64>(b0 - rs.budget);
                     c.cycles += r;
-                    stats.chain_instructions += r;
+                    tls.hot.chain_instructions += r;
                     if (rs.exit == exit_kind::budget) {
-                        ++stats.budget_exits;
+                        ++tls.hot.budget_exits;
                         finish_slice(c, rs);
                     } else if ((rs.exit == exit_kind::interp || rs.exit == exit_kind::pc64) && rs.budget > 0) {
                         if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
@@ -2940,15 +2970,15 @@ u64 engine::run(core &c, u64 budget) {
                 break;
             }
             case exit_kind::budget: {
-                ++stats.budget_exits;
+                ++tls.hot.budget_exits;
                 finish_slice(c, rs);
                 break;
             }
             // The instruction the chain stopped at runs in the interpreter, if the slice has room
             // (else the next slice starts with it).
             case exit_kind::interp:
-                ++stats.interp_exits;
-                ++stats.exits_by_thread[c.regs.pir & 7];
+                ++tls.hot.interp_exits;
+                ++tls.hot.exits_by_thread[c.regs.pir & 7];
                 if (exit_census) note_exit(c.regs.pc, census_word(c, c.regs.pc));
                 if (ci_watched(c.regs.pc)) {
                     // Watched: the block at the exit, and what the aperture holds for it now.
@@ -3000,7 +3030,7 @@ u64 engine::run(core &c, u64 budget) {
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             case exit_kind::pc64:
-                ++stats.pc64_exits;
+                ++tls.hot.pc64_exits;
                 if (rs.budget > 0 && !step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             case exit_kind::hot: {
@@ -3078,12 +3108,12 @@ u64 engine::run(core &c, u64 budget) {
             case exit_kind::yield:
                 // Native code at a spin hint, its sibling on this host thread waiting (core::spin_yield): the chunk
                 // ends after it, for the sibling's turn.
-                ++stats.yield_exits;
+                ++tls.hot.yield_exits;
                 return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
             case exit_kind::event:
                 // A kick armed this thread's event pages (free running: an interrupt for it): the
                 // chunk ends at this block's entry, nothing of it run, for the thread to take it.
-                ++stats.event_exits;
+                ++tls.hot.event_exits;
                 if (mine.armed) disarm();
                 else if (g_jit_guards.unprotect) // the host's own arming (no kick_budget)
                     for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.unprotect(g_jit_guards.event_first + i);
@@ -3092,12 +3122,12 @@ u64 engine::run(core &c, u64 budget) {
                 // A guard stopped a native block at its entry: it runs once as the CI's, whose
                 // interpreter cells raise what the guard stood for (FP unavailable) or follow the
                 // FPSCR's modes.
-                ++stats.guard_exits;
-                if (!(c.regs.msr & MSR_FP)) ++stats.guard_why[0];
-                if (c.regs.fpscr & 3) ++stats.guard_why[1];
-                if (c.regs.fpscr & 4) ++stats.guard_why[2];
-                if (!(c.regs.msr & MSR_VEC)) ++stats.guard_why[3];
-                if (!(c.regs.vscr & (1u << 16))) ++stats.guard_why[4];
+                ++tls.hot.guard_exits;
+                if (!(c.regs.msr & MSR_FP)) ++tls.hot.guard_why[0];
+                if (c.regs.fpscr & 3) ++tls.hot.guard_why[1];
+                if (c.regs.fpscr & 4) ++tls.hot.guard_why[2];
+                if (!(c.regs.msr & MSR_VEC)) ++tls.hot.guard_why[3];
+                if (!(c.regs.vscr & (1u << 16))) ++tls.hot.guard_why[4];
                 const u64 at = c.regs.pc;
                 u32 physical{};
                 if (!m.code_page(m.opaque, c, at, physical)) {
@@ -3122,7 +3152,7 @@ u64 engine::run(core &c, u64 budget) {
                 break;
         }
     }
-    if (rs.budget > 0) ++stats.runs_with_budget_left;
+    if (rs.budget > 0) ++tls.hot.runs_with_budget_left;
     return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
 }
 

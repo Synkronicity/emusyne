@@ -44,13 +44,8 @@ static void sync_current_context() {
         vcpu().current->mapped_linear_pages = vcpu().mapped_linear_pages;
 }
 
-static void activate_context(window_context *context) {
-    if (!context) return;
-    if (context == vcpu().current) {
-        publish_context_token(context);
-        return;
-    }
-    sync_current_context();
+// The vCPU's current context and its copies of the context's arrays.
+static void mirror_context(window_context *context) {
     vcpu().current = context;
     vcpu().window_pool = context->pool;
     vcpu().read_window = context->read;
@@ -64,6 +59,16 @@ static void activate_context(window_context *context) {
     vcpu().alias_prev = context->alias_prev;
     vcpu().alias_listed = context->alias_listed;
     vcpu().mapped_linear_pages = context->mapped_linear_pages;
+}
+
+static void activate_context(window_context *context) {
+    if (!context) return;
+    if (context == vcpu().current) {
+        publish_context_token(context);
+        return;
+    }
+    sync_current_context();
+    mirror_context(context);
     policy_context_activated(context);
     context->last_use = ++g_context_set.clock;
     if (!g_backing.machine) return;

@@ -152,7 +152,7 @@ struct tier {
     bool have_uses{}, uses_fp{}, uses_vec{}, fp_used{}, vec_used{}, went_back{}, final{}, peel{};
     u32 length{};
     guard page{G_EVENT};
-    bool unit_guards{}, fp_on{}, vec_on{}; // the units' guards before their first instruction (UNIT_GUARD), those stored so far
+    bool unit_guards{}, fp_on{}, vec_on{}, vec_moves{}; // the units' guards before their first instruction (UNIT_GUARD), those stored so far
     bool guarded{};
 
     // The loop's repeating round: the state at its head, and what an earlier pass found does not hold round after round.
@@ -2874,11 +2874,14 @@ struct tier {
         const u32 primary = op >> 26;
         const bool vec = primary == 4 || primary == 5 || primary == 6 || (primary == 31 && (name.starts_with("lv") || name.starts_with("stv"))),
                    fp = primary == 59 || primary == 63 || name.starts_with("lf") || name.starts_with("stf");
-        bool &on = vec ? vec_on : fp_on;
-        if ((!vec && !fp) || on) return;
-        on = true;
+        const auto is = [&](std::initializer_list<std::string_view> starts) {
+            return std::any_of(starts.begin(), starts.end(), [&](std::string_view s) { return name.starts_with(s); });
+        };
+        const bool moves = vec && is({"lv", "stv", "vor", "vand", "vxor", "vnor", "vsel", "vperm", "vsldoi", "vsplt", "vmrg"});
+        if ((!vec && !fp) || (fp && fp_on) || (vec && vec_on) || (moves && vec_moves)) return;
+        (fp ? fp_on : moves ? vec_moves : vec_on) = true;
         note_site(index);
-        a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + (vec ? G_VEC : G_FP)) + UNIT_GUARD), a.put32(0);
+        a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + (vec ? G_VEC : G_FP)) + (moves ? MOVE_GUARD : UNIT_GUARD)), a.put32(0);
     }
     // Free running, a segment's instructions into the thread's count, where they are counted (block_count).
     void count_block(u32 index) {
@@ -3055,7 +3058,7 @@ struct tier {
         colds.clear(), labels.clear(), kept.clear(), sites.clear(), links.clear(), handled.clear();
         head_at = {};
         again = false;
-        uses_fp = uses_vec = fp_on = vec_on = false;
+        uses_fp = uses_vec = fp_on = vec_on = vec_moves = false;
         seg = 0;
         trace_start = t.segments[0].ea;
         // The prologue, the MIR tier's bytes (link() enters past either part): the budget's load, the guard's store.
@@ -3239,7 +3242,7 @@ kept:
         r = c.run();
         if (!c.again) break;
     }
-    if (c.unit_guards && ((c.uses_fp && !c.fp_on) || (c.uses_vec && !c.vec_on))) {
+    if (c.unit_guards && ((c.uses_fp && !c.fp_on) || (c.uses_vec && !c.vec_on && !c.vec_moves))) {
         std::fprintf(stderr, "[ppc-x64] the trace at %08llx uses a unit no guard names: left to the cached interpreter\n",
                      static_cast<unsigned long long>(t.segments[0].ea));
         return nullptr;

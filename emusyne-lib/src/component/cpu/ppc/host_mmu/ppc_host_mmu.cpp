@@ -154,7 +154,8 @@ static void policy_context_activated(window_context *) {}
 static bool policy_setup_arrays(policy_context &) { return true; }
 static void policy_setup_failed(policy_context &) {}
 static void policy_setup_done(policy_context &) {}
-static void policy_teardown_begin() {}
+static void contexts_gone();
+static void policy_teardown_begin() { contexts_gone(); }
 static void policy_teardown_end() {}
 static bool policy_ram_write_fault(u32) { return false; }
 static void policy_publication_noted(u32) {}
@@ -194,13 +195,40 @@ static std::atomic<u64> g_context_evictions{0};
 // The keys a context was made or taken for, and how often (under the layer's lock).
 static std::map<u64, u64> g_context_keys;
 
+// Each host thread's contexts by the key's low five bits (its mode), found without the layer's lock: the kernel, the hypervisor
+// and the title alternate thousands of times a second. Good while no context has changed its key since (contexts_moved,
+// stepped before one is chosen for it): a thread makes the context its current one, which keeps it from being chosen, and
+// then looks at the step again; the chooser steps first and then looks at who has it.
+static std::atomic<u64> contexts_moved{1};
+struct own_contexts {
+    u64 at{};
+    std::array<u64, 32> key{};
+    std::array<window_context *, 32> context{};
+};
+static thread_local own_contexts t_contexts;
+static void contexts_gone() { contexts_moved.fetch_add(1, std::memory_order_seq_cst); }
+
 bool select_context(u64 key) {
     if (!g_backing.machine) return false;
     if (vcpu().current && vcpu().current->key == key) return true;
+    own_contexts &own = t_contexts;
+    const u32 mode = static_cast<u32>(key & 31);
+    if (own.at == contexts_moved.load(std::memory_order_acquire) && own.context[mode] && own.key[mode] == key) {
+        window_context *const context = own.context[mode], *const was = vcpu().current;
+        std::atomic_ref<window_context *>(vcpu().current).store(context, std::memory_order_seq_cst);
+        if (contexts_moved.load(std::memory_order_seq_cst) == own.at) {
+            mirror_context(context);
+            context->last_use = g_context_set.clock;
+            return true;
+        }
+        vcpu().current = was;
+    }
+    if (const u64 moved = contexts_moved.load(std::memory_order_acquire); own.at != moved) own = {}, own.at = moved;
     [[maybe_unused]] const layer_guard held_layer;
     for (window_context *context : g_context_set.all)
         if (context->key == key) {
             activate_context(context);
+            own.key[mode] = key, own.context[mode] = context;
             return true;
         }
     window_context *context = nullptr;
@@ -215,6 +243,7 @@ bool select_context(u64 key) {
     }
     if (!context) {
         // Reuse the least recently used context that no vCPU has current.
+        contexts_moved.fetch_add(1, std::memory_order_seq_cst);
         for (window_context *candidate : g_context_set.all)
             if (!context_in_use(candidate) && (!context || candidate->last_use < context->last_use))
                 context = candidate;

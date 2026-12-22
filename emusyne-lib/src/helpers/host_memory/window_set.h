@@ -11,7 +11,7 @@ struct context_set : policy_context_set {
 static context_set g_context_set;
 
 // A vCPU's current context, and the mirrors of its arrays the hot paths read.
-struct vcpu_state {
+struct alignas(VCPUS > 1 ? 128 : alignof(void *)) vcpu_state { // (each on lines of its own: every mode switch writes it)
     window_context *current{};
     u8 *window_pool{};
     u8 *read_window{};

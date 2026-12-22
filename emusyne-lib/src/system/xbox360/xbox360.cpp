@@ -2322,13 +2322,6 @@ bool core::take_ram_into_layer() {
     PPC::host_mmu::client c{};
     c.host_dispatch = true;
     c.opaque = this;
-    c.context = [](void *opaque, u32 token, u64, u8 *dispatch, u8 *slow) {
-        auto *m = static_cast<core *>(opaque);
-        m->layer_token = token;
-        m->layer_aperture = dispatch;
-        m->layer_slow_aperture = slow;
-    };
-    c.windows = [](void *opaque, u8 *window) { static_cast<core *>(opaque)->layer_window = window; };
     c.fallback = [](void *, u8) -> void * { return PPC::ci::engine::miss_p(); };
     // A window fault: the cached interpreter's (a RAM page it maps, or an exit at the instruction).
     c.fault = [](void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc, u64 *) {
@@ -5390,6 +5383,13 @@ u32 core::finish_frame() {
                     }
                 }
                 std::fprintf(stderr, "[xbox360 real time]   left for C, a second: %.0f:%s; went on in place:%s\n", all, text[0], text[1]);
+                if (ci.exit_census) {
+                    static u64 ticks_was[2]{};
+                    const u64 ticks_now[2] = {ci.stats.go_on_ticks, ci.stats.between_ticks};
+                    const auto ms = [&](u32 k) { return 1e3 * static_cast<double>(ticks_now[k] - ticks_was[k]) / static_cast<double>(emu_rdtsc_hz()) / std::max(wall, 1e-9); };
+                    std::fprintf(stderr, "[xbox360 real time]   that took, ms a second over the threads: going on in place %.1f, the loop between chains %.1f\n", ms(0), ms(1));
+                    std::copy(std::begin(ticks_now), std::end(ticks_now), std::begin(ticks_was));
+                }
             }
             // XBOX360_BLOCK_COUNT=1: the instructions each thread got through, those interpreted, and its speed while it ran.
             if (PPC::jit::block_count) {

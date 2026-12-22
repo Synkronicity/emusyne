@@ -682,9 +682,6 @@ struct core final : jsm_system {
     u8 *ram{};
     std::unique_ptr<u8[], free_deleter> ram_owned{};
     bool ram_in_layer{};
-    // The layer's current context, as it publishes it: the data window and the aperture.
-    u8 *layer_window{}, *layer_aperture{}, *layer_slow_aperture{};
-    u32 layer_token{};
     bool take_ram_into_layer();
     // The cached interpreter (component/cpu/ppc/ci): on wherever RAM is in the host memory layer,
     // unless XBOX360_NO_CI=1. XBOX360_CI_VERIFY=1 checks each block's code at every entry.

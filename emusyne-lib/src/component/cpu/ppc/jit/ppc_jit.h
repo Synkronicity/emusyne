@@ -198,6 +198,9 @@ enum guard : u8 { G_EVENT = 0, G_FP = 1, G_VEC = 2, G_FP_VEC = 3 };
 // Where in a guard's page a store before a trace's first instruction of a unit goes (its entry's at 0, a back edge's at 8):
 // the FPU's in G_FP's page, VMX's in G_VEC's, so a trace entered with a unit off runs up to the instruction that needs it.
 constexpr u32 UNIT_GUARD = 16;
+// VMX's loads, stores and moves need MSR[VEC] alone, not VSCR[NJ] as its arithmetic does (the kernel saves and restores the
+// vector registers with NJ clear): a trace's first such has a guard of its own, which with VMX on is passed over where it faults.
+constexpr u32 MOVE_GUARD = 24, UNIT_GUARD_BYTES = 11;
 
 // A trace (X360_PPC_JIT_DESIGN.md, "Traces"): the path from a block's start through the branches
 // it follows, as segments, each a run of instructions within one page ending at a branch it

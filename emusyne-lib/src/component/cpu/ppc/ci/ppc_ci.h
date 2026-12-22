@@ -171,16 +171,18 @@ struct block {
     void *P() { return &rec.p[0]; }
 };
 
-struct counters {
+// What happens thousands of times a second on every host thread, counted by each for itself (engine_thread_state::hot) and
+// added to the engine's now and then (engine::merge_hot): six threads writing one engine's counters traded their cache lines
+// at every mode switch. u64s alone.
+struct hot_counters {
     // Every chain that ended, by why (exit_kind): all the ways out of native code and the CI into C.
     u64 chains_ended[16]{};
     // What would have ended one and did not, the chain going on in place (engine::go_on), by the exit it would have been.
     u64 went_on[16]{};
-    u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, misses_stepped{}, misses_found{}, misses_built{}, misses_unpublished{}, budget_exits{}, interp_exits{},
-        pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
-        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
-        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
-        native_stale{}, native_published{}, guard_exits{}, event_exits{}, yield_exits{}, fp_off_entries{}, native_run{};
+    // XBOX360_EXIT_CENSUS=1: the host counter's ticks spent going on in place, and in the run loop between two chains.
+    u64 go_on_ticks{}, between_ticks{};
+    u64 misses{}, misses_stepped{}, budget_exits{}, interp_exits{}, pc64_exits{}, guard_exits{}, event_exits{}, yield_exits{},
+        chain_instructions{}, interpreted{}, contexts{}, fp_off_entries{}, native_run{};
     // Native code's calls into C by kind (census): device, time base, interpreter, host call.
     u64 native_calls[4]{};
     // The same by thread (PIR), with each thread's exits to the interpreter and context switches.
@@ -191,6 +193,19 @@ struct counters {
     // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
     // MSR[VEC] clear, VSCR[NJ] clear.
     u64 guard_why[5]{};
+    // Chains entered at a folded PC (key folding).
+    u64 folded_entries{};
+    // Kicks that armed a chain's pages (the vCPU stopped outside native code), and the time disarming took after (the
+    // counter's ticks).
+    u64 armed_kicks{}, disarm_ticks{};
+    u64 runs{}, run_budget{}, runs_with_budget_left{};
+    u64 unmerged{}; // runs since the last merge
+};
+struct counters : hot_counters {
+    u64 blocks_built{}, cells_built{}, interp_cells{}, misses_found{}, misses_built{}, misses_unpublished{}, invalidated_blocks{}, window_maps{},
+        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
+        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
+        native_stale{}, native_published{};
     // Rule 4's test: native faults sent the slow way on purpose.
     u64 forced_slow{};
     // Free running's events taken at a loop's back edge (the rest at a block's entry).
@@ -202,17 +217,15 @@ struct counters {
     // The blocks those forgettings invalidated, and the pages invalidated because a trace ran
     // through a page that changed (invalidate_page's cover).
     u64 io_specs_blocks{}, cover_pages{};
-    // Free running's kicks: those that moved native code to the exit context, those that armed a
-    // chain's pages (the vCPU stopped outside native code), and the time disarming took after (the
-    // counter's ticks).
-    u64 exit_context_kicks{}, armed_kicks{}, disarm_ticks{};
-    // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls, and runs given each budget.
-    u64 kicks_called{}, leave_soon_called{}, runs{}, run_budget{}, runs_with_budget_left{}; // (racy counts: a report)
+    // Free running's kicks that moved native code to the exit context.
+    u64 exit_context_kicks{};
+    // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls.
+    u64 kicks_called{}, leave_soon_called{}; // (racy counts: a report)
     u64 covered_waits{}, most_queued{}, hot_rearmed{};
     // Where native code stopped short, by the instruction's mnemonic (what to emit next).
     std::unordered_map<std::string, u64> native_ends;
-    // Keyed blocks built (key folding), and chains entered at a folded PC.
-    u64 keyed_blocks{}, folded_entries{};
+    // Keyed blocks built (key folding).
+    u64 keyed_blocks{};
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
     std::unordered_map<u64, u64> slow_pages;
 };
@@ -247,10 +260,12 @@ struct engine_thread_state {
     bool exited{};
     // The guest thread of the chain under way.
     core *running{};
+    hot_counters hot;
     // Where a fault leaves the chain for (the jump buffer of the run state it was entered with), and the run state it is in now:
     // a chain that goes on in another mode moves to that mode's (engine::go_on).
     void *jump{};
     run_state *last{};
+    u64 left_at{}; // when its last chain ended (the census's)
     u64 fpcr{}; // the host's floating-point control as the chain was entered
     u32 rounding{}; // the FPSCR[RN] the chain was entered with (the host in that mode)
     // The code the run loop last entered, and its pc (XBOX360_CI_WATCH's report).
@@ -310,6 +325,7 @@ struct engine {
     // XBOX360_GO_ON=0 (a test switch): no chain goes on in place; every mode change and interpreted instruction ends it.
     static bool in_place();
     static void note_guarded();
+    void merge_hot();
     // A trace's guard before its first instruction of a unit that is off (jit::UNIT_GUARD): its registers put back, the pc at
     // that instruction, what the trace charged for it and after given back.
     void unit_guard(const u64 *gprs, const u64 *simd, u64 pc);
@@ -332,6 +348,7 @@ struct engine {
         void *const *p{};
     };
     static onward go_on(core &c, run_state *rs, exit_kind was);
+    static onward go_on_now(core &c, run_state *rs, exit_kind was);
     // One instruction by the interpreter, in the chain (h_interp).
     static void step_in_place(core &c, run_state *rs);
     // What an empty aperture slot needs (h_miss): the block built and published, or, the pc not in RAM or not translated, its
