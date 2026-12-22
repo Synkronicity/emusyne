@@ -46,49 +46,89 @@ float xenos_int32(const uint w, const uint flags) {
 
 // A vertex fetch: slot's buffer, the vertex `index` (bit 0 of flags: rounded, else floored), its
 // words at offset + index * stride. Flags bit 1: signed, bit 2: integer (not normalised). Formats:
-// Xenia's VertexFormat numbering (documentation only); missing components read (0, 0, 0, 1).
-vec4 xenos_vertex_fetch(const float index, const uint slot, const uint offset, const uint stride, const uint format,
-                        const uint flags) {
-    const float i = (flags & 1u) != 0u ? floor(index + 0.5) : floor(index);
-    const uint d1 = xenos_constants.fetch[2u * slot + 1u], endian = d1 & 3u, size = (d1 >> 2) & 0xffffffu;
-    const uint base = xenos_constants.vertex_base[slot], at = uint(int(i)) * stride + offset;
-    const uint w0 = xenos_stream_word(base, at, size, endian);
-    if (format == 36u) return vec4(uintBitsToFloat(w0), 0.0, 0.0, 1.0);
-    if (format == 37u) return vec4(uintBitsToFloat(w0), uintBitsToFloat(xenos_stream_word(base, at + 1u, size, endian)), 0.0, 1.0);
-    if (format == 57u)
-        return vec4(uintBitsToFloat(w0), uintBitsToFloat(xenos_stream_word(base, at + 1u, size, endian)),
-                    uintBitsToFloat(xenos_stream_word(base, at + 2u, size, endian)), 1.0);
-    if (format == 38u)
-        return vec4(uintBitsToFloat(w0), uintBitsToFloat(xenos_stream_word(base, at + 1u, size, endian)),
-                    uintBitsToFloat(xenos_stream_word(base, at + 2u, size, endian)), uintBitsToFloat(xenos_stream_word(base, at + 3u, size, endian)));
-    // 2:10:10:10 (7), 10:11:11 (16, z the high 10 bits), 11:11:10 (17, x the low 10 bits).
-    if (format == 7u)
-        return xenos_packed(uvec4(w0 & 0x3ffu, (w0 >> 10) & 0x3ffu, (w0 >> 20) & 0x3ffu, w0 >> 30), uvec4(10u, 10u, 10u, 2u), flags);
-    if (format == 16u)
-        return vec4(xenos_packed(uvec4(w0 & 0x7ffu, (w0 >> 11) & 0x7ffu, w0 >> 22, 0u), uvec4(11u, 11u, 10u, 1u), flags).xyz, 1.0);
-    if (format == 17u)
-        return vec4(xenos_packed(uvec4(w0 & 0x3ffu, (w0 >> 10) & 0x7ffu, w0 >> 21, 0u), uvec4(10u, 11u, 11u, 1u), flags).xyz, 1.0);
-    // 16:16 (25) and 16:16:16:16 (26), x the low half of the first word.
-    if (format == 25u)
-        return vec4(xenos_packed(uvec4(w0 & 0xffffu, w0 >> 16, 0u, 0u), uvec4(16u), flags).xy, 0.0, 1.0);
-    if (format == 26u) {
-        const uint w1 = xenos_stream_word(base, at + 1u, size, endian);
-        return xenos_packed(uvec4(w0 & 0xffffu, w0 >> 16, w1 & 0xffffu, w1 >> 16), uvec4(16u), flags);
-    }
-    // Half floats: 16:16 (31), 16:16:16:16 (32).
-    if (format == 31u) return vec4(unpackHalf2x16(w0), 0.0, 1.0);
-    if (format == 32u) return vec4(unpackHalf2x16(w0), unpackHalf2x16(xenos_stream_word(base, at + 1u, size, endian)));
-    // Whole 32-bit integers: 32 (33), 32:32 (34), 32:32:32:32 (35).
-    if (format == 33u) return vec4(xenos_int32(w0, flags), 0.0, 0.0, 1.0);
-    if (format == 34u) return vec4(xenos_int32(w0, flags), xenos_int32(xenos_stream_word(base, at + 1u, size, endian), flags), 0.0, 1.0);
-    if (format == 35u)
-        return vec4(xenos_int32(w0, flags), xenos_int32(xenos_stream_word(base, at + 1u, size, endian), flags),
-                    xenos_int32(xenos_stream_word(base, at + 2u, size, endian), flags), xenos_int32(xenos_stream_word(base, at + 3u, size, endian), flags));
-    // 8:8:8:8, x in the low byte.
+// Xenia's VertexFormat numbering (documentation only); missing components read (0, 0, 0, 1). A function a format,
+// which the translator calls by the fetch's (xenos_shader_spirv.cpp): the 15 in one, inlined at each fetch, were
+// ~1,500 operations and 13 reads of the vertex memory for the one to four it needs.
+struct xenos_stream {
+    uint base, at, size, endian;
+};
+xenos_stream xenos_stream_at(const float index, const uint slot, const uint offset, const uint stride, const uint flags) {
+    const float i = floor((flags & 1u) != 0u ? index + 0.5 : index);
+    const uint d1 = xenos_constants.fetch[2u * slot + 1u];
+    return xenos_stream(xenos_constants.vertex_base[slot], uint(int(i)) * stride + offset, (d1 >> 2) & 0xffffffu, d1 & 3u);
+}
+uint xenos_word(const xenos_stream s, const uint n) { return xenos_stream_word(s.base, s.at + n, s.size, s.endian); }
+#define XENOS_FETCH(name) vec4 name(const float index, const uint slot, const uint offset, const uint stride, const uint flags)
+#define XENOS_STREAM const xenos_stream s = xenos_stream_at(index, slot, offset, stride, flags); const uint w0 = xenos_word(s, 0u)
+
+XENOS_FETCH(xenos_vertex_fetch_36) { XENOS_STREAM; return vec4(uintBitsToFloat(w0), 0.0, 0.0, 1.0); }
+XENOS_FETCH(xenos_vertex_fetch_37) { XENOS_STREAM; return vec4(uintBitsToFloat(w0), uintBitsToFloat(xenos_word(s, 1u)), 0.0, 1.0); }
+XENOS_FETCH(xenos_vertex_fetch_57) {
+    XENOS_STREAM;
+    return vec4(uintBitsToFloat(w0), uintBitsToFloat(xenos_word(s, 1u)), uintBitsToFloat(xenos_word(s, 2u)), 1.0);
+}
+XENOS_FETCH(xenos_vertex_fetch_38) {
+    XENOS_STREAM;
+    return vec4(uintBitsToFloat(w0), uintBitsToFloat(xenos_word(s, 1u)), uintBitsToFloat(xenos_word(s, 2u)), uintBitsToFloat(xenos_word(s, 3u)));
+}
+// 2:10:10:10 (7), 10:11:11 (16, z the high 10 bits), 11:11:10 (17, x the low 10 bits).
+XENOS_FETCH(xenos_vertex_fetch_7) {
+    XENOS_STREAM;
+    return xenos_packed(uvec4(w0 & 0x3ffu, (w0 >> 10) & 0x3ffu, (w0 >> 20) & 0x3ffu, w0 >> 30), uvec4(10u, 10u, 10u, 2u), flags);
+}
+XENOS_FETCH(xenos_vertex_fetch_16) {
+    XENOS_STREAM;
+    return vec4(xenos_packed(uvec4(w0 & 0x7ffu, (w0 >> 11) & 0x7ffu, w0 >> 22, 0u), uvec4(11u, 11u, 10u, 1u), flags).xyz, 1.0);
+}
+XENOS_FETCH(xenos_vertex_fetch_17) {
+    XENOS_STREAM;
+    return vec4(xenos_packed(uvec4(w0 & 0x3ffu, (w0 >> 10) & 0x7ffu, w0 >> 21, 0u), uvec4(10u, 11u, 11u, 1u), flags).xyz, 1.0);
+}
+// 16:16 (25) and 16:16:16:16 (26), x the low half of the first word.
+XENOS_FETCH(xenos_vertex_fetch_25) { XENOS_STREAM; return vec4(xenos_packed(uvec4(w0 & 0xffffu, w0 >> 16, 0u, 0u), uvec4(16u), flags).xy, 0.0, 1.0); }
+XENOS_FETCH(xenos_vertex_fetch_26) {
+    XENOS_STREAM;
+    const uint w1 = xenos_word(s, 1u);
+    return xenos_packed(uvec4(w0 & 0xffffu, w0 >> 16, w1 & 0xffffu, w1 >> 16), uvec4(16u), flags);
+}
+// Half floats: 16:16 (31), 16:16:16:16 (32).
+XENOS_FETCH(xenos_vertex_fetch_31) { XENOS_STREAM; return vec4(unpackHalf2x16(w0), 0.0, 1.0); }
+XENOS_FETCH(xenos_vertex_fetch_32) { XENOS_STREAM; return vec4(unpackHalf2x16(w0), unpackHalf2x16(xenos_word(s, 1u))); }
+// Whole 32-bit integers: 32 (33), 32:32 (34), 32:32:32:32 (35).
+XENOS_FETCH(xenos_vertex_fetch_33) { XENOS_STREAM; return vec4(xenos_int32(w0, flags), 0.0, 0.0, 1.0); }
+XENOS_FETCH(xenos_vertex_fetch_34) { XENOS_STREAM; return vec4(xenos_int32(w0, flags), xenos_int32(xenos_word(s, 1u), flags), 0.0, 1.0); }
+XENOS_FETCH(xenos_vertex_fetch_35) {
+    XENOS_STREAM;
+    return vec4(xenos_int32(w0, flags), xenos_int32(xenos_word(s, 1u), flags), xenos_int32(xenos_word(s, 2u), flags), xenos_int32(xenos_word(s, 3u), flags));
+}
+// 8:8:8:8, x in the low byte.
+XENOS_FETCH(xenos_vertex_fetch_6) {
+    XENOS_STREAM;
     const uvec4 u = uvec4(w0 & 0xffu, (w0 >> 8) & 0xffu, (w0 >> 16) & 0xffu, w0 >> 24);
     if ((flags & 2u) != 0u) {
-        const vec4 s = vec4(ivec4(u << 24) >> 24);
-        return (flags & 4u) != 0u ? s : max(s / 127.0, vec4(-1.0));
+        const vec4 v = vec4(ivec4(u << 24) >> 24);
+        return (flags & 4u) != 0u ? v : max(v / 127.0, vec4(-1.0));
     }
     return (flags & 4u) != 0u ? vec4(u) : vec4(u) / 255.0;
+}
+
+// By a format known only as it runs (the interpreter's; and what keeps each function in the skeletons).
+vec4 xenos_vertex_fetch(const float index, const uint slot, const uint offset, const uint stride, const uint format,
+                        const uint flags) {
+#define XENOS_IF(n, fetch) if (format == n) return fetch(index, slot, offset, stride, flags)
+    XENOS_IF(36u, xenos_vertex_fetch_36);
+    XENOS_IF(37u, xenos_vertex_fetch_37);
+    XENOS_IF(57u, xenos_vertex_fetch_57);
+    XENOS_IF(38u, xenos_vertex_fetch_38);
+    XENOS_IF(7u, xenos_vertex_fetch_7);
+    XENOS_IF(16u, xenos_vertex_fetch_16);
+    XENOS_IF(17u, xenos_vertex_fetch_17);
+    XENOS_IF(25u, xenos_vertex_fetch_25);
+    XENOS_IF(26u, xenos_vertex_fetch_26);
+    XENOS_IF(31u, xenos_vertex_fetch_31);
+    XENOS_IF(32u, xenos_vertex_fetch_32);
+    XENOS_IF(33u, xenos_vertex_fetch_33);
+    XENOS_IF(34u, xenos_vertex_fetch_34);
+    XENOS_IF(35u, xenos_vertex_fetch_35);
+    return xenos_vertex_fetch_6(index, slot, offset, stride, flags);
 }

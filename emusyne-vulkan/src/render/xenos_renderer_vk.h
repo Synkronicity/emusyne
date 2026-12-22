@@ -179,6 +179,8 @@ private:
     // A shader's module: interpolators and the generated parameters' register (a pixel shader's), and
     // whether its depth export is on (recipe::depth_export).
     VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, std::string &error);
+    // A vertex shader's `depth_export`: for a rectangle list (the recipe's prim 8), whose skeleton also works out corners.
+    static constexpr u32 VERTEX_RECTANGLES = 8;
     static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, u32 depth_export) {
         return (shader_hash ^ (interpolators | param_gen << 8 | depth_export << 16)) * 0x100000001b3ull;
     }
@@ -904,7 +906,7 @@ private:
     bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
     // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
-    std::optional<xenos_shader_generator> vertex_generator, pixel_generator, depth_pixel_generator, export_generator;
+    std::optional<xenos_shader_generator> vertex_generator, rectangle_generator, pixel_generator, depth_pixel_generator, export_generator;
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;

@@ -35,6 +35,9 @@ namespace {
 const u32 xenos_vs_spv[] = {
 #include "xenos.vert.spv.inc"
 };
+const u32 xenos_vs_rectangles_spv[] = {
+#include "xenos_rectangles.vert.spv.inc"
+};
 const u32 xenos_fs_spv[] = {
 #include "xenos.frag.spv.inc"
 };
@@ -786,6 +789,7 @@ bool xenos_renderer::setup(vk_context *context) {
                         properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     }
     vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false);
+    rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false);
     pixel_generator.emplace(std::span<const u32>(xenos_fs_spv), true);
     depth_pixel_generator.emplace(std::span<const u32>(xenos_fs_depth_spv), true);
     export_generator.emplace(std::span<const u32>(xenos_export_spv), false, true);
@@ -793,7 +797,7 @@ bool xenos_renderer::setup(vk_context *context) {
         std::fprintf(stderr, "xenos renderer: the memory export skeleton is not usable\n");
         return false;
     }
-    if (!vertex_generator->usable() || !pixel_generator->usable() || !depth_pixel_generator->usable() ||
+    if (!vertex_generator->usable() || !rectangle_generator->usable() || !pixel_generator->usable() || !depth_pixel_generator->usable() ||
         !depth_pixel_generator->depth_output()) {
         std::fprintf(stderr, "xenos renderer: the shader skeletons lack what the translator needs\n");
         return false;
@@ -1112,7 +1116,7 @@ bool xenos_renderer::setup(vk_context *context) {
                   SAMPLING_STAGES);
     vk->end_oneshot(cb);
     translator_stamp = xenos_shader_generator::build_stamp();
-    for (const std::span<const u32> skeleton : {std::span<const u32>(xenos_vs_spv), std::span<const u32>(xenos_fs_spv),
+    for (const std::span<const u32> skeleton : {std::span<const u32>(xenos_vs_spv), std::span<const u32>(xenos_vs_rectangles_spv), std::span<const u32>(xenos_fs_spv),
                                                 std::span<const u32>(xenos_fs_depth_spv)})
         for (const u32 w : skeleton) translator_stamp = mix(translator_stamp, w);
     open_pack();
@@ -2329,7 +2333,7 @@ VkFramebuffer xenos_renderer::framebuffer_for(const colors &color, const target 
 VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, std::string &error) {
     const u64 key = mix(s.hash, interpolators | param_gen << 8 | depth_export << 16);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
-    const auto &generator = !s.pixel ? *vertex_generator : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
+    const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
     const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, s.pixel && (depth_export & 4));
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
@@ -2488,7 +2492,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     }
     // Built here, the draw waiting: a stall the pack spares the next run.
     const auto start = std::chrono::steady_clock::now();
-    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false, error),
+    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, r.prim == 8 ? VERTEX_RECTANGLES : 0, error),
                          ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export, error) : VK_NULL_HANDLE;
     if (!ps) return VK_NULL_HANDLE;
     formats color{};

@@ -37,7 +37,9 @@ private:
     enum function : u32 {
         constant, absolute, saturate, vertex_fetch, texture_2d, interpolator, generated, splat, saturate_scalar, pick,
         pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
-        loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, texture_3d_grad, texture_cube_grad, vector_first,
+        loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, texture_3d_grad, texture_cube_grad,
+        vertex_fetch_first, // by format (0-63), 0 where it has none of its own
+        vector_first = vertex_fetch_first + 64,
         scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
         // p0 after each predicate-setting operation, by its opcode.
         vector_predicate_first = scalar_first + XBOX360::XENOS::UCODE::S_COUNT,

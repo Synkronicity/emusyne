@@ -280,10 +280,14 @@ add_custom_command(OUTPUT "${_out}"
 list(APPEND DC_SHADER_OUTS "${_out}")
 # Xenos's shader skeletons, unoptimised: the translator (xenos_shader_spirv.cpp) replaces
 # xenos_generated()'s body with calls to their named operations, which -O would inline away.
-foreach(_stage vert frag)
-    set(_out "${DC_SHADER_GEN_DIR}/xenos.${_stage}.spv.inc")
+# The vertex skeleton twice: rectangle lists' own (xenos_vertex_main.glsl).
+foreach(_variant "vert;xenos.vert;-DXENOS_NO_RECTANGLES" "vert;xenos_rectangles.vert;-DXENOS_RECTANGLES" "frag;xenos.frag;-DXENOS_PIXEL")
+    list(GET _variant 0 _stage)
+    list(GET _variant 1 _name)
+    list(GET _variant 2 _define)
+    set(_out "${DC_SHADER_GEN_DIR}/${_name}.spv.inc")
     add_custom_command(OUTPUT "${_out}"
-            COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num
+            COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num ${_define}
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}" -o "${_out}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.${_stage}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
@@ -291,7 +295,7 @@ foreach(_stage vert frag)
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_main.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
-            COMMENT "glslc xenos.${_stage} (skeleton) -> SPIR-V" VERBATIM)
+            COMMENT "glslc ${_name} (skeleton) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
 # The memory export skeleton (a vertex shader's exports to memory, run as a compute shader).

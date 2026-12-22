@@ -233,7 +233,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     // loads parse each once again.
     const std::shared_ptr<X::shader> s = X::parse_shader(shader.pixel, std::move(shader.words));
     if (!s->parsed || s->hash != hash) return VK_NULL_HANDLE;
-    const auto &generator = !s->pixel                     ? *renderer.vertex_generator
+    const auto &generator = !s->pixel                     ? (depth_export & VERTEX_RECTANGLES ? *renderer.rectangle_generator : *renderer.vertex_generator)
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
     std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, s->pixel && (depth_export & 4));
@@ -328,7 +328,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                                        j.unblended, renderer.interp_cache ? renderer.interp_cache : which < caches.size() ? caches[which] : VK_NULL_HANDLE,
                                        renderer.interp_layout);
         } else {
-            const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false),
+            const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, j.r.prim == 8 ? VERTEX_RECTANGLES : 0),
                                  ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export) : VK_NULL_HANDLE;
             p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, which < caches.size() ? caches[which] : VK_NULL_HANDLE)
                    : VK_NULL_HANDLE;

@@ -74,6 +74,9 @@ void main() {
     // index (VGT_INDX_OFFSET).
     const uint base = xenos_draw.control.w;
     xenos_vertex v;
+    // Rectangle lists in a skeleton of their own (XENOS_NO_RECTANGLES: the others'): it runs the program for three
+    // vertices, and a compiler takes it as code four times over.
+#ifndef XENOS_NO_RECTANGLES
     if (xenos_draw.control.z == 1u) {
         // Xenia's rule: the fourth corner mirrors the vertex opposite the longest edge across it.
         // The strip starts at that vertex: a b c, and d = -a + b + c; its triangles a b c, c b d.
@@ -88,7 +91,9 @@ void main() {
         const xenos_vertex b = first == 0u ? q1 : first == 1u ? q2 : q0;
         const xenos_vertex c = first == 0u ? q2 : first == 1u ? q0 : q1;
         v = s == 0u ? a : s == 1u ? b : s == 2u ? c : xenos_combine(a, b, c);
-    } else {
+    } else
+#endif
+    {
         v = xenos_run(float(base + uint(gl_VertexIndex)));
     }
     for (int n = 0; n < 16; ++n) o_interpolators[n] = v.i[n];

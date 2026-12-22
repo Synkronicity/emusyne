@@ -81,6 +81,8 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                 if (name.size() != plain.size()) {
                     for (u32 n = 0; n < std::size(base_names); ++n)
                         if (plain == base_names[n]) ids[n] = w[1];
+                    if (constexpr std::string_view fetch = "xenos_vertex_fetch_"; plain.starts_with(fetch))
+                        if (const u32 format = static_cast<u32>(std::atoi(std::string(plain.substr(fetch.size())).c_str())); format < 64) ids[vertex_fetch_first + format] = w[1];
                     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
                         if (!vector_names[n].empty() && plain == vector_names[n]) ids[vector_first + n] = w[1];
                     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -518,8 +520,10 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 const u32 index = bound++;
                 put(code, OpCompositeExtract, {type_float, index, r[f.src_reg], f.src_component});
                 const u32 flags = (f.index_rounded ? 1u : 0u) | (f.is_signed ? 2u : 0u) | (f.integer ? 4u : 0u);
-                const u32 v = call(vertex_fetch, {index, uint_constant(f.slot), uint_constant(f.offset), uint_constant(f.stride),
-                                                  uint_constant(f.format), uint_constant(flags)});
+                const u32 own = f.format < 64 && ids[vertex_fetch_first + f.format] ? vertex_fetch_first + f.format : 0;
+                const u32 v = own ? call(own, {index, uint_constant(f.slot), uint_constant(f.offset), uint_constant(f.stride), uint_constant(flags)})
+                                  : call(vertex_fetch, {index, uint_constant(f.slot), uint_constant(f.offset), uint_constant(f.stride),
+                                                        uint_constant(f.format), uint_constant(flags)});
                 r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::texture_fetch: {
