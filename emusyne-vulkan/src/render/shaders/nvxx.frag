@@ -145,6 +145,8 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 // Above 1x, a textured draw in the screen's own pixels (screen_shape_draw), in pipelines of its own: nvxx_stage.glsl. The
 // generic pipelines, which draw until those are built, go by the draw's flag: nvxx.vert has moved its corners.
 #define screen_2d() ((SPEC_ALPHA_TEST&0x4000u)!=0u||(SPECIALIZED==0u&&(pc.flags&0x200000u)!=0u))
+// A cube map with a border of its own (stage_border), in pipelines of its own, so no other cube map carries the work.
+#define bordered(s) ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x8000u)!=0u)&&(tex_info(s).z&0x200000u)!=0u)
 // A stage read through the nearest filter (tex_info bit 24; snapped() says the draw has one): the card picks the texel
 // whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
 // grid lands on, and host samplers break a tie at an edge their own ways (NVIDIA's unlike the card's), so the texel is

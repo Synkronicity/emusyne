@@ -537,7 +537,7 @@ void NVxx_renderer::check_texture_decode() {
         for (const auto &size : swizzled_sizes)
             for (u32 cube = 0; cube < 2; ++cube) {
                 if (cube && size[0] != size[1]) continue;
-                stage.format = color << 8 | cube << 2 | 2u << 4 | size[2] << 16 | size[0] << 20 | size[1] << 24;
+                stage.format = color << 8 | cube << 2 | 1u << 3 | 2u << 4 | size[2] << 16 | size[0] << 20 | size[1] << 24;
                 stage.palette = (next() & 1) ? 3u << 2 : 0; // 32 entries, or 256
                 add(stage);
             }
@@ -765,6 +765,11 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             (nearest_reads(stage) ? stage_nearest : 0u) | (render_sixths != scale_one ? scale_one << stage_finer_shift : 0u) |
             (((stage.filter >> 16) & 0x3f) >= 3 && ((stage.format >> 16) & 0xf) > 1 ? stage_mipmapped : 0u),
         color};
+    if (layout.border) [[unlikely]] {
+        state.tex_info[slot][0] = layout.inner_width;
+        state.tex_info[slot][1] = layout.inner_height;
+        state.tex_info[slot][2] |= stage_border;
+    }
     const auto drawn_at = [&](u32 sixths) { set_drawn_scale(state.tex_info[slot], sixths); };
     // find_unread_textures foresees which stages come to memory below; the two choose alike.
     if (samples_white(stage, layout)) return &white_texture;
