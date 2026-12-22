@@ -353,6 +353,20 @@ bool d3d_gpu_wait_at(const u8 *ram, u64 at, u64 bytes) {
     return (before >> 26) == 16 && (before & 0x8000) && !(before & 3);
 }
 
+bool spin_barrier_clear_at(const u8 *ram, u64 at, u64 bytes, u32 &loop) {
+    if (at < 48 || at + 8 > bytes) return false;
+    const auto word = [&](u64 a) { return u32{ram[a]} << 24 | u32{ram[a + 1]} << 16 | u32{ram[a + 2]} << 8 | ram[a + 3]; };
+    constexpr u32 BLR = 0x4e800020, SPIN_HINT = 0x7ffffb78;
+    const u32 store = word(at), load = word(at - 20), compare = word(at - 16), branch = word(at - 12), clear = word(at - 4);
+    if ((store & 0xfc000003) != 0xf8000000 || word(at + 4) != BLR || word(at - 8) != BLR || word(at - 24) != SPIN_HINT) return false;
+    const i32 back = static_cast<i16>(branch & 0xfffc);
+    loop = static_cast<u32>(12 - back);
+    return loop >= 24 && loop <= 40 && (load & 0xfc000003) == 0xe8000000 && ((load ^ store) & 0x001ffffc) == 0  // ld rY, the store's d(rB)
+           && (compare & 0xfc60ffff) == 0x2c200000 && ((compare ^ (load >> 5)) & 0x001f0000) == 0 // cmpdi rY,0
+           && (branch >> 26) == 16 && (branch & 0x8000) && !(branch & 3)
+           && (clear & 0xfc1fffff) == 0x38000000 && ((clear ^ store) & 0x03e00000) == 0; // li rX,0
+}
+
 void xecrypt_sha_update(u8 *state, const u8 *data, u32 bytes, u64 data_ea) { xecrypt_sha_update(state, flat_bytes{data}, bytes, data_ea); }
 
 void xecrypt_sha_transform(u8 *h, const u8 *block) {

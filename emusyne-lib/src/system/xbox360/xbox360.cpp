@@ -442,6 +442,9 @@ void core::reset() {
         parked.store(0, std::memory_order_relaxed);
         park_seen = park_sleeps = park_quick = park_timeouts = park_ticks = {};
         park_sites.store(0, std::memory_order_relaxed);
+        barrier_count.store(0, std::memory_order_relaxed);
+        for (auto *n : {&barriers_met, &barriers_alone, &barriers_waited, &barriers_late}) n->store(0, std::memory_order_relaxed);
+        barrier_since.fill(0);
     }
     rt_waits = rt_wait_ticks = 0;
     rt_stats_every = test_env("XBOX360_RT_STATS") ? std::strtoull(test_env("XBOX360_RT_STATS"), nullptr, 0) : 0;
@@ -1977,6 +1980,13 @@ void core::free_stop() {
             tls_cpu = was;
         }
     }
+    if (const u64 met = barriers_met.load(std::memory_order_relaxed), alone = barriers_alone.load(std::memory_order_relaxed); met + alone)
+        std::fprintf(stderr, "[xbox360] spin barriers cleared: %llu with the core's other thread in the loop, %llu without it; %llu waited for it, "
+                             "%llu in vain\n",
+                     static_cast<unsigned long long>(met), static_cast<unsigned long long>(alone),
+                     static_cast<unsigned long long>(barriers_waited.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(barriers_late.load(std::memory_order_relaxed)));
+    if (test_env("XBOX360_THREADS_AT_END")) print_guest_threads();
     if (machine_lock::profile) {
         std::vector<machine_lock::hold> top;
         for (const auto &h : machine_lock::holds)
@@ -3601,6 +3611,50 @@ void core::wake_thread(u32 t, u32 reason) {
 }
 
 // Where the CPU stopped and why: its registers, the last POST code and the instruction it stopped at.
+// The guest kernel's threads, by its own lists: each hardware thread's KPCR (r13) names its current KTHREAD (+0x100), a
+// KTHREAD its process (+0x84), a process its threads' list (+4), which runs through each KTHREAD at the offset found here.
+// (The layouts as Xenia's kernel headers have them.)
+void core::print_guest_threads() {
+    const auto word = [&](u32 ea) -> u32 {
+        const translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) return 0;
+        const u8 *p = bytes_at(t, 4, false);
+        return p ? (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3] : 0;
+    };
+    std::vector<u32> seen;
+    const auto was = tls_cpu;
+    for (u32 t = 0; t < THREADS; ++t) {
+        tls_cpu = &threads[t];
+        const u32 current = word(static_cast<u32>(threads[t].regs.gpr[13]) + 0x100), process = word(current + 0x84);
+        std::fprintf(stderr, "[xbox360 guest thread] hardware thread %u runs %08x of process %08x\n", t, current, process);
+        const u32 head = process + 4, first = word(head);
+        if (!process || !first || first == head) continue;
+        u32 offset = 0;
+        for (u32 o = 0x60; o < 0x120 && !offset; o += 4)
+            if ((word(first - o) >> 24) == 6 && word(first - o + 0x84) == process) offset = o;
+        if (!offset) continue;
+        for (u32 e = first, n = 0; e && e != head && n < 300; e = word(e), ++n) {
+            const u32 k = e - offset;
+            if (std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
+            seen.push_back(k);
+            std::fprintf(stderr, "[xbox360 guest thread] %08x id %x state %u priority %u start %08x on %u, waits:", k, word(k + 0x14c), word(k + 0x6c) >> 24,
+                         word(k + 0x70) >> 24, word(k + 0x150), word(k + 0x8c) >> 24);
+            for (u32 b = word(k + 0xa8), i = 0; b && i < 8; ++i) {
+                const u32 object = word(b + 0xc);
+                std::fprintf(stderr, " %08x (type %x signal %x)", object, word(object) >> 24, word(object + 4));
+                const u32 next = word(b + 0x10);
+                if (next == word(k + 0xa8) || next == b) break;
+                b = next;
+            }
+            std::fprintf(stderr, "\n[xbox360 guest thread]   words:");
+            for (u32 o = 0; o < 0x180; o += 4) std::fprintf(stderr, " %x", word(k + o));
+            std::fprintf(stderr, "\n");
+            print_back_chain(word(k + 0x64));
+        }
+    }
+    tls_cpu = was;
+}
+
 // The stack's back chain: each frame's first word is the caller's r1, and the 360's compiler saves
 // the return address 8 bytes below that (stw r12,-8(r1) before stwu). Read through the running
 // thread's translation.
@@ -4066,9 +4120,28 @@ u64 core::park(u32 t) {
 }
 
 void core::scan_code_page(u32 page) {
-    if (!park_most || !ram) return;
     const u64 base = u64{page} << 12;
-    if (base + 0x1000 > RAM_SIZE) return;
+    if (!ram || base + 0x1000 > RAM_SIZE) return;
+    if (static const char *off = test_env("XBOX360_BARRIERS"); core_mode && !(off && *off == '0'))
+        for (u64 at = base; at < base + 0x1000; at += 4) {
+            u32 loop = 0;
+            if ((ram[at] & 0xfc) != 0xf8 || !spin_barrier_clear_at(ram, at, RAM_SIZE, loop)) continue;
+            const auto word = [&](u64 a) { return u32{ram[a]} << 24 | u32{ram[a + 1]} << 16 | u32{ram[a + 2]} << 8 | ram[a + 3]; };
+            const spin_barrier found{word(at), word(at - 20), word(at - 16), loop};
+            const std::lock_guard held(barrier_lock);
+            u32 n = 0;
+            const u32 count = barrier_count.load(std::memory_order_relaxed);
+            while (n < count && std::memcmp(&barriers[n], &found, sizeof found)) ++n;
+            if (n == barriers.size()) continue;
+            if (n == count) barriers[n] = found, barrier_count.store(count + 1, std::memory_order_release);
+            const u32 w = PPC::HOST_CALL | (BARRIER_CALL_BASE + n);
+            for (u32 i = 0; i < 4; ++i) ram[at + i] = static_cast<u8>(w >> (24 - 8 * i));
+            std::fprintf(stderr, "[xbox360] a spin barrier at physical %08llx lets a core's other thread out as it is cleared (XBOX360_BARRIERS)\n",
+                         static_cast<unsigned long long>(at));
+            report_unmodelled("xbox360 threads", "a core's two threads take turns on one host thread: a spin barrier's clearing store has the other "
+                                                 "thread read its 0 at once (found by pattern, spin_barrier_clear_at)");
+        }
+    if (!park_most) return;
     for (u64 at = base; at < base + 0x1000; at += 4) {
         if (ram[at] != 0x7c || ram[at + 1] != 0x42 || ram[at + 2] != 0x13 || ram[at + 3] != 0x78) continue;
         if (!d3d_gpu_wait_at(ram, at, RAM_SIZE)) continue;
@@ -4424,6 +4497,54 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
             }
         }
         PPC::decode(s.displaced)->exec(c, s.displaced);
+        return true;
+    }
+    if (n >= BARRIER_CALL_BASE && n < BARRIER_CALL_BASE + barrier_count.load(std::memory_order_acquire)) {
+        cycles = 0;
+        const spin_barrier &b = barriers[n - BARRIER_CALL_BASE];
+        const u64 at = c.cia;
+        const u32 t = c.regs.pir;
+        if (!core_mode || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || t >= THREADS) {
+            PPC::decode(b.store)->exec(c, b.store);
+            return true;
+        }
+        const u32 base = (b.store >> 16) & 31, value = (b.load >> 21) & 31, clear = (b.store >> 21) & 31, field = (b.compare >> 23) & 7;
+        // The sibling, between turns of its own on this host thread: in the loop on this doubleword, wherever it stands in it
+        // (even about to clear the doubleword itself)?
+        PPC::core &other = threads[t ^ 1];
+        const u64 pc = other.regs.pc, width = c.mode64() ? ~0ull : 0xffffffffull;
+        const bool there = pc <= at && at - pc <= b.loop && !(pc & 3) && other.mode64() == c.mode64() &&
+                           !((other.regs.gpr[base] ^ c.regs.gpr[base]) & width);
+        // The doubleword's bytes go by hardware thread. The sibling's is set, and it stands elsewhere: on its way to the loop, or
+        // in an interrupt out of it. It goes first, and this store waits for it: a turn at a time, 20 ms at most.
+        if (!there) {
+            const translation d = translate((c.regs.gpr[base] + static_cast<u64>(static_cast<i64>(static_cast<i16>(b.store & 0xfffc)))) & width, access::read);
+            const u64 now = host_clock.counter();
+            if (d.what == translation::kind::ram && d.physical + 8 <= RAM_SIZE && ram[d.physical + (t ^ 1)]) {
+                if (!barrier_since[t]) barrier_since[t] = now;
+                if (now - barrier_since[t] < host_clock.counter_hz / 50) {
+                    c.regs.pc = at;
+                    ci.leave_soon();
+                    return true;
+                }
+                if (barriers_late.fetch_add(1, std::memory_order_relaxed) < 8)
+                    std::fprintf(stderr, "[xbox360] a spin barrier at %08llx cleared without its other thread, %u: pc %08llx lr %08llx msr %llx, r%u %llx "
+                                         "(here %llx), the doubleword %08x%08x\n",
+                                 static_cast<unsigned long long>(at), t ^ 1, static_cast<unsigned long long>(pc), static_cast<unsigned long long>(other.regs.lr),
+                                 static_cast<unsigned long long>(other.regs.msr), base, static_cast<unsigned long long>(other.regs.gpr[base]),
+                                 static_cast<unsigned long long>(c.regs.gpr[base]), __builtin_bswap32(*reinterpret_cast<const u32 *>(ram + d.physical)),
+                                 __builtin_bswap32(*reinterpret_cast<const u32 *>(ram + d.physical + 4)));
+            }
+        }
+        if (barrier_since[t]) barriers_waited.fetch_add(1, std::memory_order_relaxed);
+        barrier_since[t] = 0;
+        PPC::decode(b.store)->exec(c, b.store);
+        (there ? barriers_met : barriers_alone).fetch_add(1, std::memory_order_relaxed);
+        if (there) { // it reads the 0 now, and returns
+            other.regs.gpr[value] = other.regs.gpr[clear] = 0;
+            other.regs.crf[field] = static_cast<u8>(2 | (other.regs.xer >> 31));
+            other.regs.pc = at + 4;
+        }
         return true;
     }
     const auto call = static_cast<native_call>(n);

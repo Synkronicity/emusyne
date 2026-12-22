@@ -448,6 +448,15 @@ struct core final : jsm_system {
     // (perf_run_ticks), and credited as cycles at the wall clock's rate, as a turn's idle park is.
     std::array<u64, THREADS> slept_in_run{};
     std::atomic<u32> park_sites{0};
+    // The spin barriers' clearing stores (BARRIER_CALL_BASE): the word each displaced, its loop's load, compare and length;
+    // how often one let the thread's sibling out of its loop, had none there, waited for it (since barrier_since), and in vain.
+    // XBOX360_BARRIERS=0: left as they are.
+    struct spin_barrier { u32 store{}, load{}, compare{}, loop{}; };
+    std::array<spin_barrier, 8> barriers{};
+    std::atomic<u32> barrier_count{0};
+    std::mutex barrier_lock;
+    std::atomic<u64> barriers_met{0}, barriers_alone{0}, barriers_waited{0}, barriers_late{0};
+    std::array<u64, THREADS> barrier_since{};
     // Any event a parked thread may be waiting on: an interrupt raised, an end of interrupt, a GPU
     // write the CPU can see. Rings every parked thread. From any thread.
     void note_event();
@@ -1017,6 +1026,8 @@ struct core final : jsm_system {
     translation translate(u64 ea, access a);
     // The running thread's stack, caller by caller, from a frame (its r1).
     void print_back_chain(u64 frame);
+    // XBOX360_THREADS_AT_END=1: every thread of the guest's kernel, what it waits for and its stack.
+    void print_guest_threads();
     // XBOX360_TRAP=frame,address[,address...] (a debugging aid): from that frame on, each guest virtual address, once it
     // translates to a non-zero word (looked for at each frame's end, armed again where a load wrote over it), has its word displaced by a host call (TRAP_CALL_BASE + n) that prints the thread's registers and
     // back chain (its first 16 entries), then runs the displaced instruction. For finding who calls a function.

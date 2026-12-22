@@ -62,6 +62,15 @@ enum class native_call : u32 {
     // then the displaced lis. Real time only. Seen ending Deus Ex runs, at boot and at a level load.
     halt_all,
 };
+// Spin barriers: hostcall BARRIER_CALL_BASE + n over the `std` with which the thread that finds every byte of a doubleword
+// set clears it for the others, each spinning until it reads 0 (statically linked into titles and the system's own code,
+// found by pattern: spin_barrier_clear_at). A Xenon core's two threads run side by side, so the one spinning always sees
+// the 0. Taking turns on one host thread (core_mode), the clearing thread could go on, meet the barrier again and set its
+// byte in one turn: the other never saw the 0, or cleared the byte just set, and both then waited for ever (Crackdown's two
+// audio threads, 3 starts in 10, its other threads starved under them). The call waits until the thread's sibling, where its
+// byte is set, stands in the loop on the same doubleword, clears it, and has the sibling read the 0 there and then: out of
+// the loop, at the return.
+constexpr u32 BARRIER_CALL_BASE = 0x110000;
 // The poll park's host calls (core::poll_call): hostcall POLL_CALL_BASE + n over site n's load, found at
 // run time by the yield that precedes it (core::poll_find), each site's displaced word kept with it.
 constexpr u32 POLL_CALL_BASE = 0x100000;
@@ -76,6 +85,10 @@ constexpr u32 HALT_ALL_DISPLACED = 0x3d608007;
 // pointer to the GPU's read pointer writeback (lwz r11,d(r29)), the thread's time (r13 + 0x100, +0x58),
 // the read pointer against the last seen. `bytes`: the RAM's size.
 bool d3d_gpu_wait_at(const u8 *ram, u64 at, u64 bytes);
+// Whether the word at ram + at is a spin barrier's clearing store: `li rX,0; std rX,d(rB); blr` right after the loop
+// `or 31,31,31; ld rY,d(rB); cmpdi rY,0; bne back; blr` on the same doubleword.
+// `loop`: how far before it the loop begins (bytes).
+bool spin_barrier_clear_at(const u8 *ram, u64 at, u64 bytes, u32 &loop);
 constexpr u32 HOST_CALL_DISPLACED = 0x7d8802a6; // mflr r12
 constexpr u32 native_call_word(native_call n) { return PPC::HOST_CALL | static_cast<u32>(n); }
 
