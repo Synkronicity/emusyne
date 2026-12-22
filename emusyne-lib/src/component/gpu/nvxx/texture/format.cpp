@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace NVxx {
@@ -108,7 +109,24 @@ texture_layout layout_of(const graphics::tex_stage_t &stage) {
     if (!t.linear && t.width && t.height && t.depth)
         t.levels = std::min(std::max((stage.format >> 16) & 0xf, 1u),
                             static_cast<u32>(std::bit_width(std::max({t.width, t.height, t.depth}))));
-    for (u32 level = 0; level < t.levels; ++level) t.face_bytes += t.level_bytes(level);
+    t.inner_width = t.width;
+    t.inner_height = t.height;
+    t.border = t.cube && !t.linear && t.width && t.height && !(stage.format & 8);
+    if (t.border) {
+        // Each level is stored with a border. Only the first is read (NVxx_renderer::make_state reports more).
+        const auto stored = [](u32 side) { return std::max(side * 2, 16u); };
+        const u32 levels = std::exchange(t.levels, 1);
+        for (u32 level = 0; level < levels; ++level) {
+            t.width = stored(std::max(t.inner_width >> level, 1u));
+            t.height = stored(std::max(t.inner_height >> level, 1u));
+            t.face_bytes += t.level_bytes(0);
+        }
+        t.width = stored(t.inner_width);
+        t.height = stored(t.inner_height);
+        t.pitch = t.width * t.texel;
+    } else {
+        for (u32 level = 0; level < t.levels; ++level) t.face_bytes += t.level_bytes(level);
+    }
     if (t.cube) t.face_bytes = (t.face_bytes + 127) & ~static_cast<size_t>(127);
     return t;
 }

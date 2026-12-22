@@ -296,6 +296,9 @@ private:
     // A stage whose MIN filter reads mipmap levels of a texture that has them (nvxx_stage.glsl: a sprite is read at its
     // pixel's centre only without them).
     static constexpr u32 stage_mipmapped = 1u << 20;
+    // A cube map with a border of its own (texture_layout::border): tex_info's size is the texture's, the image's the
+    // stored one.
+    static constexpr u32 stage_border = 1u << 21;
     // And the image it reads may have more texels than the console's texture: above 1x, bits 25-31 hold the scale the
     // image was drawn at, in sixths (one for a texture of the console's size). A target drawn at 13/6 is 1387 texels
     // for the console's 640 (whole pixels), but its picture lies at 13/6 of a texel per the console's: read by its

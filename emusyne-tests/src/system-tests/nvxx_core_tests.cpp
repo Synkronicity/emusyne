@@ -2059,6 +2059,28 @@ void two_channel_textures() {
     require(NVxx::layout_of(stage).level_bytes(0) == 64 * 64 * 2, "textures", "G8B8 takes two bytes a texel");
 }
 
+// A cube map with a border of its own (BORDER_SOURCE, FORMAT bit 3, clear), as Oddworld: Stranger's Wrath lays out its
+// 8x8 cubes of light: 1800h bytes, each face 16x16 with the texture's 8x8 four texels in.
+void bordered_cube_maps() {
+    NVxx::graphics::tex_stage_t stage{};
+    stage.format = 0x03310725u; // SZ_X8R8G8B8 (07h), cube map, 8x8, one level
+    NVxx::texture_layout layout = NVxx::layout_of(stage);
+    require(layout.border && layout.width == 16 && layout.height == 16 && layout.inner_width == 8 &&
+                layout.inner_height == 8 && layout.face_bytes * layout.faces == 0x1800,
+            "textures", "a bordered cube map's faces are stored at twice their size");
+    stage.format = 0x01110725u; // 2x2
+    layout = NVxx::layout_of(stage);
+    require(layout.width == 16 && layout.inner_width == 2, "textures", "a bordered face is stored in 16 texels a side at least");
+    stage.format = 0x05530725u; // 32x32, three levels: 64x64, 32x32 and 16x16 are stored, the first read
+    layout = NVxx::layout_of(stage);
+    require(layout.levels == 1 && layout.face_bytes == (64 * 64 + 32 * 32 + 16 * 16) * 4, "textures",
+            "a bordered cube map's faces lie past all its levels");
+    stage.format = 0x0331072du; // the border's color from BORDER_COLOR
+    layout = NVxx::layout_of(stage);
+    require(!layout.border && layout.width == 8 && layout.face_bytes * layout.faces == 0x600, "textures",
+            "a cube map without a border is stored at its size");
+}
+
 // Volume textures (dimensionality 3): 2^BASE_SIZE_P slices, each level halving them too; texels
 // swizzled across x, y and z, a z bit after each pair of x and y bits; compressed volumes keep each
 // block position's four slices' blocks together.
@@ -2652,6 +2674,7 @@ int main() {
     s3tc_textures();
     luminance_textures();
     two_channel_textures();
+    bordered_cube_maps();
     volume_textures();
     depth_textures();
     floating_depths(NVxx::nv2a);

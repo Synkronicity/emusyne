@@ -65,6 +65,7 @@ vec4 STAGE(fetch_tex_grad)(STAGE_AND vec3 uv,vec2 dx,vec2 dy) {
     return c;
 }
 vec4 STAGE(fetch_cube)(STAGE_AND vec3 p) {
+    STAGE_DECLARE
     vec3 a=abs(p),axis_s,axis_t,axis_m;
     if(a.x>=a.y&&a.x>=a.z){
         axis_m=vec3(p.x>=0.0?1.0:-1.0,0,0);axis_s=vec3(0,0,p.x>=0.0?-1.0:1.0);axis_t=vec3(0,-1,0);
@@ -80,6 +81,13 @@ vec4 STAGE(fetch_cube)(STAGE_AND vec3 p) {
     vec3 px=dFdx(p),py=dFdy(p);
     vec2 dx=0.5*(vec2(dot(axis_s,px),dot(axis_t,px))*ma-st*dot(axis_m,px))/(ma*ma);
     vec2 dy=0.5*(vec2(dot(axis_s,py),dot(axis_t,py))*ma-st*dot(axis_m,py))/(ma*ma);
+    // Each face is stored with a border around it, at least 16 texels a side and twice the face's, the face 4 texels in:
+    // at the face's edge the filter blends in the border's texels, which a game fills with the next face's (Oddworld:
+    // Stranger's Wrath's 8x8 cubes of light).
+    if(bordered(s)){
+        vec2 size=vec2(tex_info(s).xy),within=size/max(2.0*size,vec2(16.0));
+        c.xy=(c.xy+4.0/size)*within;dx*=within;dy*=within;
+    }
     return STAGE(fetch_tex_grad)(PASS_AND c,dx,dy);
 }
 // The 2x2 depths a bilinear filter at uv weighs, gathered in the image's own grid (a depth rendered at
