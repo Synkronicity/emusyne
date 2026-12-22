@@ -164,7 +164,7 @@ struct block {
     std::unique_ptr<jit::native_block> native;
     bool native_tried{};
     // Built in real mode in 64-bit mode: its branches and exits carry the entry PC's key (key
-    // folding, ppc_ci.cpp folds). Left to the CI: the JIT does not carry keys yet.
+    // folding, ppc_ci.cpp folds). Native code: the x86-64 tier's alone (jit::trace::keyed).
     bool keyed{};
     // Its identity for an async compile's adoption (a block built later at the same key differs).
     u64 serial{};
@@ -327,8 +327,9 @@ struct engine {
     bool exit_census{};
     // XBOX360_GO_ON=0 (a test switch): no chain goes on in place; every mode change and interpreted instruction ends it.
     static bool in_place();
-    // Whether keyed blocks (the hypervisor's real mode) get native code. XBOX360_JIT_KEYED=0 (a test switch): the CI's alone.
-    static bool keyed_native();
+    // Whether a keyed block (the hypervisor's real mode) at ea gets native code. XBOX360_JIT_KEYED (a test switch) = 0: none, the
+    // CI's alone; lo-hi (hex): those starting there.
+    static bool keyed_native(u64 ea);
     static void note_guarded();
     void merge_hot();
     // A trace's guard before its first instruction of a unit that is off (jit::UNIT_GUARD): its registers put back, the pc at

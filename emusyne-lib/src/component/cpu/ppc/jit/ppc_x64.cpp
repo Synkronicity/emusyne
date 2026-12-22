@@ -645,6 +645,13 @@ struct tier {
         a.shi(SHL, true, d, 32);
         a.alui(OR, true, d, static_cast<i32>(next));
     }
+    // `pc` as the PC holds it: with its key in keyed code.
+    void full_pc(u8 to, u64 pc) {
+        if (!t.keyed) return a.mov_imm_flags(to, pc);
+        a.mov(false, to, at(CPU, L.pc + 4));
+        a.shi(SHL, true, to, 32);
+        a.alui(OR, true, to, static_cast<i32>(pc));
+    }
     void store_pc(u64 pc) {
         if (t.keyed) a.store_imm(false, at(CPU, L.pc), static_cast<i32>(pc)); // the low word: the key above it stays
         else if (fits32(static_cast<i64>(pc))) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(pc));
@@ -1852,7 +1859,7 @@ struct tier {
                 if (has_follow) return result::end_before;
                 write_back();
                 forget(false);
-                a.mov(true, RCX, CPU), a.mov_imm(RDX, op), a.mov_imm(R8, cia), a.lea(true, R9, at(RS, L.rs_budget));
+                a.mov(true, RCX, CPU), a.mov_imm(RDX, op), full_pc(R8, cia), a.lea(true, R9, at(RS, L.rs_budget));
                 call(reinterpret_cast<const void *>(&native_run_host_call));
                 a.test(true, RAX, RAX);
                 a.jcc(CC_E, later([this, index] { out(L.exit_interp, cia, index); }).from);

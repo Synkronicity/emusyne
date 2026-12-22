@@ -1609,10 +1609,10 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         b->cells[0].fn = &h_entry_verify;
         b->cells[1].p.raw = reinterpret_cast<u64>(b.get());
     } else if (keyed && key_stats) b->cells[0].fn = &h_entry_key;
-    else if (jit && (!jit_sync || jit_sync_hot) && (!keyed || keyed_native())) b->cells[0].fn = &h_entry_hot;
+    else if (jit && (!jit_sync || jit_sync_hot) && (!keyed || keyed_native(b->ea))) b->cells[0].fn = &h_entry_hot;
     // A keyed block stays the CI's where the tier does not carry keys.
     b->keyed = keyed;
-    b->native_tried = keyed && !keyed_native();
+    b->native_tried = keyed && !keyed_native(b->ea);
     stats.keyed_blocks += keyed;
     b->serial = next_serial++;
     b->rec.cells = b->cells.get();
@@ -1974,10 +1974,15 @@ void engine::merge_hot() {
     for (size_t i = 0; i < sizeof(hot_counters) / sizeof(u64); ++i) to[i] += from[i], from[i] = 0;
 }
 
-bool engine::keyed_native() {
-    static const bool on = jit::x64_tier() && in_place() && jit::mir_tier_mode() == 2 &&
-                           !(test_env("XBOX360_JIT_KEYED") && test_env("XBOX360_JIT_KEYED")[0] == '0');
-    return on;
+bool engine::keyed_native(u64 ea) {
+    static const char *const v = test_env("XBOX360_JIT_KEYED");
+    static const bool on = jit::x64_tier() && in_place() && jit::mir_tier_mode() == 2 && !(v && !std::strcmp(v, "0"));
+    static const std::pair<u64, u64> range = [] {
+        char *end = nullptr;
+        const u64 lo = v ? std::strtoull(v, &end, 16) : 0;
+        return v && *end == '-' ? std::pair<u64, u64>{lo, std::strtoull(end + 1, nullptr, 16)} : std::pair<u64, u64>{0, ~0ull};
+    }();
+    return on && (ea & 0xffffffffull) >= range.first && (ea & 0xffffffffull) < range.second;
 }
 
 bool engine::in_place() {
@@ -2597,6 +2602,12 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
     if (traces) {
         job.t = build_trace(c, *b);
         job.traced = !job.t.segments.empty();
+    }
+    if (b->keyed && !job.traced) { // (only a trace says it is keyed)
+        job.t.keyed = job.traced = true;
+        job.t.segments.push_back({b->ea, b->physical, b->jit_words, b->jit_io});
+    }
+    if (traces) {
         for (const auto &seg : job.t.segments)
             if (const u32 page = seg.physical >> 12; page != (b->physical >> 12)) {
                 bool listed = false;
