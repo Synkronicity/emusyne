@@ -261,6 +261,24 @@ inline u32 surface_height(const graphics::surface_t &state) {
 // its logo's render target as rows, then draws it swizzled.
 inline u32 target_format(u32 format) { return format & ~0xff00u; }
 
+// Where a linear target lies inside a larger one's rows, at its pitch and format: the same pixels there. Need for
+// Speed: Most Wanted draws the second player's half of the screen into the frame buffer, then treats its colours as a
+// 640x240 target at the frame buffer's 240th row. False: it does not.
+struct target_rows {
+    u32 offset{}, pitch{}, format{}, width{}, height{};
+};
+inline bool rows_within(const target_rows &inner, const target_rows &outer, u32 &x, u32 &y) {
+    const u32 bytes = surface_bytes(inner.format);
+    if (!bytes || !inner.pitch || outer.pitch != inner.pitch || inner.offset <= outer.offset ||
+        target_format(outer.format) != target_format(inner.format))
+        return false;
+    const u32 within = inner.offset - outer.offset, row = within / outer.pitch, along = within % outer.pitch;
+    if (along % bytes || along / bytes + inner.width > outer.width || row + inner.height > outer.height) return false;
+    x = along / bytes;
+    y = row;
+    return true;
+}
+
 inline u64 surface_span(const graphics::surface_t &state, u32 width, u32 height) {
     const u32 bytes = surface_bytes(state.format);
     if (!bytes || !width || !height) return 0;
