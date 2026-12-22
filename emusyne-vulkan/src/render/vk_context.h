@@ -104,6 +104,10 @@ struct vk_context {
     PFN_vkCmdSetColorBlendEnableEXT CmdSetColorBlendEnable{};
     PFN_vkCmdSetColorBlendEquationEXT CmdSetColorBlendEquation{};
     PFN_vkCmdSetColorWriteMaskEXT CmdSetColorWriteMask{};
+    // With both, the topology within its class and primitive restart (extended dynamic state 1 and 2).
+    bool dynamic_topology{};
+    PFN_vkCmdSetPrimitiveTopologyEXT CmdSetPrimitiveTopology{};
+    PFN_vkCmdSetPrimitiveRestartEnableEXT CmdSetPrimitiveRestartEnable{};
 
     // VK_GOOGLE_display_timing, Gamescope's layer offers it: how often the display takes a frame
     // from the window's swapchain, and when each present reached the screen.

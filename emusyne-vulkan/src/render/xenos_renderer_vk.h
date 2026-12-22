@@ -206,6 +206,18 @@ private:
     // masked off).
     VkPipeline pipeline(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
                         const std::array<VkFormat, 4> *in_pass = nullptr);
+    // A recipe's state beside its shaders and formats, as Vulkan takes it: baked into its pipeline (make_pipeline), or set while
+    // drawing where the pipeline is the interpreter's and leaves it dynamic (interp_dynamic).
+    struct fixed_state {
+        VkPrimitiveTopology topology{};
+        bool restart{};
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        std::array<VkPipelineColorBlendAttachmentState, 4> attachments{};
+        u32 attachment_count{};
+    };
+    static fixed_state fixed_state_of(const recipe &r, u32 unblended);
+    void set_state(VkCommandBuffer cb, const recipe &r);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
     // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
@@ -288,12 +300,24 @@ private:
     // XBOX360_SHADER_INTERP=all) built here.
     VkPipeline interp_pipeline(const XBOX360::XENOS::render_command &c, bool &kills, std::string &error,
                                const std::array<VkFormat, 4> *in_pass = nullptr, bool *not_ready = nullptr);
+    // The interpreter's pipelines leave all the state they can dynamic (built ahead where the device can): one for the
+    // primitives' class, the targets' formats, the sample count, alpha to coverage and the depth export, whatever a game
+    // draws with, so few that nearly every one a game asks for was built before the machine started. interp_state: the
+    // recipe of the last pipeline interp_pipeline gave, set_state's.
+    bool interp_dynamic{};
+    recipe interp_state;
     // A recipe as the interpreter's pipeline is keyed: its state alone (the shaders, their inputs and
-    // the kills left to the steps and push constants).
-    static recipe interp_recipe(recipe r) {
+    // the kills left to the steps and push constants), what is dynamic left out.
+    [[nodiscard]] recipe interp_recipe(recipe r) const {
         r.vs = r.ps = 0;
         r.interpolators = r.param_gen = 0;
         r.depth_export &= 1;
+        if (interp_dynamic) {
+            r.prim = r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
+            r.mode &= 8;
+            r.depth = r.mask = r.restart = r.wire = 0;
+            r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
+        }
         return r;
     }
     // The interpreter's pipeline for a recipe's state (interp_recipe's) queued on the pack's threads

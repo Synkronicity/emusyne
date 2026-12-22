@@ -531,8 +531,15 @@ void xenos_renderer::open_pack() {
             r.prim = s.prim, r.mode = s.mode, r.mask = s.mask, r.depth = s.depth, r.msaa = s.msaa, r.restart = s.restart;
             r.depth_export = s.depth_export;
             for (u32 i = 0; i < 4; ++i) r.blend[i] = s.blend[i], r.color[i] = s.color[i];
-            if (interp_queue(r, false)) ++interp_seeded;
+            if (interp_queue(interp_recipe(r), false)) ++interp_seeded;
         }
+        // Gamma-corrected targets, held as linear 16-bit ones: newer than the packs the list was made from.
+        if (interp_dynamic)
+            for (u32 msaa = 0; msaa < 3; ++msaa) {
+                recipe r{};
+                r.prim = 4, r.msaa = msaa, r.color[0] = color_format(1);
+                if (interp_queue(interp_recipe(r), false)) ++interp_seeded;
+            }
     }
     for (const recipe &r : p.recipes) {
         if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps)) continue;
@@ -561,6 +568,25 @@ void xenos_renderer::open_pack() {
             p.queues[lane++ % p.queues.size()].push_front(*it);
         }
         p.interp_waiting = static_cast<u32>(states.size());
+    }
+    // Then, the machine running, every other one a game may ask for where their state is dynamic: the primitives' classes,
+    // each format alone at each sample count, with and without a depth export, and the pairs games were seen to draw into.
+    if (interp_mode && seed_on && interp_dynamic) {
+        const auto ask = [&](u32 prim, u32 msaa, u32 depth_export, std::initializer_list<u32> colours) {
+            recipe r{};
+            r.prim = prim, r.msaa = msaa, r.depth_export = depth_export;
+            std::transform(colours.begin(), colours.end(), r.color.begin(), [](u32 format) { return static_cast<u32>(color_format(format)); });
+            if (interp_queue(interp_recipe(r), false)) ++interp_seeded;
+        };
+        static constexpr u32 single[] = {0, 3, 1, 2, 4, 0xe, 0xf};
+        for (const u32 depth_export : {0u, 1u})
+            for (const u32 format : single)
+                for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, depth_export, {format});
+        for (const u32 prim : {1u, 2u})
+            for (const u32 format : {0u, 3u, 1u})
+                for (u32 msaa = 0; msaa < 3; ++msaa) ask(prim, msaa, 0, {format});
+        for (const auto &[first, second] : {std::pair{0u, 0u}, {1u, 1u}, {3u, 3u}, {1u, 2u}, {1u, 3u}, {1u, 0u}, {3u, 0u}, {0u, 2u}})
+            for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, 0, {first, second});
     }
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {

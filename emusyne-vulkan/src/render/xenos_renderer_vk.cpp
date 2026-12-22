@@ -2527,6 +2527,9 @@ struct interp_push_block {
 };
 
 bool xenos_renderer::interp_setup() {
+    // XBOX360_INTERP_DYNAMIC=0: every state baked, a pipeline each.
+    static const char *dynamic = std::getenv("XBOX360_INTERP_DYNAMIC");
+    interp_dynamic = INTERP_BUILT_AHEAD && vk->dynamic_topology && !(dynamic && *dynamic == '0');
     const auto module = [&](const u32 *code, size_t bytes, VkShaderModule &out) {
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = bytes;
@@ -2643,6 +2646,7 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
     const recipe whole = recipe_of(c, interpolators, param_gen, in_pass);
     // The shaders and their inputs are the push constants' and the steps': the state alone.
     kills = !(whole.depth_export & 2);
+    interp_state = whole;
     const recipe r = interp_recipe(whole);
     const u64 key = r.key();
     if (not_ready) *not_ready = false;
@@ -2704,21 +2708,14 @@ u32 xenos_renderer::unblended_of(const recipe &r) {
     return unblended;
 }
 
-VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
-                                         VkPipelineCache cache, VkPipelineLayout with) const {
+xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 unblended) {
     const u32 prim = r.prim, mode = r.mode, depth = r.depth, mask = r.mask;
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
-    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps, "main", nullptr};
-    VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    fixed_state s;
+    auto &[primitives, restart, raster, depth_stencil, attachments, attachment_count] = s;
     // A rectangle list is drawn as two triangles a rectangle (xenos.vert).
-    assembly.topology = prim == 8 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topology(prim);
-    assembly.primitiveRestartEnable = r.restart != 0;
-    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    viewport.viewportCount = viewport.scissorCount = 1;
+    primitives = prim == 8 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topology(prim);
+    restart = r.restart != 0;
     // PA_SU_SC_MODE_CNTL: bit 0 culls front faces, bit 1 back faces; bit 2 front faces are clockwise.
-    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = r.wire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.cullMode = ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
     // A rectangle list is never culled (inferred; no source states it): Dishonored (17559) builds
@@ -2738,14 +2735,8 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     raster.depthClampEnable = (mode & 0x10) ? VK_TRUE : VK_FALSE;
     raster.depthBiasEnable = VK_TRUE; // each draw's slope factor (0: none); its constant is in the window transform
     raster.lineWidth = 1.0f;
-    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = samples_of(r.msaa);
-    multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
-    xenos_2x_sample_positions positions;
-    positions.apply(vk, multisample);
     // RB_DEPTHCONTROL: stencil 0, z 1, z write 2, z function 4-6, stencil function 8-10, its fail,
     // pass and depth-fail operations 11-13, 14-16, 17-19 (Xenos's numbering is Vulkan's for both).
-    VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth_stencil.depthTestEnable = (depth & 2) != 0;
     // XBOX360_DEBUG_UNTESTED_EMPTY=1 (a bisecting aid): draws that write neither colour nor depth (an
     // occlusion query's box) drawn with no depth test, whether a query counts none for its test.
@@ -2782,8 +2773,6 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     // RB_BLENDCONTROL0-3: colour source 0-4, function 5-7, destination 8-12; alpha the same from 16.
     // RB_COLOR_MASK: four bits a target. One state per colour attachment of the pass, up to the last
     // the draw uses (none written where unused).
-    std::array<VkPipelineColorBlendAttachmentState, 4> attachments{};
-    u32 attachment_count = 0;
     for (u32 i = 0; i < 4; ++i) {
         if (static_cast<VkFormat>(r.color[i]) == VK_FORMAT_UNDEFINED) continue;
         attachment_count = i + 1;
@@ -2798,15 +2787,77 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
         attachment.blendEnable = (b & 0x1fff1fff) != 0x00010001 && !((unblended >> i) & 1);
         attachment.colorWriteMask = (mask >> (4 * i)) & 0xf;
     }
+    return s;
+}
+
+void xenos_renderer::set_state(VkCommandBuffer cb, const recipe &r) {
+    const fixed_state s = fixed_state_of(r, unblended_of(r));
+    vk->CmdSetPrimitiveTopology(cb, s.topology);
+    vk->CmdSetPrimitiveRestartEnable(cb, s.restart);
+    vk->CmdSetPolygonMode(cb, s.raster.polygonMode);
+    vk->CmdSetCullMode(cb, s.raster.cullMode);
+    vk->CmdSetFrontFace(cb, s.raster.frontFace);
+    if (vk->depth_clamp) vk->CmdSetDepthClampEnable(cb, s.raster.depthClampEnable);
+    vk->CmdSetDepthTestEnable(cb, s.depth_stencil.depthTestEnable);
+    vk->CmdSetDepthWriteEnable(cb, s.depth_stencil.depthWriteEnable);
+    vk->CmdSetDepthCompareOp(cb, s.depth_stencil.depthCompareOp);
+    vk->CmdSetStencilTestEnable(cb, s.depth_stencil.stencilTestEnable);
+    const auto stencil = [&](VkStencilFaceFlags face, const VkStencilOpState &o) { vk->CmdSetStencilOp(cb, face, o.failOp, o.passOp, o.depthFailOp, o.compareOp); };
+    stencil(VK_STENCIL_FACE_FRONT_BIT, s.depth_stencil.front);
+    stencil(VK_STENCIL_FACE_BACK_BIT, s.depth_stencil.back);
+    if (!s.attachment_count) return;
+    VkBool32 enables[4]{};
+    VkColorBlendEquationEXT equations[4]{};
+    VkColorComponentFlags masks[4]{};
+    for (u32 i = 0; i < s.attachment_count; ++i) {
+        const VkPipelineColorBlendAttachmentState &a = s.attachments[i];
+        enables[i] = a.blendEnable;
+        equations[i] = {a.srcColorBlendFactor, a.dstColorBlendFactor, a.colorBlendOp, a.srcAlphaBlendFactor, a.dstAlphaBlendFactor, a.alphaBlendOp};
+        masks[i] = a.colorWriteMask;
+    }
+    vk->CmdSetColorBlendEnable(cb, 0, s.attachment_count, enables);
+    vk->CmdSetColorBlendEquation(cb, 0, s.attachment_count, equations);
+    vk->CmdSetColorWriteMask(cb, 0, s.attachment_count, masks);
+}
+
+VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
+                                         VkPipelineCache cache, VkPipelineLayout with) const {
+    const bool of_interpreter = with && with == interp_layout;
+    const fixed_state fixed = fixed_state_of(r, unblended);
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps, "main", nullptr};
+    VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = fixed.topology;
+    assembly.primitiveRestartEnable = fixed.restart;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = samples_of(r.msaa);
+    multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
+    xenos_2x_sample_positions positions;
+    positions.apply(vk, multisample);
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blending.attachmentCount = attachment_count;
-    blending.pAttachments = attachments.data();
-    const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                             VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
+    blending.attachmentCount = fixed.attachment_count;
+    blending.pAttachments = fixed.attachments.data();
+    std::vector<VkDynamicState> dynamic_states = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                                  VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                                  VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
+    if (of_interpreter && interp_dynamic) {
+        dynamic_states.insert(dynamic_states.end(),
+                              {VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT, VK_DYNAMIC_STATE_POLYGON_MODE_EXT,
+                               VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_FRONT_FACE_EXT, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT,
+                               VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT,
+                               VK_DYNAMIC_STATE_STENCIL_OP_EXT});
+        if (vk->depth_clamp) dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+        if (fixed.attachment_count)
+            dynamic_states.insert(dynamic_states.end(), {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+                                                         VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT});
+    }
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = 5;
-    dynamic.pDynamicStates = dynamic_states;
+    dynamic.dynamicStateCount = static_cast<u32>(dynamic_states.size());
+    dynamic.pDynamicStates = dynamic_states.data();
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     // The shader interpreter's draw for moments, until the draws' own pipelines are built, and are the longest to build by far:
     // not optimized where the driver does its own compiling (AMD's on Windows: its first 8 s, from 20). XBOX360_INTERP_UNOPTIMIZED.
@@ -2814,16 +2865,16 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
         const char *v = std::getenv("XBOX360_INTERP_UNOPTIMIZED");
         return v ? *v != '0' : INTERP_BUILT_AHEAD;
     }();
-    if (plain && with && with == interp_layout) gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    if (plain && of_interpreter) gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     gi.stageCount = 2;
     gi.pStages = stages;
     gi.pVertexInputState = &vertex_input;
     gi.pInputAssemblyState = &assembly;
     gi.pViewportState = &viewport;
-    gi.pRasterizationState = &raster;
+    gi.pRasterizationState = &fixed.raster;
     gi.pMultisampleState = &multisample;
     gi.pColorBlendState = &blending;
-    gi.pDepthStencilState = &depth_stencil;
+    gi.pDepthStencilState = &fixed.depth_stencil;
     gi.pDynamicState = &dynamic;
     gi.layout = with ? with : layout;
     gi.renderPass = pass;
@@ -7512,6 +7563,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         if (interpreted) {
+            if (interp_dynamic) set_state(cb, interp_state);
             // The interpreter's layout: the draw's two sets, the steps (set 2).
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 0, 2, sets, 1, &constants_offset);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);

@@ -562,6 +562,8 @@ bool vk_context::create_logical_device() {
                         load(CmdSetColorBlendEnable, "vkCmdSetColorBlendEnableEXT") &&
                         load(CmdSetColorBlendEquation, "vkCmdSetColorBlendEquationEXT") &&
                         load(CmdSetColorWriteMask, "vkCmdSetColorWriteMaskEXT");
+        dynamic_topology = dynamic_blend && load(CmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopologyEXT") &&
+                           load(CmdSetPrimitiveRestartEnable, "vkCmdSetPrimitiveRestartEnableEXT");
     } else dynamic_blend = false;
     if (console_diagnostics && announcing == this) {
         printf("vk: dynamic rasteriser state = %s, dynamic blend = %s\n", dynamic_raster ? "yes" : "no",
