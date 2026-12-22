@@ -212,6 +212,19 @@ u32 fetch_code(const u32 *w) {
     }
     return !code && (!ones || fetch_scale(w) == 1.0f) ? 0 : code | fixed;
 }
+// What a sample of it is at most (xenos_shader_generator's FETCH_ values; 0: not known): the formats the renderer holds as
+// normalised texels or decodes to finite floats, depth, and half floats (the chip's have no infinity or NaN: the shader keeps
+// them so). 32-bit floats may be anything.
+u16 fetch_bound(const u32 *w) {
+    const u32 format = w[1] & 0x3f;
+    if ((static_cast<i32>(w[3] << 13) >> 26) > 0) return 0; // scaled up
+    if (X::texture_depth(format)) return xenos_shader_generator::FETCH_UNIT;
+    if (format_in<24, 25, 26, 27, 28, 29, 30, 31, 32>(format) && fetch_float(format)) return xenos_shader_generator::FETCH_HALF;
+    if (fetch_float(format)) return 0;
+    // Integer texels; and those decoded with their signs, which the shader is not told of.
+    const bool signs = fetch_decoded(format) && ((w[0] >> 2) & 0xff);
+    return (w[3] & 1) || signs ? xenos_shader_generator::FETCH_FINITE : xenos_shader_generator::FETCH_UNIT;
+}
 void fetch_fast_of(const u32 *fetch, u8 *to) {
     for (u32 slot = 0; slot < 32; ++slot) {
         const u32 *w = fetch + 6 * slot;
@@ -2455,7 +2468,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     const u64 key = module_key(s.hash, interpolators, param_gen, depth_export, fetches);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
-    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data());
+    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data(), depth_export & CONSTANTS_BOUNDED);
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
     if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
@@ -2566,7 +2579,19 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     static const bool named = !(std::getenv("XBOX360_FETCH_CODES") && std::getenv("XBOX360_FETCH_CODES")[0] == '0');
     u32 sampled = 0;
     for (u32 m = named ? c.ps->fetch_slots : 0; m && sampled < r.fetches.size(); m &= m - 1, ++sampled)
-        r.fetches[sampled] = static_cast<u16>(0x8000u | fetch_code(&c.fetch[6 * static_cast<u32>(std::countr_zero(m))]));
+    {
+        const u32 *f = &c.fetch[6 * static_cast<u32>(std::countr_zero(m))];
+        r.fetches[sampled] = static_cast<u16>(0x8000u | fetch_code(f) | fetch_bound(f));
+    }
+    // Whether the constants the pixel shader reads are all of an ordinary size (xenos_shader_generator::module). Not known of
+    // those an export of the GPU's has still to write.
+    if (named && c.constant_reads.empty()) {
+        u32 largest = 0;
+        if (c.taken_ps != c.ps.get()) largest = ~0u; // (its words are another's)
+        else
+            for (const u16 i : c.ps->constant_words) largest = std::max(largest, c.alu[c.alu_vs + i] & 0x7fffffffu);
+        if (largest < (127u + xenos_shader_generator::CONSTANT_BOUND) << 23) r.depth_export |= CONSTANTS_BOUNDED;
+    }
     if (c.ps->program.exports_depth && !(export_mode & 1))
         report_unmodelled("xenos renderer", "a pixel shader's depth export off (SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 clear): the rasterised depth, by mode", export_mode);
     if ((export_mode & 1) && !c.ps->program.exports_depth)
@@ -2801,7 +2826,7 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
         error = "xenos renderer: a render pass could not be made";
         return VK_NULL_HANDLE;
     }
-    const VkPipeline p = make_pipeline(r, interp_vs, r.depth_export ? interp_fs_depth : interp_fs, pass, unblended_of(r), interp_cache ? interp_cache : pipeline_cache,
+    const VkPipeline p = make_pipeline(r, interp_vs, r.depth_export & 3 ? interp_fs_depth : interp_fs, pass, unblended_of(r), interp_cache ? interp_cache : pipeline_cache,
                                      interp_layout);
     if (!p) {
         error = "xenos renderer: the shader interpreter's pipeline could not be made";
@@ -3008,6 +3033,27 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     gi.renderPass = pass;
     VkPipeline p{};
     if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    // XBOX360_SHADER_ISA=folder (with VK_AMD_shader_info): each pipeline's shaders' statistics and disassembly, by hash.
+    static const char *isa = std::getenv("XBOX360_SHADER_ISA");
+    static const auto info = isa ? reinterpret_cast<PFN_vkGetShaderInfoAMD>(vkGetDeviceProcAddr(device, "vkGetShaderInfoAMD")) : nullptr;
+    if (info && !of_interpreter)
+        for (const VkShaderStageFlagBits stage : {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT}) {
+            VkShaderStatisticsInfoAMD stats{};
+            size_t n = sizeof stats, bytes = 0;
+            info(device, p, stage, VK_SHADER_INFO_TYPE_STATISTICS_AMD, &n, &stats);
+            if (info(device, p, stage, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, nullptr) != VK_SUCCESS) continue;
+            std::string text(bytes, 0);
+            info(device, p, stage, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, text.data());
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/%s_%016llx.txt", isa, stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : "ps",
+                          static_cast<unsigned long long>(stage == VK_SHADER_STAGE_VERTEX_BIT ? r.vs : r.ps));
+            if (FILE *f = std::fopen(path, "wb")) {
+                std::fprintf(f, "; vgprs %u, sgprs %u, scratch %zu bytes\n", stats.resourceUsage.numUsedVgprs, stats.resourceUsage.numUsedSgprs,
+                             static_cast<size_t>(stats.resourceUsage.scratchMemUsageInBytes));
+                std::fwrite(text.data(), 1, text.size(), f);
+                std::fclose(f);
+            }
+        }
     return p;
 }
 

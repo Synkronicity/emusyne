@@ -149,6 +149,24 @@ float xenos_s_cos(const float a, const float b, const float ps) { return cos(a);
 vec4 xenos_splat(const float v) { return vec4(v); }
 float xenos_saturate_scalar(const float v) { return clamp(v, 0.0, 1.0); }
 
+// The rule above changes a product only where one factor is zero and the other infinite or NaN. So a pixel shader's
+// translation, which knows of most values that they are finite (xenos_shader_spirv.cpp's bounds), makes a factor zero only
+// where it may not be (`where`: 1 a component to look at) and its other factor is, then multiplies as the host does: these.
+// The rule on every product was a fifth of the GPU's time in Rise of the Tomb Raider.
+vec4 xenos_zero_by(const vec4 v, const vec4 other, const vec4 where) {
+    return mix(v, vec4(0.0), bvec4(uvec4(equal(other, vec4(0.0))) & uvec4(notEqual(where, vec4(0.0)))));
+}
+float xenos_zero_by_scalar(const float v, const float other) { return other == 0.0 ? 0.0 : v; }
+vec4 xenos_p_mul(const vec4 a, const vec4 b, const vec4 c) { return a * b; }
+vec4 xenos_p_mad(const vec4 a, const vec4 b, const vec4 c) { return a * b + c; }
+vec4 xenos_p_dp4(const vec4 a, const vec4 b, const vec4 c) { return vec4(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w); }
+vec4 xenos_p_dp3(const vec4 a, const vec4 b, const vec4 c) { return vec4(a.x * b.x + a.y * b.y + a.z * b.z); }
+vec4 xenos_p_dp2add(const vec4 a, const vec4 b, const vec4 c) { return vec4(a.x * b.x + a.y * b.y + c.x); }
+float xenos_p_muls(const float a, const float b) { return a * b; }
+// A value kept within a size: an infinity made that instead.
+vec4 xenos_within(const vec4 v, const float most) { return clamp(v, -most, most); }
+float xenos_within_scalar(const float v, const float most) { return clamp(v, -most, most); }
+
 float xenos_every_scalar(const float v) {
     return xenos_s_adds(v, v, v) + xenos_s_adds_prev(v, v, v) + xenos_s_muls(v, v, v) + xenos_s_muls_prev(v, v, v) +
            xenos_s_muls_prev2(v, v, v) + xenos_s_maxs(v, v, v) + xenos_s_mins(v, v, v) + xenos_s_seqs(v, v, v) +
@@ -158,7 +176,7 @@ float xenos_every_scalar(const float v) {
            xenos_s_rsqc(v, v, v) + xenos_s_rsqf(v, v, v) + xenos_s_rsq(v, v, v) + xenos_s_subs(v, v, v) +
            xenos_s_subs_prev(v, v, v) + xenos_s_sqrt(v, v, v) + xenos_s_mulsc(v, v, v) + xenos_s_addsc(v, v, v) +
            xenos_s_subsc(v, v, v) + xenos_s_sin(v, v, v) + xenos_s_cos(v, v, v) + xenos_saturate_scalar(v) +
-           xenos_s_maxas(v, v, v) + xenos_s_maxasf(v, v, v) + xenos_a0_round(v) + xenos_a0_floor(v);
+           xenos_s_maxas(v, v, v) + xenos_s_maxasf(v, v, v) + xenos_a0_round(v) + xenos_a0_floor(v) + xenos_zero_by_scalar(v, v) + xenos_p_muls(v, v) + xenos_within_scalar(v, v);
 }
 
 // The predicate p0 (0 or 1) and the operations that set it (Xenia's ucode.h definitions): each one's
@@ -467,6 +485,7 @@ vec4 xenos_every_op(const vec4 v) {
     return xenos_constant(0u) + xenos_constant_relative(0u, v.x) + xenos_v_dst(v, v, v) + xenos_v_maxa(v, v, v) +
            xenos_loop_address(0u, v.x, v.y, v.z) + xenos_loop_next(v.x, v.y, 1u) + (xenos_loop_runs(0u, v.x, v.y) ? 1.0 : 0.0) +
            xenos_guard(0u) + xenos_abs(v) + xenos_saturate(v) + xenos_v_add(v, v, v) + xenos_v_mul(v, v, v) +
+           xenos_within(v, v.x) + xenos_zero_by(v, v, v) + xenos_p_mul(v, v, v) + xenos_p_mad(v, v, v) + xenos_p_dp4(v, v, v) + xenos_p_dp3(v, v, v) + xenos_p_dp2add(v, v, v) +
            xenos_v_max(v, v, v) + xenos_v_min(v, v, v) + xenos_v_seq(v, v, v) + xenos_v_sgt(v, v, v) + xenos_v_sge(v, v, v) +
            xenos_v_sne(v, v, v) + xenos_v_frc(v, v, v) + xenos_v_trunc(v, v, v) + xenos_v_floor(v, v, v) +
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +

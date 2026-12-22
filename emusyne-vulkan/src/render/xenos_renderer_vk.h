@@ -202,6 +202,7 @@ private:
                                  std::string &error);
     // A vertex shader's `depth_export`: for a rectangle list (the recipe's prim 8), whose skeleton also works out corners.
     static constexpr u32 VERTEX_RECTANGLES = 8;
+    static constexpr u32 CONSTANTS_BOUNDED = 16; // in a pixel shader's (recipe::depth_export)
     // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
     // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
     using fetch_codes = std::array<u16, 16>;
@@ -223,7 +224,7 @@ private:
         // SQ_PROGRAM_CNTL PS_EXPORT_MODE (bits 27-30) has bit 0 set (recipe_of). 0 in packs made before
         // 2026-12-09 (the field was unused): their depth-exporting draws are made again. Bit 1: a
         // depth-only draw (RB_MODECONTROL 5) without that export, its pixel shader's kills not
-        // discarding (recipe_of).
+        // discarding (recipe_of). CONSTANTS_BOUNDED: the pixel shader's constants are of an ordinary size.
         u32 depth_export{};
         std::array<u32, 4> blend{}, color{}; // RB_BLENDCONTROL0-3; each colour attachment's VkFormat
         fetch_codes fetches{};

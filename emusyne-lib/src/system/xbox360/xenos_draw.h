@@ -58,6 +58,9 @@ struct shader {
     // of each thread).
     std::array<u64, 4> constants_read{};
     std::vector<std::pair<u16, u16>> constant_runs;
+    // The words of those it reads by name, as they lie in its runs (render_command::take_constants), each once: not what a
+    // register indexes, nor a component no instruction takes, which may hold anything.
+    std::vector<u16> constant_words;
     // The steps (by their place in the program) that fetch vertices, fetch textures, and export a colour: the capture asks for
     // each at every draw, and a shader has a few of them among tens of steps.
     std::vector<u16> vertex_steps, texture_steps, colour_steps;

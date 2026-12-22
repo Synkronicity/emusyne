@@ -1,6 +1,8 @@
 #include "xenos_shader_spirv.h"
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <tuple>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -22,6 +24,8 @@ constexpr std::string_view base_names[] = {
     "xenos_guard", "xenos_constant_relative", "xenos_a0_round", "xenos_a0_floor", "xenos_param_gen",
     "xenos_loop_runs", "xenos_loop_address", "xenos_loop_next", "xenos_texture_lod", "xenos_texture_weights", "xenos_gradients", "xenos_texture_2d_grad",
     "xenos_export_end", "xenos_texture_3d_grad", "xenos_texture_cube_grad",
+    "xenos_zero_by", "xenos_zero_by_scalar", "xenos_p_mul", "xenos_p_mad", "xenos_p_dp4", "xenos_p_dp3", "xenos_p_dp2add", "xenos_p_muls",
+    "xenos_within", "xenos_within_scalar",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -137,6 +141,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
     bool functions_found = ids[constant] && ids[absolute] && ids[saturate] && ids[texture_2d] && ids[texture_cube] && ids[texture_3d] && ids[generated] &&
                            ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && ids[texture_3d_grad] && ids[texture_cube_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : true) && ids[vertex_fetch] != 0 &&
                            (!exporter || ids[export_end_fn] != 0);
+    for (u32 n = zero_by; n <= keep_within_scalar; ++n) functions_found &= ids[n] != 0;
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -177,10 +182,105 @@ const ps_probe &probe_named() {
     }();
     return p;
 }
+
+// What is known of a value, a component each (a scalar's in the first): n up to 128: finite, and below 2^n in magnitude;
+// UNKNOWN: it may be infinite or NaN; and whether it is never below zero.
+constexpr u8 UNKNOWN = 255;
+struct range {
+    std::array<u8, 4> most{UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN};
+    std::array<bool, 4> positive{};
+    bool operator==(const range &) const = default;
+};
+constexpr range each(u8 n, bool positive = false) { return {{n, n, n, n}, {positive, positive, positive, positive}}; }
+constexpr u8 within(u32 n) { return n > 128 ? UNKNOWN : static_cast<u8>(n); }
+constexpr u8 sum(u8 a, u8 b) { return within(std::max(a, b) + 1u); }
+constexpr u8 product(u8 a, u8 b) { return within(u32{a} + b); }
+constexpr bool is_finite(u8 n) { return n <= 128; }
+// What an infinity is made, and a value as large (an overflow, a division by nothing): 2^64, over any reciprocal square root of
+// a normal float's.
+constexpr float LARGEST = 18446744073709551616.0f;
+constexpr u8 LARGEST_BOUND = 65;
+
+// A vector operation's result: its products' `p` (worked out with what is known of the pairs) and its sources.
+range vector_range(u32 op, const range &p, const range &a, const range &b, const range &c) {
+    range r;
+    const auto all = [&](u8 most, bool positive) { r = each(most, positive); };
+    for (u32 i = 0; i < 4; ++i) {
+        u8 &m = r.most[i];
+        bool &over = r.positive[i];
+        switch (op) {
+            case UCODE::V_ADD: m = sum(a.most[i], b.most[i]), over = a.positive[i] && b.positive[i]; break;
+            case UCODE::V_MUL: m = p.most[i], over = p.positive[i]; break;
+            case UCODE::V_MAD: m = sum(p.most[i], c.most[i]), over = p.positive[i] && c.positive[i]; break;
+            case UCODE::V_MAX: case UCODE::V_MAXA: m = std::max(a.most[i], b.most[i]), over = a.positive[i] || b.positive[i]; break;
+            case UCODE::V_MIN: m = std::max(a.most[i], b.most[i]), over = a.positive[i] && b.positive[i]; break;
+            case UCODE::V_SEQ: case UCODE::V_SGT: case UCODE::V_SGE: case UCODE::V_SNE: m = 1, over = true; break;
+            case UCODE::V_FRC: m = is_finite(a.most[i]) ? 1 : UNKNOWN, over = true; break;
+            case UCODE::V_TRUNC: m = a.most[i], over = a.positive[i]; break;
+            case UCODE::V_FLOOR: m = sum(a.most[i], 0), over = a.positive[i]; break;
+            case UCODE::V_CND_EQ: case UCODE::V_CND_GE: case UCODE::V_CND_GT:
+                m = std::max(b.most[i], c.most[i]), over = b.positive[i] && c.positive[i];
+                break;
+            default: break;
+        }
+    }
+    switch (op) {
+        case UCODE::V_DP4: all(within(std::max({p.most[0], p.most[1], p.most[2], p.most[3]}) + 2u), p.positive[0] && p.positive[1] && p.positive[2] && p.positive[3]); break;
+        case UCODE::V_DP3: all(within(std::max({p.most[0], p.most[1], p.most[2]}) + 2u), p.positive[0] && p.positive[1] && p.positive[2]); break;
+        case UCODE::V_DP2ADD: all(within(std::max({p.most[0], p.most[1], c.most[0]}) + 2u), p.positive[0] && p.positive[1] && c.positive[0]); break;
+        case UCODE::V_MAX4: all(std::max({a.most[0], a.most[1], a.most[2], a.most[3]}), a.positive[0] || a.positive[1] || a.positive[2] || a.positive[3]); break;
+        case UCODE::V_DST: r = {{1, p.most[1], a.most[2], b.most[3]}, {true, p.positive[1], a.positive[2], b.positive[3]}}; break;
+        case 18: { // cube
+            const u8 m = std::max({a.most[0], a.most[2], a.most[3]});
+            r = {{m, m, within(m + 1u), 3}, {false, false, true, true}};
+        } break;
+        default:
+            if (UCODE::vector_kills(op)) all(1, true);
+            break;
+    }
+    return r;
+}
+
+// A scalar's.
+struct scalar_range {
+    u8 most{UNKNOWN};
+    bool positive{};
+};
+// A scalar operation's result, a product's (`p`) apart; `bounded`: it may be infinite only as an overflow or a division by
+// nothing, or not at all, and is to be kept within LARGEST.
+scalar_range scalar_result(u32 op, scalar_range a, scalar_range b, scalar_range ps, scalar_range p, bool &bounded) {
+    const bool known = is_finite(a.most);
+    bounded = false;
+    switch (op) {
+        case 0: case 44: case 45: return {sum(a.most, b.most), a.positive && b.positive};
+        case 1: return {sum(a.most, ps.most), a.positive && ps.positive};
+        case 25: case 46: case 47: return {sum(a.most, b.most)};
+        case 26: return {sum(a.most, ps.most)};
+        case 2: case 3: case 42: case 43: return p;
+        case 5: case UCODE::S_MAXAS: case UCODE::S_MAXASF: return {std::max(a.most, b.most), a.positive || b.positive};
+        case 6: return {std::max(a.most, b.most), a.positive && b.positive};
+        case 7: case 8: case 9: case 10: return {1, true}; // the comparisons
+        case 11: return {known ? u8{1} : UNKNOWN, true}; // frcs
+        case 12: return a;
+        case 13: return {sum(a.most, 0), a.positive};
+        case 14: // exp
+            bounded = known && a.most > 6;
+            return {a.most <= 6 ? static_cast<u8>(1u << a.most) : UNKNOWN, true};
+        case 15: case 16: bounded = known && a.positive; return {}; // logc, log
+        case 17: case 19: bounded = known; return {UNKNOWN, a.positive}; // rcpc, rcp
+        case 18: return {known ? u8{128} : UNKNOWN, a.positive}; // rcpf: an infinity made 0
+        case 20: case 22: bounded = known && a.positive; return {UNKNOWN, true}; // rsqc, rsq
+        case 21: return {known && a.positive ? LARGEST_BOUND : UNKNOWN, true}; // rsqf
+        case 27: case 28: case 29: case 30: return {1, true}; // setp_eq to setp_ge
+        case 40: return {known && a.positive ? static_cast<u8>(a.most / 2 + 1) : UNKNOWN, true}; // sqrt
+        case 48: case 49: return {known ? u8{1} : UNKNOWN}; // sin, cos: at most 1
+        default: return UCODE::scalar_kills(op) ? scalar_range{1, true} : scalar_range{};
+    }
+}
 } // namespace
 
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
-                                                const u16 *fetch_codes) const {
+                                                const u16 *fetch_codes, bool bounded_constants) const {
     if (exporter && UCODE::exports_in_loop(program)) return {};
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
@@ -197,6 +297,33 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     const u32 zero_float = bound++, one_float = bound++, zero = bound++, zero_one = bound++, position_initial = bound++,
               ones = bound++;
     std::unordered_map<u32, u32> floats{{0u, zero_float}, {std::bit_cast<u32>(1.0f), one_float}};
+    // What is known of the values made so far (nothing of those not in it), and where their components come from: a shuffle's,
+    // a scalar's own; a component of its own otherwise. As (value << 2 | component), with what was done to its sign: NEGATED, or
+    // made ABSOLUTE.
+    constexpr u64 NEGATED = u64{1} << 63, ABSOLUTE = u64{1} << 62;
+    const auto place = [](u64 from) { return from & ~(NEGATED | ABSOLUTE); };
+    std::unordered_map<u32, range> ranges{{zero, each(0, true)}, {zero_float, each(0, true)}, {one_float, each(1, true)}, {ones, each(1, true)},
+                                          {zero_one, {{0, 1, 0, 0}, {true, true, true, true}}}};
+    using places = std::array<u64, 4>;
+    std::unordered_map<u32, places> origins;
+    const auto range_of = [&](u32 id) {
+        const auto found = ranges.find(id);
+        return found == ranges.end() ? range{} : found->second;
+    };
+    const auto note = [&](u32 id, const range &b) {
+        if (b != range{}) ranges[id] = b;
+        return id;
+    };
+    const auto origin_of = [&](u32 id) {
+        const auto found = origins.find(id);
+        const u64 own = u64{id} << 2;
+        return found == origins.end() ? places{own, own | 1, own | 2, own | 3} : found->second;
+    };
+    // The sums of squares made (dot products of a vector by itself, by where they are), of which components; and the reciprocal
+    // square roots, of which value.
+    std::unordered_map<u64, places> squares;
+    std::unordered_map<u64, u64> roots;
+    constexpr u64 NOWHERE = ~u64{};
     const auto float_constant = [&](float value) {
         auto [found, added] = floats.try_emplace(std::bit_cast<u32>(value), bound);
         if (added) put(constants, OpConstant, {type_float, bound++, std::bit_cast<u32>(value)});
@@ -226,7 +353,16 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     const auto shuffle = [&](u32 first, u32 second, std::array<u32, 4> lanes) {
         const u32 id = bound++;
         put(code, OpVectorShuffle, {type_vec4, id, first, second, lanes[0], lanes[1], lanes[2], lanes[3]});
-        return id;
+        const range a = range_of(first), b = range_of(second);
+        const places from_a = origin_of(first), from_b = origin_of(second);
+        range r;
+        places &from = origins[id];
+        for (u32 i = 0; i < 4; ++i) {
+            const bool other = lanes[i] >= 4;
+            const u32 lane = lanes[i] & 3;
+            r.most[i] = (other ? b : a).most[lane], r.positive[i] = (other ? b : a).positive[lane], from[i] = (other ? from_b : from_a)[lane];
+        }
+        return note(id, r);
     };
     // Write masks: bit 0 x .. bit 3 w.
     const auto masked = [&](u32 old, u32 value, u32 mask) {
@@ -247,13 +383,35 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         return keep ? shuffle(v, old, {keep & 1 ? 4u : 0u, keep & 2 ? 5u : 1u, keep & 4 ? 6u : 2u, keep & 8 ? 7u : 3u}) : v;
     };
 
+    // A pixel shader's products: Xenos's zero rule (xenos_mul_legacy) kept to the factors that may be infinite or NaN, each
+    // made zero where its other factor is zero; none for a square. An infinity a finite value can give (a reciprocal, a
+    // logarithm, an overflow) is made LARGEST there instead, which a zero makes zero as any other. (Not a vertex shader's: a
+    // draw's positions come out to the bit as another program's that makes the same ones.) XBOX360_ZERO_RULE=1 (a test
+    // switch): the rule on every product, and every read through its picks (below).
+    static const bool rule_everywhere = std::getenv("XBOX360_ZERO_RULE") && std::getenv("XBOX360_ZERO_RULE")[0] == '1';
+    const bool sparing = pixel && !rule_everywhere;
+    std::array<u32, 16> masks{};
+    const auto mask_of = [&](u32 mask) {
+        u32 &held = masks[mask];
+        if (!held) {
+            held = bound++;
+            const auto one = [&](u32 bit) { return mask & bit ? one_float : zero_float; };
+            put(constants, OpConstantComposite, {type_vec4, held, one(1), one(2), one(4), one(8)});
+        }
+        return held;
+    };
+
     std::array<u32, 64> r;
     r.fill(zero);
     // A depth export starts from the rasterised depth the skeleton put in x_depth.
     u32 depth_start = zero;
     if (pixel) {
-        for (u32 i = 0; i < std::min(interpolators, 16u); ++i) r[i] = call(interpolator, {uint_constant(i)});
-        if (param_gen < 64) r[param_gen] = call(param_gen_fn, {});
+        // (Kept to 2^40: finite, for the zero rule's sake.)
+        for (u32 i = 0; i < std::min(interpolators, 16u); ++i) {
+            r[i] = call(interpolator, {uint_constant(i)});
+            if (sparing) r[i] = note(call(keep_within, {r[i], float_constant(std::ldexp(1.0f, 40))}), each(41));
+        }
+        if (param_gen < 64) r[param_gen] = note(call(param_gen_fn, {}), each(16)); // window coordinates, and 0 to 1 within a point
         if (program.exports_depth && output_ids[PIXEL_DEPTH_OUTPUT]) {
             depth_start = bound++;
             put(code, OpLoad, {type_vec4, depth_start, output_ids[PIXEL_DEPTH_OUTPUT]});
@@ -288,27 +446,55 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     // A vertex shader's 62 the position, 0-15 the interpolators, 63 x_psize (point size, edge flag, kill).
     const auto output_of = [&](u32 dest) { return pixel ? (dest == 61 ? PIXEL_DEPTH_OUTPUT : dest) : dest == 62 ? 0u : dest == 63 ? 17u : 1u + dest; };
     const auto initial_of = [&](u32 o) { return !pixel && o == 0 ? position_initial : pixel && o == PIXEL_DEPTH_OUTPUT ? depth_start : zero; };
-    std::unordered_map<u32, u32> constant_rows;
-    const auto source = [&](const UCODE::alu::source &s) {
-        u32 v;
-        if (s.temporary) {
-            v = r[s.index];
-        } else if (s.relative) {
-            v = call(constant_relative, {uint_constant(s.index + (pixel ? 256u : 0u)), s.loop_relative ? aL : a0});
-        } else {
-            const u32 index = s.index + (pixel ? 256u : 0u);
-            u32 &held = constant_rows[index];
-            if (!held) held = call(constant, {uint_constant(index)});
-            v = held;
+    // What a product of two components can be: a square (both factors of one sign) is never negative; a component by the reciprocal of a length it is part
+    // of, up to 2 (that made LARGEST for a vector so small that its squares are nothing); a value by its own reciprocal
+    // square root, its square root.
+    const auto pair_range = [&](u8 a, bool a_positive, u64 a_from, u8 b, bool b_positive, u64 b_from) -> scalar_range {
+        scalar_range p{product(a, b), a_from == b_from || (a_positive && b_positive)};
+        if (!is_finite(a) || !is_finite(b)) return p;
+        for (const auto &[x, x_most, by] : {std::tuple{place(a_from), a, place(b_from)}, std::tuple{place(b_from), b, place(a_from)}}) {
+            const auto root = roots.find(by);
+            if (root == roots.end()) continue;
+            if (root->second == x) p.most = std::min<u8>(p.most, static_cast<u8>(x_most / 2 + 2));
+            if (const auto of = squares.find(root->second); of != squares.end() && std::ranges::find(of->second, x) != of->second.end()) p.most = std::min<u8>(p.most, 2);
         }
-        if (s.absolute) v = call(absolute, {v});
-        if (s.swizzle != std::array<u8, 4>{0, 1, 2, 3}) v = shuffle(v, v, {s.swizzle[0], s.swizzle[1], s.swizzle[2], s.swizzle[3]});
-        if (s.negate) {
-            const u32 id = bound++;
-            put(code, OpFNegate, {type_vec4, id, v});
-            v = id;
+        return p;
+    };
+    // A vector product's factors guarded in the components it uses, or 0 for an operation that is none; `p`: its products'.
+    const auto vector_product = [&](u32 op, u32 used, u32 s1, u32 s2, u32 s3, range &p) -> u32 {
+        const u32 plain = op == UCODE::V_MUL ? plain_mul : op == UCODE::V_MAD ? plain_mad : op == UCODE::V_DP4 ? plain_dp4 : op == UCODE::V_DP3 ? plain_dp3
+                          : op == UCODE::V_DP2ADD ? plain_dp2add : 0u;
+        const range x = range_of(s1), y = range_of(s2);
+        const places from_x = origin_of(s1), from_y = origin_of(s2);
+        for (u32 i = 0; i < 4; ++i) {
+            const scalar_range q = pair_range(x.most[i], x.positive[i], from_x[i], y.most[i], y.positive[i], from_y[i]);
+            p.most[i] = q.most, p.positive[i] = q.positive;
+        }
+        if (!sparing || !plain) return 0;
+        used = op == UCODE::V_DP4 ? 0xfu : op == UCODE::V_DP3 ? 7u : op == UCODE::V_DP2ADD ? 3u : used;
+        u32 first = 0, second = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            if (!((used >> i) & 1) || place(from_x[i]) == place(from_y[i])) continue;
+            if (!is_finite(x.most[i])) first |= 1u << i;
+            if (!is_finite(y.most[i])) second |= 1u << i;
+        }
+        const u32 f1 = first ? call(zero_by, {s1, s2, mask_of(first)}) : s1, f2 = second ? call(zero_by, {s2, s1, mask_of(second)}) : s2;
+        const u32 v = call(plain, {f1, f2, s3});
+        // A dot product by itself: the squares of which components.
+        const u32 terms = op == UCODE::V_DP4 ? 4u : op == UCODE::V_DP3 ? 3u : op == UCODE::V_DP2ADD && range_of(s3).positive[0] ? 2u : 0u;
+        if (op != UCODE::V_MUL && op != UCODE::V_MAD) origins[v] = {u64{v} << 2, u64{v} << 2, u64{v} << 2, u64{v} << 2};
+        if (terms && std::equal(from_x.begin(), from_x.begin() + terms, from_y.begin())) {
+            places of{NOWHERE, NOWHERE, NOWHERE, NOWHERE};
+            std::transform(from_x.begin(), from_x.begin() + terms, of.begin(), place);
+            squares[u64{v} << 2] = of;
         }
         return v;
+    };
+    const auto scalar_product = [&](u32 a, u32 b) {
+        const bool square = place(origin_of(a)[0]) == place(origin_of(b)[0]);
+        const u32 f1 = square || is_finite(range_of(a).most[0]) ? a : call_typed(type_float, zero_by_scalar, {a, b}),
+                  f2 = square || is_finite(range_of(b).most[0]) ? b : call_typed(type_float, zero_by_scalar, {b, a});
+        return call_typed(type_float, plain_muls, {f1, f2});
     };
 
     // Each guard's value at the draw (xenos_guard: 1 met, 0 not), read once.
@@ -323,22 +509,94 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         if (!held) held = bound++, put(code, OpFOrdEqual, {type_bool, held, value, wanted});
         return held;
     };
+    // The conditions one is made of (itself, where it is not several met together), in order.
+    std::unordered_map<u32, std::vector<u32>> parts;
+    const auto parts_of = [&](u32 met) {
+        const auto found = parts.find(met);
+        return found == parts.end() ? std::vector<u32>{met} : found->second;
+    };
     const auto both = [&](u32 a, u32 b) {
         if (!a || !b || a == b) return a ? a : b;
         u32 &held = together[{a, b}];
-        if (!held) held = bound++, put(code, OpLogicalAnd, {type_bool, held, a, b});
+        if (!held) {
+            held = bound++, put(code, OpLogicalAnd, {type_bool, held, a, b});
+            const std::vector<u32> x = parts_of(a), y = parts_of(b);
+            std::ranges::set_union(x, y, std::back_inserter(parts[held]));
+        }
         return held;
     };
+    // What each pick below chose between, and under which condition: a step that runs only where that condition is met reads
+    // the new value itself (`now`), not the pick. A program's jumps leave most of its writes under one, and each read had gone
+    // through its pick: a third of the instructions in Rise of the Tomb Raider's largest pixel shaders, and what is known of
+    // the new value lost with the old one's. `here`: the conditions of the step being written; `alike`: those of them that
+    // are the same for every pixel of the draw (guards), all a texture fetch's coordinates may go by, as its level comes from
+    // the pixels beside it, where the others need not be met.
+    struct picked {
+        u32 met, value, other;
+    };
+    std::unordered_map<u32, picked> picks;
+    std::vector<u32> here, alike;
+    const auto now_by = [&](u32 id, const std::vector<u32> &met) {
+        for (auto at = picks.find(id); !met.empty() && at != picks.end() && std::ranges::includes(met, parts_of(at->second.met)); at = picks.find(id)) id = at->second.value;
+        return id;
+    };
+    const auto now = [&](u32 id) { return now_by(id, here); };
     // `value` where the condition is met (0: always), else `other`.
     const auto pick_if = [&](u32 met, u32 type, u32 value, u32 other) {
+        // (Over an earlier pick on the same condition: over what that one kept.)
+        if (const auto under = picks.find(other); met && under != picks.end() && under->second.met == met) other = under->second.other;
         if (!met || value == other) return value;
         const u32 id = bound++;
         put(code, OpSelect, {type, id, met, value, other});
-        return id;
+        picks[id] = {met, value, other};
+        const range a = range_of(value), b = range_of(other);
+        range r;
+        for (u32 i = 0; i < 4; ++i) r.most[i] = std::max(a.most[i], b.most[i]), r.positive[i] = a.positive[i] && b.positive[i];
+        return note(id, r);
     };
+    std::unordered_map<u32, u32> constant_rows;
+    const range constant_bound = bounded_constants ? each(CONSTANT_BOUND) : range{};
+    const auto source = [&](const UCODE::alu::source &s) {
+        u32 v;
+        if (s.temporary) {
+            v = now(r[s.index]);
+        } else if (s.relative) {
+            v = call(constant_relative, {uint_constant(s.index + (pixel ? 256u : 0u)), s.loop_relative ? aL : a0});
+        } else {
+            const u32 index = s.index + (pixel ? 256u : 0u);
+            u32 &held = constant_rows[index];
+            if (!held) held = note(call(constant, {uint_constant(index)}), constant_bound);
+            v = held;
+        }
+        if (s.absolute) {
+            const u32 of = v;
+            v = call(absolute, {of});
+            range b = range_of(of);
+            b.positive = {true, true, true, true};
+            note(v, b);
+            places from = origin_of(of);
+            for (u64 &at : from) at = place(at) | ABSOLUTE;
+            origins[v] = from;
+        }
+        if (s.swizzle != std::array<u8, 4>{0, 1, 2, 3}) v = shuffle(v, v, {s.swizzle[0], s.swizzle[1], s.swizzle[2], s.swizzle[3]});
+        if (s.negate) {
+            const u32 id = bound++;
+            put(code, OpFNegate, {type_vec4, id, v});
+            range b = range_of(v);
+            b.positive = {};
+            note(id, b);
+            places from = origin_of(v);
+            for (u64 &at : from) at ^= NEGATED;
+            origins[id] = from;
+            v = id;
+        }
+        return v;
+    };
+
     // p0 as each jump on it found it (step::save_predicate), for the steps it jumps over.
     std::array<u32, 16> saved_p0;
     saved_p0.fill(zero_float);
+    const auto never_below = [](u32 sign) { return (sign & 3) == 0 || (sign & 3) == 3; };
     // The block being written (its label), and the loops open, innermost last: each one's header,
     // continue and merge blocks, the phis at its header for what its body writes (each with where
     // its value from the continue block goes, filled in at the loop's end), its counter (a float, 0
@@ -392,6 +650,11 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             if (st.predicated) all = both(all, condition(p_before, want));
             return met ? both(all, condition(met, one_float)) : all;
         };
+        here.clear(), alike.clear();
+        if (sparing && (st.what == UCODE::step::kind::alu || st.what == UCODE::step::kind::vertex_fetch || st.what == UCODE::step::kind::texture_fetch)) {
+            if (const u32 all = runs_here()) here = parts_of(all);
+            if (met) alike.push_back(condition(met, one_float));
+        }
         const auto keep = [&](u32 old, u32 value) { return pick_if(runs_here(), type_vec4, value, old); };
         const auto keep_scalar = [&](u32 old, u32 value) { return pick_if(runs_here(), type_float, value, old); };
         switch (st.what) {
@@ -518,25 +781,26 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
                 const u32 index = bound++;
-                put(code, OpCompositeExtract, {type_float, index, r[f.src_reg], f.src_component});
+                put(code, OpCompositeExtract, {type_float, index, now(r[f.src_reg]), f.src_component});
                 const u32 flags = (f.index_rounded ? 1u : 0u) | (f.is_signed ? 2u : 0u) | (f.integer ? 4u : 0u);
                 const u32 own = f.format < 64 && ids[vertex_fetch_first + f.format] ? vertex_fetch_first + f.format : 0;
                 const u32 v = own ? call(own, {index, uint_constant(f.slot), uint_constant(f.offset), uint_constant(f.stride), uint_constant(flags)})
                                   : call(vertex_fetch, {index, uint_constant(f.slot), uint_constant(f.offset), uint_constant(f.stride),
                                                         uint_constant(f.format), uint_constant(flags)});
-                r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
+                r[f.dst_reg] = keep(r[f.dst_reg], fetched(now(r[f.dst_reg]), v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::texture_fetch: {
                 const auto &f = st.tfetch;
                 u32 coord;
+                const u32 from = now_by(r[f.src_reg], alike);
                 if (f.dimension == 0 && f.query == 0) {
                     // A 1D fetch: (x, 0.5) into the 2D texture a row tall (the middle of its row,
                     // normalised or not).
                     const u32 half = bound++;
                     put(constants, OpConstantComposite, {type_vec4, half, zero_float, float_constant(0.5f), zero_float, zero_float});
-                    coord = shuffle(r[f.src_reg], half, {f.src_swizzle[0], 5u, 4u, 4u});
+                    coord = shuffle(from, half, {f.src_swizzle[0], 5u, 4u, 4u});
                 } else {
-                    coord = shuffle(r[f.src_reg], r[f.src_reg], {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
+                    coord = shuffle(from, from, {f.src_swizzle[0], f.src_swizzle[1], f.src_swizzle[2], f.src_swizzle[2]});
                 }
                 if (f.query == 4 || f.query == 5) {
                     // setGradientH or setGradientV: the source (x y z) kept for later fetches.
@@ -558,14 +822,28 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                                                          float_constant(f.offset[2] * 0.5f), zero_float});
                 }
                 const u32 known = uint_constant(fetch_codes && f.slot < 32 ? fetch_codes[f.slot] : 0u);
-                const u32 v = f.register_gradients
+                u32 v = f.register_gradients
                                   ? call(f.dimension == 3 ? texture_cube_grad : f.dimension == 2 ? texture_3d_grad : texture_2d_grad,
                                          {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, grad_h, grad_v, known})
                                   : f.query ? call(f.query == 1 ? texture_lod : f.query == 2 ? texture_weights : gradients,
                                                    {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset})
                                             : call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
                                                    {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, lod_of(f), tex_lod, known});
-                r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
+                // What a sample can be, where the draw's fetch constant says it (xenos_renderer::recipe_of).
+                if (fetch_codes && f.slot < 32 && !f.query) {
+                    const u32 code = fetch_codes[f.slot], most = code & FETCH_HALF;
+                    if (most == FETCH_HALF) {
+                        if (sparing) v = note(call(keep_within, {v, float_constant(131071.0f)}), each(17));
+                    } else if (most == FETCH_FINITE) {
+                        note(v, each(17));
+                    } else if (most == FETCH_UNIT) {
+                        // (Never below zero where its sign is unsigned or gamma.)
+                        range b = each(1);
+                        for (u32 i = 0; i < 4; ++i) b.positive[i] = never_below(code >> (2 * i));
+                        note(v, b);
+                    }
+                }
+                r[f.dst_reg] = keep(r[f.dst_reg], fetched(now(r[f.dst_reg]), v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::alu: {
                 const auto &a = st.op;
@@ -591,8 +869,30 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     const u32 n = UCODE::vector_sources(a.vector_op);
                     const u32 s1 = n >= 1 ? source(a.src[0]) : zero, s2 = n >= 2 ? source(a.src[1]) : zero,
                               s3 = vector_kill ? gate() : n >= 3 ? source(a.src[2]) : zero;
-                    v = call(vector_first + a.vector_op, {s1, s2, s3});
-                    if (a.vector_clamp) v = call(saturate, {v});
+                    const range x = range_of(s1), y = range_of(s2), z = range_of(s3);
+                    range p;
+                    v = vector_product(a.vector_op, vector_mask, s1, s2, s3, p);
+                    if (!v) v = call(vector_first + a.vector_op, {s1, s2, s3});
+                    range is = vector_range(a.vector_op, p, x, y, z);
+                    if (a.vector_clamp) {
+                        v = note(call(saturate, {v}), each(1, true));
+                    } else {
+                        // An overflow finite factors can make: kept within LARGEST.
+                        const bool wide = a.vector_op == UCODE::V_ADD || a.vector_op == UCODE::V_MUL || a.vector_op == UCODE::V_MAD;
+                        const u32 op = a.vector_op, of = wide ? vector_mask : op == UCODE::V_DP4 ? 0xfu : op == UCODE::V_DP3 ? 7u : op == UCODE::V_DP2ADD ? 3u : 0u;
+                        bool over = false, known = sparing && of;
+                        for (u32 i = 0; i < 4; ++i)
+                            if ((of >> i) & 1) {
+                                over |= !is_finite(is.most[i]);
+                                known &= is_finite(x.most[i]) && is_finite(y.most[i]) && (op != UCODE::V_MAD || is_finite(z.most[i]));
+                            }
+                        if (op == UCODE::V_DP2ADD) known &= is_finite(z.most[0]);
+                        if (over && known) {
+                            v = call(keep_within, {v, float_constant(LARGEST)});
+                            for (u8 &m : is.most) m = std::min(m, LARGEST_BOUND);
+                        }
+                        note(v, is);
+                    }
                     if (vector_predicate) p0 = keep_scalar(p0, call_typed(type_float, vector_predicate_first + a.vector_op, {s1, s2}));
                     if (a.vector_op == UCODE::V_MAXA) {
                         const u32 w = bound++;
@@ -600,12 +900,15 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                         a0_next = call_typed(type_float, a0_round, {w});
                     }
                 }
-                u32 scalar = ps;
+                u32 scalar = now(ps);
                 if (a.scalar_op != UCODE::S_RETAIN_PREV) {
                     const auto operand = [&](const UCODE::alu::source &o) {
-                        const u32 id = bound++;
-                        put(code, OpCompositeExtract, {type_float, id, source(o), o.component});
-                        return id;
+                        const u32 id = bound++, from = source(o);
+                        put(code, OpCompositeExtract, {type_float, id, from, o.component});
+                        const range all = range_of(from);
+                        const u64 at = origin_of(from)[o.component];
+                        origins[id] = {at, at, at, at};
+                        return note(id, each(all.most[o.component], all.positive[o.component]));
                     };
                     const u32 sa = a.scalar_operands >= 1 ? operand(a.scalar_a) : zero_float;
                     u32 sb = a.scalar_operands >= 2 ? operand(a.scalar_b) : zero_float;
@@ -614,7 +917,23 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                         put(code, OpCompositeExtract, {type_float, id, gate(), 0u});
                         sb = id;
                     }
-                    scalar = call_typed(type_float, scalar_first + a.scalar_op, {sa, sb, ps});
+                    const u32 op = a.scalar_op, last = now(ps), second = op == 1 || op == 3 || op == 26 ? last : sb;
+                    const bool times = op == 2 || op == 3 || op == 42 || op == 43, plus = op == 0 || op == 1 || op == 25 || op == 26 || (op >= 44 && op <= 47);
+                    const auto known_of = [&](u32 id) {
+                        const range all = range_of(id);
+                        return scalar_range{all.most[0], all.positive[0]};
+                    };
+                    const scalar_range x = known_of(sa), y = known_of(second);
+                    scalar = sparing && times ? scalar_product(sa, second) : call_typed(type_float, scalar_first + op, {sa, sb, last});
+                    bool bounded = false;
+                    scalar_range is = scalar_result(op, x, known_of(sb), known_of(last), pair_range(x.most, x.positive, origin_of(sa)[0], y.most, y.positive, origin_of(second)[0]), bounded);
+                    bounded |= (times || plus) && !is_finite(is.most) && is_finite(x.most) && is_finite(y.most);
+                    if (bounded && sparing) {
+                        scalar = call_typed(type_float, keep_within_scalar, {scalar, float_constant(LARGEST)});
+                        is.most = LARGEST_BOUND;
+                        if (op == 20 || op == 22) roots[u64{scalar} << 2] = place(origin_of(sa)[0]);
+                    }
+                    note(scalar, each(is.most, is.positive));
                     ps = keep_scalar(ps, scalar);
                     if (UCODE::scalar_sets_predicate(a.scalar_op))
                         p0 = keep_scalar(p0, call_typed(type_float, scalar_predicate_first + a.scalar_op, {sa}));
@@ -623,13 +942,21 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 }
                 if (a0_next) a0 = keep_scalar(a0, a0_next);
                 u32 sv = 0;
-                if (scalar_mask) sv = call(splat, {a.scalar_clamp ? call_typed(type_float, saturate_scalar, {scalar}) : scalar});
+                if (scalar_mask) {
+                    const range all = range_of(scalar);
+                    sv = call(splat, {a.scalar_clamp ? call_typed(type_float, saturate_scalar, {scalar}) : scalar});
+                    note(sv, a.scalar_clamp ? each(1, true) : each(all.most[0], all.positive[0]));
+                    if (!a.scalar_clamp) {
+                        const u64 at = origin_of(scalar)[0];
+                        origins[sv] = {at, at, at, at};
+                    }
+                }
                 if (a.exporting && !pixel && a.vector_dest >= 32 && a.vector_dest < 62) {
                     // eA (32) and eM0-eM4 (33-37): the memory export, which the CPU makes
                     // (xenos_export.h), or the exporter's compute shader.
                     if (exporter && a.vector_dest <= 37) {
                         u32 &slot = a.vector_dest == 32 ? ea : em[a.vector_dest - 33];
-                        u32 e = slot;
+                        u32 e = now(slot);
                         if (vector_mask) e = masked(e, v, vector_mask);
                         if (scalar_mask) e = masked(e, sv, scalar_mask);
                         if (one_mask) e = masked(e, ones, one_mask);
@@ -646,15 +973,15 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 } else if (a.exporting) {
                     const u32 o = output_of(a.vector_dest);
                     const u32 initial = initial_of(o);
-                    u32 e = out[o] ? out[o] : initial;
+                    u32 e = now(out[o] ? out[o] : initial);
                     if (vector_mask) e = masked(e, v, vector_mask);
                     if (scalar_mask) e = masked(e, sv, scalar_mask);
                     if (one_mask) e = masked(e, ones, one_mask);
                     if (zero_mask) e = masked(e, zero, zero_mask);
                     if (vector_mask | scalar_mask | one_mask | zero_mask) out[o] = keep(out[o] ? out[o] : initial, e);
                 } else {
-                    if (vector_mask) r[a.vector_dest] = keep(r[a.vector_dest], masked(r[a.vector_dest], v, vector_mask));
-                    if (scalar_mask) r[a.scalar_dest] = keep(r[a.scalar_dest], masked(r[a.scalar_dest], sv, scalar_mask));
+                    if (vector_mask) r[a.vector_dest] = keep(r[a.vector_dest], masked(now(r[a.vector_dest]), v, vector_mask));
+                    if (scalar_mask) r[a.scalar_dest] = keep(r[a.scalar_dest], masked(now(r[a.scalar_dest]), sv, scalar_mask));
                 }
             } break;
         }

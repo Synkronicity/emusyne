@@ -1982,6 +1982,28 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
         while (i < s->constants && (s->constants_read[i >> 6] >> (i & 63) & 1)) ++i;
         s->constant_runs.emplace_back(static_cast<u16>(first), static_cast<u16>(i - first));
     }
+    std::array<u8, 256> named{}; // a bit a component
+    const auto name = [&](const UCODE::alu::source &o, u32 lanes) {
+        if (o.temporary || o.relative || o.loop_relative) return;
+        for (u32 i = 0; i < 4; ++i)
+            if ((lanes >> i) & 1) named[std::min(o.index, 255u)] |= static_cast<u8>(1u << (o.swizzle[i] & 3));
+    };
+    if (s->parsed)
+        for (const auto &st : s->program.steps) {
+            if (st.what != UCODE::step::kind::alu) continue;
+            const auto &a = st.op;
+            const u32 sources = UCODE::vector_sources(a.vector_op);
+            const bool by_component = a.vector_op <= UCODE::V_CND_GT;
+            const u32 lanes = by_component ? a.vector_mask : a.vector_op == UCODE::V_DP3 ? 7u : a.vector_op == UCODE::V_DP2ADD ? 3u : 0xfu;
+            for (u32 k = 0; k < sources; ++k) name(a.src[k], a.vector_op == UCODE::V_DP2ADD && k == 2 ? 1u : lanes);
+            if (a.scalar_op == UCODE::S_RETAIN_PREV) continue;
+            if (a.scalar_operands >= 1) name(a.scalar_a, 1u << a.scalar_a.component);
+            if (a.scalar_operands >= 2) name(a.scalar_b, 1u << a.scalar_b.component);
+        }
+    u32 at = 0;
+    for (const auto &[first, count] : s->constant_runs)
+        for (u32 i = 0; i < 4u * count; ++i, ++at)
+            if ((named[first + i / 4] >> (i & 3)) & 1) s->constant_words.push_back(static_cast<u16>(at));
     return s;
 }
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {

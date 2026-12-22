@@ -60,7 +60,7 @@ u64 nanoseconds(clock_type::duration d) {
 // words, the words), then its recipes, all as the host stores them. A file that is anything else is
 // not used, and the next save replaces it. A change to what a recipe means takes a new magic.
 struct pack_header {
-    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '2'};
+    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '3'};
     u32 shaders{}, recipes{};
     u64 check{}; // FNV-1a over the bytes after the header
 };
@@ -236,7 +236,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     const auto &generator = !s->pixel                     ? (depth_export & VERTEX_RECTANGLES ? *renderer.rectangle_generator : *renderer.vertex_generator)
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
-    std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches).data());
+    std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches).data(), depth_export & CONSTANTS_BOUNDED);
     // XBOX360_SPIRV_LOAD=folder (a test's): a shader there by its hash in place of the translator's.
     if (static const char *from = test_env("XBOX360_SPIRV_LOAD"); from) {
         char path[512];
@@ -324,7 +324,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         }
         if (j.interp) {
             // (Metal's own cache keeps what it compiled: none of ours there.)
-            p = renderer.make_pipeline(j.r, renderer.interp_vs, j.r.depth_export ? renderer.interp_fs_depth : renderer.interp_fs, j.pass,
+            p = renderer.make_pipeline(j.r, renderer.interp_vs, j.r.depth_export & 3 ? renderer.interp_fs_depth : renderer.interp_fs, j.pass,
                                        j.unblended, renderer.interp_cache ? renderer.interp_cache : which < caches.size() ? caches[which] : VK_NULL_HANDLE,
                                        renderer.interp_layout);
         } else {
@@ -334,27 +334,6 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                    : VK_NULL_HANDLE;
         }
         const auto end = clock_type::now();
-        // XBOX360_SHADER_ISA=folder (with VK_AMD_shader_info): each pipeline's shaders' statistics and disassembly, by hash.
-        static const char *isa = std::getenv("XBOX360_SHADER_ISA");
-        static const auto info = isa ? reinterpret_cast<PFN_vkGetShaderInfoAMD>(vkGetDeviceProcAddr(renderer.device, "vkGetShaderInfoAMD")) : nullptr;
-        if (info && p && !j.interp)
-            for (const VkShaderStageFlagBits stage : {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT}) {
-                VkShaderStatisticsInfoAMD stats{};
-                size_t n = sizeof stats;
-                info(renderer.device, p, stage, VK_SHADER_INFO_TYPE_STATISTICS_AMD, &n, &stats);
-                size_t bytes = 0;
-                if (info(renderer.device, p, stage, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, nullptr) != VK_SUCCESS) continue;
-                std::string text(bytes, 0);
-                info(renderer.device, p, stage, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, text.data());
-                char path[512];
-                std::snprintf(path, sizeof path, "%s/%016llx.txt", isa, static_cast<unsigned long long>(stage == VK_SHADER_STAGE_VERTEX_BIT ? j.r.vs : j.r.ps));
-                if (FILE *f = std::fopen(path, "wb")) {
-                    std::fprintf(f, "; vgprs %u, sgprs %u, scratch %zu bytes, code size in the statistics\n", stats.resourceUsage.numUsedVgprs, stats.resourceUsage.numUsedSgprs,
-                                 static_cast<size_t>(stats.resourceUsage.scratchMemUsageInBytes));
-                    std::fwrite(text.data(), 1, text.size(), f);
-                    std::fclose(f);
-                }
-            }
         // XBOX360_PIPELINE_TIMES=1: each pipeline a compile thread built, how long it took and its shaders.
         static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
         if (each)
@@ -437,8 +416,9 @@ void xenos_renderer::open_pack() {
     if (read_file(p.path, file) && file.size() >= sizeof(pack_header)) {
         pack_header header;
         std::memcpy(&header, file.data(), sizeof header);
-        // A pack of before 2026-12-22 (01) names no fetch's conversion in its recipes: its shaders are kept, the recipes made again.
-        const bool older = !std::memcmp(header.magic, "XENOSP01", sizeof header.magic);
+        // A pack of before 2026-12-22 (01, 02) names no fetch's conversion in its recipes, or no bounds of what its shaders read:
+        // its shaders are kept, the recipes made again.
+        const bool older = !std::memcmp(header.magic, "XENOSP01", sizeof header.magic) || !std::memcmp(header.magic, "XENOSP02", sizeof header.magic);
         bool good = (older || !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic)) &&
                     header.check == fnv(0xcbf29ce484222325ull, file.data() + sizeof header, file.size() - sizeof header);
         size_t at = sizeof header;
