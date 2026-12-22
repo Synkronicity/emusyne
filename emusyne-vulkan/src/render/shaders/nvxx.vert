@@ -83,13 +83,18 @@ vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
     const vec2 gx = (d1 * e2.y - d2 * p.e1.y) / p.area, gy = (d2 * p.e1.x - d1 * e2.x) / p.area;
     // The rectangle's half pixel, as the image's.
     const vec2 half_pixel = p.corner - trunc(p.corner);
-    const vec2 moved = mix(vec2(0.0), half_pixel, equal(abs(half_pixel), vec2(0.5))) * (1.0 - 0.5 / pc.edge_half);
+    vec2 moved = mix(vec2(0.0), half_pixel, equal(abs(half_pixel), vec2(0.5))) * (1.0 - 0.5 / pc.edge_half);
+    // A picture kept at the console's size (pass_sizes 0x8000 alone) has the whole of the console's half pixels in it
+    // and is read as the card reads it, neither its corner nor its step moved: Splinter Cell: Double Agent lays 64x64
+    // and 32x32 glows over its scene half a texel in, which moved put them two pixels right of the console's.
+    const bool console_picture = pc.pass_sizes[stage] == 0x8000u;
+    if (console_picture) moved = vec2(0.0);
     const vec2 by = xy - from + moved;
     vec2 t = here.xy + gx * by.x + gy * by.y;
     // The step: the coordinate at the rectangle's corner, of a picture read whole (pass_sizes: width, height, its texels
     // the coordinate's units or not; 0 for one that is no render target).
     const uint size = pc.pass_sizes[stage];
-    if (size != 0u) {
+    if (size != 0u && !console_picture) {
         const vec2 texels = vec2(size & 0x7fffu, (size >> 16) & 0x7fffu);
         const vec2 unit = (size & 0x80000000u) != 0u ? vec2(1.0) : 1.0 / texels;
         const vec2 to_corner = p.corner - trunc(transformed[first].xy * 16.0) / 16.0;

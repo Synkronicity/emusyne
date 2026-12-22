@@ -3127,6 +3127,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     find_fog_writer();
     // Draw both: each draw's state again for its mirror pass into a console-size copy, at twin_state_base on.
     const bool mirror_on = mirroring();
+    const bool console_sources = mirror_on || detecting(); // small targets may be read at the console's size
     const size_t twin_state_base = states.size();
     if (mirror_on) [[unlikely]] {
         states.reserve(twin_state_base * 2);
@@ -3297,8 +3298,33 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     size_t next_switch = 0;
     const NVxx::graphics::render_command *switch_at =
         work.texture_switches.empty() ? nullptr : commands.data() + work.texture_switches.front().command;
-    for (const auto &recorded : commands) {
-        if (&recorded == switch_at) [[unlikely]] {
+    // Draw both: a run of clears and draws into one small target is recorded twice, the second time (mirror_pass) into its
+    // console-size copy, which reads the copies of the small targets it samples (twin_reads): one pass for each, not
+    // one for each draw (a frame of Fable took 4.7 ms of GPU time so, 3.9 now, 3.2 without the copies).
+    gpu_surface *mirror_of = nullptr;
+    size_t mirror_begin = 0, mirror_end = 0, mirror_draw = 0; // the run's commands and its first prepared draw
+    const auto in_mirror_run = [&](const NVxx::graphics::render_command &next) {
+        return &next != switch_at && !std::holds_alternative<NVxx::graphics::report_capture_t>(next) &&
+               !std::holds_alternative<NVxx::graphics::blit_capture_t>(next) &&
+               get_surface(NVxx::command_surface(next)) == mirror_of;
+    };
+    for (size_t at = 0;; ++at) {
+        if (mirror_on) [[unlikely]] {
+            if (mirror_pass && at == mirror_end) {
+                end_run();
+                mirror_pass = false;
+                mirror_of = nullptr;
+            } else if (!mirror_pass && mirror_of && (at == commands.size() || !in_mirror_run(commands[at]))) {
+                end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
+                mirror_end = at;
+                at = mirror_begin;
+                next_draw = mirror_draw;
+                mirror_pass = true;
+            }
+        }
+        if (at == commands.size()) break;
+        const auto &recorded = commands[at];
+        if (&recorded == switch_at && !mirror_pass) [[unlikely]] {
             end_run();
             switch_at = switch_textures(work, next_switch);
         }
@@ -3321,18 +3347,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     report->serial});
             continue;
         }
-        // Draw both: a clear or draw into a small target is recorded twice, the second time (mirror_pass) into its
-        // console-size copy, which reads the copies of the small targets it samples (twin_reads).
-        gpu_surface *mirror_of = nullptr;
-        const size_t draw_at = next_draw;
-        for (u32 mirror = 0; mirror < 2; ++mirror) {
-        mirror_pass = mirror != 0;
         twin_reads = twin_read::none;
-        if (mirror_pass) {
-            if (!mirror_of || !mirror_of->twin) break;
-            end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
-            next_draw = draw_at;
-        }
         const auto &surface = NVxx::command_surface(recorded);
         gpu_surface *target = mirror_pass ? mirror_of->twin : get_surface(surface);
         if (!target) continue;
@@ -3345,11 +3360,17 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     if (!target->twin_valid) {
                         end_pass();
                         resync_twin(command_buffer, *target);
+                        mirror_of = nullptr; // the copy holds what the run has drawn so far
                     }
-                    mirror_of = target;
+                    if (!mirror_of) {
+                        mirror_of = target;
+                        mirror_begin = at;
+                        mirror_draw = next_draw;
+                    }
                 }
-            } else if (target->twin) {
-                target->twin_valid = false; // written once only: a blit, or no longer such a target
+            } else {
+                if (target->twin) target->twin_valid = false; // written once only: a blit, or no longer such a target
+                mirror_of = nullptr;
             }
         }
         // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
@@ -3506,6 +3527,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                (static_cast<u32>(NVxx::lod_bias_of(command.stages[stage])) & 0xffff) << shift;
                     }
         }
+        // A target of the console's size, below: its fragments pick a first level's nearest texel (snapped()).
+        if (target->sixths != render_sixths) [[unlikely]]
+            if (std::any_of(std::begin(command.stages), std::end(command.stages), first_level_nearest))
+                states[draw.state_index].params[15] |= snap_bit;
         twin_reads = mirror_pass ? twin_read::mirror
                      : mirror_on && !mirror_of && command.records >= 3 && command.records <= 6 && command.parts.empty() &&
                                screen_shape_draw(command) // not a surface in the scene: Yager's sea is one square
@@ -3715,6 +3740,16 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
         if (noting) [[unlikely]] note_write(*target, command);
+        // A target of the console's size reads its textures as at 1x: the nearest filter takes the texel of the console's
+        // its coordinate lies in, at that texel's centre, where a finer one's edge lay half a texel off (Need for Speed:
+        // Most Wanted's depths packed in colors). So through a filter that takes one texel of a mipmapped texture's first
+        // level, the host sampler's choice at 1x (Karaoke Revolution's 128x256 picture shrunk to 64x128).
+        if (target->sixths != render_sixths) [[unlikely]]
+            for (u32 stage = 0; stage < 4; ++stage) {
+                u32 &info = states[draw.state_index].tex_info[stage][2];
+                info &= ~stage_finer_mask;
+                if (first_level_nearest(command.stages[stage])) info |= stage_nearest;
+            }
         std::memcpy(static_cast<u8 *>(state_map) + draw.state_index * state_stride,
                     &states[draw.state_index], sizeof(draw_state_gpu));
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
@@ -3845,6 +3880,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     !compares_reads(command, stage)) {
                                     const auto &info = states[draw.state_index].tex_info[stage];
                                     push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
+                                    if (console_sources) [[unlikely]]
+                                        if (const gpu_surface *source = sampled_surface(command.stages[stage]);
+                                            source && source->sixths == scale_one)
+                                            push.pass_sizes[stage] = 1u << 15; // nvxx.vert console_picture
                                 }
                         }
                         // Not a picture drawn from another: pass_coordinates places those (Silent Hill 2's pause, a scene's copy).
@@ -3935,7 +3974,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // Back faces' vertices, a signed blend or pulled elements: the rest are recorded with none of them in mind.
         if (draw.alone | (fragment.words[41] & signed_bit)) record_draw.template operator()<true>();
         else record_draw.template operator()<false>();
-        }
     }
     mirror_pass = false;
     twin_reads = twin_read::none;

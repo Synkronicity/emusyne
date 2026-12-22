@@ -2368,8 +2368,7 @@ std::vector<NVxx_renderer::target_info> NVxx_renderer::held_targets() const {
 
 // The target held_targets named: several of other sizes or kinds may share its address, zeta, pitch and format. One
 // no longer held as it was (resized since) reads the latest drawn of those that share them.
-bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32> &destination) {
-    finish_render();
+NVxx_renderer::gpu_surface *NVxx_renderer::held_target(const target_info &target) {
     gpu_surface *same = nullptr, *latest = nullptr;
     for (auto &[key, surface] : surfaces) {
         if (!surface.color || surface.color_offset != target.color_offset || surface.zeta_offset != target.zeta_offset ||
@@ -2380,10 +2379,25 @@ bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32>
             same = &surface;
         if (!latest || surface.drawn > latest->drawn) latest = &surface;
     }
-    gpu_surface *read = same ? same : latest;
+    return same ? same : latest;
+}
+
+bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32> &destination) {
+    finish_render();
+    gpu_surface *read = held_target(target);
     if (!read) return false;
     destination.resize(static_cast<size_t>(read->width) * read->height);
     return read_surface_pixels(*read, destination.data());
+}
+
+bool NVxx_renderer::read_target_whole(const target_info &target, std::vector<u32> &destination, u32 &width, u32 &height) {
+    finish_render();
+    gpu_surface *read = held_target(target);
+    if (!read) return false;
+    width = scaled(read->width, read->sixths);
+    height = scaled(read->height, read->sixths);
+    destination.resize(static_cast<size_t>(width) * height);
+    return read_image_rgba(read->color, read->color_layout, width, height, destination.data());
 }
 
 bool NVxx_renderer::read_latest_target(u32 color_offset, target_info &target, std::vector<u32> &destination) {
