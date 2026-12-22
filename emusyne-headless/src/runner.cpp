@@ -7,8 +7,11 @@
 #include "xbox360_game_content.h"
 #include "xbox_game_content.h"
 #include "helpers/xbe_patch.h"
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
 #include "stb_image_write.h"
 
 namespace headless {
@@ -268,6 +271,28 @@ static bool unbind_headless_resource(machine_instance &machine, const run_config
 }
 
 } // namespace
+
+namespace {
+// The host calls a machine makes from its VM, by function (its place from run_game, for a symbol listing).
+struct host_call_times {
+    struct entry { u64 calls{}; std::chrono::steady_clock::duration time{}, worst{}; };
+    std::mutex lock;
+    std::unordered_map<uintptr_t, entry> by;
+    void note(uintptr_t fn, std::chrono::steady_clock::duration took) {
+        const std::lock_guard held(lock);
+        entry &e = by[fn];
+        ++e.calls;
+        e.time += took;
+        e.worst = std::max(e.worst, took);
+    }
+    ~host_call_times() {
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        for (const auto &[fn, e] : by)
+            std::fprintf(stderr, "[host calls] run_game %+lld: %llu calls, %.1f ms, the worst %.1f\n",
+                         static_cast<long long>(fn - reinterpret_cast<uintptr_t>(&run_game)), static_cast<unsigned long long>(e.calls), ms(e.time), ms(e.worst));
+    }
+};
+}
 
 i32 run_game(const run_config &input_config)
 {
@@ -697,7 +722,14 @@ i32 run_game(const run_config &input_config)
     if (cfg.el1 && !el1::set_host_service(el1::host_service::host_call,
             {nullptr, sizeof(el1::host_call_request), +[](void *, void *request) noexcept {
                 const auto &call = *static_cast<el1::host_call_request *>(request);
-                return call.fn(call.context);
+                // EMUSYNE_HOST_CALLS=1: each function's calls and their time, told as the program ends.
+                static const bool counted = test_env("EMUSYNE_HOST_CALLS") != nullptr;
+                if (!counted) return call.fn(call.context);
+                static host_call_times times;
+                const auto from = std::chrono::steady_clock::now();
+                const int answer = call.fn(call.context);
+                times.note(reinterpret_cast<uintptr_t>(call.fn), std::chrono::steady_clock::now() - from);
+                return answer;
             }}))
         fprintf(stderr, "[el1] could not install the host-call service\n");
 #if defined(JSM_VULKAN) && (EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox))
