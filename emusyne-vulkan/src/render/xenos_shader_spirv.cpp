@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <map>
 #include <unordered_map>
 
 namespace UCODE = XBOX360::XENOS::UCODE;
@@ -13,7 +14,7 @@ enum : u32 {
     OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
     OpFunctionCall = 57, OpLoad = 61, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
-    OpFNegate = 127, OpPhi = 245, OpLoopMerge = 246, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpReturn = 253
+    OpFNegate = 127, OpLogicalAnd = 167, OpSelect = 169, OpFOrdEqual = 180, OpPhi = 245, OpLoopMerge = 246, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpReturn = 253
 };
 constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
@@ -310,6 +311,29 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
 
     // Each guard's value at the draw (xenos_guard: 1 met, 0 not), read once.
     std::unordered_map<i32, u32> guard_values;
+    // A condition (a value of 0 or 1 and which it is to be) as a boolean, and conditions met together, each made once and
+    // used by every write under it. Each write had picked its new value or the old once a condition, one after another, each
+    // comparing again: nested jumps made three selects a write, 394 in one of Rise of the Tomb Raider's vertex shaders, and
+    // AMD's compiler took 45 s over it.
+    std::map<std::pair<u32, u32>, u32> conditions, together;
+    const auto condition = [&](u32 value, u32 wanted) {
+        u32 &held = conditions[{value, wanted}];
+        if (!held) held = bound++, put(code, OpFOrdEqual, {type_bool, held, value, wanted});
+        return held;
+    };
+    const auto both = [&](u32 a, u32 b) {
+        if (!a || !b || a == b) return a ? a : b;
+        u32 &held = together[{a, b}];
+        if (!held) held = bound++, put(code, OpLogicalAnd, {type_bool, held, a, b});
+        return held;
+    };
+    // `value` where the condition is met (0: always), else `other`.
+    const auto pick_if = [&](u32 met, u32 type, u32 value, u32 other) {
+        if (!met || value == other) return value;
+        const u32 id = bound++;
+        put(code, OpSelect, {type, id, met, value, other});
+        return id;
+    };
     // p0 as each jump on it found it (step::save_predicate), for the steps it jumps over.
     std::array<u32, 16> saved_p0;
     saved_p0.fill(zero_float);
@@ -329,6 +353,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         std::vector<phi> phis;
         std::unordered_map<u32, u32> constant_rows;
         std::unordered_map<i32, u32> guard_values;
+        std::map<std::pair<u32, u32>, u32> conditions, together;
     };
     std::vector<open_loop> loops;
     const ps_probe &probe = probe_named();
@@ -354,23 +379,19 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         }
         // The new value kept only where each saved predicate it asks for is that value (the jumps on
         // p0 over it not taken there), then its own predicate, then its guard.
-        const auto saved_picks = [&](u32 v, u32 old, bool scalar) {
+        const auto jumps_met = [&] {
+            u32 all = 0;
             for (u32 k = 0; k < 16; ++k)
-                if ((st.saved >> k) & 1)
-                    v = scalar ? call_typed(type_float, pick_scalar, {v, old, saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float})
-                               : call(pick, {v, old, saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float});
-            return v;
+                if ((st.saved >> k) & 1) all = both(all, condition(saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float));
+            return all;
         };
-        const auto keep = [&](u32 old, u32 value) {
-            u32 v = saved_picks(value, old, false);
-            v = st.predicated ? call(pick, {v, old, p_before, want}) : v;
-            return met ? call(pick, {v, old, met, one_float}) : v;
+        const auto runs_here = [&] {
+            u32 all = jumps_met();
+            if (st.predicated) all = both(all, condition(p_before, want));
+            return met ? both(all, condition(met, one_float)) : all;
         };
-        const auto keep_scalar = [&](u32 old, u32 value) {
-            u32 v = saved_picks(value, old, true);
-            v = st.predicated ? call_typed(type_float, pick_scalar, {v, old, p_before, want}) : v;
-            return met ? call_typed(type_float, pick_scalar, {v, old, met, one_float}) : v;
-        };
+        const auto keep = [&](u32 old, u32 value) { return pick_if(runs_here(), type_vec4, value, old); };
+        const auto keep_scalar = [&](u32 old, u32 value) { return pick_if(runs_here(), type_float, value, old); };
         switch (st.what) {
             case UCODE::step::kind::export_end:
                 // The export's end, where this step runs (xenos_export.comp); what was written cleared
@@ -387,7 +408,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             case UCODE::step::kind::save_predicate: {
                 // Inside other jumps' ranges: p0 where their steps run, else its range's neutral value.
                 const u32 neutral = st.neutral ? one_float : zero_float;
-                saved_p0[st.save & 15] = st.never ? neutral : st.saved ? saved_picks(p0, neutral, true) : p0;
+                saved_p0[st.save & 15] = st.never ? neutral : pick_if(jumps_met(), type_float, p0, neutral);
             } break;
             case UCODE::step::kind::loop_start: {
                 // What the body writes, up to its loop_end (nested loops' bodies too).
@@ -457,7 +478,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 l.outer_al = aL;
                 aL = call_typed(type_float, loop_address, {uint_constant(st.loop), l.counter, l.outer_al, st.repeat ? one_float : zero_float});
                 // Inside jumps on p0's ranges: none of its iterations where their saved predicates skip it.
-                const u32 runs = st.saved ? saved_picks(met ? met : one_float, zero_float, true) : met ? met : one_float;
+                const u32 runs = pick_if(jumps_met(), type_float, met ? met : one_float, zero_float);
                 const u32 go = call_typed(type_bool, loop_runs, {uint_constant(st.loop), l.counter, runs});
                 put(code, OpLoopMerge, {l.merge, l.cont, 0});
                 put(code, OpBranchConditional, {go, body_label, l.merge});
@@ -465,6 +486,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 block = body_label;
                 l.constant_rows = constant_rows;
                 l.guard_values = guard_values;
+                l.conditions = conditions;
+                l.together = together;
                 loops.push_back(std::move(l));
             } break;
             case UCODE::step::kind::loop_end: {
@@ -487,6 +510,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 aL = l.outer_al;
                 constant_rows = std::move(l.constant_rows);
                 guard_values = std::move(l.guard_values);
+                conditions = std::move(l.conditions);
+                together = std::move(l.together);
             } break;
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
@@ -554,10 +579,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 // the helper discards only through it (a predicated call still runs, its result kept or not).
                 const auto gate = [&] {
                     if (!kills) return zero; // never discards: the instruction's result kept alone
-                    const u32 one = call(splat, {one_float});
-                    u32 g = saved_picks(one, zero, false);
-                    g = st.predicated ? call(pick, {g, zero, p_before, want}) : g;
-                    return met ? call(pick, {g, zero, met, one_float}) : g;
+                    return pick_if(runs_here(), type_vec4, ones, zero);
                 };
                 // a0 as this instruction sets it: written once its sources are all read.
                 u32 a0_next = 0;
