@@ -67,6 +67,14 @@ template<class Check> void voice_pcm_tests(Check check) {
     check(XBOX::APU::VOICE::render_pcm(record,mix,headroom,filter,ended,&data,source::read),"stereo nonzero loop accepted");
     bool correct=true;for(u32 n=0;n<32;++n)correct&=mix[n]==(n%2?512:768) && mix[32+n]==(n%2?768:896);
     check(correct && record[0x58/4]==0xff000002,"stereo routes and per-bin headroom survive repeated short loops");
+    { // An empty one-shot sound, its last sample its length less one: ends at once, unheard, reading nothing.
+        auto empty=make_record(0x50000000);empty[1]&=~0x02000000u;empty[0x5c/4]=0xffffff;empty[0x54/4]|=1u<<21;
+        std::array<i64,1024> silent{};auto state=playing(empty);bool empty_ended=false;
+        source sound{};for(auto &byte:sound.bytes)byte=0x40;
+        check(XBOX::APU::VOICE::render_pcm(empty,silent,headroom,state,empty_ended,&sound,source::read) && empty_ended &&
+              !(empty[0x54/4]&(1u<<21)) && !sound.calls && std::all_of(silent.begin(),silent.end(),[](i64 v){return v==0;}),
+              "an empty one-shot sound ends at once");
+    }
     // A failed sample read must not publish a partial frame.
     const auto original=record;const auto old_mix=mix;data.calls=0;data.fail_on=1;
     check(!XBOX::APU::VOICE::render_pcm(record,mix,headroom,filter,ended,&data,source::read) && record==original && mix==old_mix,"failed sample read preserves output and cursor");
