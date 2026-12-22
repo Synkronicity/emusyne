@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include <utility>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -47,10 +48,25 @@ struct xenos_host_renderer {
 
     // The scan-out's picture, composed on the GPU (renderer_port::present): a frontend that imports
     // the display slot's image (the GUI, as the OG Xbox's) sets share_display; acquire_display gives
-    // the newest published slot, held until release_display. Headless takes its pixels
+    // the newest published slot (`due_by`, steady-clock ns: the newest to be seen by then, where the
+    // newest of all is due later), held until release_display. Headless takes its pixels
     // (take_picture). Pictures composed and those drawn from the GPU's copy, for metrics.
     std::atomic<bool> share_display{false};
-    bool acquire_display(host_shown_display &shown);
+    bool acquire_display(host_shown_display &shown, u64 due_by = 0);
+    // The window's pacing, as NVxx_host_renderer's: a wait for a picture published since `since`, or for every one due by
+    // `due_by` to be there; a picture drawn by the window (the others were never shown); how late after their due times
+    // pictures are published (percentiles of the last 256); the field's grid (renderer_port::field_due).
+    bool wait_display_since(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
+    bool wait_display_due(u64 due_by, std::chrono::steady_clock::time_point until);
+    void mark_shown(u32 slot, u64 sequence);
+    [[nodiscard]] u64 never_shown() const { return unshown.load(std::memory_order_relaxed); }
+    u64 newest_due() { std::lock_guard guard(display_lock); return newest_display >= 0 ? displays[newest_display].due : 0; }
+    [[nodiscard]] u64 display_due_lag() const { return due_lag.load(std::memory_order_relaxed); }
+    [[nodiscard]] u64 display_due_lag_p50() const { return due_lag_p50.load(std::memory_order_relaxed); }
+    [[nodiscard]] u64 display_due_lag_p90() const { return due_lag_p90.load(std::memory_order_relaxed); }
+    std::atomic<u64> field_due{0};
+    std::atomic<u64> frame_due{0}; // the fixed clock's stamps, which this machine's pictures do not carry: 0
+    [[nodiscard]] u64 due_now() const { return field_due.load(std::memory_order_relaxed); }
     void release_display(u32 slot);
     std::atomic<u64> presented{0}, presented_from_gpu{0};
 
@@ -82,6 +98,8 @@ private:
         u64 ticket{}, due{}; // a picture composed before its flip (present_request::hold), and when the one shown is to be seen
         u32 address{};
         bool waiting{};      // composed and held: no flip to it yet
+        bool shown{};        // drawn by the window
+        std::chrono::steady_clock::time_point published{};
         xenos_renderer::display_image image;
     };
     std::mutex display_lock;
@@ -89,6 +107,14 @@ private:
     std::array<display_record, xenos_renderer::display_slots> displays{};
     i32 newest_display{-1};
     u64 present_sequence{}, published_sequence{};
+    // Pictures on their way (sequence, due), and the latest due time asked for: what a wait by due time knows of.
+    std::array<std::pair<u64, u64>, 8> dues{};
+    u32 dues_next{};
+    u64 seen_due{};
+    void expect(u64 sequence, u64 due); // under display_lock
+    std::atomic<u64> unshown{0}, due_lag{0}, due_lag_p50{0}, due_lag_p90{0};
+    std::array<u64, 256> due_lags{};
+    u32 due_lags_next{};
     // From a game's flip to its picture's publishing here (ready for the window), in microseconds, and the flips whose
     // picture never came (a newer one's did): printed at the end, and every 600 pictures where XBOX360_FLIP_STATS is set.
     struct flip_stats {

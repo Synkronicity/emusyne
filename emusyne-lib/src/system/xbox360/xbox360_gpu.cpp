@@ -191,15 +191,21 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
     return true;
 }
 
-u64 core::soft_deadline(u64 now) const {
+bool core::field_at(u64 now, flip_catcher::field &f) const {
     const display_hold hold(*this);
     u64 lines = 0, first = 0, blank_start = 0;
-    if (!frame_num || !crtc_lines(lines, first, blank_start) || blank_start <= first) return now;
+    if (!frame_num || !crtc_lines(lines, first, blank_start) || blank_start <= first) return false;
     const u64 at = frame_time(now), start = first * frame_num / lines, half = (blank_start - first) * frame_num / lines / 2;
     // The last one at or before now, until that field's hard deadline; then the next.
-    const u64 next = next_after(at, start, frame_num);
-    if (next >= frame_num && at < next - frame_num + half) return machine_time(next - frame_num);
-    return machine_time(next);
+    u64 field = next_after(at, start, frame_num);
+    if (field >= frame_num && at < field - frame_num + half) field -= frame_num;
+    f = {machine_time(field), machine_time(field + half), machine_time(field + frame_num)};
+    return true;
+}
+
+bool core::vblank_pending() const {
+    const display_hold hold(*this);
+    return vblank_occurred;
 }
 
 // The line compare's line as an offset into the frame: the desktop line (+0x6538 bits 0-12) less

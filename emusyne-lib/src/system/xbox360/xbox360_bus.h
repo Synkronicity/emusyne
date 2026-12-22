@@ -201,6 +201,12 @@ struct core final : jsm_system {
     void swap_compose();
     // A flip now: counted, and (into r) which and when, and when its picture is to be seen.
     void flipped(XENOS::present_request &r);
+    // Which field each flip's picture is for and when it is seen, in real time (flip_catcher). XBOX360_FLIP_CATCHER=0: every
+    // flip by its own time against its field's scanout alone. display_follows: the frontend's display has a variable refresh.
+    flip_catcher catcher;
+    std::mutex catcher_lock;
+    std::atomic<bool> display_follows{false};
+    [[nodiscard]] u64 steady_at(u64 machine) const; // a machine time on the host's steady clock, ns
     // Flips by when they came: before their field's soft deadline, in the vertical blank's first 0.2 ms or later in it, or
     // after it (before the hard one), how late the latest: a vertical blank's handler that runs late shows here.
     std::array<std::atomic<u64>, 3> flips_by{};

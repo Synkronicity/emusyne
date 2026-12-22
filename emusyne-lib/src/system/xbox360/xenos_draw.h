@@ -686,8 +686,7 @@ struct present_request {
     u64 frame{};                             // the scan-out's number (XBOX360_FILM)
     // The game's flips up to the one this picture is of, and when that one was (steady clock, ns).
     u64 flips{}, flip_at{};
-    // When it is to be seen: its field's soft deadline (active scanout's start, after its vertical blank), or a later
-    // flip's own time up to the hard deadline (halfway through scanout); after that the next field's (steady clock, ns).
+    // When it is to be seen (steady clock, ns): flip_catcher's.
     u64 due{};
     // A number of the machine's own for a picture composed before its flip (hold: kept back until renderer_port::show).
     u64 ticket{};
@@ -717,6 +716,9 @@ struct present_request {
 // The host renderer's slots, filled by its attach (xenos_host_renderer_vk.cpp).
 struct renderer_port {
     void *context{};
+    // When the current field's picture is to be seen (steady clock, ns): the pictures' grid, whatever each one's own time
+    // (present_request::due). Set at each vertical blank in real time; 0: none.
+    std::atomic<u64> *field_due{};
     // The recorded commands handed over (taken from the vector): the job's number.
     u64 (*flush)(void *context, command_list &commands){};
     // Waits for a job and writes its resolves' bytes into RAM (on the renderer's side: nothing it

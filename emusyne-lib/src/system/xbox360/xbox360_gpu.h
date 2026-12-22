@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <deque>
 
+#include "system/xbox360/xbox360_flip_catcher.h"
 #include "helpers/emu_rdtsc.h"
 #include "helpers/int.h"
 #include "xbox360_bar_registers.h"
@@ -188,9 +189,11 @@ struct core {
     u64 vblanks{}, vblank_at{}, vblanks_merged{}, vblanks_unseen{}; // unseen: raised with the last not acknowledged yet
     bool display_events(u64 now, char *why, size_t why_size);
     [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
-    // The soft deadline (active scanout's start) of the field a flip at `now` is for: the one whose hard deadline (halfway
-    // through scanout) is still to come, so before `now` where the flip is late for it.
-    [[nodiscard]] u64 soft_deadline(u64 now) const;
+    // The field a flip at `now` is for: the one whose hard deadline (halfway through its active scanout) is the next to come,
+    // so begun already where the flip is late for it. False before a mode is set.
+    [[nodiscard]] bool field_at(u64 now, flip_catcher::field &f) const;
+    // Whether the last vertical blank's interrupt is not acknowledged yet.
+    [[nodiscard]] bool vblank_pending() const;
     [[nodiscard]] bool vline_frame_offset(u64 lines, u64 first, u64 blank_start, u64 &offset) const;
     // The line compare (+0x6538): set when the line counter enters it, D1MODE_VLINE_STATUS
     // (+0x653C) bit 0 until bit 4 is written there; the summary at +0x6544 bit 16.

@@ -443,6 +443,10 @@ void core::reset() {
         park_seen = park_sleeps = park_quick = park_timeouts = park_ticks = {};
         park_sites.store(0, std::memory_order_relaxed);
         barrier_count.store(0, std::memory_order_relaxed);
+        {
+            const std::lock_guard catching(catcher_lock);
+            catcher = {};
+        }
         for (auto *n : {&barriers_met, &barriers_alone, &barriers_waited, &barriers_late}) n->store(0, std::memory_order_relaxed);
         barrier_since.fill(0);
     }
@@ -1730,6 +1734,14 @@ void core::free_stop() {
     std::fprintf(stderr, "[xbox360] flips within 0.2 ms of the vertical blank %llu, later but before their soft deadline %llu, after it %llu (the latest by %.2f ms)\n",
                  static_cast<unsigned long long>(flips_by[0].load()), static_cast<unsigned long long>(flips_by[1].load()), static_cast<unsigned long long>(flips_by[2].load()),
                  flip_latest.load() / 3.2e6);
+    if (catcher.by_soft + catcher.late)
+        std::fprintf(stderr, "[xbox360] flips by their field's soft deadline %llu (%llu after another for the same field), later and seen at once %llu "
+                             "(%llu from the vertical blank's handler), left to the next field %llu, off the blank on a variable refresh display %llu; "
+                             "the soft deadline %.0f ms after scanout starts, returned to it %llu times\n",
+                     static_cast<unsigned long long>(catcher.by_soft), static_cast<unsigned long long>(catcher.superseded),
+                     static_cast<unsigned long long>(catcher.late), static_cast<unsigned long long>(catcher.handler_late),
+                     static_cast<unsigned long long>(catcher.next_field), static_cast<unsigned long long>(catcher.followed),
+                     static_cast<double>(catcher.buffer) / flip_catcher::MILLISECOND, static_cast<unsigned long long>(catcher.resets));
     std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, at a frame's end %llu\n",
                  static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_at_end.load()));
     if (xenos_gpu.vblanks_merged) std::fprintf(stderr, "[xbox360] vertical blanks that fell together with a later one: %llu\n", static_cast<unsigned long long>(xenos_gpu.vblanks_merged));
@@ -3174,14 +3186,36 @@ bool core::swap_current(const swap_surface &s) const {
     return true;
 }
 
+u64 core::steady_at(u64 machine) const {
+    const u64 now = rt_machine_at(host_clock.counter());
+    const i64 at = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return static_cast<u64>(std::max<i64>(at + static_cast<i64>(machine - now) * 5 / 16, 1));
+}
+
 void core::flipped(XENOS::present_request &r) {
     const u64 now = rt_machine_at(host_clock.counter());
     const u64 at = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     flip_at.store(at, std::memory_order_relaxed);
     r.flips = flips.fetch_add(1, std::memory_order_acq_rel) + 1;
     r.flip_at = at;
-    const u64 soft = xenos_gpu.soft_deadline(now);
-    r.due = soft > now ? at + (soft - now) * 5 / 16 : at;
+    flip_catcher::field f{now, now, now};
+    const bool shown = xenos_gpu.field_at(now, f);
+    const u64 soft = f.start;
+    u64 due = std::max(soft, now);
+    static const bool by_field = !(test_env("XBOX360_FLIP_CATCHER") && test_env("XBOX360_FLIP_CATCHER")[0] == '0');
+    if (by_field && shown && pictures_at_flip()) {
+        // The vertical blank's handler: a guest thread's flip inside an interrupt, or before that blank is acknowledged.
+        const bool handler = tls_cpu && (xenos_gpu.vblank_pending() || iic.blocks[tls_cpu->regs.pir].in_service_count);
+        const std::lock_guard held(catcher_lock);
+        const u64 buffer = catcher.buffer;
+        due = catcher.flip(now, f, handler, display_follows.load(std::memory_order_relaxed));
+        if (catcher.buffer > buffer)
+            std::fprintf(stderr, "[xbox360 video] the game's flips come %.2f ms after scanout starts: its pictures are now due %.0f ms after it\n",
+                         static_cast<double>(now - f.start) / flip_catcher::MILLISECOND, static_cast<double>(catcher.buffer) / flip_catcher::MILLISECOND);
+        else if (catcher.buffer < buffer)
+            std::fprintf(stderr, "[xbox360 video] the game's flips no longer come from its vertical blank's handler: pictures due as scanout starts again\n");
+    }
+    r.due = at + (due - now) * 5 / 16;
     if (soft < now) {
         flips_by[2].fetch_add(1, std::memory_order_relaxed);
         for (u64 was = flip_latest.load(std::memory_order_relaxed); now - soft > was && !flip_latest.compare_exchange_weak(was, now - soft, std::memory_order_relaxed);) {}
@@ -3286,6 +3320,16 @@ bool core::clock_display() {
     }
     if (xenos_gpu.vblanks != before) {
         const u64 real = rt_machine_at(host_clock.counter());
+        // The field this blank leads into: when its picture is to be seen, the grid the window paces to.
+        if (auto *grid = xenos_gpu.cp.renderer.field_due) {
+            flip_catcher::field f{};
+            u64 due = 0;
+            if (pictures_at_flip() && xenos_gpu.field_at(xenos_gpu.vblank_at, f)) {
+                const std::lock_guard held(catcher_lock);
+                due = steady_at(catcher.soft(f));
+            }
+            grid->store(due, std::memory_order_relaxed);
+        }
         late_blank.note(real > xenos_gpu.vblank_at ? real - xenos_gpu.vblank_at : 0, frames);
         // XBOX360_VBLANK_LOG=1: when each was due and went out, in ms of the machine's and the host's clock.
         static const bool log = test_env("XBOX360_VBLANK_LOG") != nullptr;
@@ -5664,6 +5708,14 @@ void core::scan_out() {
         XENOS::present_request r{};
         picture_request(s, r);
         r.flips = picture_flips, r.flip_at = picture_flip_at;
+        // The surface as it stands at the frame's end is the coming scanout's.
+        if (flip_catcher::field f{}; pictures_at_flip()) {
+            const u64 now = rt_machine_at(host_clock.counter());
+            if (xenos_gpu.field_at(now, f)) {
+                const std::lock_guard held(catcher_lock);
+                r.due = steady_at(std::max(now, catcher.soft(f)));
+            }
+        }
         // Shown at its flip already and unchanged since: nothing to compose.
         bool there = false;
         if (pictures_at_flip()) {

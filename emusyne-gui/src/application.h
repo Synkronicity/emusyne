@@ -571,6 +571,9 @@ struct imgui_emusyne_app {
     bool xbox_frames_due() const;
     u64 xbox_stamp() const;
     u64 xbox_field_due() const;
+    template<class R, class F> R with_paced_renderer(R none, F &&use) const;
+    u64 xbox_newest_due() const; // the newest picture's due time (steady-clock ns; 0: none)
+    u64 xbox_never_shown() const; // pictures a newer one's time came before
     u64 xbox_frame_period_ns() const;
     u64 xbox_held_theta(u64 latch_lead, u64 refresh_ns);
     void retake_host_display();

@@ -3095,7 +3095,7 @@ bool imgui_emusyne_app::host_display_sharing() const
 bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display &shown)
 {
 #if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
-    if (which == jsm::systems::XBOX360 && x360_host_renderer && x360_host_renderer->acquire_display(shown)) {
+    if (which == jsm::systems::XBOX360 && x360_host_renderer && x360_host_renderer->acquire_display(shown, host_display_due_by)) {
         host_display_owner = jsm::systems::XBOX360;
         return true;
     }
@@ -3312,36 +3312,47 @@ void imgui_emusyne_app::show_host_display()
 static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
 static u64 g_window_backlog; // presents for a refresh another present was already for: one queued behind it
 
+// `use` with the renderer whose pictures the window paces, the Xbox's or the Xbox 360's; `none` where neither runs.
+template<class R, class F> R imgui_emusyne_app::with_paced_renderer(R none, [[maybe_unused]] F &&use) const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX && xbox_host_renderer) return use(*xbox_host_renderer);
+#endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (which == jsm::systems::XBOX360 && x360_host_renderer) return use(*x360_host_renderer);
+#endif
+    return none;
+}
+
 // The fields' grid: the current field's scheduled time (the fixed clock: its frame's stamp).
 u64 imgui_emusyne_app::xbox_field_due() const
 {
-#if EMUSYNE_HAS_CORE(xbox)
-    if (which != jsm::systems::XBOX || !xbox_host_renderer) return 0;
-    const u64 field = xbox_host_renderer->field_due.load(std::memory_order_relaxed);
-    return field ? field : xbox_host_renderer->due_now();
-#else
-    return 0;
-#endif
+    return with_paced_renderer(u64{0}, [](auto &r) {
+        const u64 field = r.field_due.load(std::memory_order_relaxed);
+        return field ? field : r.due_now();
+    });
 }
 
 u64 imgui_emusyne_app::xbox_stamp() const
 {
-#if EMUSYNE_HAS_CORE(xbox)
-    return which == jsm::systems::XBOX && xbox_host_renderer ? xbox_host_renderer->due_now() : 0;
-#else
-    return 0;
-#endif
+    return with_paced_renderer(u64{0}, [](auto &r) { return r.due_now(); });
 }
 
 u64 imgui_emusyne_app::xbox_frame_period_ns() const
 {
 #if EMUSYNE_HAS_CORE(xbox)
-    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return 0;
-    const double fps = static_cast<const XBOX::core *>(fsys->sys)->pios.display.display.fps;
-    return fps > 1 ? u64(1e9 / fps) : 0;
-#else
-    return 0;
+    if (fsys && fsys->sys && which == jsm::systems::XBOX) {
+        const double fps = static_cast<const XBOX::core *>(fsys->sys)->pios.display.display.fps;
+        return fps > 1 ? u64(1e9 / fps) : 0;
+    }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (fsys && fsys->sys && which == jsm::systems::XBOX360 && fsys->output.display) {
+        const double fps = fsys->output.display->fps;
+        return fps > 1 ? u64(1e9 / fps) : 0;
+    }
+#endif
+    return 0;
 }
 
 // theta: how long before the refresh a picture's scheduled capture must be to show at it. The captures are on a
@@ -3353,7 +3364,10 @@ u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
     static struct { u64 theta, waiting_since, called_at; } hold{};
     const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-    const u64 lag = xbox_display_due_lag_p50();
+    // How late after their due times pictures come: the Xbox's by their median, as they come close together. The 360's
+    // renderer is still drawing at the flip, by an amount that changes from picture to picture, so by all but one in fifty.
+    // Measured on a 60 Hz display (Ridge Racer 6): 99% of pictures on successive refreshes, 91 to 93% by the median.
+    const u64 lag = which == jsm::systems::XBOX360 ? xbox_display_due_lag() : xbox_display_due_lag_p50();
     const u64 want = latch_lead + lag;
     if (hold.called_at && now - hold.called_at > 250'000'000) hold = {};
     hold.called_at = now;
@@ -3390,12 +3404,12 @@ u64 imgui_emusyne_app::xbox_held_theta(u64 latch_lead, u64 refresh_ns)
 // its slot is imported and it is the same size; otherwise the earlier one.
 void imgui_emusyne_app::retake_host_display()
 {
-#if EMUSYNE_HAS_CORE(xbox)
+#if EMUSYNE_HAS_CORE(xbox) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
     auto &copy = host_display_copy;
-    if (which != jsm::systems::XBOX || !xbox_host_renderer || !copy.image || !copy.written) return;
+    if (!with_paced_renderer(false, [](auto &) { return true; }) || !copy.image || !copy.written) return;
     int &held = host_display_held[(host_display_frames + host_display_held.size() - 1) % host_display_held.size()];
     host_shown_display shown;
-    if (!xbox_host_renderer->acquire_display(shown, host_display_due_by)) return;
+    if (!acquire_host_display(shown)) return;
     const u64 current = host_display_source ? host_display_source_sequence : copy.sequence;
     const auto &imported = host_display_imports[shown.slot];
     const u32 levels = copy.prescale == 1 && shown.sixths != host_shown_display::sixths_one
@@ -3414,11 +3428,14 @@ void imgui_emusyne_app::retake_host_display()
 
 // The window shows the Xbox's display, composed on another thread, as the machine runs: its frames
 // need little time of their own, and may present late in a refresh.
-#if EMUSYNE_HAS_CORE(xbox)
+#if EMUSYNE_HAS_CORE(xbox) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
 bool imgui_emusyne_app::paces_xbox_display() const
 {
-    return xbox_host_renderer && xbox_host_renderer->share_display.load(std::memory_order_relaxed) && fsys &&
-           fsys->run_state == FSS_play;
+    // Test builds: EMUSYNE_TEST_X360_UNPACED shows the Xbox 360's newest picture at each refresh, as before 2026-12-21.
+    static const bool x360_unpaced = test_env("EMUSYNE_TEST_X360_UNPACED") != nullptr;
+    if (x360_unpaced && which == jsm::systems::XBOX360) return false;
+    return fsys && fsys->run_state == FSS_play &&
+           with_paced_renderer(false, [](auto &r) { return r.share_display.load(std::memory_order_relaxed); });
 }
 
 bool imgui_emusyne_app::follows_xbox_frames() const
@@ -3432,32 +3449,42 @@ bool imgui_emusyne_app::follows_xbox_frames() const
 void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point since,
                                           std::chrono::steady_clock::time_point until)
 {
-    if (xbox_host_renderer) xbox_host_renderer->wait_display_since(since, until);
+    with_paced_renderer(false, [&](auto &r) { return r.wait_display_since(since, until); });
 }
 
 bool imgui_emusyne_app::xbox_frames_due() const
 {
-    return xbox_host_renderer && xbox_host_renderer->frame_due.load(std::memory_order_relaxed) != 0;
+    return with_paced_renderer(false, [](auto &r) { return r.frame_due.load(std::memory_order_relaxed) != 0; });
 }
 
 u64 imgui_emusyne_app::xbox_display_due_lag() const
 {
-    return xbox_host_renderer ? xbox_host_renderer->display_due_lag() : 0;
+    return with_paced_renderer(u64{0}, [](auto &r) { return r.display_due_lag(); });
 }
 
 u64 imgui_emusyne_app::xbox_display_due_lag_p50() const
 {
-    return xbox_host_renderer ? xbox_host_renderer->display_due_lag_p50() : 0;
+    return with_paced_renderer(u64{0}, [](auto &r) { return r.display_due_lag_p50(); });
 }
 
 u64 imgui_emusyne_app::xbox_display_due_lag_p90() const
 {
-    return xbox_host_renderer ? xbox_host_renderer->display_due_lag_p90() : 0;
+    return with_paced_renderer(u64{0}, [](auto &r) { return r.display_due_lag_p90(); });
 }
 
 void imgui_emusyne_app::wait_xbox_display_due(u64 due_by, std::chrono::steady_clock::time_point until)
 {
-    if (xbox_host_renderer) xbox_host_renderer->wait_display_due(due_by, until);
+    with_paced_renderer(false, [&](auto &r) { return r.wait_display_due(due_by, until); });
+}
+
+u64 imgui_emusyne_app::xbox_newest_due() const
+{
+    return with_paced_renderer(u64{0}, [](auto &r) { return r.newest_due(); });
+}
+
+u64 imgui_emusyne_app::xbox_never_shown() const
+{
+    return with_paced_renderer(u64{0}, [](auto &r) { return r.never_shown(); });
 }
 #else
 bool imgui_emusyne_app::paces_xbox_display() const { return false; }
@@ -3468,6 +3495,8 @@ u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
 u64 imgui_emusyne_app::xbox_display_due_lag_p50() const { return 0; }
 u64 imgui_emusyne_app::xbox_display_due_lag_p90() const { return 0; }
 void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
+u64 imgui_emusyne_app::xbox_newest_due() const { return 0; }
+u64 imgui_emusyne_app::xbox_never_shown() const { return 0; }
 #endif
 
 // The window's image for the display at a frame's size, sampled as the frame shows, with levels
@@ -3531,6 +3560,12 @@ void imgui_emusyne_app::record_host_display_copy(void *command_buffer)
     if (host_display_owner == jsm::systems::XBOX && xbox_host_renderer) {
         const int slot = host_display_held[(host_display_frames + host_display_held.size() - 1) % host_display_held.size()];
         if (slot >= 0) xbox_host_renderer->mark_shown(u32(slot), host_display_source_sequence);
+    }
+#endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+    if (host_display_owner == jsm::systems::XBOX360 && x360_host_renderer) {
+        const int slot = host_display_held[(host_display_frames + host_display_held.size() - 1) % host_display_held.size()];
+        if (slot >= 0) x360_host_renderer->mark_shown(u32(slot), host_display_source_sequence);
     }
 #endif
     const auto command = static_cast<VkCommandBuffer>(command_buffer);
@@ -3626,6 +3661,8 @@ u64 imgui_emusyne_app::xbox_display_due_lag() const { return 0; }
 u64 imgui_emusyne_app::xbox_display_due_lag_p50() const { return 0; }
 u64 imgui_emusyne_app::xbox_display_due_lag_p90() const { return 0; }
 void imgui_emusyne_app::wait_xbox_display_due(u64, std::chrono::steady_clock::time_point) {}
+u64 imgui_emusyne_app::xbox_newest_due() const { return 0; }
+u64 imgui_emusyne_app::xbox_never_shown() const { return 0; }
 bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return false; }
 void imgui_emusyne_app::record_host_display_copy(void *) {}
 #endif
@@ -22349,6 +22386,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
             static_cast<XBOX::core *>(app.fsys->sys)->test_capture_us = capture_us ? u64(std::clamp(std::atoll(capture_us), 0LL, 8000LL)) : 0;
         }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX360)
+            static_cast<XBOX360::core *>(app.fsys->sys)->display_follows.store(app.vrr_display, std::memory_order_relaxed);
+#endif
         paced_refresh = paces_to_refresh ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
         app.host_display_due_by = 0;
         u64 due_boundary = 0;
@@ -22422,13 +22463,11 @@ static int vulkan_main(imgui_emusyne_app &app) {
             const double fps = app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0;
             const auto limit = std::chrono::microseconds(fps > 0.0 ? std::max<i64>(16000, i64(1.25e6 / fps)) : 16000);
             app.wait_xbox_display(frames_seen_at, now + limit);
-#if EMUSYNE_HAS_CORE(xbox)
-            if (app.real_time() && app.xbox_host_renderer) { // a picture shows from its scheduled time, never before
-                const u64 due = app.xbox_host_renderer->newest_due();
+            if (app.real_time()) { // a picture shows from its scheduled time, never before
+                const u64 due = app.xbox_newest_due();
                 const u64 at = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
                 if (due > at && due - at < 20'000'000) std::this_thread::sleep_for(std::chrono::nanoseconds(due - at));
             }
-#endif
         }
         frames_seen_at = std::chrono::steady_clock::now();
         const u64 frame_began = SDL_GetTicksNS();
@@ -22651,10 +22690,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
             continue;
         }
         app.record_host_display_copy(cb); // the Xbox display's newest frame into the window's image
-#if EMUSYNE_HAS_CORE(xbox)
-        if (app.xbox_host_renderer && app.real_time()) {
+#if EMUSYNE_HAS_CORE(xbox) || (EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN))
+        if (app.real_time() && app.xbox_stamp()) {
             static u64 logged_at = 0, logged_backlog = 0, logged_unshown = 0, logged_held = 0;
-            const u64 now = SDL_GetTicksNS(), unshown = app.xbox_host_renderer->never_shown();
+            const u64 now = SDL_GetTicksNS(), unshown = app.xbox_never_shown();
             if (now - logged_at >= 10'000'000'000ull &&
                 (unshown != logged_unshown || g_window_backlog != logged_backlog || refreshes_held != logged_held)) {
                 std::fprintf(stderr, "[window] Xbox pictures never shown (a newer one's time came first) %llu; presents "

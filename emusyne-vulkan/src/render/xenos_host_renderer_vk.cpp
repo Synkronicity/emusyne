@@ -36,6 +36,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     call_host = host_call;
     queued = 0;
     cp->renderer.context = this;
+    cp->renderer.field_due = &field_due;
     cp->renderer.flush = &flush_hook;
     cp->renderer.settle = &settle_hook;
     cp->renderer.write_later = &write_later_hook;
@@ -168,8 +169,10 @@ i32 xenos_host_renderer::claim_display(const X::present_request &r) {
     }
     if (best < 0) return best;
     display_record &d = displays[best];
+    if (d.sequence && !d.shown && !d.waiting) unshown.fetch_add(1, std::memory_order_relaxed);
     d.composing = true;
     d.waiting = false;
+    d.sequence = d.due = 0; // (no picture to choose until published)
     d.ticket = r.ticket;
     d.address = r.address;
     return best;
@@ -180,10 +183,30 @@ void xenos_host_renderer::publish(i32 slot, const flip &f) {
     d.sequence = f.sequence;
     d.due = f.due;
     d.waiting = false;
+    d.shown = false;
+    d.published = std::chrono::steady_clock::now();
+    if (f.due) {
+        const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d.published.time_since_epoch()).count());
+        due_lags[due_lags_next++ % due_lags.size()] = now > f.due ? now - f.due : 0;
+        if (due_lags_next % 32 == 0) {
+            const u32 n = std::min<u32>(due_lags_next, static_cast<u32>(due_lags.size()));
+            std::array<u64, 256> sorted = due_lags;
+            std::sort(sorted.begin(), sorted.begin() + n);
+            due_lag.store(sorted[n * 98 / 100], std::memory_order_relaxed);
+            due_lag_p90.store(sorted[n * 90 / 100], std::memory_order_relaxed);
+            due_lag_p50.store(sorted[n / 2], std::memory_order_relaxed);
+        }
+    }
     if (newest_display < 0 || f.sequence > displays[newest_display].sequence || slot == newest_display) newest_display = slot;
     published_sequence = std::max(published_sequence, f.sequence);
     note_published(f.flips, f.flip_at, f.frame);
     film_picture(slot, f.frame);
+}
+
+void xenos_host_renderer::expect(u64 sequence, u64 due) {
+    if (!due) return;
+    dues[dues_next++ % dues.size()] = {sequence, due};
+    seen_due = std::max(seen_due, due);
 }
 
 bool xenos_host_renderer::show_hook(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame) {
@@ -202,6 +225,7 @@ bool xenos_host_renderer::show_hook(void *context, u64 ticket, u64 flips, u64 fl
                 const display_record &d = s->displays[slot];
                 if (d.ticket != q.f.ticket) continue;
                 q.f.sequence = ++s->present_sequence;
+                s->expect(q.f.sequence, q.f.due);
                 if (d.composing) s->flips_wanted.push_back(q.f);
                 else s->publish(slot, q.f);
                 q.ok = true;
@@ -231,6 +255,7 @@ bool xenos_host_renderer::present_hook(void *context, const X::present_request &
         {
             std::lock_guard guard(s->display_lock);
             sequence = q.r.hold ? 0 : ++s->present_sequence; // a held picture's comes with its flip
+            if (!q.r.hold) s->expect(sequence, q.r.due);
         }
         const bool share = s->share_display.load(std::memory_order_relaxed);
         // Numbered with the hand-overs (the scan-out's job queues this while the CP hands over).
@@ -386,12 +411,44 @@ bool xenos_host_renderer::release_kept_hook(void *context, u32 begin, u32 end, u
     return q.ok;
 }
 
-bool xenos_host_renderer::acquire_display(host_shown_display &shown) {
+bool xenos_host_renderer::wait_display_since(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until) {
+    std::unique_lock guard(display_lock);
+    return display_published.wait_until(guard, until, [&] { return newest_display >= 0 && displays[newest_display].published >= since; });
+}
+
+bool xenos_host_renderer::wait_display_due(u64 due_by, std::chrono::steady_clock::time_point until) {
+    std::unique_lock guard(display_lock);
+    return display_published.wait_until(guard, until, [&] {
+        // None due later asked for yet: one more due by then may still come.
+        if (seen_due <= due_by) return false;
+        u64 target = 0;
+        for (const auto &[sequence, due] : dues)
+            if (due && due <= due_by) target = std::max(target, sequence);
+        return !target || published_sequence >= target;
+    });
+}
+
+void xenos_host_renderer::mark_shown(u32 slot, u64 sequence) {
+    std::lock_guard guard(display_lock);
+    if (slot < displays.size() && displays[slot].sequence == sequence) displays[slot].shown = true;
+}
+
+bool xenos_host_renderer::acquire_display(host_shown_display &shown, u64 due_by) {
     std::lock_guard guard(display_lock);
     if (newest_display < 0) return false;
-    display_record &d = displays[newest_display];
+    i32 chosen = newest_display;
+    if (due_by && displays[newest_display].due > due_by) {
+        i32 best = -1;
+        for (i32 slot = 0; slot < static_cast<i32>(displays.size()); ++slot) {
+            const display_record &r = displays[slot];
+            if (r.composing || r.waiting || !r.sequence || !r.due || r.due > due_by) continue;
+            if (best < 0 || r.sequence > displays[best].sequence) best = slot;
+        }
+        if (best >= 0) chosen = best;
+    }
+    display_record &d = displays[chosen];
     ++d.held;
-    shown = {static_cast<u32>(newest_display), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
+    shown = {static_cast<u32>(chosen), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
              d.image.memory_type, d.image.device_uuid, d.image.width, d.image.height, host_shown_display::sixths_one};
     return true;
 }
