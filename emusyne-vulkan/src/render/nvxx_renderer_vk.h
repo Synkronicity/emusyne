@@ -220,6 +220,9 @@ struct NVxx_renderer {
     // Above 1x, every target at the render scale (on), or tiny targets found at the console's size (off, end_usage_frame),
     // from the next batch.
     void set_tiny_targets_scaled(bool on) { requested_tiny_scaled = on; }
+    // Above 1x, each small target also drawn at the console's size and read so where it is drawn back (gpu_surface
+    // twin), with every target at the render scale; from the next batch.
+    void set_tiny_draw_both(bool on) { requested_draw_both = on; }
     // A frame's end: what it did with its targets decides which are tiny in the next (the frontend at each frame it shows,
     // the inspector after each frame it replays).
     void end_usage_frame();
@@ -862,6 +865,11 @@ private:
         depth_target *depth{};
         u64 drawn{};
         bool tiny{}; // a glow's, a bloom's or a blur's small target (end_usage_frame)
+        // "Scaling tiny blur targets" Draw both: a small target's console-size copy, drawn by each of its draws
+        // after the full-scale one (draw's mirror pass), read where a rectangle draws it back into a larger target
+        // and by the CPU (twin_read); twin_valid while every write since it was made reached both.
+        gpu_surface *twin{};
+        bool twin_valid{}, is_twin{};
         // What the frame did with it (note_write, note_read), for whether it is tiny in the next (end_usage_frame).
         struct usage {
             bool written{}, other_shapes{}, fed{}, read{}, scene_read{}, drawn_back{};
@@ -1074,6 +1082,23 @@ private:
     bool make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths);
     u32 render_sixths{scale_one}, requested_sixths{scale_one};
     bool tiny_scaled{true}, requested_tiny_scaled{true}; // "Scaling tiny blur targets": scale all by default
+    bool draw_both{}, requested_draw_both{};
+    bool mirroring() const { return draw_both && render_sixths != scale_one; }
+    // A target a console-size copy is kept for: tiny_size, and no other target or zeta buffer in its memory.
+    bool twin_candidate(const gpu_surface &surface) const {
+        return tiny_size(surface.width, surface.height, surface.zeta_offset) && !surface.format_alias && !surface.row_inner &&
+               !surface.smaller_alias && !surface.over_zeta && !shares_memory(surface);
+    }
+    bool twin_levels(const NVxx::graphics::tex_stage_t &stage, const gpu_surface &base);
+    u32 mip_chain_key(const NVxx::graphics::tex_stage_t &stage);
+    gpu_surface *ensure_twin(gpu_surface &surface);
+    void resync_twin(VkCommandBuffer command, gpu_surface &surface); // the copy from the full-scale picture, shrunk
+    void drop_twins();
+    // What sampled_surface gives for a target with a current copy: the copy in a mirror pass, and in a draw back
+    // by a rectangle into a larger target that is not itself mirrored (twin_reader_area, its size).
+    enum class twin_read : u8 { none, mirror, composite };
+    twin_read twin_reads{};
+    u64 twin_reader_area{};
     void render_scale_now();
     // maxImageDimension2D: 16384 on Apple's GPUs, 32768 on desktop NVIDIA and AMD ones.
     u32 fit_sixths{scale_most};

@@ -97,7 +97,7 @@ int xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id
 void set_xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id, int value);
 const char *xbox_picture_shape_name(int value);
 // "Scaling tiny blur targets" kept per game: -1 Global (every game's), else xbox_catalog.cpp's choice.
-constexpr int xbox_tiny_targets_choices = 2;
+constexpr int xbox_tiny_targets_choices = 3;
 int xbox_tiny_targets_setting(AppSettings &settings, const std::string &game_id);
 void set_xbox_tiny_targets_setting(AppSettings &settings, const std::string &game_id, int value);
 // A setting as the menus name it, -1 with what it follows ("Global: Attempt to detect").
