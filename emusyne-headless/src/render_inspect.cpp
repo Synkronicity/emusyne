@@ -330,6 +330,7 @@ i32 inspect_replay(i32 argc, char **argv) {
     // INSPECT_REPEAT=n (tests): the GPU time of the frame's renders over n replays, after replays enough to build
     // and specialize its pipelines, for A/B comparisons of the renderer.
     const char *repeat = test_env("INSPECT_REPEAT");
+    const bool whole = test_env("INSPECT_WHOLE") != nullptr;
     const u32 repeats = repeat ? static_cast<u32>(std::strtoul(repeat, nullptr, 10)) : 0;
     inspector.renderer.gpu_timing = repeats > 0;
     // INSPECT_CPU_REPEAT=n (tests): the CPU time of the frame's NVxx_renderer::draw() calls over n replays, their
@@ -412,6 +413,11 @@ i32 inspect_replay(i32 argc, char **argv) {
                 write_png(at + name + "-color.png", target.width, target.height, rgba.data(), check);
             }
             u32 w = 0, h = 0;
+            // INSPECT_WHOLE=1 (tests): each target also at the render scale, its own pixels, as -whole.png.
+            if (whole && inspector.renderer.read_target_whole(target, rgba, w, h)) {
+                for (u32 &pixel : rgba) pixel |= 0xff000000u;
+                write_png(at + name + "-whole.png", w, h, rgba.data(), check);
+            }
             if (inspector.renderer.read_depth_stencil(target.zeta_offset, target.zeta_pitch, depth, stencil, w, h)) {
                 f32 low = 0, high = 1;
                 NVxx_inspector::depth_image(depth, rgba, low, high, true);

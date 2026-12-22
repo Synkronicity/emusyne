@@ -71,6 +71,8 @@ struct NVxx_renderer {
     };
     [[nodiscard]] std::vector<target_info> held_targets() const;
     bool read_target_rgba(const target_info &target, std::vector<u32> &destination);
+    // The same target's image at the scale it was drawn at, its own pixels.
+    bool read_target_whole(const target_info &target, std::vector<u32> &destination, u32 &width, u32 &height);
     bool read_latest_target(u32 color_offset, target_info &target, std::vector<u32> &destination);
     bool seed_target(const target_info &target, const std::vector<u32> &pixels);
     bool read_depth_stencil(u32 zeta_offset, u32 zeta_pitch, std::vector<f32> &depth, std::vector<u8> &stencil,
@@ -312,6 +314,12 @@ private:
         if (NVxx::linear_format(color)) return true;
         return !(tex.format & 4u) && ((tex.format >> 4) & 0xf) != 3 && ((tex.format >> 16) & 0xf) <= 1 &&
                (minify == 1 || minify == 3 || minify == 5) && !NVxx::depth_texture_bits(color);
+    }
+    // The same of a mipmapped swizzled texture read by its first level alone: MAG nearest, MIN 1 (nearest, no mipmaps).
+    static bool first_level_nearest(const NVxx::graphics::tex_stage_t &tex) {
+        const u32 color = (tex.format >> 8) & 0xff;
+        return (tex.filter >> 24 & 0xf) == 1 && (tex.filter >> 16 & 0x3f) == 1 && !NVxx::linear_format(color) &&
+               !(tex.format & 4u) && ((tex.format >> 4) & 0xf) != 3 && !NVxx::depth_texture_bits(color);
     }
     struct alignas(16) draw_state_gpu {
         std::array<u32, 8> color_icw{}, color_ocw{}, alpha_icw{}, alpha_ocw{};
@@ -1094,6 +1102,7 @@ private:
     gpu_surface *ensure_twin(gpu_surface &surface);
     void resync_twin(VkCommandBuffer command, gpu_surface &surface); // the copy from the full-scale picture, shrunk
     void drop_twins();
+    gpu_surface *held_target(const target_info &target);
     // What sampled_surface gives for a target with a current copy: the copy in a mirror pass, and in a draw back
     // by a rectangle into a larger target that is not itself mirrored (twin_reader_area, its size).
     enum class twin_read : u8 { none, mirror, composite };

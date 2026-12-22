@@ -3127,6 +3127,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     find_fog_writer();
     // Draw both: each draw's state again for its mirror pass into a console-size copy, at twin_state_base on.
     const bool mirror_on = mirroring();
+    const bool console_sources = mirror_on || detecting(); // small targets may be read at the console's size
     const size_t twin_state_base = states.size();
     if (mirror_on) [[unlikely]] {
         states.reserve(twin_state_base * 2);
@@ -3506,6 +3507,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                (static_cast<u32>(NVxx::lod_bias_of(command.stages[stage])) & 0xffff) << shift;
                     }
         }
+        // A target of the console's size, below: its fragments pick a first level's nearest texel (snapped()).
+        if (target->sixths != render_sixths) [[unlikely]]
+            if (std::any_of(std::begin(command.stages), std::end(command.stages), first_level_nearest))
+                states[draw.state_index].params[15] |= snap_bit;
         twin_reads = mirror_pass ? twin_read::mirror
                      : mirror_on && !mirror_of && command.records >= 3 && command.records <= 6 && command.parts.empty() &&
                                screen_shape_draw(command) // not a surface in the scene: Yager's sea is one square
@@ -3715,6 +3720,16 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
         if (noting) [[unlikely]] note_write(*target, command);
+        // A target of the console's size reads its textures as at 1x: the nearest filter takes the texel of the console's
+        // its coordinate lies in, at that texel's centre, where a finer one's edge lay half a texel off (Need for Speed:
+        // Most Wanted's depths packed in colors). So through a filter that takes one texel of a mipmapped texture's first
+        // level, the host sampler's choice at 1x (Karaoke Revolution's 128x256 picture shrunk to 64x128).
+        if (target->sixths != render_sixths) [[unlikely]]
+            for (u32 stage = 0; stage < 4; ++stage) {
+                u32 &info = states[draw.state_index].tex_info[stage][2];
+                info &= ~stage_finer_mask;
+                if (first_level_nearest(command.stages[stage])) info |= stage_nearest;
+            }
         std::memcpy(static_cast<u8 *>(state_map) + draw.state_index * state_stride,
                     &states[draw.state_index], sizeof(draw_state_gpu));
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
@@ -3845,6 +3860,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     !compares_reads(command, stage)) {
                                     const auto &info = states[draw.state_index].tex_info[stage];
                                     push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
+                                    if (console_sources) [[unlikely]]
+                                        if (const gpu_surface *source = sampled_surface(command.stages[stage]);
+                                            source && source->sixths == scale_one)
+                                            push.pass_sizes[stage] = 1u << 15; // nvxx.vert console_picture
                                 }
                         }
                         // Not a picture drawn from another: pass_coordinates places those (Silent Hill 2's pause, a scene's copy).
