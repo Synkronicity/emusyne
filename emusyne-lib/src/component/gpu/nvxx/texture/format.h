@@ -51,7 +51,11 @@ struct texture_layout {
     // A volume, SET_TEXTURE_FORMAT's dimensionality 3, swizzled: depth slices, 2^BASE_SIZE_P, each
     // level halving it as it does the width and height.
     u32 depth{1};
-    bool linear{}, cube{}, volume{};
+    // A cube map with a border of its own (BORDER_SOURCE, FORMAT bit 3, clear): width and height are what memory
+    // stores, at least 16 and twice the texture's, which lies 4 texels in from each side, inner_width by
+    // inner_height; the texels around it are the border its edges filter with, one's width of them read.
+    u32 inner_width{}, inner_height{};
+    bool linear{}, cube{}, volume{}, border{};
     size_t face_bytes{};
     size_t level_bytes(u32 level) const;
 };

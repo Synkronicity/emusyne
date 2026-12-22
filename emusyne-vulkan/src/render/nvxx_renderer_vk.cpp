@@ -1312,7 +1312,8 @@ namespace {
 // texture through the nearest filter (its coordinates snapped to the card's 1/256 texel). And, for the vertex stage
 // alone, whether a triangle draw's texture coordinates wrap around a cylinder (nvxx.vert NVXX_CYLINDER_WRAP).
 constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12,
-              wrap_bit = 1u << 13, screen_bit = 1u << 14; // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
+              wrap_bit = 1u << 13, screen_bit = 1u << 14, // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
+              border_bit = 1u << 15; // a stage reads a cube map with a border of its own (stage_border)
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1401,8 +1402,13 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.params[15] |= wrap_bit;
             batch.wraps = true;
         }
-        if (axes && !(tex.format & 8))
-            report_unmodelled("NVxx renderer", "texture border from the texture's own texels (BORDER_SOURCE 0)");
+        if (!(tex.format & 8) && !NVxx::linear_format(color)) [[unlikely]] {
+            if (tex.format & 4) state.params[15] |= border_bit;
+            else report_unmodelled("NVxx renderer", "a 2D or 3D texture with a border of its own (BORDER_SOURCE 0): read as if without");
+            if ((tex.format >> 16 & 0xf) > 1)
+                report_unmodelled("NVxx renderer", "mipmaps of a texture with a border of its own (BORDER_SOURCE 0): the first level alone");
+        } else if (axes && !(tex.format & 8))
+            report_unmodelled("NVxx renderer", "a linear texture's border from its own texels (BORDER_SOURCE 0)");
         else if (axes && custom_border(tex.border_color)) {
             state.border[stage] = tex.border_color;
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
@@ -3677,6 +3683,19 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         } else if (reads_wide(*source, *target, read)) {
                             if (wide_stale(*source)) end_pass();
                             if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
+                        } else if (layout.linear && layout.width <= source->width && layout.height <= source->height &&
+                                   (layout.width < source->width || layout.height < source->height)) [[unlikely]] {
+                            // A linear texture smaller than the target it was drawn in ends at its own edge, where its
+                            // address modes hold or wrap the coordinates, not at the target's: it reads a copy of its
+                            // corner. Oddworld: Munch's Oddysee draws its 128x128 shadows with a clip 2048 rows high, and
+                            // the ground past one's edge read the black rows under it, a wedge of night by each character.
+                            if (region_stale(*source, 0, 0, layout.width, layout.height)) end_pass();
+                            if (const VkImageView view = region_copy_view(command_buffer, *source, 0, 0, layout.width,
+                                                                          layout.height, layout.color)) {
+                                views[stage] = view;
+                                states[draw.state_index].tex_info[stage][0] = layout.width;
+                                states[draw.state_index].tex_info[stage][1] = layout.height;
+                            }
                         }
                     }
                 } else if ((source = region_surface(read, x, y))) {
