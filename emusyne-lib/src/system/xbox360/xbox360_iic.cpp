@@ -67,7 +67,11 @@ bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];
-    touched(offset / BLOCK);
+    const struct done {
+        core &c;
+        u32 t;
+        ~done() { c.accessed(t); }
+    } at_end{*this, offset / BLOCK};
     switch (offset % BLOCK) {
         case 0x00:
             if (!b.id_written)
@@ -135,7 +139,11 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
         return false;
     }
     thread_block &b = blocks[offset / BLOCK];
-    touched(offset / BLOCK);
+    const struct done {
+        core &c;
+        u32 t;
+        ~done() { c.accessed(t); }
+    } at_end{*this, offset / BLOCK};
     switch (offset % BLOCK) {
         case 0x00: b.logical_id = value; b.id_written = true; return true;
         case 0x08: set_priority(b, value); b.priority_written = true; return true;

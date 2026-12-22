@@ -257,6 +257,19 @@ bool select_context(u64 key) {
     return true;
 }
 
+bool current_context_facts(u64 key, context_facts &facts) {
+    static_assert(offsetof(vcpu_state, current) == 0 && offsetof(vcpu_state, window_pool) == 8 &&
+                  offsetof(vcpu_state, alias_listed) + sizeof(void *) == 8 + sizeof(facts.mirrors));
+    facts.moved = contexts_moved.load(std::memory_order_seq_cst);
+    window_context *const context = vcpu().current;
+    if (!g_backing.machine || !context || context->key != key) return false;
+    facts.context = context, facts.record = &vcpu(), facts.last_use = &context->last_use;
+    std::memcpy(facts.mirrors, &vcpu().window_pool, sizeof facts.mirrors);
+    return true;
+}
+const std::atomic<u64> &contexts_moved_step() { return contexts_moved; }
+const u64 &context_use_clock() { return g_context_set.clock; }
+
 u8 *window() { return vcpu().read_window; }
 u8 *aperture() { return vcpu().current ? vcpu().current->dispatch : nullptr; }
 u8 *slow_aperture() { return g_dispatch.slow_aperture; }

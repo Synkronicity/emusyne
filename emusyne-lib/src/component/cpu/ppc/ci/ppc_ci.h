@@ -111,6 +111,9 @@ struct machine {
     // Whether what fold_keys says holds from here on, whatever a chain runs (the kernel up: real mode's mapping is made): PCs
     // fold in chains with FP or VEC off too. During the boot they do not (it hung at POST 69).
     bool (*keys_settled)(void *opaque){};
+    // What native code needs to enter the current context's mode by itself (jit::mode_entry's moved, changes, changes_at,
+    // context, record, last_use and mirrors), for `key`, just selected. Null or false: C enters it.
+    bool (*mode_facts)(void *opaque, u64 key, jit::mode_entry &entry){};
     // ea is a device's (it translates, to something other than RAM): its access is demoted to an I/O
     // cell at once. A guest page fault (no translation, or a protection refusal) is not.
     bool (*device)(void *opaque, core &c, u64 ea, bool write){};
@@ -182,6 +185,8 @@ struct hot_counters {
     u64 chains_ended[16]{};
     // What would have ended one and did not, the chain going on in place (engine::go_on), by the exit it would have been.
     u64 went_on[16]{};
+    // Modes changed by native code alone (jit::mode_entry).
+    u64 native_modes{};
     // XBOX360_EXIT_CENSUS=1: the host counter's ticks spent going on in place, and in the run loop between two chains.
     u64 go_on_ticks{}, between_ticks{};
     u64 misses{}, misses_stepped{}, budget_exits{}, interp_exits{}, pc64_exits{}, guard_exits{}, event_exits{}, yield_exits{},
@@ -331,6 +336,8 @@ struct engine {
     // CI's alone; lo-hi (hex): those starting there.
     static bool keyed_native(u64 ea);
     static void note_guarded();
+    // The mode the thread is in now, entered by C, noted for native code to enter by itself (jit::mode_entry).
+    void note_mode(core &c, bool fold, bool fold_pc);
     void merge_hot();
     // A trace's guard before its first instruction of a unit that is off (jit::UNIT_GUARD): its registers put back, the pc at
     // that instruction, what the trace charged for it and after given back.
@@ -339,7 +346,7 @@ struct engine {
     [[nodiscard]] u32 census_word(core &c, u64 pc) const;
     static void note_exit(u64 pc, u32 word);
     static void note_mode_exit(u32 word);
-    static void note_place(exit_kind kind, u64 pc, u64 from);
+    static void note_place(exit_kind kind, u64 pc, u64 from, bool in_place = false);
     void print_exit_census() const;
     // Each native block's code, its bytes and guest address, a line each.
     void dump_native_map(const char *path);
@@ -363,6 +370,7 @@ struct engine {
     // The records native code dispatches to where it would leave with pc64 or ee.
     static void *go_pc64_p();
     static void *go_ee_p();
+    static void *go_mode_p();
     // A P's entry for handler fn (ppc_ci.cpp).
     void *entry_of(void *fn);
     // A fault in the data window, from the host memory layer: linear and the direction (outside:

@@ -244,6 +244,12 @@ PPC_CI_CC void h_go_ee(CI_ARGS) {
     } else rs->exit = exit_kind::mode;
 }
 
+// Native code changed the MSR and the PC and could not enter the new mode by itself (jit::mode_entry not filled or no longer good).
+PPC_CI_CC void h_go_mode(CI_ARGS) {
+    if (const auto on = engine::go_on(*cpu, rs, exit_kind::mode); on.p) CI_GO_ON(on);
+    rs->exit = exit_kind::mode;
+}
+
 // The page's end: on to the next block.
 PPC_CI_CC void h_fallthrough(CI_ARGS) { CI_DISPATCH(c->p.exit.next | key_of(cpu), false); }
 
@@ -858,7 +864,8 @@ template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_off(core *cpu, const cell *
     if (const auto on = engine::go_on(*cpu, rs, exit_kind::none); on.p) CI_GO_ON(on);
     rs->exit = exit_kind::mode;
 }
-block::p_record go_pc64_record{&miss_cell, &h_go_pc64, {0, 0}}, go_ee_record{&miss_cell, &h_go_ee, {0, 0}};
+block::p_record go_pc64_record{&miss_cell, &h_go_pc64, {0, 0}}, go_ee_record{&miss_cell, &h_go_ee, {0, 0}},
+    go_mode_record{&miss_cell, &h_go_mode, {0, 0}};
 
 // ---- Choosing a handler: the instruction's table entry names it; its fields fill the cell ----
 
@@ -1432,6 +1439,7 @@ struct compile_timer {
 void *engine::miss_p() { return &miss_record.p[0]; }
 void *engine::go_pc64_p() { return &go_pc64_record.p[0]; }
 void *engine::go_ee_p() { return &go_ee_record.p[0]; }
+void *engine::go_mode_p() { return &go_mode_record.p[0]; }
 
 // A P's entry for a handler: as it is, or, where native code's lookups enter 4 bytes in with the
 // cycle count live (jit::lookups_past_reset), its lookup stub (made once a handler).
@@ -1738,6 +1746,9 @@ static_assert(offsetof(run_state, entry_sp) == jit::RS_ENTRY_SP && offsetof(run_
 typedef void (*entry_fn)(core *cpu, const cell *c, run_state *rs, u8 *ap, handler h) PPC_CI_CC;
 constexpr u8 ARMED[5] = {0, 0b1010, 0b1100, 0b1110, 0b1111};
 thread_local run_state *contexts[5]{};
+// The modes of each guest thread this host thread runs, by PIR (jit::mode_entry).
+struct mode_table { jit::mode_entry entry[8][32]; };
+thread_local std::unique_ptr<mode_table> t_modes;
 
 // A store to an armed guard page of one of the thread's contexts: a block's entry guard (nothing of
 // it run) or, free running, a back edge's (8 bytes into the page: the loop at its start). A slot
@@ -1894,6 +1905,8 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     tls.active = tls.last = er;
     tls.jump = &er->jump;
     tls.running = &c;
+    if (!t_modes) t_modes = std::make_unique<mode_table>();
+    c.modes = t_modes->entry[c.regs.pir & 7];
     // FPSCR[RN] other than nearest: the chain runs the host in that mode (native FP follows it;
     // VMX's arithmetic and the devices' code set nearest around themselves).
     const u32 rn = jit && !rn_off() ? c.regs.fpscr & 3 : 0;
@@ -2033,10 +2046,23 @@ bool engine::fill_in_place(core &c, run_state *rs) {
 engine::onward engine::go_on(core &c, run_state *rs, exit_kind was) {
     engine *const e = tls.self;
     if (!e || !e->exit_census) [[likely]] return go_on_now(c, rs, was);
+    e->note_place(was, c.regs.pc, c.regs.pc, true);
     const u64 from = host_ticks();
     const onward on = go_on_now(c, rs, was);
     tls.hot.go_on_ticks += host_ticks() - from;
     return on;
+}
+
+void engine::note_mode(core &c, bool fold, bool fold_pc) {
+    const engine_thread_state &t = tls;
+    if (!jit_layout.modes || !m.mode_facts || !guards_attached || !t_modes || !(m.keys_settled && m.keys_settled(m.opaque))) return;
+    jit::mode_entry &e = t_modes->entry[c.regs.pir & 7][t.key & 31];
+    if (e.key == t.key && e.moved == *static_cast<const u64 *>(jit_layout.contexts_moved) && e.fold == fold && e.window == t.window) [[likely]] return;
+    e = {};
+    if (!m.mode_facts(m.opaque, t.key, e)) return void(e = {});
+    e.key = t.key, e.stale_at = &specs_stale, e.aperture = t.aperture, e.window = t.window, e.thread = &tls;
+    for (unsigned k = 0; k < 4; ++k) e.states[k] = contexts[k];
+    e.fold = fold, e.fold_pc = fold_pc, e.fold_here = fold_pc && !(c.regs.msr & MSR_IR);
 }
 
 engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
@@ -2078,6 +2104,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         if (k) ++tls.hot.fp_off_entries;
         ++tls.hot.context_entries[k];
     }
+    e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
     to->aperture = t.aperture, to->window = t.window;
     to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
@@ -2779,6 +2806,23 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
     L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
     if (engine::in_place()) L.go_pc64 = engine::go_pc64_p(), L.go_ee = engine::go_ee_p();
+    // Mode changes in native code. XBOX360_JIT_MODES=0 (a test switch): the cached interpreter's, through C. Not where each is
+    // to be seen (the hypervisor call trace, the TLB's census).
+    L.interrupts_taken = at(&c.interrupts_taken);
+    L.sh_lpcr_now = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->lpcr) - reinterpret_cast<const u8 *>(c.shared));
+    L.rs_ram = rs_at(&rs.ram), L.rs_m = rs_at(&rs.m), L.rs_at = rs_at(&rs.at), L.rs_left_op = rs_at(&rs.left_op);
+    L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture);
+    L.th_window = offsetof(engine_thread_state, window), L.th_active = offsetof(engine_thread_state, active);
+    L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
+    L.fp_off_bits = rn_off() ? 7 : 4;
+    L.irq_pending = at(&c.irq_pending), L.irq_priority = at(&c.irq_priority), L.irq_counts = at(&c.irq_counts), L.dec_pending = at(&c.dec_pending);
+    L.contexts_moved = &host_mmu::contexts_moved_step(), L.context_clock = &host_mmu::context_use_clock();
+    L.go_mode = engine::go_mode_p();
+    static_assert(sizeof(bool) == 1 && offsetof(run_state, fold_pc) == offsetof(run_state, fold) + 1 && offsetof(jit::mode_entry, fold_pc) == offsetof(jit::mode_entry, fold) + 1);
+    if (engine::in_place() && L.guards && !L.census && L.srr0 && L.srr1 && L.hsrr0 && L.hsrr1 && L.vscr && L.hrmor_staged != ~0u && !c.hv_trace &&
+        !tlb_census_on.load(std::memory_order_relaxed) && !std::getenv("XBOX360_EXC_LOG") &&
+        !(test_env("XBOX360_JIT_MODES") && test_env("XBOX360_JIT_MODES")[0] == '0'))
+        L.modes = at(&c.modes);
     L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
     L.exit_event = static_cast<u8>(exit_kind::yield);
     L.exit_mode = static_cast<u8>(exit_kind::mode);
@@ -3530,24 +3574,25 @@ void engine::dump_native_map(const char *path) {
 
 // The PCs chains ended at, a kind at a time: one in 8, up to 64K places a kind.
 static std::mutex g_places_lock;
-static std::unordered_map<u64, u64> g_places[16];
-void engine::note_place(exit_kind kind, u64 pc, u64 from) {
+static std::unordered_map<u64, u64> g_places[32]; // (16 on: those that went on in place)
+void engine::note_place(exit_kind kind, u64 pc, u64 from, bool in_place) {
     static std::atomic<u32> n{0};
     if (n.fetch_add(1, std::memory_order_relaxed) & 7) return;
     const std::lock_guard held(g_places_lock);
-    auto &m = g_places[static_cast<u8>(kind) & 15];
+    auto &m = g_places[(static_cast<u8>(kind) & 15) + (in_place ? 16 : 0)];
     if (m.size() < 65536) ++m[kind == exit_kind::mode || kind == exit_kind::ee ? from : pc];
 }
 static void print_places() {
     static const char *const names[16] = {"none", "miss", "budget", "interp", "pc64", "stale", "hot", "guard", "ee", "event", "mode", "yield"};
     const std::lock_guard held(g_places_lock);
-    for (u32 k = 0; k < 12; ++k) {
+    for (u32 way = 0; way < 24; ++way) {
+        const u32 k = way % 12;
         u64 all = 0;
         std::vector<std::pair<u64, u64>> top;
-        for (const auto &[pc, count] : g_places[k]) top.emplace_back(count, pc), all += count;
+        for (const auto &[pc, count] : g_places[k + (way < 12 ? 0 : 16)]) top.emplace_back(count, pc), all += count;
         if (!all) continue;
         std::sort(top.rbegin(), top.rend());
-        std::fprintf(stderr, "[ppc ci] %s, %s (%zu places):", names[k], k == 8 || k == 10 ? "chains entered at" : "at", top.size());
+        std::fprintf(stderr, "[ppc ci] %s, %s (%zu places):", names[k], way >= 12 ? "in place, on at" : k == 8 || k == 10 ? "chains entered at" : "at", top.size());
         for (size_t i = 0; i < top.size() && i < 14; ++i)
             std::fprintf(stderr, " %llx %.1f%%", static_cast<unsigned long long>(top[i].second), 100.0 * static_cast<double>(top[i].first) / static_cast<double>(all));
         std::fprintf(stderr, "\n");

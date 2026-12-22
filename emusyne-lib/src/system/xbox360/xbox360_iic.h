@@ -67,6 +67,13 @@ struct core {
         version[t].fetch_add(1, std::memory_order_release);
         if (hints[t]) std::atomic_ref<u8>(*hints[t]).store(1, std::memory_order_release);
     }
+    // An access to a thread's own registers (the lock held), done: its version one up, and its hint set only where a vector is
+    // pending (one that comes later sets it). A hint at every access sent each thread out of native code to look for an
+    // interrupt it had just acknowledged, thousands of times a second.
+    void accessed(u32 t) {
+        version[t].fetch_add(1, std::memory_order_release);
+        if (hints[t] && pending(blocks[t])) std::atomic_ref<u8>(*hints[t]).store(1, std::memory_order_release);
+    }
     // Each thread's PPC::core::irq_hint (the machine sets them): set at every touch.
     std::array<u8 *, THREADS> hints{};
     // The controller's own lock (rule 5: a thread's accesses to its own registers need not take the

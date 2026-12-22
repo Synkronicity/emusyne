@@ -1687,6 +1687,8 @@ void core::free_stop() {
         for (auto &c : threads) {
             c.stop_live_dec();
             c.mem.dec_written = nullptr;
+            c.irq_pending = c.irq_priority = nullptr;
+            c.irq_counts = nullptr;
         }
         dec_local = false;
     }
@@ -2173,6 +2175,15 @@ void core::run_free(u64 budget) {
             const char *running = test_env("XBOX360_DEC_ARM_RUNNING");
             arm_running = !(running && running[0] == '0');
         }
+        // XBOX360_NATIVE_IRQ=0 (a test switch): external interrupts let through by native code are taken by C. So too where each
+        // is to be seen (their latencies, the MMU trace), or where the machine's lock is wanted at every turn.
+        if (const char *native = test_env("XBOX360_NATIVE_IRQ"); dec_local && !lock_every_turn && !irq_latency && !mmu_trace && !(native && native[0] == '0'))
+            for (u32 t = 0; t < THREADS; ++t) {
+                static_assert(sizeof(std::atomic<u64>) == sizeof(u64) && offsetof(IIC::thread_block, fresh) == offsetof(IIC::thread_block, pending) + 4);
+                threads[t].irq_pending = reinterpret_cast<const u64 *>(&iic.blocks[t].pending);
+                threads[t].irq_priority = &iic.blocks[t].task_priority;
+                threads[t].irq_counts = reinterpret_cast<u64 *>(&irq_taken[t][0]);
+            }
         if (dec_local) {
             dec_armed.fill(~0ull);
             for (auto &c : threads) {
@@ -2475,6 +2486,16 @@ void core::setup_ci() {
             return in_view && no_vsid0;
         };
     m.keys_settled = [](void *opaque) { return static_cast<core *>(opaque)->kernel_runs.load(std::memory_order_relaxed); };
+    m.mode_facts = [](void *opaque, u64 key, PPC::jit::mode_entry &entry) {
+        const auto *self = static_cast<core *>(opaque);
+        PPC::host_mmu::context_facts facts;
+        if (key >> 16 != self->mapping_changes || !PPC::host_mmu::current_context_facts(key, facts)) return false;
+        entry.moved = facts.moved, entry.changes = key >> 16, entry.changes_at = &self->mapping_changes;
+        entry.context = facts.context, entry.record = facts.record, entry.last_use = facts.last_use;
+        static_assert(sizeof entry.mirrors == sizeof facts.mirrors);
+        std::memcpy(entry.mirrors, facts.mirrors, sizeof facts.mirrors);
+        return true;
+    };
     // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
     // is written with a report, which the interpreter's path makes).
     m.code_page_first = [](void *opaque, u32 page) { static_cast<core *>(opaque)->scan_code_page(page); };
@@ -5414,7 +5435,11 @@ u32 core::finish_frame() {
                         if (rate >= 1 && used < sizeof text[way]) used += static_cast<size_t>(std::snprintf(text[way] + used, sizeof text[way] - used, " %s %.0f", names[k], rate));
                     }
                 }
-                std::fprintf(stderr, "[xbox360 real time]   left for C, a second: %.0f:%s; went on in place:%s\n", all, text[0], text[1]);
+                static u64 modes_was = 0;
+                const u64 modes_now = ci.stats.native_modes;
+                std::fprintf(stderr, "[xbox360 real time]   left for C, a second: %.0f:%s; went on in place:%s; modes changed natively: %.0f\n", all, text[0],
+                             text[1], static_cast<double>(modes_now - modes_was) / std::max(wall, 1e-9));
+                modes_was = modes_now;
                 if (ci.exit_census) {
                     static u64 ticks_was[2]{};
                     const u64 ticks_now[2] = {ci.stats.go_on_ticks, ci.stats.between_ticks};

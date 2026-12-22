@@ -430,6 +430,14 @@ struct core {
     // any thread may set (jit::ask_leave) to have this one leave its chain at its next block entry or back edge; the
     // loop clears it before it looks at what it was asked for.
     u64 leave_ask{};
+    // Where native code finds what each of this thread's 32 modes needs to be entered (jit::mode_entry): the host thread's that
+    // runs it, set as a chain is entered.
+    void *modes{};
+    // This thread's external interrupts as native code asks for them where MSR[EE] is set and irq_hint too, free running: the
+    // vectors pending (bit v of the low word: v * 4; 31 none) less those of the high word, the priority (its low byte: only a
+    // higher vector is delivered) and how many of each were taken. Null: C asks the machine (external_check).
+    const u64 *irq_pending{}, *irq_priority{};
+    u64 *irq_counts{};
     // While core::run executes one instruction: an access may abandon it (interrupt_taken thrown, as for a page fault) and
     // have it run again. Never in native code or a block's cells, nor in a host call's own accesses.
     bool abandonable{};

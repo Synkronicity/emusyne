@@ -6,6 +6,7 @@
 // Linear addresses are 32-bit effective addresses. A 64-bit effective address above 4 GB is never
 // mapped: the window's reservation is 8 GB, and its upper half faults to the guest's slow path.
 // Contexts are keyed by the guest's translation regime (the caller's key).
+#include <atomic>
 #include <cstddef>
 #include "helpers/int.h"
 #include "helpers/host_memory/services.h"
@@ -45,6 +46,19 @@ bool active();
 // Make the context with `key` current, reusing it if it exists, else a new one (the least
 // recently used one is dropped when there are too many).
 bool select_context(u64 key);
+// What makes this thread's current context its current one again without a call, where it is `key`'s: `moved` (the step
+// contexts_moved() reads now: while it does, no context has another's key), the context, this thread's record (its first word
+// the current context, `mirrors` after it), and where the context notes its last use. After writing the record's first word
+// (a full barrier) the step is to be read again, and the old context put back where it changed (select_context).
+struct context_facts {
+    u64 moved{};
+    void *context{}, *record{};
+    u64 *last_use{};
+    u8 mirrors[96]{};
+};
+bool current_context_facts(u64 key, context_facts &facts);
+const std::atomic<u64> &contexts_moved_step();
+const u64 &context_use_clock();
 // The calling host thread runs on vCPU record `index` (0-5) from now on: its own current context.
 void bind_thread(unsigned index);
 // The layer's counters now (for a profiler's deltas): faults, read and write maps, contexts evicted,

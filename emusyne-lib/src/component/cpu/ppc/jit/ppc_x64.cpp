@@ -137,6 +137,190 @@ u64 *exits_taken(u64 trace, u64 target, u32 kind) {
     return &g_exits.all.back().taken;
 }
 
+// The MSR an interrupt is taken with (core::deliver) in rcx, from the old one in rax: hypervisor state where the LPCR's `lpes` is 0
+// (0: always), else as it was. Spends rdx.
+void interrupt_msr(assembler &a, const layout &L, u64 lpes) {
+    constexpr u64 CLEARED = MSR_IR | MSR_DR | MSR_EE | MSR_RI | MSR_PR | MSR_FP | MSR_VEC | MSR_FE0 | MSR_FE1 | MSR_BE | MSR_SE | MSR_PMM;
+    a.mov_imm(RCX, ~CLEARED);
+    a.alu(AND, true, RCX, RAX);
+    a.mov_imm(RAX, MSR_SF | MSR_HV);
+    if (lpes) {
+        a.mov(true, RDX, at(CPU, L.shared));
+        a.testi(false, at(RDX, L.sh_lpcr_now), static_cast<u32>(lpes));
+        const u32 always = a.jcc8(CC_E);
+        a.mov_imm(RAX, MSR_SF);
+        a.bind8(always);
+    }
+    a.alu(OR, true, RCX, RAX);
+    a.bt(true, RCX, std::countr_zero(MSR_HV));
+    const u32 supervisor = a.jcc8(CC_AE);
+    a.alui(AND, true, RCX, ~static_cast<i32>(MSR_LE));
+    a.bind8(supervisor);
+}
+constexpr u64 SRR1_FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
+
+// A mode change (sc, rfid, hrfid, mtmsr, mtmsrd), what ci::engine::go_on does for one without leaving native code: the new MSR
+// in rcx and PC in rdx, every guest register in memory (the exact layout's budget in the run state). The mode's entry
+// (mode_entry) gives its translation context, made this thread's as host_mmu::select_context makes it, its aperture and window,
+// and the run state its FP and VMX bits want; then on by the dispatch. With MSR[EE] set and an interrupt perhaps pending
+// (irq_hint), this thread's vectors are looked at as the machine does (external_check): the highest above its priority is taken
+// here, the mode then the interrupt's. The decrementer's, and an entry not good (any more), go to C with the MSR and PC stored.
+// The next block's entry has the guard that lets a kick in.
+void *mode_stub(const layout &L) {
+    static void *const stub = [&L]() -> void * {
+        assembler a;
+        label slow, slow_ee, moved_since, top, closed;
+        const auto e = [](size_t offset) { return at(R8, static_cast<u32>(offset)); };
+        const auto through = [&](void *p) {
+            a.mov_imm(RCX, reinterpret_cast<u64>(p));
+            a.mov(true, WIN, at(RCX, static_cast<u32>(-16)));
+            a.jmp_to(at(RCX, static_cast<u32>(-8)));
+        };
+        a.bind(top);
+        a.store(true, at(CPU, L.msr), RCX);
+        a.store(true, at(CPU, L.pc), RDX);
+        a.testi(false, RCX, static_cast<u32>(MSR_EE));
+        if (L.irq_hint) {
+            a.jcc(CC_E, closed);
+            a.alui8(CMP, at(CPU, L.irq_hint), 0);
+            a.jcc(CC_E, closed);
+            a.mov(true, R8, at(CPU, L.irq_pending));
+            a.test(true, R8, R8);
+            a.jcc(CC_E, slow_ee);
+            // The hint cleared first (a full barrier), then what it stands for looked at: whatever comes after sets it again.
+            a.mov_imm(RAX, 0);
+            a.op(0, 0, 0x86, false, RAX, at(CPU, L.irq_hint), 0, true); // xchg, a byte
+            a.alui8(CMP, at(CPU, L.dec_pending), 0);
+            a.jcc(CC_NE, slow_ee); // (which sets it)
+            a.mov(true, RAX, at(R8));
+            a.rorx(true, R9, RAX, 32);
+            a.andn(false, RAX, R9, RAX);
+            a.alui(AND, false, RAX, -2);
+            a.jcc(CC_E, closed);
+            a.lzcnt(false, R9, RAX);
+            a.alui(XOR, false, R9, 31); // the highest vector's number
+            a.alui(CMP, false, R9, 31);
+            a.jcc(CC_E, closed);
+            a.mov(false, R10, R9), a.shi(SHL, false, R10, 2);
+            a.mov(true, R8, at(CPU, L.irq_priority));
+            a.movzx8(RAX, at(R8));
+            a.alu(CMP, false, R10, RAX);
+            a.jcc(CC_BE, closed);
+            // Taken (core::take_external_interrupt).
+            a.store_imm8(at(CPU, L.irq_hint), 1);
+            a.mov(true, R8, at(CPU, L.irq_counts));
+            a.alui(ADD, true, at(R8, R9, 3, 0), 1);
+            a.store(true, at(CPU, L.srr0), RDX);
+            a.mov(true, RAX, RCX);
+            a.mov_imm(RCX, SRR1_FROM_MSR);
+            a.alu(AND, true, RCX, RAX);
+            a.store(true, at(CPU, L.srr1), RCX);
+            interrupt_msr(a, L, LPCR_LPES0);
+            a.alui(ADD, true, at(CPU, L.interrupts_taken), 1);
+            a.mov_imm(RDX, 0x500);
+            a.jmp(top); // (EE clear now)
+            a.bind(closed);
+        } else a.jcc(CC_NE, slow_ee);
+        // The mode's entry in r8: SF 63, HV 60, PR 14, IR 5, DR 4.
+        a.rorx(true, RAX, RCX, 59), a.alui(AND, false, RAX, 16);
+        a.rorx(true, R8, RCX, 57), a.alui(AND, false, R8, 8), a.alu(OR, false, RAX, R8);
+        a.rorx(true, R8, RCX, 12), a.alui(AND, false, R8, 4), a.alu(OR, false, RAX, R8);
+        a.rorx(true, R8, RCX, 4), a.alui(AND, false, R8, 3), a.alu(OR, false, RAX, R8);
+        a.shi(SHL, false, RAX, MODE_ENTRY_SHIFT);
+        a.mov(true, R8, at(CPU, L.modes));
+        a.test(true, R8, R8); // (none: a test harness's core)
+        a.jcc(CC_E, slow);
+        a.alu(ADD, true, R8, RAX);
+        // Good still?
+        a.mov_imm(R9, reinterpret_cast<u64>(L.contexts_moved));
+        a.mov(true, RAX, at(R9));
+        a.alu(CMP, true, RAX, e(offsetof(mode_entry, moved)));
+        a.jcc(CC_NE, slow);
+        a.mov(true, R10, e(offsetof(mode_entry, changes_at)));
+        a.mov(true, RAX, at(R10));
+        a.alu(CMP, true, RAX, e(offsetof(mode_entry, changes)));
+        a.jcc(CC_NE, slow);
+        a.mov(true, R10, e(offsetof(mode_entry, stale_at)));
+        a.alui8(CMP, at(R10), 0);
+        a.jcc(CC_NE, slow);
+        // A PC above 4 GB: a key, where this mode folds one.
+        a.mov(true, RAX, RDX);
+        a.shi(SHR, true, RAX, 32);
+        const u32 plain = a.jcc8(CC_E);
+        a.alui8(CMP, e(offsetof(mode_entry, fold_here)), 0);
+        a.jcc(CC_E, slow);
+        a.mov_imm(RAX, ~0xff'7fff'ffffull);
+        a.test(true, RAX, RDX);
+        a.jcc(CC_NE, slow);
+        a.bind8(plain);
+        // The context.
+        a.mov(true, R10, e(offsetof(mode_entry, record)));
+        a.mov(true, R11, e(offsetof(mode_entry, context)));
+        a.mov(true, RSI, at(R10));
+        a.alu(CMP, true, RSI, R11);
+        label same;
+        a.jcc(CC_E, same);
+        a.op(0, 0, 0x87, true, R11, at(R10)); // xchg
+        a.mov(true, RAX, at(R9));
+        a.alu(CMP, true, RAX, e(offsetof(mode_entry, moved)));
+        a.jcc(CC_NE, moved_since);
+        for (u32 k = 0; k < sizeof(mode_entry::mirrors); k += 16)
+            a.vload(0, e(offsetof(mode_entry, mirrors) + k)), a.vstore(at(R10, 8 + k), 0);
+        a.mov_imm(RAX, reinterpret_cast<u64>(L.context_clock));
+        a.mov(true, RAX, at(RAX));
+        a.mov(true, RSI, e(offsetof(mode_entry, last_use)));
+        a.store(true, at(RSI), RAX);
+        a.bind(same);
+        // The host thread's state.
+        a.mov(true, R11, e(offsetof(mode_entry, thread)));
+        a.mov(true, RAX, e(offsetof(mode_entry, key)));
+        a.store(true, at(R11, L.th_key), RAX);
+        a.mov(true, AP, e(offsetof(mode_entry, aperture)));
+        a.store(true, at(R11, L.th_aperture), AP);
+        a.mov(true, RSI, e(offsetof(mode_entry, window)));
+        a.store(true, at(R11, L.th_window), RSI);
+        a.alui(ADD, true, at(R11, L.th_native_modes), 1);
+        // The run state: edi = FP off | VMX off << 1 (ci::fp_off and vec_off).
+        a.mov(false, RDI, RCX), a.not_(false, RDI), a.shi(SHR, false, RDI, 13), a.alui(AND, false, RDI, 1);
+        a.mov(false, RAX, at(CPU, L.fpscr)), a.alui(AND, false, RAX, static_cast<i32>(L.fp_off_bits));
+        a.alui(ADD, false, RAX, 7), a.shi(SHR, false, RAX, 3), a.alu(OR, false, RDI, RAX); // 1 where any is set
+        a.mov(false, RAX, RCX), a.shi(SHR, false, RAX, 9);  // MSR[VEC] at VSCR[NJ]'s bit
+        a.alu(AND, false, RAX, at(CPU, L.vscr)), a.not_(false, RAX);
+        a.shi(SHR, false, RAX, 16), a.alui(AND, false, RAX, 1);
+        a.lea(false, RDI, at(RDI, RAX, 1, 0));
+        a.mov(true, R9, at(R8, RDI, 3, static_cast<i32>(offsetof(mode_entry, states))));
+        a.alu(CMP, true, R9, RS);
+        label keep;
+        a.jcc(CC_E, keep);
+        for (u32 field : {L.rs_budget, L.rs_ram, L.rs_m, RS_ENTRY_SP, RS_ENTRY_LR}) a.mov(true, RAX, at(RS, field)), a.store(true, at(R9, field), RAX);
+        a.store_imm8(at(R9, L.rs_exit), 0);
+        a.store_imm(false, at(R9, L.rs_left_op), 0);
+        a.store(true, at(R11, L.th_active), R9);
+        a.store(true, at(R11, L.th_last), R9);
+        a.mov(true, RS, R9);
+        a.bind(keep);
+        a.store_imm(true, at(RS, L.rs_at), 0);
+        a.store(true, at(RS, L.rs_aperture), AP);
+        a.store(true, at(RS, L.rs_window), RSI);
+        a.movzx16(RAX, e(offsetof(mode_entry, fold)));
+        a.store16(at(RS, L.rs_fold), RAX);
+        // The dispatch.
+        a.mov(false, RAX, RDX);
+        a.mov(true, RCX, at(AP, RAX, 1, 0));
+        a.mov(true, WIN, at(RCX, static_cast<u32>(-16)));
+        a.jmp_to(at(RCX, static_cast<u32>(-8)));
+
+        a.bind(moved_since);
+        a.store(true, at(R10), RSI);
+        a.bind(slow);
+        through(L.go_mode);
+        a.bind(slow_ee);
+        through(L.go_ee);
+        return a.too_far ? nullptr : pool_keep(a.b.data(), a.b.size());
+    }();
+    return stub;
+}
+
 struct tier {
     enum class result { done, end_before, end_after, follow, back };
 
@@ -645,13 +829,6 @@ struct tier {
         a.shi(SHL, true, d, 32);
         a.alui(OR, true, d, static_cast<i32>(next));
     }
-    // `pc` as the PC holds it: with its key in keyed code.
-    void full_pc(u8 to, u64 pc) {
-        if (!t.keyed) return a.mov_imm_flags(to, pc);
-        a.mov(false, to, at(CPU, L.pc + 4));
-        a.shi(SHL, true, to, 32);
-        a.alui(OR, true, to, static_cast<i32>(pc));
-    }
     void store_pc(u64 pc) {
         if (t.keyed) a.store_imm(false, at(CPU, L.pc), static_cast<i32>(pc)); // the low word: the key above it stays
         else if (fits32(static_cast<i64>(pc))) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(pc));
@@ -676,10 +853,62 @@ struct tier {
         a.mov(true, WIN, at(RCX, static_cast<u32>(-16)));
         a.jmp_to(at(RCX, static_cast<u32>(-8)));
     }
+    // An interrupt let through, perhaps: taken where it is, natively where the machine lets native code ask for it.
     void leave_ee(u64 pc) {
+        if (free && native_modes()) {
+            a.store_imm8(at(CPU, L.irq_hint), 1);
+            full_pc(RDX, pc);
+            a.mov(true, RCX, at(CPU, L.msr));
+            return enter_mode();
+        }
         if (!L.go_ee) return leave_with(L.exit_ee, pc);
         store_pc(pc);
         go_through(L.go_ee);
+    }
+    // ---- Mode changes ----
+    bool native_modes() const { return L.modes && (!free || word_kicks) && mode_stub(L); }
+    // `pc` as the PC holds it: with its key in keyed code.
+    void full_pc(u8 to, u64 pc) {
+        if (!t.keyed) return a.mov_imm_flags(to, pc);
+        a.mov(false, to, at(CPU, L.pc + 4));
+        a.shi(SHL, true, to, 32);
+        a.alui(OR, true, to, static_cast<i32>(pc));
+    }
+    // On at the PC in rdx with the MSR in rcx, everything written back.
+    void enter_mode() {
+        store_budget();
+        a.jmp_to(a.k64(reinterpret_cast<u64>(mode_stub(L))));
+    }
+    // mtmsr and mtmsrd (L=0): on in this trace where only EE and RI change, else in the new mode.
+    result write_msr(u32 from, bool whole, u32 index) {
+        constexpr u32 EE_RI = static_cast<u32>(MSR_EE | MSR_RI);
+        if (!native_modes() || (t.keyed && next_address() >> 31)) return result::end_before;
+        const u8 x = use(from);
+        a.mov(true, RAX, at(CPU, L.msr));
+        if (whole) a.mov(true, RCX, x);
+        else { // the low word alone
+            a.mov(true, RDX, RAX);
+            a.shi(SHR, true, RDX, 32), a.shi(SHL, true, RDX, 32);
+            a.mov(false, RCX, x);
+            a.alu(OR, true, RCX, RDX);
+        }
+        a.store(true, at(CPU, L.msr), RCX);
+        a.alu(XOR, true, RAX, RCX);
+        a.alui(AND, true, RAX, static_cast<i32>(~EE_RI));
+        a.jcc(CC_NE, later([this, index] {
+                         refund(index + 1), write_back();
+                         full_pc(RDX, next_address());
+                         a.mov(true, RCX, at(CPU, L.msr));
+                         enter_mode();
+                     }).from);
+        cold &c = later([this, index] { refund(index + 1), write_back(), leave_ee(next_address()); });
+        a.testi(false, RCX, static_cast<u32>(MSR_EE));
+        if (!L.irq_hint) return a.jcc(CC_NE, c.from), result::done;
+        const u32 closed = a.jcc8(CC_E);
+        a.op(0, 0, 0x80, false, CMP, at(CPU, L.irq_hint), 1), a.put8(0);
+        a.jcc(CC_NE, c.from);
+        a.bind8(closed);
+        return result::done;
     }
     // The CI's dispatch: the aperture's record for the pc in rax (its low word).
     void dispatch_tail() {
@@ -1895,7 +2124,7 @@ struct tier {
             case op_id::mfmsr: return a.mov(true, def(rd), at(CPU, L.msr)), result::done;
             // mtmsrd L=1: EE and RI from rS; out after it where EE is set and an interrupt may be pending.
             case op_id::mtmsrd: {
-                if (!((op >> 16) & 1)) return result::end_before;
+                if (!((op >> 16) & 1)) return write_msr(rd, true, index);
                 constexpr u32 EE_RI = static_cast<u32>(MSR_EE | MSR_RI);
                 const u8 x = use(rd);
                 a.mov(true, RAX, at(CPU, L.msr));
@@ -1911,6 +2140,41 @@ struct tier {
                 a.jcc(CC_NE, c.from);
                 a.bind8(closed);
                 return result::done;
+            }
+            // The rest of what changes the MSR: on in the new mode through mode_stub, all of it native.
+            case op_id::mtmsr: return write_msr(rd, false, index);
+            case op_id::rfid: case op_id::hrfid: {
+                if (!native_modes()) return result::end_before;
+                a.mov(true, RAX, at(CPU, L.shared)); // as isync
+                a.op(0, 0, 0x80, false, CMP, at(RAX, L.hrmor_staged), 1), a.put8(0);
+                a.jcc(CC_NE, later([this, index] { out(L.exit_interp, cia, index); }).from);
+                write_back();
+                a.mov(true, RCX, at(CPU, id == op_id::rfid ? L.srr1 : L.hsrr1));
+                a.mov(true, RDX, at(CPU, id == op_id::rfid ? L.srr0 : L.hsrr0));
+                a.alui(AND, true, RDX, -4);
+                a.test(true, RCX, RCX); // SF
+                const u32 wide = a.jcc8(CC_S);
+                a.mov(false, RDX, RDX);
+                a.bind8(wide);
+                enter_mode();
+                return result::end_after;
+            }
+            // The System Call interrupt (core::deliver).
+            case op_id::sc: {
+                const u32 lev = (op >> 5) & 0x7f;
+                if (!native_modes() || lev > 1 || (t.keyed && next_address() >> 31)) return result::end_before;
+                write_back();
+                full_pc(RDX, next_address());
+                a.store(true, at(CPU, L.srr0), RDX);
+                a.mov(true, RAX, at(CPU, L.msr));
+                a.mov_imm(RCX, SRR1_FROM_MSR);
+                a.alu(AND, true, RCX, RAX);
+                a.store(true, at(CPU, L.srr1), RCX);
+                interrupt_msr(a, L, lev ? 0 : LPCR_LPES1);
+                a.alui(ADD, true, at(CPU, L.interrupts_taken), 1);
+                a.mov_imm(RDX, 0xc00);
+                enter_mode();
+                return result::end_after;
             }
             case op_id::isync: {
                 if (L.hrmor_staged == ~0u) return result::end_before;
@@ -2387,6 +2651,32 @@ struct tier {
             // ---- Bits ----
             case op_id::vand: return two(1, 0xdb, va, vb);
             case op_id::vandc: return two(1, 0xdf, vb, va);
+            case op_id::mfvscr: {
+                if (!L.vscr) break;
+                uses_vec = true;
+                const u8 d = vdef(vd);
+                a.vload32(d, at(CPU, L.vscr));
+                a.vshift_imm(0x73, 7, d, d, 12); // its last word
+                return result::done;
+            }
+            // Another NJ is another mode (ci::vec_off): out through mode_stub, which chooses the run state again.
+            case op_id::mtvscr: {
+                if (!L.vscr || !native_modes()) break;
+                uses_vec = true;
+                a.vex(1, 3, 0x16, false, false, vuse(vb), 0, RCX, 1), a.put8(3); // vpextrd
+                a.alui(AND, false, RCX, 1 << 16 | 1);
+                a.mov(false, RAX, at(CPU, L.vscr));
+                a.store(false, at(CPU, L.vscr), RCX);
+                a.alu(XOR, false, RAX, RCX);
+                a.testi(false, RAX, 1u << 16);
+                a.jcc(CC_NE, later([this, index] {
+                                 refund(index + 1), write_back();
+                                 full_pc(RDX, next_address());
+                                 a.mov(true, RCX, at(CPU, L.msr));
+                                 enter_mode();
+                             }).from);
+                return result::done;
+            }
             case op_id::vor:
                 if (va == vb) {
                     uses_vec = true;
@@ -2955,7 +3245,7 @@ struct tier {
         const auto is = [&](std::initializer_list<std::string_view> starts) {
             return std::any_of(starts.begin(), starts.end(), [&](std::string_view s) { return name.starts_with(s); });
         };
-        const bool moves = vec && is({"lv", "stv", "vor", "vand", "vxor", "vnor", "vsel", "vperm", "vsldoi", "vsplt", "vmrg"});
+        const bool moves = vec && is({"lv", "stv", "mfvscr", "mtvscr", "vor", "vand", "vxor", "vnor", "vsel", "vperm", "vsldoi", "vsplt", "vmrg"});
         if ((!vec && !fp) || (fp && fp_on) || (vec && vec_on) || (moves && vec_moves)) return;
         (fp ? fp_on : moves ? vec_moves : vec_on) = true;
         note_site(index);

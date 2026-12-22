@@ -88,6 +88,17 @@ struct layout {
     // The records (their P) dispatched to where a PC above 4 GB or an interrupt perhaps pending would leave: they go on in place
     // where they can (ci::engine::go_on). Null: native code leaves with exit_pc64 or exit_ee.
     void *go_pc64{}, *go_ee{};
+    // Native mode changes (sc, rfid, hrfid, mtmsr, mtmsrd: ppc_x64.cpp's mode_stub): core::modes, the run state's and the host
+    // thread's state's fields they set, the FPSCR bits that turn native FP off, and the record for what is left to C.
+    // modes 0: none, those instructions are the cached interpreter's.
+    u32 modes{}, interrupts_taken{}, sh_lpcr_now{};
+    u32 rs_ram{}, rs_m{}, rs_at{}, rs_left_op{};
+    u32 th_key{}, th_aperture{}, th_window{}, th_active{}, th_last{}, th_native_modes{};
+    u32 fp_off_bits{};
+    u32 irq_pending{}, irq_priority{}, irq_counts{}, dec_pending{}; // core's
+    const void *contexts_moved{};
+    const void *context_clock{};
+    void *go_mode{};
     u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{}, exit_event{};
     bool ready{};
     // A device's access from native code (rule 3: an I/O instruction stays in native code): the
@@ -100,6 +111,26 @@ struct layout {
     // code).
     void *read_tb{};
 };
+
+// One of a guest thread's modes (MSR[SF, HV, PR, IR, DR], bits 4 to 0 of its index) as native code enters it: its translation
+// context, aperture, window and run states, the host thread's own (nothing here is another thread's). Good while no context was
+// given another key (`moved`) and the machine's mappings are the same (`changes`); filled when C last entered the mode
+// (ci::engine::note_mode). Zeroed: never good.
+struct alignas(64) mode_entry {
+    u64 moved{}, changes{}, key{};
+    const u64 *changes_at{};
+    const void *stale_at{}; // a byte: device cells' translations changed, for the run loop to see to first
+    void *context{}, *record{};
+    u64 *last_use{};
+    u8 *aperture{}, *window{};
+    void *thread{};     // ci::engine_thread_state
+    void *states[4]{};  // the run states by what is off: bit 0 FP, bit 1 VMX
+    u8 fold{}, fold_pc{}; // (run_state's)
+    u8 fold_here{};     // a PC with a key may be entered
+    alignas(16) u8 mirrors[96]{};
+};
+constexpr u32 MODE_ENTRY_SHIFT = 8;
+static_assert(sizeof(mode_entry) == 1u << MODE_ENTRY_SHIFT);
 
 // An integer load or store's shape, by its mnemonic (the JIT's table): false for anything else.
 struct access_desc {
