@@ -3683,6 +3683,19 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         } else if (reads_wide(*source, *target, read)) {
                             if (wide_stale(*source)) end_pass();
                             if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
+                        } else if (layout.linear && layout.width <= source->width && layout.height <= source->height &&
+                                   (layout.width < source->width || layout.height < source->height)) [[unlikely]] {
+                            // A linear texture smaller than the target it was drawn in ends at its own edge, where its
+                            // address modes hold or wrap the coordinates, not at the target's: it reads a copy of its
+                            // corner. Oddworld: Munch's Oddysee draws its 128x128 shadows with a clip 2048 rows high, and
+                            // the ground past one's edge read the black rows under it, a wedge of night by each character.
+                            if (region_stale(*source, 0, 0, layout.width, layout.height)) end_pass();
+                            if (const VkImageView view = region_copy_view(command_buffer, *source, 0, 0, layout.width,
+                                                                          layout.height, layout.color)) {
+                                views[stage] = view;
+                                states[draw.state_index].tex_info[stage][0] = layout.width;
+                                states[draw.state_index].tex_info[stage][1] = layout.height;
+                            }
                         }
                     }
                 } else if ((source = region_surface(read, x, y))) {
