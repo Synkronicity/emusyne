@@ -661,8 +661,11 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
     const u32 cursor = record[0x58 / 4] & 0xffffff;
     if (loop > end) return false;
     // An amplitude envelope that has finished its release turns the voice off, as does a one-shot
-    // cursor already past its buffer (its end moved below it).
-    if (((record[0x54 / 4] >> 28) & 0xf) == 7 || (cursor > end && !looping)) {
+    // cursor already past its buffer (its end moved below it). So does an empty one-shot sound: Xbox
+    // DirectSound writes its last sample, its length less one, as FFFFFFh. Nickelodeon Party Blast blanks
+    // its scoring sound with a WAV file of no samples and plays it for every point, which would be heard
+    // as all of its sound memory, another voice of it a point (not yet measured on a console).
+    if (((record[0x54 / 4] >> 28) & 0xf) == 7 || ((cursor > end || end == 0xffffff) && !looping)) {
         set(record, 0x54, 21, 1, 0);
         out.ended = true;
         return true;
