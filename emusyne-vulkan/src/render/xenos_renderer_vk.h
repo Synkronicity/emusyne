@@ -120,6 +120,11 @@ private:
     std::map<std::pair<VkBufferUsageFlags, VkDeviceSize>, std::vector<buffer>> buffer_pool;
     std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags>, std::vector<image>> image_pool;
     size_t pooled_bytes{};
+    bool make_room(const char *what, VkResult r);
+    // What the renderer holds, by kind (XBOX360_RENDER_MEMORY=seconds: said that often).
+    void say_memory(const char *when) const;
+    std::chrono::steady_clock::time_point memory_said{};
+    u64 rooms_made{};
     // XBOX360_POOL_MB=n: the bound (1 GB by default; 256 MB before 2026-12-08, when the helper and
     // this together took BioShock Infinite's title screen from 12.2 to 17.7 resolves a second).
     const size_t pool_limit = [] {
@@ -193,15 +198,23 @@ private:
     VkFramebuffer framebuffer_for(const colors &color, const target &depth, VkExtent2D &extent, std::string &error);
     // A shader's module: interpolators and the generated parameters' register (a pixel shader's), and
     // whether its depth export is on (recipe::depth_export).
-    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, std::string &error);
+    VkShaderModule shader_module(const XBOX360::XENOS::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, const std::array<u16, 16> &fetches,
+                                 std::string &error);
     // A vertex shader's `depth_export`: for a rectangle list (the recipe's prim 8), whose skeleton also works out corners.
     static constexpr u32 VERTEX_RECTANGLES = 8;
-    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, u32 depth_export) {
-        return (shader_hash ^ (interpolators | param_gen << 8 | depth_export << 16)) * 0x100000001b3ull;
+    // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
+    // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
+    using fetch_codes = std::array<u16, 16>;
+    static std::array<u16, 32> slot_codes(const XBOX360::XENOS::shader &s, const fetch_codes &fetches); // the same by slot
+    static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches) {
+        u64 key = (shader_hash ^ (interpolators | param_gen << 8 | u64{depth_export} << 16)) * 0x100000001b3ull;
+        for (u32 i = 0; i < fetches.size(); i += 4)
+            key = (key ^ (u64{fetches[i]} | u64{fetches[i + 1]} << 16 | u64{fetches[i + 2]} << 32 | u64{fetches[i + 3]} << 48)) * 0x100000001b3ull;
+        return key;
     }
     // What makes a draw's pipeline, on any device: its shaders by their hashes (load_shader's), the
     // pixel shader's module's parameters, and the state the pipeline bakes in. A shader pack keeps
-    // these (xenos_shader_pack_vk.cpp); 88 bytes, no padding, written as they are.
+    // these (xenos_shader_pack_vk.cpp); 120 bytes, no padding, written as they are.
     struct recipe {
         u64 vs{}, ps{};
         u32 interpolators{}, param_gen{};
@@ -210,10 +223,10 @@ private:
         // SQ_PROGRAM_CNTL PS_EXPORT_MODE (bits 27-30) has bit 0 set (recipe_of). 0 in packs made before
         // 2026-12-09 (the field was unused): their depth-exporting draws are made again. Bit 1: a
         // depth-only draw (RB_MODECONTROL 5) without that export, its pixel shader's kills not
-        // discarding (recipe_of). Bit 2: every texture slot the pixel shader samples needs no more than
-        // a scale (fetch_plain), its fetches compiled without the other cases.
+        // discarding (recipe_of).
         u32 depth_export{};
         std::array<u32, 4> blend{}, color{}; // RB_BLENDCONTROL0-3; each colour attachment's VkFormat
+        fetch_codes fetches{};
         [[nodiscard]] u64 key() const;
     };
     recipe recipe_of(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen,
@@ -330,6 +343,7 @@ private:
         r.vs = r.ps = 0;
         r.interpolators = r.param_gen = 0;
         r.depth_export &= 1;
+        r.fetches = {};
         if (interp_dynamic) {
             r.prim = r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
             r.mode &= 8;

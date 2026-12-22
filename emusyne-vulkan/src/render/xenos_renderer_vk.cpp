@@ -169,10 +169,8 @@ constexpr u32 COMPUTE_SETS = 4096;
 constexpr u32 COPY_SETS = 2048;
 
 // xenos_ops.glsl's fetch_fast: each texture slot's fetch constant worked out once a draw rather than at
-// each fetch (xenos_fetch_result, xenos_lod): x bit 0 where the texel is only scaled (fetch_plain),
-// bits 1-12 then the constant's swizzle over the image's own components (the format's
-// missing components folded in); y that scale; z the LOD bias (dword 4 bits 12-21, signed, 1/32nds);
-// w the signs, integer format and channels for xenos_texel_signs, where it does more than scale.
+// each fetch (xenos_fetch_result, xenos_lod): y the scale its exponent adjust gives; z the LOD bias (dword 4 bits 12-21,
+// signed, 1/32nds); w what else is to be done with a sample (fetch_code). x is not used.
 // A set of formats (0-63) as a bit each: 32 slots a draw ask which sets theirs is in.
 template <u32... FORMATS>
 constexpr bool format_in(u32 format) { return ((u64{1} << FORMATS) | ...) >> (format & 63) & 1; }
@@ -201,27 +199,24 @@ u32 fetch_order(const u32 *w) {
     }
     return order;
 }
-// Whether a sample of what a slot's fetch constant `w` names is only scaled (fetch_fast's x bit 0), its swizzle the image
-// view's (ordered_view): no signs and not integer, or a format they mean nothing for; and no component made 1 where the
-// scale is not (the shader scales all four).
-bool fetch_plain(const u32 *w) {
-    const u32 format = w[1] & 0x3f;
-    if (((w[0] >> 2 & 0xff) || (w[3] & 1)) && !fetch_decoded(format) && !fetch_float(format)) return false;
-    if (fetch_scale(w) == 1.0f) return true;
-    for (u32 i = 0; i < 4; ++i)
-        if (((w[3] >> (1 + 3 * i)) & 7) == 5) return false;
-    return true;
+// What is left for the shader to do with a sample of what a slot's fetch constant `w` names, in its swizzle's order (the image
+// view gives that: ordered_view): xenos_ops.glsl's xenos_texel_signs has the bits. 0: the scale alone.
+u32 fetch_code(const u32 *w) {
+    const u32 format = w[1] & 0x3f, order = fetch_order(w);
+    const bool signless = fetch_decoded(format) || fetch_float(format);
+    u32 code = signless ? 0 : (w[3] & 1) << 8, fixed = 0, ones = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 from = (order >> (3 * i)) & 7, sel = (w[3] >> (1 + 3 * i)) & 7;
+        if (from >= 4) fixed |= 1u << (9 + i), ones |= from == 5;
+        else if (!signless) code |= ((w[0] >> (2 + 2 * sel)) & 3) << (2 * i);
+    }
+    return !code && (!ones || fetch_scale(w) == 1.0f) ? 0 : code | fixed;
 }
 void fetch_fast_of(const u32 *fetch, u8 *to) {
     for (u32 slot = 0; slot < 32; ++slot) {
         const u32 *w = fetch + 6 * slot;
-        const u32 format = w[1] & 0x3f;
         const float bias = static_cast<float>(static_cast<i32>(w[4] << 10) >> 22) / 32.0f;
-        // w: what xenos_texel_signs needs of the constant, where it is not plain.
-        const auto channel = fetch_channels(format);
-        const u32 channels = channel[1] == 0 ? 1u : channel[2] == 1 ? 2u : channel[3] == 2 ? 3u : 0u;
-        const u32 signs = (fetch_decoded(format) || fetch_float(format) ? 0u : ((w[0] >> 2) & 0xff) | (w[3] & 1) << 8) | channels << 9;
-        const u32 v[4] = {(fetch_plain(w) ? 1u : 0u) | fetch_order(w) << 1, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), signs};
+        const u32 v[4] = {0, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), fetch_code(w)};
         std::memcpy(to + 16 * slot, v, sizeof v);
     }
 }
@@ -607,11 +602,66 @@ bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bu
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo info{};
-    if (vmaCreateBuffer(vk->allocator, &bi, &aci, &out.handle, &out.allocation, &info) != VK_SUCCESS) return false;
+    VkResult r = vmaCreateBuffer(vk->allocator, &bi, &aci, &out.handle, &out.allocation, &info);
+    if (r != VK_SUCCESS) {
+        char what[96];
+        std::snprintf(what, sizeof what, "a buffer of %llu bytes (usage %x)", static_cast<unsigned long long>(cls), usage);
+        if (!make_room(what, r)) return false;
+        r = vmaCreateBuffer(vk->allocator, &bi, &aci, &out.handle, &out.allocation, &info);
+        if (r != VK_SUCCESS) return out = {}, false;
+    }
     out.mapped = info.pMappedData;
     out.size = bi.size;
     out.usage = usage;
     return out.mapped != nullptr;
+}
+
+void xenos_renderer::say_memory(const char *when) const {
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(vk->allocator, budgets);
+    const VkPhysicalDeviceMemoryProperties *properties = nullptr;
+    vmaGetMemoryProperties(vk->allocator, &properties);
+    u64 held = 0, blocks = 0, count = 0;
+    for (u32 h = 0; h < properties->memoryHeapCount; ++h)
+        held += budgets[h].statistics.allocationBytes, blocks += budgets[h].statistics.blockBytes, count += budgets[h].statistics.allocationCount;
+    size_t pooled_images = 0, idle_images = 0, idle_buffers = 0, target_bytes = 0, copies = 0, vertices = 0;
+    for (const auto &[key, pool] : image_pool)
+        for (const auto &i : pool) pooled_images += size_t{i.width} * i.height * 4 * i.samples, ++idle_images;
+    for (const auto &[key, pool] : buffer_pool) idle_buffers += pool.size();
+    for (const auto &[key, t] : targets) target_bytes += size_t{t.img.width} * t.img.height * t.img.samples * (t.depth ? 5 : t.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t.img.format == TARGET_FORMAT || t.img.format == PACKED10_FORMAT || t.img.format == VK_FORMAT_R32_SFLOAT ? 4 : 8);
+    for (const auto &[base, m] : memories) copies += m.size;
+    for (const auto &[key, k] : kept_buffers) vertices += k.bytes;
+    for (const auto &[key, k] : kept_index_buffers) vertices += k.bytes;
+    std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
+                         "idle pools %zu MB (%zu images of %zu MB, %zu buffers), EDRAM targets %zu MB (%zu), resolves' copies %zu MB (%zu), vertices and indices %zu MB; "
+                         "pipelines %zu, shaders %zu\n",
+                 when, static_cast<unsigned long long>(held >> 20), static_cast<unsigned long long>(count), static_cast<unsigned long long>(blocks >> 20),
+                 texture_cache_bytes >> 20, texture_cache.size(), static_cast<unsigned long long>(decode_cache_bytes >> 20), decode_cache.size(), pooled_bytes >> 20,
+                 idle_images, pooled_images >> 20, idle_buffers, target_bytes >> 20, targets.size(), copies >> 20, memories.size(), vertices >> 20, pipelines.size(), modules.size());
+}
+
+// Something could not be made: said, with what the device holds, and the pools' idle buffers and images freed for another try.
+// False where none were held.
+bool xenos_renderer::make_room(const char *what, VkResult r) {
+    const size_t pooled = pooled_bytes;
+    if (rooms_made++ < 40) {
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(vk->allocator, budgets);
+        const VkPhysicalDeviceMemoryProperties *properties = nullptr;
+        vmaGetMemoryProperties(vk->allocator, &properties);
+        std::string heaps;
+        char text[160];
+        for (u32 h = 0; h < properties->memoryHeapCount; ++h)
+            std::snprintf(text, sizeof text, " heap %u: %llu MB in %u allocations, %llu MB of blocks, budget %llu;", h,
+                          static_cast<unsigned long long>(budgets[h].statistics.allocationBytes >> 20), budgets[h].statistics.allocationCount,
+                          static_cast<unsigned long long>(budgets[h].statistics.blockBytes >> 20), static_cast<unsigned long long>(budgets[h].budget >> 20)),
+                heaps += text;
+        std::fprintf(stderr, "[xenos renderer] %s could not be made (VkResult %d); the pools' %zu MB freed for another try;%s %zu EDRAM targets, %zu viewed images\n", what,
+                     static_cast<int>(r), pooled >> 20, heaps.c_str(), targets.size(), viewed_images.size());
+    }
+    if (buffer_pool.empty() && image_pool.empty()) return false;
+    drain_pools();
+    return true;
 }
 
 bool xenos_renderer::pool_room(size_t bytes) {
@@ -704,7 +754,13 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
         ii.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
-    if (vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr) != VK_SUCCESS) return false;
+    if (VkResult r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr); r != VK_SUCCESS) {
+        char what[128];
+        std::snprintf(what, sizeof what, "an image of %ux%u, format %d, %d samples, %u levels (usage %x)", width, height, static_cast<int>(format), static_cast<int>(samples), levels, usage);
+        if (!make_room(what, r)) return false;
+        r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr);
+        if (r != VK_SUCCESS) return out = {}, false;
+    }
     out.width = width;
     out.height = height;
     out.format = format;
@@ -2388,11 +2444,18 @@ VkFramebuffer xenos_renderer::framebuffer_for(const colors &color, const target 
     return framebuffers[key] = f;
 }
 
-VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, std::string &error) {
-    const u64 key = mix(s.hash, interpolators | param_gen << 8 | depth_export << 16);
+std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_codes &fetches) {
+    std::array<u16, 32> slots{};
+    u32 n = 0;
+    for (u32 m = s.pixel ? s.fetch_slots : 0; m && n < fetches.size(); m &= m - 1, ++n) slots[static_cast<u32>(std::countr_zero(m))] = fetches[n];
+    return slots;
+}
+
+VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, std::string &error) {
+    const u64 key = module_key(s.hash, interpolators, param_gen, depth_export, fetches);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
-    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, s.pixel && (depth_export & 4));
+    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data());
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
     if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
@@ -2426,7 +2489,7 @@ static bool debug_no_zclip() {
 }
 
 u64 xenos_renderer::recipe::key() const {
-    static_assert(sizeof(recipe) == 88 && std::is_trivially_copyable_v<recipe>);
+    static_assert(sizeof(recipe) == 120 && std::is_trivially_copyable_v<recipe>);
     u32 words[sizeof(recipe) / 4];
     std::memcpy(words, this, sizeof words);
     u64 h = 0xcbf29ce484222325ull;
@@ -2498,13 +2561,12 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // test (alpha 0 against 0.5): run for its kills, every box counted none and what it stood for
     // went undrawn (the Normandy's cockpit, its crew).
     if ((c.reg(CTX::RB_MODECONTROL) & 7) == 5 && !r.depth_export) r.depth_export = 2;
-    // Bit 2: every slot the pixel shader samples needs no more than a scale (fetch_plain): its module's fetches
-    // without the other cases (xenos_fetch_result's `plain`).
-    if (c.ps->fetch_slots) {
-        bool plain = true;
-        for (u32 m = c.ps->fetch_slots; m && plain; m &= m - 1) plain = fetch_plain(&c.fetch[6 * static_cast<u32>(std::countr_zero(m))]);
-        if (plain) r.depth_export |= 4;
-    }
+    // The conversion each slot the pixel shader samples needs, for its module's fetches (xenos_fetch_result's `known`).
+    // XBOX360_FETCH_CODES=0 (a test switch): none named, each fetch takes the draw's.
+    static const bool named = !(std::getenv("XBOX360_FETCH_CODES") && std::getenv("XBOX360_FETCH_CODES")[0] == '0');
+    u32 sampled = 0;
+    for (u32 m = named ? c.ps->fetch_slots : 0; m && sampled < r.fetches.size(); m &= m - 1, ++sampled)
+        r.fetches[sampled] = static_cast<u16>(0x8000u | fetch_code(&c.fetch[6 * static_cast<u32>(std::countr_zero(m))]));
     if (c.ps->program.exports_depth && !(export_mode & 1))
         report_unmodelled("xenos renderer", "a pixel shader's depth export off (SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 clear): the rasterised depth, by mode", export_mode);
     if ((export_mode & 1) && !c.ps->program.exports_depth)
@@ -2550,8 +2612,8 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     }
     // Built here, the draw waiting: a stall the pack spares the next run.
     const auto start = std::chrono::steady_clock::now();
-    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, r.prim == 8 ? VERTEX_RECTANGLES : 0, error),
-                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export, error) : VK_NULL_HANDLE;
+    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, r.prim == 8 ? VERTEX_RECTANGLES : 0, {}, error),
+                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export, r.fetches, error) : VK_NULL_HANDLE;
     if (!ps) return VK_NULL_HANDLE;
     formats color{};
     for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
@@ -3643,7 +3705,9 @@ void xenos_renderer::retire(in_flight &slot) {
     // Its fence (waited for if it has not passed), then its resolves into their destinations'
     // layout (tiled, the rectangle at its own place: Xenia's rule) and into RAM, then what it made.
     render_jitter();
+    static const long memory_every = std::getenv("XBOX360_RENDER_MEMORY") ? std::max(1l, std::atol(std::getenv("XBOX360_RENDER_MEMORY"))) : 0;
     const auto t0 = job_times::clock::now();
+    if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
     vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(device, 1, &slot.fence);
     if (!slot.dumps.empty()) write_dumps(slot);
@@ -5104,7 +5168,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // The view a slot was bound, in the order its fetch constant gives, where the shader leaves that to it.
         const auto in_order = [&](u32 slot, u32 at) {
             const u32 *w = &c.fetch[6 * slot];
-            if (fetch_plain(w)) bound.images[at].imageView = ordered_view(bound.images[at].imageView, fetch_order(w));
+            bound.images[at].imageView = ordered_view(bound.images[at].imageView, fetch_order(w));
             return at;
         };
         // Two rounds: the slots with bytes (and links) first, then those that only name a key, which

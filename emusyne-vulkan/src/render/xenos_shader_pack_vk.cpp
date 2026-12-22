@@ -60,7 +60,7 @@ u64 nanoseconds(clock_type::duration d) {
 // words, the words), then its recipes, all as the host stores them. A file that is anything else is
 // not used, and the next save replaces it. A change to what a recipe means takes a new magic.
 struct pack_header {
-    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '1'};
+    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '2'};
     u32 shaders{}, recipes{};
     u64 check{}; // FNV-1a over the bytes after the header
 };
@@ -211,15 +211,15 @@ struct xenos_renderer::shader_pack {
     bool report{};
 
     void run(const xenos_renderer &renderer, size_t which);
-    VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen, u32 depth_export);
+    VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches);
     // The file's bytes, or nothing while it is unchanged; under the lock.
     std::vector<u8> contents();
     void save(VkDevice device, VkPipelineCache worker_cache, u64 stamp, bool caches_too);
 };
 
 VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators,
-                                                       u32 param_gen, u32 depth_export) {
-    const u64 key = module_key(hash, interpolators, param_gen, depth_export);
+                                                       u32 param_gen, u32 depth_export, const fetch_codes &fetches) {
+    const u64 key = module_key(hash, interpolators, param_gen, depth_export, fetches);
     packed_shader shader;
     {
         const std::lock_guard held(lock);
@@ -236,7 +236,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     const auto &generator = !s->pixel                     ? (depth_export & VERTEX_RECTANGLES ? *renderer.rectangle_generator : *renderer.vertex_generator)
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
-    std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, s->pixel && (depth_export & 4));
+    std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches).data());
     // XBOX360_SPIRV_LOAD=folder (a test's): a shader there by its hash in place of the translator's.
     if (static const char *from = test_env("XBOX360_SPIRV_LOAD"); from) {
         char path[512];
@@ -328,8 +328,8 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                                        j.unblended, renderer.interp_cache ? renderer.interp_cache : which < caches.size() ? caches[which] : VK_NULL_HANDLE,
                                        renderer.interp_layout);
         } else {
-            const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, j.r.prim == 8 ? VERTEX_RECTANGLES : 0),
-                                 ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export) : VK_NULL_HANDLE;
+            const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, j.r.prim == 8 ? VERTEX_RECTANGLES : 0, {}),
+                                 ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches) : VK_NULL_HANDLE;
             p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, which < caches.size() ? caches[which] : VK_NULL_HANDLE)
                    : VK_NULL_HANDLE;
         }
@@ -437,7 +437,9 @@ void xenos_renderer::open_pack() {
     if (read_file(p.path, file) && file.size() >= sizeof(pack_header)) {
         pack_header header;
         std::memcpy(&header, file.data(), sizeof header);
-        bool good = !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic) &&
+        // A pack of before 2026-12-22 (01) names no fetch's conversion in its recipes: its shaders are kept, the recipes made again.
+        const bool older = !std::memcmp(header.magic, "XENOSP01", sizeof header.magic);
+        bool good = (older || !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic)) &&
                     header.check == fnv(0xcbf29ce484222325ull, file.data() + sizeof header, file.size() - sizeof header);
         size_t at = sizeof header;
         for (u32 i = 0; good && i < header.shaders; ++i) {
@@ -460,7 +462,8 @@ void xenos_renderer::open_pack() {
             for (const u32 w : s.words) h = (h ^ w) * 0x100000001b3ull;
             if (p.shaders.emplace(h, std::move(s)).second) p.shader_order.push_back(h);
         }
-        if (good && (file.size() - at) == size_t{header.recipes} * sizeof(recipe)) {
+        if (good && older) {
+        } else if (good && (file.size() - at) == size_t{header.recipes} * sizeof(recipe)) {
             p.recipes.resize(header.recipes);
             std::memcpy(p.recipes.data(), file.data() + at, file.size() - at);
             for (const recipe &r : p.recipes) p.known.insert(r.key());

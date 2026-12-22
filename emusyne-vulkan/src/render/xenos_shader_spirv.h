@@ -25,10 +25,10 @@ public:
     // kills: a pixel shader's kill instructions discard (else they set their results alone: a
     // depth-only draw's, whose pixel shader the chip does not run for colour or kills).
     // hash: the shader's (XENOS::shader::hash), for XBOX360_PS_PROBE (0: none named).
-    // plain_fetches: every texture slot it samples needs no more than a scale (xenos_ops.glsl xenos_fetch_result's
-    // `plain`; the draw's, recipe::depth_export bit 2): the other cases compiled out of its fetches.
+    // fetch_codes: the conversion each of the 32 texture slots needs (xenos_ops.glsl xenos_fetch_result's `known`; the
+    // draw's, xenos_renderer::slot_codes): the others compiled out of its fetches. Null: none known.
     [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN,
-                                          bool kills = true, u64 hash = 0, bool plain_fetches = false) const;
+                                          bool kills = true, u64 hash = 0, const u16 *fetch_codes = nullptr) const;
     // When the translator was built: a driver's pipeline cache made before is dropped (its pipelines
     // hold another build's code, and MoltenVK would compile them all at every start).
     static u64 build_stamp();

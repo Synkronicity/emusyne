@@ -180,7 +180,7 @@ const ps_probe &probe_named() {
 } // namespace
 
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
-                                                bool plain_fetches) const {
+                                                const u16 *fetch_codes) const {
     if (exporter && UCODE::exports_in_loop(program)) return {};
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
@@ -557,14 +557,14 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     put(constants, OpConstantComposite, {type_vec4, offset, float_constant(f.offset[0] * 0.5f), float_constant(f.offset[1] * 0.5f),
                                                          float_constant(f.offset[2] * 0.5f), zero_float});
                 }
-                const u32 plain = uint_constant(plain_fetches ? 1u : 0u);
+                const u32 known = uint_constant(fetch_codes && f.slot < 32 ? fetch_codes[f.slot] : 0u);
                 const u32 v = f.register_gradients
                                   ? call(f.dimension == 3 ? texture_cube_grad : f.dimension == 2 ? texture_3d_grad : texture_2d_grad,
-                                         {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, grad_h, grad_v, plain})
+                                         {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, grad_h, grad_v, known})
                                   : f.query ? call(f.query == 1 ? texture_lod : f.query == 2 ? texture_weights : gradients,
                                                    {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset})
                                             : call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
-                                                   {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, lod_of(f), tex_lod, plain});
+                                                   {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, lod_of(f), tex_lod, known});
                 r[f.dst_reg] = keep(r[f.dst_reg], fetched(r[f.dst_reg], v, f.dst_swizzle));
             } break;
             case UCODE::step::kind::alu: {
