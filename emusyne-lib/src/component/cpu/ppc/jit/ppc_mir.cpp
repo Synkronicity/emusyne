@@ -103,7 +103,14 @@ u32 mir_prologue_guard_bytes(bool free_layout) { return word_kicks && free_layou
 int mir_tier_mode() {
     static const int mode = [] {
         const char *v = std::getenv("XBOX360_JIT_MIR");
-        if (!v || !*v || *v == '0') return 0;
+#if defined(__aarch64__)
+        if (!v || !*v) return 0;
+#else
+        // The direct tier writes AArch64 code alone: elsewhere MIR's, and before it a tier of the host's own (compile_trace),
+        // are all there is. (Off unless asked for until 2026-12-22: a start without the switch ran the CI and nothing else.)
+        if (!v || !*v) return 2;
+#endif
+        if (*v == '0') return 0;
         return std::string_view(v) == "only" ? 2 : 1;
     }();
     return mode;

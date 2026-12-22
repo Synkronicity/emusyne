@@ -15910,7 +15910,7 @@ bool imgui_emusyne_app::machine_can_run(jsm::systems system)
     // Android's process host runs them in the app itself; a Windows build without WHP support runs no x86 machine.
     const bool x86 = jsm::pc_system(system) || system == jsm::systems::XBOX;
     const bool needs_vm = el1::default_resident() &&
-        (x86 || ((system == jsm::systems::DREAMCAST || system == jsm::systems::XBOX360) && el1::dreamcast_resident()));
+        (x86 || (system == jsm::systems::DREAMCAST && el1::dreamcast_resident()) || (system == jsm::systems::XBOX360 && el1::x360_resident()));
     const bool cannot_run = x86 && el1::x86_machines_cannot_run();
     if ((!needs_vm || resident_ready || legacy_requested) && !cannot_run) return true;
     std::fprintf(stderr, "[emusyne] %s cannot run: %s\n", AppSettings::sys_to_label(system), el1::unavailable_reason);
@@ -23435,10 +23435,10 @@ int main(int argc, char** argv)
         // The resident Dreamcast backend exists only on Apple Silicon; WHP hosts PC only.
         if (!el1::prepare_dc_memory()) return 1;
 #endif
-#if defined(__APPLE__) && defined(__aarch64__) && EMUSYNE_HAS_CORE(xbox360)
-        // The Xbox 360's host layer reserves its windows here; its six vCPUs are set up as a 360
-        // machine starts (el1::prepare_x360_machine).
-        if (!el1::prepare_x360_layout()) return 1;
+#if EMUSYNE_HAS_CORE(xbox360)
+        // The Xbox 360's host layer reserves its windows here; its vCPUs are set up as a 360 machine starts
+        // (el1::prepare_x360_machine). Without it the machine runs, by the CI alone.
+        if (el1::x360_resident() && !el1::prepare_x360_layout()) return 1;
 #endif
         // What a machine's clean stop returns to, so the next machine gets a VM of its own.
         el1::mark_process_layout();

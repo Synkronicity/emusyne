@@ -345,7 +345,7 @@ std::unique_ptr<native_block> compile(const layout &L, const std::vector<u32> &w
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op = nullptr,
                                             bool free_layout = false);
 // The MIR tier (X360_PPC_MIR_TIER.md): the same native block from MIR, or null where it declines
-// (the direct tier's is used). XBOX360_JIT_MIR: unset or 0 off (mode 0); 1, kept where it covers as
+// (the direct tier's is used). XBOX360_JIT_MIR: 0 off, and unset on AArch64 (mode 0; elsewhere unset is "only"); 1, kept where it covers as
 // much as the direct tier (mode 1); "only", CI + MIR alone (mode 2). compile_trace chooses.
 std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
 int mir_tier_mode();
