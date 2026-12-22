@@ -427,9 +427,21 @@ std::optional<jsm::systems> AppSettings::cli_to_sys(const std::string &cli) {
 // load / save
 // ---------------------------------------------------------------------------
 
+// From the root: on Windows a drive's (C:\games) or a share's (\\server\games).
+static bool is_absolute_path(const char *path)
+{
+#ifdef _WIN32
+    const auto slash = [](char c) { return c == '\\' || c == '/'; };
+    if (std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' && slash(path[2])) return true;
+    return slash(path[0]) && slash(path[1]);
+#else
+    return path[0] == '/';
+#endif
+}
+
 static bool is_valid_rom_path(const char* path)
 {
-    if (!path || path[0] != '/') return false;  // must be absolute
+    if (!path || !is_absolute_path(path)) return false;
     size_t len = strlen(path);
     if (len < 4) return false;                  // too short to be real
     if (strchr(path, '\n') || strchr(path, '\r')) return false;
