@@ -465,8 +465,9 @@ struct front {
     }
     // Out mid-segment: its charge back for the instruction at `index` and all after it (exact).
     void refund(u32 index) {
-        if (free || seg >= counts.size() || counts[seg] <= index) return;
-        I3(MIR_ADD, R(bud), R(bud), K(counts[seg] - index));
+        if (seg >= counts.size() || counts[seg] <= index) return;
+        if (!free) I3(MIR_ADD, R(bud), R(bud), K(counts[seg] - index));
+        else if (block_count) st(MIR_T_I64, L.rs_count, rs, R(op3(MIR_ADD, R(ld(MIR_T_I64, L.rs_count, rs)), K(counts[seg] - index))));
     }
     void leave_with(u8 exit, u64 pc) {
         st(MIR_T_I64, L.pc, cpu, KU(pc));
@@ -3128,6 +3129,8 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     c.dispatch(ts.ea);
                     c.bind(same);
                 }
+                if (free_layout && block_count && s < counts.size())
+                    c.st(MIR_T_I64, L.rs_count, c.rs, c.R(c.op3(MIR_SUB, c.R(c.ld(MIR_T_I64, L.rs_count, c.rs)), c.K(counts[s]))));
                 if (s > 0 && !free_layout) {
                     // The segment's charge; out at its start where the budget is spent.
                     const i64 ns = s < counts.size() ? counts[s] : 0;

@@ -611,8 +611,10 @@ struct tier {
     }
     // The fixed clock's charge back for the instruction at `index` and all after it.
     void refund(u32 index) {
-        if (free || seg >= counts.size() || counts[seg] <= index) return;
-        a.alui(ADD, true, BUD, static_cast<i32>(counts[seg] - index));
+        if (seg >= counts.size() || counts[seg] <= index) return;
+        const i32 left = static_cast<i32>(counts[seg] - index);
+        if (!free) a.alui(ADD, true, BUD, left);
+        else if (block_count) a.alui(ADD, true, at(RS, L.rs_count), left);
     }
     // The CI's dispatch: the aperture's record for the pc in rax (its low word).
     void dispatch_tail() {
@@ -1529,7 +1531,7 @@ struct tier {
     // ---- Every instruction but FP's and VMX's ----
     result emit(u32 op, u32 index) {
         const op_entry *e = PPC::decode(op);
-        if (!e || !e->name || skipped(e->name)) return result::end_before;
+        if (!e || !e->name || skipped(e->name, cia)) return result::end_before;
         const op_id id = e->id;
         const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
         const bool rc = op & 1, oe = (op >> 10) & 1;
@@ -2770,6 +2772,7 @@ struct tier {
                     a.jcc(CC_NE, later([this, ea = ts.ea] { exit_to(ea); }).from);
                 }
                 if (!free) charge(i, ts.ea);
+                else count_block(i);
             }
             for (u32 k = 0; k < ts.words.size(); ++k) {
                 const bool io = k < ts.io.size() && ts.io[k];
@@ -2791,6 +2794,10 @@ struct tier {
         ended_at = 0;
         exit_to(cia);
         return result::end_before;
+    }
+    // Free running, a segment's instructions into the thread's count, where they are counted (block_count).
+    void count_block(u32 index) {
+        if (block_count && index < counts.size()) a.alui(SUB, true, at(RS, L.rs_count), static_cast<i32>(counts[index]));
     }
     // A segment's charge on the fixed clock; out at its start where the budget is spent.
     void charge(u32 index, u64 ea) {
@@ -2948,6 +2955,7 @@ struct tier {
 
     void begin_round() {
         if (!free) charge(0, trace_start);
+        else count_block(0);
         if (L.profile) a.store_imm(false, at(CPU, L.profile_pc), static_cast<i32>(trace_start));
     }
 
@@ -2997,13 +3005,24 @@ struct tier {
         return r;
     }
 
-    static bool skipped(std::string_view name) {
-        // XBOX360_JIT_X64_SKIP=name,name...: those instructions left to the MIR tier (bisecting).
+    static bool skipped(std::string_view name, u64 at) {
+        // XBOX360_JIT_X64_SKIP=name,name...: those instructions left to the MIR tier (bisecting); with
+        // XBOX360_JIT_X64_SKIP_AT=lo-hi (hex) only the ones at those addresses, each printed.
         static const std::string list = [] {
             const char *v = std::getenv("XBOX360_JIT_X64_SKIP");
             return v ? "," + std::string(v) + "," : std::string();
         }();
-        return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
+        if (list.empty() || list.find("," + std::string(name) + ",") == std::string::npos) return false;
+        static const std::pair<u64, u64> range = [] {
+            const char *v = std::getenv("XBOX360_JIT_X64_SKIP_AT");
+            char *end = nullptr;
+            const u64 lo = v ? std::strtoull(v, &end, 16) : 0;
+            return std::pair<u64, u64>{lo, v && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : 0};
+        }();
+        if (!range.second) return true;
+        const bool in = (at & 0xffffffffull) >= range.first && (at & 0xffffffffull) < range.second;
+        std::fprintf(stderr, "[ppc-x64-skip] %08llx %s\n", static_cast<unsigned long long>(at & 0xffffffffull), in ? "skipped" : "here");
+        return in;
     }
 };
 } // namespace
@@ -3072,6 +3091,32 @@ std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t,
     }();
     const u32 id = serial.fetch_add(1, std::memory_order_relaxed);
     if (id < keep.first || id >= keep.second) return nullptr;
+
+    // XBOX360_JIT_X64_LEAVE=name:lo-hi (hex): the traces that start in lo to hi with an instruction of that name in them left
+    // to MIR, each printed (to bisect by where the code is).
+    struct leave_range { std::string name; u64 lo{}, hi{}; };
+    static const leave_range leave = [] {
+        leave_range r;
+        const char *v = std::getenv("XBOX360_JIT_X64_LEAVE"), *colon = v ? std::strchr(v, ':') : nullptr;
+        if (!colon) return r;
+        r.name.assign(v, colon);
+        char *end = nullptr;
+        r.lo = std::strtoull(colon + 1, &end, 16);
+        if (*end == '-') r.hi = std::strtoull(end + 1, nullptr, 16);
+        return r;
+    }();
+    if (!leave.name.empty())
+        for (const auto &sg : t.segments)
+            for (u32 w : sg.words) {
+                const op_entry *e = decode(w);
+                if (!e || !e->name || leave.name != e->name) continue;
+                const u64 at = t.segments[0].ea & 0xffffffffull;
+                const bool left = at >= leave.lo && at < leave.hi;
+                std::fprintf(stderr, "[ppc-x64-leave] %08llx %s%s\n", static_cast<unsigned long long>(at), left ? "MIR" : "here", t.loops ? " loops" : "");
+                if (left) return nullptr;
+                goto kept;
+            }
+kept:
 
     tier c(L, t, sf, free_layout);
     // Where native code ends, each segment's count and where each key is used.

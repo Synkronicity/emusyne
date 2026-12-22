@@ -171,7 +171,7 @@ struct block {
 };
 
 struct counters {
-    u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, budget_exits{}, interp_exits{},
+    u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, misses_stepped{}, misses_found{}, misses_built{}, misses_unpublished{}, budget_exits{}, interp_exits{},
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},

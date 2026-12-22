@@ -81,6 +81,7 @@ core::core() {
     // refuses links into them).
     if (const char *v = test_env("XBOX360_CYCLE_TALLY"); v && *v == '0') PPC::jit::cycle_tally = false;
     if (PPC::jit::mir_tier_mode()) PPC::jit::cycle_tally = false;
+    if (const char *v = test_env("XBOX360_BLOCK_COUNT")) PPC::jit::block_count = *v != '0';
     std::snprintf(label, sizeof label, "Xbox 360");
     kind = jsm::systems::XBOX360;
     has.load_BIOS = true;
@@ -5157,6 +5158,22 @@ u32 core::finish_frame() {
                                  static_cast<unsigned long long>(disk_now[1] - disk_was[1]), (disk_now[3] - disk_was[3]) / 2048.0,
                                  static_cast<unsigned long long>(disk_now[4] - disk_was[4]), 1e3 * static_cast<double>(disk_now[5] - disk_was[5]) / static_cast<double>(emu_rdtsc_hz()));
                 std::copy(std::begin(disk_now), std::end(disk_now), std::begin(disk_was));
+            }
+            // XBOX360_BLOCK_COUNT=1: the instructions each thread got through, those interpreted, and its speed while it ran.
+            if (PPC::jit::block_count) {
+                static u64 was[THREADS][3]{};
+                double all = 0;
+                std::fprintf(stderr, "[xbox360 real time]   guest instructions, M/s (interpreted; GHz while running):");
+                for (u32 t = 0; t < THREADS; ++t) {
+                    const u64 is[3] = {threads[t].cycles, threads[t].native_count, perf_run_ticks[t].load(std::memory_order_relaxed)};
+                    const double ran = static_cast<double>(is[0] - was[t][0]), native = static_cast<double>(is[1] - was[t][1]);
+                    const double seconds = static_cast<double>(is[2] - was[t][2]) / static_cast<double>(host_clock.counter_hz);
+                    std::fprintf(stderr, " t%u %.0f (%.1f%%; %.2f)", t, ran / std::max(wall, 1e-9) / 1e6, ran > 0 ? 100.0 * (ran - native) / ran : 0.0,
+                                 seconds > 0 ? ran / seconds / 1e9 : 0.0);
+                    all += ran;
+                    std::copy(std::begin(is), std::end(is), std::begin(was[t]));
+                }
+                std::fprintf(stderr, "; all %.0f\n", all / std::max(wall, 1e-9) / 1e6);
             }
             // The cycle tally: each thread's cycles emulated over the stretch (its instructions, each
             // device access at its cost, time asleep at the wall clock's rate), GHz of wall against

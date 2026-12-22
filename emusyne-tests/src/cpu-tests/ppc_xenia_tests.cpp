@@ -764,6 +764,7 @@ struct fuzzer {
         int trap{-1}; // the pointer whose page faults
         int rounds{-1}; // free running: the loop's rounds before the thread is asked to leave it
         i64 budget{1'000'000};
+        bool counted{}; // free running, its blocks counted (jit::block_count)
         u64 lr{};
     };
     static constexpr u32 NOP = 0x60000000u, POINTERS = 28, INDICES = 26, EXITS = START_ADDRESS + 0x7000;
@@ -855,6 +856,7 @@ struct fuzzer {
         p.trap = r.chance(35) ? static_cast<int>(r.below(4)) : -1;
         p.rounds = p.free && r.chance(50) ? static_cast<int>(r.below(4)) : -1;
         if (!p.free && r.chance(50)) p.budget = 1 + r.below(120);
+        p.counted = p.free && r.chance(50);
         p.lr = EXITS + 0x800;
         p.ends.push_back(EXITS + 0x800);
         const u32 segments = 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
@@ -1009,11 +1011,13 @@ struct fuzzer {
         const auto &seg = running->segments[at->segment];
         running_core->regs.pc = guard ? running->ea : seg.ea + 4 * at->instruction; // (a back edge's: the block's start)
         if (!running->free_layout) shared().rs->budget = static_cast<i64>(c.Rbx) + (seg.n - at->instruction);
+        else if (counting && !guard) shared().rs->count += seg.n - at->instruction; // (as engine::native_fault; a back edge's block is not entered yet)
         faulted = true;
         if (guard) ++asked;
         return fuzz_step::leave;
     }
     static inline u64 asked{};
+    static inline bool counting{};
 
     // A loop that never ends: a second on, its guard's address made a wild one (the fault is then the program's failure).
     static inline std::atomic<u64> entries{};
@@ -1048,6 +1052,7 @@ struct fuzzer {
         fill(p, [&](u32 a, u8 v) { ref_memory.at(a) = v; });
         ref.mem = {&ref_memory, test_memory::read, test_memory::write, test_memory::fetch};
         u64 ref_steps = 0;
+        wakes = wake_mix = 0;
         const auto is_nan = [](u32 w) { return (w & 0x7fffffffu) > 0x7f800000u; };
         while (!ended(p, ref) && ref_steps < 20000) {
             // (A NaN arithmetic made, not one that was in a register or in memory: the programs' vectors are full of those.)
@@ -1065,9 +1070,12 @@ struct fuzzer {
                 for (u32 k : {rd, wide})
                     for (u32 w : ref.regs.vr[k].w) nan = nan || is_nan(w);
         }
+        const u64 ref_wakes = std::exchange(wakes, 0), ref_mix = std::exchange(wake_mix, 0);
         if (ref.stopped || ref_steps >= 20000) return ++given_up, std::string();
         write_mode(true);
+        PPC::jit::block_count = p.counted;
         auto nb = compile(p);
+        PPC::jit::block_count = false;
         write_mode(false);
         if (!nb) return ++declined, std::string();
         if (ran) *ran += nb->n;
@@ -1088,14 +1096,14 @@ struct fuzzer {
         for (const auto &seg : p.t.segments)
             for (u32 k = 0; k <= seg.words.size(); ++k) slot(static_cast<u32>(seg.ea) + 4 * k, PPC::jit::code_tag(seg.physical + 4 * k, p.sf));
         e.rs->window = window, e.rs->aperture = e.aperture;
-        e.rs->budget = p.budget, e.rs->exit = PPC::ci::exit_kind::none;
+        e.rs->count = 0, e.rs->budget = p.budget, e.rs->exit = PPC::ci::exit_kind::none;
         trapped = nullptr, faulted = sites_missing = false;
         DWORD old = 0;
         if (p.trap >= 0) {
             trapped = window + (static_cast<u32>(got.regs.gpr[POINTERS + p.trap]) & ~4095u);
             VirtualProtect(trapped, 4096, PAGE_NOACCESS, &old);
         }
-        running = nb.get(), running_core = &got;
+        running = nb.get(), running_core = &got, counting = p.counted;
         if (p.rounds >= 0) {
             rounds_left = p.rounds;
             *reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&got) + e.L.leave) = reinterpret_cast<u64>(leaves) + LEAVES / 2 - reinterpret_cast<u64>(e.rs);
@@ -1114,9 +1122,9 @@ struct fuzzer {
         if (faulted) ++faults;
         *reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&got) + e.L.leave) = 0;
         if (!problem.empty()) return problem;
-        u64 got_steps = static_cast<u64>(p.budget - e.rs->budget);
+        u64 got_steps = static_cast<u64>(p.counted ? -e.rs->count : p.budget - e.rs->budget);
         for (u32 k = 0; !ended(p, got) && k < 20000; ++k) got_steps += got.run(1);
-        if (!nb->free_layout && got_steps != ref_steps) {
+        if ((!nb->free_layout || p.counted) && got_steps != ref_steps) {
             char text[120];
             std::snprintf(text, sizeof text, "    steps  interpreter %llu native %llu%s\n", static_cast<unsigned long long>(ref_steps),
                           static_cast<unsigned long long>(got_steps), faulted ? " (faulted)" : "");
@@ -1128,6 +1136,12 @@ struct fuzzer {
         for (u32 k = 0; k < 128; ++k)
             for (u32 i = 0; i < 4; ++i)
                 if (is_nan(ref.regs.vr[k].w[i]) && is_nan(got.regs.vr[k].w[i])) got.regs.vr[k].w[i] = ref.regs.vr[k].w[i];
+        if (wakes != ref_wakes || wake_mix != ref_mix) {
+            char text[120];
+            std::snprintf(text, sizeof text, "    wakes  interpreter %llu native %llu%s\n", static_cast<unsigned long long>(ref_wakes),
+                          static_cast<unsigned long long>(wakes), wakes == ref_wakes ? " (another address)" : "");
+            problem += text;
+        }
         if (ref.regs.pc != got.regs.pc) {
             char text[120];
             std::snprintf(text, sizeof text, "    pc     interpreter %llx native %llx\n", static_cast<unsigned long long>(ref.regs.pc),
@@ -1145,7 +1159,20 @@ struct fuzzer {
     }
     u8 *window_{};
 
+    // The wake a store-conditional that stored calls (PPC::store_wake), here one that leaves nothing in any register a C
+    // call may change, and keeps what it was called with.
+    static inline std::atomic<u32> parked{1};
+    static inline u64 wakes{}, wake_mix{};
+    [[gnu::noinline]] static void wake(void *, u64 ea) {
+        ++wakes, wake_mix = wake_mix * 31 + ea;
+        __asm__ volatile("movabs $0x5a5a5a5a5a5a5a5a, %%rax; mov %%rax, %%rcx; mov %%rax, %%rdx; mov %%rax, %%r8; mov %%rax, %%r9; "
+                         "mov %%rax, %%r10; mov %%rax, %%r11; movq %%rax, %%xmm0; punpcklqdq %%xmm0, %%xmm0; movaps %%xmm0, %%xmm1; "
+                         "movaps %%xmm0, %%xmm2; movaps %%xmm0, %%xmm3; movaps %%xmm0, %%xmm4; movaps %%xmm0, %%xmm5" ::: "rax", "rcx", "rdx", "r8",
+                         "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "cc");
+    }
+
     int go(u64 count, u64 seed) {
+        PPC::store_wake_mask = &parked, PPC::store_wake = &wake;
         if (!shared().ready) return std::printf("fuzz: the JIT could not be set up in this process\n"), 1;
         PPC::jit::cycle_tally = false;
         window_ = static_cast<u8 *>(map_zeroed(WINDOW_BYTES));

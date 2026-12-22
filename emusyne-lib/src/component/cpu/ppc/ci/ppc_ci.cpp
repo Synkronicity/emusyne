@@ -1698,7 +1698,11 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // Free running's count (native code's instructions, devices' accesses), wherever native code
     // added it (the chain's context, the exit context after a kick): into the thread's tally.
     for (run_state *r : {er, contexts[EXIT_CONTEXT]})
-        if (r && r->count) c.cycles += static_cast<u64>(-r->count), r->count = 0;
+        if (r && r->count) {
+            const u64 ran = static_cast<u64>(-r->count);
+            r->count = 0, c.cycles += ran;
+            if (jit::block_count) c.native_count += ran;
+        }
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at;
     tls.active = &home;
 }
@@ -2519,6 +2523,7 @@ u64 engine::run(core &c, u64 budget) {
                 u32 physical{};
                 const bool sf = c.mode64();
                 if (!m.code_page(m.opaque, c, at, physical)) {
+                    ++stats.misses_stepped;
                     if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
                     break;
                 }
@@ -2527,9 +2532,10 @@ u64 engine::run(core &c, u64 budget) {
                 bool published = false;
                 {
                     const std::lock_guard held(lock);
-                    if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
-                    else b = build(c, at, physical, sf);
+                    if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get(), ++stats.misses_found;
+                    else b = build(c, at, physical, sf), ++stats.misses_built;
                     published = b && m.publish(m.opaque, static_cast<u32>(at), physical, best_p(b));
+                    if (!published) ++stats.misses_unpublished;
                 }
                 if (!published) {
                     // Not publishable: run it once from here.
@@ -3014,7 +3020,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     }
     // What the segment did not run, back (free running: to its count).
     if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
-    else if (jit::cycle_tally && !nb->mir) active->count += static_cast<i64>(sg.n - instruction);
+    else if (nb->mir ? jit::block_count : jit::cycle_tally) active->count += static_cast<i64>(sg.n - instruction);
     active->at = nullptr;
     active->exit = exit_kind::interp;
     ++stats.native_slow;
@@ -3151,6 +3157,10 @@ void engine::print_stats() const {
         std::fprintf(stderr, "; %llu entries under another key than a block's first, in %llu blocks (XBOX360_KEY_STATS)",
                      static_cast<unsigned long long>(g_key_entries.load()), static_cast<unsigned long long>(g_key_blocks.load()));
     std::fprintf(stderr, "\n");
+    std::fprintf(stderr, "[ppc-ci] empty aperture slots: %llu whose block was there already, %llu built, %llu of these not published; %llu outside RAM, "
+                         "stepped\n",
+                 static_cast<unsigned long long>(s.misses_found), static_cast<unsigned long long>(s.misses_built),
+                 static_cast<unsigned long long>(s.misses_unpublished), static_cast<unsigned long long>(s.misses_stepped));
     std::fprintf(stderr, "[ppc-ci] slow accesses: above 4 GB %llu, refused %llu; by page:\n",
                  static_cast<unsigned long long>(s.slow_outside), static_cast<unsigned long long>(s.slow_refused));
     for (size_t i = 0; i < pages.size() && i < 12; ++i)

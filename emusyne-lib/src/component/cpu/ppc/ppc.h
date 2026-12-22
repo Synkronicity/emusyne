@@ -445,6 +445,8 @@ struct core {
 
     // Instructions run since reset: one cycle each until there is a timing model.
     u64 cycles{};
+    // Of them, those native code counted (jit::block_count).
+    u64 native_count{};
     // A host call's cycles beyond its own instruction (bus::host_call), which run() counts after it
     // as instructions retired.
     u64 charge{};

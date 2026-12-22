@@ -25,6 +25,10 @@ namespace PPC::jit {
 // XBOX360_CYCLE_TALLY, on unless 0): every block's layout depends on it. Off, native code counts
 // nothing and the C paths' checks of it are all that is left.
 inline bool cycle_tally = true;
+// XBOX360_BLOCK_COUNT=1: free running, MIR's and the x86-64 tier's code adds each guest block's instructions to its
+// thread's count as it enters the block (one add to memory; what a way out partway leaves undone taken off again). For how much each thread
+// gets through; apart from the tally above, which has sleep and device accesses in it. Off, nothing is emitted.
+inline bool block_count = false;
 
 // mftb ends native code (its CI cell reads the machine's live time base, bus::time_base): set
 // once a machine keeps its time base live, before the blocks are built again.
