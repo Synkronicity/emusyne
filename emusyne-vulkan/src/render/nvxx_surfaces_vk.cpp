@@ -586,10 +586,28 @@ NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics:
     gpu_surface *latest = latest_drawn(stage.offset);
     if (!latest || !NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format)) return nullptr;
     if (twin_reads != twin_read::none && latest->twin && latest->twin_valid) [[unlikely]]
-        if (twin_reads == twin_read::mirror ||
-            twin_reader_area > static_cast<u64>(latest->width) * latest->height)
+        if ((twin_reads == twin_read::mirror || twin_reader_area > static_cast<u64>(latest->width) * latest->height) &&
+            twin_levels(stage, *latest))
             return latest->twin;
     return latest;
+}
+
+// Whether every target that is a mipmap level of this stage's texture has a current copy, as its base has: the levels are
+// read all at the console's size or all at the render scale (Yager's water shrinks a height map through its levels).
+bool NVxx_renderer::twin_levels(const NVxx::graphics::tex_stage_t &stage, const gpu_surface &base) {
+    const NVxx::texture_layout layout = NVxx::layout_of(stage);
+    if (layout.levels < 2 || layout.linear || layout.cube || layout.volume || base.width != layout.width || base.height != layout.height)
+        return true;
+    const u32 bytes = NVxx::texel_bytes((stage.format >> 8) & 0xff);
+    for (u32 k = 1, offset = stage.offset; k < layout.levels; ++k) {
+        offset += std::max(layout.width >> (k - 1), 1u) * std::max(layout.height >> (k - 1), 1u) * bytes;
+        const gpu_surface *level = latest_drawn(offset);
+        if (!level || !level->color || (level->format & 0xffff) != (base.format & 0xffff) || level->sixths != base.sixths ||
+            level->width != std::max(layout.width >> k, 1u) || level->height != std::max(layout.height >> k, 1u))
+            return true;
+        if (!level->twin || !level->twin_valid) return false;
+    }
+    return true;
 }
 
 NVxx_renderer::gpu_surface *NVxx_renderer::ensure_twin(gpu_surface &surface) {
@@ -652,6 +670,7 @@ u32 NVxx_renderer::chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 co
         offset += std::max(layout.width >> (count - 1), 1u) * std::max(layout.height >> (count - 1), 1u) * bytes;
         // The format word's high half is a swizzled target's log2 size: the levels share the rest.
         gpu_surface *level = latest_drawn(offset);
+        if (base->is_twin && level) [[unlikely]] level = level->twin_valid ? level->twin : nullptr;
         if (!level || !level->color || (level->format & 0xffff) != (base->format & 0xffff) || level->sixths != base->sixths ||
             level->width != std::max(layout.width >> count, 1u) || level->height != std::max(layout.height >> count, 1u))
             break;
@@ -660,8 +679,16 @@ u32 NVxx_renderer::chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 co
     return count > 1 ? count : 0;
 }
 
+// A texture's levels chained at the console's size (Draw both) are kept beside those at the render scale: an offset's low
+// bits are zero.
+u32 NVxx_renderer::mip_chain_key(const NVxx::graphics::tex_stage_t &stage) {
+    if (twin_reads == twin_read::none) [[likely]] return stage.offset;
+    const gpu_surface *base = sampled_surface(stage);
+    return stage.offset | (base && base->is_twin ? 1u : 0u);
+}
+
 NVxx_renderer::mip_chain *NVxx_renderer::current_mip_chain(const NVxx::graphics::tex_stage_t &stage, u32 color) {
-    const auto found = mip_chains.find(stage.offset);
+    const auto found = mip_chains.find(mip_chain_key(stage));
     if (found == mip_chains.end()) return nullptr;
     std::array<gpu_surface *, 13> levels{};
     const u32 count = chain_levels(stage, color, levels);
@@ -679,7 +706,8 @@ void NVxx_renderer::make_mip_chain(VkCommandBuffer command, const NVxx::graphics
     const u32 count = chain_levels(stage, color, levels);
     if (!count) return;
     gpu_surface &base = *levels[0];
-    mip_chain &chain = mip_chains[stage.offset];
+    const u32 key = mip_chain_key(stage);
+    mip_chain &chain = mip_chains[key];
     const u32 image_w = scaled(base.width, base.sixths), image_h = scaled(base.height, base.sixths);
     if (chain.image && (chain.levels != count || chain.width != base.width || chain.height != base.height ||
                         chain.sixths != base.sixths)) {
@@ -703,7 +731,7 @@ void NVxx_renderer::make_mip_chain(VkCommandBuffer command, const NVxx::graphics
         allocation.usage = VMA_MEMORY_USAGE_AUTO;
         VmaAllocation made{};
         if (vmaCreateImage(allocator, &image, &allocation, &chain.image, &made, nullptr) != VK_SUCCESS) {
-            mip_chains.erase(stage.offset);
+            mip_chains.erase(key);
             return;
         }
         chain.allocation = made;

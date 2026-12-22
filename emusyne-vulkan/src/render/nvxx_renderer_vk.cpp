@@ -3330,6 +3330,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         twin_reads = twin_read::none;
         if (mirror_pass) {
             if (!mirror_of || !mirror_of->twin) break;
+            end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
             next_draw = draw_at;
         }
         const auto &surface = NVxx::command_surface(recorded);
@@ -3506,7 +3507,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
         }
         twin_reads = mirror_pass ? twin_read::mirror
-                     : mirror_on && !mirror_of && command.records >= 3 && command.records <= 6 && command.parts.empty()
+                     : mirror_on && !mirror_of && command.records >= 3 && command.records <= 6 && command.parts.empty() &&
+                               screen_shape_draw(command) // not a surface in the scene: Yager's sea is one square
                            ? twin_read::composite
                            : twin_read::none;
         twin_reader_area = static_cast<u64>(target->width) * target->height;

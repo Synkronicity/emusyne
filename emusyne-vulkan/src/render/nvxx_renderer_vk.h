@@ -1089,6 +1089,8 @@ private:
         return tiny_size(surface.width, surface.height, surface.zeta_offset) && !surface.format_alias && !surface.row_inner &&
                !surface.smaller_alias && !surface.over_zeta && !shares_memory(surface);
     }
+    bool twin_levels(const NVxx::graphics::tex_stage_t &stage, const gpu_surface &base);
+    u32 mip_chain_key(const NVxx::graphics::tex_stage_t &stage);
     gpu_surface *ensure_twin(gpu_surface &surface);
     void resync_twin(VkCommandBuffer command, gpu_surface &surface); // the copy from the full-scale picture, shrunk
     void drop_twins();
