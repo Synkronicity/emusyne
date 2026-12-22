@@ -1,6 +1,7 @@
 #include "ppc_ci.h"
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "ppc_ci_fault.h"
+#include "helpers/report_unmodelled.h"
 #include "helpers/jit_guards.h"
 
 #if defined(__APPLE__)
@@ -583,6 +584,30 @@ PPC_CI_CC void h_mtcrf(CI_ARGS) {
     cpu->regs.set_cr_value((cpu->regs.cr_value() & ~mask) | (static_cast<u32>(gpr(cpu, c->p.r.rd)) & mask));
     CI_NEXT;
 }
+// The CR's logical instructions (their bits' numbers in rd, ra, rb) and mcrf (its fields in rd, ra), as ppc_ops.cpp's. The
+// hypervisor's keyed code stays the CI's (specialise's `keyed`), and its hash loops are full of them: each had been a trip to the
+// interpreter, 80% of them all in Red Dead Redemption's town.
+enum class cr_op : u8 { and_, andc, or_, orc, xor_, nand, nor, eqv };
+template<cr_op OP> PPC_CI_CC void h_cr_logical(CI_ARGS) {
+    const auto bit = [&](u32 n) { return (cpu->regs.crf[n >> 2] >> (3 - (n & 3)) & 1) != 0; };
+    const bool a = bit(c->p.r.ra), b = bit(c->p.r.rb);
+    bool v;
+    if constexpr (OP == cr_op::and_) v = a && b;
+    else if constexpr (OP == cr_op::andc) v = a && !b;
+    else if constexpr (OP == cr_op::or_) v = a || b;
+    else if constexpr (OP == cr_op::orc) v = a || !b;
+    else if constexpr (OP == cr_op::xor_) v = a != b;
+    else if constexpr (OP == cr_op::nand) v = !(a && b);
+    else if constexpr (OP == cr_op::nor) v = !(a || b);
+    else v = a == b;
+    const u8 m = static_cast<u8>(1u << (3 - (c->p.r.rd & 3)));
+    u8 &f = cpu->regs.crf[c->p.r.rd >> 2];
+    f = v ? static_cast<u8>(f | m) : static_cast<u8>(f & ~m);
+    CI_NEXT;
+}
+PPC_CI_CC void h_mcrf(CI_ARGS) { cpu->regs.crf[c->p.r.rd] = cpu->regs.crf[c->p.r.ra]; CI_NEXT; }
+// dcbt, dcbtst, dcbf, dcbst: no caches are modelled (reported once, as the block is built).
+PPC_CI_CC void h_no_cache(CI_ARGS) { CI_NEXT; }
 // SPRs that are only storage (core::read_spr and write_spr do no more than move the field): a
 // thread's own, or (read only) the core pair's shared. The hypervisor's vectors move these at every
 // interrupt and call; each had left the CI for the interpreter.
@@ -1060,6 +1085,35 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
     }
     if (id == op_id::sync || id == op_id::eieio) {
         c.fn = &h_sync;
+        return true;
+    }
+    {
+        handler h = nullptr;
+        switch (id) {
+            case op_id::crand: h = &h_cr_logical<cr_op::and_>; break;
+            case op_id::crandc: h = &h_cr_logical<cr_op::andc>; break;
+            case op_id::cror: h = &h_cr_logical<cr_op::or_>; break;
+            case op_id::crorc: h = &h_cr_logical<cr_op::orc>; break;
+            case op_id::crxor: h = &h_cr_logical<cr_op::xor_>; break;
+            case op_id::crnand: h = &h_cr_logical<cr_op::nand>; break;
+            case op_id::crnor: h = &h_cr_logical<cr_op::nor>; break;
+            case op_id::creqv: h = &h_cr_logical<cr_op::eqv>; break;
+            default: break;
+        }
+        if (h) {
+            r3(f_rd(op), f_ra(op), f_rb(op));
+            c.fn = h;
+            return true;
+        }
+    }
+    if (id == op_id::mcrf) {
+        r3((op >> 23) & 7, (op >> 18) & 7, 0);
+        c.fn = &h_mcrf;
+        return true;
+    }
+    if (id == op_id::dcbt || id == op_id::dcbtst || id == op_id::dcbf || id == op_id::dcbst) {
+        report_unmodelled("ppc instruction run as a no-op (no caches are modelled)", e->name);
+        c.fn = &h_no_cache;
         return true;
     }
     if (id == op_id::rfid || id == op_id::hrfid || id == op_id::mtmsr || id == op_id::mtmsrd || (id == op_id::sc && ((op >> 5) & 0x7f) <= 1)) {
