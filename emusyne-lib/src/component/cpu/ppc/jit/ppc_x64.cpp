@@ -101,6 +101,42 @@ struct state {
     }
 };
 
+// The ways out taken (tier::count_exit).
+struct exit_counts {
+    enum kind_t : u32 { START, AHEAD, BEHIND, NEAR, FAR, DYNAMIC, ENTRIES, KINDS };
+    struct one { u64 trace{}, target{}, taken{}; u32 kind{}; };
+    std::deque<one> all;
+    std::mutex lock;
+    ~exit_counts() {
+        if (all.empty()) return;
+        static constexpr const char *names[KINDS] = {"back to the trace's start", "ahead in the trace itself", "behind in it", "another block of its page",
+                                                     "another page", "through a register (returns, calls)", "entries"};
+        u64 by[KINDS]{}, sum = 0;
+        for (const one &e : all) by[e.kind] += e.taken, sum += e.kind != ENTRIES ? e.taken : 0;
+        std::fprintf(stderr, "[ppc-x64 exits] %llu taken of %zu;", static_cast<unsigned long long>(sum), all.size());
+        for (u32 k = 0; k < KINDS; ++k)
+            std::fprintf(stderr, " %s %llu (%.1f%%);", names[k], static_cast<unsigned long long>(by[k]), sum ? 100.0 * static_cast<double>(by[k]) / static_cast<double>(sum) : 0.0);
+        std::fprintf(stderr, "\n");
+        std::vector<const one *> v;
+        for (const one &e : all)
+            if (e.taken && e.kind != ENTRIES) v.push_back(&e);
+        std::sort(v.begin(), v.end(), [](const one *x, const one *y) { return x->taken > y->taken; });
+        for (size_t i = 0; i < v.size() && i < 60; ++i)
+            std::fprintf(stderr, "[ppc-x64 exits]   %08llx -> %08llx %s: %llu\n", static_cast<unsigned long long>(v[i]->trace), static_cast<unsigned long long>(v[i]->target),
+                         names[v[i]->kind], static_cast<unsigned long long>(v[i]->taken));
+    }
+};
+exit_counts g_exits;
+bool exit_census() {
+    static const bool on = std::getenv("XBOX360_JIT_X64_EXITS") != nullptr;
+    return on;
+}
+u64 *exits_taken(u64 trace, u64 target, u32 kind) {
+    const std::lock_guard held(g_exits.lock);
+    g_exits.all.push_back({trace, target, 0, kind});
+    return &g_exits.all.back().taken;
+}
+
 struct tier {
     enum class result { done, end_before, end_after, follow, back };
 
@@ -623,8 +659,24 @@ struct tier {
         a.mov(true, WIN, at(RCX, static_cast<u32>(-16)));
         a.jmp_to(at(RCX, static_cast<u32>(-8)));
     }
+    // XBOX360_JIT_X64_EXITS=1 (a measurement): each way out counted as it is taken, by where it goes; the report at the end.
+    void count_exit(u64 target, bool dynamic) {
+        if (!final || !exit_census()) return;
+        u32 from = 0, to = ~0u, n = 0;
+        for (const auto &sg : t.segments)
+            for (size_t i = 0; i < sg.words.size(); ++i, ++n) {
+                const u64 at = sg.ea + 4 * i;
+                if (at == cia) from = n;
+                if (at == target && !dynamic) to = n;
+            }
+        const u32 kind = dynamic ? exit_counts::DYNAMIC : to == 0 ? exit_counts::START : to != ~0u && to > from ? exit_counts::AHEAD : to != ~0u ? exit_counts::BEHIND
+                         : (target >> 12) == (trace_start >> 12) ? exit_counts::NEAR : exit_counts::FAR;
+        a.mov_imm(RAX, reinterpret_cast<u64>(exits_taken(trace_start, dynamic ? cia : target, kind)));
+        a.alui(ADD, true, at(RAX, 0), 1);
+    }
     // To a constant address, everything written back; a block in the trace's first page linked straight to.
     void dispatch(u64 target) {
+        count_exit(target, false);
         store_pc(target);
         if (linking && final && (target >> 12) == (trace_start >> 12)) {
             while ((a.pos() + 1) % 4) a.nops(4 - (a.pos() + 1) % 4);
@@ -637,6 +689,7 @@ struct tier {
     }
     // To the address in rdx, everything written back.
     void dispatch_dynamic() {
+        count_exit(0, true);
         a.store(true, at(CPU, L.pc), RDX);
         a.mov(sf, RAX, RDX);
         if (sf) {
@@ -2954,6 +3007,10 @@ struct tier {
     std::vector<u32> handled; // the instructions left to the interpreter's handlers (for the report)
 
     void begin_round() {
+        if (final && exit_census()) {
+            a.mov_imm(RAX, reinterpret_cast<u64>(exits_taken(trace_start, trace_start, exit_counts::ENTRIES)));
+            a.alui(ADD, true, at(RAX, 0), 1);
+        }
         if (!free) charge(0, trace_start);
         else count_block(0);
         if (L.profile) a.store_imm(false, at(CPU, L.profile_pc), static_cast<i32>(trace_start));
