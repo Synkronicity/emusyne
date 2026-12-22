@@ -1253,6 +1253,14 @@ struct core final : jsm_system {
     void xlat_fill(u64 ea, access a, const translation &t);
     // Reports made on every access, said once without the report helper's lookup.
     bool said_real_mode_tlb{};
+    // Real mode below 256 MB goes through TLB entries of VSID 0 for the boot loaders, which make them for that (CB and CD),
+    // and not once the kernel runs: the segment at address 0 has VSID 0 too, so any page a title maps there would stand in
+    // the hypervisor's own memory's way. kernel_seen: a translated access outside hypervisor state was made; kernel_runs:
+    // the contexts begun again without them since (mapping_changed). With them held to, a core that had such pages in its
+    // TLB as a title was launched kept them, and ran the hypervisor there an instruction at a time from then on (key
+    // folding's gate): in Red Dead Redemption's town every picture waited ~70 ms for a job of thread 5's.
+    // XBOX360_REAL_MODE_TLB=1: held to always, as before 2026-12-22.
+    std::atomic<bool> kernel_seen{}, kernel_runs{};
     std::array<bool, 2> said_view_mode{}; // hashed, encrypted
 
 private:

@@ -552,6 +552,7 @@ void core::reset() {
     mapping_changes = 0;
     generation_causes = {};
     hid6_seen = 0;
+    kernel_seen = kernel_runs = false;
     xenos_gpu.connect(ram, RAM_SIZE);
     xenos_gpu.machine = this;
     xenos_gpu.surface_written = [](void *m, u32 address, bool changed) { static_cast<core *>(m)->note_flip(address, changed, false); };
@@ -2450,13 +2451,14 @@ void core::setup_ci() {
     m.window = [](void *) -> u8 * { return PPC::host_mmu::window(); };
     // Key folding (ppc_ci.cpp folds) is exact while real mode's HRMOR is in RAM's hashed or
     // encrypted view, where every key is the same RAM (classify), and no TLB entry of VSID 0 could
-    // take an address below 256 MB elsewhere (translate; CB and CD map real mode so), as a keyed
-    // one never is. Folding regardless hung CD at POST 61. XBOX360_NO_KEY_FOLD=1: none folds
+    // take an address below 256 MB elsewhere (translate; CB and CD map real mode so, and once the kernel runs none does:
+    // kernel_runs), as a keyed one never is. Folding regardless hung CD at POST 61. XBOX360_NO_KEY_FOLD=1: none folds
     // (keyed PCs single-stepped, as before).
     if (!test_env("XBOX360_NO_KEY_FOLD"))
-        m.fold_keys = [](void *, const PPC::core &c) {
+        m.fold_keys = [](void *opaque, const PPC::core &c) {
             const u64 view = (c.shared->hrmor >> 40) & 3;
-            const bool in_view = view == 1 || view == 3, no_vsid0 = c.shared->tlb_vsid0 == 0;
+            const bool in_view = view == 1 || view == 3,
+                       no_vsid0 = c.shared->tlb_vsid0 == 0 || static_cast<core *>(opaque)->kernel_runs.load(std::memory_order_relaxed);
             // Counted for chains entered in real mode (the profile's "real mode's chains"); asked at
             // every entry since 2026-12-12 (ppc_ci.cpp engine::run).
             if (~c.regs.msr & (PPC::MSR_IR | PPC::MSR_DR))

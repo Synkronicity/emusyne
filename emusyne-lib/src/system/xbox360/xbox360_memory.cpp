@@ -69,6 +69,7 @@ translation core::translate(u64 ea, access a) {
     const bool fetch = a == access::fetch;
     if (cpu().regs.msr & (fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
         t.what = translation::kind::fault;
+        if (!(cpu().regs.msr & PPC::MSR_HV) && !kernel_seen.load(std::memory_order_relaxed)) kernel_seen.store(true, std::memory_order_relaxed);
         PPC::core::segment seg;
         if (!cpu().segment_lookup(ea, fetch, seg)) {
             t.why = "no SLB entry for its segment";
@@ -122,7 +123,7 @@ translation core::translate(u64 ea, access a) {
     t.linear = static_cast<u32>(ea & 0x7fffffffull) | (ea >> 63 ? 0x80000000u : 0);
     if (ea >> 63) {
         physical = ea & 0x3ffffffffffull;
-    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && cpu().tlb_translate(0, ea, 0, fetch, hit)) {
+    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && !kernel_runs.load(std::memory_order_relaxed) && cpu().tlb_translate(0, ea, 0, fetch, hit)) {
         if (!said_real_mode_tlb) {
             said_real_mode_tlb = true;
             report_unmodelled("xbox360 memory",
@@ -135,6 +136,15 @@ translation core::translate(u64 ea, access a) {
         if (ea >= 0x10000000)
             report_unmodelled("xbox360 memory", "a real-mode address past segment 0: HRMOR ORed in, no TLB lookup");
         physical = (ea & 0x3ffffffffffull) | (cpu().shared->hrmor & 0x3fffff00000ull);
+        // XBOX360_VSID0_TRACE: where an entry held would have taken it, the kernel running.
+        static const bool trace = test_env("XBOX360_VSID0_TRACE") != nullptr;
+        if (PPC::core::tlb_hit hit; trace && ea < 0x10000000 && cpu().tlb_translate(0, ea, 0, fetch, hit) && hit.physical != physical) {
+            static std::atomic<u32> lines{0};
+            if (lines.fetch_add(1, std::memory_order_relaxed) < 200)
+                std::fprintf(stderr, "[xbox360 vsid0] frame %llu thread %u pc %016llx msr %016llx: real-mode %s of %llx past an entry to %llx\n", static_cast<unsigned long long>(frames),
+                             static_cast<u32>(cpu().regs.pir), static_cast<unsigned long long>(cpu().regs.pc), static_cast<unsigned long long>(cpu().regs.msr), fetch ? "fetch" : a == access::write ? "store" : "load",
+                             static_cast<unsigned long long>(ea), static_cast<unsigned long long>(hit.physical));
+        }
     }
     return classify(t, physical);
 }
@@ -178,6 +188,15 @@ translation core::classify(translation t, u64 physical) {
 // SLBs reach its VSID from (precise_tlb_change); any other change starts a new generation of every
 // context (mapping_changes, in the CI's key). XBOX360_MMU_TRACE=1 prints them.
 void core::mapping_changed(const PPC::mapping_change &c) {
+    // XBOX360_VSID0_TRACE=1 (a debugging aid): each TLB entry of VSID 0 coming and going, by the instruction that did it.
+    static const bool vsid0_trace = test_env("XBOX360_VSID0_TRACE") != nullptr;
+    if (vsid0_trace && c.kind == PPC::mapping_change::tlb_entry && !c.vsid) {
+        static std::atomic<u32> lines{0};
+        if (lines.fetch_add(1, std::memory_order_relaxed) < 4000)
+            std::fprintf(stderr, "[xbox360 vsid0] frame %llu thread %u pc %016llx: [%llx, %llx) now %u held%s%s\n", static_cast<unsigned long long>(frames),
+                         static_cast<u32>(cpu().regs.pir), static_cast<unsigned long long>(cpu().cia), static_cast<unsigned long long>(c.begin),
+                         static_cast<unsigned long long>(c.end), cpu().shared->tlb_vsid0, c.vsid0_edge ? ", edge" : "", c.real_mode_only ? ", to the victims" : "");
+    }
     if (c.kind == PPC::mapping_change::context) {
         // LPCR, LPIDR or HID6 written: a new generation only where a bit translations depend on
         // changed. Of LPCR that is TL alone (a store through an entry with C clear faults: translate);
@@ -222,7 +241,11 @@ void core::mapping_changed(const PPC::mapping_change &c) {
         if (hit) ci.io_specs_hit();
     } else ci.io_specs_stale(c);
     xlat_epoch.fetch_add(1, std::memory_order_relaxed);
-    if (!precise_tlb_change(c)) {
+    // The kernel's first translated access behind us: every context begun again, real mode's no longer through the TLB.
+    static const bool always = test_env("XBOX360_REAL_MODE_TLB") && test_env("XBOX360_REAL_MODE_TLB")[0] == '1';
+    const bool begins = !always && kernel_seen.load(std::memory_order_relaxed) && !kernel_runs.exchange(true, std::memory_order_relaxed);
+    if (begins) generation_cause_now = GEN_TLB_VSID0;
+    if (begins || !precise_tlb_change(c)) {
         ++mapping_changes;
         ++generation_causes[c.kind == PPC::mapping_change::tlb_entry ? generation_cause_now : c.kind];
     }
@@ -271,7 +294,7 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
     }();
     if (c.kind != PPC::mapping_change::tlb_entry) return false;
     generation_cause_now = off || !ram_in_layer || !PPC::host_mmu::active() ? GEN_TLB_NO_LAYER
-                           : !c.vsid && c.vsid0_edge                         ? GEN_TLB_VSID0
+                           : !c.vsid && c.vsid0_edge && !kernel_runs.load(std::memory_order_relaxed) ? GEN_TLB_VSID0
                            : c.end > (1ull << 28) || c.begin >= c.end        ? GEN_TLB_PAST_SEGMENT
                                                                               : 0;
     if (generation_cause_now) return false;
