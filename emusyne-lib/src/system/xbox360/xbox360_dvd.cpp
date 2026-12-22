@@ -5,6 +5,7 @@
 
 #include "xbox360_bus.h"
 #include "helpers/fatx/xbox360_content.h"
+#include "helpers/test_env.h"
 
 // The DVD drive on the first SATA port: a disc's game partition, mapped into memory, read by the
 // drive's SCSI device (packet commands through the shared ATA core). The frontend finds the game
@@ -45,6 +46,28 @@ bool core::insert_disc(read_file_buf &file) {
         return false;
     }
     sata_dvd.optical.attach_mapped(dvd_mapping.ptr, dvd_mapping.sz, true);
+    // XBOX360_DISC_THREAD=0: every read copied out of the mapping as it is asked for, as before 2026-12-22.
+    if (!(test_env("XBOX360_DISC_THREAD") && test_env("XBOX360_DISC_THREAD")[0] == '0')) {
+        disc_reads.open(static_cast<const u8 *>(dvd_mapping.ptr), dvd_mapping.sz,
+                        [](void *context) {
+                            auto *self = static_cast<core *>(context);
+                            self->disc_came.store(true, std::memory_order_release);
+                            self->free_wake(DEVICE);
+                        },
+                        this);
+        sata_dvd.optical.read_context = this;
+        sata_dvd.optical.read_at = [](void *context, u64 offset, u8 *out, u64 bytes) {
+            const auto &disc = static_cast<core *>(context)->dvd_mapping;
+            if (offset > disc.sz || bytes > disc.sz - offset) return false;
+            std::memcpy(out, static_cast<const u8 *>(disc.ptr) + offset, static_cast<size_t>(bytes));
+            return true;
+        };
+        sata_dvd.optical.start_at = [](void *context, u64 offset, u8 *out, u64 bytes) {
+            auto *self = static_cast<core *>(context);
+            return self->disc_reads.start(offset, out, bytes, !self->free_running.load(std::memory_order_acquire));
+        };
+        sata_dvd.optical.take_at = [](void *context, u8 *out, u64 bytes) { return static_cast<core *>(context)->disc_reads.take(out, bytes); };
+    }
     sata_dvd.optical.media_changed = true;
     // Its title (default.xex's execution info), for the titles that need their own drive timing.
     xbox360_content::execution title{};
@@ -68,6 +91,8 @@ bool core::insert_disc(read_file_buf &file) {
 }
 
 void core::eject_disc() {
+    disc_reads.close();
+    disc_came.store(false, std::memory_order_relaxed);
     sata_dvd.optical.close();
     dvd_mapping.release();
     disc_title_id = 0;

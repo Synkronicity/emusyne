@@ -712,7 +712,13 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             disk_census(way, (u32{port.drive.drvhead} & 0xf) << 24 | u32{port.drive.lba2} << 16 | u32{port.drive.lba1} << 8 | port.drive.lba0, count,
                         xenos_gpu.cp.frame.load(std::memory_order_relaxed));
         }
+    const u64 sent_at = in_cdb && &port == &sata_dvd ? emu_rdtsc() : 0;
     const bool ok = writing ? port.write(bar, offset, size, swap_lanes(value, size), why) : port.read(bar, offset, size, value, why);
+    if (sent_at && !port.drive.cdb_phase && port.drive.cdb[0] == 0x28) {
+        disc_used.commands[0].fetch_add(1, std::memory_order_relaxed);
+        disc_used.sectors[0].fetch_add(4 * (u64{port.drive.cdb[7]} << 8 | port.drive.cdb[8]), std::memory_order_relaxed);
+        disc_used.ticks.fetch_add(emu_rdtsc() - sent_at, std::memory_order_relaxed);
+    }
     if (!ok) {
         cpu().stop("%s of %u bytes at I/O %08x: SATA %s BAR%u +0x%x: %s", writing ? "write" : "read", size, io, port.name,
                    bar, offset, why);
@@ -737,6 +743,20 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             std::printf("[sata] %s packet data %0*llx\n", port.name, static_cast<int>(2 * size),
                         static_cast<unsigned long long>(swap_lanes(value, size)));
     }
+    if (!sata_paced(port)) sata_move(port);
+    return true;
+}
+
+// The disc read that waited for the host is over (disc_reads): the drive has its data, and it moves if the driver has
+// started its transfer already. A drive timed by its bytes counts from now, with those to count.
+void core::disc_data_came() {
+    if (!sata_dvd.drive.take_late()) return;
+    if (drive_timing_mode == 2) sata_delays[0] = {};
+    if (!sata_paced(sata_dvd)) sata_move(sata_dvd);
+}
+
+// Whether a port's transfer is held for its time (sata_delays), counted from the driver's start of it.
+bool core::sata_paced(SATA::port &port) {
     // XBOX360_SATA_DELAY_US=n (a test of timing; none by default): a transfer the driver starts moves,
     // and its interrupt comes, n microseconds of machine time later (advance_machine), not at once.
     static const u64 delay = test_env("XBOX360_SATA_DELAY_US") ? std::strtoull(test_env("XBOX360_SATA_DELAY_US"), nullptr, 0) * 3200 : 0;
@@ -770,8 +790,7 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             if (!d.released) return true;
         }
     }
-    sata_move(port);
-    return true;
+    return false;
 }
 
 // A SATA port's bus master moves what it is ready to, and its interrupt goes to the PCI line. Called at every access to the

@@ -3545,6 +3545,7 @@ bool core::advance_machine(u64 step) {
     if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
     const u64 before = machine_cycles;
     std::atomic_ref<u64>(machine_cycles).store(before + step, std::memory_order_release);
+    if (disc_came.load(std::memory_order_relaxed) && disc_came.exchange(false, std::memory_order_acquire)) disc_data_came();
     // XBOX360_SATA_DELAY_US: a held transfer whose time has come moves now.
     for (u32 n = 0; n < 2; ++n)
         if (sata_delay &d = sata_delays[n]; d.due && !d.released && machine_cycles >= d.due) {
@@ -5326,6 +5327,13 @@ u32 core::finish_frame() {
                                  static_cast<unsigned long long>(disk_now[1] - disk_was[1]), (disk_now[3] - disk_was[3]) / 2048.0,
                                  static_cast<unsigned long long>(disk_now[4] - disk_was[4]), 1e3 * static_cast<double>(disk_now[5] - disk_was[5]) / static_cast<double>(emu_rdtsc_hz()));
                 std::copy(std::begin(disk_now), std::end(disk_now), std::begin(disk_was));
+                static u64 disc_was[3]{};
+                const u64 disc_now[3] = {disc_used.commands[0].load(), disc_used.sectors[0].load(), disc_used.ticks.load()};
+                if (disc_now[0] != disc_was[0])
+                    std::fprintf(stderr, "[xbox360 real time]   disc: %llu reads (%.1f MB), %.1f ms in them\n",
+                                 static_cast<unsigned long long>(disc_now[0] - disc_was[0]), (disc_now[1] - disc_was[1]) / 2048.0,
+                                 1e3 * static_cast<double>(disc_now[2] - disc_was[2]) / static_cast<double>(emu_rdtsc_hz()));
+                std::copy(std::begin(disc_now), std::end(disc_now), std::begin(disc_was));
             }
             // XBOX360_BLOCK_COUNT=1: the instructions each thread got through, those interpreted, and its speed while it ran.
             if (PPC::jit::block_count) {

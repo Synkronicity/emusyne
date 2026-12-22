@@ -29,6 +29,7 @@
 #include "helpers/simplebuf.h"
 #include "helpers/sys_interface.h"
 #include "xbox360_audio.h"
+#include "xbox360_disc_reader.h"
 #include "xbox360_xma.h"
 #include "xbox360_bar_registers.h"
 #include "xbox360_ethernet.h"
@@ -993,6 +994,11 @@ struct core final : jsm_system {
     struct { physical_io_device chassis{}, display{}, hard_disk{}, optical_drive{}, audio{}; } pios;
     // The disc's game partition, mapped (xbox360_dvd.cpp).
     simplebuf8 dvd_mapping{};
+    // Its reads, those that may wait for the host's disk on a thread of their own (free running; the fixed clock reads at
+    // once). One over (disc_came): the drive takes its data at the machine's next step.
+    disc_reader_thread disc_reads;
+    std::atomic<bool> disc_came{false};
+    void disc_data_came();
     bool insert_disc(read_file_buf &file);
     void eject_disc();
     // The hard disk's image, mapped (xbox360_hdd.cpp), and what the drive is to report.
@@ -1344,6 +1350,7 @@ private:
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);
     bool sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     void sata_move(SATA::port &port);
+    bool sata_paced(SATA::port &port);
     void sata_transfer(SATA::port &port);
     // XBOX360_SATA_DELAY_US: each port's started transfer, held until its machine time (DVD, disk).
     struct sata_delay {
@@ -1366,6 +1373,8 @@ private:
         std::atomic<u64> commands[2]{}, sectors[2]{}, accesses{}, ticks{};
     };
     disk_use disk_used{};
+    // The same of the DVD drive's reads: commands[0], sectors[0] (of 512 bytes), and the time their data took to come.
+    disk_use disc_used{};
     void print_disk_census() const;
 
     bool ehci_access(u32 which, u32 offset, u32 io, u32 size, bool writing, u64 &value);
