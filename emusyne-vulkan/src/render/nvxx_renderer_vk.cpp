@@ -3298,8 +3298,33 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     size_t next_switch = 0;
     const NVxx::graphics::render_command *switch_at =
         work.texture_switches.empty() ? nullptr : commands.data() + work.texture_switches.front().command;
-    for (const auto &recorded : commands) {
-        if (&recorded == switch_at) [[unlikely]] {
+    // Draw both: a run of clears and draws into one small target is recorded twice, the second time (mirror_pass) into its
+    // console-size copy, which reads the copies of the small targets it samples (twin_reads): one pass for each, not
+    // one for each draw (a frame of Fable took 4.7 ms of GPU time so, 3.9 now, 3.2 without the copies).
+    gpu_surface *mirror_of = nullptr;
+    size_t mirror_begin = 0, mirror_end = 0, mirror_draw = 0; // the run's commands and its first prepared draw
+    const auto in_mirror_run = [&](const NVxx::graphics::render_command &next) {
+        return &next != switch_at && !std::holds_alternative<NVxx::graphics::report_capture_t>(next) &&
+               !std::holds_alternative<NVxx::graphics::blit_capture_t>(next) &&
+               get_surface(NVxx::command_surface(next)) == mirror_of;
+    };
+    for (size_t at = 0;; ++at) {
+        if (mirror_on) [[unlikely]] {
+            if (mirror_pass && at == mirror_end) {
+                end_run();
+                mirror_pass = false;
+                mirror_of = nullptr;
+            } else if (!mirror_pass && mirror_of && (at == commands.size() || !in_mirror_run(commands[at]))) {
+                end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
+                mirror_end = at;
+                at = mirror_begin;
+                next_draw = mirror_draw;
+                mirror_pass = true;
+            }
+        }
+        if (at == commands.size()) break;
+        const auto &recorded = commands[at];
+        if (&recorded == switch_at && !mirror_pass) [[unlikely]] {
             end_run();
             switch_at = switch_textures(work, next_switch);
         }
@@ -3322,18 +3347,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     report->serial});
             continue;
         }
-        // Draw both: a clear or draw into a small target is recorded twice, the second time (mirror_pass) into its
-        // console-size copy, which reads the copies of the small targets it samples (twin_reads).
-        gpu_surface *mirror_of = nullptr;
-        const size_t draw_at = next_draw;
-        for (u32 mirror = 0; mirror < 2; ++mirror) {
-        mirror_pass = mirror != 0;
         twin_reads = twin_read::none;
-        if (mirror_pass) {
-            if (!mirror_of || !mirror_of->twin) break;
-            end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
-            next_draw = draw_at;
-        }
         const auto &surface = NVxx::command_surface(recorded);
         gpu_surface *target = mirror_pass ? mirror_of->twin : get_surface(surface);
         if (!target) continue;
@@ -3346,11 +3360,17 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     if (!target->twin_valid) {
                         end_pass();
                         resync_twin(command_buffer, *target);
+                        mirror_of = nullptr; // the copy holds what the run has drawn so far
                     }
-                    mirror_of = target;
+                    if (!mirror_of) {
+                        mirror_of = target;
+                        mirror_begin = at;
+                        mirror_draw = next_draw;
+                    }
                 }
-            } else if (target->twin) {
-                target->twin_valid = false; // written once only: a blit, or no longer such a target
+            } else {
+                if (target->twin) target->twin_valid = false; // written once only: a blit, or no longer such a target
+                mirror_of = nullptr;
             }
         }
         // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
@@ -3954,7 +3974,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // Back faces' vertices, a signed blend or pulled elements: the rest are recorded with none of them in mind.
         if (draw.alone | (fragment.words[41] & signed_bit)) record_draw.template operator()<true>();
         else record_draw.template operator()<false>();
-        }
     }
     mirror_pass = false;
     twin_reads = twin_read::none;
