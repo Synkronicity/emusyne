@@ -587,6 +587,7 @@ void xenos_renderer::open_pack() {
                 for (u32 msaa = 0; msaa < 3; ++msaa) ask(prim, msaa, 0, {format});
         for (const auto &[first, second] : {std::pair{0u, 0u}, {1u, 1u}, {3u, 3u}, {1u, 2u}, {1u, 3u}, {1u, 0u}, {3u, 0u}, {0u, 2u}})
             for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, 0, {first, second});
+        for (const u32 format : {0xfu, 0u, 3u, 1u, 0xeu}) ask(4, 0, 0, {format, format, format}), ask(4, 0, 0, {format, format, format, format});
     }
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {

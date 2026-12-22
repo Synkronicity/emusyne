@@ -305,6 +305,7 @@ private:
     // draws with, so few that nearly every one a game asks for was built before the machine started. interp_state: the
     // recipe of the last pipeline interp_pipeline gave, set_state's.
     bool interp_dynamic{};
+    std::unordered_set<u64> interp_waited; // those a draw has waited for once, not built then
     recipe interp_state;
     // A recipe as the interpreter's pipeline is keyed: its state alone (the shaders, their inputs and
     // the kills left to the steps and push constants), what is dynamic left out.

@@ -2655,12 +2655,13 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
         // The compile threads': built (pre-built at the pack's opening, or a batch's lookahead), else
         // queued first and the draw left out this time, as before the interpreter.
         // A few ms waited where Metal has compiled the state before (~1 ms); a first compile (~110 ms)
-        // not.
-        constexpr u32 WAIT_MS = 4;
+        // not. Built ahead: one missed is waited for a second, once. Waited for till it was built, one took 9.3 s (four
+        // 32:32 float targets, the machine running), and Red Dead Redemption took its GPU for hung and stopped.
+        const u32 wait_ms = !INTERP_BUILT_AHEAD ? 4 : interp_waited.insert(key).second ? 1000 : 0;
         bool waiting = false;
-        if (const VkPipeline made = pack_take(key, true, waiting, true, WAIT_MS)) return interp_pipelines[key] = made;
+        if (const VkPipeline made = pack_take(key, true, waiting, true, wait_ms)) return interp_pipelines[key] = made;
         if (!waiting && interp_queue(r, true))
-            if (const VkPipeline made = pack_take(key, true, waiting, true, WAIT_MS)) return interp_pipelines[key] = made;
+            if (const VkPipeline made = pack_take(key, true, waiting, true, wait_ms)) return interp_pipelines[key] = made;
         *not_ready = true;
         ++interp_left_out;
         return VK_NULL_HANDLE;
@@ -7158,7 +7159,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // boot in 8-16 of fresh packs). The interpreter's states are few (by colour format,
             // blend, write mask and sample count): ~110 ms each the first time, ~1 ms after (Metal's
             // own cache).
-            static const bool leave_out = std::getenv("XBOX360_INTERP_LEAVE_OUT") != nullptr;
+            static const bool leave_out = INTERP_BUILT_AHEAD || std::getenv("XBOX360_INTERP_LEAVE_OUT") != nullptr;
             bool interp_waiting = false;
             own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, (interp_mode == 2 || !leave_out) ? nullptr : &interp_waiting);
             if (!own_pipeline && !interp_waiting) return fail(error.c_str());
@@ -7537,8 +7538,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         bool kills_here = interp_kills;
         VkPipeline p = own_pipeline;
         if (current_formats != own_formats) {
+            bool waiting = false;
             if (interpreted) {
-                p = interp_pipeline(c, kills_here, error, &current_formats);
+                p = interp_pipeline(c, kills_here, error, &current_formats, INTERP_BUILT_AHEAD && interp_mode != 2 ? &waiting : nullptr);
             } else {
                 // For the pass's formats: built by the pack's threads as the draw's own is, the draw left out till
                 // then. Built here, the draw waiting, the original Deus Ex's lab once stood 8.5 s on one, and the
@@ -7546,18 +7548,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 pipeline_async = true;
                 p = pipeline(c, interpolators, param_gen, error, &current_formats);
                 pipeline_async = false;
-                if (!p && pipeline_not_ready) {
-                    ++draws_left_out;
-                    if (c.count && slot.samples) slot.zpd.push_back({true, ~0u, 0, 0, 1000});
-                    if (left_out_lines < 200) {
-                        ++left_out_lines;
-                        char stamp[16];
-                        wall_stamp(stamp);
-                        std::fprintf(stderr, "[xenos] %s a draw left out: its pipeline for a pass of other targets is being built (%llu left out so far)\n",
-                                     stamp, static_cast<unsigned long long>(draws_left_out));
-                    }
-                    continue;
+                waiting = pipeline_not_ready;
+            }
+            if (!p && waiting) {
+                ++draws_left_out;
+                if (c.count && slot.samples) slot.zpd.push_back({true, ~0u, 0, 0, 1000});
+                if (left_out_lines < 200) {
+                    ++left_out_lines;
+                    char stamp[16];
+                    wall_stamp(stamp);
+                    std::fprintf(stderr, "[xenos] %s a draw left out: its pipeline for a pass of other targets is being built (%llu left out so far)\n",
+                                 stamp, static_cast<unsigned long long>(draws_left_out));
                 }
+                continue;
             }
         }
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
