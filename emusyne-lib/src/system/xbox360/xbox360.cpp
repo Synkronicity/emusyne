@@ -1593,7 +1593,7 @@ void core::free_wait(u32 t, u64 until) {
             b.cv.wait_for(held, std::chrono::nanoseconds(std::max<i64>(ns, 1000)));
         }
         b.sleeping.store(0, std::memory_order_relaxed);
-        b.rung.store(0, std::memory_order_release);
+        b.rung.exchange(0, std::memory_order_seq_cst); // (as below)
         return;
     }
     if (g_cpu_workers.start) {
@@ -1631,7 +1631,8 @@ void core::free_wait(u32 t, u64 until) {
         else b.cv.wait_for(held, std::chrono::milliseconds(1), done);
         b.sleeping.store(0, std::memory_order_relaxed);
     }
-    b.rung.store(0, std::memory_order_release);
+    // A full barrier: what the ringer wrote before it rang is seen by whoever looks after this.
+    b.rung.exchange(0, std::memory_order_seq_cst);
 }
 
 void core::free_stop() {
@@ -4130,9 +4131,11 @@ bool core::asked_in_place(PPC::core &c) {
 void core::core_wait(u32 w, u64 until) {
     const u32 a = 2 * w, b = a + 1;
     free_bell &ba = free_bells[a], &bb = free_bells[b];
-    // A ring of either since they were last looked at: they look again first.
-    const bool rung_a = ba.rung.exchange(0, std::memory_order_acq_rel), rung_b = bb.rung.exchange(0, std::memory_order_acq_rel);
-    if (rung_a || rung_b) return;
+    // A ring of either since they were last looked at: they look again first. The bells stay as they are, for each one's turn to
+    // take (core_loop): cleared here, the second thread's was lost to the first one's turn, which then had no end, and where the
+    // first spun for the second (the kernel's rendezvous) both stood until its decrementer ran out, 43 s later (one boot in
+    // eight of a game's, 2026-12-22).
+    if (ba.rung.load(std::memory_order_seq_cst) || bb.rung.load(std::memory_order_seq_cst)) return;
     for (const u32 t : {a, b}) {
         if (const u64 d = dec_counter(threads[t]); d != ~0ull && (!until || d < until)) until = d;
         if (park_until[t] && (!until || park_until[t] < until)) until = park_until[t];
@@ -5142,6 +5145,18 @@ void core::rt_hitch(u64 now) {
             wall_stamp(stamp);
             std::fprintf(stderr, "[xbox360 hitch] %s frame %llu: still no picture after %llu s\n", stamp,
                          static_cast<unsigned long long>(frames), static_cast<unsigned long long>(seconds));
+            // Where each thread is and what it was asked, as this thread sees it (native code keeps most in registers; the block's
+            // address only with XBOX360_GUEST_PROFILE).
+            for (u32 t = 0; t < THREADS; ++t) {
+                const PPC::core &c = threads[t];
+                std::fprintf(stderr, "[xbox360 hitch]   t%u at %u, pc %010llx lr %010llx msr %016llx block %08x, ran %llu; asked %d hint %u rung %u asleep %u, "
+                                     "pending %08x priority %02x, spin %u, slice end %lld us\n",
+                             t, free_where[t].load(std::memory_order_relaxed), static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
+                             static_cast<unsigned long long>(c.regs.msr), c.profile_pc, static_cast<unsigned long long>(c.cycles), PPC::jit::leave_waits(const_cast<PPC::core &>(c)) ? 1 : 0,
+                             c.irq_hint, free_bells[t].rung.load(std::memory_order_relaxed), free_bells[t].sleeping.load(std::memory_order_relaxed),
+                             IIC::pending(iic.blocks[t]), static_cast<u32>(IIC::priority(iic.blocks[t]) & 0xff), c.spin_yield,
+                             core_slice_end[t / 2] ? static_cast<long long>((static_cast<i64>(core_slice_end[t / 2]) - static_cast<i64>(now)) * 1'000'000 / static_cast<i64>(host_clock.counter_hz)) : -1);
+            }
         }
         return;
     }
