@@ -556,7 +556,7 @@ bool xenos_render_worker::start(vk_context *context, const std::string &shader_p
     if (running()) return true;
     renderer.set_shader_pack(shader_pack);
     if (!renderer.setup(context)) return false;
-    if (!background) renderer.wait_pack();
+    if (!background) renderer.wait_pack(), renderer.wait_interp();
     launch("xenos-render");
     return true;
 }
@@ -2536,6 +2536,11 @@ bool xenos_renderer::interp_setup() {
     if (!module(xenos_interp_vs_spv, sizeof xenos_interp_vs_spv, interp_vs) || !module(xenos_interp_fs_spv, sizeof xenos_interp_fs_spv, interp_fs) ||
         !module(xenos_interp_fs_depth_spv, sizeof xenos_interp_fs_depth_spv, interp_fs_depth))
         return false;
+    interp_stamp = 0xcbf29ce484222325ull;
+    const auto stamp = [&](std::span<const u32> code) {
+        for (const u32 w : code) interp_stamp = (interp_stamp ^ w) * 0x100000001b3ull;
+    };
+    stamp(xenos_interp_vs_spv), stamp(xenos_interp_fs_spv), stamp(xenos_interp_fs_depth_spv);
     // Set 2: the steps; sets 0 and 1 the draw's own (the same set layouts, so its sets bind here too).
     const VkDescriptorSetLayoutBinding steps{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2664,7 +2669,8 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
         error = "xenos renderer: a render pass could not be made";
         return VK_NULL_HANDLE;
     }
-    const VkPipeline p = make_pipeline(r, interp_vs, r.depth_export ? interp_fs_depth : interp_fs, pass, unblended_of(r), pipeline_cache, interp_layout);
+    const VkPipeline p = make_pipeline(r, interp_vs, r.depth_export ? interp_fs_depth : interp_fs, pass, unblended_of(r), interp_cache ? interp_cache : pipeline_cache,
+                                     interp_layout);
     if (!p) {
         error = "xenos renderer: the shader interpreter's pipeline could not be made";
         return VK_NULL_HANDLE;
@@ -2802,6 +2808,13 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     dynamic.dynamicStateCount = 5;
     dynamic.pDynamicStates = dynamic_states;
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    // The shader interpreter's draw for moments, until the draws' own pipelines are built, and are the longest to build by far:
+    // not optimized where the driver does its own compiling (AMD's on Windows: its first 8 s, from 20). XBOX360_INTERP_UNOPTIMIZED.
+    static const bool plain = [] {
+        const char *v = std::getenv("XBOX360_INTERP_UNOPTIMIZED");
+        return v ? *v != '0' : INTERP_BUILT_AHEAD;
+    }();
+    if (plain && with && with == interp_layout) gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     gi.stageCount = 2;
     gi.pStages = stages;
     gi.pVertexInputState = &vertex_input;

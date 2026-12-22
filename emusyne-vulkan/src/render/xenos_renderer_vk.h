@@ -301,6 +301,24 @@ private:
     // be made. On the worker (it makes the state's render pass).
     bool interp_queue(const recipe &state, bool ahead);
     u64 interp_prebuilt{}, interp_seeded{}, interp_left_out{};
+    // The interpreter's pipelines are the same for every game: where the driver keeps no cache of its own that spares them (any
+    // but Metal's), one cache of theirs, saved beside the games' (interp_cache_path), and the states many games draw with built
+    // before the machine starts (wait_interp). The first of them alone had held the GPU for 4 to 20 s in the middle of a run on
+    // AMD's Windows driver, and the guest declared it hung.
+#if defined(__APPLE__)
+    static constexpr bool INTERP_BUILT_AHEAD = false;
+#else
+    static constexpr bool INTERP_BUILT_AHEAD = true;
+#endif
+    VkPipelineCache interp_cache{};
+    std::string interp_cache_path;
+    mutable size_t interp_cache_bytes{};
+    u64 interp_stamp{}; // the interpreter's shaders
+    void open_interp_cache();
+    void save_interp_cache() const;
+public:
+    void wait_interp(); // until the interpreter's states queued as the pack opened are built
+private:
     VkSampler sampler(const u32 *fetch, bool nearest_only = false);
     bool float_filterable();
     // The host format of the "as 16:16:16:16" textures: 16-bit unsigned normalised where the device

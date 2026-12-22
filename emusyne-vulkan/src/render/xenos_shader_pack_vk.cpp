@@ -150,6 +150,7 @@ struct xenos_renderer::shader_pack {
         u32 unblended{};
         bool ahead{}; // a batch's lookahead: a draw waits for it soon
         bool interp{}; // the shader interpreter's pipeline for the recipe's state (interp_recipe)
+        bool opening{}; // one of those queued as the pack opened
     };
     std::vector<std::deque<job>> queues;
     // The compile threads' lanes, by key (`lanes` of them); after them, with the interpreter on, one of
@@ -157,6 +158,13 @@ struct xenos_renderer::shader_pack {
     // for one a moment rather than behind ~1 s builds of translated pipelines.
     size_t lanes{};
     std::deque<job> &queue_of(u64 key, bool interp) { return interp ? queues[lanes] : queues[key % lanes]; }
+    // The lane a job not begun waits in (the interpreter's states of an opening pack go to every lane).
+    std::deque<job> &queue_with(u64 key, bool interp) {
+        for (auto &q : queues)
+            if (std::any_of(q.begin(), q.end(), [&](const job &j) { return j.key == key; })) return q;
+        return queue_of(key, interp);
+    }
+    u32 interp_waiting{}; // the interpreter's states queued as the pack opened, not built yet
     std::unordered_set<u64> pending, building;
     std::unordered_map<u64, VkPipeline> built;
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
@@ -273,9 +281,10 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         const auto start = clock_type::now();
         VkPipeline p{};
         if (j.interp) {
-            // (No driver cache of its own: Metal's keeps what it compiled.)
+            // (Metal's own cache keeps what it compiled: none of ours there.)
             p = renderer.make_pipeline(j.r, renderer.interp_vs, j.r.depth_export ? renderer.interp_fs_depth : renderer.interp_fs, j.pass,
-                                       j.unblended, which < caches.size() ? caches[which] : VK_NULL_HANDLE, renderer.interp_layout);
+                                       j.unblended, renderer.interp_cache ? renderer.interp_cache : which < caches.size() ? caches[which] : VK_NULL_HANDLE,
+                                       renderer.interp_layout);
         } else {
             const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, false),
                                  ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export) : VK_NULL_HANDLE;
@@ -283,6 +292,8 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                    : VK_NULL_HANDLE;
         }
         const auto end = clock_type::now();
+        bool opened = false; // the last of the states an opening pack built ahead: their cache saved now, not only at the end
+        {
         const std::lock_guard held(lock);
         building.erase(j.key);
         if (p) {
@@ -290,9 +301,12 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             ++thread_builds;
         } else
             ++thread_failures;
+        if (j.opening && interp_waiting) opened = !--interp_waiting;
         thread_ns += nanoseconds(end - start);
         finished = end;
         changed.notify_all();
+        }
+        if (opened) renderer.save_interp_cache();
     }
 }
 
@@ -482,6 +496,7 @@ void xenos_renderer::open_pack() {
             pack->changed.notify_all();
         });
 
+    if (interp_mode && INTERP_BUILT_AHEAD) open_interp_cache();
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
     p.queues.resize(threads + (interp_mode ? 1 : 0));
@@ -497,11 +512,11 @@ void xenos_renderer::open_pack() {
     // Then the states many games draw with (xenos_interp_seed.inc, from the packs of 19 games), so a
     // game with no pack yet, or a new scene, finds its commonest states built: a new game shares about
     // half its states with them. Behind the pack's own on the interpreter's lane, a draw's own
-    // lookahead in front of both. XBOX360_INTERP_SEED=1: on (off until measured: ~164 more compiles
-    // at a game's start, on a machine that throttles under load).
+    // lookahead in front of both. XBOX360_INTERP_SEED=1 or 0: on or off (by default where they are built ahead; on
+    // macOS off until measured: ~164 more compiles at a game's start, on a machine that throttles under load).
     static const bool seed_on = [] {
         const char *e = std::getenv("XBOX360_INTERP_SEED");
-        return e && std::strcmp(e, "1") == 0;
+        return e ? *e != '0' : INTERP_BUILT_AHEAD;
     }();
     if (interp_mode && seed_on) {
         struct seed_state {
@@ -536,6 +551,17 @@ void xenos_renderer::open_pack() {
                      p.path.c_str(), p.recipes.size(), p.shaders.size(), static_cast<unsigned long long>(interp_prebuilt),
                      p.cache_path.empty() ? "(none)" : p.cache_path.c_str(), cache_good ? cached_bytes : size_t{0},
                      cache_good || !cached_bytes ? "" : ", another build's: dropped");
+    // The interpreter's, over every lane, first there: the machine waits for them (wait_interp).
+    if (INTERP_BUILT_AHEAD && p.queues.size() > p.lanes) {
+        std::deque<shader_pack::job> states;
+        states.swap(p.queues[p.lanes]);
+        size_t lane = 0;
+        for (auto it = states.rbegin(); it != states.rend(); ++it) {
+            it->opening = true;
+            p.queues[lane++ % p.queues.size()].push_front(*it);
+        }
+        p.interp_waiting = static_cast<u32>(states.size());
+    }
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
         const std::lock_guard held(p.lock);
@@ -549,6 +575,56 @@ void xenos_renderer::wait_pack() {
     if (!pack) return;
     std::unique_lock held(pack->lock);
     pack->changed.wait(held, [&] { return !pack->parts_left; });
+}
+
+void xenos_renderer::open_interp_cache() {
+    // By the interpreter's own shaders: another build's with the same ones reads it, one with others starts anew.
+    const u64 stamp = interp_stamp;
+    const VkPhysicalDeviceProperties &props = vk->props;
+    const char *given = test_env("XBOX360_INTERP_CACHE");
+    const std::string base = given && *given ? std::string(given) : cache_folder();
+    std::vector<u8> cached;
+    if (!base.empty()) {
+        char name[96];
+        std::snprintf(name, sizeof name, "xenos-interpreter-%016llx-%04x-%04x-%02x%02x%02x%02x.bin", static_cast<unsigned long long>(stamp), props.vendorID,
+                      props.deviceID, props.pipelineCacheUUID[0], props.pipelineCacheUUID[1], props.pipelineCacheUUID[2], props.pipelineCacheUUID[3]);
+        interp_cache_path = (std::filesystem::path(base) / name).string();
+        read_file(interp_cache_path, cached);
+    }
+    VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    create.initialDataSize = cached.size();
+    create.pInitialData = cached.empty() ? nullptr : cached.data();
+    if (vkCreatePipelineCache(device, &create, nullptr, &interp_cache) != VK_SUCCESS) {
+        create.initialDataSize = 0, create.pInitialData = nullptr;
+        if (vkCreatePipelineCache(device, &create, nullptr, &interp_cache) != VK_SUCCESS) interp_cache = VK_NULL_HANDLE;
+        cached.clear();
+    }
+    interp_cache_bytes = cached.size();
+}
+
+void xenos_renderer::save_interp_cache() const {
+    std::vector<u8> data;
+    if (!interp_cache || interp_cache_path.empty() || !cache_data(device, interp_cache, data) || data.size() <= interp_cache_bytes) return;
+    write_file(interp_cache_path, data);
+    interp_cache_bytes = data.size();
+}
+
+void xenos_renderer::wait_interp() {
+    if (!pack || !interp_cache) return;
+    shader_pack &p = *pack;
+    const auto start = clock_type::now();
+    u32 states = 0;
+    {
+        std::unique_lock held(p.lock);
+        p.hurry = true;
+        states = p.interp_waiting;
+        p.changed.notify_all();
+        p.changed.wait(held, [&] { return !p.interp_waiting || p.stopping; });
+        p.hurry = false;
+    }
+    const double seconds = std::chrono::duration<double>(clock_type::now() - start).count();
+    if (seconds > 1) std::fprintf(stderr, "[xenos] the shader interpreter's %u commonest pipelines built in %.1f s, before the machine starts (kept for every game: %s)\n", states,
+                                  seconds, interp_cache_path.empty() ? "nowhere" : interp_cache_path.c_str());
 }
 
 xenos_shader_progress xenos_renderer::shader_progress() const {
@@ -577,7 +653,7 @@ VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool 
         }
         // Not begun: to the front of its thread's queue, on the faster cores, the draw not waiting
         // (an interpreter's state: waited for wait_ms at most).
-        auto &queue = p.queue_of(key, interp);
+        auto &queue = p.queue_with(key, interp);
         const auto it = std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return j.key == key; });
         if (it != queue.end() && it != queue.begin()) {
             shader_pack::job j = *it;
@@ -701,7 +777,12 @@ bool xenos_renderer::interp_queue(const recipe &state, bool ahead) {
 }
 
 void xenos_renderer::close_pack() {
+    const auto drop_interp_cache = [&] {
+        save_interp_cache();
+        if (interp_cache) vkDestroyPipelineCache(device, std::exchange(interp_cache, VK_NULL_HANDLE), nullptr);
+    };
     if (!pack) {
+        drop_interp_cache();
         if (pipeline_cache) vkDestroyPipelineCache(device, pipeline_cache, nullptr);
         pipeline_cache = VK_NULL_HANDLE;
         return;
@@ -716,6 +797,7 @@ void xenos_renderer::close_pack() {
     p.loaders.clear();
     for (std::thread &t : p.threads) t.join();
     p.threads.clear();
+    drop_interp_cache();
     p.save(device, pipeline_cache, translator_stamp, !p.skipped);
     if (p.report) {
         const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
