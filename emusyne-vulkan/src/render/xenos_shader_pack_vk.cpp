@@ -334,6 +334,27 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                    : VK_NULL_HANDLE;
         }
         const auto end = clock_type::now();
+        // XBOX360_SHADER_ISA=folder (with VK_AMD_shader_info): each pipeline's shaders' statistics and disassembly, by hash.
+        static const char *isa = std::getenv("XBOX360_SHADER_ISA");
+        static const auto info = isa ? reinterpret_cast<PFN_vkGetShaderInfoAMD>(vkGetDeviceProcAddr(renderer.device, "vkGetShaderInfoAMD")) : nullptr;
+        if (info && p && !j.interp)
+            for (const VkShaderStageFlagBits stage : {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT}) {
+                VkShaderStatisticsInfoAMD stats{};
+                size_t n = sizeof stats;
+                info(renderer.device, p, stage, VK_SHADER_INFO_TYPE_STATISTICS_AMD, &n, &stats);
+                size_t bytes = 0;
+                if (info(renderer.device, p, stage, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, nullptr) != VK_SUCCESS) continue;
+                std::string text(bytes, 0);
+                info(renderer.device, p, stage, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &bytes, text.data());
+                char path[512];
+                std::snprintf(path, sizeof path, "%s/%016llx.txt", isa, static_cast<unsigned long long>(stage == VK_SHADER_STAGE_VERTEX_BIT ? j.r.vs : j.r.ps));
+                if (FILE *f = std::fopen(path, "wb")) {
+                    std::fprintf(f, "; vgprs %u, sgprs %u, scratch %zu bytes, code size in the statistics\n", stats.resourceUsage.numUsedVgprs, stats.resourceUsage.numUsedSgprs,
+                                 static_cast<size_t>(stats.resourceUsage.scratchMemUsageInBytes));
+                    std::fwrite(text.data(), 1, text.size(), f);
+                    std::fclose(f);
+                }
+            }
         // XBOX360_PIPELINE_TIMES=1: each pipeline a compile thread built, how long it took and its shaders.
         static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
         if (each)

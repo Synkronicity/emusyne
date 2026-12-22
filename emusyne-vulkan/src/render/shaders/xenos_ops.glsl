@@ -277,24 +277,16 @@ vec4 xenos_texel_signs(const uvec4 f, const vec4 texel) {
 // A texture fetch's result from what was sampled: the constant's component signs and exponent adjust
 // (xenos_texel_signs), then its swizzle (dword 3, bits 1-12). The renderer works each slot out once a
 // draw (fetch_fast; xenos_renderer_vk.cpp fetch_fast_of): x bit 0 where the signs only scale (no
-// signs and not integer, a float format, or one decoded with its signs already), bits 1-12 then the
-// swizzle over the image's own components (the format's missing ones folded in); y that scale. That
-// case is one multiply here, the rest as before. Far Cry 3's lighting shader (~126 fetches a pixel)
-// spent more than half its time on them. `plain` (a constant the translator gives: every slot the draw's
+// signs and not integer, a float format, or one decoded with its signs already); y that scale. The
+// swizzle is then the image view's (ordered_view), the format's missing components folded in: it had been some 20
+// selects a fetch here. That case is one multiply, the rest as before. Far Cry 3's lighting shader (~126
+// fetches a pixel) spent more than half its time on them. `plain` (a constant the translator gives: every slot the draw's
 // pixel shader samples is that case, recipe::depth_export bit 2): the rest compiled out, as its code
 // inlined at each fetch still cost those shaders about half their time.
 vec4 xenos_fetch_result(const uint slot, const vec4 sampled, const uint plain) {
     const uvec4 f = xenos_constants.fetch_fast[slot];
-    vec4 t;
-    uint swizzle;
-    if (plain != 0u || (f.x & 1u) != 0u) {
-        t = sampled * uintBitsToFloat(f.y);
-        swizzle = f.x >> 1;
-    } else {
-        t = xenos_texel_signs(f, sampled);
-        swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
-    }
-    return xenos_swizzled(t, swizzle);
+    if (plain != 0u || (f.x & 1u) != 0u) return sampled * uintBitsToFloat(f.y);
+    return xenos_swizzled(xenos_texel_signs(f, sampled), xenos_constants.fetch[6u * slot + 3u] >> 1);
 }
 
 // A sample at the fetch's level of detail (Xenia's notes): the fetch constant's bias (dword 4 bits

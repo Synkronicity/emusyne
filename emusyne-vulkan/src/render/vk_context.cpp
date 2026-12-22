@@ -344,6 +344,8 @@ bool vk_context::create_logical_device() {
     if (portability_subset) exts.push_back("VK_KHR_portability_subset");
     if (device_ext_available(phys, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) { exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME); dynamic_rendering = true; }
     if (surface && device_ext_available(phys, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) { exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME); display_timing = true; }
+    // XBOX360_SHADER_ISA (a debugging aid of the Xbox 360 renderer's): the driver's own code for a shader.
+    if (std::getenv("XBOX360_SHADER_ISA") && device_ext_available(phys, VK_AMD_SHADER_INFO_EXTENSION_NAME)) exts.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
     if (device_ext_available(phys, "VK_EXT_metal_objects")) { exts.push_back("VK_EXT_metal_objects"); metal_objects = true; }
     // Programmable sample positions: a 2x pixel's two where the guest's chip has them (0.25 and 0.75
     // within its range, its one-pixel grid).

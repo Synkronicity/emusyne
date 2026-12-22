@@ -169,6 +169,21 @@ private:
     bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out,
                     u32 levels = 1);
     void free_image(image &i);
+    // An image's view with a fetch constant's swizzle over it (fetch_order's 12 bits), made once and kept with it: the
+    // sampler gives the components in their order, which the shaders had chosen them into at every fetch. Every view that
+    // may be sampled is noted as it is made (viewed_images) and goes by destroy_view, its ordered ones with it.
+    struct viewed {
+        VkImageViewCreateInfo create{};
+        std::vector<std::pair<u32, VkImageView>> ordered;
+    };
+    std::unordered_map<VkImageView, viewed> viewed_images;
+    struct ordered_entry {
+        VkImageView of{}, view{};
+        u32 order{};
+    };
+    std::array<ordered_entry, 1024> ordered_recent{};
+    VkImageView ordered_view(VkImageView view, u32 order);
+    void destroy_view(VkImageView view);
     // The render target for an EDRAM base, pitch and MSAA mode, at least `rows` tall (grown,
     // contents kept).
     target *target_for(bool depth, u32 base, u32 pitch, u32 msaa, u32 format, u32 rows, std::string &error);

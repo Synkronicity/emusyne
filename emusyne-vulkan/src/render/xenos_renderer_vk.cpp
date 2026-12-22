@@ -169,44 +169,59 @@ constexpr u32 COMPUTE_SETS = 4096;
 constexpr u32 COPY_SETS = 2048;
 
 // xenos_ops.glsl's fetch_fast: each texture slot's fetch constant worked out once a draw rather than at
-// each fetch (xenos_fetch_result, xenos_lod): x bit 0 where xenos_texel_signs only scales the texel,
+// each fetch (xenos_fetch_result, xenos_lod): x bit 0 where the texel is only scaled (fetch_plain),
 // bits 1-12 then the constant's swizzle over the image's own components (the format's
 // missing components folded in); y that scale; z the LOD bias (dword 4 bits 12-21, signed, 1/32nds);
 // w the signs, integer format and channels for xenos_texel_signs, where it does more than scale.
 // A set of formats (0-63) as a bit each: 32 slots a draw ask which sets theirs is in.
 template <u32... FORMATS>
 constexpr bool format_in(u32 format) { return ((u64{1} << FORMATS) | ...) >> (format & 63) & 1; }
-// Whether xenos_texel_signs only scales what a slot's fetch constant `w` samples (fetch_fast's x bit 0).
+// Whether the texels are decoded with their signs and exponent adjust already, or carry a sign and value of their own.
+bool fetch_decoded(u32 format) { return format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(format); }
+bool fetch_float(u32 format) { return format_in<22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38>(format); }
+float fetch_scale(const u32 *w) {
+    const i32 adjust = static_cast<i32>(w[3] << 13) >> 26;
+    return fetch_decoded(w[1] & 0x3f) || !adjust ? 1.0f : std::ldexp(1.0f, adjust);
+}
+// Which of the image's components each of the format's four is.
+std::array<u32, 4> fetch_channels(u32 format) {
+    if (format <= 2 || format_in<8, 9, 22, 23, 24, 27, 30, 33, 36, 58, 59>(format)) return {0, 0, 0, 0};
+    if (format_in<10, 25, 28, 31, 34, 37, 49, 60>(format)) return {0, 1, 1, 1};
+    if (format_in<4, 5, 16, 17, 55, 56, 57>(format)) return {0, 1, 2, 2};
+    return {0, 1, 2, 3};
+}
+// The constant's swizzle over the image's own components, three bits each: 0-3 a component, 4 zero, 5 one.
+constexpr u32 ORDER_IDENTITY = 0 | 1 << 3 | 2 << 6 | 3 << 9;
+u32 fetch_order(const u32 *w) {
+    const auto channel = fetch_channels(w[1] & 0x3f);
+    u32 order = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 sel = (w[3] >> (1 + 3 * i)) & 7;
+        order |= (sel < 4 ? channel[sel] : sel == 5 ? 5u : 4u) << (3 * i);
+    }
+    return order;
+}
+// Whether a sample of what a slot's fetch constant `w` names is only scaled (fetch_fast's x bit 0), its swizzle the image
+// view's (ordered_view): no signs and not integer, or a format they mean nothing for; and no component made 1 where the
+// scale is not (the shader scales all four).
 bool fetch_plain(const u32 *w) {
     const u32 format = w[1] & 0x3f;
-    const bool decoded = format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(format);
-    const u32 signs = (w[0] >> 2) & 0xff;
-    const bool integer = w[3] & 1, float_format = format_in<22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38>(format);
-    return decoded || (signs == 0 && !integer) || float_format;
+    if (((w[0] >> 2 & 0xff) || (w[3] & 1)) && !fetch_decoded(format) && !fetch_float(format)) return false;
+    if (fetch_scale(w) == 1.0f) return true;
+    for (u32 i = 0; i < 4; ++i)
+        if (((w[3] >> (1 + 3 * i)) & 7) == 5) return false;
+    return true;
 }
 void fetch_fast_of(const u32 *fetch, u8 *to) {
     for (u32 slot = 0; slot < 32; ++slot) {
         const u32 *w = fetch + 6 * slot;
         const u32 format = w[1] & 0x3f;
-        std::array<u32, 4> channel{0, 1, 2, 3};
-        if (format <= 2 || format_in<8, 9, 22, 23, 24, 27, 30, 33, 36, 58, 59>(format)) channel = {0, 0, 0, 0};
-        else if (format_in<10, 25, 28, 31, 34, 37, 49, 60>(format)) channel = {0, 1, 1, 1};
-        else if (format_in<4, 5, 16, 17, 55, 56, 57>(format)) channel = {0, 1, 2, 2};
-        const bool decoded = format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(format);
-        const i32 adjust = static_cast<i32>(w[3] << 13) >> 26;
-        const bool plain = fetch_plain(w);
-        const float scale = decoded || !adjust ? 1.0f : std::ldexp(1.0f, adjust);
-        const u32 swizzle = w[3] >> 1;
-        u32 composed = 0;
-        for (u32 i = 0; i < 4; ++i) {
-            const u32 sel = (swizzle >> (3 * i)) & 7;
-            composed |= (sel < 4 ? channel[sel] : sel == 5 ? 5u : 4u) << (3 * i);
-        }
         const float bias = static_cast<float>(static_cast<i32>(w[4] << 10) >> 22) / 32.0f;
         // w: what xenos_texel_signs needs of the constant, where it is not plain.
+        const auto channel = fetch_channels(format);
         const u32 channels = channel[1] == 0 ? 1u : channel[2] == 1 ? 2u : channel[3] == 2 ? 3u : 0u;
-        const u32 signs = ((w[0] >> 2) & 0xff) | (w[3] & 1) << 8 | channels << 9;
-        const u32 v[4] = {(plain ? 1u : 0u) | composed << 1, std::bit_cast<u32>(scale), std::bit_cast<u32>(bias), signs};
+        const u32 signs = (fetch_decoded(format) || fetch_float(format) ? 0u : ((w[0] >> 2) & 0xff) | (w[3] & 1) << 8) | channels << 9;
+        const u32 v[4] = {(fetch_plain(w) ? 1u : 0u) | fetch_order(w) << 1, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), signs};
         std::memcpy(to + 16 * slot, v, sizeof v);
     }
 }
@@ -613,7 +628,7 @@ bool xenos_renderer::pool_room(size_t bytes) {
         if (is) {
             image &i = is->front();
             pooled_bytes -= size_t{i.width} * i.height * 4 * i.samples;
-            if (i.view) vkDestroyImageView(device, i.view, nullptr);
+            if (i.view) destroy_view(i.view);
             vmaDestroyImage(vk->allocator, i.handle, i.allocation);
             is->erase(is->begin());
         } else if (bs) {
@@ -703,7 +718,50 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     vi.subresourceRange = {format != depth_format ? VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}
                                                   : VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT},
                            0, levels, 0, 1};
-    return vkCreateImageView(device, &vi, nullptr, &out.view) == VK_SUCCESS;
+    if (vkCreateImageView(device, &vi, nullptr, &out.view) != VK_SUCCESS) return false;
+    if (usage & VK_IMAGE_USAGE_SAMPLED_BIT) viewed_images[out.view] = {vi};
+    return true;
+}
+
+void xenos_renderer::destroy_view(VkImageView view) {
+    if (const auto found = viewed_images.find(view); found != viewed_images.end()) {
+        for (const auto &[order, v] : found->second.ordered) vkDestroyImageView(device, v, nullptr);
+        if (!found->second.ordered.empty()) ordered_recent.fill({});
+        viewed_images.erase(found);
+    }
+    vkDestroyImageView(device, view, nullptr);
+}
+
+VkImageView xenos_renderer::ordered_view(VkImageView view, u32 order) {
+    if (order == ORDER_IDENTITY) return view;
+    auto &recent = ordered_recent[(reinterpret_cast<u64>(view) >> 4 ^ reinterpret_cast<u64>(view) >> 12 ^ order) & (ordered_recent.size() - 1)];
+    if (recent.of == view && recent.order == order) return recent.view;
+    const auto found = viewed_images.find(view);
+    if (found == viewed_images.end()) {
+        report_unmodelled("xenos renderer", "a texture's view not known where its swizzle is needed: its own components");
+        return view;
+    }
+    viewed &v = found->second;
+    const auto have = std::ranges::find_if(v.ordered, [&](const auto &o) { return o.first == order; });
+    VkImageView made = have != v.ordered.end() ? have->second : VK_NULL_HANDLE;
+    if (!made) {
+        VkImageViewCreateInfo vi = v.create;
+        const VkComponentSwizzle own[4] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+        const VkComponentSwizzle given[4] = {v.create.components.r, v.create.components.g, v.create.components.b, v.create.components.a};
+        VkComponentSwizzle to[4];
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 sel = (order >> (3 * i)) & 7;
+            to[i] = sel > 3 ? (sel == 5 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_ZERO) : given[sel] == VK_COMPONENT_SWIZZLE_IDENTITY ? own[sel] : given[sel];
+        }
+        vi.components = {to[0], to[1], to[2], to[3]};
+        if (vkCreateImageView(device, &vi, nullptr, &made) != VK_SUCCESS) {
+            report_unmodelled("xenos renderer", "a texture's view in its swizzle's order could not be made: its own components");
+            return view;
+        }
+        v.ordered.emplace_back(order, made);
+    }
+    recent = {view, made, order};
+    return made;
 }
 
 void xenos_renderer::free_image(image &i) {
@@ -714,7 +772,7 @@ void xenos_renderer::free_image(image &i) {
         i.pooled_at = ++pool_clock;
         image_pool[{i.width, i.height, i.format, i.samples, i.usage}].push_back(i);
     } else {
-        if (i.view) vkDestroyImageView(device, i.view, nullptr);
+        if (i.view) destroy_view(i.view);
         vmaDestroyImage(vk->allocator, i.handle, i.allocation);
     }
     i = {};
@@ -726,7 +784,7 @@ void xenos_renderer::drain_pools() {
     buffer_pool.clear();
     for (auto &[key, pool] : image_pool)
         for (auto &i : pool) {
-            if (i.view) vkDestroyImageView(device, i.view, nullptr);
+            if (i.view) destroy_view(i.view);
             vmaDestroyImage(vk->allocator, i.handle, i.allocation);
         }
     image_pool.clear();
@@ -1297,9 +1355,9 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] linked textures cut from their pictures %llu, their components reversed %llu\n",
                      static_cast<unsigned long long>(links_cropped), static_cast<unsigned long long>(links_reversed));
     for (auto &[key, p] : pictures) {
-        if (p.swapped) vkDestroyImageView(device, p.swapped, nullptr);
+        if (p.swapped) destroy_view(p.swapped);
         for (VkImageView v : p.reversed)
-            if (v) vkDestroyImageView(device, v, nullptr);
+            if (v) destroy_view(v);
         free_image(p.img);
     }
     pictures.clear();
@@ -3387,7 +3445,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
             ++twinned;
         }
         vk->end_oneshot(cb);
-        for (VkImageView v : slot.made.views) vkDestroyImageView(device, v, nullptr);
+        for (VkImageView v : slot.made.views) destroy_view(v);
         for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
         for (auto &b : slot.made.buffers) free_buffer(b);
         free_slices(slot.made);
@@ -4107,7 +4165,7 @@ void xenos_renderer::retire(in_flight &slot) {
         }
     }
     slot.kinds.clear();
-    for (VkImageView v : slot.made.views) vkDestroyImageView(device, v, nullptr);
+    for (VkImageView v : slot.made.views) destroy_view(v);
     for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
     slot.made.framebuffers.clear();
     for (auto &b : slot.made.buffers) free_buffer(b);
@@ -4147,7 +4205,9 @@ VkImageView xenos_renderer::picture_view(VkImage img, VkFormat format, bool swap
     vi.components = {c[0], c[1], c[2], c[3]};
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView v{};
-    return vkCreateImageView(device, &vi, nullptr, &v) == VK_SUCCESS ? v : VK_NULL_HANDLE;
+    if (vkCreateImageView(device, &vi, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    viewed_images[v] = {vi};
+    return v;
 }
 
 bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made) {
@@ -4171,6 +4231,7 @@ bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat forma
         pictures.erase(dest);
         return false;
     }
+    viewed_images[kept.swapped] = {vi};
     return true;
 }
 
@@ -4770,7 +4831,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     bool batch_done = false;
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
-        for (VkImageView v : made.views) vkDestroyImageView(device, v, nullptr);
+        for (VkImageView v : made.views) destroy_view(v);
         made.views.clear();
         for (VkFramebuffer f : made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
         made.framebuffers.clear();
@@ -5040,6 +5101,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             continue;
         }
         u32 used = 0;
+        // The view a slot was bound, in the order its fetch constant gives, where the shader leaves that to it.
+        const auto in_order = [&](u32 slot, u32 at) {
+            const u32 *w = &c.fetch[6 * slot];
+            if (fetch_plain(w)) bound.images[at].imageView = ordered_view(bound.images[at].imageView, fetch_order(w));
+            return at;
+        };
         // Two rounds: the slots with bytes (and links) first, then those that only name a key, which
         // may be one an earlier slot of this draw brought.
         for (u32 round = 0, left = c.texture_slots; round < 2; left = left ? left : ++round < 2 ? c.texture_slots : 0) {
@@ -5139,7 +5206,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                                  XXH3_64bits(layout_words, sizeof layout_words) ^ f[0]);
                 if (const auto hit = decoded.find(key); !overlay && hit != decoded.end()) {
                     bound.images[used] = {sampler(f, !filterable(hit->second.second)), hit->second.first, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                    bound.binding[slot] = used++;
+                    bound.binding[slot] = in_order(slot, used++);
                     continue;
                 }
                 // Decoded by an earlier batch from the copy as it still is (its write serial the same): that image.
@@ -5148,7 +5215,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     ++decode_cache_hits;
                     decoded[key] = {kept->second.img.view, kept->second.host};
                     bound.images[used] = {sampler(f, !filterable(kept->second.host)), kept->second.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                    bound.binding[slot] = used++;
+                    bound.binding[slot] = in_order(slot, used++);
                     continue;
                 }
                 pending_decode d;
@@ -5214,7 +5281,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     d.push = {0u, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1),
                               home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), image_format, 0, 0};
                     bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                    bound.binding[slot] = used++;
+                    bound.binding[slot] = in_order(slot, used++);
                     decodes[after].push_back(std::move(d));
                     continue;
                 }
@@ -5236,7 +5303,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     ++times.decode_shapes[{tf, width, height, tiled ? 1u : 0u}];
                 }
                 bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                bound.binding[slot] = used++;
+                bound.binding[slot] = in_order(slot, used++);
                 decodes[home->made_at == SIZE_MAX ? 0 : home->made_at + 1].push_back(d);
                 // XBOX360_DECODE_LOG=address (a debugging aid): each decode of the texture there from a GPU copy, as planned.
                 if (static const char *log_at = std::getenv("XBOX360_DECODE_LOG"); log_at && std::strtoul(log_at, nullptr, 16) == address)
@@ -5304,7 +5371,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     ++links_reversed;
                 }
                 bound.images[used] = {sampler(&c.fetch[6 * slot], float_picture && !float_filterable()), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                bound.binding[slot] = used++;
+                bound.binding[slot] = in_order(slot, used++);
                 continue;
             }
             if (c.textures[slot] < 0 && c.texture_keys[slot] && used < TEXTURE_BINDINGS) {
@@ -5318,7 +5385,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 hit->second.used = batch_number;
                 bound.images[used] = {sampler(f, !filterable(hit->second.img.format)), hit->second.img.view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                bound.binding[slot] = used++;
+                bound.binding[slot] = in_order(slot, used++);
                 continue;
             }
             if (c.textures[slot] < 0) continue;
@@ -5373,7 +5440,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 hit->second.used = batch_number;
                 bound.images[used] = {sampler(f, !filterable(hit->second.img.format)), hit->second.img.view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                bound.binding[slot] = used++;
+                bound.binding[slot] = in_order(slot, used++);
                 continue;
             }
             // Its mip levels the CP copied (a 2D texture's stored on their own: xenos_texture.h
@@ -5786,7 +5853,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                           SAMPLING_STAGES);
             if (times.phases) phase(PHASE_OTHER);
             bound.images[used] = {sampler(f, !filterable(host)), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            bound.binding[slot] = used++;
+            bound.binding[slot] = in_order(slot, used++);
         }
         drop(c);
     }
