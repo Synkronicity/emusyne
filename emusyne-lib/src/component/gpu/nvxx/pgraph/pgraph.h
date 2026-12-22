@@ -273,6 +273,13 @@ struct graphics {
     // Xbox Direct3D sends a strip or fan longer than one method's 256 vertices as consecutive
     // ranges, and the primitive runs on through them.
     u32 arrays_start{}, arrays_count{};
+    // The vertex arrays as they were for a primitive's vertices up to inline_elements' `end`, where a method moved
+    // them before the next (core::keep_arrays).
+    struct moved_arrays_t {
+        u32 end{};
+        std::array<vertex_array, 16> arrays{};
+    };
+    std::vector<moved_arrays_t> moved_arrays;
     // Current attribute values, SET_VERTEX_DATA* and the NV10-style forms, outlast BEGIN and END.
     std::array<std::array<f32, 4>, 16> imm_value{};
     std::array<bool, 16> imm_given{};

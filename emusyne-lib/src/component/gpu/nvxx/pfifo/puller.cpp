@@ -133,6 +133,7 @@ const graphics_bytes &graphics_layout() {
         deep(a->cc_kept);
         deep(a->inline_array);
         deep(a->inline_elements);
+        deep(a->moved_arrays);
         deep(a->imm_vertices);
         deep(a->program_blocks);
         deep(a->constant_blocks);
@@ -163,6 +164,7 @@ const char *state_difference(const graphics &a, const graphics &b, const std::ar
     if (!same_vector(a.cc_kept, b.cc_kept)) return detail = a.cc_kept.size(), "PGRAPH cc_kept";
     if (!same_vector(a.inline_array, b.inline_array)) return detail = a.inline_array.size(), "PGRAPH inline_array";
     if (!same_vector(a.inline_elements, b.inline_elements)) return detail = a.inline_elements.size(), "PGRAPH inline_elements";
+    if (!same_vector(a.moved_arrays, b.moved_arrays)) return detail = a.moved_arrays.size(), "PGRAPH moved_arrays";
     if (!same_vector(a.imm_vertices, b.imm_vertices)) return detail = a.imm_vertices.size(), "PGRAPH imm_vertices";
     if (!same_blocks(a.program_blocks, b.program_blocks)) return detail = 0, "PGRAPH program_blocks";
     if (!same_blocks(a.constant_blocks, b.constant_blocks)) return detail = 0, "PGRAPH constant_blocks";

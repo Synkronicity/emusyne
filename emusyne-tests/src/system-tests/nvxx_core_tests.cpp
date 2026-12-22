@@ -1528,6 +1528,36 @@ void indexed_records(const NVxx::chip &model) {
     d = ranges({{0, 2}, {1, 2}});
     require(d && d->count == 4 && d->records == 3 && d->elements == std::vector<u32>{0, 1, 1, 2}, model.name,
             "a range that does not continue the last makes them elements");
+    // Arrays moved inside a primitive: its vertices so far were fetched from where the arrays were (Avatar: The Last
+    // Airbender's particles, one list of quads, four vertices from each particle's own arrays).
+    for (u32 particle = 0; particle < 3; ++particle)
+        for (u32 n = 0; n < 4; ++n) {
+            const float value[3] = {float(particle * 10 + n), 0, 0};
+            std::memcpy(b.memory.data() + 0x100000 + 0x400 * (particle + 1) + n * 12, value, sizeof value);
+        }
+    const auto particles = [&](u32 op, bool by_index) {
+        b.gpu.host.render_commands.clear();
+        b.gpu.pgraph_method(0, 0x17fc, op);
+        for (u32 particle = 0; particle < 3; ++particle) {
+            b.gpu.pgraph_method(0, 0x1720, 0x400 * (particle + 1));
+            if (by_index) { b.gpu.pgraph_method(0, 0x1800, 1u << 16); b.gpu.pgraph_method(0, 0x1800, 3u << 16 | 2); }
+            else b.gpu.pgraph_method(0, 0x1810, 3u << 24);
+        }
+        b.gpu.pgraph_method(0, 0x17fc, 0);
+        std::vector<float> drawn;
+        for (auto &command : b.gpu.host.render_commands)
+            if (auto *quads = std::get_if<NVxx::graphics::draw_capture_t>(&command)) {
+                NVxx::decode_vertices(*quads);
+                for (u32 i = 0; i < quads->count; ++i) drawn.push_back(quads->attribute(0, quads->elements.empty() ? i : quads->elements[i])[0]);
+            }
+        return drawn;
+    };
+    const std::vector<float> each_its_own{0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23};
+    require(particles(8, false) == each_its_own, model.name, "ranges of a list of quads read the arrays where each was sent");
+    require(particles(8, true) == each_its_own, model.name, "indices of a list of quads read the arrays where each was sent");
+    require(b.gpu.pgraph.moved_arrays.empty() && b.gpu.pgraph.inline_elements.empty() &&
+                b.gpu.pgraph.vertex_arrays[0].offset == 0xc00, model.name, "the END leaves the arrays where they were moved last");
+    b.gpu.pgraph_method(0, 0x1720, 0);
     // A BEGIN inside a primitive keeps the indices gathered: Direct3D sends a long index list in parts, each after
     // another BEGIN of the same op, and the END draws it whole.
     b.gpu.host.render_commands.clear();
