@@ -2111,6 +2111,32 @@ void bordered_cube_maps() {
             "a cube map without a border is stored at its size");
 }
 
+// A linear target inside a larger one's rows (rows_within): Need for Speed: Most Wanted's second half of the screen.
+void targets_in_rows() {
+    constexpr u32 argb = 0x128, pitch = 2560;
+    const NVxx::target_rows screen{0x38a0000, pitch, argb, 640, 480}, half{0x3936000, pitch, argb, 640, 240};
+    u32 x = 0, y = 0;
+    require(NVxx::rows_within(half, screen, x, y) && x == 0 && y == 240, "targets", "the lower half of a screen lies at its 240th row");
+    require(!NVxx::rows_within(screen, half, x, y) && !NVxx::rows_within(screen, screen, x, y), "targets",
+            "a target lies in no smaller one's rows, nor its own");
+    NVxx::target_rows part = half;
+    part.offset += 320 * 4;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one reaching past the rows' end does not lie in them");
+    part.width = 320;
+    require(NVxx::rows_within(part, screen, x, y) && x == 320 && y == 240, "targets", "a narrower one does, at its column");
+    part.offset += 2;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one between two pixels does not");
+    part = half;
+    part.height = 241;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one reaching below the last row does not");
+    part = half;
+    part.pitch = 1280;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one of another pitch does not");
+    part = half;
+    part.format = 0x103; // R5G6B5
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one of another format does not");
+}
+
 // Volume textures (dimensionality 3): 2^BASE_SIZE_P slices, each level halving them too; texels
 // swizzled across x, y and z, a z bit after each pair of x and y bits; compressed volumes keep each
 // block position's four slices' blocks together.
@@ -2704,6 +2730,7 @@ int main() {
     s3tc_textures();
     luminance_textures();
     two_channel_textures();
+    targets_in_rows();
     bordered_cube_maps();
     volume_textures();
     depth_textures();

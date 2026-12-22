@@ -922,6 +922,18 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
         const auto found = targets.find(key);
         return found != targets.end() ? &found->second : nullptr;
     };
+    // One lies inside the other's rows: their images share those pixels too (NVxx_renderer::row_holder), at the render
+    // scale (targets that share pixels have one scale). Composed from memory instead, the halves of a split screen came
+    // back at the console's size every batch.
+    const auto nested = [&](const target_key &a, const target_key &b, std::pair<u32, u32> b_size) {
+        if (a.pitch != b.pitch || a.format != b.format || a.color == b.color) return false;
+        const target_record *first = record_of(a), *second = record_of(b);
+        if (!first || !second || first->state.type != 1 || second->state.type != 1) return false;
+        const NVxx::target_rows one{a.color, a.pitch, a.format, first->width, first->height},
+            other{b.color, b.pitch, b.format, b_size.first, b_size.second};
+        u32 x = 0, y = 0;
+        return a.color > b.color ? NVxx::rows_within(one, other, x, y) : NVxx::rows_within(other, one, x, y);
+    };
     std::unordered_map<target_key, bool, target_key_hash> cleared;
     const auto cleared_first = [&](const target_key &key) {
         auto [at, added] = cleared.try_emplace(key, false);
@@ -959,7 +971,7 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
         for (const auto &span : spans) {
             if (begin >= span.end || end <= span.begin || as_stored.count(span.key)) continue;
             if (!owner) return true;
-            if (span.key == *owner || alias(span.key, *owner, owner_size)) continue;
+            if (span.key == *owner || alias(span.key, *owner, owner_size) || nested(span.key, *owner, owner_size)) continue;
             if (const target_record *other = record_of(span.key); newest && other && other->serial < mine->serial)
                 continue;
             return true;
