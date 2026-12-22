@@ -1528,6 +1528,36 @@ void indexed_records(const NVxx::chip &model) {
     d = ranges({{0, 2}, {1, 2}});
     require(d && d->count == 4 && d->records == 3 && d->elements == std::vector<u32>{0, 1, 1, 2}, model.name,
             "a range that does not continue the last makes them elements");
+    // Arrays moved inside a primitive: its vertices so far were fetched from where the arrays were (Avatar: The Last
+    // Airbender's particles, one list of quads, four vertices from each particle's own arrays).
+    for (u32 particle = 0; particle < 3; ++particle)
+        for (u32 n = 0; n < 4; ++n) {
+            const float value[3] = {float(particle * 10 + n), 0, 0};
+            std::memcpy(b.memory.data() + 0x100000 + 0x400 * (particle + 1) + n * 12, value, sizeof value);
+        }
+    const auto particles = [&](u32 op, bool by_index) {
+        b.gpu.host.render_commands.clear();
+        b.gpu.pgraph_method(0, 0x17fc, op);
+        for (u32 particle = 0; particle < 3; ++particle) {
+            b.gpu.pgraph_method(0, 0x1720, 0x400 * (particle + 1));
+            if (by_index) { b.gpu.pgraph_method(0, 0x1800, 1u << 16); b.gpu.pgraph_method(0, 0x1800, 3u << 16 | 2); }
+            else b.gpu.pgraph_method(0, 0x1810, 3u << 24);
+        }
+        b.gpu.pgraph_method(0, 0x17fc, 0);
+        std::vector<float> drawn;
+        for (auto &command : b.gpu.host.render_commands)
+            if (auto *quads = std::get_if<NVxx::graphics::draw_capture_t>(&command)) {
+                NVxx::decode_vertices(*quads);
+                for (u32 i = 0; i < quads->count; ++i) drawn.push_back(quads->attribute(0, quads->elements.empty() ? i : quads->elements[i])[0]);
+            }
+        return drawn;
+    };
+    const std::vector<float> each_its_own{0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23};
+    require(particles(8, false) == each_its_own, model.name, "ranges of a list of quads read the arrays where each was sent");
+    require(particles(8, true) == each_its_own, model.name, "indices of a list of quads read the arrays where each was sent");
+    require(b.gpu.pgraph.moved_arrays.empty() && b.gpu.pgraph.inline_elements.empty() &&
+                b.gpu.pgraph.vertex_arrays[0].offset == 0xc00, model.name, "the END leaves the arrays where they were moved last");
+    b.gpu.pgraph_method(0, 0x1720, 0);
     // A BEGIN inside a primitive keeps the indices gathered: Direct3D sends a long index list in parts, each after
     // another BEGIN of the same op, and the END draws it whole.
     b.gpu.host.render_commands.clear();
@@ -2079,6 +2109,32 @@ void bordered_cube_maps() {
     layout = NVxx::layout_of(stage);
     require(!layout.border && layout.width == 8 && layout.face_bytes * layout.faces == 0x600, "textures",
             "a cube map without a border is stored at its size");
+}
+
+// A linear target inside a larger one's rows (rows_within): Need for Speed: Most Wanted's second half of the screen.
+void targets_in_rows() {
+    constexpr u32 argb = 0x128, pitch = 2560;
+    const NVxx::target_rows screen{0x38a0000, pitch, argb, 640, 480}, half{0x3936000, pitch, argb, 640, 240};
+    u32 x = 0, y = 0;
+    require(NVxx::rows_within(half, screen, x, y) && x == 0 && y == 240, "targets", "the lower half of a screen lies at its 240th row");
+    require(!NVxx::rows_within(screen, half, x, y) && !NVxx::rows_within(screen, screen, x, y), "targets",
+            "a target lies in no smaller one's rows, nor its own");
+    NVxx::target_rows part = half;
+    part.offset += 320 * 4;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one reaching past the rows' end does not lie in them");
+    part.width = 320;
+    require(NVxx::rows_within(part, screen, x, y) && x == 320 && y == 240, "targets", "a narrower one does, at its column");
+    part.offset += 2;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one between two pixels does not");
+    part = half;
+    part.height = 241;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one reaching below the last row does not");
+    part = half;
+    part.pitch = 1280;
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one of another pitch does not");
+    part = half;
+    part.format = 0x103; // R5G6B5
+    require(!NVxx::rows_within(part, screen, x, y), "targets", "one of another format does not");
 }
 
 // Volume textures (dimensionality 3): 2^BASE_SIZE_P slices, each level halving them too; texels
@@ -2674,6 +2730,7 @@ int main() {
     s3tc_textures();
     luminance_textures();
     two_channel_textures();
+    targets_in_rows();
     bordered_cube_maps();
     volume_textures();
     depth_textures();
