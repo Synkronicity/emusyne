@@ -4064,8 +4064,13 @@ void core::core_loop(u32 w, u64 end) {
     const u32 a = 2 * w, b = a + 1;
     tls_core = static_cast<int>(w);
     name_host_thread(CORE_NAMES[w]);
+    // The frame's host thread runs the first core. A frame whose end the clock is past as it begins (this thread was elsewhere:
+    // a file written, a window dragged) still gives the core this long: with none, and every next frame late too, its two
+    // threads never ran again and the game stood still for good.
+    const u64 began = end ? host_clock.counter() : 0;
+    const u64 least = end && rt_machine_at(began) >= end ? began + host_clock.counter_hz / 500 : 0;
     while (free_running.load(std::memory_order_acquire) && !pool.quit) {
-        if (end && (std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end || stopped_thread())) break;
+        if (end && (stopped_thread() || (std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end && (!least || host_clock.counter() >= least)))) break;
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
         for (const u32 t : {a, b}) {
@@ -4099,6 +4104,7 @@ void core::core_loop(u32 w, u64 end) {
         free_where[a].store(3, std::memory_order_relaxed);
         free_where[b].store(3, std::memory_order_relaxed);
         const u64 now = host_clock.counter();
+        if (least && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end) break; // (late, and nothing to run)
         core_wait(w, idle_poll_ticks && (free_parked[a] || free_parked[b]) ? now + idle_poll_ticks : 0);
         if (end) {
             ++rt_waits;

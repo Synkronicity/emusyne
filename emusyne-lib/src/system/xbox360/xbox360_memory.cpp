@@ -369,7 +369,15 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
     return true;
 }
 
+// For XBOX360_KEPT_LOG: the newest resolve kept over each page, its range and frame.
+struct kept_origin { u32 begin{}, end{}; u64 frame{}; };
+static std::vector<kept_origin> &kept_origins() {
+    static std::vector<kept_origin> v(test_env("XBOX360_KEPT_LOG") ? static_cast<size_t>(RAM_SIZE >> 12) : 0);
+    return v;
+}
 void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *taken) {
+    if (auto &origins = kept_origins(); on && !origins.empty())
+        for (u32 page = begin >> 12; page < origins.size() && u64{page} << 12 < end; ++page) origins[page] = {begin, end, frames};
     if (end <= begin || begin >= RAM_SIZE) return;
     const std::lock_guard held_pages(kept_lock);
     const u32 first = begin >> 12, last = static_cast<u32>(std::min<u64>(u64{end} - 1, RAM_SIZE - 1) >> 12);
@@ -586,11 +594,26 @@ void core::settle_kept_now(u32 physical, u32 bytes) {
     // GPU, from that frame on: what reads the GPU's output, and from where (the first 4000).
     static const u64 kept_log_from = test_env("XBOX360_KEPT_LOG") ? std::strtoull(test_env("XBOX360_KEPT_LOG"), nullptr, 0) : 0;
     static std::atomic<u32> kept_logged{0};
-    if (kept_log_from && frames >= kept_log_from && kept_logged.fetch_add(1, std::memory_order_relaxed) < 4000) {
-        const PPC::core &c = cpu();
-        std::fprintf(stderr, "[kept access] frame %llu thread %u pc %08llx lr %08llx: %u bytes at %08x\n", static_cast<unsigned long long>(frames),
-                     static_cast<unsigned>(&c - threads.data()), static_cast<unsigned long long>(c.cia), static_cast<unsigned long long>(c.regs.lr), bytes, physical);
-    }
+    // (Said as it is served or given up to an interrupt: how long it stood there.)
+    struct access_note {
+        core &m;
+        u32 physical, bytes;
+        u64 from;
+        bool on;
+        ~access_note() {
+            if (!on) return;
+            const PPC::core &c = m.cpu();
+            const bool cpu_own = kept_direction != 2;
+            const auto &origins = kept_origins();
+            const kept_origin o = (physical >> 12) < origins.size() ? origins[physical >> 12] : kept_origin{};
+            std::fprintf(stderr, "[kept access] frame %llu thread %u pc %08llx lr %08llx: %s %u bytes at %08x, %.2f ms; a resolve to %08x-%08x at frame %llu\n", static_cast<unsigned long long>(m.frames),
+                         static_cast<unsigned>(&c - m.threads.data()), static_cast<unsigned long long>(c.cia), static_cast<unsigned long long>(c.regs.lr),
+                         !cpu_own ? "device" : kept_direction ? "write" : "read", bytes, physical,
+                         1e3 * static_cast<double>(m.host_clock.counter() - from) / static_cast<double>(std::max<u64>(m.host_clock.counter_hz, 1)), o.begin, o.end,
+                         static_cast<unsigned long long>(o.frame));
+        }
+    } said{*this, physical, bytes, host_clock.counter(),
+           kept_log_from && frames >= kept_log_from && kept_logged.fetch_add(1, std::memory_order_relaxed) < 4000};
     const u32 begin = physical & ~0xfffu;
     const u32 end = static_cast<u32>(std::min<u64>((u64{physical} + bytes + 0xfff) & ~u64{0xfff}, RAM_SIZE));
     char why[240];
