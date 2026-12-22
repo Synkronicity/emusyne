@@ -10476,7 +10476,9 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
 {
     struct HkRow { const char* label; hotkey id; const char* tip = nullptr; };
     static const HkRow hk_rows[] = {
-        {"Fast Forward", hotkey::fast_forward},
+        {"Fast Forward (hold)", hotkey::fast_forward},
+        {"Fast Forward On/Off", hotkey::fast_forward_toggle,
+         "Fast-forwards until it is pressed again, or the game is left. None at first."},
         {"Fullscreen", hotkey::fullscreen},
         {"Leave Fullscreen / Menu", hotkey::console_menu,
          "The full GUI: leaves fullscreen. The console interface: opens its menu over the game."},
@@ -20314,9 +20316,15 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // match runs in real time. Online the hotkey's press says so.
         const bool ff_online = online();
         const bool ff_allowed = (!fsys->sys || fsys->sys->can_fast_forward()) && !ff_online;
-        if (ff_online && !suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward))
+        const bool ff_toggled = !suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward_toggle);
+        if (ff_online && (ff_toggled || (!suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward))))
             online_notice(online_no_fast_forward);
-        bool ff_held    = ff_allowed && !suppress_kbd_hotkeys && hotkey_state.held(hotkey::fast_forward);
+        // On/off lasts for the game it was pressed in.
+        static const void *ff_latched_for = nullptr;
+        if (ff_toggled) ff_latched_for = ff_latched_for == fsys ? nullptr : fsys;
+        if (!ff_allowed || ff_latched_for != fsys) ff_latched_for = nullptr;
+        // Held or on: everything below that asks whether the game is fast-forwarding.
+        bool ff_held    = ff_allowed && (ff_latched_for || (!suppress_kbd_hotkeys && hotkey_state.held(hotkey::fast_forward)));
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
 
         // Feed the RTC PIO this frame's wall-clock and apply boot/fast-forward (re)seeding before
@@ -20337,7 +20345,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         if (gui_mt && emu_thread.running())
             emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode) || host_sleeping);
         if (gui_mt) {
-            int ff_now = (ff_allowed && !suppress_kbd_hotkeys && hotkey_state.held(hotkey::fast_forward)) ? 1 : 0;
+            int ff_now = ff_held ? 1 : 0;
             if (!ff_now && mt_ff.load(std::memory_order_relaxed) && fsys) fsys->end_fastforward();
             mt_ff.store(ff_now, std::memory_order_relaxed);
         }

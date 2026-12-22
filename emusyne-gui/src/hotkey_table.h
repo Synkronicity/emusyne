@@ -10,6 +10,7 @@
 
 #define EMUSYNE_HOTKEYS(row) \
     row(fast_forward, Keyboard, ImGuiKey_GraveAccent, true) \
+    row(fast_forward_toggle, None, 0, true) \
     row(fullscreen, Keyboard, ImGuiKey_F11, true) \
     row(save_state, Keyboard, ImGuiKey_F5, true) \
     row(load_state, Keyboard, ImGuiKey_F7, true) \

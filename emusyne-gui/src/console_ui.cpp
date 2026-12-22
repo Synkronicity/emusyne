@@ -329,6 +329,7 @@ const char *first_quick_options(std::string_view family) {
 struct hotkey_action { hotkey id; const char *label, *help; };
 constexpr hotkey_action hotkey_actions[] = {
     {hotkey::fast_forward, "Fast-forward", "Runs the game at the fast-forward speed (Other settings) while it is held."},
+    {hotkey::fast_forward_toggle, "Fast-forward on/off", "Fast-forwards until it is pressed again, or the game is left."},
     {hotkey::fullscreen, "Fullscreen", "Fullscreen, or in a window."},
     {hotkey::console_menu, "Menu", "Opens this menu over a game. Under the full GUI it leaves fullscreen."},
     {hotkey::pause, "Play / pause", "Pauses the game, or plays it again."},
