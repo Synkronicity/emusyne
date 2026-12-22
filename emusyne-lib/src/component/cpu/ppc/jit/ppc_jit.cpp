@@ -4125,6 +4125,7 @@ std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace 
 // only where MIR declines the trace outright.
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     const int mir = mir_tier_mode();
+    if (t.keyed) return x64_tier() ? compile_trace_x64(L, t, sf, ends_at_op, free_layout) : nullptr; // (the only one that carries keys)
     // x86-64: its own emitter first; where that stops before an instruction it has no form for, MIR's block if MIR goes further.
     if (mir == 2 && x64_tier()) {
         u32 x64_end = 0;

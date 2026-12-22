@@ -1609,9 +1609,10 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         b->cells[0].fn = &h_entry_verify;
         b->cells[1].p.raw = reinterpret_cast<u64>(b.get());
     } else if (keyed && key_stats) b->cells[0].fn = &h_entry_key;
-    else if (jit && (!jit_sync || jit_sync_hot) && !keyed) b->cells[0].fn = &h_entry_hot;
-    // The JIT does not carry keys yet: a keyed block stays the CI's.
-    b->keyed = b->native_tried = keyed;
+    else if (jit && (!jit_sync || jit_sync_hot) && (!keyed || keyed_native())) b->cells[0].fn = &h_entry_hot;
+    // A keyed block stays the CI's where the tier does not carry keys.
+    b->keyed = keyed;
+    b->native_tried = keyed && !keyed_native();
     stats.keyed_blocks += keyed;
     b->serial = next_serial++;
     b->rec.cells = b->cells.get();
@@ -1886,7 +1887,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         // Mirror's Edge, where the game maps and unmaps its pages that often. PCs not: folding them
         // in these chains hung the boot at POST 69 (or 61), 2026-12-11.
         er->fold = home.fold;
-        er->fold_pc = false;
+        er->fold_pc = home.fold_pc && m.keys_settled && m.keys_settled(m.opaque);
         ++tls.hot.fp_off_entries;
         ++tls.hot.context_entries[k];
     }
@@ -1971,6 +1972,12 @@ void engine::merge_hot() {
     static_assert(sizeof(hot_counters) % sizeof(u64) == 0);
     u64 *const from = reinterpret_cast<u64 *>(&h), *const to = reinterpret_cast<u64 *>(static_cast<hot_counters *>(&stats));
     for (size_t i = 0; i < sizeof(hot_counters) / sizeof(u64); ++i) to[i] += from[i], from[i] = 0;
+}
+
+bool engine::keyed_native() {
+    static const bool on = jit::x64_tier() && in_place() && jit::mir_tier_mode() == 2 &&
+                           !(test_env("XBOX360_JIT_KEYED") && test_env("XBOX360_JIT_KEYED")[0] == '0');
+    return on;
 }
 
 bool engine::in_place() {
@@ -2068,7 +2075,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     }
     to->at = nullptr;
     to->aperture = t.aperture, to->window = t.window;
-    to->fold = fold, to->fold_pc = k ? false : fold_pc; // (engine::enter's)
+    to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
     t.entered_code = p[-1], t.entered_pc = pc;
@@ -2305,7 +2312,7 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
     restore_site(c, *at, gprs, simd);
     // The loop's count so far (a direct block's; the round it leaves at was not yet counted).
     if (jit::cycle_tally && !nb->mir) reinterpret_cast<run_state *>(gprs[HOST_RS_REG])->count += static_cast<i64>(gprs[HOST_BUDGET_REG]);
-    c.regs.pc = nb->ea;
+    c.regs.pc = (nb->keyed ? key_of(&c) : 0) | nb->ea;
     ++stats.back_edge_events;
 }
 
@@ -2329,7 +2336,7 @@ void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
     restore_site(c, *at, gprs, simd);
     const jit::native_block::segment sg =
         at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
-    c.regs.pc = nb->sf ? sg.ea + 4ull * at->instruction : zext32(sg.ea + 4ull * at->instruction);
+    c.regs.pc = nb->sf ? (nb->keyed ? key_of(&c) : 0) | (sg.ea + 4ull * at->instruction) : zext32(sg.ea + 4ull * at->instruction);
     if (!nb->free_layout) rs->budget += static_cast<i64>(sg.n - at->instruction); // (on_guard stored the register's)
     else if (nb->mir ? jit::block_count : jit::cycle_tally) rs->count += static_cast<i64>(sg.n - at->instruction);
 }
@@ -2395,7 +2402,13 @@ void *engine::best_p(block *b) {
         b->native_tried = true;
         u32 ended_at = 0;
         const compile_timer timed{compile_ns};
-        note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at, free_layouts()), ended_at);
+        if (b->keyed) {
+            jit::trace t;
+            t.keyed = true;
+            t.segments.push_back({b->ea, b->physical, b->jit_words, b->jit_io});
+            note_compiled(b, jit::compile_trace(jit_layout, t, b->sf, &ended_at, free_layouts()), ended_at);
+        } else
+            note_compiled(b, jit::compile(jit_layout, b->jit_words, b->jit_io, b->ea, b->physical, b->sf, &ended_at, free_layouts()), ended_at);
     }
     return b->native ? b->native->P() : b->P();
 }
@@ -2411,6 +2424,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
     jit::trace t;
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return t;
+    t.keyed = b.keyed;
     const u64 start = b.ea;
     const auto wrap = [&](u64 v) { return b.sf ? v : (v & 0xffffffffull); };
     std::vector<u64> returns;
@@ -2461,11 +2475,12 @@ jit::trace engine::build_trace(core &c, const block &b) {
             if (primary == 18) { // b, bl
                 const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((word & 0x03fffffc) << 6) >> 6));
                 const u64 target = wrap(aa ? li : cia + li);
+                if (b.keyed && aa) break; // (its target has no key: another chain's)
                 if (target == start) {
                     t.loops = !lk;
                     break;
                 }
-                if (lk) returns.push_back(wrap(cia + 4));
+                if (lk && !b.keyed) returns.push_back(wrap(cia + 4)); // (a keyed return's address has the key: not followed)
                 next_ea = target;
                 more = true;
                 break;
@@ -2473,7 +2488,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
             if (primary == 16) { // bc
                 const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(word & 0xfffc)));
                 const u64 target = wrap(aa ? bd : cia + bd);
-                if (lk) break;
+                if (lk || (b.keyed && aa)) break;
                 if (target == start) {
                     t.loops = true;
                     break;
@@ -2730,7 +2745,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     if (L.reserved >= 4096 || !L.reserve_ea || !L.reserve_value) L.reserve_ea = L.reserve_value = L.reserved = 0;
     L.guards = guards && L.fpr + 256 < 32768 && L.fpscr < 16384 && L.vr + 128 * 16 < 65536;
     L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
-    L.rs_exit = rs_at(&rs.exit);
+    L.rs_exit = rs_at(&rs.exit), L.rs_fold = rs_at(&rs.fold), L.rs_fold_pc = rs_at(&rs.fold_pc);
     L.rs_spill = rs_at(&rs.spill[0]);
     L.rs_native = rs_at(&rs.native);
     L.rs_calls = rs_at(&rs.calls[0]);
@@ -3409,7 +3424,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // Its segment (a trace's: where it starts, its page, what it charged).
     const jit::native_block::segment sg =
         at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
-    c.regs.pc = nb->sf ? sg.ea + 4ull * instruction : zext32(sg.ea + 4ull * instruction);
+    c.regs.pc = nb->sf ? (nb->keyed ? key_of(&c) : 0) | (sg.ea + 4ull * instruction) : zext32(sg.ea + 4ull * instruction);
     // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).
     if (const u32 at_physical = sg.physical + 4 * instruction;
         demote(c, at_physical, m.ram(m.opaque) ? load_be32(m.ram(m.opaque) + at_physical) : 0, linear, write, outside)) {

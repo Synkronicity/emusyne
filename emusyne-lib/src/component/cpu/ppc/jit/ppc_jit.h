@@ -78,6 +78,7 @@ struct layout {
     // core::leave_ask (word_kicks): the guard stores' address's extra.
     u32 leave{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
+    u32 rs_fold{}, rs_fold_pc{}; // whether data addresses and PCs with a key fold in this chain (a byte each)
     // run_state::spill: the x86-64 tier's scratch words (RS_SPILLS of them).
     u32 rs_spill{};
     // Free running's count of cycles emulated (run_state::count): x15 counts native code's
@@ -254,6 +255,9 @@ struct trace {
     std::vector<trace_segment> segments;
     // The last segment's branch back to the first: a loop.
     bool loops{};
+    // The hypervisor's real mode, its addresses without the key the memory controller takes from their bits 32-39 (the
+    // cached interpreter's keyed blocks): one trace serves every key, which stays in the PC's upper word.
+    bool keyed{};
     std::vector<side_tail> tails;
 };
 // The longest side tail (instructions, its branch included).
@@ -300,6 +304,7 @@ struct native_block {
     // charges, so a kick still stops any loop).
     bool guarded{};
     bool free_layout{};
+    bool keyed{}; // (trace::keyed)
     // Free running: its entry has the guard store (4 bytes after the count's reset). A short block
     // of integer instructions that leaves through bclr or bcctr has none (its way out enters a block
     // with one; 2026-12-12): a link into it skips only the reset.

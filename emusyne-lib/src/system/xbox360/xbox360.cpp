@@ -2473,6 +2473,7 @@ void core::setup_ci() {
                 fold_gate_counts[in_view && no_vsid0 ? 0 : !in_view ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
             return in_view && no_vsid0;
         };
+    m.keys_settled = [](void *opaque) { return static_cast<core *>(opaque)->kernel_runs.load(std::memory_order_relaxed); };
     // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
     // is written with a report, which the interpreter's path makes).
     m.code_page_first = [](void *opaque, u32 page) { static_cast<core *>(opaque)->scan_code_page(page); };
@@ -2872,6 +2873,22 @@ void core::run_cpu(u64 budget) {
                 line += " ram";
                 for (size_t at = 0; at < RAM_SIZE; at += 1u << 20) std::snprintf(text, sizeof text, " %08x", memory_hash(ram + at, 1u << 20)), line += text;
                 std::fprintf(stderr, "[xbox360 state] parts %llu%s\n", static_cast<unsigned long long>(machine_cycles), line.c_str());
+            }
+            // XBOX360_STATE_HASH_DUMP=n,path: RAM as it stands at the nth hash (XBOX360_RAM_DUMP_BYTES: its first bytes only).
+            if (static const char *dump = test_env("XBOX360_STATE_HASH_DUMP"); dump && ram) {
+                static u64 point = 0;
+                char *path = nullptr;
+                const u64 wanted = std::strtoull(dump, &path, 0);
+                if (++point == wanted && *path == ',') {
+                    u64 bytes = RAM_SIZE;
+                    if (const char *limit = test_env("XBOX360_RAM_DUMP_BYTES")) bytes = std::min<u64>(RAM_SIZE, std::strtoull(limit, nullptr, 0));
+                    if (FILE *f = std::fopen(path + 1, "wb")) {
+                        const size_t written = std::fwrite(ram, 1, bytes, f);
+                        std::fclose(f);
+                        std::fprintf(stderr, "[xbox360 state] RAM at hash %llu written to %s (%zu bytes)\n",
+                                     static_cast<unsigned long long>(point), path + 1, written);
+                    }
+                }
             }
             // The bench line: host time since the first hash, and the time spent compiling. A span's
             // speed is its time less its compiles, exact with compiles synchronous (XBOX360_JIT_SYNC=1):

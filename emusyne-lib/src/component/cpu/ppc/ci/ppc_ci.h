@@ -108,6 +108,9 @@ struct machine {
     // ea's data page in RAM, for a read or a write the guest may make there without anything else
     // happening (a report, a device): its RAM offset.
     bool (*data_page)(void *opaque, core &c, u64 ea, bool write, u32 &physical){};
+    // Whether what fold_keys says holds from here on, whatever a chain runs (the kernel up: real mode's mapping is made): PCs
+    // fold in chains with FP or VEC off too. During the boot they do not (it hung at POST 69).
+    bool (*keys_settled)(void *opaque){};
     // ea is a device's (it translates, to something other than RAM): its access is demoted to an I/O
     // cell at once. A guest page fault (no translation, or a protection refusal) is not.
     bool (*device)(void *opaque, core &c, u64 ea, bool write){};
@@ -324,6 +327,8 @@ struct engine {
     bool exit_census{};
     // XBOX360_GO_ON=0 (a test switch): no chain goes on in place; every mode change and interpreted instruction ends it.
     static bool in_place();
+    // Whether keyed blocks (the hypervisor's real mode) get native code. XBOX360_JIT_KEYED=0 (a test switch): the CI's alone.
+    static bool keyed_native();
     static void note_guarded();
     void merge_hot();
     // A trace's guard before its first instruction of a unit that is off (jit::UNIT_GUARD): its registers put back, the pc at

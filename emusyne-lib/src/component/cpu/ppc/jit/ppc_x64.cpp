@@ -637,8 +637,17 @@ struct tier {
         store_budget();
         a.jmp_to(a.k64(reinterpret_cast<u64>(ret_stub())));
     }
+    // LR = the next instruction's address, with the PC's key in keyed code.
+    void set_link(u64 next) {
+        if (!t.keyed) return set_known(LR, next);
+        const u8 d = def(LR);
+        a.mov(false, d, at(CPU, L.pc + 4));
+        a.shi(SHL, true, d, 32);
+        a.alui(OR, true, d, static_cast<i32>(next));
+    }
     void store_pc(u64 pc) {
-        if (fits32(static_cast<i64>(pc))) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(pc));
+        if (t.keyed) a.store_imm(false, at(CPU, L.pc), static_cast<i32>(pc)); // the low word: the key above it stays
+        else if (fits32(static_cast<i64>(pc))) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(pc));
         else a.mov_imm_flags(RAX, pc), a.store(true, at(CPU, L.pc), RAX);
     }
     void leave_with(u8 exit, u64 pc) {
@@ -688,9 +697,11 @@ struct tier {
         a.alui(ADD, true, at(RAX, 0), 1);
     }
     // To a constant address, everything written back; a block in the trace's first page linked straight to.
-    void dispatch(u64 target) {
+    // `absolute`: an absolute branch's target, which has no key: the PC's goes.
+    void dispatch(u64 target, bool absolute = false) {
         count_exit(target, false);
-        store_pc(target);
+        if (absolute && t.keyed) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(target));
+        else store_pc(target);
         if (linking && final && (target >> 12) == (trace_start >> 12)) {
             while ((a.pos() + 1) % 4) a.nops(4 - (a.pos() + 1) % 4);
             a.put8(0xe9);
@@ -709,13 +720,24 @@ struct tier {
             a.mov(true, RCX, RDX);
             a.shi(SHR, true, RCX, 32);
             a.jcc(CC_NE, later([this] {
+                if (t.keyed) { // a key: dropped, where the chain folds PCs
+                    label &out = make_label();
+                    a.op(0, 0, 0x80, false, CMP, at(RS, L.rs_fold_pc), 1), a.put8(0);
+                    a.jcc(CC_E, out);
+                    a.mov(true, RCX, a.k64(~0xff'7fff'ffffull));
+                    a.test(true, RCX, RDX);
+                    a.jcc(CC_NE, out);
+                    a.mov(false, RAX, RDX);
+                    dispatch_tail();
+                    a.bind(out);
+                }
                 if (L.go_pc64) go_through(L.go_pc64);
                 else a.store_imm8(at(RS, L.rs_exit), L.exit_pc64), leave();
             }).from);
         }
         dispatch_tail();
     }
-    void exit_to(u64 target) { write_back(), dispatch(target); }
+    void exit_to(u64 target, bool absolute = false) { write_back(), dispatch(target, absolute); }
     // Out at `pc` for the loop, the charge from `index` on given back.
     void out(u8 exit, u64 pc, u32 index) { refund(index), write_back(), leave_with(exit, pc); }
     u64 next_address() const { return sf ? cia + 4 : ((cia + 4) & 0xffffffffull); }
@@ -773,6 +795,11 @@ struct tier {
         if (ra < 0) {
             const u64 ea = static_cast<u64>(disp);
             if (low) a.mov_imm_flags(RDX, ea & 15);
+            if (t.keyed && ea >> 32) {
+                a.mov_imm_flags(RCX, ea & ~static_cast<u64>(align - 1));
+                fold_key();
+                return at(WIN, RCX, 0, 0);
+            }
             const u64 off = (sf ? (ea >> 32 ? ABOVE_4GB : ea) : (ea & 0xffffffffull)) & ~static_cast<u64>(align - 1);
             if (fits32(static_cast<i64>(off))) return at(WIN, static_cast<u32>(off));
             a.mov_imm_flags(RCX, off);
@@ -786,12 +813,49 @@ struct tier {
         else a.mov(sf, RCX, x);
         if (low) a.mov(false, RDX, RCX), a.alui(AND, false, RDX, 15);
         if (align > 1) a.alui(AND, sf, RCX, -static_cast<i32>(align));
-        if (sf) {
+        if (t.keyed) fold_key();
+        else if (sf) {
             a.mov(false, RAX, RCX);
             a.alu(CMP, true, RAX, RCX);
             a.cmov(CC_NE, true, RCX, a.k64(ABOVE_4GB));
         }
         return at(WIN, RCX, 0, 0);
+    }
+    // Keyed code's data address in rcx (rax spent), above 4 GB: its low word where the cached interpreter folds it (folds() in
+    // ppc_ci.cpp has the three forms and why), else outside the window.
+    void fold_key() {
+        label &back = make_label();
+        a.mov(false, RAX, RCX);
+        a.alu(CMP, true, RAX, RCX);
+        a.jcc(CC_NE, later([this, &back] {
+                         label &folds = make_label(), &outside = make_label();
+                         a.op(0, 0, 0x80, false, CMP, at(RS, L.rs_fold), 1), a.put8(0);
+                         a.jcc(CC_E, outside);
+                         a.testi(false, at(CPU, L.msr), static_cast<u32>(MSR_DR));
+                         a.jcc(CC_NE, outside);
+                         a.mov(true, RAX, a.k64(~0xff'7fff'ffffull));
+                         a.test(true, RAX, RCX);
+                         a.jcc(CC_E, folds);
+                         a.test(true, RCX, RCX);
+                         a.jcc(CC_NS, outside);
+                         a.mov(true, RAX, a.k64(0x7fff'ffff'e000'0000ull)); // RAM's plain view
+                         a.test(true, RAX, RCX);
+                         a.jcc(CC_E, folds);
+                         a.mov(true, RAX, a.k64(0x7fff'fc00'8000'0000ull)); // its hashed or encrypted view: bit 40 set
+                         a.test(true, RAX, RCX);
+                         a.jcc(CC_NE, outside);
+                         a.mov(true, RAX, RCX);
+                         a.shi(SHR, true, RAX, 40);
+                         a.testi(false, RAX, 1);
+                         a.jcc(CC_NE, folds);
+                         a.bind(outside);
+                         a.mov(true, RCX, a.k64(ABOVE_4GB));
+                         a.jmp(back);
+                         a.bind(folds);
+                         a.alui(AND, false, RCX, 0x7fffffff);
+                         a.jmp(back);
+                     }).from);
+        a.bind(back);
     }
     // An update form's rA, after its access.
     void update_base(u32 ra, int rb, i64 disp) {
@@ -1491,8 +1555,9 @@ struct tier {
         const u32 bo = (op >> 21) & 31, bi = (op >> 16) & 31;
         enum { BC, BCLR, BCCTR, B } kind = id == op_id::b ? B : id == op_id::bc ? BC : id == op_id::bclr ? BCLR : BCCTR;
         if (kind == BCCTR && !(bo & 4)) return result::end_before;
-        const bool back = loop_back && !has_follow && !lk &&
-                          (((kind == BC || kind == B) && target == trace_start) || (kind == BCLR && (bo & 0x14) == 0x14));
+        if (t.keyed && ((aa && (has_follow || target >> 31)) || next >> 31)) return result::end_before;
+        const bool back = loop_back && !has_follow && !lk && !(t.keyed && aa) &&
+                          (((kind == BC || kind == B) && target == trace_start) || (kind == BCLR && (bo & 0x14) == 0x14 && !t.keyed));
         if (has_follow) {
             const bool ok = kind == B    ? follow_ea == target
                             : kind == BC ? !lk && (follow_ea == target || follow_ea == next)
@@ -1500,13 +1565,16 @@ struct tier {
             if (!ok) return result::end_before;
         }
         if (kind == B) {
-            if (lk) set_known(LR, next);
+            if (lk) set_link(next);
             if (back) return result::back;
             if (has_follow) return result::follow;
-            exit_to(target);
+            exit_to(target, aa);
             return result::end_after;
         }
         const bool use_ctr = kind != BCCTR && !(bo & 4), conditional = !(bo & 0x10);
+        // Left to the cached interpreter in keyed code: a conditional branch to an absolute address (which has no key), and one
+        // that links (set_link changes the flags the condition may be in).
+        if (t.keyed && ((kind == BC && aa) || (lk && (use_ctr || conditional)))) return result::end_before;
         const bool want_set = bo & 8;
         if (use_ctr) {
             const u8 c = use(CTR);
@@ -1523,9 +1591,10 @@ struct tier {
                 target = wrap(s.value[k] & ~3ull);
                 constant_target = !(target >> 32);
             }
-            if (!constant_target) a.mov(sf, RDX, rm(k)), a.alui(AND, sf, RDX, -4);
+            if (constant_target && t.keyed) a.mov_imm(RDX, target), constant_target = false; // (a full address: no key of the PC's)
+            else if (!constant_target) a.mov(sf, RDX, rm(k)), a.alui(AND, sf, RDX, -4);
         } else constant_target = true;
-        if (lk) set_known(LR, next);
+        if (lk) set_link(next);
 
         // Jumps to l where the branch is (or is not) taken.
         const auto jump_if = [&](bool taken, label &l) {
@@ -1776,7 +1845,9 @@ struct tier {
                 return result::done;
             }
 
-            case op_id::lwarx: case op_id::ldarx: case op_id::stwcx_rc: case op_id::stdcx_rc: return reservation(op, id, index);
+            case op_id::lwarx: case op_id::ldarx: case op_id::stwcx_rc: case op_id::stdcx_rc:
+                if (t.keyed) return result::end_before;
+                return reservation(op, id, index);
             case op_id::hostcall: {
                 if (has_follow) return result::end_before;
                 write_back();
@@ -3254,6 +3325,7 @@ kept:
 
     auto made = std::make_unique<native_block>();
     native_block &b = *made;
+    b.keyed = t.keyed;
     b.ea = t.segments[0].ea;
     b.physical = t.segments[0].physical;
     b.sf = sf;
