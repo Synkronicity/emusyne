@@ -1776,6 +1776,14 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
 #if defined(__x86_64__)
+    // On in place by a handler of the CI's, on the chain's own stack: a MIR block has a frame of its own under it here, which its
+    // way out would have dropped. (Left, to 2026-12-22: C ran on it, off its alignment, and a function that saves an XMM register
+    // faulted: Red Dead Redemption's boot, once.)
+    const auto go_in_chain = [&](auto handler) {
+        rs->exit = exit_kind::none;
+        context.gpr[host_memory::rsp] = rs->entry_sp, context.gpr[host_memory::rbp] = rs->entry_lr;
+        context.pc = reinterpret_cast<u64>(handler);
+    };
     if (rs->exit == exit_kind::guard && (address & 4095) == jit::MOVE_GUARD &&
         (reinterpret_cast<const core *>(context.gpr[HOST_CPU_REG])->regs.msr & MSR_VEC)) {
         rs->exit = exit_kind::none;
@@ -1784,15 +1792,12 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     }
     if (rs->exit == exit_kind::guard && ((address & 4095) == jit::UNIT_GUARD || (address & 4095) == jit::MOVE_GUARD) && t.self) {
         t.self->unit_guard(context.gpr.data(), reinterpret_cast<const u64 *>(context.fxsave.data() + 160), context.pc);
-        rs->exit = exit_kind::none;
-        context.pc = g == jit::G_FP ? reinterpret_cast<u64>(&h_unit_off<MSR_FP, VEC_FP_UNAVAILABLE>)
-                                    : reinterpret_cast<u64>(&h_unit_off<MSR_VEC, VEC_VMX_UNAVAILABLE>);
+        go_in_chain(g == jit::G_FP ? &h_unit_off<MSR_FP, VEC_FP_UNAVAILABLE> : &h_unit_off<MSR_VEC, VEC_VMX_UNAVAILABLE>);
         return true;
     }
     // An entry's guard with FP or VEC off: on in place, by the CI's cells (the chain's stack as at every block's entry).
     if (rs->exit == exit_kind::guard && t.free && (address & 4095) != 8 && engine::in_place()) {
-        rs->exit = exit_kind::none;
-        context.pc = reinterpret_cast<u64>(&h_guarded);
+        go_in_chain(&h_guarded);
         return true;
     }
 #endif
@@ -1810,8 +1815,7 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
 #endif
 #if defined(__x86_64__)
     if (asked && rs->exit == exit_kind::event && t.free && engine::in_place()) {
-        rs->exit = exit_kind::none;
-        context.pc = reinterpret_cast<u64>(&h_asked);
+        go_in_chain(&h_asked);
         return true;
     }
 #endif
