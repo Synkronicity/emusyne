@@ -119,6 +119,28 @@ const std::atomic<u64> *kept_bitmap{};
 void set_kept_bits(const std::atomic<u64> *bits) { kept_bitmap = bits; }
 bool resolves_kept{};
 void resolves_will_be_kept(bool kept) { resolves_kept = kept; }
+
+// Textures drawn from while the kept resolves in them were in more than one of the renderer's copies, a gap between those: a
+// 1600x1600 shadow atlas of four 800x800 quarters, each resolved by itself, where only two that do not touch were drawn anew
+// (Red Dead Redemption loading its first town: the atlas put into RAM and its quarters started again, 16 MB a time, 469
+// times, one after another for 7.8 s, and the game took its GPU for hung). A resolve at such a texture's base then takes the
+// whole texture as its extent, so its copy and the other quarters' are one. For so many resolves, then found again.
+namespace {
+struct straddled_texture {
+    u32 address{}, bytes{}, pitch{}, left{};
+};
+std::array<straddled_texture, 8> straddled{};
+u32 straddled_next{};
+bool straddle_on() {
+    // XBOX360_STRADDLE=0: every one put into RAM, as before 2026-12-22.
+    static const bool on = !(test_env("XBOX360_STRADDLE") && test_env("XBOX360_STRADDLE")[0] == '0');
+    return on;
+}
+void note_straddled(u32 address, u32 bytes, u32 pitch) {
+    const auto have = std::find_if(straddled.begin(), straddled.end(), [&](const straddled_texture &t) { return t.address == address && t.bytes == bytes; });
+    (have != straddled.end() ? *have : straddled[straddled_next++ % straddled.size()]) = {address, bytes, pitch, 4096};
+}
+} // namespace
 bool any_page_kept(u64 begin, u64 end) {
     if (!kept_bitmap || end <= begin) return true;
     for (u64 page = begin >> 12; page <= (end - 1) >> 12;) {
@@ -1230,6 +1252,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             }
             if (!link) {
                 census("settle");
+                if (resolves_kept && !here.one && dimension == 1 && !stacked && tiled && straddle_on()) note_straddled(address, static_cast<u32>(bytes), pitch);
                 out.needs_settle = true;
                 out.needs_settle_begin = address, out.needs_settle_end = static_cast<u32>(std::min<u64>(u64{address} + bytes, 0xffffffffu));
                 static char detail[256];
@@ -1526,6 +1549,21 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
     // console goes on running it (inferred from that; the hypervisor's memory at 0 compared before
     // and after on hardware would settle it).
     out.copy = ((control >> 20) & 3) != 3;
+    // XBOX360_DROP_RESOLVES=address[,address...] (a debugging aid): resolves into those destinations copy nothing.
+    static const std::vector<u32> dropped = [] {
+        std::vector<u32> v;
+        for (const char *e = test_env("XBOX360_DROP_RESOLVES"); e && *e;) {
+            char *end{};
+            v.push_back(static_cast<u32>(std::strtoul(e, &end, 16)));
+            if (end == e || *end != ',') break;
+            e = end + 1;
+        }
+        return v;
+    }();
+    if (!dropped.empty() && std::find(dropped.begin(), dropped.end(), out.reg(CTX::RB_COPY_DEST_BASE)) != dropped.end()) {
+        out.copy = false;
+        if (!((control >> 8) & 3)) return true;
+    }
     out.clear_color = (control >> 8) & 1;
     out.clear_depth = (control >> 9) & 1;
     if (!out.copy) {
@@ -1821,6 +1859,12 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // the second's extent ending where the third begins, and a texture over the whole surface
         // (Dishonored reads it every frame) finds it in one copy (2026-12-09).
         const u32 dest = out.reg(CTX::RB_COPY_DEST_BASE);
+        // A texture's whole (straddled): its bytes past the rectangle's are carried on, or captured, as any extent's are.
+        bool whole_texture = false;
+        if (resolves_kept && gpu_memory_on() && !(out.reg(CTX::RB_COPY_DEST_INFO) & 8))
+            for (auto &t : straddled)
+                if (t.left && t.address == dest && t.pitch == pitch && t.bytes > dest_bytes && u64{dest} + t.bytes <= ram_size)
+                    --t.left, dest_bytes = t.bytes, whole_texture = true;
         bool overlapped = false, reached = false, same = true;
         // (And whether every one it reaches is kept, of one region: one copy of the renderer's.)
         bool one = true;
@@ -1853,7 +1897,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         const bool slice3d = (out.reg(CTX::RB_COPY_DEST_INFO) & 8) != 0;
         if (slice3d) dest_bytes = 16384;
         out.dest_extent = dest_bytes;
-        const bool covers = !slice3d && !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
+        const bool covers = !slice3d && !whole_texture && !out.rect_x && !out.rect_y && out.rect_w >= pitch && out.rect_w <= aligned_pitch &&
                             (out.rect_h >= height || !(out.rect_h & 31)) && u64{dest} + dest_bytes <= ram_size;
         const part_timer timed_dest{out.capture_parts[3]};
         // Carried on in place (dest_left): the one copy it reaches spans its whole extent already. XBOX360_DEST_LEFT=0:
