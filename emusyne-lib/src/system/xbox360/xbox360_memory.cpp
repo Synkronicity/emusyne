@@ -53,23 +53,54 @@ u64 core::regime() const {
            ((m & PPC::MSR_DR) ? 1ull << 27 : 0) | ((m & PPC::MSR_IR) ? 1ull << 28 : 0);
 }
 
+core::real_mode_tlb_rule core::real_mode_tlb() {
+    static const real_mode_tlb_rule rule = [] {
+        const char *v = test_env("XBOX360_REAL_MODE_TLB");
+        return !v ? REAL_MODE_TLB_BOOT : v[0] == '1' ? REAL_MODE_TLB_ALWAYS : v[0] == 'c' ? REAL_MODE_TLB_CHECK : REAL_MODE_TLB_BOOT;
+    }();
+    return rule;
+}
+
+void core::check_real_mode(u64 ea, access a, u64 physical) {
+    PPC::core::tlb_hit hit;
+    if (!cpu().tlb_translate(0, ea, 0, a == access::fetch, hit)) return;
+    // The same RAM by either (HRMOR's is through a view of it: bits 40-41)?
+    const u64 by_entry = hit.physical & 0x3fffffffull, by_hrmor = physical & 0x3fffffffull;
+    if (by_entry == by_hrmor) return;
+    static std::mutex lock;
+    static std::set<std::pair<u32, u64>> said;
+    const std::lock_guard held(lock);
+    if (said.size() >= 400 || !said.insert({static_cast<u32>(cpu().regs.pir), ea >> 12}).second) return;
+    std::fprintf(stderr, "[xbox360 real mode] frame %llu thread %u at %016llx (MSR %016llx): a %s of %llx is RAM's %llx by HRMOR; a TLB entry of VSID 0 held would have given %llx\n",
+                 static_cast<unsigned long long>(frames), static_cast<u32>(cpu().regs.pir), static_cast<unsigned long long>(cpu().regs.pc),
+                 static_cast<unsigned long long>(cpu().regs.msr), a == access::fetch ? "fetch" : a == access::write ? "store" : "load",
+                 static_cast<unsigned long long>(ea), static_cast<unsigned long long>(by_hrmor), static_cast<unsigned long long>(by_entry));
+}
+
 // With relocation on (MSR IR for fetches, DR for data), the SLB entry for the address's segment
 // gives its VSID and page size, and the TLB entry for that virtual page its real page; Book III
 // 4.10.1 decides the access from the SLB's keys, the page's PP, N and G. A miss or a refusal would
 // be an interrupt, which is not modelled: the access faults and the machine stops.
 //
 // With relocation off, an address with its top bit set names physical bits 0-41 directly (Book III
-// 4.2.6). Otherwise, in segment 0, a TLB entry under VSID 0 maps it when one does: CB 8192 loads
-// one for 0x04000000 and branches there with IR off, and CD runs from it before turning on only DR.
-// Cell's documents give real mode no such path, so this is inferred from that code. Failing that,
-// HRMOR is ORed in (CB 8192 sets it to 0x17A03000000 and rfids to 0x030036C0, where it copied
-// itself).
+// 4.2.6). Otherwise HRMOR is ORed in (CB 8192 sets it to 0x17A03000000 and rfids to 0x030036C0, where
+// it copied itself); but, while the boot loaders run (kernel_runs), in segment 0 a TLB entry under
+// VSID 0 maps it first when one does: CB 8192 loads one for 0x04000000 and branches there with IR
+// off, and CD runs from it before turning on only DR. Cell's documents give real mode no such path,
+// so this is inferred from that code, and held to for that code alone.
 translation core::translate(u64 ea, access a) {
     translation t{};
     const bool fetch = a == access::fetch;
     if (cpu().regs.msr & (fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
         t.what = translation::kind::fault;
-        if (!(cpu().regs.msr & PPC::MSR_HV) && !kernel_seen.load(std::memory_order_relaxed)) kernel_seen.store(true, std::memory_order_relaxed);
+        if (!(cpu().regs.msr & PPC::MSR_HV) && !kernel_seen.load(std::memory_order_relaxed)) {
+            static std::mutex first;
+            const std::lock_guard held(first);
+            if (!kernel_seen.load(std::memory_order_relaxed)) {
+                kernel_seen_thread = static_cast<u32>(cpu().regs.pir), kernel_seen_at = ea, kernel_seen_pc = cpu().regs.pc;
+                kernel_seen.store(true, std::memory_order_release);
+            }
+        }
         PPC::core::segment seg;
         if (!cpu().segment_lookup(ea, fetch, seg)) {
             t.why = "no SLB entry for its segment";
@@ -136,15 +167,8 @@ translation core::translate(u64 ea, access a) {
         if (ea >= 0x10000000)
             report_unmodelled("xbox360 memory", "a real-mode address past segment 0: HRMOR ORed in, no TLB lookup");
         physical = (ea & 0x3ffffffffffull) | (cpu().shared->hrmor & 0x3fffff00000ull);
-        // XBOX360_VSID0_TRACE: where an entry held would have taken it, the kernel running.
-        static const bool trace = test_env("XBOX360_VSID0_TRACE") != nullptr;
-        if (PPC::core::tlb_hit hit; trace && ea < 0x10000000 && cpu().tlb_translate(0, ea, 0, fetch, hit) && hit.physical != physical) {
-            static std::atomic<u32> lines{0};
-            if (lines.fetch_add(1, std::memory_order_relaxed) < 200)
-                std::fprintf(stderr, "[xbox360 vsid0] frame %llu thread %u pc %016llx msr %016llx: real-mode %s of %llx past an entry to %llx\n", static_cast<unsigned long long>(frames),
-                             static_cast<u32>(cpu().regs.pir), static_cast<unsigned long long>(cpu().regs.pc), static_cast<unsigned long long>(cpu().regs.msr), fetch ? "fetch" : a == access::write ? "store" : "load",
-                             static_cast<unsigned long long>(ea), static_cast<unsigned long long>(hit.physical));
-        }
+        // XBOX360_REAL_MODE_TLB=check: each page where an entry held would have given real mode other memory, said once.
+        if (real_mode_tlb() == REAL_MODE_TLB_CHECK && ea < 0x10000000 && kernel_runs.load(std::memory_order_relaxed)) check_real_mode(ea, a, physical);
     }
     return classify(t, physical);
 }
@@ -241,10 +265,15 @@ void core::mapping_changed(const PPC::mapping_change &c) {
         if (hit) ci.io_specs_hit();
     } else ci.io_specs_stale(c);
     xlat_epoch.fetch_add(1, std::memory_order_relaxed);
-    // The kernel's first translated access behind us: every context begun again, real mode's no longer through the TLB.
-    static const bool always = test_env("XBOX360_REAL_MODE_TLB") && test_env("XBOX360_REAL_MODE_TLB")[0] == '1';
-    const bool begins = !always && kernel_seen.load(std::memory_order_relaxed) && !kernel_runs.exchange(true, std::memory_order_relaxed);
-    if (begins) generation_cause_now = GEN_TLB_VSID0;
+    // The kernel runs (kernel_seen): every context begun again, real mode no longer through the TLB from here on.
+    const bool begins = real_mode_tlb() != REAL_MODE_TLB_ALWAYS && kernel_seen.load(std::memory_order_relaxed) && !kernel_runs.exchange(true, std::memory_order_relaxed);
+    if (begins) {
+        generation_cause_now = GEN_TLB_VSID0;
+        std::fprintf(stderr, "[xbox360] real mode no longer goes through TLB entries of VSID 0, the boot loaders' way: thread %u's access to %016llx from %016llx "
+                             "was the first translated one outside hypervisor state (cycle %llu; entries held by the cores: %u %u %u)\n",
+                     kernel_seen_thread, static_cast<unsigned long long>(kernel_seen_at), static_cast<unsigned long long>(kernel_seen_pc),
+                     static_cast<unsigned long long>(machine_cycles), cores[0].tlb_vsid0, cores[1].tlb_vsid0, cores[2].tlb_vsid0);
+    }
     if (begins || !precise_tlb_change(c)) {
         ++mapping_changes;
         ++generation_causes[c.kind == PPC::mapping_change::tlb_entry ? generation_cause_now : c.kind];
@@ -294,7 +323,7 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
     }();
     if (c.kind != PPC::mapping_change::tlb_entry) return false;
     generation_cause_now = off || !ram_in_layer || !PPC::host_mmu::active() ? GEN_TLB_NO_LAYER
-                           : !c.vsid && c.vsid0_edge && !kernel_runs.load(std::memory_order_relaxed) ? GEN_TLB_VSID0
+                           : !c.vsid && c.vsid0_edge && (!kernel_runs.load(std::memory_order_relaxed) || real_mode_tlb() == REAL_MODE_TLB_CHECK) ? GEN_TLB_VSID0
                            : c.end > (1ull << 28) || c.begin >= c.end        ? GEN_TLB_PAST_SEGMENT
                                                                               : 0;
     if (generation_cause_now) return false;

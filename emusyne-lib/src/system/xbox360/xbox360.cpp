@@ -2458,7 +2458,8 @@ void core::setup_ci() {
         m.fold_keys = [](void *opaque, const PPC::core &c) {
             const u64 view = (c.shared->hrmor >> 40) & 3;
             const bool in_view = view == 1 || view == 3,
-                       no_vsid0 = c.shared->tlb_vsid0 == 0 || static_cast<core *>(opaque)->kernel_runs.load(std::memory_order_relaxed);
+                       no_vsid0 = c.shared->tlb_vsid0 == 0 ||
+                                  (static_cast<core *>(opaque)->kernel_runs.load(std::memory_order_relaxed) && real_mode_tlb() != REAL_MODE_TLB_CHECK);
             // Counted for chains entered in real mode (the profile's "real mode's chains"); asked at
             // every entry since 2026-12-12 (ppc_ci.cpp engine::run).
             if (~c.regs.msr & (PPC::MSR_IR | PPC::MSR_DR))

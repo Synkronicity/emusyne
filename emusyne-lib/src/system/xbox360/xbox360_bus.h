@@ -1254,13 +1254,23 @@ struct core final : jsm_system {
     // Reports made on every access, said once without the report helper's lookup.
     bool said_real_mode_tlb{};
     // Real mode below 256 MB goes through TLB entries of VSID 0 for the boot loaders, which make them for that (CB and CD),
-    // and not once the kernel runs: the segment at address 0 has VSID 0 too, so any page a title maps there would stand in
-    // the hypervisor's own memory's way. kernel_seen: a translated access outside hypervisor state was made; kernel_runs:
-    // the contexts begun again without them since (mapping_changed). With them held to, a core that had such pages in its
-    // TLB as a title was launched kept them, and ran the hypervisor there an instruction at a time from then on (key
-    // folding's gate): in Red Dead Redemption's town every picture waited ~70 ms for a job of thread 5's.
-    // XBOX360_REAL_MODE_TLB=1: held to always, as before 2026-12-22.
+    // and not once the kernel runs: the segment at address 0 has VSID 0 too, so any page a title maps there would stand for
+    // the hypervisor's own memory at that address. The hypervisor itself names its memory by keyed addresses (its system
+    // call table 0x2_0001_5FD0), which never go through the TLB; but the CI drops the key (folds), and 0x15FD0 is then one
+    // address with the page a title may have there. So while a core held any such entry its keys were not dropped and its
+    // hypervisor code ran an instruction at a time: exact, and slow for as long as the entries stayed (a minute into Red Dead
+    // Redemption's town, every picture waiting ~70 ms for thread 5's hashing). With real mode HRMOR's alone the two are one.
+    // One latch for the machine, set for good until its reset: kernel_seen, by the first translated access with MSR's HV
+    // clear (the thread, address and PC kept for the line said then); kernel_runs, at the next mapping change, which begins
+    // every context again (mapping_changed).
+    // XBOX360_REAL_MODE_TLB=1: held to always, as before 2026-12-22; =check: each real-mode access they would have taken
+    // elsewhere reported, keys kept and pages revoked as by that rule, so that an address is seen as the program made it.
+    enum real_mode_tlb_rule { REAL_MODE_TLB_BOOT, REAL_MODE_TLB_ALWAYS, REAL_MODE_TLB_CHECK };
+    static real_mode_tlb_rule real_mode_tlb();
     std::atomic<bool> kernel_seen{}, kernel_runs{};
+    u32 kernel_seen_thread{};
+    u64 kernel_seen_at{}, kernel_seen_pc{};
+    void check_real_mode(u64 ea, access a, u64 physical);
     std::array<bool, 2> said_view_mode{}; // hashed, encrypted
 
 private:
