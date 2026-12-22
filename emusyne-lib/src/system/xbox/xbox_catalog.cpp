@@ -244,6 +244,10 @@ CT_OPTION_CHOICES(scaling_choices,
 CT_OPTION_CHOICES(rendering_choices,
     CT_CHOICE("fast", "Fast", 0),
     CT_CHOICE("accurate", "Accurate", 1));
+CT_OPTION_CHOICES(tiny_blur_target_choices,
+    CT_CHOICE("detect", "Attempt to detect (testing)", 0),
+    CT_CHOICE("scale_all", "Current rule (scale all)", 1),
+    CT_CHOICE("both", "Draw both (testing)", 2));
 CT_OPTION_CHOICES(ssaa_choices,
     CT_CHOICE("off", "Off", 1),
     CT_CHOICE("2x2", "4x (2x2)", 2),
@@ -411,6 +415,16 @@ CT_OPTIONS(options,
                        "the edges of what a game draws sampled as at 1x, so no line of stray colour "
                        "along them. About 10% more GPU time. Blinx 2 gets the edges under Fast too. "
                        "Applies when Emusyne next starts.")),
+    CT_FRONTEND_OPTION_CHOICE("tiny_blur_targets", "Scaling tiny blur targets", 1, tiny_blur_target_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("The small pictures a game shrinks its scene into for glows, blooms and blurs. Current rule (scale all), "
+                       "the default: every picture is drawn at the render scale, so glows and blurs come out sharper "
+                       "and narrower than on the console. Attempt to detect (testing): "
+                       "above 1x, a small picture the frame before shrank from the scene and drew back over it keeps "
+                       "the Xbox's size, so the glow or blur is as soft and as wide as on the console; anything else "
+                       "is drawn at the render scale. Draw both (testing): above 1x, each small picture is drawn at the render "
+                       "scale and again at the Xbox's size, and a rectangle drawing it back over the scene (and the CPU) "
+                       "takes the Xbox-size one, anything else the full-scale one. Switches live.")),
     CT_FRONTEND_OPTION_CHOICE("surround_51", "5.1 surround sound", 1, surround_51_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("On: the console says Dolby Digital and the game's 5.1 plays: as 5.1 on an output "

@@ -463,16 +463,20 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     if (!lazy_stores) handed.stores = std::make_shared<std::vector<NVxx::stored_target>>();
     const bool full = full_precision && !displaying;
     const u32 sixths = render_sixths.load(std::memory_order_relaxed);
+    const bool tiny_scaled = tiny_targets_scaled.load(std::memory_order_relaxed);
+    const bool tiny_both = tiny_draw_both.load(std::memory_order_relaxed);
     const bool pooled = pool_targets.load(std::memory_order_relaxed);
     const bool timed = time_gpu.load(std::memory_order_relaxed);
     const f32 separation = stereo_separation.load(std::memory_order_relaxed);
     const f32 convergence = stereo_convergence.load(std::memory_order_relaxed);
     batches_waiting.fetch_add(1, std::memory_order_acq_rel);
-    handed.job = worker.run([this, shared, stores = handed.stores ? handed.stores : early, full, sixths, pooled, timed,
-                             separation, convergence](NVxx_renderer &renderer) {
+    handed.job = worker.run([this, shared, stores = handed.stores ? handed.stores : early, full, sixths, tiny_scaled, tiny_both, pooled,
+                             timed, separation, convergence](NVxx_renderer &renderer) {
         batches_waiting.fetch_sub(1, std::memory_order_acq_rel);
         renderer.set_pool_targets(pooled);
         renderer.set_render_scale(sixths);
+        renderer.set_tiny_targets_scaled(tiny_scaled);
+        renderer.set_tiny_draw_both(tiny_both);
         renderer.set_gpu_timing(timed);
         renderer.set_stereo_view(separation, convergence);
         renderer.draw_to_memory(*shared, stores, full);

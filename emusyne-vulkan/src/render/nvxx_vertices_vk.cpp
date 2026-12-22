@@ -21,10 +21,15 @@
 
 NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog, bool back) {
+    vertex_attributes attributes;
+    for (u32 attribute = 0; attribute < 16; ++attribute) attributes[attribute] = draw.attribute(attribute, record);
+    return transform_vertex(draw, attributes, fog, back);
+}
+
+NVxx_renderer::vertex NVxx_renderer::transform_vertex(
+    const NVxx::graphics::draw_capture_t &draw, const vertex_attributes &attributes, f32 fog, bool back) {
     vertex output{};
     if (draw.execution_mode == 0) {
-        std::array<std::array<f32, 4>, 16> attributes{};
-        for (u32 attribute = 0; attribute < 16; ++attribute) attributes[attribute] = draw.attribute(attribute, record);
         const NVxx::fixed_function_vertex fixed =
             NVxx::run_fixed_function(*draw.fixed_function, *draw.constants, attributes, back);
         output.position = fixed.position;
@@ -38,8 +43,7 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     for (u32 i = 0; i < 192; ++i)
         for (u32 component = 0; component < 4; ++component)
             std::memcpy(&vsh.c[i][component], &(*draw.constants)[i * 4 + component], 4);
-    for (u32 attribute = 0; attribute < 16; ++attribute)
-        vsh.v[attribute] = draw.attribute(attribute, record);
+    vsh.v = attributes;
     for (auto &value : vsh.o) value = {0, 0, 0, 1};
     vsh.o[5][0] = fog;
     vsh.run(*draw.program, draw.prog_start);
@@ -50,6 +54,50 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     output.specular = NVxx::specular_register(*draw.fixed_function, output.specular);
     for (u32 stage = 0; stage < 4; ++stage) output.tex[stage] = vsh.o[9 + stage];
     return output;
+}
+
+// A record's attributes in the batch being drawn, once its vertices are prepared. Only a captured frame's draw holds its
+// vertices itself: a live one's are in the batch's inputs, or still its arrays' bytes, for the GPU to decode.
+bool NVxx_renderer::batch_attributes(const NVxx::graphics::draw_capture_t &draw, u32 record, vertex_attributes &attributes) const {
+    const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
+    attributes = draw.constant;
+    if (record >= draw.records) return false;
+    if (inputs.raw_portion != ~0u) {
+        if (inputs.raw.empty()) return false;
+        NVxx::decode_record(inputs, batch.raw, record, attributes);
+        return true;
+    }
+    if (inputs.input_record == ~0u) return false;
+    const size_t first = inputs.input_record + static_cast<size_t>(record) * draw.stride;
+    for (u32 a = 0; a < 16; ++a) {
+        if (draw.slot[a] < 0) continue;
+        const size_t at = first + static_cast<u32>(draw.slot[a]);
+        if (at >= batch.inputs.size()) return false;
+        attributes[a] = batch.inputs[at];
+    }
+    return true;
+}
+
+// Above 1x, a draw in the screen's own pixels: its first, middle and last vertices at a w of 1, or of infinity (an RHW of
+// 0). Games draw their pictures and text so; 3D draws fail at the first vertex.
+// Pictures and text come in small draws, and one program with one set of constants draws alike: a draw of more than 512
+// vertices is not looked at, and each program and constants pair is looked at once a batch (screen_shapes).
+bool NVxx_renderer::screen_shape_draw(const NVxx::graphics::draw_capture_t &draw) {
+    if (!draw.records || draw.records > 512 || !draw.constants || !draw.fixed_function ||
+        (draw.execution_mode != 0 && !draw.program))
+        return false;
+    const screen_shape_key key{draw.execution_mode != 0 ? draw.program.get() : nullptr, draw.fixed_function.get(),
+                               draw.constants.get(), draw.execution_mode != 0 ? draw.prog_start : 0u};
+    if (const auto known = screen_shapes.find(key); known != screen_shapes.end()) return known->second;
+    const auto screen = [&](u32 record) {
+        vertex_attributes attributes;
+        if (!batch_attributes(draw, record, attributes)) return false;
+        const f32 w = transform_vertex(draw, attributes).position[3];
+        return w == 1.f || std::isinf(w);
+    };
+    const bool found = screen(0) && screen(draw.records - 1) && screen((draw.records - 1) / 2);
+    screen_shapes.emplace(key, found);
+    return found;
 }
 
 void NVxx_renderer::vertex_batch::clear() {
@@ -516,16 +564,11 @@ void NVxx_renderer::find_fog_writer() {
     batch.fog_seen = state;
     const auto after = std::ranges::upper_bound(prepared_draws, state - 1, {}, &prepared_draw::vertex_state);
     const NVxx::graphics::draw_capture_t &draw = *std::prev(after)->command;
-    const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
     const u32 record = draw.record(draw.count - 1);
     pending_fog.program = draw.program;
     pending_fog.start = draw.prog_start;
     pending_fog.constants = draw.constants;
-    pending_fog.attributes = draw.constant;
-    if (inputs.raw_portion != ~0u) NVxx::decode_record(inputs, batch.raw, record, pending_fog.attributes);
-    else for (u32 a = 0; a < 16; ++a)
-        if (draw.slot[a] >= 0)
-            pending_fog.attributes[a] = batch.inputs[inputs.input_record + static_cast<size_t>(record) * draw.stride + static_cast<u32>(draw.slot[a])];
+    batch_attributes(draw, record, pending_fog.attributes);
 }
 
 f32 NVxx_renderer::carried_fog() {

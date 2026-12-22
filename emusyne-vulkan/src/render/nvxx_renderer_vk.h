@@ -193,13 +193,44 @@ struct NVxx_renderer {
         std::array<std::array<f32, 4>, 4> tex{};
     };
     // fog: oFog of a program that does not write it.
+    using vertex_attributes = std::array<std::array<f32, 4>, 16>;
     static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f, bool back = false);
+    static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, const vertex_attributes &attributes, f32 fog = 0.f,
+                                   bool back = false);
+    bool batch_attributes(const NVxx::graphics::draw_capture_t &draw, u32 record, vertex_attributes &attributes) const;
+    bool screen_shape_draw(const NVxx::graphics::draw_capture_t &draw);
+    struct screen_shape_key {
+        const void *program{}, *fixed{}, *constants{};
+        u32 start{};
+        bool operator==(const screen_shape_key &) const = default;
+    };
+    struct screen_shape_hash {
+        size_t operator()(const screen_shape_key &k) const {
+            return std::hash<const void *>{}(k.program) ^ std::hash<const void *>{}(k.constants) * 31 ^
+                   std::hash<const void *>{}(k.fixed) * 131 ^ k.start;
+        }
+    };
+    std::unordered_map<screen_shape_key, bool, screen_shape_hash> screen_shapes; // a batch's (draw: cleared each batch)
     void set_fog_carry(f32 fog);
 
     void publish_reports_to(NVxx::report_ring *ring) { reports = ring; }
 
     static constexpr u32 scale_one = scales::one, scale_most = scales::most;
     void set_render_scale(u32 sixths) { requested_sixths = std::clamp<u32>(sixths, scale_one, scale_most); }
+    // Above 1x, every target at the render scale (on), or tiny targets found at the console's size (off, end_usage_frame),
+    // from the next batch.
+    void set_tiny_targets_scaled(bool on) { requested_tiny_scaled = on; }
+    // Above 1x, each small target also drawn at the console's size and read so where it is drawn back (gpu_surface
+    // twin), with every target at the render scale; from the next batch.
+    void set_tiny_draw_both(bool on) { requested_draw_both = on; }
+    // A frame's end: what it did with its targets decides which are tiny in the next (the frontend at each frame it shows,
+    // the inspector after each frame it replays).
+    void end_usage_frame();
+    // The batch about to be drawn: a small target it shrinks from the scene and draws back over it, or uses otherwise,
+    // is settled before any of its draws (look_ahead_tiny), so a chain the frame before never drew is right at once.
+    void look_ahead_tiny(const std::vector<NVxx::graphics::render_command> &commands, const std::vector<u8> &sampled);
+    // A capture or a game ends: the targets' records go with it.
+    void forget_usage() { tiny_verdicts.clear(); }
     void set_pool_targets(bool on);
     static constexpr u32 scaled(u32 samples, u32 sixths) { return scales::scaled(samples, sixths); }
     // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
@@ -260,6 +291,9 @@ private:
     static constexpr u32 stage_eye_layer = 32u;
     // tex_info[2]: the stage picks its texel as the card's nearest filter does, in the shader (nearest_texel).
     static constexpr u32 stage_nearest = 1u << 24;
+    // A stage whose MIN filter reads mipmap levels of a texture that has them (nvxx_stage.glsl: a sprite is read at its
+    // pixel's centre only without them).
+    static constexpr u32 stage_mipmapped = 1u << 20;
     // And the image it reads may have more texels than the console's texture: above 1x, bits 25-31 hold the scale the
     // image was drawn at, in sixths (one for a texture of the console's size). A target drawn at 13/6 is 1387 texels
     // for the console's 640 (whole pixels), but its picture lies at 13/6 of a texel per the console's: read by its
@@ -302,6 +336,7 @@ private:
         u8 scaled_stages{}; // stages whose sampler adds the render scale's LOD bias (add_scale_lod_biases)
         u16 wrap{}; // the cylinder-wrapped coordinates (make_state), 4 bits a stage: s, t, r, q
         u32 back_records{}; // that many after the front ones'
+        bool screen_shape{}; // above 1x, drawn in the screen's own pixels (screen_shape_draw): its own pipelines
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
     void draw(NVxx::render_batch &work, finish_step finish);
@@ -444,6 +479,7 @@ private:
     // A w-buffer's depth from the plane of each triangle's own vertices (nvxx.frag pixel_w), not the
     // interpolated w.
     bool w_plane{};
+    bool range_by_pixel{}; // NVIDIA, Intel: depth outside the range is culled by the shader, never clipped (setup)
     [[nodiscard]] bool plane_depth(const NVxx::graphics::render_state_t &state) const { return w_plane && state.w_buffer; }
     bool stereo{};
     bool flat_2d{true};
@@ -828,6 +864,24 @@ private:
         VkDescriptorPool pixel_pool{};
         depth_target *depth{};
         u64 drawn{};
+        bool tiny{}; // a glow's, a bloom's or a blur's small target (end_usage_frame)
+        // "Scaling tiny blur targets" Draw both: a small target's console-size copy, drawn by each of its draws
+        // after the full-scale one (draw's mirror pass), read where a rectangle draws it back into a larger target
+        // and by the CPU (twin_read); twin_valid while every write since it was made reached both.
+        gpu_surface *twin{};
+        bool twin_valid{}, is_twin{};
+        // What the frame did with it (note_write, note_read), for whether it is tiny in the next (end_usage_frame).
+        struct usage {
+            bool written{}, other_shapes{}, fed{}, read{}, scene_read{}, drawn_back{};
+            u32 reader_offset{}, reader_width{}, reader_height{}; // the small target a rectangle last drew it into
+        } used;
+        // The console-size picture a shrinking read of it takes (wide_view), and the halving steps between.
+        VkImage wide{}, wide_steps{};
+        void *wide_allocation{}, *wide_steps_allocation{};
+        VkImageLayout wide_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u32 wide_step_count{};
+        u64 wide_drawn{};
+        std::array<VkImageView, 5> wide_views{};
         static constexpr u32 every_channel = 0x01010101;
         u32 channels{}; // written, as SET_COLOR_MASK has them, since it last held a zeta buffer's words
         bool over_zeta{}; // a depth_target has its offset and pitch
@@ -924,6 +978,54 @@ private:
                                  size_t through);
     gpu_surface *region_surface(const NVxx::graphics::tex_stage_t &stage, u32 &x, u32 &y);
     bool region_stale(const gpu_surface &surface, u32 x, u32 y, u32 width, u32 height) const;
+    // A glow's, a bloom's or a blur's small target, from what the frame before did with it (end_usage_frame): no zeta
+    // buffer, at most 320x256 pixels, drawn only by shapes of three to six vertices, fed by a shrink (a read of a
+    // target 1.9 times larger across or down, or of a target so fed), read by no scene geometry, and drawn back by a
+    // rectangle into a larger target (itself, or through targets it is drawn into), or the 32x32 or smaller end of a
+    // chain nothing reads (an exposure probe), and the only target or zeta buffer in its memory (shares_memory:
+    // targets that share pixels share them at one scale). A full frame, a shadow map, a picture built from a
+    // same-size one (a normal map from a height map), and a target with no frame before are not.
+    static bool tiny_size(u32 width, u32 height, u32 zeta_offset) {
+        return !zeta_offset && static_cast<u64>(width) * height <= 320u * 256u;
+    }
+    u32 surface_sixths(const gpu_surface &surface) const {
+        return surface.tiny && !tiny_scaled ? scale_one : render_sixths;
+    }
+    bool detecting() const { return !tiny_scaled && render_sixths != scale_one; }
+    static void note_write(gpu_surface &target, const NVxx::graphics::draw_capture_t &draw) {
+        target.used.written = true;
+        if (draw.records < 3 || draw.records > 6 || !draw.parts.empty()) target.used.other_shapes = true;
+    }
+    static void note_read(gpu_surface &source, gpu_surface &target, const NVxx::graphics::draw_capture_t &draw);
+    struct usage_key {
+        u32 offset{}, width{}, height{}, format{};
+        bool operator==(const usage_key &) const = default;
+    };
+    struct usage_key_hash {
+        size_t operator()(const usage_key &key) const {
+            return std::hash<u64>{}((static_cast<u64>(key.offset) << 20) ^ (static_cast<u64>(key.width) << 40) ^
+                                    (static_cast<u64>(key.height) << 8) ^ key.format);
+        }
+    };
+    static usage_key usage_key_of(const gpu_surface &surface) {
+        return {surface.color_offset, surface.width, surface.height, NVxx::target_format(surface.format)};
+    }
+    std::unordered_map<usage_key, bool, usage_key_hash> tiny_verdicts; // each target's, from the last frame that drew it
+    u64 usage_sequence{~0ull};
+    bool shares_memory(const gpu_surface &surface) const;
+    bool remake_surface(gpu_surface &surface, u32 sixths);
+    void untiny_at(u32 offset, const gpu_surface *except = nullptr); // a target or zeta buffer now shares a tiny one's memory
+    // A linear read of a target above 1x into a tiny target at least 1.9 times smaller across or down: the console
+    // weighs whole texels of its own size, so the read takes the target's picture at that size (wide_view).
+    bool reads_wide(const gpu_surface &source, const gpu_surface &target, const NVxx::graphics::tex_stage_t &stage) const {
+        const u32 minify = stage.filter >> 16 & 0x3f;
+        return source.sixths != scale_one && target.sixths == scale_one && target.tiny &&
+               (minify == 2 || minify == 4 || minify == 6) &&
+               (static_cast<u64>(source.width) * 10 >= static_cast<u64>(target.width) * 19 ||
+                static_cast<u64>(source.height) * 10 >= static_cast<u64>(target.height) * 19);
+    }
+    static bool wide_stale(const gpu_surface &surface) { return !surface.wide || surface.wide_drawn != surface.drawn; }
+    VkImageView wide_view(VkCommandBuffer command, gpu_surface &surface, u32 color);
     VkImageView region_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 x, u32 y, u32 width, u32 height,
                                  u32 color);
     void destroy_sample_copy(gpu_surface &surface);
@@ -979,6 +1081,24 @@ private:
     bool fits_device(VkExtent3D extent) const;
     bool make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths);
     u32 render_sixths{scale_one}, requested_sixths{scale_one};
+    bool tiny_scaled{true}, requested_tiny_scaled{true}; // "Scaling tiny blur targets": scale all by default
+    bool draw_both{}, requested_draw_both{};
+    bool mirroring() const { return draw_both && render_sixths != scale_one; }
+    // A target a console-size copy is kept for: tiny_size, and no other target or zeta buffer in its memory.
+    bool twin_candidate(const gpu_surface &surface) const {
+        return tiny_size(surface.width, surface.height, surface.zeta_offset) && !surface.format_alias && !surface.row_inner &&
+               !surface.smaller_alias && !surface.over_zeta && !shares_memory(surface);
+    }
+    bool twin_levels(const NVxx::graphics::tex_stage_t &stage, const gpu_surface &base);
+    u32 mip_chain_key(const NVxx::graphics::tex_stage_t &stage);
+    gpu_surface *ensure_twin(gpu_surface &surface);
+    void resync_twin(VkCommandBuffer command, gpu_surface &surface); // the copy from the full-scale picture, shrunk
+    void drop_twins();
+    // What sampled_surface gives for a target with a current copy: the copy in a mirror pass, and in a draw back
+    // by a rectangle into a larger target that is not itself mirrored (twin_reader_area, its size).
+    enum class twin_read : u8 { none, mirror, composite };
+    twin_read twin_reads{};
+    u64 twin_reader_area{};
     void render_scale_now();
     // maxImageDimension2D: 16384 on Apple's GPUs, 32768 on desktop NVIDIA and AMD ones.
     u32 fit_sixths{scale_most};

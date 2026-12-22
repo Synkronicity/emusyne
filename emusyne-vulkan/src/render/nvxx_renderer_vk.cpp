@@ -53,6 +53,18 @@ const u32 nvxx_plane_wrap_vertex_spv[] = {
 const u32 nvxx_stereo_plane_wrap_vertex_spv[] = {
 #include "nvxx_stereo_plane_wrap.vert.spv.inc"
 };
+const u32 nvxx_cut_vertex_spv[] = {
+#include "nvxx_cut.vert.spv.inc"
+};
+const u32 nvxx_stereo_cut_vertex_spv[] = {
+#include "nvxx_stereo_cut.vert.spv.inc"
+};
+const u32 nvxx_wrap_cut_vertex_spv[] = {
+#include "nvxx_wrap_cut.vert.spv.inc"
+};
+const u32 nvxx_stereo_wrap_cut_vertex_spv[] = {
+#include "nvxx_stereo_wrap_cut.vert.spv.inc"
+};
 const u32 nvxx_fragment_spv[] = {
 #include "nvxx.frag.spv.inc"
 };
@@ -522,6 +534,10 @@ u64 shader_hash() {
     add(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv);
     add(nvxx_plane_wrap_vertex_spv, sizeof nvxx_plane_wrap_vertex_spv);
     add(nvxx_stereo_plane_wrap_vertex_spv, sizeof nvxx_stereo_plane_wrap_vertex_spv);
+    add(nvxx_cut_vertex_spv, sizeof nvxx_cut_vertex_spv);
+    add(nvxx_stereo_cut_vertex_spv, sizeof nvxx_stereo_cut_vertex_spv);
+    add(nvxx_wrap_cut_vertex_spv, sizeof nvxx_wrap_cut_vertex_spv);
+    add(nvxx_stereo_wrap_cut_vertex_spv, sizeof nvxx_stereo_wrap_cut_vertex_spv);
     add(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
     add(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
     add(nvxx_depth_plane_fragment_spv, sizeof nvxx_depth_plane_fragment_spv);
@@ -873,17 +889,34 @@ bool NVxx_renderer::setup(vk_context *context) {
         std::fprintf(stderr, "\nNVxx_renderer: stereo (two eyes a target, multiview%s)",
                      flat_2d ? "" : "; 2D at its own w too");
     }
-    vertex_shader = stereo ? load_draw_shader(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv)
-                           : load_draw_shader(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
+    // NVIDIA's rasteriser goes wrong at times on triangles that reach behind the eye, and is given none (nvxx.vert).
+    bool eye_cut = ctx->clip_distance && ctx->props.vendorID == 0x10de;
+    if (const char *value = test_env("NVXX_EYE_CUT")) eye_cut = ctx->clip_distance && std::atoi(value) != 0;
+    if (eye_cut)
+        vertex_shader = stereo ? load_draw_shader(nvxx_stereo_cut_vertex_spv, sizeof nvxx_stereo_cut_vertex_spv)
+                               : load_draw_shader(nvxx_cut_vertex_spv, sizeof nvxx_cut_vertex_spv);
+    else
+        vertex_shader = stereo ? load_draw_shader(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv)
+                               : load_draw_shader(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
     // AMD's rasterisers interpolate w wrongly across what clipping at the eye's plane leaves of a triangle
     // (Riddick's shadow volumes); NVIDIA's and Apple's draw them right, and pay nothing for the plane.
     w_plane = ctx->fragment_barycentric && ctx->props.vendorID == 0x1002; // AMD
+    // NVIDIA and Intel draw what the rasteriser clips by depth wrongly: triangles on the far plane lose parts (The Cat in
+    // the Hat's clouds), and what is left of a clipped one meets its own depth at EQUAL only here and there (Halo 2's
+    // flashlight). There every draw's depth is culled pixel by pixel, as the card does; Apple's and AMD's clip right, and
+    // culling would cost Apple's up to 8% of a frame (Jade Empire).
+    range_by_pixel = ctx->props.vendorID == 0x10de || ctx->props.vendorID == 0x8086;
+    if (const char *value = test_env("NVXX_RANGE_BY_PIXEL")) range_by_pixel = std::atoi(value) != 0;
     if (const char *value = test_env("NVXX_W_PLANE")) w_plane = ctx->fragment_barycentric && std::atoi(value) != 0;
     if (w_plane)
         plane_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv)
                                      : load_draw_shader(nvxx_plane_vertex_spv, sizeof nvxx_plane_vertex_spv);
-    wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv)
-                                : load_draw_shader(nvxx_wrap_vertex_spv, sizeof nvxx_wrap_vertex_spv);
+    if (eye_cut)
+        wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_wrap_cut_vertex_spv, sizeof nvxx_stereo_wrap_cut_vertex_spv)
+                                    : load_draw_shader(nvxx_wrap_cut_vertex_spv, sizeof nvxx_wrap_cut_vertex_spv);
+    else
+        wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_wrap_vertex_spv, sizeof nvxx_stereo_wrap_vertex_spv)
+                                    : load_draw_shader(nvxx_wrap_vertex_spv, sizeof nvxx_wrap_vertex_spv);
     if (plane_vertex_shader)
         plane_wrap_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_wrap_vertex_spv, sizeof nvxx_stereo_plane_wrap_vertex_spv)
                                           : load_draw_shader(nvxx_plane_wrap_vertex_spv, sizeof nvxx_plane_wrap_vertex_spv);
@@ -1279,7 +1312,7 @@ namespace {
 // texture through the nearest filter (its coordinates snapped to the card's 1/256 texel). And, for the vertex stage
 // alone, whether a triangle draw's texture coordinates wrap around a cylinder (nvxx.vert NVXX_CYLINDER_WRAP).
 constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12,
-              wrap_bit = 1u << 13;
+              wrap_bit = 1u << 13, screen_bit = 1u << 14; // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1310,8 +1343,17 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         for (u32 k = 0; k < 6; ++k) state.shader[8 + stage * 6 + k] = draw.stages[stage].bump[k];
     // Window clipping, the rectangles' inclusive pixel bounds.
     const auto &raster = draw.raster;
-    const u32 across = NVxx::samples_across(draw.surface_state.format) * render_sixths;
-    const u32 down = NVxx::samples_down(draw.surface_state.format) * render_sixths;
+    const u32 width = draw.surface_state.clip_w ? draw.surface_state.clip_x + draw.surface_state.clip_w : 640;
+    const u32 height = draw.surface_state.clip_h ? draw.surface_state.clip_y + draw.surface_state.clip_h : 480;
+    const bool keeps_all = (raster.window_clip_horizontal[0] & 0xfff) == 0 && (raster.window_clip_vertical[0] & 0xfff) == 0 &&
+                           ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
+                           ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
+    state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
+    // In the target's pixels: a tiny one may be at the console's size (surface_sixths).
+    const gpu_surface *clipped = state.window[0] ? get_surface(draw.surface_state) : nullptr;
+    const u32 target_sixths = clipped ? clipped->sixths : render_sixths;
+    const u32 across = NVxx::samples_across(draw.surface_state.format) * target_sixths;
+    const u32 down = NVxx::samples_down(draw.surface_state.format) * target_sixths;
     const auto range = [](u32 bounds, u32 sixths) {
         const u32 low = bounds & 0xfff, high = ((bounds >> 16) & 0xfff) + 1;
         return std::min(scaled(low, sixths), 0xffffu) | std::min(scaled(high, sixths), 0xffffu) << 16;
@@ -1320,12 +1362,6 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         state.window[1 + r * 2] = range(raster.window_clip_horizontal[r], across);
         state.window[2 + r * 2] = range(raster.window_clip_vertical[r], down);
     }
-    const u32 width = draw.surface_state.clip_w ? draw.surface_state.clip_x + draw.surface_state.clip_w : 640;
-    const u32 height = draw.surface_state.clip_h ? draw.surface_state.clip_y + draw.surface_state.clip_h : 480;
-    const bool keeps_all = (raster.window_clip_horizontal[0] & 0xfff) == 0 && (raster.window_clip_vertical[0] & 0xfff) == 0 &&
-                           ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
-                           ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
-    state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
     // Colour keys and alpha kill (TEX_CONTROL0 bits 1:0 and 2) of the enabled stages that read a texture: a
     // program of NONE, PASS_THROUGH, CLIP_PLANE, DOT_ZW or DOT_PRODUCT fetches no texel to test.
     for (u32 stage = 0; stage < 4; ++stage) {
@@ -1341,6 +1377,12 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // interpolation leaves a hair either side of a texel edge the card's 1/256 steps land on, and a host sampler's
         // own tie at an edge, would pick another (issue 22: NVIDIA's text and UI). get_texture marks the stage.
         if (nearest_reads(tex)) state.params[15] |= snap_bit;
+        // Above 1x, a textured draw in the screen's own pixels reads as the card does (nvxx_stage.glsl screen_2d), in
+        // pipelines of its own so no other draw carries the work; only where a stage could use it, a texture without
+        // mipmap reads.
+        if (!prepared.screen_shape && render_sixths != scale_one &&
+            !(((tex.filter >> 16) & 0x3f) >= 3 && ((tex.format >> 16) & 0xf) > 1) && screen_shape_draw(draw))
+            prepared.screen_shape = true;
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
         // CLAMP_TO_BORDER (address mode 4) to BORDER_COLOR (BORDER_SOURCE, format bit 3, set).
@@ -1366,6 +1408,7 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
         }
     }
+    if (prepared.screen_shape) state.params[15] |= screen_bit;
     return state;
 }
 
@@ -1415,7 +1458,7 @@ void NVxx_renderer::add_scale_lod_biases(const NVxx::render_batch &work, std::ve
             state.params[15] |= biased_bit;
         }
         if (!stages) continue;
-        if (ctx->sampler_lod_bias) prepared.scaled_stages = stages;
+        prepared.scaled_stages = stages; // the sampler's bias where it has one, else the state's (Draw both undoes either)
         if (!said) {
             said = true;
             std::fprintf(stderr, "\nNVxx_renderer: above 1x, memory textures drawn into swizzled targets take the console's "
@@ -1447,11 +1490,17 @@ void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_captur
         push.clip_max = std::clamp(high / scale, 0.f, 1.f);
         push.flags = 2;
     } else {
-        push.clip_min = (low - 1.f) / scale;
-        push.clip_max = (high + 1.f) / scale;
+        // Culled a unit past either end, or a part in 2^20 of it, 16 units at the end of 24 bits: the card's own w-buffer
+        // keeps to about that (probe v40), and a host's rounding carries a depth drawn on the last unit a few past it (2002
+        // FIFA World Cup's menus by w, The Cat in the Hat's clouds by z).
+        const auto slack = [](f32 end) { return std::max(1.f, end * 0x1p-20f); };
+        push.clip_min = (low - slack(low)) / scale;
+        push.clip_max = (high + slack(high)) / scale;
         push.flags = state.w_buffer || state.depth_clamp == 2 || low > 0.f || high < scale ? 1u : 0u;
     }
     if (state.w_buffer) push.flags |= 4u;
+    // By the pixel's own z, unless the clip range reaches past the buffer, where depth is kept and clamped.
+    if (range_by_pixel && state.depth_clamp == 2 && !clip_past_buffer(draw)) push.flags |= 0x400000u;
 }
 
 NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_gpu &state) {
@@ -3039,10 +3088,13 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     for (const auto &command : commands)
         if (!std::holds_alternative<NVxx::graphics::report_capture_t>(command))
             get_surface(NVxx::command_surface(command));
+    const bool noting = detecting();
+    if (noting) [[unlikely]] look_ahead_tiny(commands, work.sampled_targets);
 
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;
     draws.clear();
+    screen_shapes.clear();
     states.reserve(commands.size()); draws.reserve(commands.size());
     const auto prepare_all = [&]<bool debug, bool check, bool lod_bias>() {
         for (const auto &command : commands) {
@@ -3073,6 +3125,13 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     }) ? static_cast<i32>(std::lround(256.0 * std::log2(render_sixths / 6.0))) : 0;
     if (scale_bias) add_scale_lod_biases(work, states, draws, scale_bias);
     find_fog_writer();
+    // Draw both: each draw's state again for its mirror pass into a console-size copy, at twin_state_base on.
+    const bool mirror_on = mirroring();
+    const size_t twin_state_base = states.size();
+    if (mirror_on) [[unlikely]] {
+        states.reserve(twin_state_base * 2);
+        for (size_t i = 0; i < twin_state_base; ++i) states.push_back(states[i]);
+    }
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();
     batch_vertex_set = vertex_set;
@@ -3132,6 +3191,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     // On the Metal path every pass loads and stores its whole attachments. A barrier, a texture read
     // from a surface drawn to earlier, cannot sit inside a pass.
     gpu_surface *open_target = nullptr;
+    bool mirror_pass = false; // Draw both: this command again, into its target's console-size copy
     const VkImageLayout drawn_layout = shader_blends() ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
                                                        : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     bool written_since_read = false;
@@ -3203,7 +3263,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
              (changes(command.rs.stencil_op_fail) || changes(command.rs.stencil_op_zfail) ||
               changes(command.rs.stencil_op_zpass))))
             target->depth->written = ++draw_serial;
-        if (composes_display(*target)) display_candidate = target;
+        if (!target->is_twin && composes_display(*target)) display_candidate = target;
     };
     struct {
         const NVxx::graphics::draw_capture_t *command{};
@@ -3248,7 +3308,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             if (next && next_draw < draws.size() && draws[next_draw].command == next &&
                 draws[next_draw].first_index == run.first_index + run.index_count &&
                 !draws[next_draw].alone && !work.sampled_targets.empty() &&
-                !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next)) {
+                !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next) &&
+                !(mirror_on && (run.target->is_twin || run.target->twin))) {
                 run.index_count += draws[next_draw++].index_count;
                 drew(*next, run.target, run.writing);
                 continue;
@@ -3260,9 +3321,37 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     report->serial});
             continue;
         }
+        // Draw both: a clear or draw into a small target is recorded twice, the second time (mirror_pass) into its
+        // console-size copy, which reads the copies of the small targets it samples (twin_reads).
+        gpu_surface *mirror_of = nullptr;
+        const size_t draw_at = next_draw;
+        for (u32 mirror = 0; mirror < 2; ++mirror) {
+        mirror_pass = mirror != 0;
+        twin_reads = twin_read::none;
+        if (mirror_pass) {
+            if (!mirror_of || !mirror_of->twin) break;
+            end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
+            next_draw = draw_at;
+        }
         const auto &surface = NVxx::command_surface(recorded);
-        gpu_surface *target = get_surface(surface);
+        gpu_surface *target = mirror_pass ? mirror_of->twin : get_surface(surface);
         if (!target) continue;
+        if (!mirror_pass && mirror_on) [[unlikely]] {
+            const bool blit = std::holds_alternative<NVxx::graphics::blit_capture_t>(recorded);
+            if (!blit && twin_candidate(*target)) {
+                if (gpu_surface *twin = ensure_twin(*target)) {
+                    twin->depth = target->depth;
+                    twin->pixel_read = target->pixel_read;
+                    if (!target->twin_valid) {
+                        end_pass();
+                        resync_twin(command_buffer, *target);
+                    }
+                    mirror_of = target;
+                }
+            } else if (target->twin) {
+                target->twin_valid = false; // written once only: a blit, or no longer such a target
+            }
+        }
         // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
         // a smaller target's pixels to the larger ones at its address first, which the textures may read (X-Men:
         // The Official Game composites its 256x256 shadow mask right after blurring into its first 128x128 pixels).
@@ -3398,6 +3487,31 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto &command = std::get<NVxx::graphics::draw_capture_t>(recorded);
         if (next_draw >= draws.size() || draws[next_draw].command != &command) continue;
         prepared_draw &draw = draws[next_draw++];
+        struct state_swap {
+            prepared_draw &draw;
+            const decltype(prepared_draw::state_index) own;
+            ~state_swap() { draw.state_index = own; }
+        } state_swap_guard{draw, draw.state_index};
+        if (mirror_pass) [[unlikely]] {
+            draw.state_index = static_cast<decltype(prepared_draw::state_index)>(twin_state_base + state_swap_guard.own);
+            states[draw.state_index] = states[state_swap_guard.own];
+            // The copy is drawn at the console's size: its textures take the game's own LOD bias, not the render
+            // scale's (add_scale_lod_biases).
+            if (draw.scaled_stages && !ctx->sampler_lod_bias)
+                for (u32 stage = 0; stage < 4; ++stage)
+                    if ((draw.scaled_stages >> stage) & 1) {
+                        u32 &word = states[draw.state_index].window[18 + stage / 2];
+                        const u32 shift = stage % 2 * 16;
+                        word = (word & ~(0xffffu << shift)) |
+                               (static_cast<u32>(NVxx::lod_bias_of(command.stages[stage])) & 0xffff) << shift;
+                    }
+        }
+        twin_reads = mirror_pass ? twin_read::mirror
+                     : mirror_on && !mirror_of && command.records >= 3 && command.records <= 6 && command.parts.empty() &&
+                               screen_shape_draw(command) // not a surface in the scene: Yager's sea is one square
+                           ? twin_read::composite
+                           : twin_read::none;
+        twin_reader_area = static_cast<u64>(target->width) * target->height;
 
         for (u32 stage = 0; stage < 4; ++stage) {
             if (!((sampled >> stage) & 1) || !(command.stages[stage].control0 & (1u << 30))) continue;
@@ -3513,9 +3627,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     // first 320x240 pixels of a 512x256 target and blurs the next frame with it at coordinates up to
                     // 320/512; the target's own image, read so, stretched the scene 512/320 times across (issue 84).
                     if (source != target && texture->image == source->color && views[stage] == texture->view &&
-                        !(read.filter >> 28) && !NVxx::linear_format((read.format >> 8) & 0xff)) {
+                        !(read.filter >> 28)) {
                         const NVxx::texture_layout layout = NVxx::layout_of(read);
-                        if (layout.width > source->width || layout.height > source->height) [[unlikely]] {
+                        if (!NVxx::linear_format((read.format >> 8) & 0xff) &&
+                            (layout.width > source->width || layout.height > source->height)) [[unlikely]] {
                             if (region_stale(*source, 0, 0, layout.width, layout.height)) end_pass();
                             if (const VkImageView view = region_copy_view(command_buffer, *source, 0, 0, layout.width,
                                                                           layout.height, layout.color)) {
@@ -3523,6 +3638,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                 states[draw.state_index].tex_info[stage][0] = layout.width;
                                 states[draw.state_index].tex_info[stage][1] = layout.height;
                             }
+                        } else if (reads_wide(*source, *target, read)) {
+                            if (wide_stale(*source)) end_pass();
+                            if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
                         }
                     }
                 } else if ((source = region_surface(read, x, y))) {
@@ -3565,12 +3683,38 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     image_barrier(command_buffer, source->color, VK_IMAGE_ASPECT_COLOR_BIT,
                                   source->color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
+                if (noting) [[unlikely]] {
+                    note_read(*source, *target, command);
+                    // A mipmapped texture's smaller levels are targets of their own (chain_levels): read with it. They
+                    // keep the scale of the level above, never tiny: a texture's levels at two scales pick the wrong
+                    // level (Karaoke Revolution draws its stage screen's mip levels 02F69000 and 02F71000 from 02F49000).
+                    if (NVxx::layout_of(command.stages[stage]).levels > 1) {
+                        std::array<gpu_surface *, 13> levels{};
+                        const u32 count = chain_levels(command.stages[stage], (command.stages[stage].format >> 8) & 0xff, levels);
+                        for (u32 level = 1; level < count; ++level)
+                            if (levels[level]) {
+                                note_read(*levels[level], *target, command);
+                                levels[level]->used.scene_read = true;
+                            }
+                    }
+                }
+                // A mipmapped read of a target at another scale than the draw's: its texels a pixel are the console's
+                // times the scales' ratio, so its level of detail is offset by the ratio's log2 to take the console's
+                // level (Yager's normal map, drawn at the console's size from its height map at the render scale).
+                if (source->sixths != target->sixths && ctx->sampler_lod_bias) [[unlikely]] {
+                    const auto &read = command.stages[stage];
+                    const u32 minify = read.filter >> 16 & 0x3f;
+                    if (minify >= 3 && minify <= 6 && NVxx::layout_of(read).levels > 1)
+                        samplers[stage] = get_sampler(read, static_cast<i32>(std::lround(
+                            256.0 * std::log2(static_cast<f64>(target->sixths) / static_cast<f64>(source->sixths)))));
+                }
             }
         }
         // Above 1x, FILTER's LOD bias with the render scale's (add_scale_lod_biases).
-        if (draw.scaled_stages) [[unlikely]]
+        if (draw.scaled_stages && ctx->sampler_lod_bias && !mirror_pass) [[unlikely]]
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
+        if (noting) [[unlikely]] note_write(*target, command);
         std::memcpy(static_cast<u8 *>(state_map) + draw.state_index * state_stride,
                     &states[draw.state_index], sizeof(draw_state_gpu));
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
@@ -3583,7 +3727,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
-            if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].rs.depth_clamp = 2;
+            if (!command.rs.depth_clamp && ((range_by_pixel && draw.assembly != topology::line_quads) || clip_past_buffer(command)))
+                passes[0].rs.depth_clamp = 2;
             u32 pass_count = 1;
             const bool two_sided = odd && draw.back_records;
             // Kelvin rasterises each face in its own polygon mode, and with two-sided colours in its own, and a
@@ -3634,7 +3779,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     while (alike && part + 1 < parts && command.parts[part + 1].cull_face == passes[0].rs.cull_face)
                         index_count += batch.parts[draw.first_part + ++part];
                 }
-                const bool counts = command.count_zpass && next_query + eye_layers() <= occlusion_capacity;
+                const bool counts = command.count_zpass && !mirror_pass && next_query + eye_layers() <= occlusion_capacity;
                 bool counting = false;
                 for (u32 pass = 0; pass < pass_count; ++pass) {
                     bool reads = false;
@@ -3687,6 +3832,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                     if (target->sixths != scale_one) {
                         push.flags |= 32u;
+                        // nvxx.vert: an untextured fill's edges on pixel centres cover those pixels whole.
+                        bool textured = false;
+                        for (u32 stage = 0; stage < 4; ++stage) textured = textured || (command.stages[stage].control0 & (1u << 30)) != 0;
                         // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
                         if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
                             command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
@@ -3699,6 +3847,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
                                 }
                         }
+                        // Not a picture drawn from another: pass_coordinates places those (Silent Hill 2's pause, a scene's copy).
+                        if ((push.flags & 0x1c0000u) == 0u && (!textured || draw.screen_shape)) push.flags |= 0x200000u;
                         // From the clip itself, not the scissor rounded to whole pixels at 5/3.
                         const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
                         const bool clipped = clip.clip_w && clip.clip_h;
@@ -3785,7 +3935,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // Back faces' vertices, a signed blend or pulled elements: the rest are recorded with none of them in mind.
         if (draw.alone | (fragment.words[41] & signed_bit)) record_draw.template operator()<true>();
         else record_draw.template operator()<false>();
+        }
     }
+    mirror_pass = false;
+    twin_reads = twin_read::none;
     end_run();
     end_pass();
     batch_vertex_set = VK_NULL_HANDLE;

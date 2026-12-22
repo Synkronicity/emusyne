@@ -28,6 +28,9 @@ layout(location=7) noperspective out float v_q;
 layout(location=8) flat out vec4 v_diffuse_flat;
 layout(location=9) flat out vec4 v_specular_flat;
 layout(location=10) noperspective out float v_line;
+#ifdef NVXX_EYE_CUT
+out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[1]; };
+#endif
 // How far a scaled target's corner on the first pixel's centre was moved to the edge (below), for the fragment
 // stage's check of a draw that reads the pixel it draws.
 layout(location=12) noperspective out vec2 v_snap;
@@ -213,9 +216,15 @@ void main() {
     } else if ((pc.flags & 32u) != 0u) {
         const vec2 before = xy;
         xy = mix(xy, vec2(0.0), equal(xy, vec2(0.5)));
+        // So does any edge of a fill drawn in the screen's own pixels (w of 1, or an RHW of 0), untextured or found so
+        // (screen_shape_draw): on a pixel centre (k + 0.5) at the card's size it covers that pixel whole, a top or left
+        // edge, or leaves it, a bottom or right one; finer pixels split it, and the fill pulled half a pixel away from a
+        // neighbour whose edge lies between pixels. Grabbed by the Ghoulies' prompt panels are a fill with a one-pixel
+        // line along the top and bottom (a dark row opened under the top line above 1x); Alter Echo's dialog box,
+        // pieces at 163.5 and 164 side by side. A textured one's coordinates move back in nvxx_stage.glsl.
+        if ((pc.flags & 0x200000u) != 0u && (p.w == 1.0 || isinf(p.w))) xy = mix(xy, xy - 0.5, equal(fract(xy), vec2(0.5)));
         v_snap = xy - before;
     }
-    if (!widened) v_line = 0.0;
     vec2 ndc = vec2(2.0 * xy.x / pc.surface_size.x - 1.0,
                     2.0 * xy.y / pc.surface_size.y - 1.0);
     // The rasteriser clips what lies in front of z = 0 or beyond the depth buffer's range, or, with
@@ -264,6 +273,16 @@ void main() {
         }
     }
     gl_Position = vec4(ndc, z, 1.0) * side;
+#ifdef NVXX_EYE_CUT
+    // Every triangle cut a little before the eye's plane, NVIDIA's own clip there being wrong at times: Mercenaries' sky,
+    // whose triangles reach from before the eye to behind it, filled half the menu with white, or a wedge along two of
+    // the screen's 64-pixel columns, by what the GPU had drawn before. What lies past the cut would be a thousand
+    // screens away.
+    gl_ClipDistance[0] = gl_Position.w - 1.0 / 1024.0;
+#endif
+    // Where the rasteriser's clip by depth is off (range_by_pixel), the z the fragment stage culls by: gl_FragCoord.z may
+    // come clamped to the buffer.
+    if (!widened) v_line = (pc.flags & 0x400000u) != 0u ? z : 0.0;
 #ifdef NVXX_STEREO
     if (gl_ViewIndex == 1 && pc.eye_shift != 0.0)
         gl_Position.x += side * pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) / w;

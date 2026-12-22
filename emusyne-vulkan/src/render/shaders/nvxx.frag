@@ -27,9 +27,8 @@ float v_w;
 layout(location=8) flat in vec4 v_diffuse_flat;
 layout(location=9) flat in vec4 v_specular_flat;
 layout(location=10) noperspective in float v_line;
-#if defined(NVXX_TARGET_BLEND)||defined(NVXX_READS_TARGET)
-layout(location=12) noperspective in vec2 v_snap; // nvxx.vert: a corner moved to a scaled target's edge
-#endif
+// nvxx.vert: a corner moved to a scaled target's edge, or a screen shape's edge off a pixel centre (nvxx_stage.glsl).
+layout(location=12) noperspective in vec2 v_snap;
 #ifdef NVXX_W_PLANE
 // Each of the primitive's vertices' place on the screen (NDC) times w, and w, as the vertex stage made them.
 layout(location=11) pervertexEXT in vec3 v_plane[3];
@@ -65,6 +64,8 @@ uvec4 tex_info(uint s){return state_words[16u+s];}
 // MoltenVK's MSL passes a built-in a helper reads as a mutable argument, which its constant view
 // index cannot bind to in a pipeline without multiview.
 int view_index;
+// The pixel is culled, by its depth, the window clip or a clip plane: discarded once every texture is read (main).
+bool culled;
 float eye_layer(uint s){return (tex_info(s).z&32u)!=0u?float(view_index):0.0;}
 #if defined(NVXX_TARGET_BLEND)||defined(NVXX_READS_TARGET)
 layout(std430,set=0,binding=13) buffer FarReads { uint far_reads[]; };
@@ -141,6 +142,8 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 #define biased() ((SPEC_ALPHA_TEST&0x200u)!=0u)
 #define signed_blend() ((SPEC_ALPHA_TEST&0x400u)!=0u)
 #define color_space_convert() ((SPEC_ALPHA_TEST&0x800u)!=0u)
+// Above 1x, a textured draw in the screen's own pixels (screen_shape_draw), in pipelines of its own: nvxx_stage.glsl.
+#define screen_2d() ((SPEC_ALPHA_TEST&0x4000u)!=0u)
 // A stage read through the nearest filter (tex_info bit 24; snapped() says the draw has one): the card picks the texel
 // whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
 // grid lands on, and host samplers break a tie at an edge their own ways (NVIDIA's unlike the card's), so the texel is
@@ -521,11 +524,29 @@ void main(){
                                        :gl_FragCoord.z;
     depth+=pc.depth_factor*max(abs(dFdx(depth)),abs(dFdy(depth)));
     if((pc.flags&2u)!=0u)depth=clamp(depth,pc.clip_min,pc.clip_max);
-    gl_FragDepth=depth;
+    // Never past the buffer's end: a w-buffer's w rounds a step past it (2002 FIFA World Cup's menus, at the last unit),
+    // and AMD compares such a depth as it is, not clamped, so it fails LEQUAL against a cleared buffer.
+    gl_FragDepth=min(depth,1.0);
 #else
     float depth=gl_FragCoord.z;
 #endif
-    if((pc.flags&1u)!=0u&&(depth<pc.clip_min||depth>pc.clip_max))discard;
+    // Culled only once the textures are read: a pixel beside a triangle's edge takes its level of detail from
+    // neighbours outside the triangle, whose depth can be anything (Intel's), and one culled before its texture
+    // coordinates are used leaves the pixel a level at random (Tomb Raider: Legend's and Kung Fu Chaos's edges).
+    // Where the rasteriser clips nothing by depth (range_by_pixel), the pixel's own z, v_line, for a gl_FragCoord.z that
+    // may come clamped; a w-buffer's draws, whose range is of w, stay between the near and far planes by it too, as
+    // the rasteriser's clip kept them (Brothers in Arms: Earned in Blood, a wall between the eye and the near plane).
+    const bool by_pixel=(pc.flags&0x400000u)!=0u;
+#ifdef NVXX_WRITES_DEPTH
+    if(by_pixel&&(pc.flags&4u)!=0u){
+        const float unit=1.0/pc.depth_scale;
+        culled=depth<pc.clip_min||depth>pc.clip_max||v_line<-unit||v_line>1.0+max(unit,9.5367431640625e-7);
+    }else
+#endif
+    {
+        const float ranged=by_pixel?v_line:depth;
+        culled=(pc.flags&1u)!=0u&&(ranged<pc.clip_min||ranged>pc.clip_max);
+    }
     // Window clipping (SET_WINDOW_CLIP_*): the pixel must lie in one of the eight rectangles (mode
     // 1) or in none of them (2).
     FRAG_CONST uint window=window_mode();
@@ -535,7 +556,7 @@ void main(){
             uint h=sw(112u+(1u+r*2u)),v=sw(112u+(2u+r*2u));
             if(at.x>=(h&0xffffu)&&at.x<(h>>16)&&at.y>=(v&0xffffu)&&at.y<(v>>16)){inside=true;break;}
         }
-        if(inside==(window==2u))discard;
+        culled=culled||inside==(window==2u);
     }
     t=vec4[4](vec4(0),vec4(0),vec4(0),vec4(0));
     dots=float[4](0.0,0.0,0.0,0.0);
@@ -544,6 +565,7 @@ void main(){
 #else
     texture_stage(0u);texture_stage(1u);texture_stage(2u);texture_stage(3u);
 #endif
+    if(culled)discard;
 #ifdef NVXX_WRITES_DEPTH
     // DOT_ZW (mode 10, after a DOT_PRODUCT stage) replaces the depth: the stage before's dot product
     // over this one's, z/w, 1 where w is 0, clamped into the buffer's range (Direct3D's texm3x2depth,

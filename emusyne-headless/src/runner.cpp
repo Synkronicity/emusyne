@@ -715,7 +715,9 @@ i32 run_game(const run_config &input_config)
         fprintf(stderr, "[el1] dynamic timing is unavailable here; the Xbox keeps the fixed clock\n");
     }
 #endif
+#if defined(__APPLE__) // the vCPU sampler is the macOS host's
     if (cfg.el1) g_vcpu_sampling = &el1::vcpu_sampling;
+#endif
     if (cfg.el1 && !el1::set_host_service(el1::host_service::shot_png,
                                           {nullptr, sizeof(shot_png_request), &serve_shot_png}))
         fprintf(stderr, "[el1] could not install the shot service\n");
@@ -745,6 +747,9 @@ i32 run_game(const run_config &input_config)
         g_gf3_live.precise_math = run_option_value(cfg, "rendering", 0) != 0; // Accurate
         g_gf3_live.exact_edges = g_gf3_live.precise_math || XBOX::quirks_of(xbox.disc_title).exact_edges;
         g_gf3_live.gpu_vertex_copies = run_option_value(cfg, "gpu_vertex_copies", 0) != 0;
+        const int tiny = run_option_value(cfg, "tiny_blur_targets", 1);
+        g_gf3_live.tiny_targets_scaled.store(tiny != 0, std::memory_order_relaxed);
+        g_gf3_live.tiny_draw_both.store(tiny == 2, std::memory_order_relaxed);
         // The game's shader pack folder, which the GUI keeps under its settings folder.
         if (const char *pack = test_env("NVXX_SHADER_PACK"); pack && *pack) xbox.gpu.host.shader_pack_folder = pack;
         g_gf3_live.attach(xbox.gpu, !cfg.el1 ? nullptr : +[](void *request) {
