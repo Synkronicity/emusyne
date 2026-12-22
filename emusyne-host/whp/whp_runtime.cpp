@@ -12,6 +12,7 @@
 #include "whp_profile_stack.h"
 #include "helpers/console_diagnostics.h"
 #include "helpers/test_env.h"
+#include "helpers/wall_stamp.h"
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -94,8 +95,9 @@ struct runtime {
     std::array<host_service_handler, 32> services{};
     uint64_t entries{}, faults{}, services_called{}, mappings{}, fills{}, fill_bytes{};
     // Calls by service id (the report's).
-    std::array<std::atomic<uint64_t>, 64> calls_by_service{};
-    std::atomic<uint64_t> remote_invalidations{};
+    std::array<std::atomic<uint64_t>, 64> calls_by_service{}, ticks_by_service{};
+    std::array<std::atomic<uint64_t>, 16> service_ticks{}, service_calls{}; // by VP
+    std::atomic<uint64_t> remote_invalidations{}, remote_invalidations_alone{}; // alone: no other VP awake to stop
     uint64_t service_flushes{};
 } state;
 
@@ -118,6 +120,9 @@ struct vp_slot {
     // A flush its own host side asked for (its guard armed from there); one put off to its next interrupt (stopped at
     // a hlt, sti's shadow not to be broken).
     std::atomic<bool> flush_requested{}, flush_on_wake{};
+    // Asleep at a hlt: it runs nothing, so another VP's edit of the tables neither stops nor waits for it; it looks at the
+    // tables' generation as it wakes (wake_translations), before anything else.
+    std::atomic<bool> sleeps_at_hlt{};
     // Where its host side is (a source line; a stall's diagnosis).
     std::atomic<uint32_t> host_at{};
     std::atomic<uint64_t> deadline{};
@@ -550,15 +555,19 @@ void calibrate_counter_in_vm() {
 // until it enters again with the tables' generation, which reloads its CR3. A cancel stops it whatever it runs (a
 // handler with interrupts off included); asked again until it is seen, in case one came before its run began.
 namespace {
+// Whether a VP may still use a translation older than the tables' `generation`: it runs, awake, and has not flushed since.
+bool holds_older(unsigned vp, uint64_t generation) {
+    const vp_slot &s = vp_slots[vp];
+    return s.running.load(std::memory_order_seq_cst) && s.seen_generation.load(std::memory_order_seq_cst) < generation &&
+           !s.sleeps_at_hlt.load(std::memory_order_seq_cst);
+}
 int host_remote_invalidate(void *opaque) {
     const uint64_t generation = *static_cast<const uint64_t *>(opaque);
     const unsigned self = tl_vp;
     for (unsigned round = 0;; ++round) {
         bool waiting = false;
         for (unsigned v = 0; v < max_vps; ++v) {
-            if (v == self || !vp_slots[v].running.load(std::memory_order_seq_cst) ||
-                vp_slots[v].seen_generation.load(std::memory_order_seq_cst) >= generation)
-                continue;
+            if (v == self || !holds_older(v, generation)) continue;
             waiting = true;
             if (round % 64 == 0) WHvCancelRunVirtualProcessor(state.partition, v, 0);
         }
@@ -585,6 +594,12 @@ void remote_invalidate(uint64_t generation) {
     // Only this VP (or none) running: nothing else holds a translation.
     const unsigned running = vps_running.load(std::memory_order_seq_cst);
     if (!running || (running == 1 && tl_vp != ~0u && vp_slots[tl_vp].running.load(std::memory_order_relaxed))) return;
+    unsigned awake = 0;
+    for (unsigned v = 0; v < max_vps; ++v) awake += v != tl_vp && holds_older(v, generation);
+    if (!awake) {
+        ++state.remote_invalidations_alone;
+        return;
+    }
     if (resident()) run_on_host(&host_remote_invalidate, &generation);
     else host_remote_invalidate(&generation);
 }
@@ -914,12 +929,34 @@ void apic_configure() {
     my_apic().configured = true;
 }
 
-// A flush put off at a hlt (the run loop's): the first thing an interrupt does.
+inline void flush_this_tlb() {
+    uint64_t root;
+    asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
+}
+// Around a hlt, interrupts off: from the first to the second this VP uses no translation another VP's edit may change
+// (its stacks and the runtime's own data keep theirs). The mark and the generation are read and written in opposite orders
+// here and by the editor (remote_invalidate), so one of the two sees the other's.
+inline void sleep_translations() {
+    // WHP_STOP_SLEEPERS=1 (a test switch): an edit stops the sleeping VPs too, as before 2026-12-22.
+    static const bool stopped = test_env("WHP_STOP_SLEEPERS") != nullptr;
+    if (tl_vp != ~0u && !stopped) vp_slots[tl_vp].sleeps_at_hlt.store(true, std::memory_order_seq_cst);
+}
+inline void wake_translations() {
+    if (tl_vp == ~0u) return;
+    vp_slot &s = vp_slots[tl_vp];
+    if (!s.sleeps_at_hlt.load(std::memory_order_relaxed)) return;
+    s.sleeps_at_hlt.store(false, std::memory_order_seq_cst);
+    const uint64_t generation = state.tables.generation();
+    if (generation == s.seen_generation.load(std::memory_order_relaxed)) return;
+    flush_this_tlb();
+    tl_seen_generation = generation;
+    s.seen_generation.store(generation, std::memory_order_seq_cst);
+}
+
+// What an interrupt does first: the translations of a VP it wakes, and a flush put off at a hlt (the run loop's).
 inline void flush_if_put_off() {
-    if (tl_vp != ~0u && vp_slots[tl_vp].flush_on_wake.exchange(false, std::memory_order_acq_rel)) {
-        uint64_t root;
-        asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
-    }
+    wake_translations();
+    if (tl_vp != ~0u && vp_slots[tl_vp].flush_on_wake.exchange(false, std::memory_order_acq_rel)) flush_this_tlb();
 }
 
 bool resident_timer_interrupt(fault_context &context) {
@@ -1076,7 +1113,9 @@ void resident_wait_until(uint64_t counter) {
         if (__rdtsc() >= counter) break;
         if (my_apic().wanted != counter || !my_apic().armed) resident_schedule_service_timer(counter);
         ++apic.stats.halts;
+        sleep_translations();
         asm volatile("sti; hlt" ::: "memory");
+        wake_translations();
     }
     asm volatile("sti" ::: "memory");
 }
@@ -1089,7 +1128,9 @@ void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
     if (!*woken && __rdtsc() < counter) {
         if (my_apic().wanted != counter || !my_apic().armed) resident_schedule_service_timer(counter);
         ++apic.stats.halts;
+        sleep_translations();
         asm volatile("sti; hlt" ::: "memory");
+        wake_translations();
     }
     asm volatile("sti" ::: "memory");
 }
@@ -1115,8 +1156,10 @@ void resident_idle_until_woken() {
     a.halted.store(true, std::memory_order_seq_cst);
     if (!a.woken.load(std::memory_order_seq_cst)) {
         ++apic.stats.halts;
+        sleep_translations();
         asm volatile("sti; hlt" ::: "memory"); // STI's shadow: a pending interrupt is taken at the HLT
         asm volatile("cli" ::: "memory");
+        wake_translations();
     }
     a.halted.store(false, std::memory_order_relaxed);
     asm volatile("sti" ::: "memory");
@@ -1168,14 +1211,18 @@ bool resident_nap(uint64_t ticks) {
     const uint64_t prior = my_apic().armed, prior_wanted = my_apic().wanted, until = __rdtsc() + ticks;
     if (prior && prior <= until) {
         ++apic.stats.naps;
+        sleep_translations();
         asm volatile("sti; hlt" ::: "memory"); // STI's shadow: a pending interrupt is taken at the HLT
+        wake_translations();
         return true;
     }
     program_service_timer(until);
     my_apic().nap_until = until;
     ++apic.stats.naps;
+    sleep_translations();
     asm volatile("sti; hlt" ::: "memory");
     asm volatile("cli" ::: "memory");
+    wake_translations();
     const bool napping = my_apic().nap_until == until;
     my_apic().nap_until = 0;
     // What was wanted before, wanted again (an arm still pending for the nap fires early and arms for it).
@@ -1756,6 +1803,25 @@ bool bind_this_thread(bool prepared) {
             for (;;) {
                 Sleep(period);
                 if (!state.partition) return;
+                // Each 100 ms what every VP did, since the start: its time running, the hypervisor's part, nested page faults, host services.
+                static ULONGLONG counted = 0;
+                if (const ULONGLONG tick = GetTickCount64(); tick - counted >= 100) {
+                    counted = tick;
+                    char stamp[16];
+                    wall_stamp(stamp);
+                    for (unsigned v = 0; v < 9; ++v) {
+                        WHV_PROCESSOR_RUNTIME_COUNTERS r{};
+                        WHV_PROCESSOR_ACTIVITY_COUNTERS a{};
+                        if (FAILED(WHvGetVirtualProcessorCounters(state.partition, v, WHvProcessorCounterSetRuntime, &r, sizeof r, nullptr)) ||
+                            FAILED(WHvGetVirtualProcessorCounters(state.partition, v, WHvProcessorCounterSetIntercepts, &a, sizeof a, nullptr))) continue;
+                        std::fprintf(stderr, "[whp] %s counters VP %u run %llu hv %llu npf %llu %llu io %llu %llu msr %llu %llu hlt %llu %llu svc %llu %llu\n", stamp, v,
+                                     r.TotalRuntime100ns / 10, r.HypervisorRuntime100ns / 10, a.NestedPageFaultIntercepts.Count, a.NestedPageFaultIntercepts.Time100ns / 10,
+                                     a.IoInstructions.Count, a.IoInstructions.Time100ns / 10, a.MsrAccesses.Count, a.MsrAccesses.Time100ns / 10,
+                                     a.HaltInstructions.Count, a.HaltInstructions.Time100ns / 10,
+                                     static_cast<unsigned long long>(state.service_calls[v].load()),
+                                     static_cast<unsigned long long>(1000000.0 * static_cast<double>(state.service_ticks[v].load()) / static_cast<double>(dynamic.hz ? dynamic.hz : 1)));
+                    }
+                }
                 std::fprintf(stderr, "[whp] VPs:");
                 for (unsigned v = 0; v < 9; ++v)
                     std::fprintf(stderr, " %u:%s%s%s%s@%u", v, vp_slots[v].running.load() ? "run" : "out",
@@ -1790,8 +1856,10 @@ bool bind_this_thread(bool prepared) {
                         std::fprintf(stderr, "[whp]   VP %u in service %llu (word %llx)\n", v,
                                      static_cast<unsigned long long>(vp_slots[v].in_service.load() - 1),
                                      static_cast<unsigned long long>(vp_slots[v].service_word.load()));
+                // WHP_SNAPSHOT_VPS=mask: those VPs alone (a stop costs the rest of the machine time too).
+                static const unsigned wanted = test_env("WHP_SNAPSHOT_VPS") ? static_cast<unsigned>(std::strtoul(test_env("WHP_SNAPSHOT_VPS"), nullptr, 0)) : ~0u;
                 for (unsigned v = 0; v < max_vps; ++v)
-                    if (vp_slots[v].running.load()) {
+                    if ((wanted >> v & 1) && vp_slots[v].running.load()) {
                         vp_slots[v].snapshot_pending.store(true);
                         WHvCancelRunVirtualProcessor(state.partition, v, 0);
                     }
@@ -2477,8 +2545,11 @@ int enter(int (*fn)(void *), void *arg) {
         vps_running.fetch_add(1, std::memory_order_seq_cst);
         // Another VP, or the host, changed a present entry since this VP last ran: its TLB flushed (a CR3 write).
         // Marked running first: an edit after this look sees it running and waits for the next (remote_invalidate).
+        // One asleep at its hlt looks at the generation itself as it wakes (wake_translations).
         const uint64_t generation = state.tables.generation();
-        if (generation != tl_seen_generation || vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) {
+        if (vp_slots[vp].sleeps_at_hlt.load(std::memory_order_acquire)) {
+            if (vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) vp_slots[vp].flush_on_wake.store(true, std::memory_order_release);
+        } else if (generation != tl_seen_generation || vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) {
             // Through the flush stub, inside: the VP's RIP pushed on its stack (its own memory, mapped).
             WHV_REGISTER_NAME names[]{WHvX64RegisterRip, WHvX64RegisterRsp};
             WHV_REGISTER_VALUE values[2]{};
@@ -2513,12 +2584,15 @@ int enter(int (*fn)(void *), void *arg) {
                                             WHvX64RegisterRdx, WHvX64RegisterCr2, WHvX64RegisterRflags};
             WHV_REGISTER_VALUE v[7]{};
             if (SUCCEEDED(WHvGetVirtualProcessorRegisters(state.partition, vp, names, 7, v))) {
-                std::fprintf(stderr, "[whp] snapshot VP %u rip %llx rsp %llx rax %llx rcx %llx rdx %llx cr2 %llx fl %llx;", vp,
+                char stamp[16];
+                wall_stamp(stamp);
+                std::fprintf(stderr, "[whp] %s snapshot VP %u rip %llx rsp %llx rax %llx rcx %llx rdx %llx cr2 %llx fl %llx;", stamp, vp,
                              (unsigned long long)v[0].Reg64, (unsigned long long)v[1].Reg64, (unsigned long long)v[2].Reg64,
                              (unsigned long long)v[3].Reg64, (unsigned long long)v[4].Reg64, (unsigned long long)v[5].Reg64,
                              (unsigned long long)v[6].Reg64);
-                if (find_span(v[1].Reg64, 64))
-                    for (unsigned n = 0; n < 8; ++n)
+                const unsigned words = find_span(v[1].Reg64, 320) ? 40 : find_span(v[1].Reg64, 64) ? 8 : 0;
+                if (words)
+                    for (unsigned n = 0; n < words; ++n)
                         std::fprintf(stderr, " %llx", (unsigned long long)reinterpret_cast<const uint64_t *>(v[1].Reg64)[n]);
                 std::fputc('\n', stderr);
             }
@@ -2610,7 +2684,12 @@ int enter(int (*fn)(void *), void *arg) {
             if (!service.invoke || !s || !s->writable) return -1;
             vp_slots[vp].service_word.store(*reinterpret_cast<const uint64_t *>(request), std::memory_order_relaxed);
             vp_slots[vp].in_service.store(id + 1, std::memory_order_relaxed);
+            const uint64_t invoked = __rdtsc();
             const int result = service.invoke(service.opaque, reinterpret_cast<void *>(request));
+            const uint64_t spent = __rdtsc() - invoked;
+            if (id < state.ticks_by_service.size()) state.ticks_by_service[id].fetch_add(spent, std::memory_order_relaxed);
+            state.service_ticks[vp].fetch_add(spent, std::memory_order_relaxed);
+            state.service_calls[vp].fetch_add(1, std::memory_order_relaxed);
             vp_slots[vp].in_service.store(0, std::memory_order_relaxed);
             state.services_called++;
             if (id < state.calls_by_service.size()) state.calls_by_service[id].fetch_add(1, std::memory_order_relaxed);
@@ -2847,11 +2926,14 @@ bool shutdown() {
                      (unsigned long long)apic.stats.kicks_joined);
         std::fprintf(stderr, "[whp] host services by id:");
         for (size_t i = 0; i != state.calls_by_service.size(); ++i)
-            if (const uint64_t n = state.calls_by_service[i].load()) std::fprintf(stderr, " %zu:%llu", i, (unsigned long long)n);
+            if (const uint64_t n = state.calls_by_service[i].load())
+                std::fprintf(stderr, " %zu:%llu (%.0f ms)", i, (unsigned long long)n,
+                             1e3 * static_cast<double>(state.ticks_by_service[i].load()) / static_cast<double>(dynamic.hz ? dynamic.hz : 1));
         std::fprintf(stderr, "\n");
-        std::fprintf(stderr, "[whp] host-service-tlb-flushes=%llu fills=%llu fill-bytes=%llu remote-invalidations=%llu\n",
+        std::fprintf(stderr, "[whp] host-service-tlb-flushes=%llu fills=%llu fill-bytes=%llu remote-invalidations=%llu (and %llu with no other VP awake)\n",
             (unsigned long long)state.service_flushes, (unsigned long long)state.fills,
-            (unsigned long long)state.fill_bytes, (unsigned long long)state.remote_invalidations.load());
+            (unsigned long long)state.fill_bytes, (unsigned long long)state.remote_invalidations.load(),
+            (unsigned long long)state.remote_invalidations_alone.load());
         std::fprintf(stderr, "[whp] large-leaf-installs=%llu large-leaf-splits=%llu\n",
             (unsigned long long)state.tables.large_leaf_installs(), (unsigned long long)state.tables.large_leaf_splits());
         for (size_t i = 0, n = lazy_count.load(std::memory_order_acquire); i != n; ++i) {
