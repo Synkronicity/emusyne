@@ -22059,7 +22059,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     if (!android_headset()) SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
     // A UI test script's window does not take the focus from what the user is doing, nor show over it: it
-    // is drawn without being shown.
+    // is drawn without being shown. EMUSYNE_UI_SHOWN=1 shows it (still without the focus), for a run that times the
+    // display: Windows paces a hidden window's presents by nothing on screen (about 35 a second at 60 Hz).
     const char *ui_script_path = test_env("EMUSYNE_UI_SCRIPT");
     const bool scripted = ui_script_path && *ui_script_path;
     if (scripted) {
@@ -22073,7 +22074,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     set_window_icon(window);
 #endif
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-    if (!scripted) SDL_ShowWindow(window);
+    const char *shown = test_env("EMUSYNE_UI_SHOWN");
+    if (!scripted || (shown && *shown == '1')) SDL_ShowWindow(window);
 
     static vk_context vk;
     vk.preferred_device = app.settings.get_setting_string("gpu_device", "");
