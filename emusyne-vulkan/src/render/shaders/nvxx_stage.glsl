@@ -137,6 +137,14 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         screen_gx=dFdx(uv)*(2.0*pc.edge_half);screen_gy=dFdy(uv)*(2.0*pc.edge_half);
         uv+=screen_gx*v_snap.x+screen_gy*v_snap.y;
     }
+    // The coordinate moved from here into the pixels of an upright rectangle the card reads, their centers: a finer pixel
+    // past the outermost of those read the texel beyond the picture's own, a line of another color down its side
+    // (International Superstar Soccer 2's flags, Maximum Chase's frames).
+    vec2 inward=vec2(0);
+    if(screen_shape&&in_upright_quad()){
+        vec2 here=gl_FragCoord.xy/(2.0*pc.edge_half),in_quad=clamp(here,v_specular_flat.xy+0.5,v_specular_flat.zw-0.5)-here;
+        inward=screen_gx*in_quad.x+screen_gy*in_quad.y;
+    }
     // Above 1x, between a clip edge sample's centre and the edge, a linear texture is sampled as at the centre, where
     // the card takes its one sample, when the texel the filter reaches past it lies beyond what the draw maps at the
     // edge and within the texture: memory the draw never shows. Blinx 2's movie, 640x480 of picture in a 1024x512
@@ -169,10 +177,10 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             float samples=2.0*pc.edge_half;
             vec2 gx=dFdx(texel)*samples,gy=dFdy(texel)*samples;
             if(all(lessThan(abs(vec2(gx.x-1.0,gy.y-1.0)),vec2(1.0/16.0)))&&all(lessThan(abs(vec2(gx.y,gy.x)),vec2(1.0/1024.0)))){
-                vec2 off=fract(gl_FragCoord.xy/samples)-0.5;
+                vec2 off=from_center();
                 vec2 centre=texel-gx*off.x-gy*off.y;
                 texel+=floor(centre+1.0/1024.0)+0.5-centre;
-            }
+            } else texel+=linear?inward:inward*size;
         }
         uv=STAGE(nearest_uv)(PASS_AND texel,size,finer_stage(ti),drawn_scale(ti));
     }
@@ -188,11 +196,11 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             float samples=2.0*pc.edge_half;
             vec2 texel=linear?uv:uv*size;
             vec2 gx=linear?screen_gx:screen_gx*size,gy=linear?screen_gy:screen_gy*size;
-            if(all(lessThan(abs(vec2(gx.x-1.0,gy.y-1.0)),vec2(1.0/16.0)))&&all(lessThan(abs(vec2(gx.y,gy.x)),vec2(1.0/1024.0)))){
-                vec2 off=fract(gl_FragCoord.xy/samples)-0.5;
+            if((pc.flags&0x1000000u)==0u&&all(lessThan(abs(vec2(gx.x-1.0,gy.y-1.0)),vec2(1.0/16.0)))&&all(lessThan(abs(vec2(gx.y,gy.x)),vec2(1.0/1024.0)))){
+                vec2 off=from_center();
                 texel-=gx*off.x+gy*off.y;
                 uv=linear?texel:texel/size;
-            }
+            } else uv+=inward;
         }
         if(linear)uv/=size;
     }
