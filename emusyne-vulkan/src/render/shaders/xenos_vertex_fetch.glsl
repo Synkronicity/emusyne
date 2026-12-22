@@ -2,15 +2,17 @@
 // skeleton (xenos_export.comp): the including file declares xenos_vertex_memory (set 0, binding 0)
 // and includes xenos_ops.glsl first.
 
+// Chosen between, not branched to (mix with a bool), here and in xenos_ops.glsl's texture fetches: each is inlined at
+// every fetch, and a driver's compiler takes long over the blocks (AMD's: seconds for a shader of many fetches).
+// 0 as it is, 1 8 in 16, 2 8 in 32 (both the others), 3 16 in 32.
 uint xenos_swap(const uint v, const uint mode) {
-    if (mode == 1u) return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
-    if (mode == 2u) return (v << 24) | ((v & 0xff00u) << 8) | ((v >> 8) & 0xff00u) | (v >> 24);
-    if (mode == 3u) return (v << 16) | (v >> 16);
-    return v;
+    const uint bytes = mix(v, ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu), mode == 1u || mode == 2u);
+    return mix(bytes, (bytes << 16) | (bytes >> 16), mode >= 2u);
 }
 
 uint xenos_vertex_word(const uint at, const uint endian) {
-    return at < uint(xenos_vertex_memory.words.length()) ? xenos_swap(xenos_vertex_memory.words[at], endian) : 0u;
+    const uint count = uint(xenos_vertex_memory.words.length());
+    return mix(0u, xenos_swap(xenos_vertex_memory.words[min(at, count - 1u)], endian), at < count);
 }
 
 // A stream's word by its place in the stream: 0 past its fetch constant's size, as the CPU's interpreter reads it
@@ -18,7 +20,7 @@ uint xenos_vertex_word(const uint at, const uint endian) {
 // another's. (Rise of the Tomb Raider gives a character's parts with no blend shape a stream of one element for theirs; its
 // other vertices had read whatever came next, and the part was thrown across its shadow maps, another way each picture.)
 uint xenos_stream_word(const uint base, const uint at, const uint size, const uint endian) {
-    return at < size ? xenos_vertex_word(base + at, endian) : 0u;
+    return mix(0u, xenos_vertex_word(base + at, endian), at < size);
 }
 
 // Packed integer components, each `bits` wide (under 32), x from the word's low bits up as the

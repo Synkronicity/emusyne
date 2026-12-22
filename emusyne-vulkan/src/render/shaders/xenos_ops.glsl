@@ -219,9 +219,14 @@ float xenos_every_predicate(const vec4 v) {
            xenos_sp_setp_rstr(v.x) + xenos_pick(v, v, v.x, v.y).x + xenos_pick_scalar(v.x, v.y, v.z, v.w);
 }
 
-// A selector of a fetch constant's swizzle: 0-3 a component, 4 zero, 5 one.
-float xenos_select(const vec4 v, const uint s) {
-    return s == 0u ? v.x : s == 1u ? v.y : s == 2u ? v.z : s == 3u ? v.w : s == 5u ? 1.0 : 0.0;
+// A fetch constant's swizzle, three bits a component: 0-3 one of v's, 4 zero, 5 one.
+vec4 xenos_swizzled(const vec4 v, const uint swizzle) {
+    const uvec4 s = (uvec4(swizzle) >> uvec4(0u, 3u, 6u, 9u)) & 7u;
+    vec4 r = mix(vec4(0.0), vec4(1.0), equal(s, uvec4(5u)));
+    r = mix(r, v.xxxx, equal(s, uvec4(0u)));
+    r = mix(r, v.yyyy, equal(s, uvec4(1u)));
+    r = mix(r, v.zzzz, equal(s, uvec4(2u)));
+    return mix(r, v.wwww, equal(s, uvec4(3u)));
 }
 
 // The fetch constant's component signs (dword 0, bits 2-9: X, Y, Z, W, two bits each) and number
@@ -238,9 +243,10 @@ float xenos_select(const vec4 v, const uint s) {
 // (g - 32) / 512 to 95, (g - 64) / 256 to 191, (g - 128) / 128 from 192. Near linear in the darks,
 // where 2.2 (taken here before, to 2026-12-09) made them up to four times darker. Applied after
 // filtering (the hardware converts each texel before): exact within a segment.
-float xenos_gamma_to_linear(const float t) {
-    const float g = clamp(t, 0.0, 1.0) * 255.0;
-    return g < 64.0 ? g / 1024.0 : g < 96.0 ? (g - 32.0) / 512.0 : g < 192.0 ? (g - 64.0) / 256.0 : (g - 128.0) / 128.0;
+vec4 xenos_gamma_to_linear(const vec4 t) {
+    const vec4 g = clamp(t, 0.0, 1.0) * 255.0;
+    const vec4 high = mix((g - 128.0) / 128.0, (g - 64.0) / 256.0, lessThan(g, vec4(192.0)));
+    return mix(mix(high, (g - 32.0) / 512.0, lessThan(g, vec4(96.0))), g / 1024.0, lessThan(g, vec4(64.0)));
 }
 
 // What the chip returns in a format's missing components (Xenia's host swizzles for its formats):
@@ -248,43 +254,24 @@ float xenos_gamma_to_linear(const float t) {
 // two-component format's X Y Y Y (RGGG: 8:8, 16:16, 32:32, DXN, CTX1), the three-component packed
 // formats' X Y Z Z (RGBB: 5:6:5, 6:5:5, 10:11:11, 11:11:10, 32:32:32 float). The host's images hold
 // 0 and 1 there: a greyscale texture read red (Halo 3's bark and ground).
-vec4 xenos_format_channels(const uint format, const vec4 t) {
-    if (format <= 2u || format == 8u || format == 9u || (format >= 22u && format <= 24u) || format == 27u || format == 30u ||
-        format == 33u || format == 36u || format == 58u || format == 59u)
-        return t.xxxx;
-    if (format == 10u || format == 25u || format == 28u || format == 31u || format == 34u || format == 37u || format == 49u || format == 60u)
-        return t.xyyy;
-    if (format == 4u || format == 5u || format == 16u || format == 17u || format == 55u || format == 56u || format == 57u) return t.xyzz;
-    return t;
-}
-
-vec4 xenos_texel_signs(const uint slot, const vec4 texel) {
-    const uint format = xenos_constants.fetch[6u * slot + 1u] & 0x3fu;
-    const vec4 t = xenos_format_channels(format, texel);
-    if (format == 24u || format == 25u || format == 26u || format == 7u || format == 54u || format == 16u || format == 17u || format == 55u || format == 56u) return t;
-    const int adjust = int(xenos_constants.fetch[6u * slot + 3u] << 13) >> 26;
-    const float scale = adjust != 0 ? exp2(float(adjust)) : 1.0;
-    const uint signs = (xenos_constants.fetch[6u * slot] >> 2) & 0xffu;
-    const bool integer = (xenos_constants.fetch[6u * slot + 3u] & 1u) != 0u;
-    const bool float_format = format == 22u || format == 23u || format == 27u || format == 28u || format == 29u || format == 30u || format == 31u || format == 32u ||
-                              format == 36u || format == 37u || format == 38u;
-    if ((signs == 0u && !integer) || float_format) return t * scale;
-    vec4 r = t;
-    for (uint i = 0u; i < 4u; ++i) {
-        const uint m = (signs >> (2u * i)) & 3u;
-        const float b = floor(t[i] * 255.0 + 0.5);
-        if (m == 0u && integer) {
-            r[i] = b;
-        } else if (m == 1u) {
-            const float s = b >= 128.0 ? b - 256.0 : b;
-            r[i] = integer ? s : max(s / 127.0, -1.0);
-        } else if (m == 2u) {
-            r[i] = t[i] * 2.0 - 1.0;
-        } else if (m == 3u) {
-            r[i] = xenos_gamma_to_linear(t[i]);
-        }
-    }
-    return r * scale;
+//
+// All of it from the slot's word the renderer works out once a draw (fetch_fast_of): fetch_fast's w bits 0-7 the
+// signs, bit 8 the integer format, bits 9-10 the channels (0 all four, 1 RRRR, 2 RGGG, 3 RGBB); y the scale. Straight
+// vector code, every case worked out and the component's kept: with the formats compared and the components branched on
+// here, inlined at each fetch, a vertex shader of Rise of the Tomb Raider's with 21 texture fetches was 7,754 blocks
+// and AMD's compiler took 45 s over it.
+vec4 xenos_texel_signs(const uvec4 f, const vec4 texel) {
+    const uint channels = (f.w >> 9) & 3u;
+    const vec4 t = mix(mix(mix(texel, texel.xxxx, bvec4(channels == 1u)), texel.xyyy, bvec4(channels == 2u)), texel.xyzz, bvec4(channels == 3u));
+    const bool integer = (f.w & 256u) != 0u;
+    const uvec4 sign = (uvec4(f.w) >> uvec4(0u, 2u, 4u, 6u)) & 3u;
+    const vec4 b = floor(t * 255.0 + 0.5);
+    const vec4 s = mix(b, b - 256.0, greaterThanEqual(b, vec4(128.0)));
+    vec4 r = mix(t, b, bvec4(integer));
+    r = mix(r, mix(max(s / 127.0, vec4(-1.0)), s, bvec4(integer)), equal(sign, uvec4(1u)));
+    r = mix(r, t * 2.0 - 1.0, equal(sign, uvec4(2u)));
+    r = mix(r, xenos_gamma_to_linear(t), equal(sign, uvec4(3u)));
+    return r * uintBitsToFloat(f.y);
 }
 
 // A texture fetch's result from what was sampled: the constant's component signs and exponent adjust
@@ -304,11 +291,10 @@ vec4 xenos_fetch_result(const uint slot, const vec4 sampled, const uint plain) {
         t = sampled * uintBitsToFloat(f.y);
         swizzle = f.x >> 1;
     } else {
-        t = xenos_texel_signs(slot, sampled);
+        t = xenos_texel_signs(f, sampled);
         swizzle = xenos_constants.fetch[6u * slot + 3u] >> 1;
     }
-    return vec4(xenos_select(t, swizzle & 7u), xenos_select(t, (swizzle >> 3) & 7u), xenos_select(t, (swizzle >> 6) & 7u),
-                xenos_select(t, (swizzle >> 9) & 7u));
+    return xenos_swizzled(t, swizzle);
 }
 
 // A sample at the fetch's level of detail (Xenia's notes): the fetch constant's bias (dword 4 bits

@@ -167,9 +167,9 @@ constexpr u32 COPY_SETS = 2048;
 
 // xenos_ops.glsl's fetch_fast: each texture slot's fetch constant worked out once a draw rather than at
 // each fetch (xenos_fetch_result, xenos_lod): x bit 0 where xenos_texel_signs only scales the texel,
-// bits 1-12 then the constant's swizzle over the image's own components (xenos_format_channels's
-// missing components folded in); y that scale; z the LOD bias (dword 4 bits 12-21, signed, 1/32nds).
-// The same rules as xenos_texel_signs, xenos_format_channels and xenos_lod, which keep the rest.
+// bits 1-12 then the constant's swizzle over the image's own components (the format's
+// missing components folded in); y that scale; z the LOD bias (dword 4 bits 12-21, signed, 1/32nds);
+// w the signs, integer format and channels for xenos_texel_signs, where it does more than scale.
 // A set of formats (0-63) as a bit each: 32 slots a draw ask which sets theirs is in.
 template <u32... FORMATS>
 constexpr bool format_in(u32 format) { return ((u64{1} << FORMATS) | ...) >> (format & 63) & 1; }
@@ -200,7 +200,10 @@ void fetch_fast_of(const u32 *fetch, u8 *to) {
             composed |= (sel < 4 ? channel[sel] : sel == 5 ? 5u : 4u) << (3 * i);
         }
         const float bias = static_cast<float>(static_cast<i32>(w[4] << 10) >> 22) / 32.0f;
-        const u32 v[4] = {(plain ? 1u : 0u) | composed << 1, std::bit_cast<u32>(scale), std::bit_cast<u32>(bias), 0};
+        // w: what xenos_texel_signs needs of the constant, where it is not plain.
+        const u32 channels = channel[1] == 0 ? 1u : channel[2] == 1 ? 2u : channel[3] == 2 ? 3u : 0u;
+        const u32 signs = ((w[0] >> 2) & 0xff) | (w[3] & 1) << 8 | channels << 9;
+        const u32 v[4] = {(plain ? 1u : 0u) | composed << 1, std::bit_cast<u32>(scale), std::bit_cast<u32>(bias), signs};
         std::memcpy(to + 16 * slot, v, sizeof v);
     }
 }
