@@ -65,6 +65,7 @@ struct run_state {
     const u8 *ram{};
     const machine *m{};
     exit_kind exit{};
+    u32 left_op{}; // the instruction a mode or ee exit of the CI's left for (its word), for the count by instruction
     const cell *at{};
     // Instructions run natively (the JIT's census only).
     u64 native{};
@@ -171,6 +172,10 @@ struct block {
 };
 
 struct counters {
+    // Every chain that ended, by why (exit_kind): all the ways out of native code and the CI into C.
+    u64 chains_ended[16]{};
+    // What would have ended one and did not, the chain going on in place (engine::go_on), by the exit it would have been.
+    u64 went_on[16]{};
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, misses_stepped{}, misses_found{}, misses_built{}, misses_unpublished{}, budget_exits{}, interp_exits{},
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
@@ -242,6 +247,12 @@ struct engine_thread_state {
     bool exited{};
     // The guest thread of the chain under way.
     core *running{};
+    // Where a fault leaves the chain for (the jump buffer of the run state it was entered with), and the run state it is in now:
+    // a chain that goes on in another mode moves to that mode's (engine::go_on).
+    void *jump{};
+    run_state *last{};
+    u64 fpcr{}; // the host's floating-point control as the chain was entered
+    u32 rounding{}; // the FPSCR[RN] the chain was entered with (the host in that mode)
     // The code the run loop last entered, and its pc (XBOX360_CI_WATCH's report).
     const void *entered_code{};
     u64 entered_pc{};
@@ -273,6 +284,15 @@ struct engine {
     // The physical pages a block has been built from since their last invalidation (a bit each, 4 GB of
     // physical addresses): machine::code_page_first is asked at a page's first.
     std::unique_ptr<std::atomic<u64>[]> built_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
+    // The pages compile jobs read words of (a trace's other pages have no block built on them), a bit each.
+    std::unique_ptr<std::atomic<u64>[]> traced_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
+    void note_traced(u32 page) { traced_pages[(page >> 6) & ((1u << 14) - 1)].fetch_or(1ull << (page & 63), std::memory_order_acq_rel); }
+    // Whether anything was built from, or is being compiled from, a page of RAM since it was last invalidated: an icbi of one
+    // with nothing has nothing to do (a loader's flush of a buffer, a line at a time).
+    [[nodiscard]] bool holds_code(u32 page) const {
+        const u32 w = (page >> 6) & ((1u << 14) - 1);
+        return (built_pages[w].load(std::memory_order_acquire) | traced_pages[w].load(std::memory_order_acquire)) >> (page & 63) & 1;
+    }
 
     // Runs c for up to budget instructions, as core::run(budget) would; returns those run.
     u64 run(core &c, u64 budget);
@@ -287,12 +307,39 @@ struct engine {
     void print_stats() const;
     // XBOX360_EXIT_CENSUS: where native code and the CI's chains leave for the interpreter.
     bool exit_census{};
+    // XBOX360_GO_ON=0 (a test switch): no chain goes on in place; every mode change and interpreted instruction ends it.
+    static bool in_place();
+    static void note_guarded();
+    // A trace's guard before its first instruction of a unit that is off (jit::UNIT_GUARD): its registers put back, the pc at
+    // that instruction, what the trace charged for it and after given back.
+    void unit_guard(const u64 *gprs, const u64 *simd, u64 pc);
+    static void chain_fpcr_back();
+    [[nodiscard]] u32 census_word(core &c, u64 pc) const;
     static void note_exit(u64 pc, u32 word);
+    static void note_mode_exit(u32 word);
+    static void note_place(exit_kind kind, u64 pc, u64 from);
     void print_exit_census() const;
     // Each native block's code, its bytes and guest address, a line each.
     void dump_native_map(const char *path);
     // What an empty aperture slot holds: the miss record's P.
     static void *miss_p();
+    // A chain that changed its mode (or stopped at what the loop would have done for it) going on at regs.pc without leaving
+    // for the run loop: what the loop looks at between chains looked at here, the context the mode wants made current, and the
+    // run state and aperture to dispatch with. p null: it leaves after all.
+    struct onward {
+        run_state *rs{};
+        u8 *ap{};
+        void *const *p{};
+    };
+    static onward go_on(core &c, run_state *rs, exit_kind was);
+    // One instruction by the interpreter, in the chain (h_interp).
+    static void step_in_place(core &c, run_state *rs);
+    // What an empty aperture slot needs (h_miss): the block built and published, or, the pc not in RAM or not translated, its
+    // instruction run by the interpreter (its interrupt taken). False: the loop's, nothing done.
+    static bool fill_in_place(core &c, run_state *rs);
+    // The records native code dispatches to where it would leave with pc64 or ee.
+    static void *go_pc64_p();
+    static void *go_ee_p();
     // A P's entry for handler fn (ppc_ci.cpp).
     void *entry_of(void *fn);
     // A fault in the data window, from the host memory layer: linear and the direction (outside:

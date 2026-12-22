@@ -152,6 +152,7 @@ struct tier {
     bool have_uses{}, uses_fp{}, uses_vec{}, fp_used{}, vec_used{}, went_back{}, final{}, peel{};
     u32 length{};
     guard page{G_EVENT};
+    bool unit_guards{}, fp_on{}, vec_on{}; // the units' guards before their first instruction (UNIT_GUARD), those stored so far
     bool guarded{};
 
     // The loop's repeating round: the state at its head, and what an earlier pass found does not hold round after round.
@@ -652,6 +653,18 @@ struct tier {
         if (!free) a.alui(ADD, true, BUD, left);
         else if (block_count) a.alui(ADD, true, at(RS, L.rs_count), left);
     }
+    // To a record of the CI's by its P, everything written back and the pc stored.
+    void go_through(void *p) {
+        store_budget();
+        a.mov_imm(RCX, reinterpret_cast<u64>(p));
+        a.mov(true, WIN, at(RCX, static_cast<u32>(-16)));
+        a.jmp_to(at(RCX, static_cast<u32>(-8)));
+    }
+    void leave_ee(u64 pc) {
+        if (!L.go_ee) return leave_with(L.exit_ee, pc);
+        store_pc(pc);
+        go_through(L.go_ee);
+    }
     // The CI's dispatch: the aperture's record for the pc in rax (its low word).
     void dispatch_tail() {
         store_budget();
@@ -695,7 +708,10 @@ struct tier {
         if (sf) {
             a.mov(true, RCX, RDX);
             a.shi(SHR, true, RCX, 32);
-            a.jcc(CC_NE, later([this] { a.store_imm8(at(RS, L.rs_exit), L.exit_pc64), leave(); }).from);
+            a.jcc(CC_NE, later([this] {
+                if (L.go_pc64) go_through(L.go_pc64);
+                else a.store_imm8(at(RS, L.rs_exit), L.exit_pc64), leave();
+            }).from);
         }
         dispatch_tail();
     }
@@ -960,7 +976,7 @@ struct tier {
                             a.put8(0xf0), a.alui(ADD, false, at(RAX, 0), 1);
                             if (k.update) update_base(ra, idx, disp);
                             write_back();
-                            leave_with(L.exit_ee, next_address());
+                            leave_ee(next_address());
                         }).from);
             a.bind(none);
             a.store(true, word, v);
@@ -1809,7 +1825,7 @@ struct tier {
                 a.mov(false, RCX, x), a.alui(AND, false, RCX, static_cast<i32>(EE_RI));
                 a.alu(OR, true, RAX, RCX);
                 a.store(true, at(CPU, L.msr), RAX);
-                cold &c = later([this, index] { out(L.exit_ee, next_address(), index + 1); });
+                cold &c = later([this, index] { refund(index + 1), write_back(), leave_ee(next_address()); });
                 a.testi(false, RCX, static_cast<u32>(MSR_EE));
                 if (!L.irq_hint) return a.jcc(CC_NE, c.from), result::done;
                 const u32 closed = a.jcc8(CC_E);
@@ -2831,6 +2847,7 @@ struct tier {
                 const bool io = k < ts.io.size() && ts.io[k];
                 cur_spec = io && k < ts.specs.size() ? ts.specs[k] : io_spec{};
                 locked = vlocked = 0;
+                if (unit_guards) unit_guard(ts.words[k], k);
                 const result r = io ? device(ts.words[k], k) : emit(ts.words[k], k);
                 if (r == result::end_before) {
                     ended_at = ts.words[k];
@@ -2847,6 +2864,21 @@ struct tier {
         ended_at = 0;
         exit_to(cia);
         return result::end_before;
+    }
+    // Before the trace's first instruction of the FPU's or VMX's: a store to its guard's page, which faults with the unit off
+    // (or FPSCR[NI], VSCR[NJ] not as native code has them); the fault puts the registers back and takes the interrupt there.
+    void unit_guard(u32 op, u32 index) {
+        const op_entry *e = decode(op);
+        if (!e || !e->name) return;
+        const std::string_view name = e->name;
+        const u32 primary = op >> 26;
+        const bool vec = primary == 4 || primary == 5 || primary == 6 || (primary == 31 && (name.starts_with("lv") || name.starts_with("stv"))),
+                   fp = primary == 59 || primary == 63 || name.starts_with("lf") || name.starts_with("stf");
+        bool &on = vec ? vec_on : fp_on;
+        if ((!vec && !fp) || on) return;
+        on = true;
+        note_site(index);
+        a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + (vec ? G_VEC : G_FP)) + UNIT_GUARD), a.put32(0);
     }
     // Free running, a segment's instructions into the thread's count, where they are counted (block_count).
     void count_block(u32 index) {
@@ -3023,7 +3055,7 @@ struct tier {
         colds.clear(), labels.clear(), kept.clear(), sites.clear(), links.clear(), handled.clear();
         head_at = {};
         again = false;
-        uses_fp = uses_vec = false;
+        uses_fp = uses_vec = fp_on = vec_on = false;
         seg = 0;
         trace_start = t.segments[0].ea;
         // The prologue, the MIR tier's bytes (link() enters past either part): the budget's load, the guard's store.
@@ -3187,8 +3219,13 @@ kept:
     c.length = c.n;
     for (const auto &sg : c.segs) c.counts.push_back(sg.n);
     c.fp_used = c.uses_fp, c.vec_used = c.uses_vec;
-    c.guarded = c.guarded || c.fp_used || c.vec_used;
-    c.page = c.fp_used ? (c.vec_used ? G_FP_VEC : G_FP) : (c.vec_used ? G_VEC : G_EVENT);
+    // XBOX360_JIT_X64_UNIT_GUARDS=0: one guard at the trace's entry for the units it uses, as before 2026-12-22.
+    static const bool entry_only = std::getenv("XBOX360_JIT_X64_UNIT_GUARDS") && std::getenv("XBOX360_JIT_X64_UNIT_GUARDS")[0] == '0';
+    c.unit_guards = !entry_only && (c.fp_used || c.vec_used);
+    if (!c.unit_guards) {
+        c.guarded = c.guarded || c.fp_used || c.vec_used;
+        c.page = c.fp_used ? (c.vec_used ? G_FP_VEC : G_FP) : (c.vec_used ? G_VEC : G_EVENT);
+    }
     c.have_uses = true;
     c.final = true;
     static const bool no_links = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
@@ -3201,6 +3238,11 @@ kept:
         c.weaken_all = tries >= 5;
         r = c.run();
         if (!c.again) break;
+    }
+    if (c.unit_guards && ((c.uses_fp && !c.fp_on) || (c.uses_vec && !c.vec_on))) {
+        std::fprintf(stderr, "[ppc-x64] the trace at %08llx uses a unit no guard names: left to the cached interpreter\n",
+                     static_cast<unsigned long long>(t.segments[0].ea));
+        return nullptr;
     }
     if (c.again || c.a.too_far) {
         g_made.unsettled.fetch_add(1, std::memory_order_relaxed);

@@ -531,6 +531,10 @@ struct core final : jsm_system {
     // and waits for), and thread 0's host thread runs only thread 0.
     bool device_timeline{};
     std::atomic<u64> free_end{0};
+    // A running thread asked to leave its chain: its own interrupts taken where it stands, where the turn it would leave for
+    // would do no more (PPC::core's asked_in_place).
+    bool asked_in_place(PPC::core &c);
+    std::atomic<u64> asked_taken{0};
     bool device_timeline_step(u64 &until);
     int device_loop();
     // Its turn: the GPU's owed steps, the ring's posted write pointer, a held ring's poll. False

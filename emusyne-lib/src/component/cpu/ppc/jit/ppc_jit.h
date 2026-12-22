@@ -84,6 +84,9 @@ struct layout {
     // instructions down from 0 at each entry and is added there at every way out and before a
     // call. device_cycles: what one device access costs in it (XBOX360_DEVICE_CYCLES; at most 4095).
     u32 rs_count{}, device_cycles{};
+    // The records (their P) dispatched to where a PC above 4 GB or an interrupt perhaps pending would leave: they go on in place
+    // where they can (ci::engine::go_on). Null: native code leaves with exit_pc64 or exit_ee.
+    void *go_pc64{}, *go_ee{};
     u8 exit_budget{}, exit_pc64{}, exit_ee{}, exit_interp{}, exit_mode{}, exit_event{};
     bool ready{};
     // A device's access from native code (rule 3: an I/O instruction stays in native code): the
@@ -192,6 +195,9 @@ inline u64 code_tag(u32 physical, bool sf) { return (static_cast<u64>(physical) 
 
 // The guard page a block's entry stores to (X360_PPC_JIT_DESIGN.md section 3).
 enum guard : u8 { G_EVENT = 0, G_FP = 1, G_VEC = 2, G_FP_VEC = 3 };
+// Where in a guard's page a store before a trace's first instruction of a unit goes (its entry's at 0, a back edge's at 8):
+// the FPU's in G_FP's page, VMX's in G_VEC's, so a trace entered with a unit off runs up to the instruction that needs it.
+constexpr u32 UNIT_GUARD = 16;
 
 // A trace (X360_PPC_JIT_DESIGN.md, "Traces"): the path from a block's start through the branches
 // it follows, as segments, each a run of instructions within one page ending at a branch it

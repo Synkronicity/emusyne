@@ -127,6 +127,7 @@ core::core() {
             m->iic_none[t] = m->iic.deliverable(t) == IIC::VECTOR_NONE;
             rehint();
         };
+        c.mem.asked_in_place = [](void *ctx, PPC::core &who) { return static_cast<core *>(ctx)->asked_in_place(who); };
         c.mem.store_conditional = [](void *ctx, PPC::core &who, u64 ea, u32 size, u64 expected, u64 value, bool &stored) {
             return static_cast<core *>(ctx)->store_conditional(who, ea, size, expected, value, stored);
         };
@@ -138,10 +139,11 @@ core::core() {
     for (auto &c : threads)
         c.mem.code_invalidated = [](void *ctx, u64 ea) {
             auto *m = static_cast<core *>(ctx);
-            const machine_guard guard(*m);
             const translation t = m->translate(ea, access::read);
             if (t.what != translation::kind::ram) return;
             const u32 page = static_cast<u32>(t.physical >> 12);
+            if (!m->ci.holds_code(page)) return;
+            const machine_guard guard(*m);
             m->ci.invalidate_page(page);
             if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
         };
@@ -4080,6 +4082,41 @@ void core::core_loop(u32 w, u64 end) {
     }
 }
 
+// The kernel's clock alone interrupts the other five threads each millisecond. A thread on a core of its own turn (core_loop)
+// left its chain for each, took it at its next turn and entered again; here it is taken at the guard that stopped it. Anything
+// else the ask can be for (its core's other thread rung or due, the slice's or the frame's end, the idle loop, a stop) is the
+// turn's: false, the ask and the bell as they were.
+bool core::asked_in_place(PPC::core &c) {
+    const u32 t = c.regs.pir, o = t ^ 1, w = t / 2;
+    if (!core_mode || t >= THREADS || tls_core != static_cast<int>(w) || tls_cpu != &c || lock_every_turn || jitter_permille) return false;
+    // Taken before it looks at what rang them, as core_loop takes them.
+    free_bells[t].rung.exchange(0, std::memory_order_seq_cst);
+    (void)PPC::jit::leave_asked(c);
+    const u64 now = host_clock.counter();
+    const auto turn = [&] {
+        if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire) || pool.quit || !free_running.load(std::memory_order_acquire))
+            return true;
+        if (free_bells[o].rung.load(std::memory_order_seq_cst) || (core_slice_end[w] && now >= core_slice_end[w])) return true;
+        if (park_until[o] && now >= park_until[o]) return true;
+        if (const u64 due = dec_counter(threads[o]); due != ~0ull && now >= due) return true;
+        if (!w && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= free_end.load(std::memory_order_acquire)) return true;
+        return idle_parking && idle_top_of(c.regs.pc);
+    };
+    if (turn()) {
+        free_bells[t].rung.store(1, std::memory_order_seq_cst);
+        PPC::jit::ask_leave(c);
+        return false;
+    }
+    if (dec_local) c.check_live_dec();
+    const u32 version = iic.version[t].load(std::memory_order_acquire);
+    take_external(c, true);
+    iic_seen[t] = version;
+    iic_none[t] = iic.deliverable(t) == IIC::VECTOR_NONE;
+    if (dec_local && arm_running) arm_dec(c, core_timer_at[w] && now >= core_timer_at[w]);
+    ++asked_taken;
+    return !c.stopped;
+}
+
 void core::core_wait(u32 w, u64 until) {
     const u32 a = 2 * w, b = a + 1;
     free_bell &ba = free_bells[a], &bb = free_bells[b];
@@ -5334,6 +5371,25 @@ u32 core::finish_frame() {
                                  static_cast<unsigned long long>(disc_now[0] - disc_was[0]), (disc_now[1] - disc_was[1]) / 2048.0,
                                  1e3 * static_cast<double>(disc_now[2] - disc_was[2]) / static_cast<double>(emu_rdtsc_hz()));
                 std::copy(std::begin(disc_now), std::end(disc_now), std::begin(disc_was));
+            }
+            // Every way out of native code (and the cached interpreter's chains) into C a second, by why, and those that went on in place.
+            if (ci_enabled) {
+                static u64 ended_was[16]{}, stayed_was[16]{};
+                static const char *const names[12] = {"none", "miss", "budget", "interp", "pc64", "stale", "hot", "guard", "ee", "event", "mode", "yield"};
+                double all = 0;
+                char text[2][400]{};
+                for (u32 way = 0; way < 2; ++way) {
+                    const u64 *const now = way ? ci.stats.went_on : ci.stats.chains_ended;
+                    u64 *const was = way ? stayed_was : ended_was;
+                    size_t used = 0;
+                    for (u32 k = 0; k < 12; ++k) {
+                        const double rate = static_cast<double>(now[k] - was[k]) / std::max(wall, 1e-9);
+                        was[k] = now[k];
+                        if (!way) all += rate;
+                        if (rate >= 1 && used < sizeof text[way]) used += static_cast<size_t>(std::snprintf(text[way] + used, sizeof text[way] - used, " %s %.0f", names[k], rate));
+                    }
+                }
+                std::fprintf(stderr, "[xbox360 real time]   left for C, a second: %.0f:%s; went on in place:%s\n", all, text[0], text[1]);
             }
             // XBOX360_BLOCK_COUNT=1: the instructions each thread got through, those interpreted, and its speed while it ran.
             if (PPC::jit::block_count) {

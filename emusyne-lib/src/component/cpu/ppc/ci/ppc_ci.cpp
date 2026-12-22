@@ -2,6 +2,7 @@
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "ppc_ci_fault.h"
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "helpers/jit_guards.h"
 
 #if defined(__APPLE__)
@@ -79,6 +80,10 @@ inline bool folds(u64 address, u64 msr, u64 relocation, const run_state *rs) {
 // The PC's upper word at a block's entry (the PC is not changed inside a block): the key, or 0 (a
 // block not entered through a fold).
 inline u64 key_of(const core *cpu) { return cpu->regs.pc & ~0xffffffffull; }
+PPC_CI_CC void h_go_pc64(CI_ARGS);
+const cell *guarded_miss();
+// On in place from engine::go_on's answer.
+#define CI_GO_ON(on) CI_TAIL reinterpret_cast<handler>((on).p[-1])(cpu, reinterpret_cast<const cell *>((on).p[-2]), (on).rs, (on).ap)
 // Through the aperture to the block at `next`, by its low word (its upper word checked first when
 // CHECK, a runtime target in 64-bit mode: a key folded, anything else out to the interpreter).
 #define CI_DISPATCH(next_value, CHECK)                                                                     \
@@ -86,10 +91,8 @@ inline u64 key_of(const core *cpu) { return cpu->regs.pc & ~0xffffffffull; }
         const u64 next_ = (next_value);                                                                    \
         cpu->regs.pc = next_;                                                                              \
         if constexpr (CHECK) {                                                                             \
-            if ((next_ >> 32) && !folds(next_, cpu->regs.msr, MSR_IR, rs)) [[unlikely]] {                  \
-                rs->exit = exit_kind::pc64;                                                                \
-                return;                                                                                    \
-            }                                                                                              \
+            if ((next_ >> 32) && !folds(next_, cpu->regs.msr, MSR_IR, rs)) [[unlikely]]                    \
+                CI_TAIL h_go_pc64(cpu, c, rs, ap);                                                         \
         }                                                                                                  \
         void *const *p_ = *reinterpret_cast<void *const *const *>(ap +                                   \
                                                                    (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
@@ -210,17 +213,60 @@ PPC_CI_CC void h_entry_verify(CI_ARGS) {
     CI_NEXT2;
 }
 
-// An instruction this CI has no handler for: the interpreter runs it.
+// An instruction this CI has no handler for: the interpreter runs it, in place where the chain can go on after it.
 PPC_CI_CC void h_interp(CI_ARGS) {
     cpu->regs.pc = c->p.exit.next | key_of(cpu);
     rs->at = c;
+    if (rs->budget > 0 && engine::in_place()) {
+        engine::step_in_place(*cpu, rs);
+        if (const auto on = engine::go_on(*cpu, rs, exit_kind::interp); on.p) CI_GO_ON(on);
+        rs->exit = exit_kind::mode; // run already: the loop takes up what it changed
+        return;
+    }
     rs->exit = exit_kind::interp;
+}
+
+// A PC above 4 GB this run state does not fold: the hypervisor's real mode with FP or VEC off, whose keyed PCs the loop took
+// for it at every such branch; on in place where they fold, else out.
+PPC_CI_CC void h_go_pc64(CI_ARGS) {
+    if (const auto on = engine::go_on(*cpu, rs, exit_kind::pc64); on.p) CI_GO_ON(on);
+    rs->exit = exit_kind::pc64;
+}
+// Native code let an interrupt through (mtmsrd set EE with one perhaps pending, or a task priority write uncovered one):
+// the machine asked here, whatever the hint says, and on.
+PPC_CI_CC void h_go_ee(CI_ARGS) {
+    cpu->ee_check = true;
+    cpu->hint_interrupt();
+    if (const auto on = engine::go_on(*cpu, rs, exit_kind::ee); on.p) CI_GO_ON(on);
+    if (cpu->ee_check) {
+        cpu->ee_check = false;
+        rs->exit = exit_kind::ee;
+    } else rs->exit = exit_kind::mode;
 }
 
 // The page's end: on to the next block.
 PPC_CI_CC void h_fallthrough(CI_ARGS) { CI_DISPATCH(c->p.exit.next | key_of(cpu), false); }
 
-PPC_CI_CC void h_miss(core *, const cell *, run_state *rs, u8 *) { rs->exit = exit_kind::miss; }
+PPC_CI_CC void h_miss(CI_ARGS) {
+    if (rs->budget > 0 && engine::in_place() && engine::fill_in_place(*cpu, rs)) {
+        if (const auto on = engine::go_on(*cpu, rs, exit_kind::miss); on.p) CI_GO_ON(on);
+        rs->exit = exit_kind::mode;
+        return;
+    }
+    rs->exit = exit_kind::miss;
+}
+// A native block stopped at its entry's guard with FP or VEC off (on_guard sends it here, nothing of it run): the CI's cells of
+// it run instead, whose interpreted instruction takes the unavailable interrupt.
+PPC_CI_CC void h_guarded(CI_ARGS) {
+    void *const *const p = *reinterpret_cast<void *const *const *>(ap + (static_cast<u64>(static_cast<u32>(cpu->regs.pc)) << 1));
+    const cell *const cells = reinterpret_cast<const cell *>(p[-2]);
+    if (cells == guarded_miss()) [[unlikely]] { // its block went meanwhile
+        rs->exit = exit_kind::guard;
+        return;
+    }
+    engine::note_guarded();
+    CI_TAIL h_entry(cpu, cells, rs, ap);
+}
 
 // ---- Integer ----
 
@@ -640,6 +686,8 @@ PPC_CI_CC void h_mttlb_vpn(CI_ARGS) {
     cpu->tlb_commit();
     cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
     rs->at = c;
+    rs->left_op = 0x7c14eba6; // mtspr 948
+    if (const auto on = engine::go_on(*cpu, rs, exit_kind::mode); on.p) CI_GO_ON(on);
     rs->exit = exit_kind::mode;
 }
 // An instruction that changes the MSR (rfid, hrfid, sc with LEV 0 or 1, mtmsr, mtmsrd), run in place
@@ -657,10 +705,49 @@ PPC_CI_CC void h_msr_leave(CI_ARGS) {
     cpu->regs.pc = cpu->next_address(here + 4);
     reinterpret_cast<exec_fn>(c->p.raw)(*cpu, c[1].p.jump.target);
     rs->at = c;
+    rs->left_op = c[1].p.jump.target;
+    if (const auto on = engine::go_on(*cpu, rs, cpu->ee_check ? exit_kind::ee : exit_kind::mode); on.p) CI_GO_ON(on);
     if (cpu->ee_check) {
         cpu->ee_check = false;
         rs->exit = exit_kind::ee;
     } else rs->exit = exit_kind::mode;
+}
+// An instruction of registers alone (the FPU's and VMX's arithmetic, moves of their status, the decrementer, icbi), run in place
+// by the interpreter's own function, as h_msr_leave does but with the block going on after it: nothing fetched or decoded.
+// Where it took an interrupt (its unit off: the kernel switches both lazily) or changed a mode chains are entered by (the
+// rounding, FPSCR[NI], VSCR[NJ]), the rest of the block's charge comes back and the chain goes on from there. The cell holds
+// the function and, in its top 16 bits, that charge; the extension the word and its address.
+constexpr u64 EXEC_FN = 0xffff'ffff'ffffull;
+inline u32 chain_modes(const core *cpu) { return (cpu->regs.fpscr & 7) | ((cpu->regs.vscr >> 16) & 1) << 3; }
+PPC_CI_CC void h_exec(CI_ARGS) {
+    const u64 entered = cpu->regs.pc, here = c[1].p.jump.next | key_of(cpu), next = cpu->next_address(here + 4);
+    const u32 modes = chain_modes(cpu);
+    cpu->cia = here;
+    cpu->regs.pc = next;
+    {
+        const nearest_scope nearest;
+        reinterpret_cast<exec_fn>(c->p.raw & EXEC_FN)(*cpu, c[1].p.jump.target);
+    }
+    if (cpu->regs.pc == next && chain_modes(cpu) == modes) [[likely]] {
+        cpu->regs.pc = entered;
+        CI_NEXT2;
+    }
+    rs->budget += static_cast<i64>(c->p.raw >> 48);
+    rs->at = c;
+    if (const auto on = engine::go_on(*cpu, rs, cpu->regs.pc == next ? exit_kind::mode : exit_kind::none); on.p) CI_GO_ON(on);
+    rs->exit = exit_kind::mode;
+}
+// A load or store of the FPU's or VMX's: with the unit off its unavailable interrupt, else the interpreter's (h_interp).
+template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_memory(CI_ARGS) {
+    if ((cpu->regs.msr & UNIT) || rs->budget <= 0 || !engine::in_place()) CI_TAIL h_interp(cpu, c, rs, ap);
+    const u64 here = c->p.exit.next | key_of(cpu);
+    cpu->cia = here;
+    cpu->regs.pc = cpu->next_address(here + 4);
+    cpu->interrupt(VECTOR, here, 0);
+    --rs->budget;
+    rs->at = c;
+    if (const auto on = engine::go_on(*cpu, rs, exit_kind::none); on.p) CI_GO_ON(on);
+    rs->exit = exit_kind::mode;
 }
 PPC_CI_CC void h_mfhid(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->hid[c->p.r.imm]; CI_NEXT; }
 template<u64 core_shared::*F> PPC_CI_CC void h_mfspr_shared(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->shared->*F; CI_NEXT; }
@@ -742,6 +829,36 @@ template<bool SF> PPC_CI_CC void h_hostcall(CI_ARGS) {
 const cell miss_cell{&h_miss, {}};
 // Its entry a lookup stub once the JIT's lookups enter 4 bytes in (engine::entry_of).
 block::p_record miss_record{&miss_cell, &h_miss, {0, 0}};
+const cell *guarded_miss() { return &miss_cell; }
+// Native code stopped at a guard because its thread was asked to leave (jit::ask_leave), its registers the core's and nothing
+// of the block at the pc run: its interrupts taken in place where that is all, else out for the loop's caller.
+PPC_CI_CC void h_asked(core *cpu, const cell *, run_state *rs, u8 *) {
+    engine::chain_fpcr_back(); // (a loop's guard may stop in VMX's MXCSR)
+    if (rs->budget > 0 && cpu->mem.asked_in_place && cpu->mem.asked_in_place(cpu->mem.ctx, *cpu)) {
+        if (const auto on = engine::go_on(*cpu, rs, exit_kind::event); on.p) CI_GO_ON(on);
+        rs->exit = exit_kind::mode;
+        return;
+    }
+    rs->exit = exit_kind::event;
+}
+// A trace stopped at its guard before the first instruction of a unit (on_guard; the registers are the core's, the pc its): the
+// unit's unavailable interrupt. With the unit on (FPSCR[NI], VSCR[NJ]) the loop's guard case runs it.
+template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_off(core *cpu, const cell *, run_state *rs, u8 *) {
+    engine::chain_fpcr_back(); // (VMX's traces run in an MXCSR of their own)
+    rs->at = nullptr;
+    if ((cpu->regs.msr & UNIT) || rs->budget <= 0) {
+        rs->exit = exit_kind::guard;
+        return;
+    }
+    const u64 here = cpu->regs.pc;
+    cpu->cia = here;
+    cpu->regs.pc = cpu->next_address(here + 4);
+    cpu->interrupt(VECTOR, here, 0);
+    --rs->budget;
+    if (const auto on = engine::go_on(*cpu, rs, exit_kind::none); on.p) CI_GO_ON(on);
+    rs->exit = exit_kind::mode;
+}
+block::p_record go_pc64_record{&miss_cell, &h_go_pc64, {0, 0}}, go_ee_record{&miss_cell, &h_go_ee, {0, 0}};
 
 // ---- Choosing a handler: the instruction's table entry names it; its fields fill the cell ----
 
@@ -864,7 +981,7 @@ template<u32 SIZE, bool REV> handler pick_io_store_form(form f, bool sf) {
 
 struct built {
     cell first{}, extension{};
-    bool uses_extension{}, terminator{};
+    bool uses_extension{}, terminator{}, charge_back{}; // charge_back: h_exec's, the charge of what follows it in the top of its raw
     // A static branch's link cells after the extension (b one, bc two): 0 linkable (its target in
     // the block's page), 1 never.
     u32 links{};
@@ -1260,7 +1377,37 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         c.fn = sf ? pick_bc_modes<true>(bo, kind, lk, keyed) : pick_bc_modes<false>(bo, kind, lk, false);
         return c.fn != nullptr;
     }
+    if (!engine::in_place()) return false;
+    const auto whole = [&](handler h) {
+        c.fn = h;
+        c.p.raw = reinterpret_cast<u64>(e->exec);
+        out.extension.p.jump.target = op;
+        out.extension.p.jump.next = static_cast<u32>(cia);
+        out.uses_extension = true;
+    };
+    const u32 primary = op >> 26;
+    const bool memory = name.starts_with("lv") || name.starts_with("stv") || name.starts_with("lf") || name.starts_with("stf");
+    if ((!memory && (primary == 4 || primary == 5 || primary == 6 || primary == 59 || primary == 63)) || id == op_id::icbi ||
+        ((id == op_id::mtspr || id == op_id::mfspr) && spr == 22)) {
+        whole(&h_exec);
+        out.charge_back = true;
+        return true;
+    }
+    // Those that change translations: the chain goes on from the next instruction as after a change of mode.
+    if (id == op_id::tlbiel || id == op_id::tlbie || id == op_id::slbie || id == op_id::slbia || id == op_id::slbmte) {
+        whole(&h_msr_leave);
+        out.terminator = true;
+        return true;
+    }
     return false;
+}
+// The unit a load or store of the FPU's or VMX's needs, for its interpreter cell.
+handler interp_cell(u32 op) {
+    const op_entry *e = decode(op);
+    const std::string_view name = e ? e->name : "";
+    if (name.starts_with("lf") || name.starts_with("stf")) return &h_unit_memory<MSR_FP, VEC_FP_UNAVAILABLE>;
+    if (name.starts_with("lv") || name.starts_with("stv")) return &h_unit_memory<MSR_VEC, VEC_VMX_UNAVAILABLE>;
+    return &h_interp;
 }
 
 inline u32 load_be32(const u8 *p) {
@@ -1283,6 +1430,8 @@ struct compile_timer {
 } // namespace
 
 void *engine::miss_p() { return &miss_record.p[0]; }
+void *engine::go_pc64_p() { return &go_pc64_record.p[0]; }
+void *engine::go_ee_p() { return &go_ee_record.p[0]; }
 
 // A P's entry for a handler: as it is, or, where native code's lookups enter 4 bytes in with the
 // cycle count live (jit::lookups_past_reset), its lookup stub (made once a handler).
@@ -1339,6 +1488,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     std::vector<u32> words;
     std::vector<u16> cell_instruction;
     std::vector<size_t> io_extensions;
+    std::vector<std::pair<size_t, u32>> charged_back; // h_exec's cells and their instructions' places
     std::vector<bool> io_flags;
     cells.push_back({&h_entry, {}});
     cell_instruction.push_back(0);
@@ -1370,7 +1520,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             }
         }
         if ((io && !(m.io_read && m.io_write)) || !specialise(op, at, sf, b, io, keyed)) {
-            cell exit{&h_interp, {}};
+            cell exit{io ? &h_interp : interp_cell(op), {}};
             exit.p.exit.next = static_cast<u32>(at);
             cells.push_back(exit);
             cell_instruction.push_back(static_cast<u16>(n));
@@ -1388,6 +1538,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             io_extensions.push_back(cells.size());
             ++stats.io_cells;
         }
+        if (b.charge_back) charged_back.emplace_back(cells.size() - 1, n);
         if (b.uses_extension) cells.push_back(b.extension), cell_instruction.push_back(static_cast<u16>(n));
         for (u32 k = 0; k < b.links; ++k) {
             cell l{};
@@ -1451,6 +1602,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     // spinning there ends after a dozen rounds, not FREE_CHUNK instructions of the CI's, and its
     // turn parks the thread. Each chunk still runs a round, so a loop about to leave does.
     if (charged(ea) && io_extensions.empty()) b->cells[0].p.entry.n = n * 256;
+    for (const auto &[at_cell, place] : charged_back) b->cells[at_cell].p.raw |= static_cast<u64>(n - place - 1) << 48;
     // An I/O cell's refund: the instructions from it to the block's end, counted at its entry.
     for (size_t at_cell : io_extensions) b->cells[at_cell].p.exit.refund = n - b->cells[at_cell].p.exit.refund;
     if (verify) {
@@ -1609,6 +1761,21 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     rs->exit = !asked && k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
+#if defined(__x86_64__)
+    if (rs->exit == exit_kind::guard && (address & 4095) == jit::UNIT_GUARD && t.self) {
+        t.self->unit_guard(context.gpr.data(), reinterpret_cast<const u64 *>(context.fxsave.data() + 160), context.pc);
+        rs->exit = exit_kind::none;
+        context.pc = g == jit::G_FP ? reinterpret_cast<u64>(&h_unit_off<MSR_FP, VEC_FP_UNAVAILABLE>)
+                                    : reinterpret_cast<u64>(&h_unit_off<MSR_VEC, VEC_VMX_UNAVAILABLE>);
+        return true;
+    }
+    // An entry's guard with FP or VEC off: on in place, by the CI's cells (the chain's stack as at every block's entry).
+    if (rs->exit == exit_kind::guard && t.free && (address & 4095) != 8 && engine::in_place()) {
+        rs->exit = exit_kind::none;
+        context.pc = reinterpret_cast<u64>(&h_guarded);
+        return true;
+    }
+#endif
     // Free running, a direct block's entry guard (the count's reset, movz x15, #0, just before it:
     // x15 is 0 or a link's live count) adds x15 to the count; a MIR block's leaves it alone (its
     // x15 is not a count). A back edge's (offset 8) does in back_edge_event.
@@ -1620,6 +1787,13 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     // x86-64: the XMM registers as FXSAVE keeps them (from byte 160).
     else if ((address & 4095) == 8 && t.self)
         t.self->back_edge_event(context.gpr.data(), reinterpret_cast<const u64 *>(context.fxsave.data() + 160), context.pc);
+#endif
+#if defined(__x86_64__)
+    if (asked && rs->exit == exit_kind::event && t.free && engine::in_place()) {
+        rs->exit = exit_kind::none;
+        context.pc = reinterpret_cast<u64>(&h_asked);
+        return true;
+    }
 #endif
     context.pc = reinterpret_cast<u64>(jit::unwind_stub());
     return true;
@@ -1708,15 +1882,18 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         ++stats.fp_off_entries;
         ++stats.context_entries[k];
     }
-    tls.active = er;
+    tls.active = tls.last = er;
+    tls.jump = &er->jump;
     tls.running = &c;
     // FPSCR[RN] other than nearest: the chain runs the host in that mode (native FP follows it;
     // VMX's arithmetic and the devices' code set nearest around themselves).
     const u32 rn = jit && !rn_off() ? c.regs.fpscr & 3 : 0;
+    tls.rounding = rn;
     // (The x86-64 tier's VMX runs in an MXCSR of its own, which a fault or a loop's guard leaves from: put back here.)
     const bool keeps = rn || (jit && jit::x64_tier());
     const u64 fpcr = keeps ? host_fpcr() : 0;
     if (rn) set_host_fpcr(with_guest_rounding(fpcr, rn)), ++stats.rn_entries;
+    tls.fpcr = !keeps ? host_fpcr() : rn ? with_guest_rounding(fpcr, rn) : fpcr;
     tls.in_chain = true;
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
     // chain is not entered (free running's native code would not see it).
@@ -1735,9 +1912,24 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     std::atomic_signal_fence(std::memory_order_seq_cst);
     tls.in_chain = false;
     if (keeps) set_host_fpcr(fpcr);
+    // The run states it was in besides the one it ended in (go_on): what native code counted there.
+    const u32 thread_index = static_cast<u32>(c.regs.pir) & 7;
+    const auto counted = [&](run_state *r) {
+        stats.native_run += r->native, r->native = 0;
+        for (u32 k = 0; k < 4; ++k) stats.native_calls[k] += r->calls[k], stats.calls_by_thread[thread_index][k] += r->calls[k], r->calls[k] = 0;
+        if (r->count) {
+            const u64 ran = static_cast<u64>(-r->count);
+            r->count = 0, c.cycles += ran;
+            if (jit::block_count) c.native_count += ran;
+        }
+    };
+    if (tls.last != er) {
+        for (unsigned i = 0; i < EXIT_CONTEXT; ++i)
+            if (contexts[i] && contexts[i] != tls.last) counted(contexts[i]);
+        er = tls.last;
+    }
     stats.native_run += er->native;
     er->native = 0;
-    const u32 thread_index = static_cast<u32>(c.regs.pir) & 7;
     for (u32 k = 0; k < 4; ++k)
         stats.native_calls[k] += er->calls[k], stats.calls_by_thread[thread_index][k] += er->calls[k], er->calls[k] = 0;
     // A kick moved the chain to the exit context: what native code counted there.
@@ -1757,8 +1949,105 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
             r->count = 0, c.cycles += ran;
             if (jit::block_count) c.native_count += ran;
         }
-    if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at;
+    if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at, home.left_op = er->left_op, er->left_op = 0;
+    // The mode it ended in (go_on), for what the loop still does with this chain's end (run_ci_once).
+    home.aperture = er->aperture, home.window = er->window, home.fold = er->fold;
+    home.fold_pc = er->fold && (~c.regs.msr & (MSR_IR | MSR_DR));
     tls.active = &home;
+}
+
+bool engine::in_place() {
+    static const bool on = !(test_env("XBOX360_GO_ON") && test_env("XBOX360_GO_ON")[0] == '0');
+    return on;
+}
+
+// The word at `pc`, read through a data translation (which raises nothing) from RAM as it is; 0 where there is none.
+u32 engine::census_word(core &c, u64 pc) const {
+    u32 physical = 0;
+    const u8 *ram = m.ram ? m.ram(m.opaque) : nullptr;
+    return ram && m.data_page && m.data_page(m.opaque, c, pc, false, physical) ? load_be32(ram + physical) : 0;
+}
+
+void engine::step_in_place(core &c, run_state *rs) {
+    engine *const e = tls.self;
+    if (e->profile) c.profile_pc = static_cast<u32>(c.regs.pc);
+    if (e->exit_census) [[unlikely]] note_exit(c.regs.pc, e->census_word(c, c.regs.pc));
+    const u64 n = c.run(1);
+    rs->budget -= static_cast<i64>(n);
+    e->stats.interpreted += n;
+    e->stats.chain_instructions -= n; // (the budget's part of the chain's count is the interpreter's)
+    c.cycles -= n;                    // (which counted them itself)
+}
+
+void engine::note_guarded() { ++tls.self->stats.went_on[static_cast<u8>(exit_kind::guard)]; }
+
+bool engine::fill_in_place(core &c, run_state *rs) {
+    engine_thread_state &t = tls;
+    engine *const e = t.self;
+    if (!e || c.stopped || c.suspended || t.kicked || (jit::word_kicks && jit::leave_waits(c)) || e->rebuild_page != ~0u || rs->budget <= 0) return false;
+    const u64 at = c.regs.pc;
+    u32 physical{};
+    if (!e->m.code_page(e->m.opaque, c, at, physical)) {
+        ++e->stats.misses_stepped;
+        step_in_place(c, rs);
+        return true;
+    }
+    const bool sf = c.mode64();
+    const u64 store_key = (static_cast<u64>(static_cast<u32>(at)) << 32) | physical | (sf ? 1ull << 31 : 0);
+    const std::lock_guard held(e->lock);
+    block *b;
+    if (auto found = e->blocks.find(store_key); found != e->blocks.end()) b = found->second.get(), ++e->stats.misses_found;
+    else b = e->build(c, at, physical, sf), ++e->stats.misses_built;
+    return b && e->m.publish(e->m.opaque, static_cast<u32>(at), physical, e->best_p(b));
+}
+
+engine::onward engine::go_on(core &c, run_state *rs, exit_kind was) {
+    engine_thread_state &t = tls;
+    engine *const e = t.self;
+    if (!e || !in_place() || c.stopped || c.suspended || rs->budget <= 0 || t.kicked || t.exited || (jit::word_kicks && jit::leave_waits(c)) ||
+        t.epoch != e->epoch.load(std::memory_order_acquire) || e->specs_stale.load(std::memory_order_acquire) || e->rebuild_page != ~0u ||
+        e->any_done.load(std::memory_order_acquire))
+        return {};
+    if (c.ee_check) {
+        // The fixed clock's loop asks with the cycles counted; free running, asked here where one may be pending.
+        if (!e->free_running) return {};
+        c.ee_check = false;
+        if (std::atomic_ref<u8>(c.irq_hint).load(std::memory_order_acquire) && c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
+        if (c.stopped) return {};
+    }
+    const u64 pc = c.regs.pc;
+    if ((pc & 3) || (e->jit && !rn_off() && (c.regs.fpscr & 3) != t.rounding)) return {};
+    if (const u64 key = e->m.key(e->m.opaque, c); key != t.key) {
+        t.aperture = e->m.select(e->m.opaque, key);
+        t.key = key;
+        ++e->stats.contexts;
+        ++e->stats.switches_by_thread[c.regs.pir & 7];
+    }
+    t.window = t.aperture && e->m.window ? e->m.window(e->m.opaque) : nullptr;
+    if (!t.window) {
+        t.key = ~0ull; // the loop selects anew
+        return {};
+    }
+    const bool fold = e->m.fold_keys && e->m.fold_keys(e->m.opaque, c), fold_pc = fold && (~c.regs.msr & (MSR_IR | MSR_DR));
+    if ((pc >> 32) && (!fold_pc || (c.regs.msr & MSR_IR) || (pc & ~(KEY_BITS | 0x7fffffffull)))) return {};
+    const unsigned k = guards_attached ? (fp_off(c) ? 1u : 0u) | (vec_off(c) ? 2u : 0u) : 0u;
+    run_state *const to = contexts[k];
+    if (to != rs) {
+        to->budget = rs->budget, to->ram = rs->ram, to->m = rs->m;
+        to->entry_sp = rs->entry_sp, to->entry_lr = rs->entry_lr;
+        to->exit = exit_kind::none, to->left_op = 0;
+        t.active = t.last = to;
+        if (k) ++e->stats.fp_off_entries;
+        ++e->stats.context_entries[k];
+    }
+    to->at = nullptr;
+    to->aperture = t.aperture, to->window = t.window;
+    to->fold = fold, to->fold_pc = k ? false : fold_pc; // (engine::enter's)
+    if (e->profile) c.profile_pc = static_cast<u32>(pc);
+    void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
+    t.entered_code = p[-1], t.entered_pc = pc;
+    ++e->stats.went_on[static_cast<u8>(was) & 15];
+    return {to, t.aperture, p};
 }
 
 // A compile's result attached to its block (under the lock).
@@ -1993,6 +2282,33 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
     c.regs.pc = nb->ea;
     ++stats.back_edge_events;
 }
+
+void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
+    const std::lock_guard held(lock);
+    const jit::native_block *nb = nullptr;
+    const auto holds = [&](const jit::native_block *b) {
+        return b && pc >= reinterpret_cast<uintptr_t>(b->code) && pc < reinterpret_cast<uintptr_t>(b->code) + b->code_bytes;
+    };
+    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin() && holds(std::prev(found)->second))
+        nb = std::prev(found)->second;
+    for (size_t g = graveyard.size(); !nb && g-- > 0;)
+        if (holds(graveyard[g]->native.get())) nb = graveyard[g]->native.get();
+    const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
+    if (!at) {
+        std::fprintf(stderr, "[ppc-jit] a unit's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
+        std::abort();
+    }
+    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG]);
+    auto *const rs = reinterpret_cast<run_state *>(gprs[HOST_RS_REG]);
+    restore_site(c, *at, gprs, simd);
+    const jit::native_block::segment sg =
+        at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
+    c.regs.pc = nb->sf ? sg.ea + 4ull * at->instruction : zext32(sg.ea + 4ull * at->instruction);
+    if (!nb->free_layout) rs->budget += static_cast<i64>(sg.n - at->instruction); // (on_guard stored the register's)
+    else if (nb->mir ? jit::block_count : jit::cycle_tally) rs->count += static_cast<i64>(sg.n - at->instruction);
+}
+
+void engine::chain_fpcr_back() { set_host_fpcr(tls.fpcr); }
 
 void engine::link_native(block *b) {
     // The CI's links to it: on to its native code.
@@ -2236,6 +2552,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
 
 void engine::enqueue(core &c, block *b, u64 store_key) {
     compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
+    note_traced(b->physical >> 12);
     if (traces) {
         job.t = build_trace(c, *b);
         job.traced = !job.t.segments.empty();
@@ -2243,7 +2560,7 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
             if (const u32 page = seg.physical >> 12; page != (b->physical >> 12)) {
                 bool listed = false;
                 for (const auto &[p, g] : job.pages) listed |= p == page;
-                if (!listed) job.pages.push_back({page, page_generation[page]});
+                if (!listed) job.pages.push_back({page, page_generation[page]}), note_traced(page);
             }
     }
     {
@@ -2409,6 +2726,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
     L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
+    if (engine::in_place()) L.go_pc64 = engine::go_pc64_p(), L.go_ee = engine::go_ee_p();
     L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
     L.exit_event = static_cast<u8>(exit_kind::yield);
     L.exit_mode = static_cast<u8>(exit_kind::mode);
@@ -2515,6 +2833,7 @@ u64 engine::run(core &c, u64 budget) {
         rs.ram = m.ram(m.opaque);
         rs.m = &m;
         rs.exit = exit_kind::none;
+        rs.left_op = 0;
         mine.active = &rs;
         // A kick while the loop was outside a chain: the run ends here.
         if (jit::word_kicks && jit::leave_asked(c)) mine.kicked = true;
@@ -2541,6 +2860,12 @@ u64 engine::run(core &c, u64 budget) {
         mine.entered_code = p[-1];
         mine.entered_pc = pc;
         enter(c, rs, reinterpret_cast<handler>(p[-1]), reinterpret_cast<const cell *>(p[-2]));
+        ++stats.chains_ended[static_cast<u8>(rs.exit) & 15];
+        if (exit_census) {
+            if (rs.exit == exit_kind::mode || rs.exit == exit_kind::ee) note_mode_exit(rs.left_op);
+            // Where the others happened, by kind: the PC each left at.
+            note_place(rs.exit, c.regs.pc, pc);
+        }
         if (jit::word_kicks && jit::leave_asked(c)) mine.kicked = true;
         if (mine.kicked) {
             // A kick took the budget: what it took back, and out (the chain left at its next charge,
@@ -2624,14 +2949,7 @@ u64 engine::run(core &c, u64 budget) {
             case exit_kind::interp:
                 ++stats.interp_exits;
                 ++stats.exits_by_thread[c.regs.pir & 7];
-                if (exit_census) {
-                    // The word too, read through a data translation (which raises nothing) from RAM as it is.
-                    u32 word = 0, physical = 0;
-                    if (const u8 *ram = m.ram ? m.ram(m.opaque) : nullptr;
-                        ram && m.data_page && m.data_page(m.opaque, c, c.regs.pc, false, physical))
-                        word = load_be32(ram + physical);
-                    note_exit(c.regs.pc, word);
-                }
+                if (exit_census) note_exit(c.regs.pc, census_word(c, c.regs.pc));
                 if (ci_watched(c.regs.pc)) {
                     // Watched: the block at the exit, and what the aperture holds for it now.
                     u32 physical{};
@@ -2812,6 +3130,7 @@ void engine::invalidate_page(u32 physical_page) {
     const std::lock_guard held(lock);
     ++page_generation[physical_page];
     built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
+    traced_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
     // Traces through this page from blocks on others: those blocks' pages go too (their aperture
     // slots with them), so that no native code runs this page's old instructions.
     if (auto cover = trace_cover.find(physical_page); cover != trace_cover.end()) {
@@ -2846,7 +3165,7 @@ void engine::invalidate_page(u32 physical_page) {
 
 void engine::invalidate_all() {
     const std::lock_guard held(lock);
-    for (u32 i = 0; i < (1u << 20) / 64; ++i) built_pages[i].store(0, std::memory_order_relaxed);
+    for (u32 i = 0; i < (1u << 20) / 64; ++i) built_pages[i].store(0, std::memory_order_relaxed), traced_pages[i].store(0, std::memory_order_relaxed);
     pending_links.clear();
     for (auto &[key, b] : blocks) graveyard.push_back(std::move(b));
     blocks.clear();
@@ -2972,7 +3291,7 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     active->exit = exit_kind::interp;
     ++stats.slow_accesses;
     lock.unlock();
-    PPC_CI_LONGJMP(active->jump);
+    PPC_CI_LONGJMP(*static_cast<decltype(active->jump) *>(tls.jump));
 }
 
 // A fault at a native access site: as the CI's (a RAM page mapped and the access retried, else the
@@ -3079,7 +3398,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     active->exit = exit_kind::interp;
     ++stats.native_slow;
     lock.unlock();
-    PPC_CI_LONGJMP(active->jump);
+    PPC_CI_LONGJMP(*static_cast<decltype(active->jump) *>(tls.jump));
 }
 
 // XBOX360_EXIT_CENSUS=1: every 16th exit to the interpreter's address, in a ring of the last 64K
@@ -3105,6 +3424,20 @@ void engine::note_exit(u64 pc, u32 word) {
     } else g_exits_by_op[1023].fetch_add(1, std::memory_order_relaxed);
     exit_ring[(n >> 4) & (EXIT_RING - 1)].store(pc | 1, std::memory_order_relaxed);
     exit_words[(n >> 4) & (EXIT_RING - 1)].store(u64{word} | u64{static_cast<u32>(pc)} << 32, std::memory_order_relaxed);
+}
+
+// The CI's mode and ee exits by instruction (their words: rfid, sc, mtmsr...; 0: native code's own), all of them.
+static std::atomic<u64> g_mode_exits[64];
+static std::atomic<u32> g_mode_exit_words[64];
+void engine::note_mode_exit(u32 word) {
+    const u32 op = word & 0xfc0007ff; // the primary and extended opcodes
+    for (u32 i = 0; i < 64; ++i) {
+        u32 have = g_mode_exit_words[i].load(std::memory_order_relaxed);
+        if (!have && !g_mode_exits[i].load(std::memory_order_relaxed) && g_mode_exit_words[i].compare_exchange_strong(have, op)) have = op;
+        if (have != op) continue;
+        g_mode_exits[i].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
 }
 
 void engine::dump_native_map(const char *path) {
@@ -3139,7 +3472,42 @@ void engine::dump_native_map(const char *path) {
     std::fprintf(stderr, "[ppc ci] %zu native blocks mapped to %s\n", by_code.size(), path);
 }
 
+// The PCs chains ended at, a kind at a time: one in 8, up to 64K places a kind.
+static std::mutex g_places_lock;
+static std::unordered_map<u64, u64> g_places[16];
+void engine::note_place(exit_kind kind, u64 pc, u64 from) {
+    static std::atomic<u32> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) & 7) return;
+    const std::lock_guard held(g_places_lock);
+    auto &m = g_places[static_cast<u8>(kind) & 15];
+    if (m.size() < 65536) ++m[kind == exit_kind::mode || kind == exit_kind::ee ? from : pc];
+}
+static void print_places() {
+    static const char *const names[16] = {"none", "miss", "budget", "interp", "pc64", "stale", "hot", "guard", "ee", "event", "mode", "yield"};
+    const std::lock_guard held(g_places_lock);
+    for (u32 k = 0; k < 12; ++k) {
+        u64 all = 0;
+        std::vector<std::pair<u64, u64>> top;
+        for (const auto &[pc, count] : g_places[k]) top.emplace_back(count, pc), all += count;
+        if (!all) continue;
+        std::sort(top.rbegin(), top.rend());
+        std::fprintf(stderr, "[ppc ci] %s, %s (%zu places):", names[k], k == 8 || k == 10 ? "chains entered at" : "at", top.size());
+        for (size_t i = 0; i < top.size() && i < 14; ++i)
+            std::fprintf(stderr, " %llx %.1f%%", static_cast<unsigned long long>(top[i].second), 100.0 * static_cast<double>(top[i].first) / static_cast<double>(all));
+        std::fprintf(stderr, "\n");
+    }
+}
+
 void engine::print_exit_census() const {
+    print_places();
+    std::fprintf(stderr, "[ppc ci] mode and ee exits, by instruction:");
+    for (u32 i = 0; i < 64; ++i)
+        if (const u64 n = g_mode_exits[i].load(std::memory_order_relaxed)) {
+            const u32 word = g_mode_exit_words[i].load(std::memory_order_relaxed);
+            const op_entry *e = word ? decode(word) : nullptr;
+            std::fprintf(stderr, " %s %llu", !word ? "native" : e ? e->name : "?", static_cast<unsigned long long>(n));
+        }
+    std::fprintf(stderr, "\n");
     {
         std::vector<std::pair<u64, unsigned>> ops;
         u64 all = 0;
@@ -3182,6 +3550,18 @@ void engine::print_stats() const {
     if (const u64 charged = device_charges.load(std::memory_order_relaxed))
         std::fprintf(stderr, "[ppc-ci] free running: %llu device accesses through the machine charged %u cycles each (inline ones too, uncounted here)\n",
                      static_cast<unsigned long long>(charged), device_cycles);
+    {
+        static const char *const names[16] = {"none", "miss", "budget", "interp", "pc64", "stale", "hot", "guard", "ee", "event", "mode", "yield"};
+        u64 all = 0;
+        for (const u64 n : s.chains_ended) all += n;
+        std::fprintf(stderr, "[ppc-ci] chains ended, every way into C: %llu:", static_cast<unsigned long long>(all));
+        for (u32 i = 0; i < 12; ++i)
+            if (s.chains_ended[i]) std::fprintf(stderr, " %s %llu", names[i], static_cast<unsigned long long>(s.chains_ended[i]));
+        std::fprintf(stderr, "; went on in place:");
+        for (u32 i = 0; i < 12; ++i)
+            if (s.went_on[i]) std::fprintf(stderr, " %s %llu", names[i], static_cast<unsigned long long>(s.went_on[i]));
+        std::fprintf(stderr, "\n");
+    }
     std::fprintf(stderr,
                  "[ppc-ci] blocks %llu (cells %llu, interpreter cells %llu), chain instructions %llu, interpreted %llu; "
                  "exits: miss %llu budget %llu interp %llu pc64 %llu; invalidated %llu; context switches %llu; "

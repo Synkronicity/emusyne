@@ -184,6 +184,10 @@ struct bus {
     // next instruction: the machine takes a pending external interrupt now
     // (core::take_external_interrupt), as the hardware takes it there. Optional.
     void (*external_check)(void *ctx, core &who){};
+    // Free running, a thread asked to leave its chain (jit::ask_leave), stopped at a block's entry: its own interrupts taken
+    // where that is all there is to do, and true: the chain goes on at its pc. False: it leaves (another thread's turn, the
+    // end of the slice or the frame), asked still. Optional.
+    bool (*asked_in_place)(void *ctx, core &who){};
     // A CTRL write (SPR 152) by thread `who`: the machine suspends and resumes threads. Without one,
     // the write is kept and reported.
     void (*ctrl_written)(void *ctx, struct core &who, u32 value){};
@@ -618,6 +622,8 @@ inline constexpr bool word_kicks = false;
 #endif
 inline constexpr u64 LEAVE_SHIFT = 5 * 5 * 4096;
 inline void ask_leave(core &c) { std::atomic_ref<u64>(c.leave_ask).store(LEAVE_SHIFT, std::memory_order_release); }
+// Whether it is asked, left so.
+inline bool leave_waits(core &c) { return std::atomic_ref<u64>(c.leave_ask).load(std::memory_order_acquire) != 0; }
 // Whether it was asked, the word cleared: a full barrier where it was, so what the asker wrote before is seen after.
 inline bool leave_asked(core &c) {
     std::atomic_ref<u64> word(c.leave_ask);
