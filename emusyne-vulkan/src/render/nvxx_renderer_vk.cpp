@@ -3271,7 +3271,15 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         gpu_surface *target{};
         colour_write writing{};
         u32 first_index{}, index_count{};
+        bool four_by_four{};
+        u32 vertex_base{};
     } run;
+    // A draw whose records are the corners of quads, in order, four by four.
+    const auto four_by_four = [](const NVxx::graphics::draw_capture_t &command, const prepared_draw &draw) {
+        return draw.assembly == topology::triangles && command.elements.empty() && command.parts.empty() &&
+               draw.vertex_base < 1u << 24 &&
+               (command.prim == 8 ? command.records % 4 == 0 : command.prim > 5 && command.records == 4);
+    };
     const auto end_run = [&] {
         if (!run.command) return;
         vkCmdDrawIndexed(command_buffer, run.index_count, 1, run.first_index, 0, 0);
@@ -3335,7 +3343,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 draws[next_draw].first_index == run.first_index + run.index_count &&
                 !draws[next_draw].alone && !work.sampled_targets.empty() &&
                 !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next) &&
-                !(mirror_on && (run.target->is_twin || run.target->twin))) {
+                !(mirror_on && (run.target->is_twin || run.target->twin)) &&
+                (run.target->sixths == scale_one ||
+                 (four_by_four(*next, draws[next_draw]) == run.four_by_four &&
+                  (!run.four_by_four || (draws[next_draw].vertex_base - run.vertex_base) % 4 == 0)))) {
                 run.index_count += draws[next_draw++].index_count;
                 drew(*next, run.target, run.writing);
                 continue;
@@ -3867,27 +3878,44 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                     if (target->sixths != scale_one) {
                         push.flags |= 32u;
+                        // Flag bit 23, an upright rectangle covers the card's pixels: not into a multisampled target,
+                        // which the card covers sample by sample.
+                        const bool whole_pixels = across == sixths && down == sixths;
                         // nvxx.vert: an untextured fill's edges on pixel centres cover those pixels whole.
                         bool textured = false;
                         for (u32 stage = 0; stage < 4; ++stage) textured = textured || (command.stages[stage].control0 & (1u << 30)) != 0;
                         // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
                         if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
                             command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
+                            // In a small target, an effect the title builds from its own last one (Knight's Apprentice's
+                            // ripples), every such rectangle is a picture.
+                            bool pictures = !draw.screen_shape || !whole_pixels || tiny_size(target->width, target->height, 0);
                             push.flags |= command.records << 18;
                             push.line_width = static_cast<f32>(draw.vertex_base); // which only lines have
                             for (u32 stage = 0; stage < 4; ++stage)
                                 if (((sampled >> stage) & 1) && (command.stages[stage].control0 & (1u << 30)) &&
                                     !compares_reads(command, stage)) {
                                     const auto &info = states[draw.state_index].tex_info[stage];
+                                    pictures = true;
                                     push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
                                     if (console_sources) [[unlikely]]
                                         if (const gpu_surface *source = sampled_surface(command.stages[stage]);
                                             source && source->sixths == scale_one)
                                             push.pass_sizes[stage] = 1u << 15; // nvxx.vert console_picture
                                 }
+                            // One rectangle of a texture's own texels: a sprite, smoothed inside as before (bit 24), not
+                            // read by the card's pixels as a draw of many is (nvxx_stage.glsl).
+                            if (!pictures) push.flags = (push.flags & ~0x1c0000u) | 0x1000000u;
+                            else if (whole_pixels) push.flags |= 0x800000u;
                         }
                         // Not a picture drawn from another: pass_coordinates places those (Silent Hill 2's pause, a scene's copy).
-                        if ((push.flags & 0x1c0000u) == 0u && (!textured || draw.screen_shape)) push.flags |= 0x200000u;
+                        if ((push.flags & 0x1c0000u) == 0u && (!textured || draw.screen_shape)) {
+                            push.flags |= 0x200000u;
+                            if (!odd && whole_pixels && four_by_four(command, draw)) { // nvxx.vert on_upright_quad
+                                push.flags |= 0x800000u;
+                                push.line_width = static_cast<f32>(draw.vertex_base);
+                            }
+                        }
                         // From the clip itself, not the scissor rounded to whole pixels at 5/3.
                         const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
                         const bool clipped = clip.clip_w && clip.clip_h;
@@ -3955,7 +3983,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     if (draw.assembly == topology::line_quads)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)
-                        run = {&command, target, writing, first_index, index_count};
+                        run = {&command, target, writing, first_index, index_count, four_by_four(command, draw), draw.vertex_base};
                     else if (odd && draw.wrap)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else

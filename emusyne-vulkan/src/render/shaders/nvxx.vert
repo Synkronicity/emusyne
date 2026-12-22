@@ -163,8 +163,31 @@ bool flat_face(uint record, vec4 p) {
     return last && record >= 2u && flat_with(record - 2u, p);
 }
 
+// Whether a corner of a draw of quads (pc.flags bit 23: records four by four from pc.line_width), drawn without
+// perspective, is one of an upright rectangle's: each of the four at one of two columns and one of two rows.
+bool on_upright_quad(uint record, vec4 p, out vec4 quad) {
+    quad = vec4(0.0);
+    if ((pc.flags & 0x1c0000u) != 0u || !(p.w == 1.0 || isinf(p.w))) return false;
+    const uint base = uint(pc.line_width), first = (base + (record - base) / 4u * 4u) * 9u;
+    vec2 low = vec2(1e9), high = vec2(-1e9);
+    for (uint k = 0u; k < 4u; ++k) {
+        const vec2 xy = trunc(transformed[first + k * 9u].xy * 16.0) / 16.0;
+        low = min(low, xy);
+        high = max(high, xy);
+    }
+    for (uint k = 0u; k < 4u; ++k) {
+        const vec2 xy = trunc(transformed[first + k * 9u].xy * 16.0) / 16.0;
+        if ((xy.x != low.x && xy.x != high.x) || (xy.y != low.y && xy.y != high.y)) return false;
+    }
+    quad = vec4(ceil(low - 0.5), ceil(high - 0.5));
+    return true;
+}
+
 void main() {
     v_snap = vec2(0.0);
+    screen_pass pass;
+    pass.is = false;
+    vec4 quad = vec4(0.0);
     const bool widened = (pc.flags & 64u) != 0u;
     const uint corner = uint(gl_VertexIndex) % 6u;
     const uvec2 segment = widened ? segments[uint(gl_VertexIndex) / 6u] : uvec2(0u);
@@ -220,6 +243,15 @@ void main() {
         }
     } else if ((pc.flags & 32u) != 0u) {
         const vec2 before = xy;
+        // An upright rectangle in the screen's own pixels covers what it covers at the card's size, the pixels whose
+        // centers lie in it: its edges go to those pixels'. Between an edge and the pixel's, finer pixels showed what the
+        // card never does: Phantom Crash's panels overlap by two rows, the dark last rows of one coming out above the
+        // next; Dynasty Warriors 5 stretches a 512x448 picture to 639 pixels, past whose end lies a gray column.
+        if ((pc.flags & 0x1c0000u) != 0u) pass = find_pass();
+        // An edge past the surface's end covers nothing more and stays: a copy of the whole picture keeps its coordinates to
+        // the last bit (Silent Hill 2's pause copies its own last frame each frame).
+        if ((pc.flags & 0x800000u) != 0u && (pass.is || on_upright_quad(record, p, quad)))
+            xy = mix(xy, ceil(xy - 0.5), lessThan(xy, round(pc.surface_size)));
         xy = mix(xy, vec2(0.0), equal(xy, vec2(0.5)));
         // So does any edge of a fill drawn in the screen's own pixels (w of 1, or an RHW of 0), untextured or found so
         // (screen_shape_draw): on a pixel centre (k + 0.5) at the card's size it covers that pixel whole, a top or left
@@ -302,12 +334,13 @@ void main() {
     gl_PointSize = (pc.flags & 128u) != 0u ? max(1.0, transformed[at + 8u].x * pc.point_size) : pc.point_size;
     v_diffuse_flat = transformed[at + 1u];
     v_specular_flat = transformed[at + 2u];
+    // Such a rectangle's pixels, first and past the last, for its fragments (nvxx_stage.glsl), which read this color flat
+    // shaded only.
+    if ((pc.flags & 0x800010u) == 0x800000u) v_specular_flat = quad;
     v_diffuse = transformed[at + 1u] * q;
     v_specular = transformed[at + 2u] * q;
     v_fog = transformed[at + 3u] * q;
     const bool drawn_from_target = (pc.flags & 0x1c0000u) != 0u;
-    screen_pass pass;
-    if (drawn_from_target) pass = find_pass();
     if (drawn_from_target && pass.is) {
         v_tex0 = pass_coordinates(pass, at, xy, xy - v_snap, 0u);
         v_tex1 = pass_coordinates(pass, at, xy, xy - v_snap, 1u);
