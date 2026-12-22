@@ -703,6 +703,16 @@ void xenos_renderer::save_interp_cache() const {
     if (!interp_cache || interp_cache_path.empty() || !cache_data(device, interp_cache, data) || data.size() <= interp_cache_bytes) return;
     write_file(interp_cache_path, data);
     interp_cache_bytes = data.size();
+    // A build whose interpreter's shaders are others leaves its file (~25 MB): the two newest of this device's kept.
+    const std::filesystem::path own = interp_cache_path;
+    const std::string name = own.filename().string(), before = "xenos-interpreter-", after = name.substr(std::min(name.size(), before.size() + 16));
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    std::error_code none;
+    for (const auto &f : std::filesystem::directory_iterator(own.parent_path(), none))
+        if (const std::string n = f.path().filename().string(); n.size() == name.size() && n != name && n.starts_with(before) && n.ends_with(after))
+            files.emplace_back(f.last_write_time(none), f.path());
+    std::sort(files.rbegin(), files.rend());
+    for (size_t i = 1; i < files.size(); ++i) std::filesystem::remove(files[i].second, none);
 }
 
 void xenos_renderer::wait_interp() {
