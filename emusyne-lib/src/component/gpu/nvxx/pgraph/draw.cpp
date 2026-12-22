@@ -1,4 +1,5 @@
 #include "../nvxx.h"
+#include "helpers/report_unmodelled.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -249,11 +250,15 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
     }
     if (method >= 0x1500 && method < 0x16a0 && legacy_attribute_method(pgraph, method, parameter)) return method_outcome::applied;
     if (method >= 0x1720 && method < 0x1760) {
-        pgraph.vertex_arrays[(method - 0x1720) / 4].offset = parameter;
+        u32 &offset = pgraph.vertex_arrays[(method - 0x1720) / 4].offset;
+        if (pgraph.primitive_mode && offset != parameter) [[unlikely]] keep_arrays();
+        offset = parameter;
         return method_outcome::applied;
     }
     if (method >= 0x1760 && method < 0x17a0) {
-        pgraph.vertex_arrays[(method - 0x1760) / 4].format = parameter;
+        u32 &format = pgraph.vertex_arrays[(method - 0x1760) / 4].format;
+        if (pgraph.primitive_mode && format != parameter) [[unlikely]] keep_arrays();
+        format = parameter;
         return method_outcome::applied;
     }
     if (method != 0x17fc) return method_outcome::not_mine;
@@ -269,6 +274,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
         if (!pgraph.primitive_mode) {
             pgraph.inline_array.clear();
             pgraph.inline_elements.clear();
+            pgraph.moved_arrays.clear();
             pgraph.arrays_count = 0;
         }
         pgraph.primitive_mode = parameter & 0xf;
@@ -277,6 +283,10 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
         return method_outcome::applied;
     }
     // END.
+    if (!pgraph.moved_arrays.empty()) [[unlikely]] {
+        ranges_to_elements();
+        draw_moved_arrays();
+    }
     if (pgraph.arrays_count) {
         if (host.capture_render_commands) draw_from_arrays(pgraph.arrays_count, pgraph.arrays_start, nullptr);
         pgraph.arrays_count = 0;
@@ -445,6 +455,43 @@ bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_
         source.bytes += static_cast<size_t>(end - begin);
     }
     return true;
+}
+
+// The card fetches each vertex as its index or range comes, from where the arrays are then: a primitive's vertices so
+// far keep theirs when a method moves an array before the next (Avatar: The Last Airbender opens one list of quads and
+// points the arrays at each of its particles in turn, vertices 0 to 3 of every one). The draws wait for the END.
+void core::keep_arrays() {
+    for (u32 i = 0; i < pgraph.arrays_count && pgraph.inline_elements.size() < (1u << 20); ++i)
+        pgraph.inline_elements.push_back(pgraph.arrays_start + i);
+    pgraph.arrays_count = 0;
+    const u32 end = static_cast<u32>(pgraph.inline_elements.size());
+    if (end > (pgraph.moved_arrays.empty() ? 0 : pgraph.moved_arrays.back().end))
+        pgraph.moved_arrays.push_back({end, pgraph.vertex_arrays});
+}
+
+void core::draw_moved_arrays() {
+    const u32 op = pgraph.primitive_mode, corners = op == 1 ? 1 : op == 2 ? 2 : op == 5 ? 3 : op == 8 ? 4 : 0;
+    const bool whole = corners && std::ranges::all_of(pgraph.moved_arrays, [&](const auto &moved) { return moved.end % corners == 0; });
+    if (!whole)
+        report_unmodelled(model.name, "vertex arrays moved within a strip, a fan or one primitive (its op): all read from where they were last", op);
+    else {
+        const auto last = pgraph.vertex_arrays;
+        const u32 *elements = pgraph.inline_elements.data();
+        const u32 count = static_cast<u32>(pgraph.inline_elements.size());
+        u32 at = 0;
+        const auto draw_to = [&](u32 end) {
+            if (host.capture_render_commands && end > at) draw_from_arrays(end - at, 0, elements + at);
+            at = end;
+        };
+        for (const auto &moved : pgraph.moved_arrays) {
+            pgraph.vertex_arrays = moved.arrays;
+            draw_to(moved.end);
+        }
+        pgraph.vertex_arrays = last;
+        draw_to(count);
+        pgraph.inline_elements.clear();
+    }
+    pgraph.moved_arrays.clear();
 }
 
 void core::draw_from_arrays(u32 count, u32 first, const u32 *elements) {
