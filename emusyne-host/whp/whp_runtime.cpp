@@ -929,6 +929,7 @@ void apic_configure() {
     my_apic().configured = true;
 }
 
+std::atomic<uint64_t> put_back{}; // exceptions that came with the flush stub's address (whp_resident_page_fault)
 inline void flush_this_tlb() {
     uint64_t root;
     asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
@@ -2372,6 +2373,18 @@ void set_vp_register(unsigned vp, unsigned n, uint64_t value) {
 }
 
 extern "C" bool whp_resident_page_fault(fault_context *context) {
+    // The host sends a stopped VP through whp_tlb_flush by its RIP (the run loop). One stopped while an exception was still
+    // being delivered (the first ones, their stack not mapped until then) takes it after that, with the stub's address for its
+    // own: back to where it was, which the host pushed (the stub has not run), and flushed here. The handler had known nothing
+    // of that address: a run in some forty ended so as the Xbox 360's threads first ran. (Not the push's own fault; and an
+    // interrupt goes back to the stub.)
+    if (context->pc == reinterpret_cast<uintptr_t>(&whp_tlb_flush) && context->error != fault_context::timer_interrupt &&
+        context->error != fault_context::wake_interrupt && !(context->error < 0x10000 && context->address - (context->gpr[4] - 8) < 8)) {
+        context->pc = *reinterpret_cast<const uint64_t *>(context->gpr[4]);
+        context->gpr[4] += 8;
+        flush_this_tlb();
+        put_back.fetch_add(1, std::memory_order_relaxed);
+    }
     // A write to one of this VP's guard pages: its handler (armed), else a stale translation, now gone (the fault
     // invalidated it): on.
     // (A #PF's error word only: an interrupt's or exception's is a sentinel near ~0, whose bit 1 may be set (the wake
@@ -2924,6 +2937,8 @@ bool shutdown() {
         std::fprintf(stderr, "[whp] kicks: %llu taken inside the VM, %llu through the host, %llu joined one not taken yet\n",
                      (unsigned long long)apic.stats.kicks_in_vm, (unsigned long long)apic.stats.kicks_by_host,
                      (unsigned long long)apic.stats.kicks_joined);
+        if (const uint64_t n = put_back.load())
+            std::fprintf(stderr, "[whp] exceptions delivered after a stop for a TLB flush, put back where they were: %llu\n", (unsigned long long)n);
         std::fprintf(stderr, "[whp] host services by id:");
         for (size_t i = 0; i != state.calls_by_service.size(); ++i)
             if (const uint64_t n = state.calls_by_service[i].load())
