@@ -472,6 +472,10 @@ void core::reset() {
     sync_resolves_from = sync_resolves ? std::max<u64>(1, std::strtoull(test_env("XBOX360_SYNC_RESOLVES"), nullptr, 0)) : 0;
     if (sync_resolves_from <= 1) sync_resolves_from = 0;
     profile_stop();
+    stall_stop();
+    // XBOX360_LATE_LEAST=0 (a test switch): a late frame's turns not bounded by its least, as before 2026-12-23.
+    late_least = !(test_env("XBOX360_LATE_LEAST") && test_env("XBOX360_LATE_LEAST")[0] == '0');
+    stall_watch_ms = test_env("XBOX360_STALL_WATCH") ? std::strtoull(test_env("XBOX360_STALL_WATCH"), nullptr, 0) : 0;
     profile_from = profile_to = 0;
     profile_trigger.clear();
     tlb_census_from = tlb_census_to = 0;
@@ -621,6 +625,10 @@ core::~core() {
     if (profile_thread.joinable()) {
         profile_running.store(false, std::memory_order_release);
         profile_thread.join();
+    }
+    if (stall_thread.joinable()) {
+        stall_running.store(false, std::memory_order_release);
+        stall_thread.join();
     }
     stop_workers();
     if (ram_in_layer) {
@@ -2262,6 +2270,15 @@ void core::run_free(u64 budget) {
     if (device_timeline) {
         // The device thread advances the machine to the frame's end, and rings thread 0 there:
         // until then this host thread runs thread 0, asleep while it has nothing to run.
+        // XBOX360_TEST_LATE_FRAMES=from,to,ms (a test switch): each frame from `from` to `to` begins that late, its thread held
+        // here first (as a cold shader compile or a picture written can hold it), so the timeline is at the frame's end before
+        // the frame's first turn.
+        if (static const char *late = test_env("XBOX360_TEST_LATE_FRAMES"); late) {
+            static const u64 from = std::strtoull(late, nullptr, 0), to = std::strchr(late, ',') ? std::strtoull(std::strchr(late, ',') + 1, nullptr, 0) : from,
+                             ms = std::strrchr(late, ',') ? std::strtoull(std::strrchr(late, ',') + 1, nullptr, 0) : 0;
+            if (frames >= from && frames <= to)
+                for (const u64 until = host_clock.counter() + host_clock.counter_hz * ms / 1000; host_clock.counter() < until;) emu_cpu_relax();
+        }
         free_end.store(end, std::memory_order_release);
         free_wake(DEVICE);
         if (core_mode) {
@@ -4095,6 +4112,12 @@ void core::core_loop(u32 w, u64 end) {
             core_slice_end[w] = core_runnable[t ^ 1] || free_bells[t ^ 1].rung.load(std::memory_order_seq_cst)
                                     ? host_clock.counter() + (core_spun[t ^ 1] ? core_slice_ticks / 4 : core_slice_ticks)
                                     : 0;
+            // A late frame's turns end by its least too. Its end was rung before its first turn (the timeline already there), the
+            // ring and the kick were spent on that turn, and nothing rings again: a thread spinning on the kernel's tick count, its
+            // sibling idle, had its next turn end only at a decrementer, 43 s later, the timeline standing at the frame's end all
+            // the while (Mirror's Edge's boot where Metal compiled the shaders afresh, 2026-12-23).
+            if (const u64 now = host_clock.counter(); least && now < least && late_least)
+                core_slice_end[w] = core_slice_end[w] ? std::min(core_slice_end[w], least) : least;
             tls_cpu = &threads[t];
             // Its spin hint hands the core over where the other had work at its last turn and did not end that turn at
             // a spin hint itself (two spinning would trade the core at every round of their loops).
@@ -5192,6 +5215,76 @@ void core::profile_end() {
         }
 }
 
+// Where each thread is and what it was asked, and the deadlines that end turns and sleeps (the stall reports': rt_hitch's and
+// XBOX360_STALL_WATCH's), read without locks: a diagnostic.
+void core::stall_report(u64 now) {
+    // Where each thread is and what it was asked, as this thread sees it (native code keeps most in registers; the block's
+    // address only with XBOX360_GUEST_PROFILE).
+    for (u32 t = 0; t < THREADS; ++t) {
+        const PPC::core &c = threads[t];
+        std::fprintf(stderr, "[xbox360 hitch]   t%u at %u, pc %010llx lr %010llx msr %016llx block %08x, ran %llu; asked %d hint %u rung %u asleep %u, "
+                             "pending %08x priority %02x, spin %u, slice end %lld us\n",
+                     t, free_where[t].load(std::memory_order_relaxed), static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
+                     static_cast<unsigned long long>(c.regs.msr), c.profile_pc, static_cast<unsigned long long>(c.cycles), PPC::jit::leave_waits(const_cast<PPC::core &>(c)) ? 1 : 0,
+                     c.irq_hint, free_bells[t].rung.load(std::memory_order_relaxed), free_bells[t].sleeping.load(std::memory_order_relaxed),
+                     IIC::pending(iic.blocks[t]), static_cast<u32>(IIC::priority(iic.blocks[t]) & 0xff), c.spin_yield,
+                     core_slice_end[t / 2] ? static_cast<long long>((static_cast<i64>(core_slice_end[t / 2]) - static_cast<i64>(now)) * 1'000'000 / static_cast<i64>(host_clock.counter_hz)) : -1);
+    }
+    // The waits that end a turn or a sleep, as microseconds from now (-1: none): each core's timer and slice end, each
+    // thread's decrementer and park; the timeline against the frame's end; the device and GPU threads' places.
+    const auto us = [&](u64 at) -> long long {
+        return at && at != ~0ull ? static_cast<long long>((static_cast<i64>(at) - static_cast<i64>(now)) * 1'000'000 / static_cast<i64>(host_clock.counter_hz)) : -1;
+    };
+    const u64 mc = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire), fe = free_end.load(std::memory_order_acquire);
+    std::fprintf(stderr, "[xbox360 hitch]   timeline %llu, frame end %lld us of machine time away, real time %lld us ahead; device at %u, GPU at %u; "
+                         "kicks %llu, taken in place %llu, steps %llu\n",
+                 static_cast<unsigned long long>(mc), static_cast<long long>((static_cast<i64>(fe) - static_cast<i64>(mc)) / 3200),
+                 static_cast<long long>((static_cast<i64>(rt_machine_at(now)) - static_cast<i64>(mc)) / 3200), free_where[DEVICE].load(std::memory_order_relaxed),
+                 free_where[GPUT].load(std::memory_order_relaxed), static_cast<unsigned long long>(free_kicks.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(asked_taken.load(std::memory_order_relaxed)), static_cast<unsigned long long>(free_steps.load(std::memory_order_relaxed)));
+    for (u32 w = 0; w < CORES; ++w)
+        std::fprintf(stderr, "[xbox360 hitch]   core %u: timer %lld us, slice end %lld us; t%u decrementer %lld us park %lld us runnable %d; t%u decrementer %lld us park %lld us runnable %d\n",
+                     w, us(core_timer_at[w]), us(core_slice_end[w]), 2 * w, us(dec_counter(threads[2 * w])), us(park_until[2 * w]), core_runnable[2 * w] ? 1 : 0,
+                     2 * w + 1, us(dec_counter(threads[2 * w + 1])), us(park_until[2 * w + 1]), core_runnable[2 * w + 1] ? 1 : 0);
+}
+
+void core::stall_start() {
+    host_call(+[](void *self) {
+        auto &m = *static_cast<core *>(self);
+        m.stall_running.store(true, std::memory_order_release);
+        m.stall_thread = std::thread([&m] {
+            u64 seen = ~0ull, since = m.host_clock.counter(), said = 0;
+            while (m.stall_running.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                const u64 now = m.host_clock.counter(), f = std::atomic_ref<u64>(m.frames).load(std::memory_order_relaxed);
+                if (f != seen) {
+                    seen = f, since = now, said = 0;
+                    continue;
+                }
+                const u64 ms = (now - since) * 1000 / m.host_clock.counter_hz;
+                if (ms < m.stall_watch_ms || (said && now - said < 5 * m.host_clock.counter_hz)) continue;
+                said = now;
+                char stamp[16];
+                wall_stamp(stamp);
+                std::fprintf(stderr, "[xbox360 stall] %s frame %llu has not ended for %llu ms\n", stamp, static_cast<unsigned long long>(f),
+                             static_cast<unsigned long long>(ms));
+                m.stall_report(now);
+            }
+        });
+        return 0;
+    }, this);
+}
+
+void core::stall_stop() {
+    if (!stall_thread.joinable()) return;
+    host_call(+[](void *self) {
+        auto &m = *static_cast<core *>(self);
+        m.stall_running.store(false, std::memory_order_release);
+        m.stall_thread.join();
+        return 0;
+    }, this);
+}
+
 // A gap between the game's pictures of XBOX360_HITCH_MS or more, logged as the next comes (the scan-out's
 // frame ends, so to a 60th of a second): its wall-clock time and length, the machine's time in it, each
 // thread's share of it running guest code and its speed (cycles emulated, asleep at 3.2 GHz), the time
@@ -5209,18 +5302,7 @@ void core::rt_hitch(u64 now) {
             wall_stamp(stamp);
             std::fprintf(stderr, "[xbox360 hitch] %s frame %llu: still no picture after %llu s\n", stamp,
                          static_cast<unsigned long long>(frames), static_cast<unsigned long long>(seconds));
-            // Where each thread is and what it was asked, as this thread sees it (native code keeps most in registers; the block's
-            // address only with XBOX360_GUEST_PROFILE).
-            for (u32 t = 0; t < THREADS; ++t) {
-                const PPC::core &c = threads[t];
-                std::fprintf(stderr, "[xbox360 hitch]   t%u at %u, pc %010llx lr %010llx msr %016llx block %08x, ran %llu; asked %d hint %u rung %u asleep %u, "
-                                     "pending %08x priority %02x, spin %u, slice end %lld us\n",
-                             t, free_where[t].load(std::memory_order_relaxed), static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr),
-                             static_cast<unsigned long long>(c.regs.msr), c.profile_pc, static_cast<unsigned long long>(c.cycles), PPC::jit::leave_waits(const_cast<PPC::core &>(c)) ? 1 : 0,
-                             c.irq_hint, free_bells[t].rung.load(std::memory_order_relaxed), free_bells[t].sleeping.load(std::memory_order_relaxed),
-                             IIC::pending(iic.blocks[t]), static_cast<u32>(IIC::priority(iic.blocks[t]) & 0xff), c.spin_yield,
-                             core_slice_end[t / 2] ? static_cast<long long>((static_cast<i64>(core_slice_end[t / 2]) - static_cast<i64>(now)) * 1'000'000 / static_cast<i64>(host_clock.counter_hz)) : -1);
-            }
+            stall_report(now);
         }
         return;
     }
@@ -5369,6 +5451,7 @@ u32 core::finish_frame() {
             std::fprintf(stderr, "[xbox360] GPU trace from frame %llu\n", static_cast<unsigned long long>(gpu_trace_from));
         }
     if (gpu_trace_to) xenos_gpu.cp.tracing.store(frames >= gpu_trace_from && frames < gpu_trace_to, std::memory_order_relaxed);
+    if (stall_watch_ms && frames == 1 && !stall_thread.joinable()) stall_start();
     if (profile_to) {
         if (frames == profile_from) profile_start();
         if (frames == profile_to) profile_stop();

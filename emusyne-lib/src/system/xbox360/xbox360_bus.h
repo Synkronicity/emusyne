@@ -1192,6 +1192,16 @@ struct core final : jsm_system {
     std::string profile_trigger;
     u64 profile_count{};
     std::thread profile_thread;
+    // XBOX360_STALL_WATCH=ms (a debugging aid): a host thread of its own that, while no frame ends for that long, prints where
+    // every thread stands and the deadlines that end turns and sleeps (stall_report), every 5 s: the frame's thread, which
+    // reports a stall otherwise, is the one standing in it.
+    std::thread stall_thread;
+    std::atomic<bool> stall_running{};
+    u64 stall_watch_ms{};
+    bool late_least{true};
+    void stall_start();
+    void stall_stop();
+    void stall_report(u64 now);
     std::atomic<bool> profile_running{};
     struct profile_counts {
         std::array<u64, 16> states{};
