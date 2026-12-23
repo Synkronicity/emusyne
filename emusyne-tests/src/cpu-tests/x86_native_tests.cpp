@@ -8760,7 +8760,7 @@ static void run_p2_x87_appfrand_distribution_contract() {
         memcpy(&jit_result, jit.mem + RESULT, sizeof jit_result);
         const auto native = jit.cpu.native_debug();
 
-        checks += 2;
+        checks += 3;
         if (ci_result != EXPECT_RETAIN || jit_result != EXPECT_RETAIN) {
             printf("FAIL p2-x87-appfrand-distribution %s: retained ci/jit=%u/%u "
                    "expected=%u\n", test.name, ci_result, jit_result, EXPECT_RETAIN);
@@ -8771,6 +8771,12 @@ static void run_p2_x87_appfrand_distribution_contract() {
                    "native=%llu/%llu\n", test.name,
                    static_cast<unsigned long long>(native.compiles),
                    static_cast<unsigned long long>(native.entries_native));
+            failures++;
+        }
+        // The caller takes the result live in ST0, a value only binary64 holds at PC=53 and 64, and stays compiled.
+        if (native.entries_ci > 100) {
+            printf("FAIL p2-x87-appfrand-distribution %s: left compiled code %llu times\n", test.name,
+                   static_cast<unsigned long long>(native.entries_ci));
             failures++;
         }
     }

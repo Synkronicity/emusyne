@@ -1364,7 +1364,8 @@
 #if defined(PC_CI_RUNTIME_PROFILES)
         e.profile_mark(PM_BLOCK_BODY);
 #endif
-        for (u32 n = 0; n < e.ncells; n++) {
+        // Code for 64-bit precision takes a register of either width: st_d holds them all.
+        for (u32 n = 0; n < e.ncells && nb->fp_variant != FPV_64; n++) {
             const u8 opcode = nb->cells[n].opcode;
             if (opcode >= 0xD8 && opcode <= 0xDF && !x87_status_inline_eligible(nb->cells[n])) {
                 e.req |= nb->fp_variant == FPV_32_WIDE
