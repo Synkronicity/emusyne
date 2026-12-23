@@ -41,6 +41,24 @@ vec4 xenos_window(const vec4 pos) {
     if ((vte & 16u) != 0u) p.z *= xenos_draw.scale.z;
     if ((vte & 32u) != 0u) p.z += xenos_draw.offset.z;
     if ((xenos_draw.control.y & 2u) != 0u) p.xy += xenos_draw.target.zw;
+    // The chip's setup unit snaps each vertex to PA_SU_VTX_CNTL's grid (control.y bits 8-9 its ROUND_MODE: truncate,
+    // round, to even, to odd; 10-12 its QUANT_MODE: 1/16, 1/8, 1/4, 1/2, 1 pixel; Xenia's notes), in its own pixel space
+    // (Direct3D's centres, before Vulkan's half pixel), after clipping: here those in front of the eye. The host snaps to
+    // its own finer grid (Metal's 1/256), where a rounding error ~1e-4 pixel apart moves a vertex a step: two passes that
+    // draw the same vertices through different viewports came apart. Mirror's Edge draws Faith's depth pre-pass at 2x
+    // MSAA through a viewport a quarter pixel over (639.75, 360.25, sample 0 on the 1x pixel's centre), its base pass at
+    // 1x through 640, 360, GEQUAL against the pre-pass less 1e-6: on the host about one vertex in five landed a 1/256 step
+    // off its twin, the triangles round it tilted by up to ~3e-6 in depth, failed, and her body had holes, others each
+    // frame. On the chip's 1/16 grid both passes' vertices land on the same points, a quarter pixel (4/16) apart.
+    if ((vte & 0x100u) != 0u || pos.w > 0.0) {
+        const uint quant = (xenos_draw.control.y >> 10) & 7u, rounding = (xenos_draw.control.y >> 8) & 3u;
+        const float steps = quant <= 4u ? float(16u >> quant) : 256.0; // 5-7: none on the 360 (R600's 1/256)
+        const vec2 q = p.xy * steps, f = floor(q), d = q - f;
+        const vec2 odd = mix(f + 1.0, f, equal(mod(f, 2.0), vec2(1.0))); // a tie to the odd neighbour
+        const vec2 r = rounding == 0u ? f : rounding == 1u ? floor(q + 0.5) : rounding == 2u ? roundEven(q) :
+                                         mix(mix(f, f + 1.0, greaterThan(d, vec2(0.5))), odd, equal(d, vec2(0.5)));
+        p.xy = r / steps;
+    }
     // Direct3D's pixel centres sit at whole coordinates, Vulkan's half a pixel in.
     if ((xenos_draw.control.y & 1u) != 0u) p.xy += 0.5;
     // Clipping off (PA_CL_CLIP_CNTL CLIP_DISABLE, control.y bit 2): nothing is clipped, a depth outside
