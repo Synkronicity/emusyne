@@ -404,6 +404,9 @@ struct render_command : command_slots, command_registers, command_fields {
     [[nodiscard]] bool depth_resolve() const { return what == kind::resolve && resolve_source() == 4; }
     // As new but for the registers, the memory of its lists kept.
     void reset() {
+        if (!std::exchange(fresh, false)) clear();
+    }
+    void clear() {
         clear_slots();
         auto constants = std::move(alu);
         auto copies = std::move(memory);
@@ -412,6 +415,55 @@ struct render_command : command_slots, command_registers, command_fields {
         alu = std::move(constants), memory = std::move(copies);
     }
     render_command *next_spare{}; // command_list's
+    // Cleared by whoever gave it back (command_list), and not captured into since: the capture's reset has nothing to clear.
+    bool fresh{};
+
+    // Its lines asked for ahead of their use, all at once. A record is ~100 lines of 64 bytes, long out of the caches when the
+    // renderer comes to it (the capturing thread runs a queue of batches ahead), and used again for the next capture as late:
+    // each line was waited for by itself, from memory that the GPU keeps busy too (a flag read of each of a batch's commands
+    // took 1,300 cycles a command, Red Dead Redemption's town).
+    // For the renderer: what it reads of a draw. The slots' lines are those a draw's own slots are in, so its masks are read:
+    // ask for those (ahead_masks) a few commands sooner.
+    void ahead_masks() const {
+        __builtin_prefetch(&vertex_slots);
+        ask(static_cast<const command_fields *>(this), sizeof(command_fields));
+    }
+    void ahead() const {
+        // The registers it reads: the first line of each part of the context (command_registers::context_at), a viewport's rest.
+        for (u32 b = 0; b < 8; ++b) __builtin_prefetch(&context[64 * b]);
+        __builtin_prefetch(&context[64 * 2 + 16]), __builtin_prefetch(&context[64 * 6 + 16]);
+        ask(&fetch, sizeof fetch + sizeof loops);
+        for (u32 w = 0; w < 3; ++w)
+            if (vertex_slots[w])
+                for (const u32 n : {32 * w + static_cast<u32>(std::countr_zero(vertex_slots[w])), 32 * w + 31 - static_cast<u32>(std::countl_zero(vertex_slots[w]))})
+                    __builtin_prefetch(&vertices[n]), __builtin_prefetch(&vertex_skip[n]), __builtin_prefetch(&vertex_keys[n]), __builtin_prefetch(&vertex_bytes[n]);
+        if (texture_slots) {
+            const u32 top = 31 - static_cast<u32>(std::countl_zero(texture_slots));
+            for (u32 n = 0; n <= top; n += 8) __builtin_prefetch(&texture_keys[n]);
+            for (u32 n = 0; n <= top; n += 16)
+                for (const void *at : std::initializer_list<const void *>{&textures[n], &texture_mips[n], &texture_links[n], &texture_link_view[n], &texture_pending[n],
+                                                                          &texture_overlay_begin[n], &texture_overlay_end[n]})
+                    __builtin_prefetch(at);
+        }
+        ask(alu.data(), std::min<size_t>(4 * alu.size(), 1024));
+        if (!memory.empty()) __builtin_prefetch(memory.data());
+    }
+    // For the capture: what it writes of any draw.
+    void ahead_to_write() const {
+        ask<1>(static_cast<const command_registers *>(this), sizeof(command_registers));
+        ask<1>(static_cast<const command_fields *>(this), sizeof(command_fields));
+        ask<1>(&vertex_slots, 64);
+        for (const void *at : std::initializer_list<const void *>{&vertices[80], &vertex_skip[80], &vertex_keys[88], &vertex_bytes[80], &textures, &texture_mips, &texture_keys,
+                                                                  &texture_keys[8], &texture_links, &texture_link_view, &texture_pending, &texture_overlay_begin, &texture_overlay_end})
+            __builtin_prefetch(at, 1);
+    }
+
+private:
+    template <int Write = 0>
+    static void ask(const void *from, size_t bytes) {
+        for (auto at = reinterpret_cast<uintptr_t>(from) & ~uintptr_t{63}, end = reinterpret_cast<uintptr_t>(from) + bytes; at < end; at += 64)
+            __builtin_prefetch(reinterpret_cast<const void *>(at), Write);
+    }
 };
 
 // Commands in order, each in a place of its own that it is captured into and never moved from; places are used again once
@@ -435,12 +487,16 @@ class command_list {
         if (!spares) return new render_command;
         render_command *c = spares;
         spares = std::exchange(c->next_spare, nullptr);
+        if (spares) spares->ahead_to_write();
         return c;
     }
     void give_back(size_t from) {
         if (from >= list.size()) return;
         render_command *first = nullptr, *last = list[from];
-        for (size_t n = from; n < list.size(); ++n) list[n]->reset(), list[n]->next_spare = first, first = list[n];
+        for (size_t n = from; n < list.size(); ++n) {
+            if (n + 4 < list.size()) list[n + 4]->ahead_masks();
+            list[n]->clear(), list[n]->fresh = true, list[n]->next_spare = first, first = list[n];
+        }
         list.resize(from);
         render_command *old = back_of->first.load(std::memory_order_relaxed);
         do last->next_spare = old;
@@ -497,10 +553,15 @@ public:
     void push_back(render_command &&c) {
         render_command *const to = take();
         *to = std::move(c);
-        to->next_spare = nullptr;
+        to->next_spare = nullptr, to->fresh = false;
         list.push_back(to);
     }
     void swap_places(size_t a, size_t b) { std::swap(list[a], list[b]); }
+    // For whoever goes through them in order, at command n: those to come asked for (render_command::ahead).
+    void look_ahead(size_t n) const {
+        if (n + 8 < list.size()) list[n + 8]->ahead_masks();
+        if (n + 4 < list.size()) list[n + 4]->ahead();
+    }
     void cut(size_t size) { give_back(size); } // those from `size` on given back
     void clear() { give_back(0); }
 };

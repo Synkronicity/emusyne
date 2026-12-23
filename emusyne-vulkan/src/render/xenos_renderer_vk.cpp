@@ -644,8 +644,8 @@ void xenos_renderer::say_memory(const char *when) const {
     for (const auto &[key, pool] : buffer_pool) idle_buffers += pool.size();
     for (const auto &[key, t] : targets) target_bytes += size_t{t.img.width} * t.img.height * t.img.samples * (t.depth ? 5 : t.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t.img.format == TARGET_FORMAT || t.img.format == PACKED10_FORMAT || t.img.format == VK_FORMAT_R32_SFLOAT ? 4 : 8);
     for (const auto &[base, m] : memories) copies += m.size;
-    for (const auto &[key, k] : kept_buffers) vertices += k.bytes;
-    for (const auto &[key, k] : kept_index_buffers) vertices += k.bytes;
+    kept_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
+    kept_index_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
     std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
                          "idle pools %zu MB (%zu images of %zu MB, %zu buffers), EDRAM targets %zu MB (%zu), resolves' copies %zu MB (%zu), vertices and indices %zu MB; "
                          "pipelines %zu, shaders %zu\n",
@@ -1486,8 +1486,9 @@ void xenos_renderer::teardown() {
     for (auto &[key, d] : decode_cache) free_image(d.img);
     decode_cache.clear();
     decode_cache_bytes = 0;
-    for (auto &[key, k] : kept_buffers)
+    kept_buffers.each([&](kept_buffer &k) {
         if (k.arena < 0) free_buffer(k.b);
+    });
     kept_buffers.clear();
     for (auto &a : vertex_arenas) {
         vmaClearVirtualBlock(a.block);
@@ -1495,7 +1496,7 @@ void xenos_renderer::teardown() {
         free_buffer(a.b);
     }
     vertex_arenas.clear();
-    for (auto &[key, k] : kept_index_buffers) free_buffer(k.b);
+    kept_index_buffers.each([&](kept_buffer &k) { free_buffer(k.b); });
     kept_index_buffers.clear();
     if (links_cropped || links_reversed)
         std::fprintf(stderr, "[xenos renderer] linked textures cut from their pictures %llu, their components reversed %llu\n",
@@ -5181,6 +5182,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     {
         size_t kept = 0;
         for (size_t n = 0; n < commands.size(); ++n) {
+            commands.look_ahead(n);
             auto &c = commands[n];
             if (c.what == X::render_command::kind::zpd) {
                 zpd_writes.push_back({kept, c.zpd_at, c.zpd_endian, c.zpd_extra, c.zpd_frame});
@@ -7210,14 +7212,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // (a later one naming the key again brought its bytes): freed when the batch retires.
     const auto drop_kept = [&](const X::render_command &c) {
         for (u64 key : c.drop_buffers)
-            if (const auto it = kept_buffers.find(key); it != kept_buffers.end()) {
-                for (const auto &o : it->second.also) made.slices.emplace_back(o.arena, o.slice);
-                if (it->second.arena >= 0) made.slices.emplace_back(static_cast<u32>(it->second.arena), it->second.slice);
-                else made.buffers.push_back(it->second.b);
-                kept_buffers.erase(it);
-            } else if (const auto index = kept_index_buffers.find(key); index != kept_index_buffers.end()) {
-                made.buffers.push_back(index->second.b);
-                kept_index_buffers.erase(index);
+            if (const auto *k = kept_buffers.find(key)) {
+                for (const auto &o : k->also) made.slices.emplace_back(o.arena, o.slice);
+                if (k->arena >= 0) made.slices.emplace_back(static_cast<u32>(k->arena), k->slice);
+                else made.buffers.push_back(k->b);
+                kept_buffers.erase(key);
+            } else if (const auto *index = kept_index_buffers.find(key)) {
+                made.buffers.push_back(index->b);
+                kept_index_buffers.erase(key);
             }
     };
     struct drops_after {
@@ -7230,6 +7232,13 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     } last_drops{drop_kept, commands};
     const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
+        commands.look_ahead(n);
+        if (n + 2 < commands.size()) {
+            const auto &soon = commands[n + 2];
+            for (u32 w = 0; w < 3; ++w)
+                if (soon.vertex_slots[w]) kept_buffers.ahead(soon.vertex_keys[32 * w + static_cast<u32>(std::countr_zero(soon.vertex_slots[w]))]);
+            kept_index_buffers.ahead(soon.index_key);
+        }
         if (n) drop_kept(commands[n - 1]);
         last_drops.n = n + 1;
         struct stamp_after {
@@ -7665,7 +7674,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const u32 slot = streams[s];
             const u64 key = c.vertex_keys[slot];
             const i32 m = c.vertices[slot];
-            if (!key || m < 0 || kept_buffers.count(key)) continue;
+            if (!key || m < 0 || kept_buffers.find(key)) continue;
             const auto &bytes = c.memory[static_cast<size_t>(m)].bytes;
             kept_buffer k;
             k.bytes = static_cast<u32>(bytes.size() & ~size_t{3});
@@ -7673,20 +7682,20 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 return fail("xenos renderer: a kept vertex buffer could not be made");
             std::memcpy(k.b.mapped, bytes.data(), k.bytes);
             vmaFlushAllocation(vk->allocator, k.b.allocation, k.offset, k.arena >= 0 ? VkDeviceSize{k.bytes} : VK_WHOLE_SIZE);
-            kept_buffers.emplace(key, k);
+            kept_buffers.put(key, std::move(k));
             ++kept_made;
         }
         // And the kept indices it brings the bytes of (index_key with a copy), as early: a draw left out below (its
         // pipeline not built yet) must still leave them for the draws that name them after. A draw's own buffer of
         // them, converted each time, had been ~170,000 buffers a second in Red Dead Redemption's town.
-        if (c.index_key && c.indices >= 0 && !kept_index_buffers.count(c.index_key)) {
+        if (c.index_key && c.indices >= 0 && !kept_index_buffers.find(c.index_key)) {
             kept_buffer k;
             k.bytes = (c.initiator >> 16) * 4;
             if (!make_buffer(std::max<VkDeviceSize>(k.bytes, 4), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, k.b))
                 return fail("xenos renderer: a kept index buffer could not be made");
             converted_indices(c, static_cast<u32 *>(k.b.mapped));
             vmaFlushAllocation(vk->allocator, k.b.allocation, 0, VK_WHOLE_SIZE);
-            kept_index_buffers.emplace(c.index_key, k);
+            kept_index_buffers.put(c.index_key, std::move(k));
             ++index_made;
         }
         // Its shaders, its pipeline: one not built yet (async_pipelines) queued, the draw left out.
@@ -7751,14 +7760,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             else one_key = key;
         }
         buffer vertices = dummy_vertices, constants;
-        const auto kept_one = one_kept && any_stream ? kept_buffers.find(one_key) : kept_buffers.end();
+        const kept_buffer *const kept_one = one_kept && any_stream ? kept_buffers.find(one_key) : nullptr;
         if (const auto g = gathered_draws.find(n); g != gathered_draws.end()) {
             vertices = g->second.vertices;
             vertex_base = g->second.base;
-        } else if (kept_one != kept_buffers.end()) {
-            vertices = kept_one->second.b;
+        } else if (kept_one) {
+            vertices = kept_one->b;
             // (Its place in its arena: 0 for a buffer of its own.)
-            const u32 at = kept_one->second.offset / 4;
+            const u32 at = kept_one->offset / 4;
             for (u32 s = 0; s < stream_count; ++s)
                 if (const u32 slot = streams[s]; c.vertex_keys[slot]) vertex_base[slot] = at - c.vertex_skip[slot];
             ++kept_binds;
@@ -7785,10 +7794,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     if (m >= 0) {
                         src.bytes = c.memory[static_cast<size_t>(m)].bytes.data();
                         src.size = c.memory[static_cast<size_t>(m)].bytes.size() & ~size_t{3};
-                    } else if (const auto k = kept_buffers.find(key); k != kept_buffers.end()) {
-                        src.bytes = static_cast<const u8 *>(k->second.b.mapped);
-                        src.size = k->second.bytes;
-                        src.kept = &k->second;
+                    } else if (kept_buffer *const k = kept_buffers.find(key)) {
+                        src.bytes = static_cast<const u8 *>(k->b.mapped);
+                        src.size = k->bytes;
+                        src.kept = k;
                     } else {
                         // The command processor counts it held and this cache lacks it: never expected.
                         if (kept_missing++ < 8)
@@ -8409,10 +8418,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             return true;
         };
         // Kept indices (index_key): their buffer (made above, from the command that brought their bytes) bound.
-        const auto kept_indices = c.index_key ? kept_index_buffers.find(c.index_key) : kept_index_buffers.end();
-        if (kept_indices != kept_index_buffers.end()) {
+        const kept_buffer *const kept_indices = c.index_key ? kept_index_buffers.find(c.index_key) : nullptr;
+        if (kept_indices) {
             ++index_binds;
-            vkCmdBindIndexBuffer(cb, kept_indices->second.b.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindIndexBuffer(cb, kept_indices->b.handle, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cb, count, 1, 0, 0, 0);
         } else if (c.index_key && c.indices < 0) {
             // The command processor counts them held and this cache lacks them: never expected. Not drawn.
