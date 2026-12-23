@@ -72,7 +72,9 @@ counter_values counters();
 u8 *window();
 u8 *aperture();
 u8 *slow_aperture();
-// By linear page, the physical page (and 1) whose published code the current context's aperture shows there; 0 none.
+// By linear page, the physical page (and 1) whose published code the current context's aperture shows there; 0 none. Kept (4 MB a
+// context) only where asked for before setup; null else.
+void keep_code_pages(bool keep);
 const u32 *code_pages();
 
 bool map_page(u32 linear, u32 physical, bool write);

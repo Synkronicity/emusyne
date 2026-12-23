@@ -485,6 +485,7 @@ void name_worker(void *, const char *name) {
     call_host_service(host_service::host_call, &request);
 }
 
+#if !defined(__APPLE__)
 void place_worker(void *, int index, unsigned count) {
     struct request_args {
         int index;
@@ -500,6 +501,7 @@ void place_worker(void *, int index, unsigned count) {
                               &args};
     call_host_service(host_service::host_call, &request);
 }
+#endif
 
 // The machine's clock (the device thread, where the GPU has a thread of its own): some tens of microseconds of work each
 // millisecond, and every guest thread's time behind it when it is late. Under macOS's ordinary priorities it woke up to 76
@@ -622,7 +624,9 @@ void prepare_workers() {
     g_cpu_workers.wake = &wake_worker;
     g_cpu_workers.kick = &kick_worker;
     g_cpu_workers.name = &name_worker;
-    g_cpu_workers.place = &place_worker;
+#if !defined(__APPLE__)
+    g_cpu_workers.place = &place_worker; // (macOS takes no placement)
+#endif
     g_cpu_workers.lax_sleep = [](void *, bool lax) { set_lax_sleep(lax); };
 #if defined(__APPLE__)
     g_cpu_workers.host_thread_setup = &host_thread_setup;
