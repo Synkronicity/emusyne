@@ -1754,11 +1754,13 @@ void core::free_stop() {
     {
         const auto &k = xenos_gpu.cp.kept_release_causes;
         std::fprintf(stderr, "[xbox360] resolves kept on the GPU: %llu accesses reached them (CPU or device), %llu releases into RAM (%.1f MB; "
-                             "%llu trapped, %llu draws, %llu memory exports, %llu budget, %llu CP writes, %llu polls); %u pages kept now\n",
+                             "%llu trapped, %llu draws, %llu memory exports, %llu budget, %llu CP writes, %llu polls); %u pages kept now; "
+                             "%llu textures put together from the copies and RAM\n",
                      static_cast<unsigned long long>(kept_traps.load()), static_cast<unsigned long long>(xenos_gpu.cp.kept_releases.load()),
                      xenos_gpu.cp.kept_release_bytes.load() / 1048576.0, static_cast<unsigned long long>(k[0].load()),
                      static_cast<unsigned long long>(k[1].load()), static_cast<unsigned long long>(k[2].load()), static_cast<unsigned long long>(k[3].load()),
-                     static_cast<unsigned long long>(k[4].load()), static_cast<unsigned long long>(k[5].load()), kept_count.load());
+                     static_cast<unsigned long long>(k[4].load()), static_cast<unsigned long long>(k[5].load()), kept_count.load(),
+                     static_cast<unsigned long long>(XENOS::textures_gathered.load()));
         std::fprintf(stderr, "[xbox360] kept pages taken back alone: %llu; %llu accesses ran on from the last one's, %llu pages taken ahead for them; "
                              "the most accesses in a frame %u (frame %llu)\n",
                      static_cast<unsigned long long>(pages_taken_back.load()), static_cast<unsigned long long>(takes_run_on.load()),

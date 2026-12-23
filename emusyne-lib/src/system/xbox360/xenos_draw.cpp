@@ -141,6 +141,8 @@ void note_straddled(u32 address, u32 bytes, u32 pitch) {
     (have != straddled.end() ? *have : straddled[straddled_next++ % straddled.size()]) = {address, bytes, pitch, 4096};
 }
 } // namespace
+// Textures gathered from the renderer's copies and RAM (render_command::gathered), for the exit report.
+std::atomic<u64> textures_gathered{};
 bool any_page_kept(u64 begin, u64 end) {
     if (!kept_bitmap || end <= begin) return true;
     for (u64 page = begin >> 12; page <= (end - 1) >> 12;) {
@@ -283,6 +285,38 @@ bool partly_taken(u32 address, u32 bytes) {
             }
         }
     return false;
+}
+
+// The parts of a texture's range whose newest bytes are kept resolves', in order and apart: their pages the CPU has not taken
+// back. False where one there is not kept (its bytes come to RAM by themselves).
+bool gather_parts(u32 address, u32 bytes, std::vector<std::pair<u32, u32>> &parts) {
+    parts.clear();
+    if (!kept_bitmap || !resolves_kept) return false;
+    const auto &all = slims();
+    const pending_list::answer &here = unsettled_list->about(address, bytes);
+    const u32 n = here.over_more ? static_cast<u32>(all.size()) : here.over_n;
+    const u64 end = u64{address} + bytes;
+    for (u32 k = 0; k < n; ++k) {
+        const auto &p = all[here.over_more ? k : here.over[k]];
+        if (address >= p.end || end <= p.begin) continue;
+        if (!p.kept || !p.gpu || !p.region) return false;
+        const u64 from = std::max<u64>(address, p.begin), to = std::min<u64>(end, p.end);
+        for (u64 at = from; at < to;) {
+            const u64 page = at >> 12, next = std::min<u64>(to, (page + 1) << 12);
+            if ((kept_bitmap[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1) {
+                if (!parts.empty() && parts.back().second == at) parts.back().second = static_cast<u32>(next);
+                else parts.emplace_back(static_cast<u32>(at), static_cast<u32>(next));
+            }
+            at = next;
+        }
+    }
+    std::ranges::sort(parts);
+    size_t held = 0;
+    for (size_t i = 1; i < parts.size(); ++i)
+        if (parts[i].first <= parts[held].second) parts[held].second = std::max(parts[held].second, parts[i].second);
+        else parts[++held] = parts[i];
+    if (!parts.empty()) parts.resize(held + 1);
+    return true;
 }
 
 // Whether one of the renderer's copies of kept resolves (one region) holds the newest of every byte there, none of its pages
@@ -563,6 +597,23 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
     return k;
 }
 } // namespace
+
+// A decode of `bytes` the renderer will keep under `key`: held, the least recently used let go past the index's limit.
+static void hold_decoded(texture_index &idx, u64 key, u64 bytes) {
+    idx.held[key] = {bytes, ++idx.use};
+    idx.held_bytes += bytes;
+    idx.added.push_back(key);
+    if (const auto again = std::find(idx.dropped.begin(), idx.dropped.end(), key); again != idx.dropped.end()) idx.dropped.erase(again);
+    while (idx.held_bytes > texture_index::LIMIT && idx.held.size() > 1) {
+        auto oldest = idx.held.begin();
+        for (auto it = idx.held.begin(); it != idx.held.end(); ++it)
+            if (it->second.used < oldest->second.used) oldest = it;
+        if (oldest->first == key) break;
+        idx.held_bytes -= oldest->second.bytes;
+        idx.dropped.push_back(oldest->first);
+        idx.held.erase(oldest);
+    }
+}
 
 u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                     u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
@@ -1042,8 +1093,59 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                          slot, address, format, width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3, bytes, path, serials,
                          static_cast<unsigned long long>(newest));
         };
-        if (!overlaps_pending(address, bytes)) census("ram");
-        if (overlaps_pending(address, bytes) && partly_taken(address, bytes)) {
+        bool pends = overlaps_pending(address, bytes);
+        if (!pends) census("ram");
+        // Its bytes in more than one place, the renderer's copies and RAM: put together there (render_command::gathered), nothing
+        // copied back. (Where the copies were more than one, or the CPU had taken a page of them, the copies had gone into RAM
+        // whole and begun again at the next resolve: Red Dead Redemption's shadow atlas, 16 MB some 450 times, one after another
+        // for over 6 s, and the game took its GPU for hung.) XBOX360_GATHER=0 (a test switch): so still.
+        static const bool gathers = !(test_env("XBOX360_GATHER") && test_env("XBOX360_GATHER")[0] == '0');
+        static std::vector<std::pair<u32, u32>> parts;
+        const auto gather = [&]() -> int { // 1: done, 0: it is RAM's alone, -1: not to be done so
+            texture_index *const idx = held_textures;
+            if (!gathers || !idx || !gpu_memory_on() || texture_gpu_kind(format) < 0 || u64{address} + bytes > ram_size ||
+                !gather_parts(address, static_cast<u32>(bytes), parts)) return -1;
+            if (parts.empty()) return 0;
+            const u32 faces = slices, stride = faces > 1 ? slice_gap : 0;
+            const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41, u64{width} << 32 | height,
+                                         stride | texture_decode_bits(c) << 32};
+            const u64 seed = XXH3_64bits(layout_words, sizeof layout_words) ^ 0x676174686572ull;
+            u64 key = kept_region_key(*idx, idx->run, ram, ram_size, address, static_cast<u32>(bytes), seed, "a gathered texture", idx->log_kept, idx->hashed);
+            for (const auto &p : slims())
+                if (u64{address} < p.end && u64{address} + bytes > p.begin) {
+                    const u64 w[3] = {key, p.serial, u64{p.begin} << 32 | p.end};
+                    key = XXH3_64bits(w, sizeof w);
+                }
+            key = XXH3_64bits_withSeed(parts.data(), parts.size() * sizeof parts[0], key) | 1;
+            out.texture_keys[slot] = key;
+            if (const auto have = idx->held.find(key); have != idx->held.end()) {
+                have->second.used = ++idx->use;
+                return 1;
+            }
+            note_read(address, static_cast<u32>(bytes));
+            // (An address no other copy has: its bytes are not that range's.)
+            memory_copy rest{address | 1, {}};
+            u32 at = address;
+            for (const auto &[from, to] : parts) rest.bytes.insert(rest.bytes.end(), ram + at, ram + from), at = to;
+            rest.bytes.insert(rest.bytes.end(), ram + at, ram + address + bytes);
+            out.textures[slot] = static_cast<i32>(out.memory.size());
+            out.memory.push_back(std::move(rest));
+            for (const auto &[from, to] : parts) out.gathered.push_back({slot, from, to});
+            out.texture_pending[slot] = address + 1;
+            out.texture_overlay_begin[slot] = address, out.texture_overlay_end[slot] = static_cast<u32>(address + bytes);
+            hold_decoded(*idx, key, u64{width} * height * faces * 4);
+            ++textures_gathered;
+            return 1;
+        };
+        if (pends && partly_taken(address, static_cast<u32>(bytes))) {
+            const int done = gather();
+            if (done > 0) {
+                census("gathered");
+                continue;
+            }
+            if (!done) pends = false;
+        }
+        if (pends && partly_taken(address, bytes)) {
             // Some of its pages are RAM's, the rest the copy's: all in RAM first.
             census("partly taken");
             out.needs_settle = true;
@@ -1051,7 +1153,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             out.needs_settle_why = "a texture some of whose pages the CPU took back";
             return true;
         }
-        if (overlaps_pending(address, bytes)) {
+        if (pends) {
             // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
             // size and byte order, from its origin): the renderer's picture of it. Else the bytes,
             // once the resolves are in RAM.
@@ -1229,26 +1331,16 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                             continue;
                         }
                         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
-                        const u64 decoded = u64{width} * height * faces * 4;
-                        idx->held[key] = {decoded, ++idx->use};
-                        idx->held_bytes += decoded;
-                        idx->added.push_back(key);
-                        if (const auto again = std::find(idx->dropped.begin(), idx->dropped.end(), key); again != idx->dropped.end())
-                            idx->dropped.erase(again);
-                        while (idx->held_bytes > texture_index::LIMIT && idx->held.size() > 1) {
-                            auto oldest = idx->held.begin();
-                            for (auto it = idx->held.begin(); it != idx->held.end(); ++it)
-                                if (it->second.used < oldest->second.used) oldest = it;
-                            if (oldest->first == key) break;
-                            idx->held_bytes -= oldest->second.bytes;
-                            idx->dropped.push_back(oldest->first);
-                            idx->held.erase(oldest);
-                        }
+                        hold_decoded(*idx, key, u64{width} * height * faces * 4);
                         continue;
                     }
                     if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
                     continue;
                 }
+            }
+            if (!link && gather() > 0) {
+                census("gathered");
+                continue;
             }
             if (!link) {
                 census("settle");

@@ -81,6 +81,7 @@ void set_kept_bits(const std::atomic<u64> *bits);
 // Whether the resolves captured next will be kept on the GPU (the command processor's keep_resolves, not paused): a
 // resolve's capture may then leave its destination's old bytes to the renderer's copy (render_command::dest_left).
 void resolves_will_be_kept(bool kept);
+extern std::atomic<u64> textures_gathered; // decodes from the renderer's copies and RAM together (render_command::gathered)
 // Whether a kept copy holds the newest bytes of any page of [begin, end).
 bool any_page_kept(u64 begin, u64 end);
 
@@ -153,6 +154,12 @@ struct command_slots {
     // as any texture's (textures[slot]), and [texture_overlay_begin, _end) the addresses within it
     // whose bytes the renderer takes from its GPU copy instead (0, 0: all of them from the copy).
     std::array<u32, 32> texture_overlay_begin{}, texture_overlay_end{};
+    // A texture gathered (its overlay its whole range): the parts of it whose newest bytes are the renderer's copies' of kept
+    // resolves, however many copies hold them, in order and apart; textures[slot] has the rest, RAM's, one part after another.
+    struct gathered_part {
+        u32 slot, begin, end;
+    };
+    std::vector<gathered_part> gathered;
     void clear_slots() {
         for (u32 w = 0; w < 3; ++w)
             for (u32 left = std::exchange(vertex_slots[w], 0); left; left &= left - 1) {
@@ -164,6 +171,7 @@ struct command_slots {
             textures[n] = texture_mips[n] = -1, texture_keys[n] = 0;
             texture_links[n] = texture_link_view[n] = texture_pending[n] = texture_overlay_begin[n] = texture_overlay_end[n] = 0;
         }
+        gathered.clear();
     }
 };
 

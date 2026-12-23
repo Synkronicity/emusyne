@@ -5230,7 +5230,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // bytes path below decodes them from RAM).
                 const u32 address = c.texture_pending[slot] - 1;
                 const bool overlay = c.texture_overlay_end[slot] > c.texture_overlay_begin[slot] && c.textures[slot] >= 0;
-                const u32 from = overlay ? c.texture_overlay_begin[slot] : address;
+                // Gathered: its parts in the copies, the bytes captured those between them.
+                const auto part_first = std::ranges::find(c.gathered, slot, &X::command_slots::gathered_part::slot);
+                const auto part_last = std::find_if(part_first, c.gathered.end(), [&](const auto &p) { return p.slot != slot; });
+                const bool gathered = overlay && part_first != part_last;
+                const u32 from = gathered ? part_first->begin : overlay ? c.texture_overlay_begin[slot] : address;
                 const walked_memory *home = nullptr;
                 u32 home_base = 0;
                 // The newest copy holding `from`: back from the first that begins past it, as far as one could reach it (every
@@ -5294,7 +5298,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     u64{address} + (faces > 1 ? u64{stride} * faces : X::surface_bytes(tf, pitch, height, tiled)), 0xffffffffu));
                 // The whole texture in that copy: a texture whose bytes run past the copy holding its first one would read
                 // past its end (another copy's bytes, or none).
-                if (u64{overlay ? c.texture_overlay_end[slot] : texture_end} > u64{home_base} + home->size) {
+                if (!gathered && u64{overlay ? c.texture_overlay_end[slot] : texture_end} > u64{home_base} + home->size) {
                     static u32 said = 0;
                     if (said < 40) {
                         ++said;
@@ -5362,28 +5366,44 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (d.texels.handle) made.buffers.push_back(d.texels);
                 if (overlay) {
                     const auto &bytes = c.memory[static_cast<size_t>(c.textures[slot])].bytes;
-                    if (!make_buffer(std::max<VkDeviceSize>((bytes.size() + 3) & ~size_t{3}, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.seed)) {
+                    const size_t whole = gathered ? c.texture_overlay_end[slot] - address : bytes.size();
+                    if (!make_buffer(std::max<VkDeviceSize>((whole + 3) & ~size_t{3}, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.seed)) {
                         error = "xenos renderer: a texture's buffer could not be made";
                         release();
                         vkEndCommandBuffer(cb);
                         return false;
                     }
                     made.buffers.push_back(d.seed);
-                    std::memcpy(d.seed.mapped, bytes.data(), bytes.size());
+                    if (gathered) {
+                        u8 *const to = static_cast<u8 *>(d.seed.mapped);
+                        const u8 *rest = bytes.data();
+                        u32 at = address;
+                        const auto ram_part = [&](u32 end) {
+                            std::memcpy(to + (at - address), rest, end - at);
+                            rest += end - at;
+                        };
+                        for (auto p = part_first; p != part_last; ++p) ram_part(p->begin), at = p->end;
+                        ram_part(c.texture_overlay_end[slot]);
+                    } else
+                        std::memcpy(d.seed.mapped, bytes.data(), bytes.size());
                     vmaFlushAllocation(vk->allocator, d.seed.allocation, 0, VK_WHOLE_SIZE);
-                    // Every copy over the range, the newest last; decoded after the last of them made.
-                    const u32 ob = c.texture_overlay_begin[slot], oe = c.texture_overlay_end[slot];
+                    // Every copy over the range (each part of it, where gathered), the newest last; decoded after the last of them made.
                     size_t after = home->made_at == SIZE_MAX ? 0 : home->made_at + 1;
-                    for (const auto &[b, m] : walked) {
-                        if (b >= oe) break;
-                        if (u64{b} + m.size <= ob) continue;
-                        const u32 at = std::max(ob, b), end = static_cast<u32>(std::min<u64>(oe, u64{b} + m.size));
-                        if (at - address >= bytes.size()) continue;
-                        const u32 n = std::min<u32>(end - at, static_cast<u32>(bytes.size()) - (at - address));
-                        if (!n) continue;
-                        d.lays.push_back({b, at - b, at - address, n, m.written});
-                        if (m.made_at != SIZE_MAX) after = std::max(after, m.made_at + 1);
-                    }
+                    const auto lay_range = [&](u32 ob, u32 oe) {
+                        for (const auto &[b, m] : walked) {
+                            if (b >= oe) break;
+                            if (u64{b} + m.size <= ob) continue;
+                            const u32 at = std::max(ob, b), end = static_cast<u32>(std::min<u64>(oe, u64{b} + m.size));
+                            if (at - address >= whole) continue;
+                            const u32 n = std::min<u32>(end - at, static_cast<u32>(whole) - (at - address));
+                            if (!n) continue;
+                            d.lays.push_back({b, at - b, at - address, n, m.written});
+                            if (m.made_at != SIZE_MAX) after = std::max(after, m.made_at + 1);
+                        }
+                    };
+                    if (gathered)
+                        for (auto p = part_first; p != part_last; ++p) lay_range(p->begin, p->end);
+                    else lay_range(c.texture_overlay_begin[slot], c.texture_overlay_end[slot]);
                     std::sort(d.lays.begin(), d.lays.end(), [](const auto &x, const auto &y) { return x.written < y.written; });
                     d.base = home_base;
                     d.written = home->written;
