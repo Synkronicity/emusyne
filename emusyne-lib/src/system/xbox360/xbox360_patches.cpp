@@ -221,12 +221,12 @@ std::vector<guest_patch> make() {
                     {{0x72b58, native_call_word(native_call::delay_yield)}},
                     true});
 
-    // XBOX360_NO_DOLBY=1 (off; the owner's decision pending): the 17559 kernel compresses every sound frame into Dolby Digital for
+    // The owner's decision, 2026-12-23 (XBOX360_NO_DOLBY=0: the encoder runs as on the console): the 17559 kernel compresses every sound frame into Dolby Digital for
     // the digital output, on hardware thread 4, whether or not the settings use it (with audio flags of 1, no Dolby, the engine
     // is never started and the frames still made). Nothing here hears that output (core::audio_frame). In Rise of the Tomb Raider
     // it took 8.5 ms of the main thread's 46 a picture. The kernel's own encoder (0x80130A30) stands idle while a byte beside
     // its state is set; its set-up (0x8012C018) clears that byte: here it sets it.
-    if (const char *off = test_env("XBOX360_NO_DOLBY"); off && off[0] == '1') {
+    if (const char *idle = test_env("XBOX360_NO_DOLBY"); !(idle && idle[0] == '0')) {
         auto expect = run(0x12c018, std::array<u32, 3>{0x39600000, 0x99630024, 0x4e800020});
         for (const auto &e : run(0x130b08, std::array<u32, 3>{0x897f0034, 0x2b0b0000, 0x409a02d8})) expect.push_back(e);
         list.push_back({"no Dolby Digital (17559)", "xbox360 kernel",
