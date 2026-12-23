@@ -110,7 +110,10 @@ static_assert(HOST_DISPATCH_GUEST_PAGE_BYTES == 8192 && HOST_DISPATCH_SLOTS_PER_
 static_assert(HOST_DISPATCH_SLOW_BANK == HOST_DISPATCH_JIT_BANKS, "the slow bank follows the hot banks");
 
 // The policy: the client's callbacks; everything else as the layer does it by default.
+static bool g_keep_code_pages = false;
+void keep_code_pages(bool keep) { g_keep_code_pages = keep; }
 static bool policy_allocate_arrays(policy_context &context) {
+    if (!g_keep_code_pages) return true;
     context.code_pages = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
     static_cast<window_context &>(context).dispatch_pages.flat = context.code_pages;
     return context.code_pages != nullptr;
@@ -363,7 +366,7 @@ void invalidate_code(u32 physical_page) {
     const bool in_ram = g_dispatch.enabled && physical_page < dispatch_ram_pages();
     const u32 linear = in_ram ? g_dispatch.linear_binding[dispatch_page_index(HOT_BANK, physical_page)] : DISPATCH_UNBOUND;
     host_dispatch_invalidate(physical_page);
-    if (!in_ram) return;
+    if (!in_ram || !g_keep_code_pages) return;
     for (window_context *context : g_context_set.all) {
         if (!context || !context->code_pages) continue;
         if (linear < LINEAR_PAGES && context->code_pages[linear] == physical_page + 1) context->dispatch_pages.note(linear, 0);
