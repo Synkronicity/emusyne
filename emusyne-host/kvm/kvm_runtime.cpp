@@ -231,6 +231,12 @@ struct vp_counts_state {
 } vp_counts;
 std::atomic<uint64_t> progress_marks{};
 pid_t process_id{};
+// Test switches, read once as the VM is made. The run loop's host side runs while its VP is stopped anywhere, inside C's locks too:
+// it takes no lock the VP's own side may hold, so no function's static (its guard is such a lock), no stdio and no allocation.
+struct {
+    bool flush_from_host{}; // KVM_FLUSH_FROM_HOST=1: every flush by KVM
+    bool syscall_trace{};   // KVM_SYSCALL_TRACE=1: every forwarded call and its result
+} switches;
 void (*vp_kick_fn)(void *, uint64_t){};
 void *vp_kick_opaque{};
 struct vp_guard {
@@ -754,9 +760,7 @@ void forward_syscall(kvm_regs &r) {
     const long result = raw_syscall(nr, static_cast<long>(r.rdi), static_cast<long>(r.rsi),
         static_cast<long>(r.rdx), static_cast<long>(r.r10), static_cast<long>(r.r8), static_cast<long>(r.r9));
 #if EMUSYNE_TEST_ENV
-    // KVM_SYSCALL_TRACE=1 (a test switch): every forwarded call and its result.
-    static const bool trace = test_env("KVM_SYSCALL_TRACE") != nullptr;
-    if (trace) std::fprintf(stderr, "[kvm-sys] VP %u nr %ld (%llx %llx %llx) from %llx -> %ld\n", vp_index(), nr, (unsigned long long)r.rdi,
+    if (switches.syscall_trace) std::fprintf(stderr, "[kvm-sys] VP %u nr %ld (%llx %llx %llx) from %llx -> %ld\n", vp_index(), nr, (unsigned long long)r.rdi,
                             (unsigned long long)r.rsi, (unsigned long long)r.rdx, (unsigned long long)r.rcx, result);
 #endif
     note_forwarded_writes(nr, r, result);
@@ -1351,6 +1355,8 @@ bool initialize() {
     vp_slots[0].fd = state.vcpu;
     vp_slots[0].run = state.run;
     process_id = getpid();
+    switches.flush_from_host = test_env("KVM_FLUSH_FROM_HOST") != nullptr;
+    switches.syscall_trace = test_env("KVM_SYSCALL_TRACE") != nullptr;
 
     if (!set_host_service(fill_service, {nullptr, sizeof(fill_request), &host_fill}) ||
         !set_host_service(commit_service, {nullptr, 0, &host_commit}) ||
@@ -1459,8 +1465,7 @@ void before_entry(vp_slot &s, kvm_run &run, unsigned vp, bool first) {
         s.flush_requested.store(false, std::memory_order_release);
         // An event under way is the interrupted code's: delivered on the stub it would hand its handler the stub's RIP and RSP,
         // and a fault's handler goes on in C below that RSP, over the other VPs' slots. Its flush is KVM's then.
-        static const bool always = test_env("KVM_FLUSH_FROM_HOST") != nullptr;
-        if (always || event_under_way(s)) flush_from_host(s), ++vp_counts.host_flushes;
+        if (switches.flush_from_host || event_under_way(s)) flush_from_host(s), ++vp_counts.host_flushes;
         else redirect_through_flush(run, vp);
         s.seen_generation.store(generation, std::memory_order_seq_cst);
         ++vp_counts.entry_flushes;
