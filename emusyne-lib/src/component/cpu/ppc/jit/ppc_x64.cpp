@@ -279,6 +279,7 @@ void *mode_stub(const layout &L) {
         a.store(true, at(R11, L.th_aperture), AP);
         a.mov(true, RSI, e(offsetof(mode_entry, window)));
         a.store(true, at(R11, L.th_window), RSI);
+        if (L.rs_code_pages) a.mov(true, RBX, e(offsetof(mode_entry, code_pages))), a.store(true, at(R11, L.th_code_pages), RBX);
         a.alui(ADD, true, at(R11, L.th_native_modes), 1);
         // The run state: edi = FP off | VMX off << 1 (ci::fp_off and vec_off).
         a.mov(false, RDI, RCX), a.not_(false, RDI), a.shi(SHR, false, RDI, 13), a.alui(AND, false, RDI, 1);
@@ -301,6 +302,7 @@ void *mode_stub(const layout &L) {
         a.bind(keep);
         a.store_imm(true, at(RS, L.rs_at), 0);
         a.store(true, at(RS, L.rs_aperture), AP);
+        if (L.rs_code_pages) a.store(true, at(RS, L.rs_code_pages), RBX);
         a.store(true, at(RS, L.rs_window), RSI);
         a.movzx16(RAX, e(offsetof(mode_entry, fold)));
         a.store16(at(RS, L.rs_fold), RAX);
@@ -3284,7 +3286,13 @@ struct tier {
             locked = vlocked = 0;
             if (i > 0) {
                 if (L.profile) a.store_imm(false, at(CPU, L.profile_pc), static_cast<i32>(ts.ea));
-                if ((ts.ea >> 12) != (t.segments[i - 1].ea >> 12)) {
+                if ((ts.ea >> 12) != (t.segments[i - 1].ea >> 12) && L.rs_code_pages) {
+                    // Into another page: on only where this context shows the same physical page's code there. (One load, of a table
+                    // a line of which holds 16 pages; the slot and its record, below, are two lines of their own.)
+                    a.mov(true, RAX, at(RS, L.rs_code_pages));
+                    a.alui(CMP, false, at(RAX, static_cast<u32>((ts.ea & 0xffffffffull) >> 12) * 4), static_cast<i32>((ts.physical >> 12) + 1));
+                    a.jcc(CC_NE, later([this, ea = ts.ea] { exit_to(ea); }).from);
+                } else if ((ts.ea >> 12) != (t.segments[i - 1].ea >> 12)) {
                     // Into another page: on only where this context's slot there holds the code the trace was built from.
                     const u64 tag = code_tag(ts.physical, sf);
                     a.mov_imm(RAX, ts.ea & 0xffffffffull);

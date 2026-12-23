@@ -3946,10 +3946,27 @@ void *unwind_stub() {
 
 bool can_link() { return g_jit_guards.code_writable; }
 
+// Before each block's code: its address and itself, for a debugger, and its record.
+constexpr size_t BEFORE_CODE = 16 + sizeof(native_block::p_record);
+void put_before_code(native_block &b, u8 *mem) {
+    const u64 header[2] = {b.ea, reinterpret_cast<u64>(&b)};
+    std::memcpy(mem, header, 16);
+    b.rec = new (mem + 16) native_block::p_record;
+    b.rec->entry = b.code;
+    b.rec->p[0] = code_tag(b.physical, b.sf);
+}
+
+void set_cells(native_block &b, const void *cells) {
+    MIR_code_alloc *alloc = jsm::mir_code::allocator();
+    if (alloc && alloc->mem_protect) alloc->mem_protect(b.allocation, b.allocation_bytes, PROT_WRITE_EXEC, alloc->user_data);
+    b.rec->cells = cells;
+    if (alloc && alloc->mem_protect) alloc->mem_protect(b.allocation, b.allocation_bytes, PROT_READ_EXEC, alloc->user_data);
+}
+
 bool place_code(native_block &b, const void *code, size_t bytes) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     if (!alloc || !bytes) return false;
-    const size_t total = 16 + bytes;
+    const size_t total = BEFORE_CODE + bytes;
     u8 *mem;
     {
         const std::lock_guard held(pool_lock);
@@ -3958,18 +3975,15 @@ bool place_code(native_block &b, const void *code, size_t bytes) {
     if (!mem) return false;
     b.allocation = mem;
     b.allocation_bytes = static_cast<u32>(total);
-    b.code = mem + 16;
+    b.code = mem + BEFORE_CODE;
     b.code_bytes = static_cast<u32>(bytes);
-    const u64 header[2] = {b.ea, reinterpret_cast<u64>(&b)};
     // Writable first: MIR's own code allocation may have left this thread's MAP_JIT pages
     // execute-only (a host process's code memory, as the Xenia harness's).
     if (alloc->mem_protect) alloc->mem_protect(mem, total, PROT_WRITE_EXEC, alloc->user_data);
-    std::memcpy(mem, header, 16);
+    put_before_code(b, mem);
     std::memcpy(b.code, code, bytes);
     if (alloc->mem_protect) alloc->mem_protect(mem, total, PROT_READ_EXEC, alloc->user_data);
     else __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem + total));
-    b.rec.entry = b.code;
-    b.rec.p[0] = code_tag(b.physical, b.sf);
     return true;
 }
 
@@ -4529,7 +4543,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->specialized = c.specialized;
     b->use_r = std::move(c.use_r);
     b->use_w = std::move(c.use_w);
-    const size_t bytes = 16 + a.w.size() * 4;
+    const size_t bytes = BEFORE_CODE + a.w.size() * 4;
     u8 *mem;
     {
         const std::lock_guard held(pool_lock);
@@ -4538,18 +4552,15 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     if (!mem) return nullptr;
     b->allocation = mem;
     b->allocation_bytes = static_cast<u32>(bytes);
-    b->code = mem + 16;
+    b->code = mem + BEFORE_CODE;
     b->code_bytes = static_cast<u32>(a.w.size() * 4);
-    const u64 header[2] = {b->ea, reinterpret_cast<u64>(b.get())};
     // Writable first (a process host's pool is not while executable: the MIR tier's seam thunk copy
     // may have made it executable in this same compile, before it declined to this tier).
     if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_WRITE_EXEC, alloc->user_data);
-    std::memcpy(mem, header, 16);
+    put_before_code(*b, mem);
     std::memcpy(b->code, a.w.data(), b->code_bytes);
     if (alloc->mem_protect) alloc->mem_protect(mem, bytes, PROT_READ_EXEC, alloc->user_data);
     else __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem + bytes));
-    b->rec.entry = b->code;
-    b->rec.p[0] = code_tag(b->physical, sf);
     return b;
 }
 

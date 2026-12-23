@@ -72,6 +72,8 @@ counter_values counters();
 u8 *window();
 u8 *aperture();
 u8 *slow_aperture();
+// By linear page, the physical page (and 1) whose published code the current context's aperture shows there; 0 none.
+const u32 *code_pages();
 
 bool map_page(u32 linear, u32 physical, bool write);
 // The same where `may` still lets the page be mapped, asked under the layer's lock: a page whose mappings another

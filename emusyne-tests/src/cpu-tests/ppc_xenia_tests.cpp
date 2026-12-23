@@ -434,6 +434,7 @@ env &shared() {
         PPC::core probe;
         write_mode(true);
         v.L = PPC::ci::make_layout(probe, *v.rs, true, false, false);
+        v.L.rs_code_pages = offsetof(PPC::ci::run_state, code_pages);
         v.stop.entry = PPC::jit::ret_stub();
         write_mode(false);
         v.ready = v.aperture && v.L.ready && v.stop.entry;
@@ -765,6 +766,8 @@ struct fuzzer {
         int rounds{-1}; // free running: the loop's rounds before the thread is asked to leave it
         i64 budget{1'000'000};
         bool counted{}; // free running, its blocks counted (jit::block_count)
+        bool page_gone{}; // a page the program goes on into is not the one it was compiled from
+        u32 unit_off{}; // the unit whose guard's page faults (jit::G_FP, G_VEC; 0 neither)
         u64 lr{};
     };
     static constexpr u32 NOP = 0x60000000u, POINTERS = 28, INDICES = 26, EXITS = START_ADDRESS + 0x7000;
@@ -859,6 +862,8 @@ struct fuzzer {
         p.counted = p.free && r.chance(50);
         p.lr = EXITS + 0x800;
         p.ends.push_back(EXITS + 0x800);
+        p.page_gone = r.chance(12);
+        if ((!p.free || p.counted) && r.chance(35)) p.unit_off = 1 + r.below(2);
         const u32 segments = 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
         u32 ea = START_ADDRESS, exits = 0, placed = 1, return_to = 0;
         bool called = false;
@@ -1000,7 +1005,8 @@ struct fuzzer {
         if (!running) return fuzz_step::none;
         CONTEXT &c = *e->ContextRecord;
         const bool guard = leaves && address - reinterpret_cast<u64>(leaves) < LEAVES;
-        if (!guard && (!trapped || address - reinterpret_cast<u64>(trapped) >= 4096)) return fuzz_step::none;
+        const bool unit = unit_page && address - reinterpret_cast<u64>(unit_page) < 4096;
+        if (!guard && !unit && (!trapped || address - reinterpret_cast<u64>(trapped) >= 4096)) return fuzz_step::none;
         if (guard && ((address & 4095) == 0 || rounds_left-- > 0)) { // the entry's (the run is only beginning), or a round to go
             c.Rax = 0;
             return fuzz_step::go_on;
@@ -1014,9 +1020,21 @@ struct fuzzer {
         else if (counting && !guard) shared().rs->count += seg.n - at->instruction; // (as engine::native_fault; a back edge's block is not entered yet)
         faulted = true;
         if (guard) ++asked;
+        if (unit) unit_faulted = true, ++units_off;
         return fuzz_step::leave;
     }
-    static inline u64 asked{};
+    static inline u64 asked{}, units_off{};
+    static inline u8 *unit_page{};
+    static inline bool unit_faulted{};
+    // Whether an instruction is one of a unit's, as the tier's guards have it.
+    static bool of_unit(u32 op, u32 unit) {
+        const PPC::op_entry *e = PPC::decode(op);
+        if (!e || !e->name) return false;
+        const std::string_view name = e->name;
+        const u32 primary = op >> 26;
+        if (unit == PPC::jit::G_VEC) return primary == 4 || primary == 5 || primary == 6 || (primary == 31 && (name.starts_with("lv") || name.starts_with("stv")));
+        return primary == 59 || primary == 63 || name.starts_with("lf") || name.starts_with("stf");
+    }
     static inline bool counting{};
 
     // A loop that never ends: a second on, its guard's address made a wild one (the fault is then the program's failure).
@@ -1051,7 +1069,7 @@ struct fuzzer {
         registers(p, ref);
         fill(p, [&](u32 a, u8 v) { ref_memory.at(a) = v; });
         ref.mem = {&ref_memory, test_memory::read, test_memory::write, test_memory::fetch};
-        u64 ref_steps = 0;
+        u64 ref_steps = 0, unit_at = ~0ull; // (the instructions before the first of the unit that is off)
         wakes = wake_mix = 0;
         const auto is_nan = [](u32 w) { return (w & 0x7fffffffu) > 0x7f800000u; };
         while (!ended(p, ref) && ref_steps < 20000) {
@@ -1060,6 +1078,7 @@ struct fuzzer {
             u32 word = 0;
             for (u32 i = 0; i < 4; ++i) word = word << 8 | ref_memory.at(static_cast<u32>(ref.regs.pc) + i);
             if (!nan) op = PPC::decode(word);
+            if (p.unit_off && unit_at == ~0ull && of_unit(word, p.unit_off)) unit_at = ref_steps;
             const std::string_view name = op ? op->name : "";
             const bool arithmetic = name.starts_with("f") || (name.starts_with("v") && name.find("fp") != std::string_view::npos);
             ref_steps += ref.run(1);
@@ -1103,6 +1122,16 @@ struct fuzzer {
             trapped = window + (static_cast<u32>(got.regs.gpr[POINTERS + p.trap]) & ~4095u);
             VirtualProtect(trapped, 4096, PAGE_NOACCESS, &old);
         }
+        // The pages its code is on, as the aperture would show them (run_state::code_pages).
+        static std::vector<u32> code_pages(1u << 20);
+        for (const auto &seg : p.t.segments) code_pages[static_cast<u32>(seg.ea) >> 12] = (seg.physical >> 12) + 1;
+        if (p.page_gone) code_pages[(START_ADDRESS >> 12) + 2] = 0x999;
+        e.rs->code_pages = code_pages.data();
+        unit_faulted = false;
+        if (p.unit_off) {
+            unit_page = reinterpret_cast<u8 *>(e.rs) + 4096 * (1 + p.unit_off);
+            VirtualProtect(unit_page, 4096, PAGE_NOACCESS, &old);
+        }
         running = nb.get(), running_core = &got, counting = p.counted;
         if (p.rounds >= 0) {
             rounds_left = p.rounds;
@@ -1118,17 +1147,25 @@ struct fuzzer {
         }
         rounding.restore();
         running = nullptr;
+        if (unit_page) VirtualProtect(unit_page, 4096, PAGE_READWRITE, &old), unit_page = nullptr;
         if (trapped) VirtualProtect(trapped, 4096, PAGE_READWRITE, &old), trapped = nullptr;
         if (faulted) ++faults;
         *reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&got) + e.L.leave) = 0;
         if (!problem.empty()) return problem;
         u64 got_steps = static_cast<u64>(p.counted ? -e.rs->count : p.budget - e.rs->budget);
+        const u64 native_steps = got_steps;
         for (u32 k = 0; !ended(p, got) && k < 20000; ++k) got_steps += got.run(1);
         if ((!nb->free_layout || p.counted) && got_steps != ref_steps) {
             char text[120];
             std::snprintf(text, sizeof text, "    steps  interpreter %llu native %llu%s\n", static_cast<unsigned long long>(ref_steps),
                           static_cast<unsigned long long>(got_steps), faulted ? " (faulted)" : "");
             problem = text;
+        }
+        if (p.unit_off && !unit_faulted && native_steps > unit_at) {
+            char text[140];
+            std::snprintf(text, sizeof text, "    a unit that is off used without its guard: fault, instruction %llu of %llu run natively\n", static_cast<unsigned long long>(unit_at),
+                          static_cast<unsigned long long>(native_steps));
+            problem += text;
         }
         // (Which NaN an operation of two gives is the compiler's choice of operand order: any NaN is as good.)
         for (u32 k = 0; k < 32; ++k)
@@ -1223,6 +1260,7 @@ struct fuzzer {
                     static_cast<unsigned long long>(by_nan), static_cast<unsigned long long>(faults), static_cast<unsigned long long>(asked), static_cast<unsigned long long>(declined),
                     static_cast<unsigned long long>(given_up),
                     static_cast<unsigned long long>(instructions));
+        std::printf("fuzz: %llu left at the guard of a unit that is off\n", static_cast<unsigned long long>(units_off));
         return differ ? 1 : 0;
     }
 };

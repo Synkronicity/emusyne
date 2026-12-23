@@ -78,6 +78,7 @@ struct layout {
     // core::leave_ask (word_kicks): the guard stores' address's extra.
     u32 leave{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
+    u32 rs_code_pages{}; // 0: not kept
     u32 rs_fold{}, rs_fold_pc{}; // whether data addresses and PCs with a key fold in this chain (a byte each)
     // run_state::spill: the x86-64 tier's scratch words (RS_SPILLS of them).
     u32 rs_spill{};
@@ -93,7 +94,7 @@ struct layout {
     // modes 0: none, those instructions are the cached interpreter's.
     u32 modes{}, interrupts_taken{}, sh_lpcr_now{};
     u32 rs_ram{}, rs_m{}, rs_at{}, rs_left_op{};
-    u32 th_key{}, th_aperture{}, th_window{}, th_active{}, th_last{}, th_native_modes{};
+    u32 th_key{}, th_aperture{}, th_code_pages{}, th_window{}, th_active{}, th_last{}, th_native_modes{};
     u32 fp_off_bits{};
     u32 irq_pending{}, irq_priority{}, irq_counts{}, dec_pending{}; // core's
     const void *contexts_moved{};
@@ -124,6 +125,7 @@ struct alignas(64) mode_entry {
     u64 *last_use{};
     u8 *aperture{}, *window{};
     void *thread{};     // ci::engine_thread_state
+    const u32 *code_pages{};
     void *states[4]{};  // the run states by what is off: bit 0 FP, bit 1 VMX
     u8 fold{}, fold_pc{}; // (run_state's)
     u8 fold_here{};     // a PC with a key may be entered
@@ -372,14 +374,16 @@ struct native_block {
     u32 code_bytes{};
     u8 *allocation{};
     u32 allocation_bytes{};
-    // The P record the aperture holds: [cells][entry][P], as the CI's.
+    // The P record the aperture holds: [cells][entry][P], as the CI's; just before its code, in the same line of the cache.
     struct alignas(16) p_record {
         const void *cells{};
         void *entry{};
         u64 p[2]{};
-    } rec;
-    void *P() { return &rec.p[0]; }
+    } *rec{};
+    void *P() { return &rec->p[0]; }
 };
+// The cells its record names (the CI's block at its address): the record is in the code pool.
+void set_cells(native_block &b, const void *cells);
 
 // The block's words (its instructions in order), its address, mode and physical page offset;
 // `io[i]` true where instruction i is a device's (native code stops before it). Returns null

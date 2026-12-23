@@ -699,6 +699,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
         g_counters.dispatch_page_maps++;
     }
 
+    if (entry != published_fallback) vcpu().current->dispatch_pages.note(map_key, physical_page + 1);
     g_counters.dispatch_publish_requests++;
     const publication_offset offset = static_cast<publication_offset>(physical & 0xFFFu);
     const bool quarantined = physical_page < g_dispatch.code_write_quarantine.size() &&

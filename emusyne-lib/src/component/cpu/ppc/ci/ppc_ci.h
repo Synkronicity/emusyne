@@ -84,6 +84,7 @@ struct run_state {
     bool fold{}, fold_pc{};
     // The x86-64 JIT tier's scratch words (a lazy compare's operands whose registers were written since, MXCSR).
     u64 spill[jit::RS_SPILLS]{};
+    const u32 *code_pages{}; // the aperture's context's (machine::code_pages)
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
 #if defined(__APPLE__) || defined(_WIN32)
     jmp_buf jump{};
@@ -105,6 +106,9 @@ struct machine {
     bool (*publish)(void *opaque, u32 ea, u32 physical, void *p){};
     // The current context's data window (window + EA is the guest's byte).
     u8 *(*window)(void *opaque){};
+    // By linear page, the physical page (and 1) whose published code the current context's aperture shows there, 0 none; null: not
+    // kept.
+    const u32 *(*code_pages)(void *opaque){};
     // ea's data page in RAM, for a read or a write the guest may make there without anything else
     // happening (a report, a device): its RAM offset.
     bool (*data_page)(void *opaque, core &c, u64 ea, bool write, u32 &physical){};
@@ -250,6 +254,7 @@ struct engine_thread_state {
     u64 for_engine{};
     u64 key{~0ull}, epoch{};
     u8 *aperture{}, *window{};
+    const u32 *code_pages{};
     run_state *active{};
     // The engine running on this thread (a CI link's first fill reaches it here).
     engine *self{};

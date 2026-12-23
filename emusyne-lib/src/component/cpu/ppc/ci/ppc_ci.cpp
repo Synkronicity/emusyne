@@ -1894,7 +1894,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     const unsigned k = guards_attached ? (fp_off(c) ? 1u : 0u) | (vec_off(c) ? 2u : 0u) : 0u;
     if (k) {
         er = contexts[k];
-        er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->ram = home.ram;
+        er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->code_pages = home.code_pages, er->ram = home.ram;
         er->m = home.m, er->exit = exit_kind::none, er->at = nullptr;
         // Data keys folded as the loop found them. Left behind (to 2026-12-12), the hypervisor, which
         // runs with FP and VEC off and so always here, never folded a keyed data address: every one
@@ -1977,7 +1977,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         }
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at, home.left_op = er->left_op, er->left_op = 0;
     // The mode it ended in (go_on), for what the loop still does with this chain's end (run_ci_once).
-    home.aperture = er->aperture, home.window = er->window, home.fold = er->fold;
+    home.aperture = er->aperture, home.window = er->window, home.code_pages = er->code_pages, home.fold = er->fold;
     home.fold_pc = er->fold && (~c.regs.msr & (MSR_IR | MSR_DR));
     tls.active = &home;
 }
@@ -2064,7 +2064,7 @@ void engine::note_mode(core &c, bool fold, bool fold_pc) {
     if (e.key == t.key && e.moved == *static_cast<const u64 *>(jit_layout.contexts_moved) && e.fold == fold && e.window == t.window) [[likely]] return;
     e = {};
     if (!m.mode_facts(m.opaque, t.key, e)) return void(e = {});
-    e.key = t.key, e.stale_at = &specs_stale, e.aperture = t.aperture, e.window = t.window, e.thread = &tls;
+    e.key = t.key, e.stale_at = &specs_stale, e.aperture = t.aperture, e.window = t.window, e.code_pages = t.code_pages, e.thread = &tls;
     for (unsigned k = 0; k < 4; ++k) e.states[k] = contexts[k];
     e.fold = fold, e.fold_pc = fold_pc, e.fold_here = fold_pc && !(c.regs.msr & MSR_IR);
 }
@@ -2092,6 +2092,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         ++tls.hot.switches_by_thread[c.regs.pir & 7];
     }
     t.window = t.aperture && e->m.window ? e->m.window(e->m.opaque) : nullptr;
+    t.code_pages = t.window && e->m.code_pages ? e->m.code_pages(e->m.opaque) : nullptr;
     if (!t.window) {
         t.key = ~0ull; // the loop selects anew
         return {};
@@ -2110,7 +2111,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     }
     e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
-    to->aperture = t.aperture, to->window = t.window;
+    to->aperture = t.aperture, to->window = t.window, to->code_pages = t.code_pages;
     to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
@@ -2130,7 +2131,7 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
     }
     if (nb) {
         nb->end_op = ended_at;
-        nb->rec.cells = b->cells.get();
+        jit::set_cells(*nb, b->cells.get());
         by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
         ++stats.native_blocks;
         stats.native_instructions_compiled += nb->n;
@@ -2815,7 +2816,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.interrupts_taken = at(&c.interrupts_taken);
     L.sh_lpcr_now = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->lpcr) - reinterpret_cast<const u8 *>(c.shared));
     L.rs_ram = rs_at(&rs.ram), L.rs_m = rs_at(&rs.m), L.rs_at = rs_at(&rs.at), L.rs_left_op = rs_at(&rs.left_op);
-    L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture);
+    L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture), L.th_code_pages = offsetof(engine_thread_state, code_pages);
     L.th_window = offsetof(engine_thread_state, window), L.th_active = offsetof(engine_thread_state, active);
     L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
     L.fp_off_bits = rn_off() ? 7 : 4;
@@ -2870,6 +2871,7 @@ u64 engine::run(core &c, u64 budget) {
     g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
         jit_layout = make_layout(c, rs, guards_attached, census, profile);
+        if (m.code_pages) jit_layout.rs_code_pages = offsetof(run_state, code_pages);
         if (!jit_layout.ready) jit = false;
     }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
@@ -2914,6 +2916,7 @@ u64 engine::run(core &c, u64 budget) {
         }
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
+        mine.code_pages = mine.window && m.code_pages ? m.code_pages(m.opaque) : nullptr;
         u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
         // A PC above 4 GB: a key folded (its low word dispatched, the PC kept), else the interpreter's.
         // Asked only in real mode, where it matters (machine::fold_keys).
@@ -2932,6 +2935,7 @@ u64 engine::run(core &c, u64 budget) {
         tls.hot.folded_entries += folded;
         rs.aperture = aperture;
         rs.window = window;
+        rs.code_pages = mine.code_pages;
         rs.ram = m.ram(m.opaque);
         rs.m = &m;
         rs.exit = exit_kind::none;

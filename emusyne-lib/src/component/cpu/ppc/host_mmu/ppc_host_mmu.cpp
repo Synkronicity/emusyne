@@ -93,7 +93,9 @@ static constexpr size_t MAX_CONTEXTS = 16;
 // (bind_thread). The seventh, the machine's device thread's (its command processor's RAM write log
 // sessions); the eighth its clock's, where the command processor has a thread of its own.
 static constexpr u32 VCPUS = 8;
-struct policy_context {};
+struct policy_context {
+    u32 *code_pages{}; // dispatch_page_map::flat
+};
 struct policy_context_set {};
 struct policy_counters {};
 struct policy_geometry {};
@@ -108,8 +110,16 @@ static_assert(HOST_DISPATCH_GUEST_PAGE_BYTES == 8192 && HOST_DISPATCH_SLOTS_PER_
 static_assert(HOST_DISPATCH_SLOW_BANK == HOST_DISPATCH_JIT_BANKS, "the slow bank follows the hot banks");
 
 // The policy: the client's callbacks; everything else as the layer does it by default.
-static bool policy_allocate_arrays(policy_context &) { return true; }
-static void policy_free_arrays(policy_context &) {}
+static bool policy_allocate_arrays(policy_context &context) {
+    context.code_pages = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
+    static_cast<window_context &>(context).dispatch_pages.flat = context.code_pages;
+    return context.code_pages != nullptr;
+}
+static void policy_free_arrays(policy_context &context) {
+    static_cast<window_context &>(context).dispatch_pages.flat = nullptr;
+    free(context.code_pages);
+    context.code_pages = nullptr;
+}
 static void policy_page_cleared(window_context *, u32) {}
 static void policy_dispatch_page_dropped(window_context *, u32) {}
 static void policy_dispatch_dropped(window_context *) {}
@@ -151,8 +161,8 @@ static i32 policy_classify_view(u8 *address, u32 &linear, bool &write, u64 error
 static u64 policy_pool_bytes(u64) { return 2 * g_geometry.window_bytes; }
 static u64 policy_first_view(u64) { return 0; }
 static void policy_context_activated(window_context *) {}
-static bool policy_setup_arrays(policy_context &) { return true; }
-static void policy_setup_failed(policy_context &) {}
+static bool policy_setup_arrays(policy_context &context) { return policy_allocate_arrays(context); }
+static void policy_setup_failed(policy_context &context) { policy_free_arrays(context); }
 static void policy_setup_done(policy_context &) {}
 static void contexts_gone();
 static void policy_teardown_begin() { contexts_gone(); }
@@ -273,6 +283,7 @@ const u64 &context_use_clock() { return g_context_set.clock; }
 u8 *window() { return vcpu().read_window; }
 u8 *aperture() { return vcpu().current ? vcpu().current->dispatch : nullptr; }
 u8 *slow_aperture() { return g_dispatch.slow_aperture; }
+const u32 *code_pages() { return vcpu().current ? vcpu().current->code_pages : nullptr; }
 
 void revoke_physical(u32 physical_page) {
     const u32 begin = physical_page << 12;
@@ -346,8 +357,26 @@ void *publish(u8 bank, u32 linear, u32 physical, void *entry) {
     return host_dispatch_publish(bank, linear, physical, entry, policy_dispatch_fallback(bank));
 }
 
-void invalidate_code(u32 physical_page) { host_dispatch_invalidate(physical_page); }
-void invalidate_all_code() { host_dispatch_invalidate_all(); }
+// (A trace that goes on into the page stops short of it too, as at an empty slot, until code there is published again.)
+void invalidate_code(u32 physical_page) {
+    [[maybe_unused]] const layer_guard held_layer;
+    const bool in_ram = g_dispatch.enabled && physical_page < dispatch_ram_pages();
+    const u32 linear = in_ram ? g_dispatch.linear_binding[dispatch_page_index(HOT_BANK, physical_page)] : DISPATCH_UNBOUND;
+    host_dispatch_invalidate(physical_page);
+    if (!in_ram) return;
+    for (window_context *context : g_context_set.all) {
+        if (!context || !context->code_pages) continue;
+        if (linear < LINEAR_PAGES && context->code_pages[linear] == physical_page + 1) context->dispatch_pages.note(linear, 0);
+        for (const auto &[key, alias] : context->dispatch_alias_pages)
+            if (alias.physical_page == physical_page) context->dispatch_pages.note(key, 0);
+    }
+}
+void invalidate_all_code() {
+    [[maybe_unused]] const layer_guard held_layer;
+    host_dispatch_invalidate_all();
+    for (window_context *context : g_context_set.all)
+        if (context) context->dispatch_pages.drop_code();
+}
 
 bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc, u64 *resume_pc, u64 error, const u64 *simd) {
     return handle_resident_fault(address, gprs, pc, simd, resume_pc, nullptr, nullptr, error);
