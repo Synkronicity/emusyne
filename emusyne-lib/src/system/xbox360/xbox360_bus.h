@@ -464,6 +464,7 @@ struct core final : jsm_system {
     std::mutex barrier_lock;
     std::atomic<u64> barriers_met{0}, barriers_alone{0}, barriers_waited{0}, barriers_late{0};
     std::array<u64, THREADS> barrier_since{};
+    std::array<u32, THREADS> barrier_turns{}; // its turns waited
     // Any event a parked thread may be waiting on: an interrupt raised, an end of interrupt, a GPU
     // write the CPU can see. Rings every parked thread. From any thread.
     void note_event();
