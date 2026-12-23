@@ -625,7 +625,7 @@ int host_vp_sleep(void *) {
             ms = now >= d ? 0 : static_cast<DWORD>(std::min<uint64_t>((d - now) * 1000 / dynamic.hz, 1000));
         }
         if (ms) WaitForSingleObject(s.event, ms);
-        s.woken.store(false, std::memory_order_relaxed);
+        s.woken.exchange(false, std::memory_order_seq_cst); // (as resident_woke's)
     }
     s.sleeping.store(false, std::memory_order_release);
     return 0;
@@ -1173,7 +1173,9 @@ void resident_idle_until_woken() {
     a.halted.store(false, std::memory_order_relaxed);
     asm volatile("sti" ::: "memory");
 }
-void resident_woke() { my_apic().woken.store(false, std::memory_order_relaxed); }
+// The caller looks for work after this. A locked exchange: with a plain store that look may pass it, and work and its wake coming
+// between the two are lost, the look having seen none and the clear taking the wake (every VP asleep for good).
+void resident_woke() { my_apic().woken.exchange(false, std::memory_order_seq_cst); }
 
 // VP `vp`'s wake: sticky, and an IPI where it halts (from inside, the ICR: the hypervisor's, no exit here; from a
 // host thread, an interrupt request).
