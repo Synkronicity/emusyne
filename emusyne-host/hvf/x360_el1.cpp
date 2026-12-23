@@ -7,6 +7,7 @@
 #include "el1_host.h"
 #include "pc_window_reservation.h"
 #include "x86_resident.h"
+#include "../thread_placement.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #define X360_EL1_BOARD 1
@@ -484,6 +485,22 @@ void name_worker(void *, const char *name) {
     call_host_service(host_service::host_call, &request);
 }
 
+void place_worker(void *, int index, unsigned count) {
+    struct request_args {
+        int index;
+        unsigned count;
+    };
+    static thread_local request_args args;
+    args = {index, count};
+    host_call_request request{+[](void *p) {
+                                  const auto &a = *static_cast<const request_args *>(p);
+                                  thread_placement::place(a.index, a.count);
+                                  return 0;
+                              },
+                              &args};
+    call_host_service(host_service::host_call, &request);
+}
+
 // The machine's clock (the device thread, where the GPU has a thread of its own): some tens of microseconds of work each
 // millisecond, and every guest thread's time behind it when it is late. Under macOS's ordinary priorities it woke up to 76
 // ms late where the guest and the renderer kept every core busy. XBOX360_CLOCK_RT=0: as the others.
@@ -578,6 +595,7 @@ void prepare_workers() {
                 workers.left.fetch_add(1, std::memory_order_release);
                 return rc;
             }, nullptr);
+            thread_placement::place(-1, 0);
             if (entered < 0) std::fprintf(stderr, "[el1-x360] worker %u could not enter the VM\n", k);
         });
 #if !defined(__APPLE__)
@@ -604,6 +622,7 @@ void prepare_workers() {
     g_cpu_workers.wake = &wake_worker;
     g_cpu_workers.kick = &kick_worker;
     g_cpu_workers.name = &name_worker;
+    g_cpu_workers.place = &place_worker;
     g_cpu_workers.lax_sleep = [](void *, bool lax) { set_lax_sleep(lax); };
 #if defined(__APPLE__)
     g_cpu_workers.host_thread_setup = &host_thread_setup;

@@ -633,6 +633,7 @@ core::~core() {
 // (el1::stop_x360_workers, which calls this through g_cpu_workers.stop first).
 void core::stop_workers() {
     if (!pool.started) return;
+    place_host_thread(-1, CORES); // (this thread ran the first core)
     free_stop();
     pool.quit = true;
     pool.generation.fetch_add(1, std::memory_order_release);
@@ -2473,6 +2474,7 @@ void core::setup_ci() {
         return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
     };
     m.window = [](void *) -> u8 * { return PPC::host_mmu::window(); };
+    m.code_pages = [](void *) -> const u32 * { return PPC::host_mmu::code_pages(); };
     // Key folding (ppc_ci.cpp folds) is exact while real mode's HRMOR is in RAM's hashed or
     // encrypted view, where every key is the same RAM (classify), and no TLB entry of VSID 0 could
     // take an address below 256 MB elsewhere (translate; CB and CD map real mode so, and once the kernel runs none does:
@@ -4069,6 +4071,7 @@ void core::core_loop(u32 w, u64 end) {
     const u32 a = 2 * w, b = a + 1;
     tls_core = static_cast<int>(w);
     name_host_thread(CORE_NAMES[w]);
+    place_host_thread(static_cast<int>(w), CORES);
     // The frame's host thread runs the first core. A frame whose end the clock is past as it begins (this thread was elsewhere:
     // a file written, a window dragged) still gives the core this long: with none, and every next frame late too, its two
     // threads never ran again and the game stood still for good.

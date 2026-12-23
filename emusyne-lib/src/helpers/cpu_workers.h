@@ -25,6 +25,9 @@ struct cpu_workers {
     // Names the calling thread by what it runs, for the host's tools (sample, Instruments, a debugger) and its own
     // sampler: the 360's in Microsoft's numbering ("Xenon core 1 (hardware threads 2-3)"). Optional; at most 63 bytes.
     void (*name)(void *host, const char *name){};
+    // The calling thread runs the machine's CPU core `index` of `count` from now on (-1: none any more), which share memory
+    // all the time: for the host to put them where that is cheap. Optional.
+    void (*place)(void *host, int index, unsigned count){};
     // The calling thread's timed waits may end late (its deadlines are polls, not timers): the host need not spin to
     // meet them. Optional.
     void (*lax_sleep)(void *host, bool lax){};
@@ -42,6 +45,13 @@ inline void name_host_thread(const char *name) {
     if (!g_cpu_workers.name || named == name) return;
     named = name;
     g_cpu_workers.name(g_cpu_workers.host, name);
+}
+// The calling thread placed as core `index` of `count` (cpu_workers::place), once for each change.
+inline void place_host_thread(int index, unsigned count) {
+    static thread_local int placed = -1;
+    if (!g_cpu_workers.place || placed == index) return;
+    placed = index;
+    g_cpu_workers.place(g_cpu_workers.host, index, count);
 }
 // The host's VM left its guest mid-run (a fault it cannot follow, or a stop whose frame could not end):
 // why, else null. The threads that were inside never return, so nothing waits for them. Set by the
