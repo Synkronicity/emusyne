@@ -167,8 +167,8 @@ constexpr title_entry titles[] = {
     {0x54510026, {.widescreen = true}}, // Destroy All Humans!
     {0x54510106, {.widescreen = true}}, // Destroy All Humans! 2
     {0x54510109, {.widescreen = true}}, // Disney/Pixar Ratatouille
-    {0x41560020, {.widescreen = true}}, // Doom 3
-    {0x4156004e, {.widescreen = true}}, // Doom 3: Resurrection of Evil
+    {0x41560020, {.widescreen = true, .x87_follows_control_word = true}}, // Doom 3
+    {0x4156004e, {.widescreen = true, .x87_follows_control_word = true}}, // Doom 3: Resurrection of Evil
     {0x42550004, {.widescreen = true}}, // Double-S.T.E.A.L. - The Second Clash
     {0x55530012, {.widescreen = true}}, // Dragon's Lair 3D: Return to the Lair
     {0x41560058, {.fixes = hedge_fixes}}, // DreamWorks Over the Hedge
