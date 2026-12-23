@@ -39,11 +39,35 @@
 #include "helpers/jit_guards.h"
 #include "helpers/report_unmodelled.h"
 
+namespace PPC::ci {
+struct run_state;
+}
+
 namespace PPC::jit {
 
 #if defined(__x86_64__)
 namespace {
 using namespace x64;
+
+// What compiled code calls in C it calls by Win64's convention on every system: arguments in rcx, rdx, r8 and r9 over 32 bytes of
+// shadow space, and rsi, rdi and xmm6-15 kept, where it holds guest registers. On Windows that is each function's own; elsewhere it
+// is entered through one compiled so (`Which`: one for each function, as two may be of a type).
+template<int Which, typename R, typename... A> struct win64_entry {
+#if defined(_WIN32)
+    static const void *of(R (*f)(A...)) { return reinterpret_cast<const void *>(f); }
+#else
+    static inline std::atomic<R (*)(A...)> target{};
+    [[gnu::ms_abi]] static R enter(A... a) { return target.load(std::memory_order_relaxed)(a...); }
+    static const void *of(R (*f)(A...)) {
+        target.store(f, std::memory_order_relaxed);
+        return reinterpret_cast<const void *>(&enter);
+    }
+#endif
+};
+enum { IO_ACCESS, READ_TB, STORE_WAKE, HOST_CALL, HANDLER };
+template<int Which, typename R, typename... A> const void *c_entry(R (*f)(A...)) { return win64_entry<Which, R, A...>::of(f); }
+const void *io_access_entry(const layout &L) { return c_entry<IO_ACCESS>(reinterpret_cast<u32 (*)(core *, ci::run_state *, u64)>(L.io_access)); }
+const void *read_tb_entry(const layout &L) { return c_entry<READ_TB>(reinterpret_cast<u64 (*)(core *)>(L.read_tb)); }
 
 constexpr u8 CPU = R12, WIN = R13, RS = R14, AP = R15, BUD = RBX;
 // Guest state in general registers, by the fault sites' keys.
@@ -1165,7 +1189,7 @@ struct tier {
         const auto call_machine = [this, op, k, index] {
             write_back();
             a.mov(true, RCX, CPU), a.mov(true, RDX, RS), a.mov_imm(R8, io_shape(op, k, sf));
-            call(L.io_access);
+            call(io_access_entry(L));
             a.test(false, RAX, RAX);
             a.jcc(CC_E, later([this, index] { refund(index), leave_with(L.exit_interp, cia); }).from);
         };
@@ -1337,7 +1361,7 @@ struct tier {
                 a.alui(CMP, false, at(RAX, 0), 0);
                 a.jcc(CC_E, resume);
                 a.mov_imm(RCX, reinterpret_cast<u64>(PPC::store_wake_ctx));
-                call_keeping(reinterpret_cast<const void *>(PPC::store_wake));
+                call_keeping(c_entry<STORE_WAKE>(PPC::store_wake));
                 a.jmp(resume);
             });
             a.test(false, stored, stored);
@@ -2091,7 +2115,7 @@ struct tier {
                 write_back();
                 forget(false);
                 a.mov(true, RCX, CPU), a.mov_imm(RDX, op), full_pc(R8, cia), a.lea(true, R9, at(RS, L.rs_budget));
-                call(reinterpret_cast<const void *>(&native_run_host_call));
+                call(c_entry<HOST_CALL>(&native_run_host_call));
                 a.test(true, RAX, RAX);
                 a.jcc(CC_E, later([this, index] { out(L.exit_interp, cia, index); }).from);
                 a.mov(true, RDX, at(CPU, L.pc));
@@ -2101,7 +2125,7 @@ struct tier {
             case op_id::mftb: {
                 const u32 spr = ra | rb << 5;
                 if ((spr != 268 && spr != 269) || (live_time_base && (!free || !L.read_tb))) return result::end_before;
-                if (live_time_base) a.mov(true, RCX, CPU), call_keeping(L.read_tb);
+                if (live_time_base) a.mov(true, RCX, CPU), call_keeping(read_tb_entry(L));
                 else a.mov(true, RAX, at(CPU, L.shared)), a.mov(true, RAX, at(RAX, L.tb));
                 if (spr == 269) a.shi(SHR, true, RAX, 32);
                 a.mov(true, def(rd, spr == 269), RAX);
@@ -3264,7 +3288,7 @@ struct tier {
         write_back();
         a.mov(true, RCX, CPU), a.mov_imm(RDX, op), a.mov_imm(R8, reinterpret_cast<u64>(e->exec));
         if (final) handled.push_back(op);
-        call(reinterpret_cast<const void *>(&native_run_handler));
+        call(c_entry<HANDLER>(&native_run_handler));
         forget(true);
         return result::done;
     }
