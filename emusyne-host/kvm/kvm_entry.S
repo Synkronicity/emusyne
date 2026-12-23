@@ -480,7 +480,12 @@ kvm_resume_fault_context:
     or rax, 8
     mov cr0, rax
 2:
-    lea r10, [rip + kvm_iret_frame]
+    /* This VP's frame: its TSS selector, 0x18 + 16 * VP, picks a 64-byte slot (IRETQ takes the flags from the frame). */
+    str r10d
+    movzx r10d, r10w
+    lea r10, [r10*4 - 0x60]
+    lea rax, [rip + kvm_iret_frames]
+    add r10, rax
     mov rax, [r11+128]
     mov [r10+0], rax            /* RIP */
     mov qword ptr [r10+8], 8    /* CS */
@@ -521,7 +526,12 @@ kvm_resume_fault_context_sse:
     or rax, 8
     mov cr0, rax
 2:
-    lea r10, [rip + kvm_iret_frame]
+    /* This VP's frame: its TSS selector, 0x18 + 16 * VP, picks a 64-byte slot (IRETQ takes the flags from the frame). */
+    str r10d
+    movzx r10d, r10w
+    lea r10, [r10*4 - 0x60]
+    lea rax, [rip + kvm_iret_frames]
+    add r10, rax
     mov rax, [r11+128]
     mov [r10+0], rax            /* RIP */
     mov qword ptr [r10+8], 8    /* CS */
@@ -563,7 +573,12 @@ kvm_resume_fault_context_extended:
     or rax, 8
     mov cr0, rax
 2:
-    lea r10, [rip + kvm_iret_frame]
+    /* This VP's frame: its TSS selector, 0x18 + 16 * VP, picks a 64-byte slot (IRETQ takes the flags from the frame). */
+    str r10d
+    movzx r10d, r10w
+    lea r10, [r10*4 - 0x60]
+    lea rax, [rip + kvm_iret_frames]
+    add r10, rax
     mov rax, [r11+128]
     mov [r10+0], rax            /* RIP */
     mov qword ptr [r10+8], 8    /* CS */
@@ -590,10 +605,21 @@ kvm_resume_fault_context_extended:
     mov r11, [r11+88]
     iretq
 
+/* A VP sent here by its run loop (kvm_runtime.cpp's redirect_through_flush): its TLB flushed, then on where it was
+   through the IRETQ frame its run loop put below the red zone (RIP, CS, RFLAGS, RSP, SS), interrupts off till then. */
+.global kvm_flush_resume
+kvm_flush_resume:
+    push rax
+    mov rax, cr3
+    mov cr3, rax
+    pop rax
+    iretq
+
 .section .bss
 .p2align 6
-.global kvm_iret_frame
-kvm_iret_frame:
-    .zero 64
+/* Each VP's IRETQ frame for the resume exits (kvm::max_vps of them). */
+.global kvm_iret_frames
+kvm_iret_frames:
+    .zero 64 * 16
 
 .section .note.GNU-stack,"",@progbits

@@ -177,9 +177,65 @@ void resident_halt_until_event(uint64_t counter, const volatile bool *woken);
 struct resident_timer_stats { uint64_t interrupts{}, arms{}, waits{}, halts{}, refused_checkpoints{},
                                        checkpoint_arms{}, checkpoint_hits{}, naps{}, same_arms{},
                                        wakes{}, wakes_requested{};
-                                       uint64_t pv_eoi_skips{}, arms_later{}, arms_earlier{}, arms_from_idle{}; };
+                                       uint64_t pv_eoi_skips{}, arms_later{}, arms_earlier{}, arms_from_idle{};
+                                       uint64_t kicks_in_vm{}, kicks_by_host{}, kicks_joined{}; };
 bool resident_nap(uint64_t ticks);
 bool set_resident_wake_handler(timer_handler handler, void *opaque);
 void request_resident_wake(); // from any host thread: an MSI into the VM, KVM_SIGNAL_MSI
 resident_timer_stats get_resident_timer_stats();
+
+// ---- Several VPs (the Xbox 360's machine thread and its eight workers): whp_runtime.h's names, with their meanings.
+// Each thread that enters runs on a vCPU of its own: the first to enter unprepared on VP 0, the threads prepared beforehand
+// (prepare_vcpu_thread) from 1. A VP after the first has its own TSS, IST stacks and run stack; the GDT, the IDT, the page
+// tables and the services are the VM's. With one VP (the PC and the Xbox) nothing here runs and the calls above are as
+// they were.
+constexpr unsigned max_vps = 16;
+// A thread that will enter while another VP runs: its vCPU made and the thread bound to it now.
+bool prepare_vcpu_thread();
+// The calling thread's VP (0 before it is bound).
+unsigned current_vp();
+// The VPs' counter as a host thread reads it, and its rate: the guest's TSC is the host's (offset 0), so nothing to measure.
+bool counter_ready();
+uint64_t counter_hz();
+uint64_t host_counter();
+void calibrate_counter_in_vm();
+// Per-VP sleeps, wakes and kicks: a sleep waits on the host (a futex) until a wake or the VP's deadline (the counter's, 0
+// none); a wake that comes first ends the next sleep at once. A kick runs the resident kick handler on the target, inside
+// the VM (the wake vector through the local APICs); where it cannot (no resident handler, the target's APIC not yet on),
+// it stops the VP and runs the kick handler on the VP's own host side before it enters again.
+void vp_sleep();
+void vp_wake(unsigned vp);
+bool vp_kick(unsigned vp);
+void vp_set_deadline(uint64_t counter);
+void set_vp_kick_handler(void (*fn)(void *opaque, uint64_t pc), void *opaque);
+bool set_resident_kick_handler(timer_handler handler, void *opaque);
+// fn(context) on the host, outside the VM (from resident code through a host service; otherwise at once). -1 when the
+// service cannot run it.
+int run_on_host(int (*fn)(void *), void *context);
+void note_progress();
+// Memory the process mapped since the VM started, given to it while VPs run (it is also filled at its first touch).
+bool register_allocations_while_running();
+// This VP's local APIC software-enabled (from inside, before it waits or is woken: a disabled one takes no IPI).
+void prepare_resident_vp();
+// Per-VP guard pages: a write to an armed one calls its handler on that VP. protect and unprotect are the calling thread's
+// VP's (inside the VM, or from its host side). A page only its own VP stores to: no other VP's TLB is involved.
+using vp_guard_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
+constexpr unsigned vp_guard_count = 32;
+bool set_vp_guard_page(unsigned vp, unsigned index, void *page, vp_guard_handler handler, void *opaque);
+bool protect_vp_guard(unsigned index);
+void unprotect_vp_guard(unsigned index);
+// A stopped VP's general registers from its host side, by x86 encoding order (rax 0 ... r15 15).
+uint64_t vp_register(unsigned vp, unsigned n);
+void set_vp_register(unsigned vp, unsigned n, uint64_t value);
+// Every VP's own local APIC timer (the handler is everyone's).
+bool resident_timer_ready();
+// Until a wake or an interrupt (the VP's timer's); a wake that came first ends it at once.
+void resident_idle_until_woken();
+void resident_woke();
+// VP `vp`'s wake: sticky, and an IPI where it halts (from inside the ICR, from a host thread an MSI).
+void resident_wake_vp(unsigned vp);
+// Page-table edits seen by every VP: a present entry changed by one is flushed from the others' TLBs before the edit
+// returns (each running VP stopped until it enters again with the tables' generation; one asleep at a hlt looks itself).
+struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, entry_flushes{}, guard_faults{}, guard_arms{}; };
+vp_stats get_vp_stats();
 }
