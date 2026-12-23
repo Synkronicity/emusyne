@@ -8310,8 +8310,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         // Bit 2: PA_CL_CLIP_CNTL's CLIP_DISABLE (bit 16) on a device without depth clamp: the vertex's
         // depth clamped in the shader instead (exact for flat primitives; the pipeline's clamp else).
+        // Bits 8-12: PA_SU_VTX_CNTL's ROUND_MODE (8-9) and QUANT_MODE (10-12), the grid its vertices snap to.
         push.control[1] = ((c.reg(CTX::PA_SU_VTX_CNTL) & 1) ? 0u : 1u) | ((c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16 & 1) ? 2u : 0u) |
-                          ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) && !vk->depth_clamp ? 4u : 0u);
+                          ((c.reg(CTX::PA_CL_CLIP_CNTL) >> 16 & 1) && !vk->depth_clamp ? 4u : 0u) | (c.reg(CTX::PA_SU_VTX_CNTL) >> 1 & 0x1fu) << 8;
         const bool rectangles = (c.initiator & 0x3f) == 8;
         push.control[2] = rectangles ? 1u : 0u;
         push.control[3] = c.reg(CTX::VGT_INDX_OFFSET);
