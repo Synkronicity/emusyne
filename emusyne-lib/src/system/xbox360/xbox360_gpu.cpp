@@ -290,6 +290,10 @@ void core::reset() {
         auto &self = *static_cast<core *>(c);
         return self.kept_page ? self.kept_page(self.machine, physical) : false;
     };
+    cp.port.land_pages = [](void *c, u32 begin, u32 end) {
+        auto &self = *static_cast<core *>(c);
+        if (self.land_pages) self.land_pages(self.machine, begin, end);
+    };
     cp.port.keep_pages = [](void *c, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) {
         auto &self = *static_cast<core *>(c);
         if (self.keep_pages) self.keep_pages(self.machine, begin, end, serial, taken);

@@ -589,6 +589,7 @@ void core::reset() {
         }, reinterpret_cast<u64>(&k), begin, end);
     };
     xenos_gpu.kept_page = [](void *m, u32 physical) { return static_cast<core *>(m)->kept_page(physical); };
+    xenos_gpu.land_pages = [](void *m, u32 begin, u32 end) { static_cast<core *>(m)->land_pages(begin, end); };
     xenos_gpu.keep_pages = [](void *m, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) {
         auto &k = *static_cast<core *>(m);
         if (!k.gpu_errands_now()) return k.mark_kept(begin, end, true, serial, taken);
@@ -1753,6 +1754,8 @@ void core::free_stop() {
     if (xenos_gpu.cp.keep_resolves)
     {
         const auto &k = xenos_gpu.cp.kept_release_causes;
+        std::fprintf(stderr, "[xbox360] small resolves into RAM with their batch: %llu; loads there that got RAM as it was, the GPU not done: %llu\n",
+                     static_cast<unsigned long long>(xenos_gpu.cp.landed.load()), static_cast<unsigned long long>(raw_loads.load()));
         std::fprintf(stderr, "[xbox360] resolves kept on the GPU: %llu accesses reached them (CPU or device), %llu releases into RAM (%.1f MB; "
                              "%llu trapped, %llu draws, %llu memory exports, %llu budget, %llu CP writes, %llu polls); %u pages kept now; "
                              "%llu textures put together from the copies and RAM\n",
