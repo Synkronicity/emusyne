@@ -893,6 +893,16 @@ bool xenos_renderer::make_slice(u32 bytes, kept_buffer &k) {
     return false;
 }
 
+bool xenos_renderer::slice_in(u32 arena, u32 bytes, u32 &offset, VmaVirtualAllocation &slice) {
+    VmaVirtualAllocationCreateInfo ai{};
+    ai.size = std::max<u32>(bytes, 4);
+    ai.alignment = 16;
+    VkDeviceSize at = 0;
+    if (vmaVirtualAllocate(vertex_arenas[arena].block, &ai, &slice, &at) != VK_SUCCESS) return false;
+    offset = static_cast<u32>(at);
+    return true;
+}
+
 void xenos_renderer::free_slices(batch_resources &r) {
     for (const auto &[a, slice] : r.slices) vmaVirtualFree(vertex_arenas[a].block, slice);
     r.slices.clear();
@@ -1377,8 +1387,10 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(kept_made), kept_buffers.size(), static_cast<unsigned long long>(kept_binds),
                      static_cast<unsigned long long>(kept_gathered), static_cast<unsigned long long>(kept_missing));
     if (slices_made)
-        std::fprintf(stderr, "[xenos renderer] vertex arenas: %zu of %llu MB; kept vertex buffers made as slices of them %llu\n", vertex_arenas.size(),
-                     static_cast<unsigned long long>(ARENA_BYTES >> 20), static_cast<unsigned long long>(slices_made));
+        std::fprintf(stderr, "[xenos renderer] vertex arenas: %zu of %llu MB; kept vertex buffers made as slices of them %llu, %llu put into one more; "
+                             "draws over several buffers bound to one arena %llu\n", vertex_arenas.size(),
+                     static_cast<unsigned long long>(ARENA_BYTES >> 20), static_cast<unsigned long long>(slices_made), static_cast<unsigned long long>(kept_again),
+                     static_cast<unsigned long long>(kept_spread));
     if (draw_sets_made)
         std::fprintf(stderr, "[xenos renderer] draws' sets (vertices, constants): %llu made, %llu draws bound one an earlier draw made\n",
                      static_cast<unsigned long long>(draw_sets_made), static_cast<unsigned long long>(draw_sets_reused));
@@ -6866,6 +6878,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     const auto drop_kept = [&](const X::render_command &c) {
         for (u64 key : c.drop_buffers)
             if (const auto it = kept_buffers.find(key); it != kept_buffers.end()) {
+                for (const auto &o : it->second.also) made.slices.emplace_back(o.arena, o.slice);
                 if (it->second.arena >= 0) made.slices.emplace_back(static_cast<u32>(it->second.arena), it->second.slice);
                 else made.buffers.push_back(it->second.b);
                 kept_buffers.erase(it);
@@ -7421,6 +7434,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u8 *bytes;
                 size_t size;
                 u32 placed;
+                kept_buffer *kept{};
+                u32 offset{}; // in the arena
             };
             std::vector<std::pair<std::pair<i32, u64>, source>> sources;
             u32 words = 0;
@@ -7439,6 +7454,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     } else if (const auto k = kept_buffers.find(key); k != kept_buffers.end()) {
                         src.bytes = static_cast<const u8 *>(k->second.b.mapped);
                         src.size = k->second.bytes;
+                        src.kept = &k->second;
                     } else {
                         // The command processor counts it held and this cache lacks it: never expected.
                         if (kept_missing++ < 8)
@@ -7455,7 +7471,67 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // Moved back by the words the capture left out: the shader's word addresses wrap.
                 vertex_base[slot] = it->second.placed - c.vertex_skip[slot];
             }
-            if (words) {
+            // Read where they are, all in one arena: the one that holds the most of them, a kept buffer it lacks put there too, to
+            // stay; bytes of the draw's own in a slice let go with the batch. Only where no arena has the room are they copied
+            // into a buffer for the draw. (Every draw over two kept buffers had been: 92 GB of vertices in Rise of the Tomb
+            // Raider's first ten minutes, a sixth of this thread's time.) XBOX360_ARENA_DRAWS=0 (a test switch): so still.
+            static const bool arena_draws = !(std::getenv("XBOX360_ARENA_DRAWS") && std::getenv("XBOX360_ARENA_DRAWS")[0] == '0');
+            i32 bound_arena = -1;
+            if (arena_draws && words && !vertex_arenas.empty()) {
+                const u32 arenas = static_cast<u32>(std::min<size_t>(vertex_arenas.size(), 32));
+                std::array<u64, 32> holds{};
+                for (const auto &[id, src] : sources)
+                    if (src.kept) {
+                        if (src.kept->arena >= 0 && src.kept->arena < 32) holds[static_cast<u32>(src.kept->arena)] += src.size;
+                        for (const auto &o : src.kept->also)
+                            if (o.arena < 32) holds[o.arena] += src.size;
+                    }
+                std::array<u32, 32> order;
+                for (u32 a = 0; a < arenas; ++a) order[a] = arenas - 1 - a;
+                std::stable_sort(order.begin(), order.begin() + arenas, [&](u32 a, u32 b) { return holds[a] > holds[b]; });
+                for (u32 n_arena = 0; n_arena < arenas && bound_arena < 0; ++n_arena) {
+                    const u32 a = order[n_arena];
+                    const buffer &arena = vertex_arenas[a].b;
+                    bool all = true;
+                    for (auto &[id, src] : sources) {
+                        if (src.kept) {
+                            if (src.kept->arena == static_cast<i32>(a)) {
+                                src.offset = src.kept->offset;
+                                continue;
+                            }
+                            if (const auto o = std::ranges::find(src.kept->also, a, &kept_buffer::place::arena); o != src.kept->also.end()) {
+                                src.offset = o->offset;
+                                continue;
+                            }
+                        }
+                        VmaVirtualAllocation slice{};
+                        if (!slice_in(a, static_cast<u32>(src.size), src.offset, slice)) {
+                            all = false;
+                            break;
+                        }
+                        u8 *const to = static_cast<u8 *>(arena.mapped) + src.offset;
+                        if (src.bytes) std::memcpy(to, src.bytes, src.size);
+                        else std::memset(to, 0, src.size);
+                        vmaFlushAllocation(vk->allocator, arena.allocation, src.offset, src.size);
+                        if (src.kept) src.kept->also.push_back({a, src.offset, slice}), ++kept_again;
+                        else made.slices.emplace_back(a, slice);
+                    }
+                    if (all) bound_arena = static_cast<i32>(a);
+                }
+            }
+            if (bound_arena >= 0) {
+                vertices = vertex_arenas[static_cast<u32>(bound_arena)].b;
+                for (u32 s = 0; s < stream_count; ++s) {
+                    const u32 slot = streams[s];
+                    const i32 m = c.vertices[slot];
+                    const u64 key = c.vertex_keys[slot];
+                    if (m < 0 && !key) continue;
+                    const std::pair<i32, u64> id{m >= 0 ? m : -1, m >= 0 ? 0 : key};
+                    const auto it = std::find_if(sources.begin(), sources.end(), [&](const auto &e) { return e.first == id; });
+                    vertex_base[slot] = it->second.offset / 4 - c.vertex_skip[slot];
+                }
+                ++kept_spread;
+            } else if (words) {
                 if (!make_buffer(VkDeviceSize{words} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vertices))
                     return fail("xenos renderer: a draw's vertex buffer could not be made");
                 made.buffers.push_back(vertices);
@@ -7466,7 +7542,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
                 vmaFlushAllocation(vk->allocator, vertices.allocation, 0, VK_WHOLE_SIZE);
             }
-            ++kept_gathered;
+            if (bound_arena < 0) ++kept_gathered;
         }
         VkDeviceSize constants_at = 0;
         if (const auto b = laid_blocks.find(n); b != laid_blocks.end()) {

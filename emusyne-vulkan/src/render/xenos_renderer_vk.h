@@ -479,6 +479,12 @@ private:
         i32 arena = -1;
         u32 offset{};
         VmaVirtualAllocation slice{};
+        // The same bytes in other arenas, put there for a draw that read them with a buffer of that one.
+        struct place {
+            u32 arena, offset;
+            VmaVirtualAllocation slice;
+        };
+        std::vector<place> also;
     };
     // The vertex arenas: kept vertex buffers as slices of a few large buffers, so a draw binds its arena with the slice's
     // place folded into its vertex bases, and the draws of a batch share a set (vertices, constants) instead of each
@@ -492,6 +498,9 @@ private:
     static constexpr VkDeviceSize ARENA_BYTES = VkDeviceSize{64} << 20, ARENA_LARGEST = VkDeviceSize{4} << 20;
     // A slice of `bytes` for a kept vertex buffer (false where it is too large for one, or no arena can be made).
     bool make_slice(u32 bytes, kept_buffer &k);
+    // `bytes` in this arena, or false where it has no room.
+    bool slice_in(u32 arena, u32 bytes, u32 &offset, VmaVirtualAllocation &slice);
+    u64 kept_spread{}, kept_again{}; // draws bound to an arena with several buffers of it; kept buffers put into one more arena
     // A batch's slices let go (with its buffers).
     void free_slices(batch_resources &r);
     u64 slices_made{};
