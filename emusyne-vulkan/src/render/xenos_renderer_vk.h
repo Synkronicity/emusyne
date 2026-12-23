@@ -111,14 +111,19 @@ private:
         VkSampleCountFlagBits samples{};
         VkImageUsageFlags usage{};
         u64 pooled_at{};
-        u32 levels{1}; // mip levels (a texture's: never pooled)
+        u32 levels{1}; // mip levels
+        // Its bytes, about, for the pools' bound.
+        size_t bytes() const { return size_t{width} * height * 4 * samples * (levels > 1 ? 4 : 3) / 3; }
     };
     // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
     // samples and usage: allocating afresh in every job made each submission make new memory
     // resident (Metal's submit thread in the kernel most of the time). Everything is freed only
     // once its job's fence has passed, so a pooled one is idle. Bounded in bytes.
     std::map<std::pair<VkBufferUsageFlags, VkDeviceSize>, std::vector<buffer>> buffer_pool;
-    std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags>, std::vector<image>> image_pool;
+    // (Textures with mip levels among them: a game that streams its world makes and drops a dozen a picture, and the memory of
+    // each was the kernel's to find and to take back: 14% of the render thread in Rise of the Tomb Raider.)
+    std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags, u32>, std::vector<image>> image_pool;
+    u64 images_reused{}, images_made{};
     size_t pooled_bytes{};
     bool make_room(const char *what, VkResult r);
     // What the renderer holds, by kind (XBOX360_RENDER_MEMORY=seconds: said that often).

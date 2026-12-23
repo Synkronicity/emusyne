@@ -639,7 +639,7 @@ void xenos_renderer::say_memory(const char *when) const {
         held += budgets[h].statistics.allocationBytes, blocks += budgets[h].statistics.blockBytes, count += budgets[h].statistics.allocationCount;
     size_t pooled_images = 0, idle_images = 0, idle_buffers = 0, target_bytes = 0, copies = 0, vertices = 0;
     for (const auto &[key, pool] : image_pool)
-        for (const auto &i : pool) pooled_images += size_t{i.width} * i.height * 4 * i.samples, ++idle_images;
+        for (const auto &i : pool) pooled_images += i.bytes(), ++idle_images;
     for (const auto &[key, pool] : buffer_pool) idle_buffers += pool.size();
     for (const auto &[key, t] : targets) target_bytes += size_t{t.img.width} * t.img.height * t.img.samples * (t.depth ? 5 : t.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t.img.format == TARGET_FORMAT || t.img.format == PACKED10_FORMAT || t.img.format == VK_FORMAT_R32_SFLOAT ? 4 : 8);
     for (const auto &[base, m] : memories) copies += m.size;
@@ -690,7 +690,7 @@ bool xenos_renderer::pool_room(size_t bytes) {
             if (!pool.empty() && pool.front().pooled_at < oldest) oldest = pool.front().pooled_at, is = &pool, bs = nullptr;
         if (is) {
             image &i = is->front();
-            pooled_bytes -= size_t{i.width} * i.height * 4 * i.samples;
+            pooled_bytes -= i.bytes();
             if (i.view) destroy_view(i.view);
             vmaDestroyImage(vk->allocator, i.handle, i.allocation);
             is->erase(is->begin());
@@ -744,12 +744,14 @@ bool xenos_renderer::storable(VkFormat format, u32 &image_format) {
 
 bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
                                 image &out, u32 levels) {
-    if (auto &pool = image_pool[{width, height, format, samples, usage}]; levels == 1 && !pool.empty()) {
-        out = pool.back();
-        pool.pop_back();
-        pooled_bytes -= size_t{width} * height * 4 * samples;
+    if (const auto pool = image_pool.find({width, height, format, samples, usage, levels}); pool != image_pool.end() && !pool->second.empty()) {
+        out = pool->second.back();
+        pool->second.pop_back();
+        pooled_bytes -= out.bytes();
+        ++images_reused;
         return true;
     }
+    ++images_made;
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
@@ -835,11 +837,12 @@ VkImageView xenos_renderer::ordered_view(VkImageView view, u32 order) {
 
 void xenos_renderer::free_image(image &i) {
     if (!i.handle) return;
-    const size_t bytes = size_t{i.width} * i.height * 4 * i.samples;
-    if (i.view && i.width && i.levels == 1 && pool_room(bytes)) {
+    const size_t bytes = i.bytes();
+    static const bool pool_mips = !(std::getenv("XBOX360_POOL_MIPS") && std::getenv("XBOX360_POOL_MIPS")[0] == '0'); // =0 (a test switch): none with mip levels
+    if (i.view && i.width && (i.levels == 1 || pool_mips) && pool_room(bytes)) {
         pooled_bytes += bytes;
         i.pooled_at = ++pool_clock;
-        image_pool[{i.width, i.height, i.format, i.samples, i.usage}].push_back(i);
+        image_pool[{i.width, i.height, i.format, i.samples, i.usage, i.levels}].push_back(i);
     } else {
         if (i.view) destroy_view(i.view);
         vmaDestroyImage(vk->allocator, i.handle, i.allocation);
@@ -1381,6 +1384,9 @@ void xenos_renderer::teardown() {
     if (zpd_marks_early)
         std::fprintf(stderr, "[xenos renderer] occlusion query blocks: %llu memory writes into them made before the GPU wrote them\n",
                      static_cast<unsigned long long>(zpd_marks_early));
+    if (images_made)
+        std::fprintf(stderr, "[xenos renderer] images: %llu made, %llu taken from the pool again\n", static_cast<unsigned long long>(images_made),
+                     static_cast<unsigned long long>(images_reused));
     if (flat_draws)
         std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part\n",
                      static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears));
