@@ -2820,6 +2820,69 @@ struct tier {
                 a.v3(1, 0xeb, vdef(vd), 0, u8{1});
                 return result::done;
             }
+            // Each word's two halfwords apart, each shifted as a word by its own count.
+            case op_id::vslh: case op_id::vsrh: case op_id::vsrah: {
+                uses_vec = true;
+                const u8 x = vuse(va), y = vuse(vb);
+                a.v3(1, 0xdb, 0, y, a.k32(15));
+                a.vshift_imm(0x72, 2, 1, y, 16), a.v3(1, 0xdb, 1, 1, a.k32(15));
+                if (bid == op_id::vslh) {
+                    a.v38(0x47, 2, x, u8{0});
+                    a.v3(1, 0xdb, 3, x, a.k32(0xffff0000u)), a.v38(0x47, 3, 3, u8{1});
+                } else if (bid == op_id::vsrh) {
+                    a.v3(1, 0xdb, 2, x, a.k32(0x0000ffffu)), a.v38(0x45, 2, 2, u8{0});
+                    a.v38(0x45, 3, x, u8{1});
+                } else {
+                    a.vshift_imm(0x72, 6, 2, x, 16), a.v38(0x46, 2, 2, u8{0}), a.vshift_imm(0x72, 2, 2, 2, 16);
+                    a.v38(0x46, 3, x, u8{1});
+                }
+                a.v3a(0x0e, vdef(vd), 2, u8{3}, 0xaa);
+                return result::done;
+            }
+
+            // ---- Halfword products ----
+            // The even elements are the words' upper halves, the odd ones their lower.
+            case op_id::vmulesh: case op_id::vmulosh: {
+                uses_vec = true;
+                const u8 x = vuse(va), y = vuse(vb);
+                a.v3(1, 0xdb, 0, x, a.k32(bid == op_id::vmulesh ? 0xffff0000u : 0x0000ffffu));
+                a.v3(1, 0xf5, vdef(vd), 0, y);
+                return result::done;
+            }
+            case op_id::vmuleuh: case op_id::vmulouh: {
+                uses_vec = true;
+                const u8 x = vuse(va), y = vuse(vb);
+                if (bid == op_id::vmuleuh) a.vshift_imm(0x72, 2, 0, x, 16), a.vshift_imm(0x72, 2, 1, y, 16);
+                else a.v3(1, 0xdb, 0, x, a.k32(0x0000ffffu)), a.v3(1, 0xdb, 1, y, a.k32(0x0000ffffu));
+                a.v38(0x40, vdef(vd), 0, u8{1});
+                return result::done;
+            }
+            case op_id::vmladduhm: case op_id::vmsumshm: {
+                uses_vec = true;
+                const u8 x = vuse(va), y = vuse(vb), z = vuse((op >> 6) & 31);
+                a.v3(1, bid == op_id::vmladduhm ? 0xd5 : 0xf5, 0, x, y);
+                a.v3(1, bid == op_id::vmladduhm ? 0xfd : 0xfe, vdef(vd), 0, z);
+                return result::done;
+            }
+            // (vA * vB, with 0x4000 added for the rounding one) >> 15, and vC, saturating: each word's halves apart, as words.
+            case op_id::vmhaddshs: case op_id::vmhraddshs: {
+                if (!L.vscr) break;
+                uses_vec = true;
+                const u8 x = vuse(va), y = vuse(vb), z = vuse((op >> 6) & 31);
+                a.v3(1, 0xdb, 0, x, a.k32(0x0000ffffu)), a.v3(1, 0xf5, 0, 0, y);
+                a.v3(1, 0xdb, 1, x, a.k32(0xffff0000u)), a.v3(1, 0xf5, 1, 1, y);
+                if (bid == op_id::vmhraddshs) a.v3(1, 0xfe, 0, 0, a.k32(0x4000)), a.v3(1, 0xfe, 1, 1, a.k32(0x4000));
+                a.vshift_imm(0x72, 4, 0, 0, 15), a.vshift_imm(0x72, 4, 1, 1, 15);
+                a.vshift_imm(0x72, 6, 2, z, 16), a.vshift_imm(0x72, 4, 2, 2, 16), a.v3(1, 0xfe, 0, 0, u8{2});
+                a.vshift_imm(0x72, 4, 2, z, 16), a.v3(1, 0xfe, 1, 1, u8{2});
+                a.v3(1, 0xfe, 2, 0, a.k32(0x8000)), a.v3(1, 0xfe, 3, 1, a.k32(0x8000));
+                a.v3(1, 0xeb, 2, 2, u8{3}), a.vshift_imm(0x72, 2, 2, 2, 16);
+                a.v3(1, 0x6b, 0, 0, u8{1});
+                a.vshift_imm(0x73, 3, 1, 0, 8);
+                a.v3(1, 0x61, vdef(vd), 0, u8{1});
+                saturated(2);
+                return result::done;
+            }
             // Each word's two halfwords apart, each in both halves of a word, shifted left by its own count: the rotated
             // halfword is the word's upper half.
             case op_id::vrlh: {
@@ -2950,13 +3013,35 @@ struct tier {
             }
             // vA's then vB's elements, each its low half.
             case op_id::vpkuwum: case op_id::vpkuhum: {
-                if (v128) break;
                 uses_vec = true;
                 const u8 x = vuse(va), y = vuse(vb);
                 const mem c = bid == op_id::vpkuwum ? control([](u32 p) { return p < 8 ? 4 * ((p / 2) ^ 1) + (p & 1) : 0x80; })
                                                     : control([](u32 p) { return p < 8 ? 2 * ((p ^ 3) ^ 1) : 0x80; });
                 a.v38(0x00, 0, x, c), a.v38(0x00, 1, y, c);
                 a.v3(1, 0x6c, vdef(vd), 0, u8{1});
+                return result::done;
+            }
+            // The others that saturate: out of range where the bits above the result's are not clear (a signed byte's once 0x80 is
+            // added). The host packs signed elements, so unsigned ones are brought to the result's largest first.
+            case op_id::vpkshss: case op_id::vpkshus: case op_id::vpkswus: case op_id::vpkuhus: case op_id::vpkuwus: {
+                if (!L.vscr) break;
+                uses_vec = true;
+                const bool words = bid == op_id::vpkswus || bid == op_id::vpkuwus;
+                u8 x = vuse(va), y = vuse(vb);
+                if (bid == op_id::vpkshss) {
+                    a.v3(1, 0xfd, 1, x, a.k32(0x00800080u)), a.v3(1, 0xfd, 2, y, a.k32(0x00800080u));
+                    a.v3(1, 0xeb, 1, 1, u8{2});
+                } else a.v3(1, 0xeb, 1, x, y);
+                a.v3(1, 0xdb, 1, 1, a.k32(words ? 0xffff0000u : 0xff00ff00u));
+                if (bid == op_id::vpkuhus || bid == op_id::vpkuwus) {
+                    const mem most = a.k32(words ? 0x0000ffffu : 0x00ff00ffu);
+                    a.v38(words ? 0x3b : 0x3a, 0, x, most), a.v38(words ? 0x3b : 0x3a, 2, y, most);
+                    x = 0, y = 2;
+                }
+                if (words) a.v38(0x2b, 0, x, y);
+                else a.v3(1, bid == op_id::vpkshss ? 0x63 : 0x67, 0, x, y);
+                a.v38(0x00, vdef(vd), 0, control([](u32 p) { return p ^ 2; }));
+                saturated(1);
                 return result::done;
             }
             case op_id::vpkswss: {
