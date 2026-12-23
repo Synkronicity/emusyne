@@ -21,6 +21,7 @@
 
 #include "helpers/int.h"
 #include "render/render_worker.h"
+#include "render/xenos_recorder_vk.h"
 #include "render/xenos_shader_spirv.h"
 #include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_dump.h"
@@ -263,6 +264,7 @@ private:
     };
     static fixed_state fixed_state_of(const recipe &r, u32 unblended);
     void set_state(VkCommandBuffer cb, const recipe &r);
+    static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
     // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
@@ -1017,11 +1019,23 @@ private:
         std::thread thread;
         std::mutex lock;
         std::condition_variable wake, idle;
-        std::deque<std::pair<VkCommandBuffer, VkFence>> queue;
+        // A chunk of a batch's commands to make (command_recorder), or, with none, its command buffer to submit and the chunks
+        // to give back.
+        struct item {
+            VkCommandBuffer cb{};
+            VkFence fence{};
+            const command_recorder::chunk *run{};
+            command_recorder::chunk_list done;
+        };
+        std::deque<item> queue;
         bool busy{}, stop{};
         std::string error;
     };
     std::unique_ptr<submitter> submits;
+    // The batch's commands kept for that thread to make (XBOX360_RECORD_THREAD, on unless 0; none without the thread). The
+    // batches' command buffers are of a pool of their own, which that thread alone uses.
+    std::unique_ptr<command_recorder> recorder;
+    VkCommandPool batch_pool{};
     // XBOX360_PASS_CENSUS=1: render passes begun by kind (0 EDRAM copies drawn, 1 a resolve's clear,
     // 2 draws) and their attachments' bytes over the framebuffer (what a tiled GPU loads and stores
     // each), printed each 600 batches.
@@ -1029,6 +1043,10 @@ private:
     void submit_start();
     void submit_stop();
     void submit_drain();
+    // A slot's command buffer begun for its batch, kept by the recorder where there is one; and one not to be submitted after all:
+    // what it was made of can go.
+    VkCommandBuffer begin_batch(in_flight &slot);
+    void drop_batch();
     bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
     // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).

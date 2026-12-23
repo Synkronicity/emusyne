@@ -27,6 +27,7 @@
 #include "system/xbox360/xenos_texture.h"
 #include "system/xbox360/xenos_tiling.h"
 #include "vma/vk_mem_alloc.h"
+#include "render/xenos_recorder_calls_vk.h"
 #define XXH_INLINE_ALL
 #include "vendor/xxhash/xxhash.h"
 
@@ -1284,10 +1285,16 @@ bool xenos_renderer::setup(vk_context *context) {
             report_unmodelled("xenos renderer", "16:16 and 16:16:16:16 fixed-point targets as half floats (steps of 1/32 near 32): the device "
                                                 "cannot blend or multisample 32-bit float targets");
     }
+    {
+        VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        ci.queueFamilyIndex = vk->queue_family;
+        if (vkCreateCommandPool(device, &ci, nullptr, &batch_pool) != VK_SUCCESS) return false;
+    }
     for (auto &slot : slots) {
         if (vkCreateDescriptorPool(device, &dpi, nullptr, &slot.pool) != VK_SUCCESS) return false;
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        ai.commandPool = vk->cmd_pool;
+        ai.commandPool = batch_pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
         if (vkAllocateCommandBuffers(device, &ai, &slot.cb) != VK_SUCCESS) return false;
@@ -1356,7 +1363,20 @@ void xenos_renderer::submit_start() {
     submits = std::make_unique<submitter>();
     submitter &s = *submits;
     const VkQueue queue = vk->queue;
-    s.thread = std::thread([&s, queue] {
+    if (const char *r = std::getenv("XBOX360_RECORD_THREAD"); !r || r[0] != '0') {
+        recorder = std::make_unique<command_recorder>();
+        recorder->hand_context = &s;
+        recorder->hand = [](void *context, VkCommandBuffer cb, const command_recorder::chunk *c) {
+            submitter &to = *static_cast<submitter *>(context);
+            {
+                const std::lock_guard held(to.lock);
+                to.queue.push_back({cb, VK_NULL_HANDLE, c, {}});
+            }
+            to.wake.notify_one();
+        };
+        if (!command_recording::add(recorder.get())) recorder.reset();
+    }
+    s.thread = std::thread([this, &s, queue] {
 #if defined(__APPLE__)
         pthread_setname_np("xenos-submit");
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1365,10 +1385,20 @@ void xenos_renderer::submit_start() {
         for (;;) {
             s.wake.wait(held, [&s] { return s.stop || !s.queue.empty(); });
             if (s.queue.empty()) return;
-            const auto [cb, fence] = s.queue.front();
+            submitter::item next = std::move(s.queue.front());
             s.queue.pop_front();
             s.busy = true;
             held.unlock();
+            if (next.run) {
+                command_recorder::run(next.cb, *next.run);
+                held.lock();
+                s.busy = false;
+                if (s.queue.empty()) s.idle.notify_all();
+                continue;
+            }
+            if (!next.done.empty()) recorder->give_back(std::move(next.done));
+            const VkCommandBuffer cb = next.cb;
+            const VkFence fence = next.fence;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.commandBufferCount = 1;
             si.pCommandBuffers = &cb;
@@ -1393,6 +1423,8 @@ void xenos_renderer::submit_stop() {
     }
     submits->wake.notify_all();
     submits->thread.join();
+    if (recorder) command_recording::remove(recorder.get());
+    recorder.reset();
     submits.reset();
 }
 
@@ -1401,6 +1433,25 @@ void xenos_renderer::submit_drain() {
     if (!submits) return;
     std::unique_lock held(submits->lock);
     submits->idle.wait(held, [this] { return submits->queue.empty() && !submits->busy; });
+}
+
+VkCommandBuffer xenos_renderer::begin_batch(in_flight &slot) {
+    const auto begin = [](VkCommandBuffer to) {
+        vkResetCommandBuffer(to, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(to, &bi);
+    };
+    drop_batch(); // (one left by a failure)
+    if (recorder) recorder->begin(slot.cb), recorder->put(begin);
+    else begin(slot.cb);
+    return slot.cb;
+}
+void xenos_renderer::drop_batch() {
+    if (!recorder || !recorder->recording()) return;
+    auto chunks = recorder->end();
+    submit_drain();
+    recorder->give_back(std::move(chunks));
 }
 
 bool xenos_renderer::submit(VkCommandBuffer cb, VkFence fence, std::string &error) {
@@ -1412,13 +1463,15 @@ bool xenos_renderer::submit(VkCommandBuffer cb, VkFence fence, std::string &erro
         error = "xenos renderer: a batch's submission failed";
         return false;
     }
+    command_recorder::chunk_list chunks;
+    if (recorder && recorder->records(cb)) chunks = recorder->end();
     {
         const std::lock_guard held(submits->lock);
         if (!submits->error.empty()) {
             error = submits->error;
             return false;
         }
-        submits->queue.emplace_back(cb, fence);
+        submits->queue.push_back({cb, fence, nullptr, std::move(chunks)});
     }
     submits->wake.notify_one();
     return true;
@@ -1542,12 +1595,14 @@ void xenos_renderer::teardown() {
     drain_pools();
     for (auto &slot : slots) {
         if (slot.fence) vkDestroyFence(device, slot.fence, nullptr);
-        if (slot.cb) vkFreeCommandBuffers(device, vk->cmd_pool, 1, &slot.cb);
+        if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
         if (slot.pool) vkDestroyDescriptorPool(device, slot.pool, nullptr);
         if (slot.queries) vkDestroyQueryPool(device, slot.queries, nullptr);
         if (slot.samples) vkDestroyQueryPool(device, slot.samples, nullptr);
         slot = {};
     }
+    if (batch_pool) vkDestroyCommandPool(device, batch_pool, nullptr);
+    batch_pool = VK_NULL_HANDLE;
     next_slot = 0;
     submissions = completed = 0;
     for (auto &[key, p] : passes)
@@ -2672,6 +2727,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         vkCmdPushConstants(cb, copy_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof size, size);
         for (const source_draw &d : sources) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[d.u->depth != t.depth][d.u->msaa != 0]);
+            command_recording::forget_state(cb);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &d.set, 0, nullptr);
             vkCmdDraw(cb, 4, d.count, 0, d.first);
         }
@@ -3245,6 +3301,10 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
 
 void xenos_renderer::set_state(VkCommandBuffer cb, const recipe &r) {
     const fixed_state s = fixed_state_of(r, unblended_of(r));
+    if (recorder && recorder->records(cb)) return recorder->put([vk = vk, s](VkCommandBuffer to) { make_state(vk, to, s); });
+    make_state(vk, cb, s);
+}
+void xenos_renderer::make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s) {
     vk->CmdSetPrimitiveTopology(cb, s.topology);
     vk->CmdSetPrimitiveRestartEnable(cb, s.restart);
     vk->CmdSetPolygonMode(cb, s.raster.polygonMode);
@@ -5278,6 +5338,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     bool batch_done = false;
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
+        drop_batch();
         helpers->finish(); // they write into what is freed here
         for (VkImageView v : made.views) destroy_view(v);
         made.views.clear();
@@ -5298,11 +5359,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     };
     ++batch_number;
     vkResetDescriptorPool(device, slot.pool, 0);
-    vkResetCommandBuffer(slot.cb, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(slot.cb, &bi);
-    VkCommandBuffer cb = slot.cb;
+    VkCommandBuffer cb = begin_batch(slot);
     if (full_barriers()) {
         VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &all, 0, nullptr, 0, nullptr);
