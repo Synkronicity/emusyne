@@ -540,6 +540,8 @@ struct engine {
     };
     // The path a hot block's trace takes (jit::trace), read from RAM through c's translation.
     jit::trace build_trace(core &c, const block &b);
+    // The constant addresses a trace leaves to: the sides of its branches it does not follow (sorted, each once).
+    static std::vector<u64> static_exits(const jit::trace &t, bool sf);
     // Each page's invalidations so far (a trace compiled from a page since changed is dropped),
     // and the blocks whose traces run through a page other than their own (by store key).
     std::unordered_map<u32, u64> page_generation;
@@ -567,6 +569,15 @@ struct engine {
     void link_native(block *b);
   public:
     u64 links_made{};
+    // The exits into other pages (jit::trace::far_exits): by the target's page and block, linked while it has native code there and
+    // back to the dispatch when that goes (invalidate_page); each until the block it leaves goes itself.
+    struct far_exit {
+        jit::native_block *from{};
+        u32 offset{};
+    };
+    std::unordered_map<u32, std::unordered_map<u64, std::vector<far_exit>>> far_exits;
+    u64 far_links_made{}, far_links_cut{};
+    void drop_far_exits(jit::native_block &nb);
     // The guest instruction native code at `native_pc` runs (a site's: a memory access's), or false
     // where it is no native block's (the interpreter's own code, say) or the engine's lock is held
     // elsewhere (tried, not waited for: a hardware watchpoint's handler asks, wherever it stopped).

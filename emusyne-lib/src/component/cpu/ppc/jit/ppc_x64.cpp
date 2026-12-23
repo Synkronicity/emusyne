@@ -956,16 +956,19 @@ struct tier {
         a.mov_imm(RAX, reinterpret_cast<u64>(exits_taken(trace_start, dynamic ? cia : target, kind)));
         a.alui(ADD, true, at(RAX, 0), 1);
     }
-    // To a constant address, everything written back; a block in the trace's first page linked straight to.
+    // To a constant address, everything written back; a block in the trace's first page linked straight to, and one in another where
+    // the engine follows its page (trace::far_exits).
     // `absolute`: an absolute branch's target, which has no key: the PC's goes.
     void dispatch(u64 target, bool absolute = false) {
         count_exit(target, false);
         if (absolute && t.keyed) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(target));
         else store_pc(target);
-        if (linking && final && (target >> 12) == (trace_start >> 12)) {
+        const bool near = (target >> 12) == (trace_start >> 12);
+        const auto far = near ? t.far_exits.end() : std::find_if(t.far_exits.begin(), t.far_exits.end(), [&](const auto &e) { return e.first == target; });
+        if (linking && final && (near || far != t.far_exits.end())) {
             while ((a.pos() + 1) % 4) a.nops(4 - (a.pos() + 1) % 4);
             a.put8(0xe9);
-            links.push_back({a.pos(), target, (t.segments[0].physical & ~0xfffu) | static_cast<u32>(target & 0xfff)});
+            links.push_back({a.pos(), target, near ? (t.segments[0].physical & ~0xfffu) | static_cast<u32>(target & 0xfff) : far->second});
             a.put32(0); // to the next instruction until linked
         }
         a.mov_imm_flags(RAX, target & 0xffffffffull);

@@ -4027,6 +4027,17 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     return true;
 }
 
+void unlink(native_block &b, u32 offset) {
+    if (b.x64) __atomic_store_n(reinterpret_cast<i32 *>(b.code + offset), 0, __ATOMIC_RELEASE);
+    else if (b.mir) {
+        if (b.link_words) __atomic_store_n(&b.link_words[offset], u64{0}, __ATOMIC_RELEASE);
+    } else {
+        u32 *const slot = reinterpret_cast<u32 *>(b.code) + offset;
+        __atomic_store_n(slot, 0x14000001u, __ATOMIC_RELEASE); // b, to the next instruction
+        __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot + 1));
+    }
+}
+
 // A key's place at a site, or a stop (a recipe that restored a wrong value silently would be worse).
 static u64 site_place(const site &s, u32 key, u8 place, u64 constant, const u64 *gprs) {
     if (place < 31) return gprs[place];

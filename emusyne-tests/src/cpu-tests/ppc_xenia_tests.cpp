@@ -62,6 +62,7 @@
 #endif
 #include "component/cpu/ppc/ci/ppc_ci.h"
 #include "component/cpu/ppc/jit/ppc_jit.h"
+#include "helpers/jit_guards.h"
 #include "helpers/mir_code_allocator.h"
 #endif
 
@@ -920,6 +921,9 @@ struct fuzzer {
             seg.io.assign(seg.words.size(), false);
             p.t.segments.push_back(std::move(seg));
         }
+        // Its exits as ones the engine follows, to be linked (link_exits).
+        if (p.t.mappings_followed)
+            for (u32 a : p.ends) p.t.far_exits.push_back({a, a});
         return p;
     }
 
@@ -1026,6 +1030,26 @@ struct fuzzer {
     static inline u64 asked{}, units_off{};
     static inline u8 *unit_page{};
     static inline bool unit_faulted{};
+    // Its exits linked to a block that only stops (with room for the prologue a link enters past), or linked and cut again.
+    static void link_exits(PPC::jit::native_block &nb, bool cut) {
+        static PPC::jit::native_block stop;
+        if (!stop.code) {
+            g_jit_guards.code_writable = true;
+            u8 code[64];
+            std::memset(code, 0x90, sizeof code);
+            const u8 jump[6] = {0xff, 0x25}; // jmp [rip]
+            const u64 to = reinterpret_cast<u64>(PPC::jit::ret_stub());
+            std::memcpy(code + 40, jump, 6), std::memcpy(code + 46, &to, 8);
+            stop.free_layout = stop.guarded = stop.mir = stop.x64 = true;
+            if (!PPC::jit::place_code(stop, code, sizeof code)) return;
+        }
+        for (const auto &l : nb.links) {
+            stop.ea = l.ea;
+            linked += PPC::jit::link(nb, l.offset, stop);
+            if (cut) PPC::jit::unlink(nb, l.offset);
+        }
+    }
+    static inline u64 linked{};
     // Whether an instruction is one of a unit's, as the tier's guards have it.
     static bool of_unit(u32 op, u32 unit) {
         const PPC::op_entry *e = PPC::decode(op);
@@ -1098,6 +1122,7 @@ struct fuzzer {
         write_mode(false);
         if (!nb) return ++declined, std::string();
         if (ran) *ran += nb->n;
+        if (p.free && p.state % 4) link_exits(*nb, p.state % 4 == 1);
 
         u8 *window = window_;
         window_memory memory{window};
@@ -1258,7 +1283,8 @@ struct fuzzer {
                     static_cast<unsigned long long>(by_nan), static_cast<unsigned long long>(faults), static_cast<unsigned long long>(asked), static_cast<unsigned long long>(declined),
                     static_cast<unsigned long long>(given_up),
                     static_cast<unsigned long long>(instructions));
-        std::printf("fuzz: %llu left at the guard of a unit that is off\n", static_cast<unsigned long long>(units_off));
+        std::printf("fuzz: %llu left at the guard of a unit that is off, %llu exits linked\n", static_cast<unsigned long long>(units_off),
+                    static_cast<unsigned long long>(linked));
         return differ ? 1 : 0;
     }
 };

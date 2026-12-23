@@ -292,6 +292,9 @@ struct trace {
     // The engine hears of every change to where its segments' addresses lead, and drops it at one (ci::machine::follows_mappings):
     // no check where it goes on into another page.
     bool mappings_followed{};
+    // With it, the constant addresses in other pages it leaves to, and where those are in RAM: linked straight to as those in its
+    // own page are, the engine cutting the link when the code there goes.
+    std::vector<std::pair<u64, u32>> far_exits;
     std::vector<side_tail> tails;
 };
 // The longest side tail (instructions, its branch included).
@@ -447,6 +450,8 @@ void *lookup_stub(void *target, u32 rs_count);
 bool lookups_past_reset();
 // A link slot of b made a branch to the target's native code (false where out of a branch's reach).
 bool link(native_block &b, u32 offset, const native_block &target);
+// And back to the dispatch, as it was built.
+void unlink(native_block &b, u32 offset);
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).
 inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }
