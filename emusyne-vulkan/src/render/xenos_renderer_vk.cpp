@@ -1381,6 +1381,9 @@ void xenos_renderer::teardown() {
     if (zpd_marks_early)
         std::fprintf(stderr, "[xenos renderer] occlusion query blocks: %llu memory writes into them made before the GPU wrote them\n",
                      static_cast<unsigned long long>(zpd_marks_early));
+    if (flat_draws)
+        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part\n",
+                     static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears));
     if (kept_made || kept_gathered)
         std::fprintf(stderr, "[xenos renderer] kept vertex buffers: %llu made, %zu held at the end; draws bound to one as it is %llu, "
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
@@ -2040,6 +2043,201 @@ void xenos_renderer::phase(phase_note next) {
     phase_now = next;
 }
 
+bool xenos_renderer::whole_tiles(const target &t, const pixel_rect &area) {
+    const i32 tw = static_cast<i32>(tile_width(t.msaa, wide_target(t.depth, t.format))), th = static_cast<i32>(tile_height(t.msaa));
+    if (area.x0 < 0 || area.y0 < 0 || area.x1 <= area.x0 || area.y1 <= area.y0) return false;
+    return !(area.x0 % tw) && !(area.y0 % th) && (!(area.x1 % tw) || area.x1 >= static_cast<i32>(t.width)) && (!(area.y1 % th) || area.y1 >= static_cast<i32>(t.height));
+}
+
+void xenos_renderer::fill_tiles(const target &t, const pixel_rect &area, const edram_fill &f) {
+    const u32 tw = tile_width(t.msaa, wide_target(t.depth, t.format)), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
+    const u32 x1 = std::min(static_cast<u32>(area.x1), t.width), y1 = std::min(static_cast<u32>(area.y1), t.height);
+    u64 marked = 0;
+    for (u32 ty = static_cast<u32>(area.y0) / th; ty * th < y1; ++ty)
+        for (u32 tx = static_cast<u32>(area.x0) / tw; tx * tw < x1 && tx < per_row; ++tx) {
+            const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
+            const u64 from = edram_owner[k];
+            if (from && from != FILLED && from != marked) {
+                if (const auto lost = targets.find(from); lost != targets.end()) lost->second.synced_at = 0;
+                marked = from;
+            }
+            edram_owner[k] = FILLED;
+            edram_fills[k] = f;
+        }
+}
+
+bool xenos_renderer::colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const {
+    f = {};
+    f.format = format;
+    const auto clamped = [](float x, float lo, float hi) { return std::isnan(x) ? 0.0f : std::clamp(x, lo, hi); };
+    const auto unorm = [&](float x, float most) { return static_cast<u32>(std::nearbyint(clamped(x, 0.0f, 1.0f) * most)); };
+    const auto each = [&](auto &&of) { for (u32 i = 0; i < 4; ++i) f.v[i] = of(v[i]); };
+    switch (format) {
+        case 0:
+            each([&](float x) { return clamped(x, 0.0f, 1.0f); });
+            for (u32 i = 0; i < 4; ++i) f.raw[0] |= unorm(v[i], 255.0f) << (8 * i);
+            break;
+        case 1: // gamma: its curve's two ends alone
+            for (u32 i = 0; i < 3; ++i)
+                if (v[i] != 0.0f && v[i] != 1.0f) return false;
+            each([&](float x) { return clamped(x, 0.0f, 1.0f); });
+            for (u32 i = 0; i < 4; ++i) f.raw[0] |= unorm(v[i], 255.0f) << (8 * i);
+            break;
+        case 2:
+            each([&](float x) { return clamped(x, 0.0f, 1.0f); });
+            f.raw[0] = unorm(v[0], 1023.0f) | unorm(v[1], 1023.0f) << 10 | unorm(v[2], 1023.0f) << 20 | unorm(v[3], 3.0f) << 30;
+            break;
+        case 3: case 0xc:
+            each([&](float x) { return clamped(x, 0.0f, 31.875f); });
+            for (u32 i = 0; i < 3; ++i) {
+                u32 bits = 0;
+                while (bits < 1023 && from_7e3(bits) < f.v[i]) ++bits;
+                if (from_7e3(bits) != f.v[i]) return false; // (a value of its steps only)
+                f.raw[0] |= bits << (10 * i);
+            }
+            f.raw[0] |= unorm(v[3], 3.0f) << 30;
+            break;
+        case 4: case 5: {
+            each([&](float x) { return clamped(x, -32.0f, 32.0f); });
+            u16 h[4];
+            for (u32 i = 0; i < 4; ++i) h[i] = static_cast<u16>(static_cast<i16>(std::nearbyint(f.v[i] / 32.0f * 32767.0f)));
+            f.raw = {h[0] | u32{h[1]} << 16, h[2] | u32{h[3]} << 16};
+        } break;
+        case 6: case 7: {
+            f.v = v;
+            u32 h[4];
+            for (u32 i = 0; i < 4; ++i) h[i] = float_to_half(v[i]);
+            f.raw = {h[0] | h[1] << 16, h[2] | h[3] << 16};
+        } break;
+        case 0xe: f.v = v, f.raw[0] = std::bit_cast<u32>(v[0]); break;
+        case 0xf: f.v = v, f.raw = {std::bit_cast<u32>(v[0]), std::bit_cast<u32>(v[1])}; break;
+        default: return false;
+    }
+    if (!wide_target(false, format)) f.raw[1] = f.raw[0];
+    return true;
+}
+
+bool xenos_renderer::fill_value(const target &t, const edram_fill &f, VkClearValue &value) const {
+    value = {};
+    if (t.depth && f.depth) {
+        value.depthStencil = {f.z, f.stencil};
+        return true;
+    }
+    if (!t.depth && !f.depth && t.format == f.format) {
+        std::copy(f.v.begin(), f.v.end(), value.color.float32);
+        return true;
+    }
+    if (!(wide_target(t.depth, t.format)) && f.raw[0] != f.raw[1]) return false; // (its two words by turns)
+    const u32 lo = f.raw[0], hi = f.raw[1];
+    if (t.depth) {
+        value.depthStencil = {t.depth_format ? std::min(1.0f, from_20e4(lo >> 8)) : static_cast<float>(lo >> 8) / 16777215.0f, lo & 0xff};
+        return true;
+    }
+    float *const v = value.color.float32;
+    switch (t.format) {
+        case 0:
+            for (u32 i = 0; i < 4; ++i) v[i] = static_cast<float>((lo >> (8 * i)) & 0xff) / 255.0f;
+            return true;
+        case 1:
+            for (u32 i = 0; i < 4; ++i) {
+                const float g = static_cast<float>((lo >> (8 * i)) & 0xff);
+                // (xenos_gamma_to_linear's curve, for a target that holds linear values.)
+                v[i] = i == 3 || !gamma_as_linear ? g / 255.0f : g < 64.0f ? g / 1024.0f : g < 96.0f ? (g - 32.0f) / 512.0f : g < 192.0f ? (g - 64.0f) / 256.0f : (g - 128.0f) / 128.0f;
+            }
+            return true;
+        case 2: case 3: case 0xc:
+            for (u32 i = 0; i < 3; ++i) v[i] = t.format == 2 ? static_cast<float>((lo >> (10 * i)) & 0x3ff) / 1023.0f : from_7e3((lo >> (10 * i)) & 0x3ff);
+            v[3] = static_cast<float>(lo >> 30) / 3.0f;
+            return true;
+        case 4: case 5:
+            for (u32 i = 0; i < 4; ++i) v[i] = std::max(-1.0f, static_cast<i16>((i < 2 ? lo : hi) >> (16 * (i & 1))) / 32767.0f) * 32.0f;
+            return true;
+        case 6: case 7:
+            for (u32 i = 0; i < 4; ++i) v[i] = half_to_float(static_cast<u16>((i < 2 ? lo : hi) >> (16 * (i & 1))));
+            return true;
+        case 0xe: v[0] = std::bit_cast<float>(lo); return true;
+        case 0xf: v[0] = std::bit_cast<float>(lo), v[1] = std::bit_cast<float>(hi); return true;
+        default: return false;
+    }
+}
+
+bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills) {
+    const VkImageLayout kept = t.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const VkAccessFlags kept_access = t.depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                              : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    const VkPipelineStageFlags kept_stage = t.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                                                    : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkClearValue value{};
+    // The whole image: a clear of it (a GPU with compressed targets marks it so and writes no pixel).
+    if (fills.size() == 1 && fills[0].second.size() == 1) {
+        const VkRect2D &r = fills[0].second[0];
+        if (!r.offset.x && !r.offset.y && r.extent.width >= t.width && r.extent.height >= t.height) {
+            if (!fill_value(t, fills[0].first, value)) return false;
+            const auto barrier = t.depth ? depth_barrier : image_barrier;
+            barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT);
+            const VkImageSubresourceRange all{aspect, 0, 1, 0, 1};
+            if (t.depth) vkCmdClearDepthStencilImage(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil, 1, &all);
+            else vkCmdClearColorImage(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &all);
+            barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access, VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
+            ++fill_clears_whole;
+            return true;
+        }
+    }
+    VkExtent2D extent{t.width, t.height};
+    const VkFramebuffer fb = own_framebuffer(t, extent);
+    if (!fb) return false;
+    i32 x0 = static_cast<i32>(t.width), y0 = static_cast<i32>(t.height), x1 = 0, y1 = 0;
+    for (const auto &[f, rects] : fills)
+        for (const VkRect2D &r : rects) {
+            x0 = std::min(x0, r.offset.x), y0 = std::min(y0, r.offset.y);
+            x1 = std::max(x1, r.offset.x + static_cast<i32>(r.extent.width)), y1 = std::max(y1, r.offset.y + static_cast<i32>(r.extent.height));
+        }
+    VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rbi.renderPass = t.depth ? pass_for(formats{}, t.msaa) : colour_pass(t.img.format, t.msaa);
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+    vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    bool all_held = true;
+    for (const auto &[f, rects] : fills) {
+        VkClearAttachment a{aspect, 0, {}};
+        if (!fill_value(t, f, a.clearValue)) {
+            all_held = false;
+            continue;
+        }
+        std::vector<VkClearRect> at;
+        for (const VkRect2D &r : rects) at.push_back({r, 0, 1});
+        vkCmdClearAttachments(cb, 1, &a, static_cast<u32>(at.size()), at.data());
+    }
+    vkCmdEndRenderPass(cb);
+    ++fill_clears;
+    return all_held;
+}
+
+VkFramebuffer xenos_renderer::own_framebuffer(const target &t, VkExtent2D &extent) {
+    if (t.depth) {
+        std::string error;
+        return framebuffer_for(colors{}, t, extent, error);
+    }
+    // The colour target alone (no depth target of its size is at hand).
+    std::array<VkImage, 5> key{};
+    key[0] = t.img.handle;
+    if (const auto found = framebuffers.find(key); found != framebuffers.end()) return found->second;
+    const VkRenderPass pass = colour_pass(t.img.format, t.msaa);
+    if (!pass) return VK_NULL_HANDLE;
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = pass;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &t.img.view;
+    fi.width = t.width;
+    fi.height = t.height;
+    fi.layers = 1;
+    VkFramebuffer fb{};
+    if (vkCreateFramebuffer(device, &fi, nullptr, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return framebuffers[key] = fb;
+}
+
 template <typename F>
 void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, pixel_rect over) {
     const u32 tw = tile_width(t.msaa, wide_target(t.depth, t.format)), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
@@ -2058,6 +2256,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     u64 marked = 0;
     // The copies, by the target they come from; those from targets of another MSAA mode.
     std::map<u64, std::vector<VkImageCopy>> copies;
+    std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> fills;
     std::set<u64> reinterpreted, from_depth;
     // Sources whose bits go into this target in another encoding: colour_recode's code.
     std::map<u64, u32> recoded;
@@ -2072,6 +2271,26 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             if (from == t.key) continue;
             edram_owner[k] = t.key;
             if (!from) continue;
+            if (from == FILLED) {
+                if (static_cast<i32>(tx * tw) >= over.x0 && static_cast<i32>(ty * th) >= over.y0 &&
+                    static_cast<i32>(std::min(tx * tw + tw, t.width)) <= over.x1 && static_cast<i32>(std::min(ty * th + th, t.height)) <= over.y1) {
+                    ++tiles_written_over;
+                    continue;
+                }
+                if (tx * tw >= t.width || ty * th >= t.height) continue;
+                const edram_fill &f = edram_fills[k];
+                if (fills.empty() || !(fills.back().first == f)) {
+                    const auto have = std::find_if(fills.begin(), fills.end(), [&](const auto &e) { return e.first == f; });
+                    if (have == fills.end()) fills.push_back({f, {}});
+                    else if (have != fills.end() - 1) std::iter_swap(have, fills.end() - 1);
+                }
+                auto &rects = fills.back().second;
+                const VkRect2D r{{static_cast<i32>(tx * tw), static_cast<i32>(ty * th)}, {std::min(tw, t.width - tx * tw), std::min(th, t.height - ty * th)}};
+                if (!rects.empty() && rects.back().offset.y == r.offset.y && rects.back().offset.x + static_cast<i32>(rects.back().extent.width) == r.offset.x)
+                    rects.back().extent.width += r.extent.width;
+                else rects.push_back(r);
+                continue;
+            }
             if (from != marked) {
                 // Its synced rectangle no longer all its own.
                 if (const auto lost = targets.find(from); lost != targets.end()) lost->second.synced_at = 0;
@@ -2193,6 +2412,25 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         }
     t.synced_at = edram_generation;
     t.synced_x0 = x0, t.synced_y0 = y0, t.synced_x1 = x1, t.synced_y1 = y1;
+    if (!fills.empty()) {
+        // Rows of the same span joined.
+        for (auto &[f, rects] : fills) {
+            std::vector<VkRect2D> joined;
+            for (const VkRect2D &r : rects) {
+                const auto above = std::find_if(joined.begin(), joined.end(), [&](const VkRect2D &p) {
+                    return p.offset.x == r.offset.x && p.extent.width == r.extent.width && p.offset.y + static_cast<i32>(p.extent.height) == r.offset.y;
+                });
+                if (above != joined.end()) above->extent.height += r.extent.height;
+                else joined.push_back(r);
+            }
+            rects = std::move(joined);
+        }
+        end_pass();
+        phase(phase_note{PHASE_CLEAR, static_cast<u8>(t.samples), static_cast<u16>(t.width), static_cast<u16>(t.height), static_cast<u32>(fills.size()), t.img.format & 0xffu});
+        if (!clear_filled(cb, t, fills))
+            report_unmodelled("xenos renderer", "EDRAM tiles a clear filled, used by a target its value has no way known to be held in: left as they were", t.format);
+        phase(PHASE_OTHER);
+    }
     if (copies.empty()) return;
     // Rows of the same span joined where both continue the one above: a few rectangles, not a
     // region per tile (each region is a copy of its own on Metal).
@@ -2270,28 +2508,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             if (!p && !(p = copy_pipeline(t.depth, t.msaa, t.img.format, source_ms, bits))) return false;
         }
         VkExtent2D extent{t.width, t.height};
-        VkFramebuffer fb{};
-        if (t.depth) {
-            std::string error;
-            fb = framebuffer_for(colors{}, t, extent, error);
-        } else {
-            // The colour target alone (no depth target of its size is at hand).
-            std::array<VkImage, 5> key{};
-            key[0] = t.img.handle;
-            if (const auto found = framebuffers.find(key); found != framebuffers.end()) {
-                fb = found->second;
-            } else if (const VkRenderPass pass = colour_pass(t.img.format, t.msaa)) {
-                VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-                fi.renderPass = pass;
-                fi.attachmentCount = 1;
-                fi.pAttachments = &t.img.view;
-                fi.width = t.width;
-                fi.height = t.height;
-                fi.layers = 1;
-                if (vkCreateFramebuffer(device, &fi, nullptr, &fb) != VK_SUCCESS) fb = VK_NULL_HANDLE;
-                else framebuffers[key] = fb;
-            }
-        }
+        const VkFramebuffer fb = own_framebuffer(t, extent);
         if (!fb) return false;
         buffer list;
         if (!make_buffer(VkDeviceSize{total} * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, list)) return false;
@@ -7689,6 +7906,58 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                      !interpreted;
             const pixel_rect covered = every_pixel ? pixel_rect{std::max(c.cover_x0, sx0), std::max(c.cover_y0, sy0), std::min(c.cover_x1, sx1), std::min(c.cover_y1, sy1)}
                                                    : pixel_rect{};
+            // A clear of whole tiles is not drawn: they hold its value (edram_fills) until a target uses them. (Direct3D clears
+            // through a 4x multisampled view of half the size, four samples a pixel: drawn there, then carried over sample by
+            // sample into the target the game goes on with. In Rise of the Tomb Raider ~19 a picture, an eighth of the GPU's
+            // time; and a depth target drawn whole that way is not one the GPU knows as cleared: it compared every pixel's depth
+            // after, where it skips blocks of them at once.) XBOX360_FILLS=0 (a test switch): drawn. (Depth held compressed comes
+            // back a last bit apart on some GPUs, AMD's Vega: where two surfaces all but meet, a pixel may go the other way.)
+            static const bool fills_on = !(std::getenv("XBOX360_FILLS") && std::getenv("XBOX360_FILLS")[0] == '0') && !std::getenv("XBOX360_DUMP");
+            const u32 z_op = (dc >> 14) & 7;
+            const bool writes_z = (dc & 6) == 6, stencils = dc & 1,
+                       z_fills = writes_z && stencils && (z_op == 1 || z_op == 2) && ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (c.flat & X::render_command::FLAT_DEPTH);
+            // XBOX360_FILL_LOG=n (a debugging aid): the first n single rectangles drawn all the same, with what they are.
+            static long fill_log = std::getenv("XBOX360_FILL_LOG") ? std::atol(std::getenv("XBOX360_FILL_LOG")) : 0;
+            const auto drawn = [&](const char *how) {
+                if (fill_log <= 0 || c.cover_x1 <= c.cover_x0) return;
+                --fill_log;
+                std::fprintf(stderr, "[xenos fill] drawn (%s): flat %u every pixel %d rect %d,%d-%d,%d depth control %08x stencil %08x z %g base %u pitch %u msaa %u format %u; colour mask "
+                                     "%08x mode %u format %u base %u pitch %u %g %g %g %g blend %08x; ps %016llx vs %016llx\n",
+                             how, c.flat, every_pixel, c.cover_x0, c.cover_y0, c.cover_x1, c.cover_y1, dc, c.reg(CTX::RB_STENCILREFMASK), c.flat_z, zt->base, zt->pitch, zt->msaa,
+                             (c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1, c.reg(CTX::RB_COLOR_MASK), mode, ts[0] ? ts[0]->format : 99, ts[0] ? ts[0]->base : 0, ts[0] ? ts[0]->pitch : 0,
+                             c.flat_color[0], c.flat_color[1], c.flat_color[2], c.flat_color[3], c.reg(CTX::blend_control(0)), static_cast<unsigned long long>(c.ps->hash),
+                             static_cast<unsigned long long>(c.vs->hash));
+            };
+            if (fills_on && c.flat && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && (z_fills || !(writes_z || stencils))) {
+                bool fill = !z_fills || whole_tiles(*zt, covered);
+                std::array<edram_fill, 4> colours;
+                u32 written = 0;
+                for (u32 i = 0; i < 4 && fill; ++i) {
+                    const u32 mask = (c.reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf;
+                    if (!ts[i] || !mask || mode != 4) continue;
+                    const float scale = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
+                    std::array<float, 4> v = c.flat_color;
+                    for (float &x : v) x *= scale;
+                    fill = !i && mask == 0xf && (c.reg(CTX::blend_control(i)) & 0x1fff1fff) == 0x00010001 && (c.flat & X::render_command::FLAT_COLOR) &&
+                           whole_tiles(*ts[i], covered) && colour_fill(ts[i]->format, v, colours[i]);
+                    written |= 1u << i;
+                }
+                if (fill) {
+                    for (u32 i = 0; i < 4; ++i)
+                        if ((written >> i) & 1) fill_tiles(*ts[i], covered, colours[i]);
+                    if (z_fills) {
+                        edram_fill f;
+                        f.depth = true, f.z = c.flat_z;
+                        f.stencil = z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0;
+                        const u32 d = zt->depth_format ? float_to_20e4(c.flat_z) : static_cast<u32>(std::nearbyint(static_cast<double>(c.flat_z) * 16777215.0));
+                        f.raw[0] = f.raw[1] = d << 8 | f.stencil;
+                        fill_tiles(*zt, covered, f);
+                    }
+                    ++flat_draws;
+                    continue;
+                }
+                drawn("part of a tile, or a target's state");
+            } else drawn("not a clear");
             // A draw that writes no colour to a target (a Z pass) leaves that target's tiles to
             // whoever wrote them last: it may share EDRAM with the depth.
             for (u32 i = 0; i < 4; ++i)

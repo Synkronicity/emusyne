@@ -252,6 +252,12 @@ struct command_fields {
     // A draw of one upright rectangle in screen space: the pixels it covers whole, every sample, [x0, x1) by [y0, y1) (empty
     // where it is no such draw, or could not be read). Direct3D's clears: what they write over need not be carried over.
     i32 cover_x0{}, cover_y0{}, cover_x1{}, cover_y1{};
+    // That rectangle no pixel partly in, and one depth over it (FLAT_DEPTH, flat_z), one colour that its pixel shader hands on
+    // (FLAT_COLOR, flat_color): Direct3D's clears.
+    static constexpr u32 FLAT_DEPTH = 1, FLAT_COLOR = 2;
+    u32 flat{};
+    float flat_z{};
+    std::array<float, 4> flat_color{};
     // XBOX360_TARGET_DUMP: the draw's order + 1 where its targets are read back before it draws.
     u32 dump{};
     // Textures the renderer drops once this command's batch is recorded (texture_index's choice).

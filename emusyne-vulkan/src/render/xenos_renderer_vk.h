@@ -963,6 +963,31 @@ private:
     // copied in from the targets that wrote them last (edram_sync), and become its.
     static constexpr u32 EDRAM_TILES = 2048;
     std::array<u64, EDRAM_TILES> edram_owner{};
+    struct pixel_rect {
+        i32 x0, y0, x1, y1;
+    };
+    // A tile whose owner is FILLED holds one value all over, written by no target yet (edram_fills): a draw that only clears
+    // whole tiles (render_command::flat) leaves it so, and the next target that uses the tile is cleared to it (edram_sync).
+    static constexpr u64 FILLED = ~u64{};
+    struct edram_fill {
+        bool depth{};
+        u32 format{};              // a colour's (RB_COLOR_INFO bits 16-19)
+        std::array<float, 4> v{};  // the colour as a target of that format holds it
+        float z{};
+        u32 stencil{};
+        std::array<u32, 2> raw{};  // the bits of a sample: 64 of a wide format's, the same 32 twice of another's
+        bool operator==(const edram_fill &) const = default;
+    };
+    std::array<edram_fill, EDRAM_TILES> edram_fills{};
+    // The whole tiles of a target in `area`, or false where it holds part of one.
+    static bool whole_tiles(const target &t, const pixel_rect &area);
+    void fill_tiles(const target &t, const pixel_rect &area, const edram_fill &f);
+    VkFramebuffer own_framebuffer(const target &t, VkExtent2D &extent); // the target alone
+    // What a target is cleared to for a tile so filled (false: no way known to hold it).
+    bool fill_value(const target &t, const edram_fill &f, VkClearValue &value) const;
+    bool colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const;
+    bool clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills);
+    u64 flat_draws{}, fill_clears{}, fill_clears_whole{};
     // Bumped where every tile's owner is forgotten (target::synced_at).
     u64 edram_generation = 1;
     // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one
@@ -988,9 +1013,6 @@ private:
     // The rectangle [x0, x1) x [y0, y1) of t brought up to date. `end_pass` is called before the first
     // command it records (no render pass may be open across a copy). `over`: the pixels
     // about to be written over whole: the tiles wholly inside them become t's without their contents.
-    struct pixel_rect {
-        i32 x0, y0, x1, y1;
-    };
     template <typename F>
     void edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, pixel_rect over);
     u64 tiles_written_over{}; // left uncopied so
