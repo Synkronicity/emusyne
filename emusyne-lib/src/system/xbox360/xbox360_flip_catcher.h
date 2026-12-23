@@ -32,6 +32,9 @@ struct flip_catcher {
 
     [[nodiscard]] u64 soft(const field &f) const { return std::min(f.start + buffer, f.half); }
 
+    // Whether a field has its picture already (its own flip's, or one left to it).
+    [[nodiscard]] bool has_picture(const field &f) const { return taken >= f.start && taken <= f.next; }
+
     // When the picture of a flip at `now` is to be seen. `f`: the field whose hard deadline is the next to come. `handler`: the
     // game's vertical blank handler made it. `follow`: the display's refresh follows the pictures.
     u64 flip(u64 now, const field &f, bool handler, bool follow) {

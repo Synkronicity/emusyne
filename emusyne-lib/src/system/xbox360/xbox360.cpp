@@ -1757,8 +1757,10 @@ void core::free_stop() {
                      static_cast<unsigned long long>(catcher.late), static_cast<unsigned long long>(catcher.handler_late),
                      static_cast<unsigned long long>(catcher.next_field), static_cast<unsigned long long>(catcher.followed),
                      static_cast<double>(catcher.buffer) / flip_catcher::MILLISECOND, static_cast<unsigned long long>(catcher.resets));
-    std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, at a frame's end %llu\n",
-                 static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_at_end.load()));
+    std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, changed without one (a fade: taken as a flip) %llu; "
+                         "no flip in the field and the surface in RAM: %llu; changes left to the next field, theirs having its picture: %llu\n",
+                 static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_changed.load()),
+                 static_cast<unsigned long long>(shown_from_ram.load()), static_cast<unsigned long long>(left_to_flip.load()));
     if (xenos_gpu.vblanks_merged) std::fprintf(stderr, "[xbox360] vertical blanks that fell together with a later one: %llu\n", static_cast<unsigned long long>(xenos_gpu.vblanks_merged));
     if (xenos_gpu.cp.keep_resolves)
     {
@@ -3251,7 +3253,7 @@ u64 core::steady_at(u64 machine) const {
     return static_cast<u64>(std::max<i64>(at + static_cast<i64>(machine - now) * 5 / 16, 1));
 }
 
-void core::flipped(XENOS::present_request &r) {
+void core::flipped(XENOS::present_request &r, bool by_guest) {
     const u64 now = rt_machine_at(host_clock.counter());
     const u64 at = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     flip_at.store(at, std::memory_order_relaxed);
@@ -3264,7 +3266,7 @@ void core::flipped(XENOS::present_request &r) {
     static const bool by_field = !(test_env("XBOX360_FLIP_CATCHER") && test_env("XBOX360_FLIP_CATCHER")[0] == '0');
     if (by_field && shown && pictures_at_flip()) {
         // The vertical blank's handler: a guest thread's flip inside an interrupt, or before that blank is acknowledged.
-        const bool handler = tls_cpu && (xenos_gpu.vblank_pending() || iic.blocks[tls_cpu->regs.pir].in_service_count);
+        const bool handler = by_guest && tls_cpu && (xenos_gpu.vblank_pending() || iic.blocks[tls_cpu->regs.pir].in_service_count);
         const std::lock_guard held(catcher_lock);
         const u64 buffer = catcher.buffer;
         due = catcher.flip(now, f, handler, display_follows.load(std::memory_order_relaxed));
@@ -5959,21 +5961,41 @@ void core::scan_out() {
         XENOS::present_request r{};
         picture_request(s, r);
         r.flips = picture_flips, r.flip_at = picture_flip_at;
-        // The surface as it stands at the frame's end is the coming scanout's.
-        if (flip_catcher::field f{}; pictures_at_flip()) {
-            const u64 now = rt_machine_at(host_clock.counter());
-            if (xenos_gpu.field_at(now, f)) {
-                const std::lock_guard held(catcher_lock);
-                r.due = steady_at(std::max(now, catcher.soft(f)));
-            }
-        }
-        // Shown at its flip already and unchanged since: nothing to compose.
+        // Every picture is a flip's, by one rule (flip_catcher). What the surface shows now is one of: its flip's picture,
+        // unchanged (nothing to do); something else in a field that has its picture (the next field's: looked at again then,
+        // where no flip has come); a picture of its own made without a flip, the same memory through another colour table or
+        // window (a fade): that change is a flip, and its picture kept as a flip's is; or a surface in RAM, whose writes are not
+        // followed: composed for the field, not known to be new, so it takes no flip's place.
         bool there = false;
         if (pictures_at_flip()) {
-            const std::lock_guard held(swaps_lock);
-            for (const auto &k : swaps) there |= k.bytes && k.address == r.address && k.r.same_picture(r) && swap_current(k);
+            bool changed = false;
+            {
+                const std::lock_guard held(swaps_lock);
+                for (auto &k : swaps) {
+                    if (!k.bytes || k.address != r.address) continue;
+                    const bool same = k.r.same_picture(r), current = swap_current(k);
+                    there |= same && current;
+                    changed |= !same;
+                }
+            }
+            if (flip_catcher::field f{}; !there && xenos_gpu.field_at(rt_machine_at(host_clock.counter()), f)) {
+                const std::lock_guard held(catcher_lock);
+                there = catcher.has_picture(f);
+                if (there) left_to_flip.fetch_add(1, std::memory_order_relaxed);
+                else r.due = steady_at(std::max(rt_machine_at(host_clock.counter()), catcher.soft(f)));
+            }
+            if (!there && changed) {
+                flipped(r, false);
+                const std::lock_guard held(swaps_lock);
+                for (auto &k : swaps)
+                    if (k.bytes && k.address == r.address) {
+                        const bool current = swap_current(k);
+                        k.r = r;
+                        r.ticket = k.ticket = current ? ++tickets : 0;
+                    }
+                shown_changed.fetch_add(1, std::memory_order_relaxed);
+            } else if (!there) shown_from_ram.fetch_add(1, std::memory_order_relaxed);
         }
-        if (!there) shown_at_end.fetch_add(1, std::memory_order_relaxed);
         if (there || xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
             if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
                 xenos_gpu.cp.renderer.take_picture(xenos_gpu.cp.renderer.context, out, MAX_PICTURE_WIDTH, out_w, out_h,

@@ -201,7 +201,7 @@ struct core final : jsm_system {
     bool swap_resolved(u32 begin, u32 end, u64 serial);
     void swap_compose();
     // A flip now: counted, and (into r) which and when, and when its picture is to be seen.
-    void flipped(XENOS::present_request &r);
+    void flipped(XENOS::present_request &r, bool by_guest = true); // by_guest: a guest thread's (its handler's perhaps)
     // Which field each flip's picture is for and when it is seen, in real time (flip_catcher). XBOX360_FLIP_CATCHER=0: every
     // flip by its own time against its field's scanout alone. display_follows: the frontend's display has a variable refresh.
     flip_catcher catcher;
@@ -212,7 +212,9 @@ struct core final : jsm_system {
     // after it (before the hard one), how late the latest: a vertical blank's handler that runs late shows here.
     std::array<std::atomic<u64>, 3> flips_by{};
     std::atomic<u64> flip_latest{0};
-    std::atomic<u64> shown_held{0}, shown_composed{0}, shown_at_end{0}; // pictures held and shown, composed at the flip, at a frame's end
+    // Pictures held and shown at their flip, composed at it, changed without one (taken as a flip); composed for a field without a
+    // flip from a surface in RAM; changes left to the next field.
+    std::atomic<u64> shown_held{0}, shown_composed{0}, shown_changed{0}, shown_from_ram{0}, left_to_flip{0};
     // How late the clock's events went out, in machine cycles behind the host's clock: milliseconds and vertical blanks.
     struct lateness {
         u64 count{}, total{}, worst{}, over_1ms{}, over_5ms{}, worst_frame{};

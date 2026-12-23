@@ -73,6 +73,17 @@ int main() {
         check_count("one late flip in 60 fields moves nothing", rare.buffer, 0);
     }
     {
+        // What a frame's end asks before it shows a surface no flip accounts for.
+        flip_catcher c;
+        check_count("no picture before a flip", c.has_picture(field_at(start_of(5) - MS / 2)), 0);
+        flip(c, start_of(5) - MS / 2);
+        check_count("the flip's field has one", c.has_picture(field_at(start_of(5) + MS)), 1);
+        check_count("the next has none", c.has_picture(field_at(start_of(6) - MS / 2)), 0);
+        flip(c, start_of(5) + 2 * MS); // left to the next field
+        check_count("one left to it is its picture", c.has_picture(field_at(start_of(6) - MS / 2)), 1);
+        check_count("times gone back (a state loaded) leave none", c.has_picture(field_at(start_of(1) - MS / 2)), 0);
+    }
+    {
         flip_catcher c;
         check("a variable refresh display shows a flip off the blank at once", flip(c, start_of(3) + 9 * MS, false, true), start_of(3) + 9 * MS);
         check("the handler's still goes by its field", flip(c, start_of(4) - MS / 2, true, true), start_of(4));
