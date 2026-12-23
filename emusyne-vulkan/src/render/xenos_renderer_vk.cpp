@@ -225,8 +225,9 @@ u16 fetch_bound(const u32 *w) {
     const bool signs = fetch_decoded(format) && ((w[0] >> 2) & 0xff);
     return (w[3] & 1) || signs ? xenos_shader_generator::FETCH_FINITE : xenos_shader_generator::FETCH_UNIT;
 }
-void fetch_fast_of(const u32 *fetch, u8 *to) {
-    for (u32 slot = 0; slot < 32; ++slot) {
+void fetch_fast_of(const u32 *fetch, u8 *to, u32 slots) {
+    for (; slots; slots &= slots - 1) {
+        const u32 slot = static_cast<u32>(std::countr_zero(slots));
         const u32 *w = fetch + 6 * slot;
         const float bias = static_cast<float>(static_cast<i32>(w[4] << 10) >> 22) / 32.0f;
         const u32 v[4] = {0, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), fetch_code(w)};
@@ -849,6 +850,61 @@ void xenos_renderer::free_image(image &i) {
     }
     i = {};
 }
+
+// Threads that turn textures' bytes into the host's texels while the render thread records the batch that draws with them: each
+// fills a staging buffer of its own, all of them done before the batch is submitted (finish, which works on them too).
+// XBOX360_DECODE_THREADS=n (2 where the host has 8 threads or more, else none: the render thread does them as it comes to them).
+struct xenos_renderer::texel_helpers {
+    std::mutex lock;
+    std::condition_variable work, idle;
+    std::deque<std::function<void()>> queue;
+    u32 running{};
+    bool over{};
+    std::vector<std::thread> threads;
+    u64 jobs{};
+    explicit texel_helpers(u32 n) {
+        for (u32 i = 0; i < n; ++i)
+            threads.emplace_back([this] {
+                std::unique_lock held(lock);
+                for (;;) {
+                    work.wait(held, [&] { return over || !queue.empty(); });
+                    if (over) return;
+                    one(held);
+                }
+            });
+    }
+    ~texel_helpers() {
+        {
+            const std::lock_guard held(lock);
+            over = true;
+        }
+        work.notify_all();
+        for (auto &t : threads) t.join();
+    }
+    void one(std::unique_lock<std::mutex> &held) {
+        const auto f = std::move(queue.front());
+        queue.pop_front();
+        ++running;
+        held.unlock();
+        f();
+        held.lock();
+        if (!--running && queue.empty()) idle.notify_all();
+    }
+    void put(std::function<void()> f) {
+        if (threads.empty()) return f();
+        {
+            const std::lock_guard held(lock);
+            queue.push_back(std::move(f));
+            ++jobs;
+        }
+        work.notify_one();
+    }
+    void finish() {
+        std::unique_lock held(lock);
+        while (!queue.empty()) one(held);
+        idle.wait(held, [&] { return !running && queue.empty(); });
+    }
+};
 
 void xenos_renderer::drain_pools() {
     for (auto &[key, pool] : buffer_pool)
@@ -1694,6 +1750,7 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     if (found != targets.end() && found->second.height >= rows) return &found->second;
     // Making or growing one frees what batches in flight may still read: they retire first.
     complete(true);
+    ++targets_made;
     target made;
     made.width = pitch;
     made.height = rows;
@@ -5146,12 +5203,30 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     }
     // A command's colour targets (each it uses: RB_COLOR_INFO, RB_COLOR1_INFO-RB_COLOR3_INFO) and
     // depth target (RB_DEPTH_INFO), made as tall as it needs, all alike.
+    // (Most commands use the last one's: found once.)
+    struct {
+        u64 made{~u64{}};
+        u32 surface{}, used{}, depth_info{}, rows{};
+        std::array<u32, 4> infos{};
+        colors color{};
+        target *depth{};
+    } last;
     const auto targets_of = [&](const X::render_command &c, colors &color, target *&depth) {
         const u32 pitch = c.reg(CTX::RB_SURFACE_INFO) & 0x3fff, msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
         u32 rows = c.rect_y + c.rect_h;
         if (c.what == X::render_command::kind::draw) {
             rows = (c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff;
             if (c.extent_y1 && (extent_use() & 1)) rows = std::min(rows, c.extent_y1);
+        }
+        const bool drawn = c.what == X::render_command::kind::draw;
+        const std::array<u32, 4> infos{c.reg(CTX::color_info(0)), c.reg(CTX::color_info(1)), c.reg(CTX::color_info(2)), c.reg(CTX::color_info(3))};
+        const auto same_target = [](u32 a, u32 b) { return !((a ^ b) & 0xf0fff); }; // the base and the format
+        if (drawn && last.made == targets_made && last.surface == c.reg(CTX::RB_SURFACE_INFO) && last.used == c.color_targets() && rows <= last.rows &&
+            !((last.depth_info ^ c.reg(CTX::RB_DEPTH_INFO)) & 0xfff) && same_target(last.infos[0], infos[0]) && same_target(last.infos[1], infos[1]) &&
+            same_target(last.infos[2], infos[2]) && same_target(last.infos[3], infos[3])) {
+            color = last.color, depth = last.depth;
+            depth->depth_format = (c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1;
+            return true;
         }
         color = {};
         u32 height = ~0u;
@@ -5170,6 +5245,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         depth = target_for(true, c.reg(CTX::RB_DEPTH_INFO) & 0xfff, pitch, msaa, 0, height, error);
         if (depth) depth->depth_format = (c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1;
+        if (drawn && depth) last = {targets_made, c.reg(CTX::RB_SURFACE_INFO), c.color_targets(), c.reg(CTX::RB_DEPTH_INFO), rows, infos, color, depth};
+        else last.made = ~u64{};
         return depth != nullptr;
     };
     // The render targets first: making or growing one waits on its own submission.
@@ -5179,13 +5256,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (!targets_of(c, color, depth)) return false;
     }
     // The draws' new pipelines to the compile threads, the first draw's first.
+    // (Those there already: known to the draws below, not looked for again.)
+    std::vector<VkPipeline> ahead(commands.size());
     if (pack)
-        for (auto it = commands.rbegin(); it != commands.rend(); ++it)
-            if (it->what == X::render_command::kind::draw) pack_ahead(*it);
+        for (size_t n = commands.size(); n-- > 0;)
+            if (commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
 
     // The slot: free once the batch that used it last has retired.
     in_flight &slot = slots[next_slot];
     if (slot.used) retire(slot);
+    if (!helpers) {
+        const char *n = std::getenv("XBOX360_DECODE_THREADS");
+        helpers = std::make_shared<texel_helpers>(n ? std::min<u32>(static_cast<u32>(std::strtoul(n, nullptr, 10)), 8) : std::thread::hardware_concurrency() >= 8 ? 2 : 0);
+    }
     const auto t1 = job_times::clock::now();
     batch_resources &made = slot.made;
     // Textures this batch decoded into the cache: dropped again unless the batch completes.
@@ -5193,6 +5276,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     bool batch_done = false;
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
+        helpers->finish(); // they write into what is freed here
         for (VkImageView v : made.views) destroy_view(v);
         made.views.clear();
         for (VkFramebuffer f : made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
@@ -5870,7 +5954,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const u32 depth_texels = X::texture_depth(f[1] & 0x3f) ? f[1] & 0x3f : 0;
             // One 2D surface (a face, a slice or a mip level) decoded into `dst`: its bytes, its row pitch
             // and size in texels.
-            const auto decode_surface = [&](const u8 *data, size_t size, u32 pitch, u32 width, u32 height, u8 *dst) {
+            // (By value, this and decode_at: a helper runs them, the render thread gone on.)
+            const auto decode_surface = [=](const u8 *data, size_t size, u32 pitch, u32 width, u32 height, u8 *dst) {
             auto *out = reinterpret_cast<u32 *>(dst);
             if (X::texture_as16(tf)) {
                 // "As 16:16:16:16": 16 bits a component (RGBA16, red in the low half), filtered at that:
@@ -6066,7 +6151,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             };
             // A surface decoded from its place in the stored one (a packed tail's: x, y in texels): the
             // region up to it decoded, then its rectangle kept.
-            const auto decode_at = [&](const u8 *data, size_t size, u32 pitch_at, u32 x, u32 y, u32 w, u32 h, u8 *dst) {
+            const auto decode_at = [=](const u8 *data, size_t size, u32 pitch_at, u32 x, u32 y, u32 w, u32 h, u8 *dst) {
                 if (!x && !y) return decode_surface(data, size, pitch_at, w, h, dst);
                 std::vector<u8> region(size_t{x + w} * (y + h) * texel_bytes);
                 decode_surface(data, size, pitch_at, x + w, y + h, region.data());
@@ -6093,11 +6178,31 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 source = &retiled;
                 face_stride_used = 4096;
             }
-            for (u32 face = 0; face < faces; ++face) {
-                const size_t from = size_t{face} * face_stride_used;
-                decode_at(source->data() + std::min(from, source->size()), source->size() > from ? source->size() - from : 0, pitch, base_x, base_y,
-                          width, height, static_cast<u8 *>(staging.mapped) + size_t{face} * width * height * texel_bytes);
-            }
+            // Its mip levels (stored on their own: xenos_texture.h mip_levels) come each after the last in the staging buffer, from
+            // the mip bytes the CP copied.
+            const auto fill = [=, own = source == &retiled, retiled = std::move(retiled), from_ram = &bytes, to = static_cast<u8 *>(staging.mapped),
+                               allocator = vk->allocator, filled = staging.allocation] {
+                const std::vector<u8> &base = own ? retiled : *from_ram;
+                for (u32 face = 0; face < faces; ++face) {
+                    const size_t from = size_t{face} * face_stride_used;
+                    decode_at(base.data() + std::min(from, base.size()), base.size() > from ? base.size() - from : 0, pitch, base_x, base_y, width, height,
+                              to + size_t{face} * width * height * texel_bytes);
+                }
+                for (u32 level = 0; level < mip_count; ++level) {
+                    const X::mip_level &m = mips[level];
+                    const size_t avail = mip_bytes ? mip_bytes->size() : 0;
+                    for (u32 face = 0; face < faces; ++face) {
+                        const size_t from = m.offset + size_t{face} * m.bytes;
+                        decode_at(mip_bytes->data() + std::min(from, avail), avail > from ? avail - from : 0, m.pitch, m.x, m.y, m.width, m.height,
+                                  to + mip_staging[level] + size_t{face} * m.width * m.height * texel_bytes);
+                    }
+                }
+                vmaFlushAllocation(allocator, filled, 0, VK_WHOLE_SIZE);
+            };
+            // (The debugging aids below read the texels: made at once for them.)
+            static const bool looked_at = std::getenv("XBOX360_TEXTURE_DUMP") || std::getenv("XBOX360_MIP_CHECK");
+            if (looked_at) fill();
+            else helpers->put(fill);
             // XBOX360_TEXTURE_DUMP=address[,address...] (a debugging aid): that texture's decoded base
             // (its faces or slices stacked), its host texels as they are, written to
             // texture_<address>_<width>x<rows>_<bytes a texel>.raw in the current folder; `cubes`
@@ -6112,17 +6217,6 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         std::fclose(file);
                         std::fprintf(stderr, "[xenos renderer] XBOX360_TEXTURE_DUMP: %s\n", name);
                     }
-                }
-            }
-            // Its mip levels (stored on their own: xenos_texture.h mip_levels), each after the last in the
-            // staging buffer, from the mip bytes the CP copied.
-            for (u32 level = 0; level < mip_count; ++level) {
-                const X::mip_level &m = mips[level];
-                const size_t avail = mip_bytes ? mip_bytes->size() : 0;
-                for (u32 face = 0; face < faces; ++face) {
-                    const size_t from = m.offset + size_t{face} * m.bytes;
-                    decode_at(mip_bytes->data() + std::min(from, avail), avail > from ? avail - from : 0, m.pitch, m.x, m.y, m.width, m.height,
-                              static_cast<u8 *>(staging.mapped) + mip_staging[level] + size_t{face} * m.width * m.height * texel_bytes);
                 }
             }
             // XBOX360_MIP_CHECK=1: a small texture whose base sits in its packed tail, its level 1 there (the
@@ -6215,7 +6309,6 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                  line.c_str());
                 }
             }
-            vmaFlushAllocation(vk->allocator, staging.allocation, 0, VK_WHOLE_SIZE);
             if (times.phases) phase(PHASE_UPLOAD); // a texture from RAM uploaded (XBOX360_RENDER_TIMES=5's uploads)
             image_barrier(cb, img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -6898,7 +6991,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         std::memset(k, 0, CONSTANT_BYTES);
         c.put_constants(k);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
-        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT);
+        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         std::memcpy(k + TEXTURE_BINDING_AT, sampled.binding.data(), 32 * 4);
         const u32 met[2] = {static_cast<u32>(c.vs_met), 0}, met_hi[2] = {static_cast<u32>(c.vs_met >> 32), 0};
@@ -7600,7 +7693,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         u32 interpolators, param_gen;
         draw_inputs(c, interpolators, param_gen);
         pipeline_async = true;
-        VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : pipeline(c, interpolators, param_gen, error);
+        pipeline_not_ready = false;
+        VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] ? ahead[n] : pipeline(c, interpolators, param_gen, error);
         pipeline_async = false;
         // Not built yet (or XBOX360_SHADER_INTERP=all): drawn by the shader interpreter where it can
         // run the draw's shaders, its own pipeline still being built for the next time.
@@ -7801,7 +7895,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         auto *k = static_cast<u8 *>(constants.mapped) + constants_at;
         c.put_constants(k);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
-        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT);
+        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         std::memcpy(k + TEXTURE_BINDING_AT, textures[n].binding.data(), 32 * 4);
         const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
@@ -8519,6 +8613,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         vkResetFences(device, 1, &slot.fence);
         times.empty_ms += job_times::ms(e0, job_times::clock::now());
     }
+    helpers->finish(); // the textures' texels, all in their staging buffers
     const auto t2 = job_times::clock::now();
     if (!submit(cb, slot.fence, error)) {
         release();

@@ -124,6 +124,9 @@ private:
     // each was the kernel's to find and to take back: 14% of the render thread in Rise of the Tomb Raider.)
     std::map<std::tuple<u32, u32, VkFormat, VkSampleCountFlagBits, VkImageUsageFlags, u32>, std::vector<image>> image_pool;
     u64 images_reused{}, images_made{};
+    u64 targets_made{}; // targets made or grown (draw's memo of the last command's)
+    struct texel_helpers;
+    std::shared_ptr<texel_helpers> helpers;
     size_t pooled_bytes{};
     bool make_room(const char *what, VkResult r);
     // What the renderer holds, by kind (XBOX360_RENDER_MEMORY=seconds: said that often).
@@ -288,7 +291,7 @@ private:
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
     // taken from the threads as the pack's (pack_take).
-    void pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr);
+    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr);
     u64 ahead_queued{};
     // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
     static void draw_inputs(const XBOX360::XENOS::render_command &c, u32 &interpolators, u32 &param_gen);

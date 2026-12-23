@@ -808,14 +808,15 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     p.dirty = true;
 }
 
-void xenos_renderer::pack_ahead(const X::render_command &c, const formats *in_pass) {
-    if (!pack || !c.vs || !c.ps) return;
+VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats *in_pass) {
+    if (!pack || !c.vs || !c.ps) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
     u32 interpolators, param_gen;
     draw_inputs(c, interpolators, param_gen);
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
     const u64 key = r.key();
-    if (r.wire || pipelines.count(key)) return;
+    if (r.wire) return VK_NULL_HANDLE;
+    if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     // Its state's interpreter pipeline in front of it (queued after it, both to the front): what draws
     // it while its own is built, a few ms where Metal has compiled the state before.
     const auto interp_ahead = [&] {
@@ -824,19 +825,19 @@ void xenos_renderer::pack_ahead(const X::render_command &c, const formats *in_pa
     bool theirs = false, built = false;
     {
         const std::lock_guard held(p.lock);
-        if (p.queues.empty()) return;
+        if (p.queues.empty()) return VK_NULL_HANDLE;
         theirs = p.known.count(key) || p.pending.count(key) || p.building.count(key);
         built = p.built.count(key) != 0;
     }
     if (theirs || built) {
         // Its own queued or being built (not begun: the draw goes without it), so its state's too.
         if (!built) interp_ahead();
-        return;
+        return VK_NULL_HANDLE;
     }
     formats color{};
     for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
     const VkRenderPass pass = pass_for(color, r.msaa);
-    if (!pass) return;
+    if (!pass) return VK_NULL_HANDLE;
     const u32 unblended = unblended_of(r);
     {
         const std::lock_guard held(p.lock);
@@ -849,6 +850,7 @@ void xenos_renderer::pack_ahead(const X::render_command &c, const formats *in_pa
         p.changed.notify_all();
     }
     interp_ahead();
+    return VK_NULL_HANDLE;
 }
 
 bool xenos_renderer::interp_queue(const recipe &state, bool ahead) {
