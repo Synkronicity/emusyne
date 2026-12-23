@@ -1,5 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <functional>
+#include <queue>
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -868,6 +871,41 @@ struct texture_index {
     u64 hashed{}, log_kept{}, log_missed{};
     // kept_region_key's calls, their chunks (a large region's 64 KB pieces) and its time (the counter's ticks), for the profile.
     u64 key_calls{}, key_chunks{}, key_ticks{};
+    // Keys the write log has vouched for, by region (kept_region_key's `where`), each good while the log's count of changes and
+    // this index's of what it forgot stand: a picture asks for a key of the same few thousand regions tens of thousands of
+    // times, and each had been looked up and its pages asked for one by one. XBOX360_RECENT_KEYS=0 (a test switch): none.
+    struct recent_key {
+        u64 where{}, changes{~u64{}}, key{};
+        u32 bytes{}, forgotten{};
+    };
+    static constexpr size_t RECENT_KEYS = 4096;
+    std::vector<recent_key> recent;
+    u32 forgotten{};
+    u64 key_recent{};
+    // What to drop first past the limit: (last use, key), the least first, each last use as it was when put here (a use since
+    // is found as it comes up, and goes back in with that).
+    std::priority_queue<std::pair<u64, u64>, std::vector<std::pair<u64, u64>>, std::greater<>> by_use;
+    void hold(u64 key, u64 bytes) {
+        held[key] = {bytes, ++use};
+        held_bytes += bytes;
+        by_use.emplace(use, key);
+        added.push_back(key);
+        if (const auto again = std::find(dropped.begin(), dropped.end(), key); again != dropped.end()) dropped.erase(again);
+        while (held_bytes > LIMIT && held.size() > 1 && !by_use.empty()) {
+            const auto [used, oldest] = by_use.top();
+            const auto it = held.find(oldest);
+            if (it != held.end() && it->second.used == used && oldest == key) break;
+            by_use.pop();
+            if (it == held.end()) continue; // taken back
+            if (it->second.used != used) {
+                by_use.emplace(it->second.used, oldest);
+                continue;
+            }
+            held_bytes -= it->second.bytes;
+            dropped.push_back(oldest);
+            held.erase(it);
+        }
+    }
     // Dropped since the last command recorded: carried by the next one.
     std::vector<u64> dropped;
     // Counted as held by the capture in progress (its bytes in its copy): taken back where that
@@ -902,6 +940,7 @@ struct texture_index {
     void touch_buffer(buffer_entry &e) { buffer_order.splice(buffer_order.end(), buffer_order, e.at); }
     // RAM may have changed where the log cannot say: every region's key made again at its next read.
     void forget_reads() {
+        ++forgotten;
         run.clear();
         buffer_run.clear();
     }

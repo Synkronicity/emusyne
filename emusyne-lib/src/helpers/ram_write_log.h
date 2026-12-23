@@ -53,11 +53,15 @@ public:
 #endif
     }
     void note(const uint8_t *p, size_t bytes);
+    // Moved on by whatever may turn an unwritten() that said yes into a no (a store caught or noted, a session's folding in):
+    // while it stands still, such a yes stands. Read before the question, for an answer kept with it.
+    [[nodiscard]] uint64_t changes() const { return changed.load(std::memory_order_acquire); }
     // The host's protection caught a store to page `page` (armed marks): untrusted until armed again.
     void stored(size_t page) {
         if (host.armed_marks && page < pages) {
             marks[page].store(WRITTEN, std::memory_order_release);
             last_stored[page].store(clock.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            changed.fetch_add(1, std::memory_order_acq_rel);
             // Seen by every core before the store the caller lets through: a release orders only what came
             // before it, and the guest's store, made after the fault returns, could show before the mark.
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -74,7 +78,7 @@ private:
     const uint8_t *base{};
     size_t pages{}, words{};
     bool open{};
-    std::atomic<uint64_t> clock{1};
+    std::atomic<uint64_t> clock{1}, changed{0};
     uint32_t session_index{};
     std::unique_ptr<std::atomic<uint64_t>[]> marks;
     // Each page's last note, fold, arming and caught store (page_history's).

@@ -599,21 +599,7 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
 } // namespace
 
 // A decode of `bytes` the renderer will keep under `key`: held, the least recently used let go past the index's limit.
-static void hold_decoded(texture_index &idx, u64 key, u64 bytes) {
-    idx.held[key] = {bytes, ++idx.use};
-    idx.held_bytes += bytes;
-    idx.added.push_back(key);
-    if (const auto again = std::find(idx.dropped.begin(), idx.dropped.end(), key); again != idx.dropped.end()) idx.dropped.erase(again);
-    while (idx.held_bytes > texture_index::LIMIT && idx.held.size() > 1) {
-        auto oldest = idx.held.begin();
-        for (auto it = idx.held.begin(); it != idx.held.end(); ++it)
-            if (it->second.used < oldest->second.used) oldest = it;
-        if (oldest->first == key) break;
-        idx.held_bytes -= oldest->second.bytes;
-        idx.dropped.push_back(oldest->first);
-        idx.held.erase(oldest);
-    }
-}
+static void hold_decoded(texture_index &idx, u64 key, u64 bytes) { idx.hold(key, bytes); }
 
 u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                     u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
@@ -644,7 +630,25 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
     // hashed whole at each draw that read them: 30 GB a second, three quarters of the command
     // processor's time, ~5 pictures a second.
     constexpr u32 CHUNK = 64 * 1024;
-    if (n <= 2 * CHUNK) return kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed);
+    // Vouched for since the log last changed: as it was.
+    static const bool recent_off = (test_env("XBOX360_RECENT_KEYS") && test_env("XBOX360_RECENT_KEYS")[0] == '0') || test_env("XBOX360_VERIFY_WRITE_LOG");
+    const u64 where = (seed ^ (u64{at} * 0x9E3779B97F4A7C15ull)) + n;
+    const bool lasting = !recent_off && log.in_session();
+    const u64 changes = lasting ? log.changes() : 0;
+    if (lasting && idx.recent.empty()) idx.recent.resize(texture_index::RECENT_KEYS);
+    texture_index::recent_key *const last = lasting ? &idx.recent[(where * 0xD6E8FEB86659FD93ull) >> 52] : nullptr;
+    if (last && last->where == where && last->changes == changes && last->bytes == n && last->forgotten == idx.forgotten) {
+        ++kept, ++idx.key_recent;
+        return last->key;
+    }
+    const auto remember = [&](u64 key) {
+        if (last) *last = {where, changes, key, n, idx.forgotten};
+        return key;
+    };
+    if (n <= 2 * CHUNK) {
+        const u64 before = hashed, key = kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed);
+        return hashed == before ? remember(key) : key;
+    }
     const u32 count = (n + CHUNK - 1) / CHUNK;
     u64 chunk_keys[256];
     std::vector<u64> more;
@@ -660,7 +664,8 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
                                what, chunks_kept, chunks_hashed);
     }
     ++(chunks_hashed ? hashed : kept);
-    return XXH3_64bits_withSeed(keys, sizeof(u64) * count, seed);
+    const u64 key = XXH3_64bits_withSeed(keys, sizeof(u64) * count, seed);
+    return chunks_hashed ? key : remember(key);
 }
 
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
@@ -1527,20 +1532,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 return false;
             // The renderer's from this draw on; the least recently used dropped past the limit.
             const u64 decoded = u64{width} * height * faces * 4 * (mip_count ? 4 : 3) / 3;
-            idx->held[key] = {decoded, ++idx->use};
-            idx->held_bytes += decoded;
-            idx->added.push_back(key);
-            if (const auto again = std::find(idx->dropped.begin(), idx->dropped.end(), key); again != idx->dropped.end())
-                idx->dropped.erase(again);
-            while (idx->held_bytes > texture_index::LIMIT && idx->held.size() > 1) {
-                auto oldest = idx->held.begin();
-                for (auto it = idx->held.begin(); it != idx->held.end(); ++it)
-                    if (it->second.used < oldest->second.used) oldest = it;
-                if (oldest->first == key) break;
-                idx->held_bytes -= oldest->second.bytes;
-                idx->dropped.push_back(oldest->first);
-                idx->held.erase(oldest);
-            }
+            idx->hold(key, decoded);
             continue;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;

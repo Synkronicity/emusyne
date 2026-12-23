@@ -40,11 +40,13 @@ void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
     cool_until.assign(pages, 0);
     streak.assign(pages, 0);
     host = log;
+    changed.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void ram_write_log::detach() {
     host = {};
     open = false;
+    changed.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool ram_write_log::range(const uint8_t *p, size_t bytes, size_t &first, size_t &last) const {
@@ -77,9 +79,11 @@ void ram_write_log::begin_session() {
         for (size_t w = 0; w < words; ++w)
             for (uint64_t left = watched[w]; left; left &= left - 1)
                 raise(w * 64 + static_cast<size_t>(__builtin_ctzll(left)), now);
+    bool any = all;
     for (size_t w = 0; w < words; ++w) {
         uint64_t dirty = fetched[w] & watched[w];
         if (!dirty) continue;
+        any = true;
         watched[w] &= ~dirty;
         for (; dirty; dirty &= dirty - 1) {
             const size_t page = w * 64 + static_cast<size_t>(__builtin_ctzll(dirty));
@@ -104,6 +108,7 @@ void ram_write_log::begin_session() {
             }
         }
     }
+    if (any) changed.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void ram_write_log::end_session() {
@@ -112,6 +117,7 @@ void ram_write_log::end_session() {
     for (uint64_t w : to_rearm) any |= w != 0;
     if (any && !host.rearm(host.context, to_rearm.data(), pages)) {
         for (size_t w = 0; w < words; ++w) watched[w] &= ~to_rearm[w];
+        changed.fetch_add(1, std::memory_order_acq_rel);
     } else if (any && host.armed_marks) {
         // Armed now (and in effect: rearm settles): what was read of these pages was read unarmed, and is not
         // trusted (the next read hashes again, after this stamp). A store caught since rearm armed it left
@@ -188,6 +194,7 @@ void ram_write_log::note(const uint8_t *p, size_t bytes) {
         raise(page, now);
         last_noted[page].store(now, std::memory_order_relaxed);
     }
+    changed.fetch_add(1, std::memory_order_acq_rel);
 }
 
 ram_write_log::page_history ram_write_log::history(const uint8_t *p) const {
