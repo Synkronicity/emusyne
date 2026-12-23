@@ -2959,7 +2959,7 @@ void imgui_emusyne_app::follow_xbox_timing()
 
 // The scale the Xbox's targets are drawn at ("Render scale", the game's own where it chose one): a fixed
 // multiple of the frame's size, or an Auto, held lower while the GPU holds the game back (XBOX::auto_scale), at
-// most: Performance, the nearest sixth over the window's display pixels a frame pixel (XBOX::scale_sixth_fitting);
+// most: Performance, the scale nearest the window's display pixels a frame pixel (XBOX::scale_nearest_fitting);
 // Quality, the smallest step of XBOX::scale_steps (1x, 3/2, 5/3, 2x, 3x, 4x) that covers them (a window a little
 // past a step draws the next and shows it reduced). Then times the supersampling's samples across (the "ssaa"
 // option), up to 16x in all (as far as the device's largest image holds the game's targets: NVxx_renderer::
@@ -2987,7 +2987,7 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     // Auto (Performance) goes no higher than the window's own pixels, Auto (Quality) to the step covering them.
     const bool quality = chosen == XBOX::render_scale_auto_quality;
     const u32 fits = quality ? XBOX::scale_step_fitting(g_play_pixels_per_frame_pixel)
-                             : XBOX::scale_sixth_fitting(g_play_pixels_per_frame_pixel);
+                             : XBOX::scale_nearest_fitting(g_play_pixels_per_frame_pixel);
     // On Linux Auto follows the window's size only: stepping with the GPU's load (xbox_auto_scale) misbehaved there.
 #if defined(__linux__)
     constexpr bool auto_follows_load = false;
@@ -7775,7 +7775,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("The 3D's size as a multiple of the Xbox's resolution, for this game.\n"
                                       "Default: the Render scale every game takes (Settings).\n"
-                                      "Auto (Performance): this window's own pixels, to the nearest sixth over them.\n"
+                                      "Auto (Performance): the size nearest this window's own pixels, a whole number from 2x up.\n"
                                       "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
                                       "Either goes a step lower while the GPU cannot keep up (on Linux it follows the window's size only).\n"
                                       "1x-8x: fixed, however the GPU copes.");

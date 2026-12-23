@@ -643,7 +643,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
 #if EMUSYNE_HAS_CORE(xbox)
             const u32 sixths = scales::sixths_of(text.c_str());
             const f32 shown = static_cast<f32>(sixths ? sixths : scales::one) / static_cast<f32>(scales::one);
-            cli.auto_scale = a == "--auto-scale" ? XBOX::scale_sixth_fitting(shown) : XBOX::scale_step_fitting(shown);
+            cli.auto_scale = a == "--auto-scale" ? XBOX::scale_nearest_fitting(shown) : XBOX::scale_step_fitting(shown);
 #endif
         }
         else if (a == "--gpu-load") cli.gpu_load = true;

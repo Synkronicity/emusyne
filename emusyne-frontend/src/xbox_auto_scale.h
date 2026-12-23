@@ -31,9 +31,14 @@ inline u32 scale_step_fitting(f32 shown) {
     return scale_steps[scale_steps_count - 1];
 }
 
-inline u32 scale_sixth_fitting(f32 shown) {
+// Auto (Performance)'s: the sixth over the window's pixels up to 1.67x, the nearest whole scale past it. A console pixel is
+// then a whole number of the image's: at 13/6 a 128-pixel target is 277, not 277.33, and what is laid over it by the pixel
+// drifts. 1080 lines (2.25x) take 2x and 1600 (3.33x) 3x, where a sixth over them cost a third or a quarter more.
+inline u32 scale_nearest_fitting(f32 shown) {
     const u32 sixths = static_cast<u32>(std::max(6.0f, std::ceil(shown * 6.0f - 0.05f)));
-    return std::min(sixths, scale_step_fitting(shown));
+    if (sixths <= 10) return sixths;
+    const u32 whole = static_cast<u32>(std::max(2.0f, std::ceil(shown - 0.51f)));
+    return std::min(whole * 6, scale_step_fitting(shown)); // never more than Auto (Quality)
 }
 
 inline u32 render_scale_option_sixths(i32 value) {

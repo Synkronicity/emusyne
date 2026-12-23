@@ -385,9 +385,9 @@ CT_OPTIONS(options,
                        "the memory. Read as needed: no memory used, but a slow drive can stutter.")),
     CT_FRONTEND_OPTION_CHOICE("render_scale", "Render scale", 0, render_scale_choices, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
-        CT_OPTION_HELP("The 3D's size as a multiple of the Xbox's resolution. Auto (Performance): the "
-                       "window's own pixels, to the nearest sixth over them (on a Steam Deck 1.5x for a 16:9 "
-                       "game, 1.67x for a 4:3 one), the least work and battery that fills the screen. Auto "
+        CT_OPTION_HELP("The 3D's size as a multiple of the Xbox's resolution. Auto (Performance): the size "
+                       "nearest the window's own pixels, a whole number from 2x up (2x at 1080p, 3x at 1440p; "
+                       "on a Steam Deck 1.5x for a 16:9 game, 1.67x for a 4:3 one). Auto "
                        "(Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers the window, "
                        "which may draw more than it shows. Either goes a step lower while the GPU cannot keep "
                        "up (on Linux it follows the window's size only); if its changes cause stutter it turns itself off for the "
