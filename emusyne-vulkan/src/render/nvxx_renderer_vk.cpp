@@ -1312,7 +1312,8 @@ namespace {
 // texture through the nearest filter (its coordinates snapped to the card's 1/256 texel). And, for the vertex stage
 // alone, whether a triangle draw's texture coordinates wrap around a cylinder (nvxx.vert NVXX_CYLINDER_WRAP).
 constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12,
-              wrap_bit = 1u << 13, screen_bit = 1u << 14; // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
+              wrap_bit = 1u << 13, screen_bit = 1u << 14, // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
+              border_bit = 1u << 15; // a stage reads a cube map with a border of its own (stage_border)
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1401,8 +1402,13 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.params[15] |= wrap_bit;
             batch.wraps = true;
         }
-        if (axes && !(tex.format & 8))
-            report_unmodelled("NVxx renderer", "texture border from the texture's own texels (BORDER_SOURCE 0)");
+        if (!(tex.format & 8) && !NVxx::linear_format(color)) [[unlikely]] {
+            if (tex.format & 4) state.params[15] |= border_bit;
+            else report_unmodelled("NVxx renderer", "a 2D or 3D texture with a border of its own (BORDER_SOURCE 0): read as if without");
+            if ((tex.format >> 16 & 0xf) > 1)
+                report_unmodelled("NVxx renderer", "mipmaps of a texture with a border of its own (BORDER_SOURCE 0): the first level alone");
+        } else if (axes && !(tex.format & 8))
+            report_unmodelled("NVxx renderer", "a linear texture's border from its own texels (BORDER_SOURCE 0)");
         else if (axes && custom_border(tex.border_color)) {
             state.border[stage] = tex.border_color;
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
@@ -3127,6 +3133,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     find_fog_writer();
     // Draw both: each draw's state again for its mirror pass into a console-size copy, at twin_state_base on.
     const bool mirror_on = mirroring();
+    const bool console_sources = mirror_on || detecting(); // small targets may be read at the console's size
     const size_t twin_state_base = states.size();
     if (mirror_on) [[unlikely]] {
         states.reserve(twin_state_base * 2);
@@ -3270,7 +3277,15 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         gpu_surface *target{};
         colour_write writing{};
         u32 first_index{}, index_count{};
+        bool four_by_four{};
+        u32 vertex_base{};
     } run;
+    // A draw whose records are the corners of quads, in order, four by four.
+    const auto four_by_four = [](const NVxx::graphics::draw_capture_t &command, const prepared_draw &draw) {
+        return draw.assembly == topology::triangles && command.elements.empty() && command.parts.empty() &&
+               draw.vertex_base < 1u << 24 &&
+               (command.prim == 8 ? command.records % 4 == 0 : command.prim > 5 && command.records == 4);
+    };
     const auto end_run = [&] {
         if (!run.command) return;
         vkCmdDrawIndexed(command_buffer, run.index_count, 1, run.first_index, 0, 0);
@@ -3297,8 +3312,33 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     size_t next_switch = 0;
     const NVxx::graphics::render_command *switch_at =
         work.texture_switches.empty() ? nullptr : commands.data() + work.texture_switches.front().command;
-    for (const auto &recorded : commands) {
-        if (&recorded == switch_at) [[unlikely]] {
+    // Draw both: a run of clears and draws into one small target is recorded twice, the second time (mirror_pass) into its
+    // console-size copy, which reads the copies of the small targets it samples (twin_reads): one pass for each, not
+    // one for each draw (a frame of Fable took 4.7 ms of GPU time so, 3.9 now, 3.2 without the copies).
+    gpu_surface *mirror_of = nullptr;
+    size_t mirror_begin = 0, mirror_end = 0, mirror_draw = 0; // the run's commands and its first prepared draw
+    const auto in_mirror_run = [&](const NVxx::graphics::render_command &next) {
+        return &next != switch_at && !std::holds_alternative<NVxx::graphics::report_capture_t>(next) &&
+               !std::holds_alternative<NVxx::graphics::blit_capture_t>(next) &&
+               get_surface(NVxx::command_surface(next)) == mirror_of;
+    };
+    for (size_t at = 0;; ++at) {
+        if (mirror_on) [[unlikely]] {
+            if (mirror_pass && at == mirror_end) {
+                end_run();
+                mirror_pass = false;
+                mirror_of = nullptr;
+            } else if (!mirror_pass && mirror_of && (at == commands.size() || !in_mirror_run(commands[at]))) {
+                end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
+                mirror_end = at;
+                at = mirror_begin;
+                next_draw = mirror_draw;
+                mirror_pass = true;
+            }
+        }
+        if (at == commands.size()) break;
+        const auto &recorded = commands[at];
+        if (&recorded == switch_at && !mirror_pass) [[unlikely]] {
             end_run();
             switch_at = switch_textures(work, next_switch);
         }
@@ -3309,7 +3349,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 draws[next_draw].first_index == run.first_index + run.index_count &&
                 !draws[next_draw].alone && !work.sampled_targets.empty() &&
                 !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next) &&
-                !(mirror_on && (run.target->is_twin || run.target->twin))) {
+                !(mirror_on && (run.target->is_twin || run.target->twin)) &&
+                (run.target->sixths == scale_one ||
+                 (four_by_four(*next, draws[next_draw]) == run.four_by_four &&
+                  (!run.four_by_four || (draws[next_draw].vertex_base - run.vertex_base) % 4 == 0)))) {
                 run.index_count += draws[next_draw++].index_count;
                 drew(*next, run.target, run.writing);
                 continue;
@@ -3321,18 +3364,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                     report->serial});
             continue;
         }
-        // Draw both: a clear or draw into a small target is recorded twice, the second time (mirror_pass) into its
-        // console-size copy, which reads the copies of the small targets it samples (twin_reads).
-        gpu_surface *mirror_of = nullptr;
-        const size_t draw_at = next_draw;
-        for (u32 mirror = 0; mirror < 2; ++mirror) {
-        mirror_pass = mirror != 0;
         twin_reads = twin_read::none;
-        if (mirror_pass) {
-            if (!mirror_of || !mirror_of->twin) break;
-            end_run(); // the full-scale draw, held for a like one after it, goes into its own pass
-            next_draw = draw_at;
-        }
         const auto &surface = NVxx::command_surface(recorded);
         gpu_surface *target = mirror_pass ? mirror_of->twin : get_surface(surface);
         if (!target) continue;
@@ -3345,11 +3377,17 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     if (!target->twin_valid) {
                         end_pass();
                         resync_twin(command_buffer, *target);
+                        mirror_of = nullptr; // the copy holds what the run has drawn so far
                     }
-                    mirror_of = target;
+                    if (!mirror_of) {
+                        mirror_of = target;
+                        mirror_begin = at;
+                        mirror_draw = next_draw;
+                    }
                 }
-            } else if (target->twin) {
-                target->twin_valid = false; // written once only: a blit, or no longer such a target
+            } else {
+                if (target->twin) target->twin_valid = false; // written once only: a blit, or no longer such a target
+                mirror_of = nullptr;
             }
         }
         // Another target ends the open pass (begin_pass); ending it before this command's textures are chosen hands
@@ -3506,6 +3544,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                (static_cast<u32>(NVxx::lod_bias_of(command.stages[stage])) & 0xffff) << shift;
                     }
         }
+        // A target of the console's size, below: its fragments pick a first level's nearest texel (snapped()).
+        if (target->sixths != render_sixths) [[unlikely]]
+            if (std::any_of(std::begin(command.stages), std::end(command.stages), first_level_nearest))
+                states[draw.state_index].params[15] |= snap_bit;
         twin_reads = mirror_pass ? twin_read::mirror
                      : mirror_on && !mirror_of && command.records >= 3 && command.records <= 6 && command.parts.empty() &&
                                screen_shape_draw(command) // not a surface in the scene: Yager's sea is one square
@@ -3641,6 +3683,19 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         } else if (reads_wide(*source, *target, read)) {
                             if (wide_stale(*source)) end_pass();
                             if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
+                        } else if (layout.linear && layout.width <= source->width && layout.height <= source->height &&
+                                   (layout.width < source->width || layout.height < source->height)) [[unlikely]] {
+                            // A linear texture smaller than the target it was drawn in ends at its own edge, where its
+                            // address modes hold or wrap the coordinates, not at the target's: it reads a copy of its
+                            // corner. Oddworld: Munch's Oddysee draws its 128x128 shadows with a clip 2048 rows high, and
+                            // the ground past one's edge read the black rows under it, a wedge of night by each character.
+                            if (region_stale(*source, 0, 0, layout.width, layout.height)) end_pass();
+                            if (const VkImageView view = region_copy_view(command_buffer, *source, 0, 0, layout.width,
+                                                                          layout.height, layout.color)) {
+                                views[stage] = view;
+                                states[draw.state_index].tex_info[stage][0] = layout.width;
+                                states[draw.state_index].tex_info[stage][1] = layout.height;
+                            }
                         }
                     }
                 } else if ((source = region_surface(read, x, y))) {
@@ -3715,6 +3770,16 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
         if (noting) [[unlikely]] note_write(*target, command);
+        // A target of the console's size reads its textures as at 1x: the nearest filter takes the texel of the console's
+        // its coordinate lies in, at that texel's centre, where a finer one's edge lay half a texel off (Need for Speed:
+        // Most Wanted's depths packed in colors). So through a filter that takes one texel of a mipmapped texture's first
+        // level, the host sampler's choice at 1x (Karaoke Revolution's 128x256 picture shrunk to 64x128).
+        if (target->sixths != render_sixths) [[unlikely]]
+            for (u32 stage = 0; stage < 4; ++stage) {
+                u32 &info = states[draw.state_index].tex_info[stage][2];
+                info &= ~stage_finer_mask;
+                if (first_level_nearest(command.stages[stage])) info |= stage_nearest;
+            }
         std::memcpy(static_cast<u8 *>(state_map) + draw.state_index * state_stride,
                     &states[draw.state_index], sizeof(draw_state_gpu));
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
@@ -3832,23 +3897,44 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                     if (target->sixths != scale_one) {
                         push.flags |= 32u;
+                        // Flag bit 23, an upright rectangle covers the card's pixels: not into a multisampled target,
+                        // which the card covers sample by sample.
+                        const bool whole_pixels = across == sixths && down == sixths;
                         // nvxx.vert: an untextured fill's edges on pixel centres cover those pixels whole.
                         bool textured = false;
                         for (u32 stage = 0; stage < 4; ++stage) textured = textured || (command.stages[stage].control0 & (1u << 30)) != 0;
                         // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
                         if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
                             command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
+                            // In a small target, an effect the title builds from its own last one (Knight's Apprentice's
+                            // ripples), every such rectangle is a picture.
+                            bool pictures = !draw.screen_shape || !whole_pixels || tiny_size(target->width, target->height, 0);
                             push.flags |= command.records << 18;
                             push.line_width = static_cast<f32>(draw.vertex_base); // which only lines have
                             for (u32 stage = 0; stage < 4; ++stage)
                                 if (((sampled >> stage) & 1) && (command.stages[stage].control0 & (1u << 30)) &&
                                     !compares_reads(command, stage)) {
                                     const auto &info = states[draw.state_index].tex_info[stage];
+                                    pictures = true;
                                     push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
+                                    if (console_sources) [[unlikely]]
+                                        if (const gpu_surface *source = sampled_surface(command.stages[stage]);
+                                            source && source->sixths == scale_one)
+                                            push.pass_sizes[stage] = 1u << 15; // nvxx.vert console_picture
                                 }
+                            // One rectangle of a texture's own texels: a sprite, smoothed inside as before (bit 24), not
+                            // read by the card's pixels as a draw of many is (nvxx_stage.glsl).
+                            if (!pictures) push.flags = (push.flags & ~0x1c0000u) | 0x1000000u;
+                            else if (whole_pixels) push.flags |= 0x800000u;
                         }
                         // Not a picture drawn from another: pass_coordinates places those (Silent Hill 2's pause, a scene's copy).
-                        if ((push.flags & 0x1c0000u) == 0u && (!textured || draw.screen_shape)) push.flags |= 0x200000u;
+                        if ((push.flags & 0x1c0000u) == 0u && (!textured || draw.screen_shape)) {
+                            push.flags |= 0x200000u;
+                            if (!odd && whole_pixels && four_by_four(command, draw)) { // nvxx.vert on_upright_quad
+                                push.flags |= 0x800000u;
+                                push.line_width = static_cast<f32>(draw.vertex_base);
+                            }
+                        }
                         // From the clip itself, not the scissor rounded to whole pixels at 5/3.
                         const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
                         const bool clipped = clip.clip_w && clip.clip_h;
@@ -3916,7 +4002,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     if (draw.assembly == topology::line_quads)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)
-                        run = {&command, target, writing, first_index, index_count};
+                        run = {&command, target, writing, first_index, index_count, four_by_four(command, draw), draw.vertex_base};
                     else if (odd && draw.wrap)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else
@@ -3935,7 +4021,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // Back faces' vertices, a signed blend or pulled elements: the rest are recorded with none of them in mind.
         if (draw.alone | (fragment.words[41] & signed_bit)) record_draw.template operator()<true>();
         else record_draw.template operator()<false>();
-        }
     }
     mirror_pass = false;
     twin_reads = twin_read::none;

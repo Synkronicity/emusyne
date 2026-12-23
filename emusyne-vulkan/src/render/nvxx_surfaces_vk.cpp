@@ -369,25 +369,16 @@ void NVxx_renderer::give_larger_aliases(VkCommandBuffer command, gpu_surface &dr
             take_alias_colour(command, &other);
 }
 
-// A linear target can start inside a larger one's rows, at its pitch and format, and so hold the same pixels there: Need for
-// Speed: Most Wanted draws the second player's half of the screen into the frame buffer, then gives it its colour
-// treatment as a 640x240 target at the frame buffer's 240th row (issue 107). The holder drawn last, and where in it.
+// The larger linear target whose rows this one lies in (NVxx::rows_within; issue 107): the one drawn last, and where.
 NVxx_renderer::gpu_surface *NVxx_renderer::row_holder(const gpu_surface &inner, u32 &x, u32 &y) {
     gpu_surface *found = nullptr;
-    const u32 bytes = NVxx::surface_bytes(inner.format);
-    if (inner.type != 1 || !bytes || !inner.pitch) return nullptr;
+    if (inner.type != 1) return nullptr;
+    const auto rows = [](const gpu_surface &s) { return NVxx::target_rows{s.color_offset, s.pitch, s.format, s.width, s.height}; };
     for (auto &[key, outer] : surfaces) {
-        if (&outer == &inner || !outer.color || outer.type != 1 || outer.pitch != inner.pitch ||
-            outer.sixths != inner.sixths || inner.color_offset <= outer.color_offset ||
-            NVxx::target_format(outer.format) != NVxx::target_format(inner.format) || (found && outer.drawn <= found->drawn))
-            continue;
-        const u32 within = inner.color_offset - outer.color_offset, row = within / outer.pitch;
-        const u32 column = (within % outer.pitch) / bytes;
-        if ((within % outer.pitch) % bytes || column + inner.width > outer.width || row + inner.height > outer.height)
+        if (&outer == &inner || !outer.color || outer.type != 1 || outer.sixths != inner.sixths ||
+            (found && outer.drawn <= found->drawn) || !NVxx::rows_within(rows(inner), rows(outer), x, y))
             continue;
         found = &outer;
-        x = column;
-        y = row;
     }
     return found;
 }
@@ -2368,8 +2359,7 @@ std::vector<NVxx_renderer::target_info> NVxx_renderer::held_targets() const {
 
 // The target held_targets named: several of other sizes or kinds may share its address, zeta, pitch and format. One
 // no longer held as it was (resized since) reads the latest drawn of those that share them.
-bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32> &destination) {
-    finish_render();
+NVxx_renderer::gpu_surface *NVxx_renderer::held_target(const target_info &target) {
     gpu_surface *same = nullptr, *latest = nullptr;
     for (auto &[key, surface] : surfaces) {
         if (!surface.color || surface.color_offset != target.color_offset || surface.zeta_offset != target.zeta_offset ||
@@ -2380,10 +2370,25 @@ bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32>
             same = &surface;
         if (!latest || surface.drawn > latest->drawn) latest = &surface;
     }
-    gpu_surface *read = same ? same : latest;
+    return same ? same : latest;
+}
+
+bool NVxx_renderer::read_target_rgba(const target_info &target, std::vector<u32> &destination) {
+    finish_render();
+    gpu_surface *read = held_target(target);
     if (!read) return false;
     destination.resize(static_cast<size_t>(read->width) * read->height);
     return read_surface_pixels(*read, destination.data());
+}
+
+bool NVxx_renderer::read_target_whole(const target_info &target, std::vector<u32> &destination, u32 &width, u32 &height) {
+    finish_render();
+    gpu_surface *read = held_target(target);
+    if (!read) return false;
+    width = scaled(read->width, read->sixths);
+    height = scaled(read->height, read->sixths);
+    destination.resize(static_cast<size_t>(width) * height);
+    return read_image_rgba(read->color, read->color_layout, width, height, destination.data());
 }
 
 bool NVxx_renderer::read_latest_target(u32 color_offset, target_info &target, std::vector<u32> &destination) {

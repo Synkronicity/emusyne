@@ -83,13 +83,18 @@ vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
     const vec2 gx = (d1 * e2.y - d2 * p.e1.y) / p.area, gy = (d2 * p.e1.x - d1 * e2.x) / p.area;
     // The rectangle's half pixel, as the image's.
     const vec2 half_pixel = p.corner - trunc(p.corner);
-    const vec2 moved = mix(vec2(0.0), half_pixel, equal(abs(half_pixel), vec2(0.5))) * (1.0 - 0.5 / pc.edge_half);
+    vec2 moved = mix(vec2(0.0), half_pixel, equal(abs(half_pixel), vec2(0.5))) * (1.0 - 0.5 / pc.edge_half);
+    // A picture kept at the console's size (pass_sizes 0x8000 alone) has the whole of the console's half pixels in it
+    // and is read as the card reads it, neither its corner nor its step moved: Splinter Cell: Double Agent lays 64x64
+    // and 32x32 glows over its scene half a texel in, which moved put them two pixels right of the console's.
+    const bool console_picture = pc.pass_sizes[stage] == 0x8000u;
+    if (console_picture) moved = vec2(0.0);
     const vec2 by = xy - from + moved;
     vec2 t = here.xy + gx * by.x + gy * by.y;
     // The step: the coordinate at the rectangle's corner, of a picture read whole (pass_sizes: width, height, its texels
     // the coordinate's units or not; 0 for one that is no render target).
     const uint size = pc.pass_sizes[stage];
-    if (size != 0u) {
+    if (size != 0u && !console_picture) {
         const vec2 texels = vec2(size & 0x7fffu, (size >> 16) & 0x7fffu);
         const vec2 unit = (size & 0x80000000u) != 0u ? vec2(1.0) : 1.0 / texels;
         const vec2 to_corner = p.corner - trunc(transformed[first].xy * 16.0) / 16.0;
@@ -158,8 +163,31 @@ bool flat_face(uint record, vec4 p) {
     return last && record >= 2u && flat_with(record - 2u, p);
 }
 
+// Whether a corner of a draw of quads (pc.flags bit 23: records four by four from pc.line_width), drawn without
+// perspective, is one of an upright rectangle's: each of the four at one of two columns and one of two rows.
+bool on_upright_quad(uint record, vec4 p, out vec4 quad) {
+    quad = vec4(0.0);
+    if ((pc.flags & 0x1c0000u) != 0u || !(p.w == 1.0 || isinf(p.w))) return false;
+    const uint base = uint(pc.line_width), first = (base + (record - base) / 4u * 4u) * 9u;
+    vec2 low = vec2(1e9), high = vec2(-1e9);
+    for (uint k = 0u; k < 4u; ++k) {
+        const vec2 xy = trunc(transformed[first + k * 9u].xy * 16.0) / 16.0;
+        low = min(low, xy);
+        high = max(high, xy);
+    }
+    for (uint k = 0u; k < 4u; ++k) {
+        const vec2 xy = trunc(transformed[first + k * 9u].xy * 16.0) / 16.0;
+        if ((xy.x != low.x && xy.x != high.x) || (xy.y != low.y && xy.y != high.y)) return false;
+    }
+    quad = vec4(ceil(low - 0.5), ceil(high - 0.5));
+    return true;
+}
+
 void main() {
     v_snap = vec2(0.0);
+    screen_pass pass;
+    pass.is = false;
+    vec4 quad = vec4(0.0);
     const bool widened = (pc.flags & 64u) != 0u;
     const uint corner = uint(gl_VertexIndex) % 6u;
     const uvec2 segment = widened ? segments[uint(gl_VertexIndex) / 6u] : uvec2(0u);
@@ -215,6 +243,15 @@ void main() {
         }
     } else if ((pc.flags & 32u) != 0u) {
         const vec2 before = xy;
+        // An upright rectangle in the screen's own pixels covers what it covers at the card's size, the pixels whose
+        // centers lie in it: its edges go to those pixels'. Between an edge and the pixel's, finer pixels showed what the
+        // card never does: Phantom Crash's panels overlap by two rows, the dark last rows of one coming out above the
+        // next; Dynasty Warriors 5 stretches a 512x448 picture to 639 pixels, past whose end lies a gray column.
+        if ((pc.flags & 0x1c0000u) != 0u) pass = find_pass();
+        // An edge past the surface's end covers nothing more and stays: a copy of the whole picture keeps its coordinates to
+        // the last bit (Silent Hill 2's pause copies its own last frame each frame).
+        if ((pc.flags & 0x800000u) != 0u && (pass.is || on_upright_quad(record, p, quad)))
+            xy = mix(xy, ceil(xy - 0.5), lessThan(xy, round(pc.surface_size)));
         xy = mix(xy, vec2(0.0), equal(xy, vec2(0.5)));
         // So does any edge of a fill drawn in the screen's own pixels (w of 1, or an RHW of 0), untextured or found so
         // (screen_shape_draw): on a pixel centre (k + 0.5) at the card's size it covers that pixel whole, a top or left
@@ -297,12 +334,13 @@ void main() {
     gl_PointSize = (pc.flags & 128u) != 0u ? max(1.0, transformed[at + 8u].x * pc.point_size) : pc.point_size;
     v_diffuse_flat = transformed[at + 1u];
     v_specular_flat = transformed[at + 2u];
+    // Such a rectangle's pixels, first and past the last, for its fragments (nvxx_stage.glsl), which read this color flat
+    // shaded only.
+    if ((pc.flags & 0x800010u) == 0x800000u) v_specular_flat = quad;
     v_diffuse = transformed[at + 1u] * q;
     v_specular = transformed[at + 2u] * q;
     v_fog = transformed[at + 3u] * q;
     const bool drawn_from_target = (pc.flags & 0x1c0000u) != 0u;
-    screen_pass pass;
-    if (drawn_from_target) pass = find_pass();
     if (drawn_from_target && pass.is) {
         v_tex0 = pass_coordinates(pass, at, xy, xy - v_snap, 0u);
         v_tex1 = pass_coordinates(pass, at, xy, xy - v_snap, 1u);

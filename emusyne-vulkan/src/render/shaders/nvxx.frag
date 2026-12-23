@@ -142,8 +142,11 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 #define biased() ((SPEC_ALPHA_TEST&0x200u)!=0u)
 #define signed_blend() ((SPEC_ALPHA_TEST&0x400u)!=0u)
 #define color_space_convert() ((SPEC_ALPHA_TEST&0x800u)!=0u)
-// Above 1x, a textured draw in the screen's own pixels (screen_shape_draw), in pipelines of its own: nvxx_stage.glsl.
-#define screen_2d() ((SPEC_ALPHA_TEST&0x4000u)!=0u)
+// Above 1x, a textured draw in the screen's own pixels (screen_shape_draw), in pipelines of its own: nvxx_stage.glsl. The
+// generic pipelines, which draw until those are built, go by the draw's flag: nvxx.vert has moved its corners.
+#define screen_2d() ((SPEC_ALPHA_TEST&0x4000u)!=0u||(SPECIALIZED==0u&&(pc.flags&0x200000u)!=0u))
+// A cube map with a border of its own (stage_border), in pipelines of its own, so no other cube map carries the work.
+#define bordered(s) ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x8000u)!=0u)&&(tex_info(s).z&0x200000u)!=0u)
 // A stage read through the nearest filter (tex_info bit 24; snapped() says the draw has one): the card picks the texel
 // whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
 // grid lands on, and host samplers break a tie at an edge their own ways (NVIDIA's unlike the card's), so the texel is
@@ -155,6 +158,13 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 // coordinates just under an edge means the texel below (Knights of the Old Republic's text, a 1/8 of the card's
 // 1/256 step under).
 vec2 nearest_texel(vec2 t){return floor(t+1.0/8192.0)+0.5;}
+// Whether this is a pixel of an upright rectangle in the screen's own pixels, whose first and past the last nvxx.vert hands
+// over in the flat specular color (on_upright_quad), which only flat shading reads.
+bool in_upright_quad(){return (pc.flags&0x9c0010u)==0x800000u&&v_specular_flat.z>v_specular_flat.x;}
+// Above 1x, how far this finer pixel lies from the center of the card's pixel it is in, in the card's pixels. At 13/6 every
+// sixth lies on the line between two of them, and is in the one after it whichever way the division rounds, as an edge
+// there covers it: a picture and the scanlines over it otherwise showed two rows of the card's in one (Phantom Crash).
+vec2 from_center(){return fract(gl_FragCoord.xy/(2.0*pc.edge_half)+1.0/1024.0)-0.5-1.0/1024.0;}
 // Above 1x (tex_info bits 25-31, the scale the image was drawn at, in sixths) the image may have more texels than the
 // console's texture: a scene drawn at the render scale, read back by the console's texels, would be blocks of one color
 // (Splinter Cell: Double Agent draws its so).
