@@ -373,15 +373,13 @@ private:
     // be made. On the worker (it makes the state's render pass).
     bool interp_queue(const recipe &state, bool ahead);
     u64 interp_prebuilt{}, interp_seeded{}, interp_left_out{};
-    // The interpreter's pipelines are the same for every game: where the driver keeps no cache of its own that spares them (any
-    // but Metal's), one cache of theirs, saved beside the games' (interp_cache_path), and the states many games draw with built
-    // before the machine starts (wait_interp). The first of them alone had held the GPU for 4 to 20 s in the middle of a run on
-    // AMD's Windows driver, and the guest declared it hung.
-#if defined(__APPLE__)
-    static constexpr bool INTERP_BUILT_AHEAD = false;
-#else
+    // The interpreter's pipelines are the same for every game: one cache of theirs, saved beside the games' (interp_cache_path),
+    // and the states many games draw with built before the machine starts (wait_interp), behind the shader pop-up's progress bar,
+    // on every host. The first of them alone had held the GPU for 4 to 20 s in the middle of a run on AMD's Windows driver, and the
+    // guest declared it hung. Metal's own cache spares them only until the interpreter's shaders change: after a translator change
+    // each was a cold compile in the draw path, 100 ms to 1 s, and Mirror's Edge's intro stood 1.7 s (2026-12-23; the owner: they
+    // are built before the game starts, with a progress bar).
     static constexpr bool INTERP_BUILT_AHEAD = true;
-#endif
     VkPipelineCache interp_cache{};
     std::string interp_cache_path;
     mutable size_t interp_cache_bytes{};
