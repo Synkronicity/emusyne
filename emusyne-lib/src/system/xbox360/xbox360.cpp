@@ -2703,6 +2703,7 @@ void core::real_time_start() {
     if (slow > 1 && host_clock.counter_hz != slowed) {
         host_clock.counter_hz *= slow;
         slowed = host_clock.counter_hz;
+        host_clock_rates(); // (the conversions' ratios are the rate's: set with the clock, 80d2cd03e)
         std::fprintf(stderr, "[xbox360] XBOX360_SLOW_MOTION: the machine's clock at 1/%llu of the host's\n", static_cast<unsigned long long>(slow));
     }
     rt_unanchored = true;
@@ -2776,8 +2777,10 @@ void core::pause() {
 
 void core::begin_hold() {
     const std::lock_guard guard(hold_lock);
-    if (core_mode || !free_running.load(std::memory_order_acquire) || free_hold.load(std::memory_order_relaxed)) return;
-    held_threads.store(0, std::memory_order_relaxed);
+    if (!free_running.load(std::memory_order_acquire) || free_hold.load(std::memory_order_relaxed)) return;
+    // Three cores: thread 0's core runs only inside frames, which stop with the pause (its two threads held so); the other two
+    // cores hold their threads at their next turn (core_hold).
+    held_threads.store(core_mode ? 3u : 0u, std::memory_order_relaxed);
     hold_began = std::chrono::steady_clock::now();
     hold_frame = std::atomic_ref<u64>(frames).load(std::memory_order_relaxed);
     free_hold.store(true, std::memory_order_seq_cst);
@@ -4096,6 +4099,14 @@ void core::core_loop(u32 w, u64 end) {
     const u64 least = end && rt_machine_at(began) >= end ? began + host_clock.counter_hz / 500 : 0;
     while (free_running.load(std::memory_order_acquire) && !pool.quit) {
         if (end && (stopped_thread() || (std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end && (!least || host_clock.counter() >= least)))) break;
+        // The frontend's pause (begin_hold): this core's two threads held, nothing run, till play. Running on, they read the time
+        // base on through the pause (its anchor the old one till the clock starts again) and, never let go back (tb_seen), stood
+        // still as long again after it: the game waited that long with no picture and no sound (the owner in Mirror's Edge,
+        // 2026-12-23: the app's menu open 72 s, then 46 s of nothing). Thread 0's core is held by the frames stopping.
+        if (!end && free_hold.load(std::memory_order_acquire)) {
+            core_hold(w);
+            continue;
+        }
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
         for (const u32 t : {a, b}) {
@@ -4163,7 +4174,8 @@ bool core::asked_in_place(PPC::core &c) {
     (void)PPC::jit::leave_asked(c);
     const u64 now = host_clock.counter();
     const auto turn = [&] {
-        if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire) || pool.quit || !free_running.load(std::memory_order_acquire))
+        if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire) || pool.quit || !free_running.load(std::memory_order_acquire) ||
+            free_hold.load(std::memory_order_acquire))
             return true;
         if (free_bells[o].rung.load(std::memory_order_seq_cst) || (core_slice_end[w] && now >= core_slice_end[w])) return true;
         if (park_until[o] && now >= park_until[o]) return true;
@@ -4184,6 +4196,27 @@ bool core::asked_in_place(PPC::core &c) {
     if (dec_local && arm_running) arm_dec(c, core_timer_at[w] && now >= core_timer_at[w]);
     ++asked_taken;
     return !c.stopped;
+}
+
+void core::core_hold(u32 w) {
+    const u32 a = 2 * w, b = a + 1;
+    held_threads.fetch_or(3u << a, std::memory_order_acq_rel);
+    free_where[a].store(12, std::memory_order_relaxed);
+    free_where[b].store(12, std::memory_order_relaxed);
+    // Its timer disarmed (the decrementers count time base ticks, which stand still with the machine): armed again at the
+    // next turn (free_turn's arm_dec).
+    if (core_timer_at[w]) {
+        host_clock.disarm();
+        core_timer_at[w] = 0;
+    }
+    // Asleep as core_wait sleeps, so end_hold's ring (free_wake) wakes it; the bells left for the turns after.
+    free_bell &ba = free_bells[a], &bb = free_bells[b];
+    ba.sleeping.store(1, std::memory_order_seq_cst);
+    bb.sleeping.store(1, std::memory_order_seq_cst);
+    while (free_hold.load(std::memory_order_seq_cst) && free_running.load(std::memory_order_acquire) && !pool.quit)
+        g_cpu_workers.sleep(g_cpu_workers.host);
+    ba.sleeping.store(0, std::memory_order_seq_cst);
+    bb.sleeping.store(0, std::memory_order_seq_cst);
 }
 
 void core::core_wait(u32 w, u64 until) {
@@ -5215,6 +5248,16 @@ void core::profile_end() {
         }
 }
 
+// A thread's decrementer, in microseconds of machine time from the time base the machine has given it (-1: none). Read as a
+// diagnostic does, nothing moved: dec_counter reads the thread's live time base, which never goes back (tb_seen), and the stall
+// watcher reading it through a pause had every thread's time 18 s ahead at play (the clock's anchor the old one till then).
+long long core::dec_us(const PPC::core &c) const {
+    const u64 deadline = __atomic_load_n(&c.dec_deadline, __ATOMIC_RELAXED);
+    if (deadline == ~0ull) return -1;
+    const u64 tb = __atomic_load_n(&c.shared->tb, __ATOMIC_RELAXED);
+    return deadline > tb ? static_cast<long long>((deadline - tb) * 64 / 3200) : 0; // a tick: 64 machine cycles at 3.2 GHz
+}
+
 // Where each thread is and what it was asked, and the deadlines that end turns and sleeps (the stall reports': rt_hitch's and
 // XBOX360_STALL_WATCH's), read without locks: a diagnostic.
 void core::stall_report(u64 now) {
@@ -5244,8 +5287,8 @@ void core::stall_report(u64 now) {
                  static_cast<unsigned long long>(asked_taken.load(std::memory_order_relaxed)), static_cast<unsigned long long>(free_steps.load(std::memory_order_relaxed)));
     for (u32 w = 0; w < CORES; ++w)
         std::fprintf(stderr, "[xbox360 hitch]   core %u: timer %lld us, slice end %lld us; t%u decrementer %lld us park %lld us runnable %d; t%u decrementer %lld us park %lld us runnable %d\n",
-                     w, us(core_timer_at[w]), us(core_slice_end[w]), 2 * w, us(dec_counter(threads[2 * w])), us(park_until[2 * w]), core_runnable[2 * w] ? 1 : 0,
-                     2 * w + 1, us(dec_counter(threads[2 * w + 1])), us(park_until[2 * w + 1]), core_runnable[2 * w + 1] ? 1 : 0);
+                     w, us(core_timer_at[w]), us(core_slice_end[w]), 2 * w, dec_us(threads[2 * w]), us(park_until[2 * w]), core_runnable[2 * w] ? 1 : 0,
+                     2 * w + 1, dec_us(threads[2 * w + 1]), us(park_until[2 * w + 1]), core_runnable[2 * w + 1] ? 1 : 0);
 }
 
 void core::stall_start() {

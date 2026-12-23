@@ -15,6 +15,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <string>
 #include <cstdio>
 #include <mutex>
 
@@ -211,7 +214,9 @@ bool capture_images_and_files() {
         }
     }
     // File inputs have normal filesystem backing, unlike IOKit/IOSurface/device allocations.
-    return regions([&](uint64_t address, size_t bytes, const auto &info) {
+    unsigned left_out = 0;
+    uint64_t left_bytes = 0;
+    const bool ok = regions([&](uint64_t address, size_t bytes, const auto &info) {
         if (!info.external_pager || !(info.protection & VM_PROT_READ) ||
             info.flags & (VM_REGION_FLAG_JIT_ENABLED | VM_REGION_FLAG_TPRO_ENABLED)) return true;
         // dyld attests ownership of this mapped cache range even when Mach cannot name its
@@ -223,8 +228,28 @@ bool capture_images_and_files() {
         struct stat st{};
         if (proc_regionfilename(getpid(), address, path, sizeof path) <= 0 ||
             stat(path, &st) || !S_ISREG(st.st_mode)) return true;
+        // Not the frameworks' own caches (the user's cache folder: Metal's shader caches above all). Metal maps its cache file
+        // and, compiling, grows it and maps it again elsewhere, on its own threads, which forget_memory never hears of: the old
+        // range stayed the VM's, read-only, and the host's heap given those addresses next faulted at its first write inside the
+        // VM (a vector's emplace_back, as a game began where Metal compiled new shaders, 2026-12-23). Nothing in the VM reads
+        // them.
+        static const std::string caches = [] {
+            char dir[PATH_MAX]{}, real[PATH_MAX]{};
+            if (!confstr(_CS_DARWIN_USER_CACHE_DIR, dir, sizeof dir) || !realpath(dir, real)) return std::string();
+            std::string s = real;
+            if (!s.empty() && s.back() != '/') s += '/';
+            return s;
+        }();
+        if (!caches.empty() && !std::strncmp(path, caches.c_str(), caches.size())) {
+            ++left_out, left_bytes += bytes;
+            return true;
+        }
         return add(reinterpret_cast<void *>(address), bytes);
     });
+    if (left_out)
+        std::fprintf(stderr, "[el1-identity] %u mapped files of the user's cache folder (%.1f MB) left to the host\n", left_out,
+                     static_cast<double>(left_bytes) / 1048576.0);
+    return ok;
 }
 
 bool adopt(uint64_t address) {

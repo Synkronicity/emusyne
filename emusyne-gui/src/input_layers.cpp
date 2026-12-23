@@ -30,23 +30,26 @@ const pad_place pad_places[pad_place_count] = {
     {"right_stick", "Right stick press (R3)", SDL_GAMEPAD_BUTTON_RIGHT_STICK, -1},
 };
 
+// The roles as the built-in layouts give them (keymap_translate.cpp dbcid_to_default): the face buttons a diamond, West Z and
+// South X on the bottom row, North A and East S above; the bumpers Q and W; Start Enter, Back Tab. The owner, 2026-12-23: rows
+// named by their keys read "X to X, A to A", meaningless; North, South, East and West are what they stand for.
 const key_place key_places[key_place_count] = {
-    {"up", "Up arrow", ImGuiKey_UpArrow},
-    {"down", "Down arrow", ImGuiKey_DownArrow},
-    {"left", "Left arrow", ImGuiKey_LeftArrow},
-    {"right", "Right arrow", ImGuiKey_RightArrow},
-    {"z", "Z", ImGuiKey_Z},
-    {"x", "X", ImGuiKey_X},
-    {"c", "C", ImGuiKey_C},
-    {"a", "A", ImGuiKey_A},
-    {"s", "S", ImGuiKey_S},
-    {"d", "D", ImGuiKey_D},
-    {"q", "Q", ImGuiKey_Q},
-    {"w", "W", ImGuiKey_W},
-    {"1", "1", ImGuiKey_1},
-    {"2", "2", ImGuiKey_2},
-    {"enter", "Enter", ImGuiKey_Enter},
-    {"tab", "Tab", ImGuiKey_Tab},
+    {"up", "Up arrow", ImGuiKey_UpArrow, "D-pad up"},
+    {"down", "Down arrow", ImGuiKey_DownArrow, "D-pad down"},
+    {"left", "Left arrow", ImGuiKey_LeftArrow, "D-pad left"},
+    {"right", "Right arrow", ImGuiKey_RightArrow, "D-pad right"},
+    {"z", "Z", ImGuiKey_Z, "West (X, Square)"},
+    {"x", "X", ImGuiKey_X, "South (A, Cross)"},
+    {"c", "C", ImGuiKey_C, "Other button (C)"},
+    {"a", "A", ImGuiKey_A, "North (Y, Triangle)"},
+    {"s", "S", ImGuiKey_S, "East (B, Circle)"},
+    {"d", "D", ImGuiKey_D, "Other button (D)"},
+    {"q", "Q", ImGuiKey_Q, "Left bumper (LB, L1)"},
+    {"w", "W", ImGuiKey_W, "Right bumper (RB, R1)"},
+    {"1", "1", ImGuiKey_1, "Other button (1)"},
+    {"2", "2", ImGuiKey_2, "Other button (2)"},
+    {"enter", "Enter", ImGuiKey_Enter, "Start (Menu)"},
+    {"tab", "Tab", ImGuiKey_Tab, "Back (View, Select)"},
 };
 
 int pad_place_for_button(int sdl_button) {
