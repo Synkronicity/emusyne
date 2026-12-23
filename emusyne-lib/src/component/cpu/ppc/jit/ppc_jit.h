@@ -386,6 +386,9 @@ struct native_block {
     } *rec{};
     void *P() { return &rec->p[0]; }
 };
+// Before each block's code: its address and itself (a debugger's header, 16 bytes), then its record. The block itself is
+// OWNER_BEFORE_CODE bytes before the code.
+inline constexpr size_t BEFORE_CODE = 16 + sizeof(native_block::p_record), OWNER_BEFORE_CODE = BEFORE_CODE - 8;
 // The cells its record names (the CI's block at its address): the record is in the code pool.
 void set_cells(native_block &b, const void *cells);
 
@@ -454,7 +457,7 @@ bool link(native_block &b, u32 offset, const native_block &target);
 void unlink(native_block &b, u32 offset);
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).
-inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }
+inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - OWNER_BEFORE_CODE); }
 
 // native_block::executions' and rounds' offsets in the record.
 u32 executions_offset();

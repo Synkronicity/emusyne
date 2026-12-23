@@ -320,6 +320,7 @@ struct core final : jsm_system {
     void core_loop(u32 w, u64 end);
     // Core w's host thread asleep until either thread's bell, decrementer or park's limit, or until.
     void core_wait(u32 w, u64 until);
+    void core_hold(u32 w);
     // Core w's timer: its threads' decrementers, the slice's end, the parks' limits; the calling
     // host thread must be core w's.
     void core_arm(u32 w, bool fired);
@@ -1203,6 +1204,7 @@ struct core final : jsm_system {
     void stall_start();
     void stall_stop();
     void stall_report(u64 now);
+    long long dec_us(const PPC::core &c) const;
     std::atomic<bool> profile_running{};
     struct profile_counts {
         std::array<u64, 16> states{};

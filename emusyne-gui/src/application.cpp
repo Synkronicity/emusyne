@@ -10671,7 +10671,7 @@ static void render_generic_mapping(AppSettings &settings)
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
-            const char *label = pad ? input_layers::pad_places[place].label : input_layers::key_places[place].label;
+            const char *label = pad ? input_layers::pad_places[place].label : input_layers::key_places[place].role;
             ImGui::TextUnformatted(label);
             ImGui::TableSetColumnIndex(1);
             const input_layers::place_binding shown = input_layers::generic_place(settings, pad, place);

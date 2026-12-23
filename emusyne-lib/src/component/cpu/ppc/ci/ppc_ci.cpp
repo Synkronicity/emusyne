@@ -2019,6 +2019,9 @@ void engine::step_in_place(core &c, run_state *rs) {
     if (e->profile) c.profile_pc = static_cast<u32>(c.regs.pc);
     if (e->exit_census) [[unlikely]] note_exit(c.regs.pc, e->census_word(c, c.regs.pc));
     const u64 n = c.run(1);
+    // The interpreter's FP leaves the host rounding to nearest (ppc_fpu.cpp in_mode): a chain in another FPSCR[RN] (enter set the
+    // host in it) has its own put back, or native code after this in the chain rounded to nearest.
+    if (tls.rounding) chain_fpcr_back();
     rs->budget -= static_cast<i64>(n);
     tls.hot.interpreted += n;
     tls.hot.chain_instructions -= n; // (the budget's part of the chain's count is the interpreter's)
@@ -2108,6 +2111,12 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         if (k) ++tls.hot.fp_off_entries;
         ++tls.hot.context_entries[k];
     }
+    // A kick while this ran (in C, so not native code's) armed the pages of the run state active then, rs's; native code in
+    // `to` stores to its own and would not see it, the thread then running on to its next timer or kick (an interrupt taken in
+    // place changes the units' state, so the run state, at nearly every one). Looked at again now that a kick arms `to`'s, as
+    // enter looks again once its chain is the one a kick finds.
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (t.kicked) return {};
     e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
     to->aperture = t.aperture, to->window = t.window;
