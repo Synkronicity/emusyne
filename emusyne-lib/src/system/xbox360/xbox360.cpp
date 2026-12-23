@@ -4673,13 +4673,15 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         const bool there = pc <= at && at - pc <= b.loop && !(pc & 3) && other.mode64() == c.mode64() &&
                            !((other.regs.gpr[base] ^ c.regs.gpr[base]) & width);
         // The doubleword's bytes go by hardware thread. The sibling's is set, and it stands elsewhere: on its way to the loop, or
-        // in an interrupt out of it. It goes first, and this store waits for it: a turn at a time, 20 ms at most.
+        // in an interrupt out of it. It goes first, and this store waits for it: a turn at a time, 20 ms, and 16 turns at least. (By
+        // time alone it gave up at once where this host thread stood outside the machine meanwhile, between two frames: the sibling
+        // had not run, and missed the 0.)
         if (!there) {
             const translation d = translate((c.regs.gpr[base] + static_cast<u64>(static_cast<i64>(static_cast<i16>(b.store & 0xfffc)))) & width, access::read);
             const u64 now = host_clock.counter();
             if (d.what == translation::kind::ram && d.physical + 8 <= RAM_SIZE && ram[d.physical + (t ^ 1)]) {
-                if (!barrier_since[t]) barrier_since[t] = now;
-                if (now - barrier_since[t] < host_clock.counter_hz / 50) {
+                if (!barrier_since[t]) barrier_since[t] = now, barrier_turns[t] = 0;
+                if (++barrier_turns[t] <= 16 || now - barrier_since[t] < host_clock.counter_hz / 50) {
                     c.regs.pc = at;
                     ci.leave_soon();
                     return true;
