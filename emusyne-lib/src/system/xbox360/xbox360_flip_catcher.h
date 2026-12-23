@@ -24,6 +24,7 @@ struct flip_catcher {
     static constexpr u64 MILLISECOND = 3'200'000;
 
     u64 buffer{}, taken{}, late_handler_field{}, resets{};
+    u64 followed_field{}; // the last field with a picture shown off the blank (it takes no field from a handler's flip)
     u64 handler_bits{};
     u32 handler_seen{};
     // Flips by their soft deadline, those of them after another for the same field, after it for a field with nothing (seen at
@@ -33,7 +34,9 @@ struct flip_catcher {
     [[nodiscard]] u64 soft(const field &f) const { return std::min(f.start + buffer, f.half); }
 
     // Whether a field has its picture already (its own flip's, or one left to it).
-    [[nodiscard]] bool has_picture(const field &f) const { return taken >= f.start && taken <= f.next; }
+    [[nodiscard]] bool has_picture(const field &f) const {
+        return (taken >= f.start && taken <= f.next) || (followed_field >= f.start && followed_field <= f.next);
+    }
 
     // When the picture of a flip at `now` is to be seen. `f`: the field whose hard deadline is the next to come. `handler`: the
     // game's vertical blank handler made it. `follow`: the display's refresh follows the pictures.
@@ -45,6 +48,7 @@ struct flip_catcher {
         if (buffer && handler_seen >= 32 && 2 * by_handler < handler_seen) buffer = 0, ++resets;
         if (follow && !handler) {
             ++followed;
+            followed_field = std::max(followed_field, f.start);
             return now;
         }
         const u64 at = soft(f);

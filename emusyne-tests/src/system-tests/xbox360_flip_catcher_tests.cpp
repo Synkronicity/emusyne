@@ -87,6 +87,10 @@ int main() {
         flip_catcher c;
         check("a variable refresh display shows a flip off the blank at once", flip(c, start_of(3) + 9 * MS, false, true), start_of(3) + 9 * MS);
         check("the handler's still goes by its field", flip(c, start_of(4) - MS / 2, true, true), start_of(4));
+        flip(c, start_of(5) + 2 * MS, false, true);
+        check_count("a field with a picture shown at once has one", c.has_picture(field_at(start_of(5) + 3 * MS)), 1);
+        check_count("the next has none", c.has_picture(field_at(start_of(6) + MS)), 0);
+        check("and it takes no field from the handler's flip", flip(c, start_of(5) + 3 * MS, true, true), start_of(5) + 3 * MS);
     }
     std::printf("xbox360-flip-catcher-tests: %s\n", failures ? "FAILED" : "passed");
     return failures ? 1 : 0;
