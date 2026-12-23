@@ -434,7 +434,6 @@ env &shared() {
         PPC::core probe;
         write_mode(true);
         v.L = PPC::ci::make_layout(probe, *v.rs, true, false, false);
-        v.L.rs_code_pages = offsetof(PPC::ci::run_state, code_pages);
         v.stop.entry = PPC::jit::ret_stub();
         write_mode(false);
         v.ready = v.aperture && v.L.ready && v.stop.entry;
@@ -862,7 +861,8 @@ struct fuzzer {
         p.counted = p.free && r.chance(50);
         p.lr = EXITS + 0x800;
         p.ends.push_back(EXITS + 0x800);
-        p.page_gone = r.chance(12);
+        p.t.mappings_followed = r.chance(50); // (nothing checks its pages then: they stay)
+        p.page_gone = !p.t.mappings_followed && r.chance(24);
         if ((!p.free || p.counted) && r.chance(35)) p.unit_off = 1 + r.below(2);
         const u32 segments = 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
         u32 ea = START_ADDRESS, exits = 0, placed = 1, return_to = 0;
@@ -1113,7 +1113,10 @@ struct fuzzer {
         };
         for (u32 a : p.ends) slot(a, 0);
         for (const auto &seg : p.t.segments)
-            for (u32 k = 0; k <= seg.words.size(); ++k) slot(static_cast<u32>(seg.ea) + 4 * k, PPC::jit::code_tag(seg.physical + 4 * k, p.sf));
+            for (u32 k = 0; k <= seg.words.size(); ++k) {
+                const bool gone = p.page_gone && static_cast<u32>(seg.ea) >> 12 == (START_ADDRESS >> 12) + 2;
+                slot(static_cast<u32>(seg.ea) + 4 * k, PPC::jit::code_tag(seg.physical + 4 * k + (gone ? 0x10'0000 : 0), p.sf));
+            }
         e.rs->window = window, e.rs->aperture = e.aperture;
         e.rs->count = 0, e.rs->budget = p.budget, e.rs->exit = PPC::ci::exit_kind::none;
         trapped = nullptr, faulted = sites_missing = false;
@@ -1122,11 +1125,6 @@ struct fuzzer {
             trapped = window + (static_cast<u32>(got.regs.gpr[POINTERS + p.trap]) & ~4095u);
             VirtualProtect(trapped, 4096, PAGE_NOACCESS, &old);
         }
-        // The pages its code is on, as the aperture would show them (run_state::code_pages).
-        static std::vector<u32> code_pages(1u << 20);
-        for (const auto &seg : p.t.segments) code_pages[static_cast<u32>(seg.ea) >> 12] = (seg.physical >> 12) + 1;
-        if (p.page_gone) code_pages[(START_ADDRESS >> 12) + 2] = 0x999;
-        e.rs->code_pages = code_pages.data();
         unit_faulted = false;
         if (p.unit_off) {
             unit_page = reinterpret_cast<u8 *>(e.rs) + 4096 * (1 + p.unit_off);

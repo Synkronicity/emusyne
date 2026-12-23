@@ -74,24 +74,6 @@ struct window_geometry : policy_geometry {
 };
 static window_geometry g_geometry;
 
-// A context's dispatch pages: the physical page each shows, by bank and linear page. `flat`, where the machine wants one, says the
-// same of the first bank by linear page alone (the physical page and 1; 0 none), for native code to compare against: noted at each
-// publication, dropped with the page, or when the code there is (drop_code).
-struct dispatch_page_map : std::unordered_map<u32, u32> {
-    using map = std::unordered_map<u32, u32>;
-    u32 *flat{};
-    void note(u32 key, u32 value) {
-        if (flat && key < LINEAR_PAGES && __atomic_load_n(&flat[key], __ATOMIC_RELAXED) != value) __atomic_store_n(&flat[key], value, __ATOMIC_RELEASE);
-    }
-    size_t erase(u32 key) { return note(key, 0), map::erase(key); }
-    iterator erase(iterator at) { return note(at->first, 0), map::erase(at); }
-    void drop_code() {
-        if (flat)
-            for (const auto &[key, page] : *this) note(key, 0);
-    }
-    void clear() { drop_code(), map::clear(); }
-};
-
 struct window_context : policy_context {
     u64 key{~0ull};
     u32 token{};
@@ -102,7 +84,7 @@ struct window_context : policy_context {
     u32 mapped_linear_pages{};
     u64 last_use{};
     u8 *dispatch{};
-    dispatch_page_map dispatch_pages;
+    std::unordered_map<u32, u32> dispatch_pages;
     struct dispatch_alias_page {
         u32 physical_page{};
         std::vector<dispatch_publication> published;

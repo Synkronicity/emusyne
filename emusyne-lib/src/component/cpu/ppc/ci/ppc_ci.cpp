@@ -1894,7 +1894,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     const unsigned k = guards_attached ? (fp_off(c) ? 1u : 0u) | (vec_off(c) ? 2u : 0u) : 0u;
     if (k) {
         er = contexts[k];
-        er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->code_pages = home.code_pages, er->ram = home.ram;
+        er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->ram = home.ram;
         er->m = home.m, er->exit = exit_kind::none, er->at = nullptr;
         // Data keys folded as the loop found them. Left behind (to 2026-12-12), the hypervisor, which
         // runs with FP and VEC off and so always here, never folded a keyed data address: every one
@@ -1977,7 +1977,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         }
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at, home.left_op = er->left_op, er->left_op = 0;
     // The mode it ended in (go_on), for what the loop still does with this chain's end (run_ci_once).
-    home.aperture = er->aperture, home.window = er->window, home.code_pages = er->code_pages, home.fold = er->fold;
+    home.aperture = er->aperture, home.window = er->window, home.fold = er->fold;
     home.fold_pc = er->fold && (~c.regs.msr & (MSR_IR | MSR_DR));
     tls.active = &home;
 }
@@ -2064,7 +2064,7 @@ void engine::note_mode(core &c, bool fold, bool fold_pc) {
     if (e.key == t.key && e.moved == *static_cast<const u64 *>(jit_layout.contexts_moved) && e.fold == fold && e.window == t.window) [[likely]] return;
     e = {};
     if (!m.mode_facts(m.opaque, t.key, e)) return void(e = {});
-    e.key = t.key, e.stale_at = &specs_stale, e.aperture = t.aperture, e.window = t.window, e.code_pages = t.code_pages, e.thread = &tls;
+    e.key = t.key, e.stale_at = &specs_stale, e.aperture = t.aperture, e.window = t.window, e.thread = &tls;
     for (unsigned k = 0; k < 4; ++k) e.states[k] = contexts[k];
     e.fold = fold, e.fold_pc = fold_pc, e.fold_here = fold_pc && !(c.regs.msr & MSR_IR);
 }
@@ -2092,7 +2092,6 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         ++tls.hot.switches_by_thread[c.regs.pir & 7];
     }
     t.window = t.aperture && e->m.window ? e->m.window(e->m.opaque) : nullptr;
-    t.code_pages = t.window && e->m.code_pages ? e->m.code_pages(e->m.opaque) : nullptr;
     if (!t.window) {
         t.key = ~0ull; // the loop selects anew
         return {};
@@ -2111,7 +2110,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     }
     e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
-    to->aperture = t.aperture, to->window = t.window, to->code_pages = t.code_pages;
+    to->aperture = t.aperture, to->window = t.window;
     to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
@@ -2646,6 +2645,25 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
                 for (const auto &[p, g] : job.pages) listed |= p == page;
                 if (!listed) job.pages.push_back({page, page_generation[page]}), note_traced(page);
             }
+        job.t.mappings_followed = job.traced && m.follows_mappings && m.follows_mappings(m.opaque, c, b->sf);
+        if (job.t.mappings_followed)
+            for (const auto &seg : job.t.segments) {
+                const u32 page = static_cast<u32>(seg.ea) >> 12, holds = (seg.physical >> 12) + 1;
+                if (page == static_cast<u32>(b->ea) >> 12) continue;
+                // (Built from another page there before: no change told of it. Those go now.)
+                if (const u32 was = mapping_of(page); was && was != holds) ++stats.mappings_missed, mapping_gone(page, 1);
+                run_into_count += !run_into[page].exchange(holds, std::memory_order_seq_cst);
+                if (std::find(job.mappings.begin(), job.mappings.end(), std::pair{page, holds}) == job.mappings.end()) job.mappings.push_back({page, holds});
+            }
+        // Read again now that a change is told of: one since the trace was built is seen here (the machine writes the TLB, then
+        // reads mapping_of, with a full barrier between).
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (const auto &seg : job.t.segments) {
+            if (!job.t.mappings_followed) break;
+            u32 physical{};
+            job.t.mappings_followed = m.code_page(m.opaque, c, seg.ea, physical) && physical == seg.physical;
+        }
+        if (!job.t.mappings_followed) job.mappings.clear();
     }
     {
         // Its instructions covered while it waits (the engine's lock is held: the hot exit's).
@@ -2699,7 +2717,7 @@ bool engine::work_one() {
     }
     {
         const std::lock_guard held(jobs_lock);
-        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages)});
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings)});
     }
     any_done.store(true, std::memory_order_release);
     return true;
@@ -2725,6 +2743,7 @@ void engine::adopt() {
         auto found = blocks.find(d.store_key);
         bool pages_changed = false;
         for (const auto &[page, generation] : d.pages) pages_changed |= page_generation[page] != generation;
+        for (const auto &[page, holds] : d.mappings) pages_changed |= mapping_of(page) != holds;
         // Built for the other layout (free running started or stopped since it was queued): dropped.
         const bool other_layout = d.nb && d.nb->free_layout != free_layouts();
         if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed || other_layout) {
@@ -2742,6 +2761,8 @@ void engine::adopt() {
         // A trace through other pages: dropped with its block when one of them changes.
         if (d.nb)
             for (const auto &[page, generation] : d.pages) trace_cover[page].push_back(d.store_key);
+        if (d.nb)
+            for (const auto &[page, holds] : d.mappings) runs_into[page].insert(d.store_key);
         note_compiled(b, std::move(d.nb), d.ended_at);
         if (b->native) b->cells[0].p.entry.unused = HOT - 1;
     }
@@ -2816,7 +2837,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.interrupts_taken = at(&c.interrupts_taken);
     L.sh_lpcr_now = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->lpcr) - reinterpret_cast<const u8 *>(c.shared));
     L.rs_ram = rs_at(&rs.ram), L.rs_m = rs_at(&rs.m), L.rs_at = rs_at(&rs.at), L.rs_left_op = rs_at(&rs.left_op);
-    L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture), L.th_code_pages = offsetof(engine_thread_state, code_pages);
+    L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture);
     L.th_window = offsetof(engine_thread_state, window), L.th_active = offsetof(engine_thread_state, active);
     L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
     L.fp_off_bits = rn_off() ? 7 : 4;
@@ -2871,7 +2892,6 @@ u64 engine::run(core &c, u64 budget) {
     g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
         jit_layout = make_layout(c, rs, guards_attached, census, profile);
-        if (m.code_pages) jit_layout.rs_code_pages = offsetof(run_state, code_pages);
         if (!jit_layout.ready) jit = false;
     }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
@@ -2916,7 +2936,6 @@ u64 engine::run(core &c, u64 budget) {
         }
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
-        mine.code_pages = mine.window && m.code_pages ? m.code_pages(m.opaque) : nullptr;
         u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
         // A PC above 4 GB: a key folded (its low word dispatched, the PC kept), else the interpreter's.
         // Asked only in real mode, where it matters (machine::fold_keys).
@@ -2935,7 +2954,6 @@ u64 engine::run(core &c, u64 budget) {
         tls.hot.folded_entries += folded;
         rs.aperture = aperture;
         rs.window = window;
-        rs.code_pages = mine.code_pages;
         rs.ram = m.ram(m.opaque);
         rs.m = &m;
         rs.exit = exit_kind::none;
@@ -3271,6 +3289,38 @@ void engine::invalidate_page(u32 physical_page) {
     by_page.erase(found);
 }
 
+// The MMU took away what `count` linear pages from `first` showed, or shows another page there: the traces that run on into
+// them go, with their blocks' pages, as where the code there is written.
+void engine::mapping_gone(u32 first, u32 count) {
+    const std::lock_guard held(lock);
+    std::vector<u32> pages;
+    for (u32 page = first; page < first + count && page < LINEAR_CODE_PAGES; ++page) {
+        if (!run_into[page].exchange(0, std::memory_order_acq_rel)) continue;
+        --run_into_count;
+        ++stats.mappings_gone;
+        const auto traces_there = runs_into.find(page);
+        if (traces_there == runs_into.end()) continue;
+        for (const u64 key : traces_there->second)
+            if (auto it = blocks.find(key); it != blocks.end() && it->second->native) pages.push_back(it->second->physical >> 12);
+        runs_into.erase(traces_there);
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    stats.mapping_pages += pages.size();
+    for (const u32 page : pages) {
+        invalidate_page(page);
+        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
+    }
+}
+void engine::mappings_gone() {
+    if (!run_into_count.load(std::memory_order_acquire)) return; // (a whole TLB is cleared by 256 of these and more)
+    const std::lock_guard held(lock);
+    std::vector<u32> linear;
+    for (u32 page = 0; page < LINEAR_CODE_PAGES; ++page)
+        if (mapping_of(page)) linear.push_back(page);
+    for (const u32 page : linear) mapping_gone(page, 1);
+}
+
 void engine::invalidate_all() {
     const std::lock_guard held(lock);
     for (u32 i = 0; i < (1u << 20) / 64; ++i) built_pages[i].store(0, std::memory_order_relaxed), traced_pages[i].store(0, std::memory_order_relaxed);
@@ -3281,6 +3331,9 @@ void engine::invalidate_all() {
     by_code.clear();
     by_page.clear();
     trace_cover.clear();
+    runs_into.clear();
+    for (u32 page = 0; page < LINEAR_CODE_PAGES; ++page) run_into[page].store(0, std::memory_order_relaxed);
+    run_into_count = 0;
     // Every thread selects its context again before it next runs.
     epoch.fetch_add(1, std::memory_order_acq_rel);
     tls.key = ~0ull;
@@ -3686,6 +3739,8 @@ void engine::print_stats() const {
                          "%llu hot exits taken up again (made outside the loop)\n",
                  static_cast<unsigned long long>(s.native_queued), static_cast<unsigned long long>(s.covered_waits),
                  static_cast<unsigned long long>(s.most_queued), static_cast<unsigned long long>(s.hot_rearmed));
+    std::fprintf(stderr, "[ppc-ci] pages traces run on into: %llu lost or changed their mapping (blocks of %llu pages dropped for it), %llu found changed at a compile\n",
+                 static_cast<unsigned long long>(s.mappings_gone), static_cast<unsigned long long>(s.mapping_pages), static_cast<unsigned long long>(s.mappings_missed));
     std::fprintf(stderr, "[ppc-ci] chain ends: %llu kicks, %llu leave_soon, %llu yield exits, %llu event exits; %llu runs (%.0f instructions "
                          "given each), %llu returned with budget left\n",
                  static_cast<unsigned long long>(s.kicks_called), static_cast<unsigned long long>(s.leave_soon_called),

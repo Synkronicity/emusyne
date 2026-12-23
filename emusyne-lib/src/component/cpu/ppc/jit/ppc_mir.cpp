@@ -3124,7 +3124,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 cia = ts.ea;
                 segs.push_back({ts.ea, ts.physical, 0});
                 if (s > 0 && L.profile) c.st(MIR_T_U32, L.profile_pc, c.cpu, c.KU(ts.ea & 0xffffffffull));
-                if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
+                if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12) && !t.mappings_followed) {
                     // Into another page: on only where this context's slot there holds the code the
                     // trace was built from (code_tag); else out through the dispatch.
                     const MIR_reg_t low = c.op2(MIR_MOV, c.KU(ts.ea & 0xffffffffull));

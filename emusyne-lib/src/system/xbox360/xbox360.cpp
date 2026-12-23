@@ -2356,7 +2356,6 @@ bool core::take_ram_into_layer() {
     if (test_env("XBOX360_NO_HOST_LAYER")) return false;
     PPC::host_mmu::client c{};
     c.host_dispatch = true;
-    PPC::host_mmu::keep_code_pages(PPC::jit::x64_tier()); // (no other compiler's code reads them)
     c.opaque = this;
     c.fallback = [](void *, u8) -> void * { return PPC::ci::engine::miss_p(); };
     // A window fault: the cached interpreter's (a RAM page it maps, or an exit at the instruction).
@@ -2485,14 +2484,22 @@ void core::setup_ci() {
     };
     // The calling host thread's own context, aperture and window (its vCPU record in the layer): with
     // the threads on host threads of their own, a machine-wide copy would be another's.
-    m.select = [](void *, u64 key) -> u8 * {
+    m.select = [](void *opaque, u64 key) -> u8 * {
+        // (follows_mappings counts on it: a trace built translated would run at the same addresses in real mode.)
+        if (!(key & 16) && !(key & 2) && static_cast<core *>(opaque)->kernel_runs.load(std::memory_order_relaxed))
+            report_unmodelled("xbox360 memory", "32-bit code with instruction translation off after the boot: traces built translated are not told apart from its own");
         return PPC::host_mmu::select_context(key) ? PPC::host_mmu::aperture() : nullptr;
     };
     m.publish = [](void *, u32 ea, u32 physical, void *p) {
         return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
     };
     m.window = [](void *) -> u8 * { return PPC::host_mmu::window(); };
-    if (PPC::jit::x64_tier()) m.code_pages = [](void *) -> const u32 * { return PPC::host_mmu::code_pages(); };
+    // Translated 32-bit code, the kernel up (code_mapping_changed): titles' and the kernel's. The hypervisor's is 64-bit, much of it
+    // in real mode, at addresses the same as others' in their low 32 bits: its traces check.
+    m.follows_mappings = [](void *opaque, const PPC::core &c, bool sf) {
+        const auto *self = static_cast<const core *>(opaque);
+        return !sf && (c.regs.msr & PPC::MSR_IR) && !(c.regs.msr & PPC::MSR_SF) && self->ram_in_layer && self->kernel_runs.load(std::memory_order_relaxed);
+    };
     // Key folding (ppc_ci.cpp folds) is exact while real mode's HRMOR is in RAM's hashed or
     // encrypted view, where every key is the same RAM (classify), and no TLB entry of VSID 0 could
     // take an address below 256 MB elsewhere (translate; CB and CD map real mode so, and once the kernel runs none does:

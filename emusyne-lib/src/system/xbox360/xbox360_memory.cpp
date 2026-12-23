@@ -205,6 +205,39 @@ translation core::classify(translation t, u64 physical) {
     return t;
 }
 
+// A trace runs on into other pages without a look at the MMU, so the MMU looks at the traces (ci::engine::mapping_gone):
+// - a tlbie of a page they run on into: they go. By the address it names, as the entry may have been evicted before;
+// - an entry loaded for one that leads elsewhere than they were built from: they go;
+// - an entry evicted: nothing, its page's mapping stands, and the same one comes back at the next miss;
+// - anything else (a segment, HRMOR, what every translation depends on): all of them go. Rare past the boot.
+void core::code_mapping_changed(const PPC::mapping_change &c) {
+    if (c.kind != PPC::mapping_change::tlb_entry && c.kind != PPC::mapping_change::tlbie_address) {
+        if (c.kind == PPC::mapping_change::context && (c.begin == 318 ? !(c.end & PPC::LPCR_TL) : !c.end)) return;
+        return ci.mappings_gone();
+    }
+    if (c.real_mode_only || c.begin >= c.end || c.end > 1ull << 28) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst); // (the TLB as written, before the traces are looked up: engine::enqueue)
+    const bool named = c.kind == PPC::mapping_change::tlbie_address;
+    const u32 first = cpu().regs.pir & ~1u;
+    const auto elsewhere = [&](u32 t, u64 ea, u32 physical_page) {
+        PPC::core::segment seg;
+        PPC::core::tlb_hit hit;
+        if (!threads[t].segment_lookup(ea, true, seg) || !threads[t].tlb_translate(seg.vsid, ea, seg.shift, true, hit)) return false;
+        const translation at = classify({}, hit.physical);
+        return at.what != translation::kind::ram || at.physical >> 12 != physical_page;
+    };
+    for (u32 t = first; t < first + 2 && t < THREADS; ++t) {
+        u64 esids[64];
+        const u32 n = threads[t].esids_for_vsid(c.vsid, esids, 64, named ? c.vsid_bits : ~0ull);
+        for (u32 i = 0; i < n; ++i) {
+            if (esids[i] >> 4) continue; // (past 4 GB: no 32-bit code's)
+            const u32 page = static_cast<u32>((esids[i] << 28 | c.begin) >> 12), pages = static_cast<u32>((c.end - c.begin) >> 12);
+            for (u32 at = page; at < page + pages; ++at)
+                if (const u32 holds = ci.mapping_of(at); holds && (named || elsewhere(t, u64{at} << 12, holds - 1))) ci.mapping_gone(at, 1);
+        }
+    }
+}
+
 // What the CPU's mapping changes invalidate: the threads' translation caches (xlat_epoch), the CI's
 // specialized device cells, and the host layer's contexts. A TLB entry's change (the hypervisor
 // reloads the TLB in software, hundreds of times a second in a game) revokes only the pages it
@@ -212,6 +245,8 @@ translation core::classify(translation t, u64 physical) {
 // SLBs reach its VSID from (precise_tlb_change); any other change starts a new generation of every
 // context (mapping_changes, in the CI's key). XBOX360_MMU_TRACE=1 prints them.
 void core::mapping_changed(const PPC::mapping_change &c) {
+    code_mapping_changed(c);
+    if (c.kind == PPC::mapping_change::tlbie_address || c.kind == PPC::mapping_change::tlbie_class) return;
     // XBOX360_VSID0_TRACE=1 (a debugging aid): each TLB entry of VSID 0 coming and going, by the instruction that did it.
     static const bool vsid0_trace = test_env("XBOX360_VSID0_TRACE") != nullptr;
     if (vsid0_trace && c.kind == PPC::mapping_change::tlb_entry && !c.vsid) {

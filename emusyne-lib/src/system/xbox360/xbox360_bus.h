@@ -1323,6 +1323,8 @@ private:
     void write_translated(u64 ea, u32 size, u64 value, const translation &t);
     void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
+    // What the change does to the traces that run on into other pages without a check (ci::engine::mapping_gone).
+    void code_mapping_changed(const PPC::mapping_change &change);
     // The device-specialized cells' pages (the CI's native_io) reached through the TLB, with the raw
     // physical page each reached when made (bit 0 set once written): a TLB change that leaves a page
     // mapped as it was (the hypervisor reloading its entry) forgets none (mapping_changed).
