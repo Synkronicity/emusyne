@@ -347,7 +347,8 @@ struct dynamic_timer_state {
 constexpr uint64_t apic_physical = (1ull << 36) - 4096;
 constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_spurious_vector = 0xFF;
 struct resident_timer_state {
-    volatile uint32_t *regs{};
+    volatile uint32_t *regs{}; // (in x2APIC mode only a sign that there is an APIC: its registers are MSRs)
+    bool x2{};
     uint64_t apic_hz{};
     uint64_t ticks_per_counter32{};
     timer_handler handler{};
@@ -373,6 +374,13 @@ struct vp_apic_state {
     uint32_t icr_high{~0u}; // the destination its ICR's high half holds (send_wake_vector)
 };
 std::array<vp_apic_state, max_vps> vp_apics{};
+// A register of this VP's local APIC, by its offset in the page. Each write is a hypervisor intercept. As an MSR (x2APIC, its
+// number the offset's) the hypervisor takes the value from the registers; through the page it takes a nested page fault, walks the
+// tables to the instruction and emulates it: 4.5 us each on a Zen 2 (2026-12-23: a tenth of the 360's cores' time in all).
+inline void apic_write(unsigned offset, uint32_t value, uint32_t high = 0) {
+    if (apic.x2) asm volatile("wrmsr" :: "c"(0x800u + (offset >> 4)), "a"(value), "d"(high) : "memory");
+    else apic.regs[offset / 4] = value;
+}
 // Per VP: guard faults taken (armed), stale ones retried, arms, disarms (WHP_GUARD_STATS=1 prints them every 5 s).
 struct vp_guard_counts { std::atomic<uint64_t> faults{}, stale{}, arms{}, disarms{}, host_arms{}; };
 std::array<vp_guard_counts, max_vps> vp_guard_stats{};
@@ -383,8 +391,8 @@ vp_apic_state &my_apic();
 void send_wake_vector(unsigned vp) {
     uint64_t flags;
     asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
-    if (vp_apic_state &a = my_apic(); a.icr_high != vp << 24) apic.regs[0x310 / 4] = a.icr_high = vp << 24;
-    apic.regs[0x300 / 4] = apic_wake_vector | 0x4000; // ICR low: fixed, physical, assert
+    if (vp_apic_state &a = my_apic(); !apic.x2 && a.icr_high != vp << 24) apic_write(0x310, a.icr_high = vp << 24);
+    apic_write(0x300, apic_wake_vector | 0x4000, vp); // ICR: fixed, physical, assert (x2APIC's in one, the destination its high half)
     if (flags & 0x200) asm volatile("sti" ::: "memory");
 }
 vp_apic_state &my_apic() {
@@ -923,9 +931,9 @@ void wait_until(uint64_t counter) {
 
 namespace {
 void apic_configure() {
-    apic.regs[0xF0 / 4] = 0x100 | apic_spurious_vector; // SVR: software-enabled
-    apic.regs[0x3E0 / 4] = 0xB; // divide by 1
-    apic.regs[0x320 / 4] = apic_timer_vector; // LVT timer: one-shot, unmasked
+    apic_write(0xF0, 0x100 | apic_spurious_vector); // SVR: software-enabled
+    apic_write(0x3E0, 0xB); // divide by 1
+    apic_write(0x320, apic_timer_vector); // LVT timer: one-shot, unmasked
     my_apic().configured = true;
 }
 
@@ -962,7 +970,7 @@ inline void flush_if_put_off() {
 
 bool resident_timer_interrupt(fault_context &context) {
     flush_if_put_off();
-    apic.regs[0xB0 / 4] = 0; // EOI
+    apic_write(0xB0, 0); // EOI
     ++apic.stats.interrupts;
     vp_apic_state &a = my_apic();
     const bool nap = a.nap_until && a.armed == a.nap_until;
@@ -985,7 +993,7 @@ bool resident_timer_interrupt(fault_context &context) {
 
 bool resident_wake_interrupt(fault_context &context) {
     flush_if_put_off();
-    apic.regs[0xB0 / 4] = 0; // EOI
+    apic_write(0xB0, 0); // EOI
     ++apic.stats.wakes;
     // A kick sent this way (vp_kick): taken here, as the host's run loop would at the cancel's exit; inside this VP's
     // own edit of the tables it waits for the edit's end (after_tables_release, the host's way).
@@ -1064,8 +1072,8 @@ bool set_resident_timer_handler(timer_handler handler, void *opaque) {
         !set_host_service(dynamic_service, {nullptr, sizeof(wait_request), &dynamic_wait_invoke}))
         return false;
     if (console_diagnostics)
-        std::fprintf(stderr, "[whp-apic] resident service timer: local APIC %.0f MHz, vector %02x\n",
-                     apic.apic_hz / 1e6, apic_timer_vector);
+        std::fprintf(stderr, "[whp-apic] resident service timer: local APIC %.0f MHz, vector %02x, %s\n",
+                     apic.apic_hz / 1e6, apic_timer_vector, apic.x2 ? "x2APIC" : "xAPIC");
     return true;
 }
 
@@ -1077,7 +1085,7 @@ void program_service_timer(uint64_t compare) {
         (static_cast<unsigned __int128>(compare - now) * apic.ticks_per_counter32) >> 32) : 0;
     ticks = std::clamp<uint64_t>(ticks, 1, 0xffffffffu);
     my_apic().armed = compare;
-    apic.regs[0x380 / 4] = static_cast<uint32_t>(ticks); // initial count: (re)starts the one-shot
+    apic_write(0x380, static_cast<uint32_t>(ticks)); // initial count: (re)starts the one-shot
     ++apic.stats.arms;
 }
 }
@@ -1881,7 +1889,7 @@ bool bind_this_thread(bool prepared) {
     std::memcpy(reinterpret_cast<void *>(tss_of(vp) + 44), &ist2, sizeof ist2);
     if (!ok(WHvCreateVirtualProcessor(state.partition, vp, 0), "create VP") || !setup_vp_registers(vp)) return false;
     // Its local APIC at the first's address (each VP's own); not the bootstrap processor.
-    if (apic.regs && !set_scalar(WHvX64RegisterApicBase, apic_physical | 0x800)) return false;
+    if (apic.regs && !set_scalar(WHvX64RegisterApicBase, apic_physical | (apic.x2 ? 0xC00 : 0x800))) return false;
     // With the APIC emulated a VP past the first starts as an application processor does, waiting for a startup
     // IPI (it would not run, its first run canceled): made active.
     {
@@ -1958,11 +1966,13 @@ bool initialize() {
     //   3: the host's own XSAVE features.
     unsigned attempt = 0;
     bool apic_emulated = false, set_up = false;
-    for (; attempt < 4 && !set_up; ++attempt) {
-        if (attempt == 1 && !host_cet) continue;
+    // Each of the four first with x2APIC, then with xAPIC.
+    for (; attempt < 8 && !set_up; ++attempt) {
+        const unsigned way = attempt & 3;
+        if (way == 1 && !host_cet) continue;
         WHV_PROCESSOR_XSAVE_FEATURES xsave = host_xsave;
-        if (attempt <= 1) xsave.AsUINT64 &= 0x1d;
-        else if (attempt == 2) xsave.AsUINT64 &= 0x1d | 0x1802;
+        if (way <= 1) xsave.AsUINT64 &= 0x1d;
+        else if (way == 2) xsave.AsUINT64 &= 0x1d | 0x1802;
         if (!ok(WHvCreatePartition(&state.partition), "create partition")) return false;
         WHV_EXTENDED_VM_EXITS exception_exits{};
         exception_exits.ExceptionExit = 1;
@@ -1972,23 +1982,27 @@ bool initialize() {
                                     &exception_mask, sizeof(exception_mask)), "keep page, alignment, divide, debug and FP faults resident") &&
             ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeProcessorXsaveFeatures,
                                     &xsave, sizeof(xsave)), "set the XSAVE features");
-        if (good && attempt == 1) {
+        if (good && way == 1) {
             WHV_PROCESSOR_FEATURES_BANKS banks = host_banks;
             banks.Bank1.CetSsSupport = banks.Bank1.CetIbtSupport = 0;
             good = ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeProcessorFeaturesBanks,
                                               &banks, sizeof(banks)), "leave CET out");
         }
-        // The local APIC, xAPIC: HLT then halts inside the hypervisor rather than exiting.
+        // The local APIC: HLT then halts inside the hypervisor rather than exiting. x2APIC (apic_write) where the hypervisor
+        // has it, else xAPIC. WHP_XAPIC=1 (a test switch): xAPIC, as before 2026-12-23.
         WHV_PARTITION_PROPERTY apic_mode{};
+        apic_mode.LocalApicEmulationMode = WHvX64LocalApicEmulationModeX2Apic;
+        apic.x2 = good && attempt < 4 && !test_env("WHP_XAPIC") && SUCCEEDED(WHvSetPartitionProperty(state.partition,
+            WHvPartitionPropertyCodeLocalApicEmulationMode, &apic_mode, sizeof(apic_mode)));
         apic_mode.LocalApicEmulationMode = WHvX64LocalApicEmulationModeXApic;
-        apic_emulated = good && ok(WHvSetPartitionProperty(state.partition,
-            WHvPartitionPropertyCodeLocalApicEmulationMode, &apic_mode, sizeof(apic_mode)), "emulate the local APIC");
+        apic_emulated = apic.x2 || (good && ok(WHvSetPartitionProperty(state.partition,
+            WHvPartitionPropertyCodeLocalApicEmulationMode, &apic_mode, sizeof(apic_mode)), "emulate the local APIC"));
         UINT32 count = max_vps; // VPs past the first are made as threads first enter
         good = good && ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeProcessorCount,
                                                   &count, sizeof(count)), "set CPU count");
         const HRESULT rc = good ? WHvSetupPartition(state.partition) : E_FAIL;
         set_up = good && SUCCEEDED(rc);
-        const char *cet = attempt == 1 ? ", CET left out" : "";
+        const char *cet = way == 1 ? ", CET left out" : "";
         if (set_up) {
             if (attempt || console_diagnostics)
                 std::fprintf(stderr, "[whp] partition setup %u taken (xsave=%llx%s)\n",
@@ -2051,7 +2065,7 @@ bool initialize() {
         WHV_CAPABILITY clock{};
         void *page = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS);
         const char *failed = !page                                                                          ? "no host VA"
-            : !set_scalar(WHvX64RegisterApicBase, apic_physical | 0x900)                                    ? "APIC base rejected"
+            : !set_scalar(WHvX64RegisterApicBase, apic_physical | (apic.x2 ? 0xD00 : 0x900))                ? "APIC base rejected"
             : !state.tables.map(reinterpret_cast<uintptr_t>(page), apic_physical, 4096, true, false, false) ? "page not mapped"
             : FAILED(WHvGetCapability(WHvCapabilityCodeInterruptClockFrequency, &clock, sizeof(clock), nullptr)) ||
               !clock.InterruptClockFrequency ? "no APIC timer frequency" : nullptr;
