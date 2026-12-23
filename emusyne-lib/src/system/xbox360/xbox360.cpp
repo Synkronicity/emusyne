@@ -1484,7 +1484,7 @@ void core::arm_dec(PPC::core &c, bool fired) {
     // first: a decrementer written mid-chunk (mtdec, often its longest count, 43 s) must not put
     // the timeline's off, or thread 0's chunk, which only a timer or a kick ends, runs on that long.
     if (c.regs.pir == 0 && !device_timeline) {
-        if (const u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~0ull); at != ~0ull && (at != timer_at[0] || fired)) {
+        if (const u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~u64{0}); at != ~0ull && (at != timer_at[0] || fired)) {
             host_clock.arm(at);
             timer_at[0] = at;
             dec_armed[0] = ~0ull;

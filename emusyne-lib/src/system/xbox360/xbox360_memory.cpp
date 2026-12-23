@@ -1768,7 +1768,7 @@ bool core::load_split(u64 ea, u32 size, access a, u64 &out, translation &t) {
 
 // The store's pages are checked first, so a fault on the second leaves memory as it was.
 bool core::write_split(u64 ea, u32 size, u64 value, translation &t) {
-    for (const u64 at : {ea, (ea + size - 1) & ~0xfffull}) {
+    for (const u64 at : {ea, (ea + size - 1) & ~u64{0xfff}}) {
         t = translate(at, access::write);
         if (t.what == translation::kind::fault) {
             t.fault_at = at;
