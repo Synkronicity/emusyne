@@ -27,11 +27,13 @@ public:
     // hash: the shader's (XENOS::shader::hash), for XBOX360_PS_PROBE (0: none named).
     // bounded_constants: every float constant it reads by name (shader::constant_words) is below 2^CONSTANT_BOUND at the draws it
     // is for (finite, so: a pixel shader's products by them need no zero rule).
+    // guards: the draw's guards_met, for a module of draws that meet just these (what its boolean constants turn off is left
+    // out, as the chip jumps over it); null: any draw's, the guards asked where it runs.
     // fetch_codes: the conversion each of the 32 texture slots needs (xenos_ops.glsl xenos_fetch_result's `known`; the
     // draw's, xenos_renderer::slot_codes): the others compiled out of its fetches. Null: none known. FETCH_UNIT,
     // FETCH_FINITE: what a sample can be at most.
     [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN,
-                                          bool kills = true, u64 hash = 0, const u16 *fetch_codes = nullptr, bool bounded_constants = false) const;
+                                          bool kills = true, u64 hash = 0, const u16 *fetch_codes = nullptr, bool bounded_constants = false, const u64 *guards = nullptr) const;
     static constexpr u32 CONSTANT_BOUND = 40;
     static constexpr u16 FETCH_UNIT = 1u << 13, FETCH_FINITE = 1u << 14, // below 2; below 2^17
                          FETCH_HALF = FETCH_UNIT | FETCH_FINITE; // a half float's, which the chip has no infinity or NaN of: kept below 2^17

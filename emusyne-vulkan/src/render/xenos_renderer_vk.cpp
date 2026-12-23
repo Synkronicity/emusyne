@@ -2476,11 +2476,13 @@ std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_c
     return slots;
 }
 
-VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, std::string &error) {
-    const u64 key = module_key(s.hash, interpolators, param_gen, depth_export, fetches);
+VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards,
+                                             std::string &error) {
+    const u64 key = module_key(s.hash, interpolators, param_gen, depth_export, fetches, guards);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
-    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data(), depth_export & CONSTANTS_BOUNDED);
+    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
+                                                   depth_export & GUARDS_KNOWN ? &guards : nullptr);
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
     if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
@@ -2514,7 +2516,7 @@ static bool debug_no_zclip() {
 }
 
 u64 xenos_renderer::recipe::key() const {
-    static_assert(sizeof(recipe) == 120 && std::is_trivially_copyable_v<recipe>);
+    static_assert(sizeof(recipe) == 136 && std::is_trivially_copyable_v<recipe>);
     u32 words[sizeof(recipe) / 4];
     std::memcpy(words, this, sizeof words);
     u64 h = 0xcbf29ce484222325ull;
@@ -2604,6 +2606,11 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
             for (const u16 i : c.ps->constant_words) largest = std::max(largest, c.alu[c.alu_vs + i] & 0x7fffffffu);
         if (largest < (127u + xenos_shader_generator::CONSTANT_BOUND) << 23) r.depth_export |= CONSTANTS_BOUNDED;
     }
+    // What the draw's boolean constants turn off, left out of its shaders. The chip jumps over it: every material of a game's one
+    // large shader had run the parts of all the others and dropped them. XBOX360_GUARDS=0 (a test switch): so still.
+    static const bool by_guards = !(std::getenv("XBOX360_GUARDS") && std::getenv("XBOX360_GUARDS")[0] == '0');
+    if (by_guards && !(c.vs->program.guards.empty() && c.ps->program.guards.empty()))
+        r.depth_export |= GUARDS_KNOWN, r.vs_guards = c.vs_met, r.ps_guards = c.ps_met;
     if (c.ps->program.exports_depth && !(export_mode & 1))
         report_unmodelled("xenos renderer", "a pixel shader's depth export off (SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 clear): the rasterised depth, by mode", export_mode);
     if ((export_mode & 1) && !c.ps->program.exports_depth)
@@ -2649,8 +2656,8 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     }
     // Built here, the draw waiting: a stall the pack spares the next run.
     const auto start = std::chrono::steady_clock::now();
-    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, r.prim == 8 ? VERTEX_RECTANGLES : 0, {}, error),
-                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export, r.fetches, error) : VK_NULL_HANDLE;
+    const VkShaderModule vs = shader_module(*c.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (r.prim == 8 ? VERTEX_RECTANGLES : 0) | (r.depth_export & GUARDS_KNOWN), {}, r.vs_guards, error),
+                         ps = vs ? shader_module(*c.ps, interpolators, param_gen, r.depth_export, r.fetches, r.ps_guards, error) : VK_NULL_HANDLE;
     if (!ps) return VK_NULL_HANDLE;
     formats color{};
     for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);

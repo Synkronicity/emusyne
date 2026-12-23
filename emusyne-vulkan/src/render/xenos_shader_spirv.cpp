@@ -280,7 +280,7 @@ scalar_range scalar_result(u32 op, scalar_range a, scalar_range b, scalar_range 
 } // namespace
 
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
-                                                const u16 *fetch_codes, bool bounded_constants) const {
+                                                const u16 *fetch_codes, bool bounded_constants, const u64 *guards) const {
     if (exporter && UCODE::exports_in_loop(program)) return {};
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
@@ -632,7 +632,12 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         // a guarded one's, the new value where its guard is met.
         const u32 want = st.condition ? one_float : zero_float, p_before = p0;
         u32 met = 0;
-        if (st.guard >= 0) {
+        if (st.guard >= 0 && guards) {
+            // Known: a step they turn off is not there (a loop's own two stay, its count none).
+            const bool on = (*guards >> st.guard) & 1;
+            if (!on && (st.what == UCODE::step::kind::alu || st.what == UCODE::step::kind::vertex_fetch || st.what == UCODE::step::kind::texture_fetch)) continue;
+            met = on ? 0 : zero_float;
+        } else if (st.guard >= 0) {
             u32 &held = guard_values[st.guard];
             if (!held) held = call_typed(type_float, guard, {uint_constant(static_cast<u32>(st.guard) + (pixel ? 64u : 0u))});
             met = held;
