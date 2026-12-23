@@ -2703,6 +2703,7 @@ void core::real_time_start() {
     if (slow > 1 && host_clock.counter_hz != slowed) {
         host_clock.counter_hz *= slow;
         slowed = host_clock.counter_hz;
+        host_clock_rates(); // (the conversions' ratios are the rate's: set with the clock, 80d2cd03e)
         std::fprintf(stderr, "[xbox360] XBOX360_SLOW_MOTION: the machine's clock at 1/%llu of the host's\n", static_cast<unsigned long long>(slow));
     }
     rt_unanchored = true;
