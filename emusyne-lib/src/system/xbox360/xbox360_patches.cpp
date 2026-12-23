@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "helpers/sha1.h"
+#include "helpers/test_env.h"
 
 namespace XBOX360 {
 
@@ -219,6 +220,21 @@ std::vector<guest_patch> make() {
                     run(0x72b58, std::array<u32, 6>{HOST_CALL_DISPLACED, 0x4809a059, 0x9421ff50, 0x83ed0100, 0x7c7c1b78, 0x7c982378}),
                     {{0x72b58, native_call_word(native_call::delay_yield)}},
                     true});
+
+    // XBOX360_NO_DOLBY=1 (off; the owner's decision pending): the 17559 kernel compresses every sound frame into Dolby Digital for
+    // the digital output, on hardware thread 4, whether or not the settings use it (with audio flags of 1, no Dolby, the engine
+    // is never started and the frames still made). Nothing here hears that output (core::audio_frame). In Rise of the Tomb Raider
+    // it took 8.5 ms of the main thread's 46 a picture. The kernel's own encoder (0x80130A30) stands idle while a byte beside
+    // its state is set; its set-up (0x8012C018) clears that byte: here it sets it.
+    if (const char *off = test_env("XBOX360_NO_DOLBY"); off && off[0] == '1') {
+        auto expect = run(0x12c018, std::array<u32, 3>{0x39600000, 0x99630024, 0x4e800020});
+        for (const auto &e : run(0x130b08, std::array<u32, 3>{0x897f0034, 0x2b0b0000, 0x409a02d8})) expect.push_back(e);
+        list.push_back({"no Dolby Digital (17559)", "xbox360 kernel",
+                        "the kernel's Dolby Digital encoder (17559: 0x80130A30) left idle, by its own flag: nothing hears the digital output",
+                        expect,
+                        {{0x12c018, 0x39600001}},
+                        true});
+    }
 
     // Who halts the machine (native_call::halt_all): the 17559 kernel's halt of every processor at
     // 0x8006A8B0, called from six places (power commands to the SMC and others), reported as it starts.
