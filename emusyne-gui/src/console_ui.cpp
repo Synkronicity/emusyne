@@ -2424,7 +2424,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             rows.push_back({settings_row::map_generic_pad, input_layers::pad_places[i].label, "", i});
         rows.push_back({settings_row::heading, "On the keyboard"});
         for (int i = 0; i < input_layers::key_place_count; ++i)
-            rows.push_back({settings_row::map_generic_key, input_layers::key_places[i].label, "", i});
+            rows.push_back({settings_row::map_generic_key, input_layers::key_places[i].role, "", i});
         rows.push_back({settings_row::heading, ""});
         rows.push_back({settings_row::map_reset, "Reset all", "generic"});
     } else if (page == settings_page::mapping_type) {
@@ -3813,8 +3813,9 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             help = std::string("Every system's button on ") + input_layers::pad_places[row.index].label +
                    " goes here. " + hint_key("Y") + ": back to " + input_layers::pad_places[row.index].label + ".";
         } else if (row.kind == settings_row::map_generic_key) {
-            help = std::string("Every system's button on ") + input_layers::key_places[row.index].label +
-                   " goes to this key. " + hint_key("Y") + ": back to " + input_layers::key_places[row.index].label + ".";
+            help = std::string("Every system's button on ") + input_layers::key_places[row.index].role + " (the " +
+                   input_layers::key_places[row.index].label + " key in their own layouts) goes to this key. " + hint_key("Y") + ": back to " +
+                   input_layers::key_places[row.index].label + ".";
         } else if (row.kind == settings_row::map_type_pad || row.kind == settings_row::map_type_key) {
             help = std::string("For every system and port with this controller. ") + hint_key("Y") +
                    ": back to All systems or the default.";

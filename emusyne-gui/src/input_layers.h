@@ -39,11 +39,13 @@ struct pad_place {
 inline constexpr int pad_place_count = 16;
 extern const pad_place pad_places[pad_place_count];
 
-// The keys the built-in layouts use.
+// The keys the built-in layouts use: each by its key (label) and by the controller's button it stands for in them (role), a
+// face button by its compass place as the controller's rows name it, a key that stands for none of those by itself.
 struct key_place {
     const char *ini_key;
     const char *label;
     ImGuiKey key;
+    const char *role;
 };
 inline constexpr int key_place_count = 16;
 extern const key_place key_places[key_place_count];
