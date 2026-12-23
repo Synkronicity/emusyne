@@ -322,6 +322,7 @@ struct core final : jsm_system {
     void core_loop(u32 w, u64 end);
     // Core w's host thread asleep until either thread's bell, decrementer or park's limit, or until.
     void core_wait(u32 w, u64 until);
+    void core_hold(u32 w);
     // Core w's timer: its threads' decrementers, the slice's end, the parks' limits; the calling
     // host thread must be core w's.
     void core_arm(u32 w, bool fired);
@@ -1205,6 +1206,7 @@ struct core final : jsm_system {
     void stall_start();
     void stall_stop();
     void stall_report(u64 now);
+    long long dec_us(const PPC::core &c) const;
     std::atomic<bool> profile_running{};
     struct profile_counts {
         std::array<u64, 16> states{};
@@ -1325,6 +1327,8 @@ private:
     void write_translated(u64 ea, u32 size, u64 value, const translation &t);
     void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
+    // What the change does to the traces that run on into other pages without a check (ci::engine::mapping_gone).
+    void code_mapping_changed(const PPC::mapping_change &change);
     // The device-specialized cells' pages (the CI's native_io) reached through the TLB, with the raw
     // physical page each reached when made (bit 0 set once written): a TLB change that leaves a page
     // mapped as it was (the hypervisor reloading its entry) forgets none (mapping_changed).

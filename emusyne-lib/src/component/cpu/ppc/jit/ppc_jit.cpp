@@ -653,8 +653,8 @@ struct compiler {
             back_census.push_back(a.pos());
             a.add_imm(T0, T0, 0);
             a.str_off(T0, RS, L.rs_native, 8);
-            // Its round (the record from the code's header, 8 bytes before the first instruction).
-            a.adr(T1, -static_cast<i32>(a.pos() * 4 + 8));
+            // Its round (the block from the code's header, OWNER_BEFORE_CODE bytes before the first instruction).
+            a.adr(T1, -static_cast<i32>(a.pos() * 4 + OWNER_BEFORE_CODE));
             a.ldr_off(T1, T1, 0, 8);
             a.ldr_off(T2, T1, rounds_offset(), 8);
             a.add_imm(T2, T2, 1);
@@ -3946,8 +3946,6 @@ void *unwind_stub() {
 
 bool can_link() { return g_jit_guards.code_writable; }
 
-// Before each block's code: its address and itself, for a debugger, and its record.
-constexpr size_t BEFORE_CODE = 16 + sizeof(native_block::p_record);
 void put_before_code(native_block &b, u8 *mem) {
     const u64 header[2] = {b.ea, reinterpret_cast<u64>(&b)};
     std::memcpy(mem, header, 16);
@@ -4025,6 +4023,17 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     __atomic_store_n(slot, 0x14000000u | (static_cast<u32>(delta) & 0x3ffffff), __ATOMIC_RELEASE);
     __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot + 1));
     return true;
+}
+
+void unlink(native_block &b, u32 offset) {
+    if (b.x64) __atomic_store_n(reinterpret_cast<i32 *>(b.code + offset), 0, __ATOMIC_RELEASE);
+    else if (b.mir) {
+        if (b.link_words) __atomic_store_n(&b.link_words[offset], u64{0}, __ATOMIC_RELEASE);
+    } else {
+        u32 *const slot = reinterpret_cast<u32 *>(b.code) + offset;
+        __atomic_store_n(slot, 0x14000001u, __ATOMIC_RELEASE); // b, to the next instruction
+        __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot + 1));
+    }
 }
 
 // A key's place at a site, or a stop (a recipe that restored a wrong value silently would be worse).
@@ -4279,15 +4288,15 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         a.subs_imm(BUD, BUD, 0); // patched with the first segment's count
         bail = a.b_cond(MI);
     }
-    // The census: the instructions to run at rs_native, and this block's executions (its record
-    // from the code's header, 8 bytes before the first instruction).
+    // The census: the instructions to run at rs_native, and this block's executions (the block from
+    // the code's header, OWNER_BEFORE_CODE bytes before the first instruction).
     std::vector<std::pair<u32, u32>> census_adds; // (position, segment)
     if (L.census) {
         a.ldr_off(T0, RS, L.rs_native, 8);
         census_adds.push_back({a.pos(), 0});
         a.add_imm(T0, T0, 0);
         a.str_off(T0, RS, L.rs_native, 8);
-        a.adr(T1, -static_cast<i32>(a.pos() * 4 + 8));
+        a.adr(T1, -static_cast<i32>(a.pos() * 4 + OWNER_BEFORE_CODE));
         a.ldr_off(T1, T1, 0, 8);
         a.ldr_off(T2, T1, executions_offset(), 8);
         a.add_imm(T2, T2, 1);

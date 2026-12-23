@@ -68,6 +68,7 @@
 #endif
 #include "component/cpu/ppc/ci/ppc_ci.h"
 #include "component/cpu/ppc/jit/ppc_jit.h"
+#include "helpers/jit_guards.h"
 #include "helpers/mir_code_allocator.h"
 #endif
 
@@ -441,7 +442,6 @@ env &shared() {
         PPC::core probe;
         write_mode(true);
         v.L = PPC::ci::make_layout(probe, *v.rs, true, false, false);
-        v.L.rs_code_pages = offsetof(PPC::ci::run_state, code_pages);
         v.stop.entry = PPC::jit::ret_stub();
         write_mode(false);
         v.ready = v.aperture && v.L.ready && v.stop.entry;
@@ -882,7 +882,8 @@ struct fuzzer {
         p.counted = p.free && r.chance(50);
         p.lr = EXITS + 0x800;
         p.ends.push_back(EXITS + 0x800);
-        p.page_gone = r.chance(12);
+        p.t.mappings_followed = r.chance(50); // (nothing checks its pages then: they stay)
+        p.page_gone = !p.t.mappings_followed && r.chance(24);
         if ((!p.free || p.counted) && r.chance(35)) p.unit_off = 1 + r.below(2);
         const u32 segments = 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
         u32 ea = START_ADDRESS, exits = 0, placed = 1, return_to = 0;
@@ -940,6 +941,9 @@ struct fuzzer {
             seg.io.assign(seg.words.size(), false);
             p.t.segments.push_back(std::move(seg));
         }
+        // Its exits as ones the engine follows, to be linked (link_exits).
+        if (p.t.mappings_followed)
+            for (u32 a : p.ends) p.t.far_exits.push_back({a, a});
         return p;
     }
 
@@ -1051,6 +1055,26 @@ struct fuzzer {
     static inline u64 asked{}, units_off{};
     static inline u8 *unit_page{};
     static inline bool unit_faulted{};
+    // Its exits linked to a block that only stops (with room for the prologue a link enters past), or linked and cut again.
+    static void link_exits(PPC::jit::native_block &nb, bool cut) {
+        static PPC::jit::native_block stop;
+        if (!stop.code) {
+            g_jit_guards.code_writable = true;
+            u8 code[64];
+            std::memset(code, 0x90, sizeof code);
+            const u8 jump[6] = {0xff, 0x25}; // jmp [rip]
+            const u64 to = reinterpret_cast<u64>(PPC::jit::ret_stub());
+            std::memcpy(code + 40, jump, 6), std::memcpy(code + 46, &to, 8);
+            stop.free_layout = stop.guarded = stop.mir = stop.x64 = true;
+            if (!PPC::jit::place_code(stop, code, sizeof code)) return;
+        }
+        for (const auto &l : nb.links) {
+            stop.ea = l.ea;
+            linked += PPC::jit::link(nb, l.offset, stop);
+            if (cut) PPC::jit::unlink(nb, l.offset);
+        }
+    }
+    static inline u64 linked{};
     // Whether an instruction is one of a unit's, as the tier's guards have it.
     static bool of_unit(u32 op, u32 unit) {
         const PPC::op_entry *e = PPC::decode(op);
@@ -1127,6 +1151,7 @@ struct fuzzer {
         write_mode(false);
         if (!nb) return ++declined, std::string();
         if (ran) *ran += nb->n;
+        if (p.free && p.state % 4) link_exits(*nb, p.state % 4 == 1);
 
         u8 *window = window_;
         window_memory memory{window};
@@ -1142,7 +1167,10 @@ struct fuzzer {
         };
         for (u32 a : p.ends) slot(a, 0);
         for (const auto &seg : p.t.segments)
-            for (u32 k = 0; k <= seg.words.size(); ++k) slot(static_cast<u32>(seg.ea) + 4 * k, PPC::jit::code_tag(seg.physical + 4 * k, p.sf));
+            for (u32 k = 0; k <= seg.words.size(); ++k) {
+                const bool gone = p.page_gone && static_cast<u32>(seg.ea) >> 12 == (START_ADDRESS >> 12) + 2;
+                slot(static_cast<u32>(seg.ea) + 4 * k, PPC::jit::code_tag(seg.physical + 4 * k + (gone ? 0x10'0000 : 0), p.sf));
+            }
         e.rs->window = window, e.rs->aperture = e.aperture;
         e.rs->count = 0, e.rs->budget = p.budget, e.rs->exit = PPC::ci::exit_kind::none;
         trapped = nullptr, faulted = sites_missing = false;
@@ -1150,11 +1178,6 @@ struct fuzzer {
             trapped = window + (static_cast<u32>(got.regs.gpr[POINTERS + p.trap]) & ~4095u);
             page_access(trapped, false);
         }
-        // The pages its code is on, as the aperture would show them (run_state::code_pages).
-        static std::vector<u32> code_pages(1u << 20);
-        for (const auto &seg : p.t.segments) code_pages[static_cast<u32>(seg.ea) >> 12] = (seg.physical >> 12) + 1;
-        if (p.page_gone) code_pages[(START_ADDRESS >> 12) + 2] = 0x999;
-        e.rs->code_pages = code_pages.data();
         unit_faulted = false;
         if (p.unit_off) {
             unit_page = reinterpret_cast<u8 *>(e.rs) + 4096 * (1 + p.unit_off);
@@ -1314,7 +1337,8 @@ struct fuzzer {
                     static_cast<unsigned long long>(by_nan), static_cast<unsigned long long>(faults), static_cast<unsigned long long>(asked), static_cast<unsigned long long>(declined),
                     static_cast<unsigned long long>(given_up),
                     static_cast<unsigned long long>(instructions));
-        std::printf("fuzz: %llu left at the guard of a unit that is off\n", static_cast<unsigned long long>(units_off));
+        std::printf("fuzz: %llu left at the guard of a unit that is off, %llu exits linked\n", static_cast<unsigned long long>(units_off),
+                    static_cast<unsigned long long>(linked));
         return differ ? 1 : 0;
     }
 };

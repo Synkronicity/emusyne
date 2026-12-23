@@ -546,10 +546,10 @@ void core::tlb_commit_held() {
     }
 }
 
-u32 core::esids_for_vsid(u64 vsid, u64 *out, u32 most) const {
+u32 core::esids_for_vsid(u64 vsid, u64 *out, u32 most, u64 bits) const {
     u32 n = 0;
     for (const auto &e : regs.slb)
-        if ((e.esid & SLB_V) && ((e.vsid >> 12) & VSID_MASK) == vsid && n < most) out[n++] = e.esid >> 28;
+        if ((e.esid & SLB_V) && ((e.vsid >> 12) & VSID_MASK & bits) == vsid && n < most) out[n++] = e.esid >> 28;
     return n;
 }
 
@@ -660,6 +660,12 @@ void core::tlb_invalidate(u64 rb, bool large, bool) {
         tlb_invalidate_held(rb, large);
     }
     send_tlb_notices();
+    if ((rb >> 11) & 1) return mapping_changed({mapping_change::tlbie_class});
+    const u32 shift = large ? large_page_shift(rb & RPN_LP) : 12;
+    const u64 va_page = (rb >> shift) & ((1ull << (42 - shift)) - 1), begin = (va_page << shift) & 0x0fffffffull;
+    mapping_change gone{mapping_change::tlbie_address, va_page >> (28 - shift), begin, begin + (1ull << shift)};
+    gone.vsid_bits = (1ull << 14) - 1;
+    mapping_changed(gone);
 }
 
 void core::tlb_invalidate_held(u64 rb, bool large) {

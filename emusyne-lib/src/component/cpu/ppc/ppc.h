@@ -150,7 +150,7 @@ inline thread_local bool native_host_call{};
 // segment dropped, every segment dropped, HRMOR changed (every real-mode translation), or something
 // every translation depends on changed (LPIDR, LPCR, HID6's page sizes).
 struct mapping_change {
-    enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset, context } kind{};
+    enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset, context, tlbie_address, tlbie_class } kind{};
     u64 vsid{}, begin{}, end{}; // tlb_entry: VSID and [begin, end) within its segment; segment: ESID in begin
     // context: the SPR in begin, the bits its write changed in end (0: the same value again).
     // tlb_entry: the change took the core's count of VSID-0 entries (core_shared::tlb_vsid0) to or from
@@ -159,6 +159,9 @@ struct mapping_change {
     // tlb_entry, VSID 0: only real mode's view of the page goes (the entry moved into the victims,
     // which translated lookups still see and real mode's do not).
     bool real_mode_only{};
+    // tlbie_address: a tlbie's own range, sent whether or not an entry held it (one long evicted leaves no other notice), with the
+    // VSID bits RB has in vsid and which they are in vsid_bits. tlbie_class: a whole congruence class dropped.
+    u64 vsid_bits{};
 };
 
 // Big-endian accesses through the machine. The CPU hands over effective addresses; the machine
@@ -557,7 +560,7 @@ struct core {
     bool segment_lookup(u64 ea, bool fetch, segment &out);
     // The ESIDs (EA >> 28) of this thread's valid SLB entries for `vsid`, up to `most`: where a TLB
     // entry of that VSID is reached from. Returns how many.
-    u32 esids_for_vsid(u64 vsid, u64 *out, u32 most) const;
+    u32 esids_for_vsid(u64 vsid, u64 *out, u32 most, u64 bits = ~0ull) const;
     void tlb_commit();      // a TLB_VPN write
     void tlb_select();      // a TLB_Index write: TLB_VPN and TLB_RPN read the entry it names
     void tlb_invalidate(u64 rb, bool large, bool local);

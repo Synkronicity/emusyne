@@ -3000,26 +3000,6 @@ void NVxx_renderer::render(NVxx::render_batch &batch) {
     submit_and_wait(command_buffer);
 }
 
-// Whether the draw compares reads of one picture, this stage's with another's: one is taken away in a general combiner, by its
-// input's mapping or as its product with -1 (zero, expanded). A slope made so, a height map's, goes by the distance between
-// the reads, which stays the card's (nvxx.vert pass_coordinates): Yager's water.
-bool compares_reads(const NVxx::graphics::draw_capture_t &draw, u32 stage) {
-    const u32 picture = draw.stages[stage].offset;
-    u32 alike = 0;
-    for (u32 s = 0; s < 4; ++s)
-        if ((draw.stages[s].control0 & (1u << 30)) && draw.stages[s].offset == picture) alike |= 1u << s;
-    if (!(alike & (alike - 1))) return false;
-    for (u32 k = 0; k < std::min(draw.combiner_control & 15, 8u); ++k)
-        for (const u32 inputs : {draw.color_icw[k], draw.alpha_icw[k]})
-            for (u32 shift = 0; shift < 32; shift += 8) {
-                const u32 input = (inputs >> shift) & 0xff, factor = (inputs >> (shift ^ 8)) & 0xff, mapping = input >> 5;
-                const u32 texture = (input & 15) - 8;
-                if (texture < 4 && ((alike >> texture) & 1) &&
-                    (mapping == 3 || mapping == 5 || mapping == 7 || (factor & 0xef) == 0x40)) return true;
-            }
-    return false;
-}
-
 namespace {
 bool renders_alike(const NVxx::graphics::draw_capture_t &a, const NVxx::graphics::draw_capture_t &b) {
     const auto same = [&](const auto &first, const auto &last) {
@@ -3915,15 +3895,17 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                             push.flags |= command.records << 18;
                             push.line_width = static_cast<f32>(draw.vertex_base); // which only lines have
                             for (u32 stage = 0; stage < 4; ++stage)
-                                if (((sampled >> stage) & 1) && (command.stages[stage].control0 & (1u << 30)) &&
-                                    !compares_reads(command, stage)) {
+                                if (((sampled >> stage) & 1) && (command.stages[stage].control0 & (1u << 30))) {
                                     const auto &info = states[draw.state_index].tex_info[stage];
                                     pictures = true;
-                                    push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u);
+                                    push.pass_sizes[stage] = info[0] | info[1] << 16 | (info[2] & 1) << 31 | ((info[2] & stage_nearest) ? 1u << 15 : 0u) |
+                                                             ((info[2] & stage_mipmapped) ? 1u << 14 : 0u);
+                                    // A picture kept at the console's size has the console's steps in it: Splinter Cell:
+                                    // Double Agent lays 64x64 and 32x32 glows over its scene half a texel in.
                                     if (console_sources) [[unlikely]]
                                         if (const gpu_surface *source = sampled_surface(command.stages[stage]);
                                             source && source->sixths == scale_one)
-                                            push.pass_sizes[stage] = 1u << 15; // nvxx.vert console_picture
+                                            push.pass_sizes[stage] = 0;
                                 }
                             // One rectangle of a texture's own texels: a sprite, smoothed inside as before (bit 24), not
                             // read by the card's pixels as a draw of many is (nvxx_stage.glsl).

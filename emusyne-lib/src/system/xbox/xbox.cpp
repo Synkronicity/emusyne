@@ -134,6 +134,10 @@ void core::configure_cpu(const system_config &config) {
     // The Xbox's first megabyte is all RAM: no PC adapter/BIOS/VGA hole.
     cpu.set_fast_ram_hole(0, 0);
     cpu.apic_present = true;
+    // The board's straps, which MSR 2Ah reads back: 5.5 times a 133 MHz bus. nxdk's QueryPerformanceFrequency multiplies
+    // them out; at the 3x a P6 resets to here, its clocks ran 1.83 times too fast.
+    cpu.p6_poweron.ratio_code = 4;
+    cpu.p6_poweron.bus_code = 1;
     cpu.apic_base_changed = [](void *p, u32) {
         auto &board = *static_cast<core *>(p);
         // The reset APIC page is outside RAM.

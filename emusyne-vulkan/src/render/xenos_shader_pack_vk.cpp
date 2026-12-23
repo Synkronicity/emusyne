@@ -567,8 +567,8 @@ void xenos_renderer::open_pack() {
     // Then the states many games draw with (xenos_interp_seed.inc, from the packs of 19 games), so a
     // game with no pack yet, or a new scene, finds its commonest states built: a new game shares about
     // half its states with them. Behind the pack's own on the interpreter's lane, a draw's own
-    // lookahead in front of both. XBOX360_INTERP_SEED=1 or 0: on or off (by default where they are built ahead; on
-    // macOS off until measured: ~164 more compiles at a game's start, on a machine that throttles under load).
+    // lookahead in front of both. XBOX360_INTERP_SEED=1 or 0: on or off (by default where they are built ahead: every host now;
+    // on macOS ~164 more compiles at a game's first start after the interpreter changed, ~1 ms each after, Metal's cache).
     static const bool seed_on = [] {
         const char *e = std::getenv("XBOX360_INTERP_SEED");
         return e ? *e != '0' : INTERP_BUILT_AHEAD;

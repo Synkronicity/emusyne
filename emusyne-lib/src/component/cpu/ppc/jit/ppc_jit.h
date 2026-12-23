@@ -78,7 +78,6 @@ struct layout {
     // core::leave_ask (word_kicks): the guard stores' address's extra.
     u32 leave{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
-    u32 rs_code_pages{}; // 0: not kept
     u32 rs_fold{}, rs_fold_pc{}; // whether data addresses and PCs with a key fold in this chain (a byte each)
     // run_state::spill: the x86-64 tier's scratch words (RS_SPILLS of them).
     u32 rs_spill{};
@@ -94,7 +93,7 @@ struct layout {
     // modes 0: none, those instructions are the cached interpreter's.
     u32 modes{}, interrupts_taken{}, sh_lpcr_now{};
     u32 rs_ram{}, rs_m{}, rs_at{}, rs_left_op{};
-    u32 th_key{}, th_aperture{}, th_code_pages{}, th_window{}, th_active{}, th_last{}, th_native_modes{};
+    u32 th_key{}, th_aperture{}, th_window{}, th_active{}, th_last{}, th_native_modes{};
     u32 fp_off_bits{};
     u32 irq_pending{}, irq_priority{}, irq_counts{}, dec_pending{}; // core's
     const void *contexts_moved{};
@@ -125,7 +124,6 @@ struct alignas(64) mode_entry {
     u64 *last_use{};
     u8 *aperture{}, *window{};
     void *thread{};     // ci::engine_thread_state
-    const u32 *code_pages{};
     void *states[4]{};  // the run states by what is off: bit 0 FP, bit 1 VMX
     u8 fold{}, fold_pc{}; // (run_state's)
     u8 fold_here{};     // a PC with a key may be entered
@@ -291,6 +289,12 @@ struct trace {
     // The hypervisor's real mode, its addresses without the key the memory controller takes from their bits 32-39 (the
     // cached interpreter's keyed blocks): one trace serves every key, which stays in the PC's upper word.
     bool keyed{};
+    // The engine hears of every change to where its segments' addresses lead, and drops it at one (ci::machine::follows_mappings):
+    // no check where it goes on into another page.
+    bool mappings_followed{};
+    // With it, the constant addresses in other pages it leaves to, and where those are in RAM: linked straight to as those in its
+    // own page are, the engine cutting the link when the code there goes.
+    std::vector<std::pair<u64, u32>> far_exits;
     std::vector<side_tail> tails;
 };
 // The longest side tail (instructions, its branch included).
@@ -382,6 +386,9 @@ struct native_block {
     } *rec{};
     void *P() { return &rec->p[0]; }
 };
+// Before each block's code: its address and itself (a debugger's header, 16 bytes), then its record. The block itself is
+// OWNER_BEFORE_CODE bytes before the code.
+inline constexpr size_t BEFORE_CODE = 16 + sizeof(native_block::p_record), OWNER_BEFORE_CODE = BEFORE_CODE - 8;
 // The cells its record names (the CI's block at its address): the record is in the code pool.
 void set_cells(native_block &b, const void *cells);
 
@@ -446,9 +453,11 @@ void *lookup_stub(void *target, u32 rs_count);
 bool lookups_past_reset();
 // A link slot of b made a branch to the target's native code (false where out of a branch's reach).
 bool link(native_block &b, u32 offset, const native_block &target);
+// And back to the dispatch, as it was built.
+void unlink(native_block &b, u32 offset);
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).
-inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - 8); }
+inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - OWNER_BEFORE_CODE); }
 
 // native_block::executions' and rounds' offsets in the record.
 u32 executions_offset();

@@ -1894,7 +1894,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     const unsigned k = guards_attached ? (fp_off(c) ? 1u : 0u) | (vec_off(c) ? 2u : 0u) : 0u;
     if (k) {
         er = contexts[k];
-        er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->code_pages = home.code_pages, er->ram = home.ram;
+        er->budget = home.budget, er->aperture = home.aperture, er->window = home.window, er->ram = home.ram;
         er->m = home.m, er->exit = exit_kind::none, er->at = nullptr;
         // Data keys folded as the loop found them. Left behind (to 2026-12-12), the hypervisor, which
         // runs with FP and VEC off and so always here, never folded a keyed data address: every one
@@ -1977,7 +1977,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
         }
     if (er != &home) home.budget = er->budget, home.exit = er->exit, home.at = er->at, home.left_op = er->left_op, er->left_op = 0;
     // The mode it ended in (go_on), for what the loop still does with this chain's end (run_ci_once).
-    home.aperture = er->aperture, home.window = er->window, home.code_pages = er->code_pages, home.fold = er->fold;
+    home.aperture = er->aperture, home.window = er->window, home.fold = er->fold;
     home.fold_pc = er->fold && (~c.regs.msr & (MSR_IR | MSR_DR));
     tls.active = &home;
 }
@@ -2019,6 +2019,9 @@ void engine::step_in_place(core &c, run_state *rs) {
     if (e->profile) c.profile_pc = static_cast<u32>(c.regs.pc);
     if (e->exit_census) [[unlikely]] note_exit(c.regs.pc, e->census_word(c, c.regs.pc));
     const u64 n = c.run(1);
+    // The interpreter's FP leaves the host rounding to nearest (ppc_fpu.cpp in_mode): a chain in another FPSCR[RN] (enter set the
+    // host in it) has its own put back, or native code after this in the chain rounded to nearest.
+    if (tls.rounding) chain_fpcr_back();
     rs->budget -= static_cast<i64>(n);
     tls.hot.interpreted += n;
     tls.hot.chain_instructions -= n; // (the budget's part of the chain's count is the interpreter's)
@@ -2064,7 +2067,7 @@ void engine::note_mode(core &c, bool fold, bool fold_pc) {
     if (e.key == t.key && e.moved == *static_cast<const u64 *>(jit_layout.contexts_moved) && e.fold == fold && e.window == t.window) [[likely]] return;
     e = {};
     if (!m.mode_facts(m.opaque, t.key, e)) return void(e = {});
-    e.key = t.key, e.stale_at = &specs_stale, e.aperture = t.aperture, e.window = t.window, e.code_pages = t.code_pages, e.thread = &tls;
+    e.key = t.key, e.stale_at = &specs_stale, e.aperture = t.aperture, e.window = t.window, e.thread = &tls;
     for (unsigned k = 0; k < 4; ++k) e.states[k] = contexts[k];
     e.fold = fold, e.fold_pc = fold_pc, e.fold_here = fold_pc && !(c.regs.msr & MSR_IR);
 }
@@ -2092,7 +2095,6 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         ++tls.hot.switches_by_thread[c.regs.pir & 7];
     }
     t.window = t.aperture && e->m.window ? e->m.window(e->m.opaque) : nullptr;
-    t.code_pages = t.window && e->m.code_pages ? e->m.code_pages(e->m.opaque) : nullptr;
     if (!t.window) {
         t.key = ~0ull; // the loop selects anew
         return {};
@@ -2109,9 +2111,15 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         if (k) ++tls.hot.fp_off_entries;
         ++tls.hot.context_entries[k];
     }
+    // A kick while this ran (in C, so not native code's) armed the pages of the run state active then, rs's; native code in
+    // `to` stores to its own and would not see it, the thread then running on to its next timer or kick (an interrupt taken in
+    // place changes the units' state, so the run state, at nearly every one). Looked at again now that a kick arms `to`'s, as
+    // enter looks again once its chain is the one a kick finds.
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (t.kicked) return {};
     e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
-    to->aperture = t.aperture, to->window = t.window, to->code_pages = t.code_pages;
+    to->aperture = t.aperture, to->window = t.window;
     to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
@@ -2389,6 +2397,11 @@ void engine::link_native(block *b) {
     };
     for (const auto &l : nb.links) {
         const u64 key = key_of(l.ea, l.physical, b->sf);
+        if (l.physical >> 12 != nb.physical >> 12) {
+            far_exits[l.physical >> 12][key].push_back({&nb, l.offset});
+            if (auto f = blocks.find(key); f != blocks.end() && f->second->native) far_links_made += jit::link(nb, l.offset, *f->second->native);
+            continue;
+        }
         if (auto f = blocks.find(key); f != blocks.end() && f->second->native) {
             links_made += jit::link(nb, l.offset, *f->second->native);
         } else {
@@ -2400,6 +2413,24 @@ void engine::link_native(block *b) {
             for (const auto &[from, offset] : p->second) links_made += jit::link(*from, offset, nb);
             page->second.erase(p);
         }
+    }
+    if (auto page = far_exits.find(b->physical >> 12); page != far_exits.end())
+        if (auto p = page->second.find(key_of(b->ea, b->physical, b->sf)); p != page->second.end())
+            for (const far_exit &e : p->second) far_links_made += jit::link(*e.from, e.offset, nb);
+}
+
+// A block going: its exits into other pages with it (a thread may still be in it: they lead to the dispatch).
+void engine::drop_far_exits(jit::native_block &nb) {
+    for (const auto &l : nb.links) {
+        if (l.physical >> 12 == nb.physical >> 12) continue;
+        jit::unlink(nb, l.offset);
+        const auto page = far_exits.find(l.physical >> 12);
+        if (page == far_exits.end()) continue;
+        const auto target = page->second.find((static_cast<u64>(static_cast<u32>(l.ea)) << 32) | l.physical | (nb.sf ? 1ull << 31 : 0));
+        if (target == page->second.end()) continue;
+        std::erase_if(target->second, [&](const far_exit &e) { return e.from == &nb && e.offset == l.offset; });
+        if (target->second.empty()) page->second.erase(target);
+        if (page->second.empty()) far_exits.erase(page);
     }
 }
 
@@ -2451,6 +2482,37 @@ void *engine::best_p(block *b) {
 }
 
 // A hot block's compile queued: its inputs copied, so the job shares no lifetime with the block.
+std::vector<u64> engine::static_exits(const jit::trace &t, bool sf) {
+    const auto wrap = [&](u64 v) { return sf ? v : (v & 0xffffffffull); };
+    std::vector<u64> exits;
+    for (size_t s = 0; s < t.segments.size(); ++s) {
+        const jit::trace_segment &ts = t.segments[s];
+        if (ts.words.empty()) continue;
+        const u32 word = ts.words.back();
+        const u64 cia = wrap(ts.ea + 4ull * (ts.words.size() - 1));
+        const u64 follow = s + 1 < t.segments.size() ? t.segments[s + 1].ea : ~0ull;
+        const u32 primary = word >> 26;
+        const bool aa = word & 2;
+        if (primary == 18) {
+            const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((word & 0x03fffffc) << 6) >> 6));
+            exits.push_back(wrap(aa ? li : cia + li));
+        } else if (primary == 16 && !(word & 1)) {
+            const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(word & 0xfffc)));
+            exits.push_back(wrap(aa ? bd : cia + bd));
+            exits.push_back(wrap(cia + 4));
+        } else if (primary == 19 && !(word & 1) && (((word >> 1) & 0x3ff) == 16 || ((word >> 1) & 0x3ff) == 528) &&
+                   (((word >> 21) & 31) & 0x14) != 0x14) {
+            // A conditional bclr or bcctr (beqlr): its fall-through.
+            exits.push_back(wrap(cia + 4));
+        }
+        std::erase(exits, follow);
+    }
+    std::erase(exits, t.segments.front().ea);
+    std::sort(exits.begin(), exits.end());
+    exits.erase(std::unique(exits.begin(), exits.end()), exits.end());
+    return exits;
+}
+
 // A hot block's trace: from its start, the branches followed as X360_PPC_JIT_DESIGN.md
 // ("Traces") gives: b to its target; bl to its target, its return address pushed; an
 // unconditional blr to the address last pushed; a conditional branch forward on its fall-through
@@ -2573,32 +2635,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
     static const bool no_tails = std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
     if (!no_tails && !t.segments.empty()) {
         const jit::trace_segment &first = t.segments.front();
-        std::vector<u64> exits;
-        for (size_t s = 0; s < t.segments.size(); ++s) {
-            const jit::trace_segment &ts = t.segments[s];
-            if (ts.words.empty()) continue;
-            const u32 word = ts.words.back();
-            const u64 cia = wrap(ts.ea + 4ull * (ts.words.size() - 1));
-            const u64 follow = s + 1 < t.segments.size() ? t.segments[s + 1].ea : ~0ull;
-            const u32 primary = word >> 26;
-            const bool aa = word & 2;
-            if (primary == 18) {
-                const u64 li = static_cast<u64>(static_cast<i64>(static_cast<i32>((word & 0x03fffffc) << 6) >> 6));
-                exits.push_back(wrap(aa ? li : cia + li));
-            } else if (primary == 16 && !(word & 1)) {
-                const u64 bd = static_cast<u64>(static_cast<i64>(static_cast<i16>(word & 0xfffc)));
-                exits.push_back(wrap(aa ? bd : cia + bd));
-                exits.push_back(wrap(cia + 4));
-            } else if (primary == 19 && !(word & 1) && (((word >> 1) & 0x3ff) == 16 || ((word >> 1) & 0x3ff) == 528) &&
-                       (((word >> 21) & 31) & 0x14) != 0x14) {
-                // A conditional bclr or bcctr (beqlr): its fall-through.
-                exits.push_back(wrap(cia + 4));
-            }
-            std::erase(exits, follow);
-        }
-        std::erase(exits, start);
-        std::sort(exits.begin(), exits.end());
-        exits.erase(std::unique(exits.begin(), exits.end()), exits.end());
+        const std::vector<u64> exits = static_exits(t, b.sf);
         for (const u64 target : exits) {
             if ((target >> 12) != (first.ea >> 12)) continue;
             u32 physical{};
@@ -2646,6 +2683,35 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
                 for (const auto &[p, g] : job.pages) listed |= p == page;
                 if (!listed) job.pages.push_back({page, page_generation[page]}), note_traced(page);
             }
+        job.t.mappings_followed = job.traced && m.follows_mappings && m.follows_mappings(m.opaque, c, b->sf);
+        // The pages it runs on into and those it leaves to by a constant address: the first as copied, the second to link to.
+        std::vector<std::pair<u64, u32>> leads;
+        if (job.t.mappings_followed) {
+            std::vector<u64> exits = static_exits(job.t, b->sf);
+            if (const auto &last = job.t.segments.back(); !job.t.loops) exits.push_back(zext32(last.ea + 4 * last.words.size())); // (ended by its length)
+            for (const u64 ea : exits)
+                if (u32 physical{}; ea >> 12 != b->ea >> 12 && m.code_page(m.opaque, c, ea, physical)) job.t.far_exits.push_back({ea, physical});
+            for (const auto &seg : job.t.segments) leads.push_back({seg.ea, seg.physical});
+            leads.insert(leads.end(), job.t.far_exits.begin(), job.t.far_exits.end());
+        }
+        if (job.t.mappings_followed)
+            for (const auto &[ea, physical] : leads) {
+                const u32 page = static_cast<u32>(ea) >> 12, holds = (physical >> 12) + 1;
+                if (page == static_cast<u32>(b->ea) >> 12) continue;
+                // (Built from another page there before: no change told of it. Those go now.)
+                if (const u32 was = mapping_of(page); was && was != holds) ++stats.mappings_missed, mapping_gone(page, 1);
+                run_into_count += !run_into[page].exchange(holds, std::memory_order_seq_cst);
+                if (std::find(job.mappings.begin(), job.mappings.end(), std::pair{page, holds}) == job.mappings.end()) job.mappings.push_back({page, holds});
+            }
+        // Read again now that a change is told of: one since the trace was built is seen here (the machine writes the TLB, then
+        // reads mapping_of, with a full barrier between).
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for (const auto &[ea, physical] : leads) {
+            if (!job.t.mappings_followed) break;
+            u32 now{};
+            job.t.mappings_followed = m.code_page(m.opaque, c, ea, now) && now == physical;
+        }
+        if (!job.t.mappings_followed) job.mappings.clear(), job.t.far_exits.clear();
     }
     {
         // Its instructions covered while it waits (the engine's lock is held: the hot exit's).
@@ -2699,7 +2765,7 @@ bool engine::work_one() {
     }
     {
         const std::lock_guard held(jobs_lock);
-        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages)});
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings)});
     }
     any_done.store(true, std::memory_order_release);
     return true;
@@ -2725,6 +2791,7 @@ void engine::adopt() {
         auto found = blocks.find(d.store_key);
         bool pages_changed = false;
         for (const auto &[page, generation] : d.pages) pages_changed |= page_generation[page] != generation;
+        for (const auto &[page, holds] : d.mappings) pages_changed |= mapping_of(page) != holds;
         // Built for the other layout (free running started or stopped since it was queued): dropped.
         const bool other_layout = d.nb && d.nb->free_layout != free_layouts();
         if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed || other_layout) {
@@ -2742,6 +2809,8 @@ void engine::adopt() {
         // A trace through other pages: dropped with its block when one of them changes.
         if (d.nb)
             for (const auto &[page, generation] : d.pages) trace_cover[page].push_back(d.store_key);
+        if (d.nb)
+            for (const auto &[page, holds] : d.mappings) runs_into[page].insert(d.store_key);
         note_compiled(b, std::move(d.nb), d.ended_at);
         if (b->native) b->cells[0].p.entry.unused = HOT - 1;
     }
@@ -2816,7 +2885,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.interrupts_taken = at(&c.interrupts_taken);
     L.sh_lpcr_now = static_cast<u32>(reinterpret_cast<const u8 *>(&c.shared->lpcr) - reinterpret_cast<const u8 *>(c.shared));
     L.rs_ram = rs_at(&rs.ram), L.rs_m = rs_at(&rs.m), L.rs_at = rs_at(&rs.at), L.rs_left_op = rs_at(&rs.left_op);
-    L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture), L.th_code_pages = offsetof(engine_thread_state, code_pages);
+    L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture);
     L.th_window = offsetof(engine_thread_state, window), L.th_active = offsetof(engine_thread_state, active);
     L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
     L.fp_off_bits = rn_off() ? 7 : 4;
@@ -2871,7 +2940,6 @@ u64 engine::run(core &c, u64 budget) {
     g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
         jit_layout = make_layout(c, rs, guards_attached, census, profile);
-        if (m.code_pages) jit_layout.rs_code_pages = offsetof(run_state, code_pages);
         if (!jit_layout.ready) jit = false;
     }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
@@ -2916,7 +2984,6 @@ u64 engine::run(core &c, u64 budget) {
         }
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
-        mine.code_pages = mine.window && m.code_pages ? m.code_pages(m.opaque) : nullptr;
         u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
         // A PC above 4 GB: a key folded (its low word dispatched, the PC kept), else the interpreter's.
         // Asked only in real mode, where it matters (machine::fold_keys).
@@ -2935,7 +3002,6 @@ u64 engine::run(core &c, u64 budget) {
         tls.hot.folded_entries += folded;
         rs.aperture = aperture;
         rs.window = window;
-        rs.code_pages = mine.code_pages;
         rs.ram = m.ram(m.opaque);
         rs.m = &m;
         rs.exit = exit_kind::none;
@@ -3255,6 +3321,10 @@ void engine::invalidate_page(u32 physical_page) {
     }
     // Links waiting for a block in this page: their sources are in it too (links stay in a page).
     pending_links.erase(physical_page);
+    // Those from other pages: back to the dispatch, until there is native code here again.
+    if (auto page = far_exits.find(physical_page); page != far_exits.end())
+        for (const auto &[key, exits] : page->second)
+            for (const far_exit &e : exits) jit::unlink(*e.from, e.offset), ++far_links_cut;
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
     for (block *b : found->second) {
@@ -3262,7 +3332,7 @@ void engine::invalidate_page(u32 physical_page) {
             (static_cast<u64>(static_cast<u32>(b->ea)) << 32) | b->physical | (b->sf ? 1ull << 31 : 0);
         if (auto it = blocks.find(store_key); it != blocks.end()) {
             by_cells.erase(reinterpret_cast<uintptr_t>(b->cells.get()));
-            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code));
+            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code)), drop_far_exits(*b->native);
             graveyard.push_back(std::move(it->second));
             blocks.erase(it);
             ++stats.invalidated_blocks;
@@ -3271,16 +3341,55 @@ void engine::invalidate_page(u32 physical_page) {
     by_page.erase(found);
 }
 
+// The MMU took away what `count` linear pages from `first` showed, or shows another page there: the traces that run on into
+// them go, with their blocks' pages, as where the code there is written.
+void engine::mapping_gone(u32 first, u32 count) {
+    const std::lock_guard held(lock);
+    std::vector<u32> pages;
+    for (u32 page = first; page < first + count && page < LINEAR_CODE_PAGES; ++page) {
+        if (!run_into[page].exchange(0, std::memory_order_acq_rel)) continue;
+        --run_into_count;
+        ++stats.mappings_gone;
+        const auto traces_there = runs_into.find(page);
+        if (traces_there == runs_into.end()) continue;
+        for (const u64 key : traces_there->second)
+            if (auto it = blocks.find(key); it != blocks.end() && it->second->native) pages.push_back(it->second->physical >> 12);
+        runs_into.erase(traces_there);
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    stats.mapping_pages += pages.size();
+    for (const u32 page : pages) {
+        invalidate_page(page);
+        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
+    }
+}
+void engine::mappings_gone() {
+    if (!run_into_count.load(std::memory_order_acquire)) return; // (a whole TLB is cleared by 256 of these and more)
+    const std::lock_guard held(lock);
+    std::vector<u32> linear;
+    for (u32 page = 0; page < LINEAR_CODE_PAGES; ++page)
+        if (mapping_of(page)) linear.push_back(page);
+    for (const u32 page : linear) mapping_gone(page, 1);
+}
+
 void engine::invalidate_all() {
     const std::lock_guard held(lock);
     for (u32 i = 0; i < (1u << 20) / 64; ++i) built_pages[i].store(0, std::memory_order_relaxed), traced_pages[i].store(0, std::memory_order_relaxed);
     pending_links.clear();
+    for (const auto &[page, targets] : far_exits)
+        for (const auto &[key, exits] : targets)
+            for (const far_exit &e : exits) jit::unlink(*e.from, e.offset);
+    far_exits.clear();
     for (auto &[key, b] : blocks) graveyard.push_back(std::move(b));
     blocks.clear();
     by_cells.clear();
     by_code.clear();
     by_page.clear();
     trace_cover.clear();
+    runs_into.clear();
+    for (u32 page = 0; page < LINEAR_CODE_PAGES; ++page) run_into[page].store(0, std::memory_order_relaxed);
+    run_into_count = 0;
     // Every thread selects its context again before it next runs.
     epoch.fetch_add(1, std::memory_order_acq_rel);
     tls.key = ~0ull;
@@ -3686,6 +3795,8 @@ void engine::print_stats() const {
                          "%llu hot exits taken up again (made outside the loop)\n",
                  static_cast<unsigned long long>(s.native_queued), static_cast<unsigned long long>(s.covered_waits),
                  static_cast<unsigned long long>(s.most_queued), static_cast<unsigned long long>(s.hot_rearmed));
+    std::fprintf(stderr, "[ppc-ci] pages traces run on into: %llu lost or changed their mapping (blocks of %llu pages dropped for it), %llu found changed at a compile\n",
+                 static_cast<unsigned long long>(s.mappings_gone), static_cast<unsigned long long>(s.mapping_pages), static_cast<unsigned long long>(s.mappings_missed));
     std::fprintf(stderr, "[ppc-ci] chain ends: %llu kicks, %llu leave_soon, %llu yield exits, %llu event exits; %llu runs (%.0f instructions "
                          "given each), %llu returned with budget left\n",
                  static_cast<unsigned long long>(s.kicks_called), static_cast<unsigned long long>(s.leave_soon_called),
@@ -3742,8 +3853,9 @@ void engine::print_stats() const {
     jit::pool_counts(reused, freed);
     size_t waiting = 0;
     for (const auto &[page, keys] : pending_links) waiting += keys.size();
-    std::fprintf(stderr, "[ppc-jit] hard links made %llu, waiting %zu; the CI's links %llu\n", static_cast<unsigned long long>(links_made), waiting,
-                 static_cast<unsigned long long>(ci_links));
+    std::fprintf(stderr, "[ppc-jit] hard links made %llu, waiting %zu; into other pages made %llu, cut %llu; the CI's links %llu\n",
+                 static_cast<unsigned long long>(links_made), waiting, static_cast<unsigned long long>(far_links_made),
+                 static_cast<unsigned long long>(far_links_cut), static_cast<unsigned long long>(ci_links));
     std::fprintf(stderr, "[ppc-jit] code memory: blocks freed %llu, allocations reused %llu\n",
                  static_cast<unsigned long long>(freed), static_cast<unsigned long long>(reused));
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");

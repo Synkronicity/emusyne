@@ -303,7 +303,6 @@ void *mode_stub(const layout &L) {
         a.store(true, at(R11, L.th_aperture), AP);
         a.mov(true, RSI, e(offsetof(mode_entry, window)));
         a.store(true, at(R11, L.th_window), RSI);
-        if (L.rs_code_pages) a.mov(true, RBX, e(offsetof(mode_entry, code_pages))), a.store(true, at(R11, L.th_code_pages), RBX);
         a.alui(ADD, true, at(R11, L.th_native_modes), 1);
         // The run state: edi = FP off | VMX off << 1 (ci::fp_off and vec_off).
         a.mov(false, RDI, RCX), a.not_(false, RDI), a.shi(SHR, false, RDI, 13), a.alui(AND, false, RDI, 1);
@@ -326,7 +325,6 @@ void *mode_stub(const layout &L) {
         a.bind(keep);
         a.store_imm(true, at(RS, L.rs_at), 0);
         a.store(true, at(RS, L.rs_aperture), AP);
-        if (L.rs_code_pages) a.store(true, at(RS, L.rs_code_pages), RBX);
         a.store(true, at(RS, L.rs_window), RSI);
         a.movzx16(RAX, e(offsetof(mode_entry, fold)));
         a.store16(at(RS, L.rs_fold), RAX);
@@ -958,16 +956,19 @@ struct tier {
         a.mov_imm(RAX, reinterpret_cast<u64>(exits_taken(trace_start, dynamic ? cia : target, kind)));
         a.alui(ADD, true, at(RAX, 0), 1);
     }
-    // To a constant address, everything written back; a block in the trace's first page linked straight to.
+    // To a constant address, everything written back; a block in the trace's first page linked straight to, and one in another where
+    // the engine follows its page (trace::far_exits).
     // `absolute`: an absolute branch's target, which has no key: the PC's goes.
     void dispatch(u64 target, bool absolute = false) {
         count_exit(target, false);
         if (absolute && t.keyed) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(target));
         else store_pc(target);
-        if (linking && final && (target >> 12) == (trace_start >> 12)) {
+        const bool near = (target >> 12) == (trace_start >> 12);
+        const auto far = near ? t.far_exits.end() : std::find_if(t.far_exits.begin(), t.far_exits.end(), [&](const auto &e) { return e.first == target; });
+        if (linking && final && (near || far != t.far_exits.end())) {
             while ((a.pos() + 1) % 4) a.nops(4 - (a.pos() + 1) % 4);
             a.put8(0xe9);
-            links.push_back({a.pos(), target, (t.segments[0].physical & ~0xfffu) | static_cast<u32>(target & 0xfff)});
+            links.push_back({a.pos(), target, near ? (t.segments[0].physical & ~0xfffu) | static_cast<u32>(target & 0xfff) : far->second});
             a.put32(0); // to the next instruction until linked
         }
         a.mov_imm_flags(RAX, target & 0xffffffffull);
@@ -3310,13 +3311,7 @@ struct tier {
             locked = vlocked = 0;
             if (i > 0) {
                 if (L.profile) a.store_imm(false, at(CPU, L.profile_pc), static_cast<i32>(ts.ea));
-                if ((ts.ea >> 12) != (t.segments[i - 1].ea >> 12) && L.rs_code_pages) {
-                    // Into another page: on only where this context shows the same physical page's code there. (One load, of a table
-                    // a line of which holds 16 pages; the slot and its record, below, are two lines of their own.)
-                    a.mov(true, RAX, at(RS, L.rs_code_pages));
-                    a.alui(CMP, false, at(RAX, static_cast<u32>((ts.ea & 0xffffffffull) >> 12) * 4), static_cast<i32>((ts.physical >> 12) + 1));
-                    a.jcc(CC_NE, later([this, ea = ts.ea] { exit_to(ea); }).from);
-                } else if ((ts.ea >> 12) != (t.segments[i - 1].ea >> 12)) {
+                if ((ts.ea >> 12) != (t.segments[i - 1].ea >> 12) && !t.mappings_followed) {
                     // Into another page: on only where this context's slot there holds the code the trace was built from.
                     const u64 tag = code_tag(ts.physical, sf);
                     a.mov_imm(RAX, ts.ea & 0xffffffffull);

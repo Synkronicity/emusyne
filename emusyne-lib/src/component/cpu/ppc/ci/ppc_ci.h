@@ -84,7 +84,6 @@ struct run_state {
     bool fold{}, fold_pc{};
     // The x86-64 JIT tier's scratch words (a lazy compare's operands whose registers were written since, MXCSR).
     u64 spill[jit::RS_SPILLS]{};
-    const u32 *code_pages{}; // the aperture's context's (machine::code_pages)
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
 #if defined(__APPLE__) || defined(_WIN32)
     jmp_buf jump{};
@@ -106,9 +105,9 @@ struct machine {
     bool (*publish)(void *opaque, u32 ea, u32 physical, void *p){};
     // The current context's data window (window + EA is the guest's byte).
     u8 *(*window)(void *opaque){};
-    // By linear page, the physical page (and 1) whose published code the current context's aperture shows there, 0 none; null: not
-    // kept.
-    const u32 *(*code_pages)(void *opaque){};
+    // Whether the engine is told, from here on, of every change to what c's code addresses reach (engine::mapping_gone,
+    // mappings_gone), for code of this width: a trace then checks nothing where it runs on into another page. Null: no.
+    bool (*follows_mappings)(void *opaque, const core &c, bool sf){};
     // ea's data page in RAM, for a read or a write the guest may make there without anything else
     // happening (a report, a device): its RAM offset.
     bool (*data_page)(void *opaque, core &c, u64 ea, bool write, u32 &physical){};
@@ -229,6 +228,9 @@ struct counters : hot_counters {
     // The blocks those forgettings invalidated, and the pages invalidated because a trace ran
     // through a page that changed (invalidate_page's cover).
     u64 io_specs_blocks{}, cover_pages{};
+    // Pages traces run on into whose mapping went or changed (mapping_gone), the pages of blocks invalidated for it, and those
+    // found changed at a compile, no change told of.
+    u64 mappings_gone{}, mapping_pages{}, mappings_missed{};
     // Free running's kicks that moved native code to the exit context.
     u64 exit_context_kicks{};
     // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls.
@@ -254,7 +256,6 @@ struct engine_thread_state {
     u64 for_engine{};
     u64 key{~0ull}, epoch{};
     u8 *aperture{}, *window{};
-    const u32 *code_pages{};
     run_state *active{};
     // The engine running on this thread (a CI link's first fill reaches it here).
     engine *self{};
@@ -314,6 +315,8 @@ struct engine {
     std::unique_ptr<std::atomic<u64>[]> built_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
     // The pages compile jobs read words of (a trace's other pages have no block built on them), a bit each.
     std::unique_ptr<std::atomic<u64>[]> traced_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
+    std::unique_ptr<std::atomic<u32>[]> run_into{new std::atomic<u32>[1u << 20]{}}; // (mapping_of)
+    std::atomic<u32> run_into_count{};
     void note_traced(u32 page) { traced_pages[(page >> 6) & ((1u << 14) - 1)].fetch_or(1ull << (page & 63), std::memory_order_acq_rel); }
     // Whether anything was built from, or is being compiled from, a page of RAM since it was last invalidated: an icbi of one
     // with nothing has nothing to do (a loader's flush of a buffer, a line at a time).
@@ -441,6 +444,12 @@ struct engine {
         }
         if (hit) specs_stale.store(true, std::memory_order_release);
     }
+    // Linear pages that traces run on into without a check (machine::follows_mappings): the physical page (and 1) they were read
+    // from, 0 none. The machine tells of each such page whose mapping goes or changes; read without the engine's lock.
+    static constexpr u32 LINEAR_CODE_PAGES = 1u << 20;
+    u32 mapping_of(u32 page) const { return run_into[page].load(std::memory_order_acquire); }
+    void mapping_gone(u32 first, u32 count);
+    void mappings_gone();
     // A change the machine found reaches a specialized cell's page (its own, finer test).
     void io_specs_hit() { specs_stale.store(true, std::memory_order_release); }
     // The specialized cells' effective addresses' pages (up to 64; past that, every change counts).
@@ -519,19 +528,26 @@ struct engine {
         bool traced{};
         jit::trace t;
         std::vector<std::pair<u32, u64>> pages;
+        // And the linear pages it runs on into, each with the physical page (and 1) it was read from (jit::trace::mappings_followed).
+        std::vector<std::pair<u32, u32>> mappings;
     };
     struct compile_done {
         u64 serial{}, store_key{};
         std::unique_ptr<jit::native_block> nb;
         u32 ended_at{};
         std::vector<std::pair<u32, u64>> pages;
+        std::vector<std::pair<u32, u32>> mappings;
     };
     // The path a hot block's trace takes (jit::trace), read from RAM through c's translation.
     jit::trace build_trace(core &c, const block &b);
+    // The constant addresses a trace leaves to: the sides of its branches it does not follow (sorted, each once).
+    static std::vector<u64> static_exits(const jit::trace &t, bool sf);
     // Each page's invalidations so far (a trace compiled from a page since changed is dropped),
     // and the blocks whose traces run through a page other than their own (by store key).
     std::unordered_map<u32, u64> page_generation;
     std::unordered_map<u32, std::vector<u64>> trace_cover;
+    // By linear page, those whose traces run on into it, for a change of the MMU's (mapping_gone).
+    std::unordered_map<u32, std::unordered_set<u64>> runs_into;
     // The instructions a queued compile's trace holds (physical address -> its job's store key), until it is adopted: a
     // block there that gets hot (a fragment: the CI stopped at an instruction it has no cell for) waits for that trace
     // rather than queueing another of the same code (XBOX360_JIT_FRAGMENTS=1: queued as before).
@@ -553,6 +569,15 @@ struct engine {
     void link_native(block *b);
   public:
     u64 links_made{};
+    // The exits into other pages (jit::trace::far_exits): by the target's page and block, linked while it has native code there and
+    // back to the dispatch when that goes (invalidate_page); each until the block it leaves goes itself.
+    struct far_exit {
+        jit::native_block *from{};
+        u32 offset{};
+    };
+    std::unordered_map<u32, std::unordered_map<u64, std::vector<far_exit>>> far_exits;
+    u64 far_links_made{}, far_links_cut{};
+    void drop_far_exits(jit::native_block &nb);
     // The guest instruction native code at `native_pc` runs (a site's: a memory access's), or false
     // where it is no native block's (the interpreter's own code, say) or the engine's lock is held
     // elsewhere (tried, not waited for: a hardware watchpoint's handler asks, wherever it stopped).
