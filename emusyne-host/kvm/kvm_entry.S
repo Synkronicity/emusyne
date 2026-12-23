@@ -606,14 +606,22 @@ kvm_resume_fault_context_extended:
     iretq
 
 /* A VP sent here by its run loop (kvm_runtime.cpp's redirect_through_flush): its TLB flushed, then on where it was
-   through the IRETQ frame its run loop put below the red zone (RIP, CS, RFLAGS, RSP, SS), interrupts off till then. */
+   through the IRETQ frame its run loop put in the VP's own slot of kvm_flush_frames (RIP, CS, RFLAGS, RSP, SS), RSP at it,
+   interrupts off till then. Nothing of the interrupted stack is touched: it may be no stack (a resume exit's RSP is at its
+   VP's IRETQ frame, the other VPs' beside it). */
 .global kvm_flush_resume
+.global kvm_flush_resume_saved
+.global kvm_flush_resume_done
 kvm_flush_resume:
     push rax
+kvm_flush_resume_saved:
     mov rax, cr3
     mov cr3, rax
+kvm_flush_resume_done:
     pop rax
     iretq
+.global kvm_flush_resume_end
+kvm_flush_resume_end:
 
 .section .bss
 .p2align 6
@@ -621,5 +629,9 @@ kvm_flush_resume:
 .global kvm_iret_frames
 kvm_iret_frames:
     .zero 64 * 16
+/* Each VP's slot for kvm_flush_resume, 128 bytes: the frame at 64, the pushes below it. */
+.global kvm_flush_frames
+kvm_flush_frames:
+    .zero 128 * 16
 
 .section .note.GNU-stack,"",@progbits

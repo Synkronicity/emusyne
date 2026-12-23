@@ -236,6 +236,6 @@ void resident_woke();
 void resident_wake_vp(unsigned vp);
 // Page-table edits seen by every VP: a present entry changed by one is flushed from the others' TLBs before the edit
 // returns (each running VP stopped until it enters again with the tables' generation; one asleep at a hlt looks itself).
-struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, entry_flushes{}, guard_faults{}, guard_arms{}; };
+struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, entry_flushes{}, guard_faults{}, guard_arms{}, host_flushes{}; };
 vp_stats get_vp_stats();
 }
