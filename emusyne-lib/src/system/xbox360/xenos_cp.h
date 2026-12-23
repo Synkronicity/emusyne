@@ -296,6 +296,8 @@ public:
         if (std::atomic<u8> &n = late_reads[(physical >> 12) & 0x1ffff]; n.load(std::memory_order_relaxed) < LATE_READS) n.fetch_add(1, std::memory_order_relaxed);
     }
     [[nodiscard]] bool lands(u64 begin, u64 end) const;
+    // The newest job handed to the renderer (a sampler's, on another thread).
+    [[nodiscard]] u64 jobs_handed() const { return handed_job; }
     // Kept resolves whose destination's bytes the CPU had changed between their capture and their pages' trapping.
     std::atomic<u64> captures_renewed{0};
 private:

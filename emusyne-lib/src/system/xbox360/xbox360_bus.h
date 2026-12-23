@@ -1197,6 +1197,14 @@ struct core final : jsm_system {
         std::array<u64, 16> states{};
         std::unordered_map<u32, u64> blocks;
     };
+    // XBOX360_TIMELINE's samples: what each thread is at (free_where; the game's blocks), the pictures flipped, and the
+    // renderer's jobs handed over, recorded and done.
+    struct line_sample {
+        u64 ns{};
+        u8 where[8]{};
+        u32 pc[6]{}, flips{}, frame{}, handed{}, recorded{}, done{}, busy_us{};
+    };
+    std::vector<line_sample> profile_line;
     std::array<profile_counts, HOST_THREADS> profile_samples{};
     // Start and stop on the host (host_call): profile_begin and profile_end are their work there.
     void profile_start();

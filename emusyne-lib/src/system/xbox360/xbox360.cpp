@@ -4923,9 +4923,31 @@ void core::profile_begin() {
     profile_thread = std::thread([this] {
         const auto every = std::chrono::microseconds(profile_us);
         auto next = std::chrono::steady_clock::now() + every;
+        const char *const line = std::getenv("XBOX360_TIMELINE");
+        if (line) profile_line.reserve(400'000);
+        const auto &r = xenos_gpu.cp.renderer;
+        u64 done = 0;
         while (profile_running.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_until(next);
+            // (A sleep this short ends at the host's next timer tick, many samples then taken at once: no matter for the counts, but
+            // the timeline's are taken on time, at the cost of a host thread.)
+            if (line) while (std::chrono::steady_clock::now() < next) std::this_thread::yield();
+            else std::this_thread::sleep_until(next);
             next += every;
+            if (line && profile_line.size() < profile_line.capacity()) {
+                line_sample &s = profile_line.emplace_back();
+                s.ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - profile_began).count());
+                for (u32 t = 0; t < 8; ++t) s.where[t] = static_cast<u8>(free_where[t == 7 ? GPUT : t].load(std::memory_order_relaxed));
+                for (u32 t = 0; t < THREADS; ++t) s.pc[t] = std::atomic_ref<u32>(threads[t].profile_pc).load(std::memory_order_relaxed);
+                s.flips = static_cast<u32>(perf_flips.load(std::memory_order_relaxed));
+                s.frame = static_cast<u32>(frames);
+                u64 busy = 0, jobs = 0, queue = 0;
+                if (r.times) r.times(r.context, busy, jobs, queue);
+                const u64 handed = xenos_gpu.cp.jobs_handed();
+                if (!done && r.finished) done = handed > 64 ? handed - 64 : 0;
+                while (r.finished && done < handed && r.finished(r.context, done + 1)) ++done;
+                s.handed = static_cast<u32>(handed), s.recorded = static_cast<u32>(jobs), s.done = static_cast<u32>(done);
+                s.busy_us = static_cast<u32>(busy / 1000);
+            }
             for (u32 t = 0; t < (device_thread ? HOST_THREADS : THREADS); ++t) {
                 const u32 where = std::min<u32>(free_where[t].load(std::memory_order_relaxed), 15);
                 auto &p = profile_samples[t];
@@ -4950,6 +4972,13 @@ void core::profile_end() {
     profile_running.store(false, std::memory_order_release);
     profile_thread.join();
     if (g_vcpu_sampling) g_vcpu_sampling(false);
+    // XBOX360_TIMELINE=path: the samples one by one (line_sample), for who runs and who waits within a picture.
+    if (const char *line = std::getenv("XBOX360_TIMELINE"); line && !profile_line.empty())
+        if (FILE *f = std::fopen(line, "wb")) {
+            std::fwrite(profile_line.data(), sizeof(line_sample), profile_line.size(), f);
+            std::fclose(f);
+            std::fprintf(stderr, "[xbox360 profile] XBOX360_TIMELINE: %zu samples of %zu bytes\n", profile_line.size(), sizeof(line_sample));
+        }
     // XBOX360_JIT_MAP=path: the JIT's native blocks as the profile ends (code, bytes, guest address),
     // for the host sampler's addresses.
     if (const char *map = std::getenv("XBOX360_JIT_MAP")) ci.dump_native_map(map);
@@ -5459,11 +5488,12 @@ u32 core::finish_frame() {
                     std::copy(std::begin(ticks_now), std::end(ticks_now), std::begin(ticks_was));
                 }
             }
-            // XBOX360_BLOCK_COUNT=1: the instructions each thread got through, those interpreted, and its speed while it ran.
+            // XBOX360_BLOCK_COUNT=1: the instructions each thread got through, the share counted outside native code (what a device
+            // access or a yield is charged as well as what is interpreted), and its speed while it ran.
             if (PPC::jit::block_count) {
                 static u64 was[THREADS][3]{};
                 double all = 0;
-                std::fprintf(stderr, "[xbox360 real time]   guest instructions, M/s (interpreted; GHz while running):");
+                std::fprintf(stderr, "[xbox360 real time]   guest instructions, M/s (cycles counted outside native code, waits and device accesses too; GHz while running):");
                 for (u32 t = 0; t < THREADS; ++t) {
                     const u64 is[3] = {threads[t].cycles, threads[t].native_count, perf_run_ticks[t].load(std::memory_order_relaxed)};
                     const double ran = static_cast<double>(is[0] - was[t][0]), native = static_cast<double>(is[1] - was[t][1]);
