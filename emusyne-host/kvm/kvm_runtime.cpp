@@ -1536,6 +1536,7 @@ int enter(int (*fn)(void *), void *arg) {
         }
     }
     if (!state.scanned) {
+        tables_guard busy; // (another VP's thread may be adding its own)
         bool ignored{};
         if (!scan_maps(0, ignored)) return -1;
         state.scanned = true;
@@ -2125,12 +2126,17 @@ void resident_schedule_service_timer(uint64_t compare) {
     vp_apic_state &a = my_apic();
     if (!a.configured) apic_configure();
     if (compare == a.armed) { ++apic.stats.same_arms; return; }
+    // What is noted and what the APIC has change together: the last deadline's interrupt between them (its handler arms the next)
+    // would leave the note saying one and the APIC holding the other.
+    uint64_t flags;
+    asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
     if (!a.armed) ++apic.stats.arms_from_idle;
     else if (compare > a.armed) ++apic.stats.arms_later;
     else ++apic.stats.arms_earlier;
     a.armed = compare;
     wrmsr(msr_tsc_deadline, compare ? compare : 1); // a past deadline fires at once
     ++apic.stats.arms;
+    if (flags & 0x200) asm volatile("sti" ::: "memory");
 }
 
 void resident_unschedule_service_timer() {
@@ -2399,7 +2405,7 @@ void vp_sleep() {
             }
         }
         if (!due) syscall(SYS_futex, reinterpret_cast<uint32_t *>(&s.host_woken), FUTEX_WAIT_PRIVATE, 0, timeout, nullptr, 0);
-        s.host_woken.store(0, std::memory_order_relaxed);
+        s.host_woken.exchange(0, std::memory_order_seq_cst); // (as resident_woke's)
     }
     s.host_sleeping.store(false, std::memory_order_release);
 }
@@ -2474,7 +2480,9 @@ void resident_idle_until_woken() {
     a.halted.store(false, std::memory_order_relaxed);
     asm volatile("sti" ::: "memory");
 }
-void resident_woke() { my_apic().woken.store(false, std::memory_order_relaxed); }
+// Cleared by a locked exchange: the caller looks for work next, and with a plain store that look could pass the clear. Work and
+// its wake coming between the two were then lost: the look saw none, the clear wiped the wake, and the VP slept on.
+void resident_woke() { my_apic().woken.exchange(false, std::memory_order_seq_cst); }
 void resident_wake_vp(unsigned vp) {
     if (vp >= max_vps) return;
     vp_apic_state &a = vp_apics[vp];
