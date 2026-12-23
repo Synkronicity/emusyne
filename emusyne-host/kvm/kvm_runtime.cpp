@@ -978,15 +978,16 @@ extern "C" bool kvm_resident_page_fault(host_memory::x86_64_fault_context *frame
     fault_context *context = static_cast<fault_context *>(frame);
     if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
     if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
-    // Several VPs: a write to this VP's guard page, or one that met a translation older than the tables.
-    if (many_vps.load(std::memory_order_relaxed) && context->error < 0x10000 && (context->error & 2)) {
+    // Several VPs: a write to this VP's guard page, or one that met a translation older than the tables (a write to a
+    // present page: one not present yet is filled as any other).
+    if (many_vps.load(std::memory_order_relaxed) && context->error < 0x10000 && (context->error & 3) == 3) {
         for (vp_guard &g : vp_guards[vp_index()])
             if (g.page && context->address - g.page < page) {
                 if (!g.armed) { invlpg(g.page); return true; } // opened since: its translation was older
                 ++vp_counts.guard_faults;
                 return g.handler && g.handler(g.opaque, context->address, *context);
             }
-        if ((context->error & 1) && stale_write_fault(context->address)) {
+        if (stale_write_fault(context->address)) {
             invlpg(context->address);
             return true;
         }
