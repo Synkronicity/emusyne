@@ -67,13 +67,21 @@ layout(set=1,binding=7) readonly buffer LineSegments { uvec2 segments[]; };
 layout(set=1,binding=12) readonly buffer Indices { uint indices[]; };
 #endif
 
-// A pass that draws one picture from another above 1x: a glow's, a scene's copy. Every target has as many times the pixels,
-// so the pass is the one the title would draw at that size. Its half pixel, where its rectangle begins at one (Direct3D's
-// 0.5, or -0.5), is the image's; and where it reads a whole picture a few texels aside, as a glow's taps do, so are those
-// steps. A shrink's reads, each a blend of 2x2 a texel from the next, then tile 4x4 as on the card and leave no gaps, and
-// the picture does not move by half of the card's pixel with each pass. A part of a picture read, a zoom, a shape that is
-// no rectangle: the title's own.
-struct screen_pass { bool is; vec2 corner, e1; uint other; float area; };
+// A pass that draws one picture from another above 1x: a glow's, a scene's copy, a step of a water's ripples. It keeps the
+// title's coordinates, which put each read where the card's is, but for two that read a whole picture into a whole target:
+// - One that shrinks it, a glow's. Its reads, each a blend of 2x2 a texel from the next, tile 4x4 on the card; as far apart
+//   but each as many times narrower they left gaps, and the picture came out four times over (Splinter Cell: Double Agent's
+//   lamps). Its steps, and its half pixel where its rectangle begins at one (Direct3D's 0.5), are the image's instead. Not
+//   one through mipmaps: it reads the level of its own size, whose texels lie as far apart as its pixels (Yager's water).
+// - Any other. It is laid from edge to edge: at a fractional scale the image is rounded to whole pixels, 277 for 128 at
+//   13/6, and by the card's pixels each pass over its own last picture slid it a little more. Its steps stay the card's:
+//   ripples smoothed by neighbors nearer than those they are pushed by grew into lines (Morrowind). One texel for pixel
+//   through the nearest filter moves by the whole texels the card moves it by: Links 2004 takes the slope of its water
+//   from reads 0.05 of a texel before a pixel and 0.15 past it, two texels on the card and one in a finer image. So does
+//   one that ends up to a texel past the picture or short of it, while the card's pixel centers still pick each its own
+//   texel: Silent Hill 2's pause copies its last frame each frame with coordinates 0 to 641 over 640, King Kong its picture
+//   with 0 to 640 over 639.5.
+struct screen_pass { bool is; vec2 corner, end, e1; uint other; float area; };
 vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
     const uint first = uint(pc.line_width) * 9u;
     const vec4 here = transformed[at + 4u + stage];
@@ -81,48 +89,47 @@ vec4 pass_coordinates(screen_pass p, uint at, vec2 xy, vec2 from, uint stage) {
     const vec2 e2 = transformed[first + p.other * 9u].xy - transformed[first].xy;
     const vec2 d2 = transformed[first + p.other * 9u + 4u + stage].xy - t0;
     const vec2 gx = (d1 * e2.y - d2 * p.e1.y) / p.area, gy = (d2 * p.e1.x - d1 * e2.x) / p.area;
-    // The rectangle's half pixel, as the image's.
-    const vec2 half_pixel = p.corner - trunc(p.corner);
-    vec2 moved = mix(vec2(0.0), half_pixel, equal(abs(half_pixel), vec2(0.5))) * (1.0 - 0.5 / pc.edge_half);
-    // A picture kept at the console's size (pass_sizes 0x8000 alone) has the whole of the console's half pixels in it
-    // and is read as the card reads it, neither its corner nor its step moved: Splinter Cell: Double Agent lays 64x64
-    // and 32x32 glows over its scene half a texel in, which moved put them two pixels right of the console's.
-    const bool console_picture = pc.pass_sizes[stage] == 0x8000u;
-    if (console_picture) moved = vec2(0.0);
-    const vec2 by = xy - from + moved;
+    const vec2 by = xy - from;
     vec2 t = here.xy + gx * by.x + gy * by.y;
-    // The step: the coordinate at the rectangle's corner, of a picture read whole (pass_sizes: width, height, its texels
-    // the coordinate's units or not; 0 for one that is no render target).
+    // pass_sizes: the picture's width, height, its texels the coordinate's units or not (bit 31), the nearest filter (bit
+    // 15) and mipmaps (bit 14); 0 for a stage that reads no render target, or one kept at the console's size.
     const uint size = pc.pass_sizes[stage];
-    if (size != 0u && !console_picture) {
-        const vec2 texels = vec2(size & 0x7fffu, (size >> 16) & 0x7fffu);
-        const vec2 unit = (size & 0x80000000u) != 0u ? vec2(1.0) : 1.0 / texels;
-        const vec2 to_corner = p.corner - trunc(transformed[first].xy * 16.0) / 16.0;
-        const vec2 step = t0 + gx * to_corner.x + gy * to_corner.y;
-        const vec2 across = abs(gx) * pc.surface_size.x + abs(gy) * pc.surface_size.y;
-        const bvec2 whole = lessThan(abs(across / (unit * texels) - 1.0), vec2(0.005));
-        const bvec2 near = lessThanEqual(abs(step / unit), min(vec2(8.0), 0.25 * texels));
-        // A nearest read of one texel past the whole picture, from its corner: the card's pixel centres still pick each
-        // its own texel, so the read is the whole picture's. Silent Hill 2's pause copies its last frame each frame with
-        // coordinates 0 to 641 and 481 over 640x480; at a finer size the extra texel moved the picture a pixel up and
-        // left each frame. Other reads keep their own slope, as the card's do: a rectangle half a pixel short of the
-        // picture (0.5 to 640 reading 0 to 640: King Kong, Beyond Good & Evil) skips a texel partway across, a read
-        // short of the picture (Marvel vs. Capcom 2's 639 across 640) moves it a texel, and a filtered read blends.
-        const bool nearest = (size & 0x8000u) != 0u;
-        // Past the picture across the target's own pixels: at a fractional scale surface_size is its whole image over the
-        // scale, 1387 x 6/13 = 640.15 for 640, and a copy of 641 over 640 measured 1.24 texels over.
-        const vec2 console = round(pc.surface_size), across_console = abs(gx) * console.x + abs(gy) * console.y;
-        const vec2 over = across_console / unit - texels;
-        const bvec2 within = bvec2(nearest && whole.x && abs(over.x - 1.0) <= 1.0 / 64.0 && abs(step.x / unit.x) <= 1.0 / 64.0,
-                                   nearest && whole.y && abs(over.y - 1.0) <= 1.0 / 64.0 && abs(step.y / unit.y) <= 1.0 / 64.0);
-        t = mix(t, step + (t - step) * (unit * texels) / max(across_console, vec2(1e-30)), within);
-        t -= mix(vec2(0.0), step * (1.0 - 0.5 / pc.edge_half), bvec2(whole.x && near.x, whole.y && near.y));
-    }
+    const vec2 slope = vec2(gx.x, gy.y);
+    if (size == 0u || any(lessThanEqual(slope, vec2(0.0))) || abs(gx.y) + abs(gy.x) > 1e-7) return vec4(t, here.zw);
+    const vec2 texels = vec2(size & 0x3fffu, (size >> 16) & 0x3fffu);
+    const vec2 unit = (size & 0x80000000u) != 0u ? vec2(1.0) : 1.0 / texels;
+    const bool nearest = (size & 0x8000u) != 0u, levels = (size & 0x4000u) != 0u;
+    // The target's own pixels: at a fractional scale surface_size is its whole image over the scale, 127.85 for 128.
+    const vec2 console = round(pc.surface_size);
+    const vec2 over = slope * console / unit - texels;
+    // The coordinate at the center of the card's first pixel, in texels.
+    const vec2 to_first = vec2(0.5) - trunc(transformed[first].xy * 16.0) / 16.0;
+    const vec2 begins = (t0 + slope * to_first) / unit;
+    const bvec2 exact = lessThanEqual(abs(over), vec2(1.0 / 64.0));
+    // Through the nearest filter, a texel a pixel right across the rectangle: at its first pixel's center and at its last's the
+    // card is as many whole texels away. Over the rectangle alone: Beyond Good & Evil copies rows 70 to 410 of its screen onto
+    // themselves by 340 texels in 339.5 pixels, and carried on to the screen's first row that is a texel out.
+    const vec2 from_first = trunc(transformed[first].xy * 16.0) / 16.0;
+    const vec2 pixel_first = ceil(p.corner - 0.5) + 0.5, pixel_last = max(ceil(p.end - 0.5) - 0.5, pixel_first);
+    const vec2 texel_first = floor((t0 + slope * (pixel_first - from_first)) / unit - (pixel_first - 0.5) + 1.0 / 1024.0);
+    const vec2 texel_last = floor((t0 + slope * (pixel_last - from_first)) / unit - (pixel_last - 0.5) + 1.0 / 1024.0);
+    const bvec2 by_texel = bvec2(nearest && texel_first.x == texel_last.x, nearest && texel_first.y == texel_last.y);
+    const vec2 fits = slope * pc.surface_size / (unit * texels) - 1.0;
+    const bvec2 shrinks = bvec2(!levels && texels.x > console.x + 0.5 && abs(fits.x) < 0.005, !levels && texels.y > console.y + 0.5 && abs(fits.y) < 0.005);
+    const vec2 at_pixel = xy * console / pc.surface_size; // the card's pixels, from edge to edge
+    t = mix(t, ((at_pixel - 0.5) * texels / console + begins) * unit, bvec2(exact.x && !shrinks.x, exact.y && !shrinks.y));
+    // A shrink: how much finer the image's pixels are than the card's; the rectangle's first half pixel and the step.
+    const float finer = 1.0 - 0.5 / pc.edge_half;
+    const vec2 half_pixel = mix(vec2(0.0), p.corner - trunc(p.corner), equal(abs(p.corner - trunc(p.corner)), vec2(0.5)));
+    const vec2 step = t0 + slope * (p.corner - trunc(transformed[first].xy * 16.0) / 16.0);
+    const bvec2 near = lessThanEqual(abs(step / unit), min(vec2(8.0), 0.25 * texels));
+    t += mix(vec2(0.0), (slope * half_pixel - mix(vec2(0.0), step, near)) * finer, shrinks);
+    t = mix(t, (at_pixel + texel_first) * unit, by_texel); // (a target of one pixel is both)
     return vec4(t, here.zw);
 }
 screen_pass find_pass() {
     const uint first = uint(pc.line_width) * 9u, records = (pc.flags >> 18) & 7u;
-    screen_pass p = screen_pass(false, vec2(0.0), vec2(0.0), 0u, 0.0);
+    screen_pass p = screen_pass(false, vec2(0.0), vec2(0.0), vec2(0.0), 0u, 0.0);
     vec2 low = vec2(1e9), high = vec2(-1e9);
     for (uint k = 0u; k < records; ++k) {
         const vec2 xy = trunc(transformed[first + k * 9u].xy * 16.0) / 16.0;
@@ -135,6 +142,7 @@ screen_pass find_pass() {
         if (at.w != 1.0 || (xy.x != low.x && xy.x != high.x) || (xy.y != low.y && xy.y != high.y)) return p;
     }
     p.corner = low;
+    p.end = high;
     p.e1 = transformed[first + 9u].xy - transformed[first].xy;
     for (uint k = 2u; k < records && !p.is; ++k) {
         const vec2 e2 = transformed[first + k * 9u].xy - transformed[first].xy;
