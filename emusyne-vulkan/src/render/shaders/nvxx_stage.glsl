@@ -121,13 +121,15 @@ vec4 STAGE(shadow_border)(STAGE_AND vec2 uv,vec4 sampled,uint kind,float most) {
     return mix(sampled,vec4(depth),min(past,vec4(1)));
 }
 // The centre of the texel the nearest filter picks at t, in the console's texels, as the sampler takes it: where `finer`,
-// the image's own texel, at the scale it was drawn at (its texels over the console's are rounded to whole pixels).
+// the image's own texel, at the scale it was drawn at (its texels over the console's are rounded to whole pixels). A host
+// puts corners on a 1/256-pixel grid, so at a fractional scale a coordinate on a texel's edge, as a picture copied pixel
+// for pixel has them, comes out up to half a step under it, and counts as on it (Beyond Good & Evil's first row).
 vec2 STAGE(nearest_uv)(STAGE_AND vec2 t,vec2 size,bool finer,float scale) {
     STAGE_DECLARE
     if(!finer)return nearest_texel(t)/size;
     ivec3 n=s==0u?textureSize(image0,0):s==1u?textureSize(image1,0):s==2u?textureSize(image2,0):textureSize(image3,0);
     vec2 texels=vec2(n.xy);
-    return (floor((t+1.0/8192.0)*scale)+0.5)/texels;
+    return (floor((t+1.0/8192.0)*scale+1.0/512.0)+0.5)/texels;
 }
 void STAGE(texture_stage)(STAGE_ONLY) {
     STAGE_DECLARE

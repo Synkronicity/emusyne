@@ -935,7 +935,10 @@ bool NVxx_renderer::setup(vk_context *context) {
             blend_depth_plane_fragment_shader =
                 load_draw_shader(nvxx_blend_depth_plane_fragment_spv, sizeof nvxx_blend_depth_plane_fragment_spv);
     }
-    if (!stereo && !ctx->dynamic_blend && ctx->local_read && far_reads.buffer && local_read_ordered()) {
+    // NVXX_LOCAL_READ=0 (tests): a GPU with the local read draws as one without it.
+    const char *local_read = test_env("NVXX_LOCAL_READ");
+    if (!stereo && !ctx->dynamic_blend && ctx->local_read && far_reads.buffer && local_read_ordered() &&
+        !(local_read && std::atoi(local_read) == 0)) {
         reads_fragment_shader = load_draw_shader(nvxx_reads_fragment_spv, sizeof nvxx_reads_fragment_spv);
         reads_depth_fragment_shader = load_draw_shader(nvxx_reads_depth_fragment_spv, sizeof nvxx_reads_depth_fragment_spv);
         if (w_plane)
