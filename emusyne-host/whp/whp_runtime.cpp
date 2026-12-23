@@ -1028,8 +1028,8 @@ std::atomic<unsigned> wakes_under_way{};
 void request_resident_wake() {
     wakes_under_way.fetch_add(1);
     struct done { ~done() { wakes_under_way.fetch_sub(1); } } leaving;
-    // The local APIC accepts it once software-enabled.
-    if (!wakes_open.load() || !state.partition || !apic.regs || !my_apic().configured || !apic.wake_handler) return;
+    // VP 0's local APIC accepts it once software-enabled (the caller is a host thread, with no APIC of its own).
+    if (!wakes_open.load() || !state.partition || !apic.regs || !vp_apics[0].configured || !apic.wake_handler) return;
     WHV_INTERRUPT_CONTROL wake{};
     wake.Type = WHvX64InterruptTypeFixed;
     wake.DestinationMode = WHvX64InterruptDestinationModePhysical;
