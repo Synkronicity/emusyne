@@ -7916,10 +7916,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // through a 4x multisampled view of half the size, four samples a pixel: drawn there, then carried over sample by
             // sample into the target the game goes on with. In Rise of the Tomb Raider ~19 a picture, an eighth of the GPU's
             // time; and a depth target drawn whole that way is not one the GPU knows as cleared: it compared every pixel's depth
-            // after, where it skips blocks of them at once.) XBOX360_FILLS=0 (a test switch): drawn. (Depth held compressed comes
-            // back a last bit apart on some GPUs, AMD's Vega: where two surfaces all but meet, a pixel may go the other way.)
+            // after, where it skips blocks of them at once.) XBOX360_FILLS=0 (a test switch): drawn.
+            // Not the depth of a multisampled target in the 20e4 format: cleared so it is held compressed, and AMD's Vega gives such
+            // depths back a last bit apart, not the same ones each run, which that format's steps are fine enough to show where two
+            // surfaces all but meet (Red Dead Redemption's town, 2x). Known by the next draw there that is no clear, or by
+            // one before.
             static const bool fills_on = !(std::getenv("XBOX360_FILLS") && std::getenv("XBOX360_FILLS")[0] == '0') && !std::getenv("XBOX360_DUMP");
             const u32 z_op = (dc >> 14) & 7;
+            zt->drawn |= !c.flat;
             const bool writes_z = (dc & 6) == 6, stencils = dc & 1,
                        z_fills = writes_z && stencils && (z_op == 1 || z_op == 2) && ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (c.flat & X::render_command::FLAT_DEPTH);
             // XBOX360_FILL_LOG=n (a debugging aid): the first n single rectangles drawn all the same, with what they are.
@@ -7934,7 +7938,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                              c.flat_color[0], c.flat_color[1], c.flat_color[2], c.flat_color[3], c.reg(CTX::blend_control(0)), static_cast<unsigned long long>(c.ps->hash),
                              static_cast<unsigned long long>(c.vs->hash));
             };
-            if (fills_on && c.flat && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && (z_fills || !(writes_z || stencils))) {
+            const auto exact_depth = [&] {
+                for (size_t m = n + 1; m < commands.size(); ++m) {
+                    const auto &next = commands[m];
+                    if (next.what != X::render_command::kind::draw || next.flat || (next.reg(CTX::RB_DEPTH_INFO) & 0xfff) != zt->base) continue;
+                    return ((next.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) && ((next.reg(CTX::RB_DEPTH_INFO) >> 16) & 1);
+                }
+                return std::ranges::any_of(targets, [&](const auto &e) {
+                    const target &t = e.second;
+                    return t.depth && t.drawn && t.depth_format && t.samples != VK_SAMPLE_COUNT_1_BIT && t.base == zt->base;
+                });
+            };
+            if (fills_on && c.flat && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
+                (z_fills ? !exact_depth() : !(writes_z || stencils))) {
                 bool fill = !z_fills || whole_tiles(*zt, covered);
                 std::array<edram_fill, 4> colours;
                 u32 written = 0;

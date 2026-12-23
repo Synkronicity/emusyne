@@ -152,6 +152,7 @@ private:
         bool depth{};
         // A colour target's format (RB_COLOR_INFO bits 16-19; 0 for depth).
         u32 format{};
+        bool drawn{}; // a depth target: a draw that was no clear (render_command::flat) has used it
         // A depth target's format as its last draw had it (RB_DEPTH_INFO bit 16: 1 the 20e4 float).
         u32 depth_format{};
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
