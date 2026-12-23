@@ -38,10 +38,22 @@
 #include <windows.h>
 // The linker's symbol at this image's start (its DOS header).
 extern "C" const IMAGE_DOS_HEADER __ImageBase;
+#elif defined(EMUSYNE_HAS_KVM)
+#define X360_EL1_BOARD 1
+#include "../kvm/kvm_code_memory.h"
+#include "../kvm/kvm_runtime.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <unistd.h>
+// The linker's symbols at this image's start and end.
+extern "C" const char __executable_start, _end;
 #endif
 
 #if defined(X360_EL1_BOARD)
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,9 +94,24 @@ namespace identity_memory {
 inline bool capture_startup() { return true; }
 inline void audit(const char *) {}
 }
+#elif defined(EMUSYNE_HAS_KVM)
+// KVM's VM has the process's memory at its own addresses, each page filled as the VM first touches it: nothing to register.
+namespace heap_memory {
+inline bool initialize() { return kvm::initialize(); }
+inline bool register_current_allocations() { return true; }
+}
+namespace code_memory {
+inline bool initialize() { return kvm::initialize() && kvm::code_memory::initialize(); }
+inline MIR_code_alloc *allocator() { return kvm::code_memory::allocator(); }
+inline bool contains(uintptr_t address, size_t bytes) { return kvm::code_memory::contains(address, bytes); }
+}
+namespace identity_memory {
+inline bool capture_startup() { return true; }
+inline void audit(const char *) {}
+}
 #endif
 namespace {
-// The host's per-thread and diagnostic pieces: macOS's, else Windows'.
+// The host's per-thread and diagnostic pieces: macOS's, Linux's, else Windows'.
 #if defined(__APPLE__)
 const char *symbol_name(uint64_t pc) {
     Dl_info info{};
@@ -96,6 +123,18 @@ void guest_thread_class(bool efficiency) {
 }
 // A worker's sleep until a wake or its timer: WFI, which the runtime takes as a sleep.
 inline void idle_until_woken() { __asm__ volatile("wfi" ::: "memory"); }
+#elif defined(EMUSYNE_HAS_KVM)
+const char *symbol_name(uint64_t pc) {
+    Dl_info info{};
+    return dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname ? info.dli_sname : nullptr;
+}
+void name_this_thread(const char *name) {
+    char kept[16]; // (with its end: all Linux takes)
+    std::snprintf(kept, sizeof kept, "%s", name);
+    pthread_setname_np(pthread_self(), kept);
+}
+void guest_thread_class(bool) {} // (Linux gives an ordinary process none to ask for)
+inline void idle_until_woken() { wait_for_wake(); }
 #else
 // Windows keeps no symbol table for a process's own code at run time: a module's name and the offset in it
 // (llvm-symbolizer names an offset in this image: --adjust-vma or the image base 0x140000000 added). Called from a
@@ -167,6 +206,14 @@ struct mapping_state {
     std::vector<uint16_t> free_slot_pages;
 } mapping;
 
+#if defined(EMUSYNE_HAS_KVM)
+// Wherever Linux puts it, which is inside the VM's 47 bits: names only, the VM's own page tables map the window.
+void *reserve_window_here(size_t bytes) {
+    void *const at = ::mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (at == MAP_FAILED) std::fprintf(stderr, "[el1-x360] cannot reserve a %zu-byte window (%s)\n", bytes, std::strerror(errno));
+    return at;
+}
+#else
 void *reserve_window_here(size_t bytes) {
     // As hvf/pc_el1.cpp reserves: inside stage 1's addresses, above the system's 64-448 GB region,
     // never over anything.
@@ -231,11 +278,12 @@ void *reserve_window_here(size_t bytes) {
                  va_bits, static_cast<int>(result));
     return MAP_FAILED;
 }
+#endif
 
 // The layer reserves a new context's windows from inside the VM too: on WHP that is the host's work (Windows cannot
-// be called from the VM), through a host service; HVF forwards the system calls itself.
+// be called from the VM), through a host service; HVF and KVM forward the system calls themselves.
 void *reserve_window(size_t bytes) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(EMUSYNE_HAS_KVM)
     return reserve_window_here(bytes);
 #else
     struct request {
@@ -338,6 +386,9 @@ bool ensure_common() {
     // Host memory the process committed after the VM started (a later heap segment, a thread's new data, ntdll's):
     // its pages mapped from the host's own (a #PF for a page not present only).
     if (fault.syndrome < 0x10000 && !(fault.syndrome & 1) && whp::fill_memory(fault.address)) el1_resume_fault_context(&saved);
+#elif defined(EMUSYNE_HAS_KVM)
+    // Memory of the process the VM touches for the first time (a page not present only).
+    if (!(fault.syndrome & 1) && kvm::fill_memory(fault.address)) el1_resume_fault_context(&saved);
 #endif
 #if defined(__APPLE__)
     Dl_info symbol_info{};
@@ -358,9 +409,13 @@ bool ensure_common() {
                  static_cast<unsigned long long>(saved.pc));
     // No symbols at run time: the stack's words that fall in this image, as image offsets (llvm-symbolizer names them).
     {
+#if defined(EMUSYNE_HAS_KVM)
+        const auto base = reinterpret_cast<uint64_t>(&__executable_start), end = reinterpret_cast<uint64_t>(&_end);
+#else
         const auto base = reinterpret_cast<uint64_t>(&__ImageBase);
         const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + __ImageBase.e_lfanew);
         const uint64_t end = base + nt->OptionalHeader.SizeOfImage;
+#endif
         const auto *stack = reinterpret_cast<const uint64_t *>(saved.gpr[host_memory::rsp]);
         std::fprintf(stderr, "[el1-x360]   return addresses in the image (base %llx):", static_cast<unsigned long long>(base));
         for (unsigned i = 0, shown = 0; i < 512 && shown < 16; ++i)
@@ -510,7 +565,11 @@ constexpr unsigned CLOCK_WORKER = 6;
 void clock_priority() {
     const char *const asked = std::getenv("XBOX360_CLOCK_RT"), *const gpu = std::getenv("XBOX360_GPU_THREAD");
     if ((asked && asked[0] == '0') || (gpu && gpu[0] == '0')) return;
-#if !defined(__APPLE__)
+#if defined(EMUSYNE_HAS_KVM)
+    // Real time where the system lets this process have it (RLIMIT_RTPRIO); as the others where not.
+    const sched_param first{.sched_priority = 1};
+    (void)pthread_setschedparam(pthread_self(), SCHED_RR, &first);
+#elif !defined(__APPLE__)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 #else
     mach_timebase_info_data_t base{};
@@ -1007,7 +1066,7 @@ bool install_x360_memory(jsm_system &machine) {
     mapping.slot_pages.clear();
     mapping.aliases_used = 0;
     if (mapping.slot_pool) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(EMUSYNE_HAS_KVM)
         ::munmap(mapping.slot_pool, slot_page_bytes * slot_page_capacity);
 #else
         VirtualFree(mapping.slot_pool, 0, MEM_RELEASE);
@@ -1015,7 +1074,7 @@ bool install_x360_memory(jsm_system &machine) {
         mapping.slot_pool = nullptr;
     }
     if (PPC::host_mmu::active()) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(EMUSYNE_HAS_KVM)
         void *pool = ::mmap(nullptr, slot_page_bytes * slot_page_capacity, PROT_READ | PROT_WRITE,
                             MAP_ANON | MAP_PRIVATE, -1, 0);
 #else
@@ -1029,7 +1088,7 @@ bool install_x360_memory(jsm_system &machine) {
         mapping.slot_pool = static_cast<uint8_t *>(pool);
         mapping.free_slot_pages.clear();
         for (size_t n = slot_page_capacity; n-- > 0;) mapping.free_slot_pages.push_back(static_cast<uint16_t>(n));
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(EMUSYNE_HAS_KVM)
         constexpr auto commit_verb = nullptr; // the backing is a file mapping, committed as touched
 #else
         // The dispatch backing's pages are committed as they are first used, from inside the VM: on the host (Windows
