@@ -2102,7 +2102,10 @@ bool set_host_service(unsigned id, host_service_handler handler) {
 }
 
 int call_host_service(unsigned id, void *request) {
-    return resident() ? whp_host_call(id, request) : -1;
+    if (resident()) return whp_host_call(id, request);
+    // A host thread outside the VM (a command processor's) is on the host already: run here, as KVM's and HVF's do.
+    if (id >= state.services.size() || !state.services[id].invoke) return -1;
+    return state.services[id].invoke(state.services[id].opaque, request);
 }
 
 bool map_memory(uint64_t va, const void *backing, size_t bytes, bool writable) {
