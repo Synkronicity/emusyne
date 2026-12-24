@@ -433,6 +433,12 @@ struct core final : jsm_system {
     std::array<u64, THREADS> poll_yield_at{}, poll_yield_sp{}, poll_parks{}, poll_park_ticks{}, poll_changed{}, poll_timeouts{};
     std::array<u64, THREADS> poll_parks_seen{}, poll_park_ticks_seen{};
     std::atomic<u64> poll_store_wakes{0};
+    // Three cores (core_mode): a poll park is a park (park_until, its next look at the word), its word's RAM offset, width and
+    // value at the park, its site and its limit; free_turn ends it where the word changed, an event came or the limit passed.
+    std::array<u64, THREADS> poll_physical{}, poll_initial{}, poll_limit{};
+    std::array<u32, THREADS> poll_bytes{}, poll_site_of{};
+    // The word's bytes now (big-endian, as the load reads them).
+    u64 poll_word(u32 t) const;
     void poll_store_wake(u64 ea);
     void poll_find(PPC::core &c);
     bool poll_call(PPC::core &c, u32 site, u64 &cycles);

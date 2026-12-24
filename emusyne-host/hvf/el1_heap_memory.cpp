@@ -67,6 +67,8 @@ bool register_current_allocations() {
     return identity_memory::capture_allocator(&mi_is_in_heap_region);
 }
 
+bool allocator_owns(uintptr_t address) { return mi_is_in_heap_region(reinterpret_cast<const void *>(address)); }
+
 bool contains(uintptr_t address, size_t length) {
     return base && length && address >= base && length <= bytes && address - base <= bytes - length;
 }
@@ -78,6 +80,7 @@ namespace el1::heap_memory {
 bool initialize() { return false; }
 bool register_current_allocations() { return false; }
 bool contains(uintptr_t, size_t) { return false; }
+bool allocator_owns(uintptr_t) { return false; }
 size_t capacity_bytes() { return 0; }
 }
 #endif
