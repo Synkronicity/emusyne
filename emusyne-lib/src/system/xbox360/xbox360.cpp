@@ -2587,12 +2587,12 @@ void core::setup_ci() {
         physical = static_cast<u32>(t.physical);
         return true;
     };
-    // XBOX360_FAULT_DIRECT=1: a storage interrupt native code's access raises taken at the site (core::data_fault), not by
-    // the interpreter's run of the instruction and its throw (~12 VM exits each). Off by default for now: with it Tomb Raider
-    // stands still at frame ~2,774 in four runs of five (the GPU given nothing more, every thread idle, nothing pending), and
-    // with the site's delivery held 80 us (XBOX360_FAULT_DIRECT_SPIN_US=80), as long as the throw took, it does not: a
-    // timing race elsewhere that a fast fault opens, being looked for (2026-12-24). Its CPU saving was 1-2%.
-    if (test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '1')
+    // A storage interrupt native code's access raises, taken at the site (core::data_fault): the fault handler delivers it and
+    // the chain goes on at the guest's handler, not by leaving native code to run the instruction again in the interpreter, whose
+    // throw of it cost ~12 VM exits for the unwinder each. XBOX360_FAULT_DIRECT=0: the interpreter's, as before. On by default
+    // again (the owner, 2026-12-24: "Turn it on and find the stall"): Tomb Raider's stall at frame ~2,775, which a fast fault
+    // opens, is being looked for (X360_BRINGUP.md).
+    if (!(test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '0'))
         m.data_fault = [](void *opaque, PPC::core &c, u64 ea, bool write) { return static_cast<core *>(opaque)->data_fault(c, ea, write); };
     m.data_would_fault = [](void *opaque, PPC::core &, u64 ea, bool write) {
         return static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read).what == translation::kind::fault;
