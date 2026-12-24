@@ -2589,9 +2589,9 @@ void core::setup_ci() {
     };
     // A storage interrupt native code's access raises, taken at the site (core::data_fault): the fault handler delivers it and
     // the chain goes on at the guest's handler, not by leaving native code to run the instruction again in the interpreter, whose
-    // throw of it cost ~12 VM exits for the unwinder each. XBOX360_FAULT_DIRECT=0: the interpreter's, as before. On by default
-    // again (the owner, 2026-12-24: "Turn it on and find the stall"): Tomb Raider's stall at frame ~2,775, which a fast fault
-    // opens, is being looked for (X360_BRINGUP.md).
+    // throw of it cost ~12 VM exits for the unwinder each. XBOX360_FAULT_DIRECT=0: the interpreter's, as before. Tomb Raider's
+    // stall at frame ~2,775, which a fast fault opens, is its streamer's, with reads answered at once: its title gets the
+    // drive's own pace (disc_drive_timing).
     if (!(test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '0'))
         m.data_fault = [](void *opaque, PPC::core &c, u64 ea, bool write) { return static_cast<core *>(opaque)->data_fault(c, ea, write); };
     m.data_would_fault = [](void *opaque, PPC::core &, u64 ea, bool write) {
