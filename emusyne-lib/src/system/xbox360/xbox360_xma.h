@@ -59,6 +59,15 @@ struct xma_decoder {
     // Those a kick has just started (`bits` of `word`), served there and then, on the thread that kicked them: as many
     // frames as their rings have room for, as at any service.
     void serve_kicked(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 context_array, u64 now);
+    // Or left for a job beside the CPU, as the hardware's decoding is: a kick's contexts pending (true where one of them has a
+    // frame to decode; the others are served at once, there is next to nothing to do), each served by whoever comes first, the
+    // job (serve_next, one at a time: false when none is left), the millisecond's service, or a lock or clear of it (stop's
+    // caller: serve_pending), so the CPU never holds a context whose kick is still owed.
+    bool leave_kicked(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 context_array, u64 now);
+    bool serve_next(u8 *ram, u64 ram_size, u32 context_array, u64 now);
+    void serve_pending(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 context_array, u64 now);
+    std::array<u32, 10> pending{};
+    u64 left{}, left_to_job{}, left_to_cpu{}; // kicks left pending; contexts of theirs the job served, and a lock or clear did
     // Hands jobs to the machine's workers and returns when all are done (core::run_shared);
     // unset, the contexts are served on the calling thread.
     std::function<void(std::vector<std::function<void()>> &&)> run_jobs;
@@ -122,6 +131,8 @@ private:
     void service_those(const std::array<u32, 10> &which, bool alone, u8 *ram, u64 ram_size, u32 context_array);
     // One context's work; its words read and written back by service.
     void serve(u32 index, u32 w[16], u8 *ram, u64 ram_size);
+    // Whether a service of it would decode a frame: input, and room in the ring past the subframes decoded already.
+    [[nodiscard]] bool decodes(u32 index, const u8 *ram, u64 ram_size, u32 context_array) const;
     bool next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_size);
 };
 

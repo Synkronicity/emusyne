@@ -1835,6 +1835,10 @@ void core::free_stop() {
             std::fprintf(stderr, "[xbox360] XMA decoder: %u contexts running (array %08x); %llu frames, %llu broken, %llu subframes written\n",
                          running, array, static_cast<unsigned long long>(xmad.frames), static_cast<unsigned long long>(xmad.broken),
                          static_cast<unsigned long long>(xmad.subframes));
+            if (xmad.left)
+                std::fprintf(stderr, "[xbox360] XMA kicks left to decode beside the CPU: %llu contexts; the job served %llu, a lock or clear first %llu\n",
+                             static_cast<unsigned long long>(xmad.left), static_cast<unsigned long long>(xmad.left_to_job),
+                             static_cast<unsigned long long>(xmad.left_to_cpu));
             for (u32 index = 0; index < XBOX360::xma_decoder::CONTEXTS; ++index) {
                 if (!(xmad.running[index / 32] >> (index % 32) & 1)) continue;
                 const u64 at = u64(array) + u64(index) * XBOX360::xma_decoder::CONTEXT_BYTES;
@@ -3103,6 +3107,20 @@ void core::queue_audio(u64 now) {
 
 // The audio's millisecond, claimed: by the queued job on an idle thread, or by thread 0 where none
 // took it (the other then finds it claimed).
+void core::queue_xma() {
+    if (!xma_queued.exchange(true, std::memory_order_acq_rel)) submit_shared([this] { xma_work(); });
+}
+// The decoder's lock let go between contexts: a CPU's lock of another one waits for one context's frames at most.
+void core::xma_work() {
+    xma_queued.store(false, std::memory_order_release);
+    for (;;) {
+        const xma_guard held(*this);
+        u32 contexts;
+        if (!xma.peek(0x0, contexts) ||
+            !xmad.serve_next(ram, RAM_SIZE, contexts, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire)))
+            return;
+    }
+}
 void core::audio_work(bool by_thread0) {
     if (!audio_queued.exchange(false, std::memory_order_acq_rel)) return;
     (by_thread0 ? audio_by_thread0 : audio_by_pool).fetch_add(1, std::memory_order_relaxed);
