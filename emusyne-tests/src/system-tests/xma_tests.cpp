@@ -579,7 +579,9 @@ int main() {
         // Many contexts at once, served on threads: the same bytes as one by one. Eight contexts
         // read the one buffer, each into its own ring.
         {
-            auto run = [&](bool threads) {
+            enum class way { service, threads, at_the_kick, job, lock_first };
+            auto run = [&](way how) {
+                const bool threads = how == way::threads;
                 XBOX360::xma_decoder d;
                 d.reset();
                 if (threads)
@@ -604,15 +606,34 @@ int main() {
                     std::memset(ram.data() + out + 0x10000 * (i + 1), 0, 16 * 256);
                 }
                 d.kick(0, 0xff);
-                d.service(ram.data(), ram.size(), ctx);
+                if (how == way::at_the_kick) d.serve_kicked(0, 0xff, ram.data(), ram.size(), ctx, 0);
+                else if (how == way::job || how == way::lock_first) {
+                    // A kick left pending (leave_kicked): nothing decoded yet; the job's contexts one by one, or some of them first by
+                    // a lock (its caller: serve_pending, then stop), the job serving the rest and no context twice.
+                    check(d.leave_kicked(0, 0xff, ram.data(), ram.size(), ctx, 0) && d.pending[0] == 0xff && d.frames == 0, "a kick left pending: nothing decoded yet");
+                    if (how == way::lock_first) {
+                        d.serve_pending(0, 0x24, ram.data(), ram.size(), ctx, 0);
+                        d.stop(0, 0x24, false);
+                        check(d.pending[0] == 0xdb && d.running[0] == 0xdb && d.frames == 6, "a lock serves its pending contexts first");
+                    }
+                    u32 n = 0;
+                    while (d.serve_next(ram.data(), ram.size(), ctx, 0)) ++n;
+                    check(n == (how == way::job ? 8u : 6u) && !d.pending[0], "the job serves what is left, each once");
+                    // Used up now: a kick finds no frame to decode, and is served there.
+                    d.kick(0, 0xff);
+                    check(!d.leave_kicked(0, 0xff, ram.data(), ram.size(), ctx, 0) && !d.pending[0] && d.frames == 24, "a kick with nothing to decode leaves nothing");
+                } else d.service(ram.data(), ram.size(), ctx);
                 std::vector<u8> all(ram.begin() + ctx, ram.begin() + ctx + 8 * 64);
                 for (u32 i = 0; i < 8; ++i)
                     all.insert(all.end(), ram.begin() + out + 0x10000 * (i + 1), ram.begin() + out + 0x10000 * (i + 1) + 16 * 256);
                 return std::pair{all, d.frames};
             };
-            const auto serial = run(false), threaded = run(true);
+            const auto serial = run(way::service), threaded = run(way::threads);
             check(serial.second == 24 && threaded.second == 24, "eight contexts: 24 frames each way");
             check(serial.first == threaded.first, "eight contexts served on threads: the same bytes as one by one");
+            check(run(way::at_the_kick) == serial, "eight contexts served at their kick: the same bytes");
+            check(run(way::job) == serial, "eight contexts left for a job: the same bytes");
+            check(run(way::lock_first) == serial, "eight contexts, two served by a lock before the job: the same bytes");
             // And each ring holds the frames' own samples.
             bool rings = true;
             for (u32 i = 0; i < 8; ++i)

@@ -476,7 +476,16 @@ void index_extent(const render_command &out, u32 &least_out, u32 &most_out) {
 namespace {
 // One region's key (kept_region_key's), its session already open.
 u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
-                 u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed, u64 *stamp_of = nullptr) {
+                 u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed, u64 *stamp_of = nullptr,
+                 const std::vector<byte_range> *only = nullptr) {
+    // Its bytes' hash: `only` those, put together, where it is given.
+    const auto bytes_hash = [&]() -> u64 {
+        if (!only) return XXH3_64bits_withSeed(ram + at, n, seed);
+        alignas(64) static thread_local u8 together[TEXEL_MAP_LIMIT];
+        size_t have = 0;
+        for (const byte_range &p : *only) std::memcpy(together + have, ram + at + p.at, p.bytes), have += p.bytes;
+        return XXH3_64bits_withSeed(together, have, seed);
+    };
     auto &log = jsm::g_ram_write_log;
     const bool logged = log.in_session();
     const u64 where = seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
@@ -487,14 +496,14 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
     static std::unordered_map<u64, std::vector<u8>> verify_bytes;
     // A mismatch whose pages show a store or note now (the log no longer vouches for them) is a store that came
     // after the log was asked, landing while the check hashed: as the GPU reading before it, not a miss.
-    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key &&
+    if (reuse && logged && verify && bytes_hash() != seen->key &&
         (std::atomic_thread_fence(std::memory_order_acquire), !log.unwritten(ram + at, n, seen->stamp))) {
         static std::atomic<u64> raced{0};
         const u64 k = raced.fetch_add(1, std::memory_order_relaxed) + 1;
         if ((k & (k - 1)) == 0) std::fprintf(stderr, "[xenos draw] the write log's check raced a store (%llu so far): not a miss\n", static_cast<unsigned long long>(k));
         reuse = false;
     }
-    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key) {
+    if (reuse && logged && verify && bytes_hash() != seen->key) {
         ++idx.log_missed;
         std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes); hashed at stamp %llu, the log now at %llu\n",
                      what, at, n, static_cast<unsigned long long>(seen->stamp), static_cast<unsigned long long>(log.stamp()));
@@ -544,7 +553,7 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
     static const bool hash_census = test_env("XBOX360_HASH_CENSUS") != nullptr;
     u64 h0 = 0;
     if (hash_census) h0 = emu_rdtsc();
-    const u64 k = XXH3_64bits_withSeed(ram + at, n, seed);
+    const u64 k = bytes_hash();
     if (hash_census) {
         u64 h1, hz;
         h1 = emu_rdtsc();
@@ -593,7 +602,7 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
             total = 0;
         }
     }
-    ++hashed;
+    ++hashed, idx.ranges_hashed += only != nullptr;
     run.put(where, {k, stamp});
     if (stamp_of) *stamp_of = stamp;
     if (verify) verify_bytes[where].assign(ram + at, ram + at + n);
@@ -606,7 +615,7 @@ static void hold_decoded(texture_index &idx, u64 key, u64 bytes) { idx.hold(key,
 
 u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                     u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
-                    texture_index::recent_key **region = nullptr) {
+                    texture_index::recent_key **region = nullptr, const std::vector<byte_range> *only = nullptr) {
     struct timed {
         texture_index &idx;
         u64 from;
@@ -654,9 +663,10 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
         if (region) *region = r;
         return key;
     };
+    static_assert(TEXEL_MAP_LIMIT <= 2 * CHUNK);
     if (n <= 2 * CHUNK) {
         u64 stamp = 0;
-        const u64 before = hashed, key = kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed, &stamp);
+        const u64 before = hashed, key = kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed, &stamp, only);
         return remember(key, stamp, hashed == before);
     }
     const u32 count = (n + CHUNK - 1) / CHUNK;
@@ -1094,6 +1104,21 @@ void type_texture_constants(u32 *fetch, const std::shared_ptr<const shader> &s, 
     }
 }
 
+// A texture's key: its bytes', by its layout's hash (`seed`), its mip levels' with them; of the regions `map` gives ranges in,
+// those ranges' alone (what else lies there changes nothing it shows).
+static u64 texture_key(texture_index &idx, const u8 *ram, u64 ram_size, u32 address, u32 bytes, u64 seed, u32 mip_address, u32 mip_bytes, u32 mip_count,
+                       const texel_map *map) {
+    const auto part = [&](u32 at, u32 n, u64 part_seed, const std::vector<byte_range> *only) {
+        return kept_region_key(idx, idx.run, ram, ram_size, at, n, only ? part_seed ^ map->salt : part_seed, "a texture", idx.log_kept, idx.hashed, nullptr, only);
+    };
+    u64 key = part(address, bytes, seed, map && !map->base.empty() ? &map->base : nullptr);
+    if (!mip_count) return key;
+    const u32 whole = map && !map->mips.empty() ? map->mips_from : mip_bytes;
+    u64 mips = whole ? part(mip_address, whole, seed + 1, nullptr) : 0;
+    if (whole < mip_bytes) mips = std::rotl(mips, 17) ^ part(mip_address + whole, mip_bytes - whole, seed + 2, &map->mips);
+    return key ^ (mips * 0xC2B2AE3D27D4EB4Full + mip_count);
+}
+
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     for (const auto &t : s.texture_reads) {
@@ -1126,10 +1151,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             const u32 address = c[1] & ~0xfffu, mip_address = c[5] & ~0xfffu;
             if (!overlaps_pending(address, known->bytes) && !(known->mip_count && overlaps_pending(mip_address, known->mip_bytes))) {
                 texture_index &idx = *held_textures;
-                u64 key = kept_region_key(idx, idx.run, ram, ram_size, address, known->bytes, known->seed, "a texture", idx.log_kept, idx.hashed);
-                if (known->mip_count)
-                    key ^= kept_region_key(idx, idx.run, ram, ram_size, mip_address, known->mip_bytes, known->seed + 1, "a texture", idx.log_kept, idx.hashed) *
-                               0xC2B2AE3D27D4EB4Full + known->mip_count;
+                const u64 key = texture_key(idx, ram, ram_size, address, known->bytes, known->seed, mip_address, known->mip_bytes, known->mip_count,
+                                            known->map ? &idx.texel_maps[known->map - 1] : nullptr);
                 if (!(known->held && known->held->key == key)) known->held = idx.held.find(key);
                 if (known->held) {
                     out.texture_keys[slot] = key;
@@ -1532,8 +1555,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         const u32 mip_address = c[5] & ~0xfffu;
         u32 mip_count = 0, mip_bytes = 0;
         bool mips_left = false; // it has some, not to be read now
+        mip_level levels[MAX_MIP_LEVELS];
         if (!mips_off && (dimension == 1 || dimension == 3) && mip_address && ((c[4] >> 6) & 0xf)) {
-            mip_level levels[MAX_MIP_LEVELS];
             const u32 layers = dimension == 3 ? 6 : depth;
             mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels, layers);
             if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes * layers;
@@ -1561,17 +1584,28 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41 | u64{mip_count} << 52,
                                          u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
-            // A region's bytes hashed, or its last hash kept where the RAM write log saw no store to it.
-            const auto region_key = [&](u32 at, u32 n, u64 region_seed) {
-                return kept_region_key(*idx, idx->run, ram, ram_size, at, n, region_seed, "a texture", idx->log_kept, idx->hashed);
-            };
-            u64 key = region_key(address, bytes, seed);
-            if (mip_count) key ^= region_key(mip_address, mip_bytes, seed + 1) * 0xC2B2AE3D27D4EB4Full + mip_count;
+            // Which of its bytes its texels come from, by its shape (a 3D texture's: all). XBOX360_TEXEL_KEYS=0 (a test switch): all.
+            static const bool by_texels = !(test_env("XBOX360_TEXEL_KEYS") && test_env("XBOX360_TEXEL_KEYS")[0] == '0');
+            u32 map = 0;
+            if (by_texels && dimension != 2) {
+                const u64 words[2] = {seed, u64{base_x} | u64{base_y} << 16 | u64{(c[5] >> 11) & 1} << 32 | u64{(c[4] >> 6) & 0xf} << 33};
+                const u64 shape = XXH3_64bits(words, sizeof words);
+                if (idx->texel_map_of.size() > 65536) idx->texel_map_of.clear(), idx->texel_maps.clear(), std::fill(idx->known.begin(), idx->known.end(), texture_index::known_texture{});
+                const auto [found, is_new] = idx->texel_map_of.try_emplace(shape, 0u);
+                if (is_new) {
+                    texel_map made = map_texels(format, pitch, width, height, base_x, base_y, tiled, faces, slice_gap, bytes, levels, mip_count, mip_bytes);
+                    made.salt = shape;
+                    if (!made.base.empty() || !made.mips.empty()) idx->texel_maps.push_back(std::move(made)), found->second = static_cast<u32>(idx->texel_maps.size());
+                }
+                map = found->second;
+            }
+            // Its bytes hashed, or its last hash kept where the RAM write log saw no store to them.
+            const u64 key = texture_key(*idx, ram, ram_size, address, bytes, seed, mip_address, mip_bytes, mip_count, map ? &idx->texel_maps[map - 1] : nullptr);
             out.texture_keys[slot] = key;
             if (known && !mips_left) {
                 std::copy_n(c, 6, known->words.begin());
                 known->bytes = bytes, known->mip_bytes = mip_bytes, known->seed = seed, known->held = nullptr;
-                known->dimension = static_cast<u8>(t.dimension), known->mip_count = static_cast<u8>(mip_count);
+                known->dimension = static_cast<u8>(t.dimension), known->mip_count = static_cast<u8>(mip_count), known->map = map;
             }
             if (auto *const have = idx->held.find(key)) {
                 have->used = ++idx->use;
@@ -1583,6 +1617,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // The renderer's from this draw on; the least recently used dropped past the limit.
             const u64 decoded = u64{width} * height * faces * 4 * (mip_count ? 4 : 3) / 3;
             idx->hold(key, decoded);
+            ++idx->textures_copied, idx->texture_bytes_copied += bytes + mip_bytes;
             continue;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;

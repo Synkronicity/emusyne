@@ -785,8 +785,12 @@ struct core final : jsm_system {
     // (xma_access). A kick decodes there and then: under the machine's lock every other thread's device access stood behind it.
     std::atomic<u32> xma_io{};
     static constexpr u32 XMA_REGISTERS = 0x2a8; // (past them, the locked path)
-    // One 32-bit access to a register of the decoder, its lock held: false where it is refused (`why`).
-    bool xma_access(u32 offset, bool writing, u64 &value, char *why, size_t why_size);
+    // One 32-bit access to a register of the decoder, its lock held: false where it is refused (`why`). `beside`: a kick with
+    // frames to decode leaves them pending, set where a job is wanted for them (queue_xma, once the lock is let go).
+    bool xma_access(u32 offset, bool writing, u64 &value, char *why, size_t why_size, bool *beside = nullptr);
+    std::atomic<bool> xma_queued{};
+    void queue_xma();
+    void xma_work();
     // Free running, the audio's millisecond (the XMA decoder's service, the audio engines played on)
     // is work of its own, as the original Xbox's APU has a thread of its own: the timeline only
     // notes the machine time it is owed up to and queues one job (submit_shared), which an idle

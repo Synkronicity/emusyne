@@ -1956,7 +1956,11 @@ bool shutdown() {
     for (vp_slot &s : vp_slots) s.~vp_slot(), new (&s) vp_slot{};
     for (vp_apic_state &a : vp_apics) a.~vp_apic_state(), new (&a) vp_apic_state{};
     for (auto &each : vp_guards) each = {};
-    for (flush_line &line : kvm_flush_lines) line.seen.store(0), line.eoi_flag = 0, line.eoi_enabled = false;
+    for (flush_line &line : kvm_flush_lines) {
+        line.seen.store(0);
+        line.eoi_flag = 0;
+        line.eoi_enabled = false;
+    }
     for (bool &f : vp_in_fault) f = false;
     many_vps.store(false);
     vps_bound.store(1);

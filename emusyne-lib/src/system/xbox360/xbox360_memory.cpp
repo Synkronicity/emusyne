@@ -1313,7 +1313,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
 }
 
 // The XMA decoder's registers (xma_guard held): the kicks, stops and running bits are the decoder's (xbox360_xma.h).
-bool core::xma_access(u32 offset, bool writing, u64 &value, char *why, size_t why_size) {
+bool core::xma_access(u32 offset, bool writing, u64 &value, char *why, size_t why_size, bool *beside) {
     if (xmad.trace) {
         // XBOX360_XMA_TRACE: each place in the guest's code that reaches a decoder register (its
         // thread, pc and link register), the first time only.
@@ -1331,8 +1331,11 @@ bool core::xma_access(u32 offset, bool writing, u64 &value, char *why, size_t wh
         static const bool at_once = !(test_env("XBOX360_XMA_KICK") && test_env("XBOX360_XMA_KICK")[0] == '0');
         const u32 word = (offset - 0x140) / 4, bits = static_cast<u32>(swap_lanes(value, 4));
         xmad.kick(word, bits);
-        if (u32 contexts; at_once && ram && xma.peek(0x0, contexts))
-            xmad.serve_kicked(word, bits, ram, RAM_SIZE, contexts, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire));
+        if (u32 contexts; at_once && ram && xma.peek(0x0, contexts)) {
+            const u64 now = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
+            if (beside) *beside = xmad.leave_kicked(word, bits, ram, RAM_SIZE, contexts, now);
+            else xmad.serve_kicked(word, bits, ram, RAM_SIZE, contexts, now);
+        }
         return true;
     }
     if (writing) {
@@ -1340,7 +1343,9 @@ bool core::xma_access(u32 offset, bool writing, u64 &value, char *why, size_t wh
         if (!(offset & 3) && ((offset >= 0x240 && offset <= 0x264) || (offset >= 0x280 && offset <= 0x2a4))) {
             u32 array = 0;
             if (!xma.peek(0x0, array)) array = 0;
-            xmad.stop((offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4, reg, offset >= 0x280, ram, ram ? RAM_SIZE : 0, array);
+            const u32 word = (offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4;
+            if (ram && array) xmad.serve_pending(word, reg, ram, RAM_SIZE, array, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire));
+            xmad.stop(word, reg, offset >= 0x280, ram, ram ? RAM_SIZE : 0, array);
         }
         return xma.write(offset, reg, why, why_size);
     }
@@ -1885,10 +1890,17 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     // The XMA decoder's: its own lock too (a kick decodes under it). One refused is made again below, which says why.
     if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io))
         if (const u32 base = xma_io.load(std::memory_order_acquire); base && io - base < XMA_REGISTERS) {
+            // XBOX360_XMA_BESIDE=1: free running, a kick's frames decoded by a job beside the CPU (xma_decoder::leave_kicked).
+            static const bool beside = test_env("XBOX360_XMA_BESIDE") && test_env("XBOX360_XMA_BESIDE")[0] == '1';
             char why[200];
             u64 v = value;
-            const xma_guard held(*this);
-            if (xma_access(io - base, true, v, why, sizeof why)) return;
+            bool job = false, taken;
+            {
+                const xma_guard held(*this);
+                taken = xma_access(io - base, true, v, why, sizeof why, beside && free_running.load(std::memory_order_acquire) ? &job : nullptr);
+            }
+            if (job) queue_xma();
+            if (taken) return;
         }
     // The GPU's registers: its own lock, not the machine's (a write of the ring's write pointer
     // runs the command processor; its interrupts go to the interrupt controller, its own lock).
