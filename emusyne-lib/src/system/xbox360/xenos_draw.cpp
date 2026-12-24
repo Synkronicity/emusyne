@@ -2187,6 +2187,8 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
                     }
             }
         }
+    for (u32 slot = 0; slot < 32; ++slot)
+        if (s->program.slot_filters[slot]) s->filter_slots |= 1u << slot;
     for (u32 i = 0; i < s->constants;) {
         if (!(s->constants_read[i >> 6] >> (i & 63) & 1)) {
             ++i;
@@ -2382,8 +2384,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     // texels and filters those (texture_as16). Unsigned, biased and gamma components keep that
     // precision (xenos_texel_signs converts the filtered value itself); signed ones and the integer
     // number format are taken from the filtered value rounded to a byte, as the 8-bit formats' are.
-    for (u32 slot = 0; slot < 32; ++slot) {
-        const u32 *c = &out.fetch[6 * slot];
+    for (u32 left = (vs ? vs->fetch_slots : 0) | (ps ? ps->fetch_slots : 0); left; left &= left - 1) {
+        const u32 *c = &out.fetch[6 * static_cast<u32>(std::countr_zero(left))];
         if ((c[0] & 3) != 2 || !texture_as16(c[1] & 0x3f)) continue;
         bool rounded = c[3] & 1;
         for (u32 k = 0; k < 4; ++k) rounded |= ((c[0] >> (2 + 2 * k)) & 3) == 1;
@@ -2416,7 +2418,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         out.ps_met = ps->met(file + UCODE::BOOL_BASE);
         // The shaders' own texture filters (UCODE::program::slot_filters) in place of their fetch
         // constants' (the pixel shader's where both fetch a slot).
-        for (u32 slot = 0; slot < 32; ++slot) {
+        for (u32 left = ps->filter_slots | vs->filter_slots; left; left &= left - 1) {
+            const u32 slot = static_cast<u32>(std::countr_zero(left));
             const u16 f = ps->program.slot_filters[slot] ? ps->program.slot_filters[slot] : vs->program.slot_filters[slot];
             u32 *c = &out.fetch[6 * slot];
             if (f && (c[0] & 3) == 2) UCODE::apply_fetch_filters(c, f);

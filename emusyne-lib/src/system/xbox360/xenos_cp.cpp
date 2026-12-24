@@ -1238,11 +1238,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     const stream begin = s;
     auto word = [&](u32 &v) { return read(s, v, why, why_size); };
     // The packet's words not read yet: passed over, so that the next packet starts where it should.
+    // (They are there: left(s) was at least `count`.)
+    const auto pass_over = [&s](u32 words) { s.at = s.ring ? (s.at + words) % s.size : s.at + words; };
     auto skip_rest = [&] {
-        while (left(begin) - left(s) < count) {
-            u32 v = 0;
-            if (!word(v)) return false;
-        }
+        if (const u32 taken = left(begin) - left(s); taken < count) pass_over(count - taken);
         return true;
     };
     // Bit 0: predicated on the bins (Xenia): skipped unless BIN_SELECT and BIN_MASK share a bit.
@@ -1251,10 +1250,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         if (draw_trace && tracing.load(std::memory_order_relaxed))
             std::fprintf(stderr, "[xenos draw] skipped by bins: opcode %02x, mask %016llx select %016llx\n", opcode,
                          static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select));
-        for (u32 n = 0; n < count; ++n) {
-            u32 v = 0;
-            if (!word(v)) return false;
-        }
+        pass_over(count);
         return true;
     }
     // XBOX360_RESOLVE_TRACE=3 in the traced frames: every packet.
@@ -1269,10 +1265,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         case INVALIDATE_STATE:
             if (opcode != NOP)
                 report_unmodelled("xenos CP", "a packet taken with no effect modelled: ME_INIT, WAIT_FOR_IDLE, CONTEXT_UPDATE or INVALIDATE_STATE (by opcode)", opcode);
-            for (u32 n = 0; n < count; ++n) {
-                u32 v = 0;
-                if (!word(v)) return false;
-            }
+            pass_over(count);
             return true;
         case VIZ_QUERY: {
             // A visibility query's start or end (its id and flags in the word; Red Dead Redemption's):

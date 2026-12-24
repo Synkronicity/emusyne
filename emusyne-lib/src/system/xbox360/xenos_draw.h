@@ -52,6 +52,7 @@ struct shader {
     char refused[240]{};
     // The texture slots its fetches sample (query 0, a result from the image): a bit each.
     u32 fetch_slots{};
+    u32 filter_slots{}; // those with a filter of the shader's own (UCODE::program::slot_filters)
     // Whether it may discard a pixel (a kill among its instructions).
     bool kills{};
     // The float constants it reads of its 256: those before this one (all where it indexes them by a register).
