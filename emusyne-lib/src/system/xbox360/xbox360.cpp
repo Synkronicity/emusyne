@@ -267,6 +267,7 @@ void core::reset() {
         audio_publish();
     }
     audio_io.store(0, std::memory_order_relaxed);
+    xma_io.store(0, std::memory_order_relaxed);
     ethernet.reset();
     xma.reset();
     xmad.reset();
@@ -5229,7 +5230,7 @@ void core::profile_end() {
             all[pc] += n;
         }
         std::sort(blocks.rbegin(), blocks.rend());
-        for (size_t i = 0; i < blocks.size() && i < 25; ++i)
+        for (size_t i = 0; i < blocks.size() && i < 40; ++i)
             std::fprintf(stderr, "[xbox360 profile]   %08x %6.2f%%\n", blocks[i].second, 100.0 * blocks[i].first / total);
     }
     if (guest_all)
