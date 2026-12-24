@@ -96,11 +96,11 @@ std::string xbox_frame_limit_name(int value, double machine_fps);
 int xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id);
 void set_xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id, int value);
 const char *xbox_picture_shape_name(int value);
-// "Scaling tiny blur targets" kept per game: -1 Global (every game's), else xbox_catalog.cpp's choice.
-constexpr int xbox_tiny_targets_choices = 3;
+// "Tiny blur targets" kept per game: -1 Global (every game's), else xbox_catalog.cpp's choice.
+constexpr int xbox_tiny_targets_off = 1, xbox_tiny_targets_both = 2, xbox_tiny_targets_shrink = 3;
 int xbox_tiny_targets_setting(AppSettings &settings, const std::string &game_id);
 void set_xbox_tiny_targets_setting(AppSettings &settings, const std::string &game_id, int value);
-// A setting as the menus name it, -1 with what it follows ("Global: Attempt to detect").
+// A setting as the menus name it, -1 with what it follows ("Global: Draw both").
 std::string xbox_tiny_targets_name(AppSettings &settings, int value);
 // The vblanks a frame the display's own limit holds a machine of that frame rate to: 0 unless the display takes
 // a frame every two to four vblanks (Gamescope's frame limit at 30 over a 60 Hz machine; only Gamescope says).

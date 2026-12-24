@@ -430,10 +430,6 @@ void NVxx_renderer::drop_display_read(display_read &read) {
 bool NVxx_renderer::compose_display(const NVxx::display_frame &frame, u32 slot, bool share,
                                     std::function<void()> ready) {
     if (!initialized || slot >= display_slots || !make_display_pipeline()) return false;
-    if (frame.sequence != usage_sequence) {
-        usage_sequence = frame.sequence;
-        end_usage_frame();
-    }
     display_slot &d = displays[slot];
     const u32 width = std::clamp<u32>(frame.geometry.width, 1, 4096);
     const u32 height = std::clamp<u32>(frame.geometry.height, 1, 4096);

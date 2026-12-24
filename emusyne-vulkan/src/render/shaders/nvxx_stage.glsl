@@ -141,7 +141,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
     vec2 uv=p.xy/(abs(p.w)>1e-30?p.w:1.0);
     // Above 1x, a draw in the screen's own pixels (screen_2d: its pipelines alone carry this) whose corners nvxx.vert moved
     // by v_snap reads its texture where it lay: the coordinates move back by as much.
-    const bool screen_shape=screen_2d()&&(pc.flags&0x1c0020u)==32u&&(abs(v_q-1.0)<1e-5||v_q<1e-18);
+    const bool screen_shape=screen_2d()&&(pc.flags&0x1c0020u)==32u&&(console_step()||abs(v_q-1.0)<1e-5||v_q<1e-18);
     vec2 screen_gx=vec2(0),screen_gy=vec2(0); // the coordinate's slope a card's pixel, taken once for both uses
     if(screen_shape){
         screen_gx=dFdx(uv)*(2.0*pc.edge_half);screen_gy=dFdy(uv)*(2.0*pc.edge_half);
@@ -206,7 +206,8 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             float samples=2.0*pc.edge_half;
             vec2 texel=linear?uv:uv*size;
             vec2 gx=linear?screen_gx:screen_gx*size,gy=linear?screen_gy:screen_gy*size;
-            if((pc.flags&0x1000000u)==0u&&all(lessThan(abs(vec2(gx.x-1.0,gy.y-1.0)),vec2(1.0/16.0)))&&all(lessThan(abs(vec2(gx.y,gy.x)),vec2(1.0/1024.0)))){
+            // A console_step is read so however it is stretched.
+            if(console_step()||((pc.flags&0x1000000u)==0u&&all(lessThan(abs(vec2(gx.x-1.0,gy.y-1.0)),vec2(1.0/16.0)))&&all(lessThan(abs(vec2(gx.y,gy.x)),vec2(1.0/1024.0))))){
                 vec2 off=from_center();
                 texel-=gx*off.x+gy*off.y;
                 uv=linear?texel:texel/size;

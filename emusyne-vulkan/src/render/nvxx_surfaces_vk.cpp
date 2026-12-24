@@ -46,11 +46,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     surface.pitch = state.pitch;
     surface.type = state.type;
     surface.format = state.format & ~0xf000u;
-    // One the frame before found tiny (end_usage_frame) is made at the console's size.
-    if (const auto verdict = tiny_verdicts.find(usage_key{state.color_offset, width, height, NVxx::target_format(surface.format)});
-        verdict != tiny_verdicts.end())
-        surface.tiny = verdict->second;
-    if (!make_color_image(surface, width, height, surface_sixths(surface))) return nullptr;
+    if (!make_color_image(surface, width, height, render_sixths)) return nullptr;
     surface.depth = get_depth(state, width, height);
     if (!surface.depth) {
         destroy_surface(surface);
@@ -67,10 +63,6 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     submit_and_wait(initialize);
     last_surface = nullptr;
     auto [it, inserted] = surfaces.emplace(key, surface);
-    if (inserted) {
-        untiny_at(state.color_offset, &it->second);
-        if (it->second.tiny && shares_memory(it->second)) untiny_at(state.color_offset);
-    }
     find_zeta_pairs();
     note_alias_sizes(state.color_offset);
     note_row_aliases();
@@ -91,7 +83,6 @@ NVxx_renderer::depth_target *NVxx_renderer::get_depth(const NVxx::graphics::surf
     depth.floating = state.format & NVxx::graphics::float_zeta;
     depth.width = width;
     depth.height = height;
-    if (state.zeta_offset) untiny_at(state.zeta_offset);
     return make_depth_image(depth) ? &depth : nullptr;
 }
 
@@ -612,7 +603,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::ensure_twin(gpu_surface &surface) {
     twin->type = surface.type;
     twin->format = surface.format;
     twin->depth = surface.depth;
-    twin->tiny = twin->is_twin = true; // reads_wide: a shrink drawn into it takes the source at the console's size
+    twin->is_twin = true; // reads_wide: a shrink drawn into it takes the source at the console's size
     if (!make_color_image(*twin, surface.width, surface.height, scale_one)) {
         delete twin;
         return nullptr;
@@ -1459,6 +1450,8 @@ VkImageView NVxx_renderer::wide_view(VkCommandBuffer command, gpu_surface &surfa
             vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
                                  nullptr, 1, &barrier);
         };
+        // Made of the card's own pixels, it shrinks to them exactly by the middle of each.
+        const bool exact = surface.console_made && surface.console_pure;
         const auto blit = [&](VkImage from, u32 from_level, u32 from_w, u32 from_h, VkImage to, u32 to_level, u32 to_w,
                               u32 to_h) {
             VkImageBlit region{};
@@ -1467,11 +1460,11 @@ VkImageView NVxx_renderer::wide_view(VkCommandBuffer command, gpu_surface &surfa
             region.srcOffsets[1] = {static_cast<i32>(from_w), static_cast<i32>(from_h), 1};
             region.dstOffsets[1] = {static_cast<i32>(to_w), static_cast<i32>(to_h), 1};
             vkCmdBlitImage(command, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                           &region, VK_FILTER_LINEAR);
+                           &region, exact ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
         };
         VkImage last = surface.color;
         u32 last_level = 0, last_w = image_w, last_h = image_h;
-        for (u32 step = 0; step < surface.wide_step_count; ++step) {
+        for (u32 step = 0; !exact && step < surface.wide_step_count; ++step) {
             const u32 w = std::max(image_w >> (step + 1), 1u), h = std::max(image_h >> (step + 1), 1u);
             level_barrier(step, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
             blit(last, last_level, last_w, last_h, surface.wide_steps, step, w, h);
@@ -1844,121 +1837,6 @@ bool NVxx_renderer::fits_device(VkExtent3D extent) const {
     return extent.width <= largest && extent.height <= largest;
 }
 
-void NVxx_renderer::note_read(gpu_surface &source, gpu_surface &target, const NVxx::graphics::draw_capture_t &draw) {
-    source.used.read = true;
-    const bool rectangle = draw.records >= 3 && draw.records <= 6 && draw.parts.empty();
-    if (!rectangle) source.used.scene_read = true;
-    if (source.used.fed || static_cast<u64>(source.width) * 10 >= static_cast<u64>(target.width) * 19 ||
-        static_cast<u64>(source.height) * 10 >= static_cast<u64>(target.height) * 19)
-        target.used.fed = true;
-    if (!rectangle || &source == &target) return;
-    if (static_cast<u64>(target.width) * target.height > static_cast<u64>(source.width) * source.height) {
-        source.used.drawn_back = true;
-    } else if (tiny_size(target.width, target.height, target.zeta_offset)) {
-        source.used.reader_offset = target.color_offset;
-        source.used.reader_width = target.width;
-        source.used.reader_height = target.height;
-    }
-}
-
-void NVxx_renderer::end_usage_frame() {
-    if (!initialized) return;
-    if (detecting()) {
-        const auto reader_of = [&](const gpu_surface &surface) -> const gpu_surface * {
-            if (!surface.used.reader_width) return nullptr;
-            for (const auto &[key, other] : surfaces)
-                if (other.color_offset == surface.used.reader_offset && other.width == surface.used.reader_width &&
-                    other.height == surface.used.reader_height && other.color)
-                    return &other;
-            return nullptr;
-        };
-        for (auto &[key, surface] : surfaces) {
-            if (!surface.used.written || !surface.color) continue;
-            bool back = false;
-            const gpu_surface *at = &surface;
-            for (u32 step = 0; step < 8 && at && !back; ++step, at = reader_of(*at)) back = at->used.drawn_back;
-            const bool probe = static_cast<u64>(surface.width) * surface.height <= 32u * 32u && !surface.used.read;
-            const bool tiny = tiny_size(surface.width, surface.height, surface.zeta_offset) && !surface.used.other_shapes &&
-                              surface.used.fed && !surface.used.scene_read && (back || probe) && !shares_memory(surface);
-            tiny_verdicts[usage_key_of(surface)] = tiny;
-            if (tiny == surface.tiny) continue;
-            surface.tiny = tiny;
-            if (surface.sixths != surface_sixths(surface) && !remake_surface(surface, surface_sixths(surface)))
-                surface.tiny = !tiny;
-        }
-    }
-    for (auto &[key, surface] : surfaces) surface.used = {};
-}
-
-// end_usage_frame's rules over the batch's commands before they are drawn: a stage that reads a target reads the one
-// drawn last at its offset, in the batch so far or before it. A target the batch draws back over a larger one (itself,
-// or through the small targets it is drawn into) is tiny now; one it draws with other shapes, reads from scene geometry
-// or feeds from no shrink is not. One the batch leaves undecided (its draw-back in a later batch) keeps its verdict.
-void NVxx_renderer::look_ahead_tiny(const std::vector<NVxx::graphics::render_command> &commands,
-                                    const std::vector<u8> &sampled) {
-    struct usage {
-        bool written{}, other_shapes{}, fed{}, read{}, scene_read{}, drawn_back{};
-        gpu_surface *reader{};
-    };
-    std::unordered_map<gpu_surface *, usage> used;
-    std::unordered_map<u32, gpu_surface *> newest; // by offset: the target drawn last there, as the batch draws
-    const auto source_at = [&](const NVxx::graphics::tex_stage_t &stage) -> gpu_surface * {
-        const u32 color = NVxx::layout_of(stage).color;
-        gpu_surface *found = nullptr;
-        if (const auto at = newest.find(stage.offset); at != newest.end()) found = at->second;
-        else found = newest[stage.offset] = latest_drawn(stage.offset); // the batch's draws there replace it
-        return found && found->color && NVxx::texture_reads_target(color, found->format) ? found : nullptr;
-    };
-    for (size_t i = 0; i < commands.size(); ++i) {
-        const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&commands[i]);
-        if (!draw) continue;
-        gpu_surface *target = find_surface(draw->surface_state);
-        if (!target || !target->color) continue;
-        const bool rectangle = draw->records >= 3 && draw->records <= 6 && draw->parts.empty();
-        const u8 reads = sampled.size() == commands.size() ? sampled[i] : 0xff;
-        for (u32 n = 0; n < 4; ++n) {
-            const auto &stage = draw->stages[n];
-            if (!((reads >> n) & 1) || !(stage.control0 & (1u << 30))) continue;
-            gpu_surface *source = source_at(stage);
-            if (!source) continue;
-            usage &from = used[source], &to = used[target];
-            from.read = true;
-            if (!rectangle) from.scene_read = true;
-            if (from.fed || static_cast<u64>(source->width) * 10 >= static_cast<u64>(target->width) * 19 ||
-                static_cast<u64>(source->height) * 10 >= static_cast<u64>(target->height) * 19)
-                to.fed = true;
-            if (!rectangle || source == target) continue;
-            if (static_cast<u64>(target->width) * target->height > static_cast<u64>(source->width) * source->height)
-                from.drawn_back = true;
-            else if (tiny_size(target->width, target->height, target->zeta_offset))
-                from.reader = target;
-        }
-        usage &mine = used[target];
-        mine.written = true;
-        if (!rectangle) mine.other_shapes = true;
-        newest[target->color_offset] = target;
-    }
-    for (auto &[surface, use] : used) {
-        if (!use.written) continue;
-        bool back = false;
-        const usage *at = &use;
-        for (u32 step = 0; step < 8 && at && !back; ++step) {
-            back = at->drawn_back;
-            const auto next = at->reader ? used.find(at->reader) : used.end();
-            at = next == used.end() ? nullptr : &next->second;
-        }
-        const bool fits = tiny_size(surface->width, surface->height, surface->zeta_offset) && !shares_memory(*surface);
-        bool tiny = surface->tiny;
-        if (!fits || use.other_shapes || use.scene_read) tiny = false;
-        else if (use.fed && back) tiny = true;
-        else continue; // the batch does not settle it
-        if (tiny == surface->tiny) continue;
-        surface->tiny = tiny;
-        if (surface->sixths != surface_sixths(*surface) && !remake_surface(*surface, surface_sixths(*surface)))
-            surface->tiny = !tiny;
-    }
-}
-
 bool NVxx_renderer::shares_memory(const gpu_surface &surface) const {
     if (surface.over_zeta || surface.smaller_alias || surface.format_alias || surface.row_inner) return true;
     for (const auto &[key, other] : surfaces)
@@ -1966,51 +1844,6 @@ bool NVxx_renderer::shares_memory(const gpu_surface &surface) const {
     for (const auto &[key, depth] : depth_targets)
         if (depth.image && depth.zeta_offset == surface.color_offset) return true;
     return false;
-}
-
-// Its image again at another scale, with what it holds (blitted); the old image goes once the GPU is past it.
-bool NVxx_renderer::remake_surface(gpu_surface &surface, u32 sixths) {
-    gpu_surface was = surface;
-    was.twin = nullptr; // stays with surface; the deferred destroy below takes only the old image
-    surface.color = VK_NULL_HANDLE;
-    surface.color_view = surface.color_sample_view = surface.color_eyes_view = surface.color_right_view = VK_NULL_HANDLE;
-    surface.color_order_views = {};
-    surface.color_allocation = nullptr;
-    surface.resolve = VK_NULL_HANDLE;
-    surface.resolve_allocation = nullptr;
-    surface.resolve_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    surface.pixel_set = VK_NULL_HANDLE;
-    surface.pixel_pool = VK_NULL_HANDLE;
-    forget_sample_copy(surface);
-    if (!make_color_image(surface, surface.width, surface.height, sixths)) {
-        gpu_surface *const twin = surface.twin;
-        surface = was;
-        surface.twin = twin;
-        return false;
-    }
-    VkCommandBuffer command = begin_command();
-    image_barrier(command, was.color, VK_IMAGE_ASPECT_COLOR_BIT, was.color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageBlit blit{};
-    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
-    blit.srcOffsets[1] = {static_cast<i32>(scaled(was.width, was.sixths)), static_cast<i32>(scaled(was.height, was.sixths)), 1};
-    blit.dstOffsets[1] = {static_cast<i32>(scaled(surface.width, surface.sixths)),
-                          static_cast<i32>(scaled(surface.height, surface.sixths)), 1};
-    vkCmdBlitImage(command, was.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, surface.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                   &blit, VK_FILTER_LINEAR);
-    submit_and_wait(command);
-    if (display_surface == &surface) display_view = surface.color_view;
-    last_surface = nullptr;
-    defer_destroy([this, old = was]() mutable { destroy_surface(old); });
-    return true;
-}
-
-void NVxx_renderer::untiny_at(u32 offset, const gpu_surface *except) {
-    for (auto &[key, surface] : surfaces)
-        if (surface.tiny && surface.color_offset == offset && &surface != except) {
-            surface.tiny = false;
-            if (surface.sixths != render_sixths) remake_surface(surface, render_sixths);
-        }
 }
 
 void NVxx_renderer::fit_commands(const std::vector<NVxx::graphics::render_command> &commands) {
@@ -2032,7 +1865,8 @@ void NVxx_renderer::render_scale_now() {
     last_surface = nullptr;
     if (!initialized) return;
     const u32 sixths = std::min(requested_sixths, fit_sixths);
-    if (sixths == render_sixths && requested_tiny_scaled == tiny_scaled && requested_draw_both == draw_both) return;
+    if (sixths == render_sixths && requested_draw_both == draw_both &&
+        requested_shrunk == shrunk) return;
     struct census_time {
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~census_time() {
@@ -2043,13 +1877,13 @@ void NVxx_renderer::render_scale_now() {
     } census;
     finish_render();
     render_sixths = sixths;
-    tiny_scaled = requested_tiny_scaled;
     draw_both = requested_draw_both;
+    shrunk = requested_shrunk;
     drop_twins();
     std::vector<gpu_surface> old;
     VkCommandBuffer command = begin_command();
     for (auto &[key, surface] : surfaces) {
-        const u32 sixths_now = surface_sixths(surface);
+        const u32 sixths_now = render_sixths;
         if (!surface.color || surface.sixths == sixths_now) continue;
         gpu_surface was = surface;
         surface.color = VK_NULL_HANDLE;

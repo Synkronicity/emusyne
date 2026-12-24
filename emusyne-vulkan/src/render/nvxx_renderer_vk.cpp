@@ -1316,7 +1316,8 @@ namespace {
 // alone, whether a triangle draw's texture coordinates wrap around a cylinder (nvxx.vert NVXX_CYLINDER_WRAP).
 constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12,
               wrap_bit = 1u << 13, screen_bit = 1u << 14, // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
-              border_bit = 1u << 15; // a stage reads a cube map with a border of its own (stage_border)
+              border_bit = 1u << 15, // a stage reads a cube map with a border of its own (stage_border)
+              step_bit = 1u << 16;   // while shrinking, a screen-shaped draw into a small target, which may be a console_step
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1353,7 +1354,7 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
                            ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
                            ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
     state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
-    // In the target's pixels: a tiny one may be at the console's size (surface_sixths).
+    // In the target's pixels: a small one's copy is at the console's size (gpu_surface twin).
     const gpu_surface *clipped = state.window[0] ? get_surface(draw.surface_state) : nullptr;
     const u32 target_sixths = clipped ? clipped->sixths : render_sixths;
     const u32 across = NVxx::samples_across(draw.surface_state.format) * target_sixths;
@@ -1385,8 +1386,14 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // pipelines of its own so no other draw carries the work; only where a stage could use it, a texture without
         // mipmap reads.
         if (!prepared.screen_shape && render_sixths != scale_one &&
-            !(((tex.filter >> 16) & 0x3f) >= 3 && ((tex.format >> 16) & 0xf) > 1) && screen_shape_draw(draw))
-            prepared.screen_shape = true;
+            !(((tex.filter >> 16) & 0x3f) >= 3 && ((tex.format >> 16) & 0xf) > 1)) {
+            std::array<f32, 4> spans;
+            const auto &into = draw.surface_state;
+            if (screen_shape_draw(draw) ||
+                (shrinking() && tiny_size(NVxx::surface_width(into), NVxx::surface_height(into), into.zeta_offset) &&
+                 flat_pass(draw, spans)))
+                prepared.screen_shape = true;
+        }
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
         // CLAMP_TO_BORDER (address mode 4) to BORDER_COLOR (BORDER_SOURCE, format bit 3, set).
@@ -1417,7 +1424,12 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
         }
     }
-    if (prepared.screen_shape) state.params[15] |= screen_bit;
+    if (prepared.screen_shape) {
+        state.params[15] |= screen_bit;
+        const auto &into = draw.surface_state;
+        if (shrinking() && tiny_size(NVxx::surface_width(into), NVxx::surface_height(into), into.zeta_offset)) [[unlikely]]
+            state.params[15] |= step_bit;
+    }
     return state;
 }
 
@@ -3084,8 +3096,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     for (const auto &command : commands)
         if (!std::holds_alternative<NVxx::graphics::report_capture_t>(command))
             get_surface(NVxx::command_surface(command));
-    const bool noting = detecting();
-    if (noting) [[unlikely]] look_ahead_tiny(commands, work.sampled_targets);
 
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;
@@ -3122,8 +3132,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     if (scale_bias) add_scale_lod_biases(work, states, draws, scale_bias);
     find_fog_writer();
     // Draw both: each draw's state again for its mirror pass into a console-size copy, at twin_state_base on.
-    const bool mirror_on = mirroring();
-    const bool console_sources = mirror_on || detecting(); // small targets may be read at the console's size
+    const bool mirror_on = mirroring(), shrink_on = shrinking();
     const size_t twin_state_base = states.size();
     if (mirror_on) [[unlikely]] {
         states.reserve(twin_state_base * 2);
@@ -3489,6 +3498,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     begin_pass(target);
                     vkCmdClearAttachments(command_buffer, count, clear.data(), 1, &rect);
                     written_since_read |= channels == 0xf;
+                    if (channels == 0xf && !rect.rect.offset.x && !rect.rect.offset.y &&
+                        rect.rect.extent.width >= scaled(target->width, target->sixths) &&
+                        rect.rect.extent.height >= scaled(target->height, target->sixths))
+                        target->console_made = false, target->console_pure = true;
                     in_pass.known = false;
                 }
                 if (channels && channels != 0xf)
@@ -3544,6 +3557,12 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                            ? twin_read::composite
                            : twin_read::none;
         twin_reader_area = static_cast<u64>(target->width) * target->height;
+        // Shrinking: a pass in the screen's own pixels, or into a small target any flat shape.
+        std::array<f32, 4> spans{};
+        const bool small_target = shrink_on && twin_candidate(*target), flat = small_target && flat_pass(command, spans);
+        const bool shrunk_pass = flat || (shrink_on && !small_target && command.records >= 3 && command.records <= 6 &&
+                                          command.parts.empty() && screen_shape_draw(command));
+        u32 shrunk_stages = 0; // read at the console's size (reads_shrunk)
 
         for (u32 stage = 0; stage < 4; ++stage) {
             if (!((sampled >> stage) & 1) || !(command.stages[stage].control0 & (1u << 30))) continue;
@@ -3673,6 +3692,15 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         } else if (reads_wide(*source, *target, read)) {
                             if (wide_stale(*source)) end_pass();
                             if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
+                        } else if (shrink_on && layout.levels < 2 && layout.width == source->width && layout.height == source->height &&
+                                   ((source->console_made && source->sixths != scale_one && smooth_read(read)) ||
+                                    (shrunk_pass && reads_shrunk(*source, *target, read)))) [[unlikely]] {
+                            if (wide_stale(*source)) end_pass();
+                            if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) {
+                                views[stage] = view;
+                                shrunk_stages |= 1u << stage;
+                                set_drawn_scale(states[draw.state_index].tex_info[stage], scale_one);
+                            }
                         } else if (layout.linear && layout.width <= source->width && layout.height <= source->height &&
                                    (layout.width < source->width || layout.height < source->height)) [[unlikely]] {
                             // A linear texture smaller than the target it was drawn in ends at its own edge, where its
@@ -3728,21 +3756,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     image_barrier(command_buffer, source->color, VK_IMAGE_ASPECT_COLOR_BIT,
                                   source->color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
-                if (noting) [[unlikely]] {
-                    note_read(*source, *target, command);
-                    // A mipmapped texture's smaller levels are targets of their own (chain_levels): read with it. They
-                    // keep the scale of the level above, never tiny: a texture's levels at two scales pick the wrong
-                    // level (Karaoke Revolution draws its stage screen's mip levels 02F69000 and 02F71000 from 02F49000).
-                    if (NVxx::layout_of(command.stages[stage]).levels > 1) {
-                        std::array<gpu_surface *, 13> levels{};
-                        const u32 count = chain_levels(command.stages[stage], (command.stages[stage].format >> 8) & 0xff, levels);
-                        for (u32 level = 1; level < count; ++level)
-                            if (levels[level]) {
-                                note_read(*levels[level], *target, command);
-                                levels[level]->used.scene_read = true;
-                            }
-                    }
-                }
                 // A mipmapped read of a target at another scale than the draw's: its texels a pixel are the console's
                 // times the scales' ratio, so its level of detail is offset by the ratio's log2 to take the console's
                 // level (Yager's normal map, drawn at the console's size from its height map at the render scale).
@@ -3755,11 +3768,35 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 }
             }
         }
+        // A step of a glow's or a blur's chain, from pictures shrunk to the console's size into a small target (reads_shrunk):
+        // each of the card's pixels is what the card makes it, all its finer pixels reading where the card reads (flag bit
+        // 25, nvxx_stage.glsl). Read between the shrunk texels instead, each step of a blur softened the picture again
+        // (Crash Tag Team Racing's).
+        bool console_step = shrunk_pass && shrunk_stages && draw.screen_shape && small_target;
+        for (u32 stage = 0; console_step && stage < 4; ++stage)
+            if (((sampled & ~shrunk_stages) >> stage & 1) && (command.stages[stage].control0 & (1u << 30)) &&
+                sampled_surface(command.stages[stage]))
+                console_step = false; // it reads one at the render scale too
+        if (small_target && command.rs.color_mask) [[unlikely]] {
+            const auto &rs = command.rs;
+            const bool whole = flat && command.records == 4 && rs.color_mask == 0x01010101 && !rs.alpha_test_enable &&
+                               !rs.depth_test_enable && !rs.stencil_test_enable &&
+                               (!rs.blend_enable || (rs.blend_sfactor == 1 && rs.blend_dfactor == 0 &&
+                                                     (rs.blend_equation & 0xffff) == 0x8006)) &&
+                               spans[0] <= 0.5f && spans[1] <= 0.5f && spans[2] >= static_cast<f32>(target->width) - 0.5f &&
+                               spans[3] >= static_cast<f32>(target->height) - 0.5f; // nothing drawn before shows through
+            if (console_step) {
+                target->console_made = true;
+                target->console_pure = target->console_pure || whole;
+            } else {
+                target->console_made = target->console_made && !whole;
+                target->console_pure = false;
+            }
+        }
         // Above 1x, FILTER's LOD bias with the render scale's (add_scale_lod_biases).
         if (draw.scaled_stages && ctx->sampler_lod_bias && !mirror_pass) [[unlikely]]
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
-        if (noting) [[unlikely]] note_write(*target, command);
         // A target of the console's size reads its textures as at 1x: the nearest filter takes the texel of the console's
         // its coordinate lies in, at that texel's centre, where a finer one's edge lay half a texel off (Need for Speed:
         // Most Wanted's depths packed in colors). So through a filter that takes one texel of a mipmapped texture's first
@@ -3893,8 +3930,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         // nvxx.vert: an untextured fill's edges on pixel centres cover those pixels whole.
                         bool textured = false;
                         for (u32 stage = 0; stage < 4; ++stage) textured = textured || (command.stages[stage].control0 & (1u << 30)) != 0;
+                        if (console_step) [[unlikely]] push.flags |= 0x2000000u;
                         // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
-                        if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
+                        if (!console_step && !joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
                             command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
                             // In a small target, an effect the title builds from its own last one (Knight's Apprentice's
                             // ripples), every such rectangle is a picture.
@@ -3909,10 +3947,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                                              ((info[2] & stage_mipmapped) ? 1u << 14 : 0u);
                                     // A picture kept at the console's size has the console's steps in it: Splinter Cell:
                                     // Double Agent lays 64x64 and 32x32 glows over its scene half a texel in.
-                                    if (console_sources) [[unlikely]]
+                                    if (mirror_on) [[unlikely]]
                                         if (const gpu_surface *source = sampled_surface(command.stages[stage]);
                                             source && source->sixths == scale_one)
                                             push.pass_sizes[stage] = 0;
+                                    if ((shrunk_stages >> stage) & 1) [[unlikely]] push.pass_sizes[stage] = 0;
                                 }
                             // One rectangle of a texture's own texels: a sprite, smoothed inside as before (bit 24), not
                             // read by the card's pixels as a draw of many is (nvxx_stage.glsl).
