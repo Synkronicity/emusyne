@@ -5643,6 +5643,26 @@ u32 core::finish_frame() {
                          "%.1f resolves into the front buffer\n",
                          static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited,
                          flips / std::max(wall, 1e-9), fronts / std::max(wall, 1e-9));
+            // XBOX360_SHOW_PA=ea[,ea...] (a debugging aid): each address's translation now, as thread 0 would make it (for
+            // XBOX360_HW_WATCH, which takes physical addresses), and the doubleword there.
+            if (const char *show = test_env("XBOX360_SHOW_PA"); show && *show && ram) {
+                for (const char *p = show; *p;) {
+                    char *end{};
+                    const u64 ea = std::strtoull(p, &end, 16);
+                    if (end == p) break;
+                    PPC::core *was = running;
+                    if (!tls_cpu) running = &threads[0];
+                    const translation tr = translate(ea, access::read);
+                    running = was;
+                    if (tr.what == translation::kind::ram && tr.physical + 8 <= RAM_SIZE)
+                        std::fprintf(stderr, "[xbox360] show pa: %08llx -> %08llx: %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                                     static_cast<unsigned long long>(ea), static_cast<unsigned long long>(tr.physical), ram[tr.physical],
+                                     ram[tr.physical + 1], ram[tr.physical + 2], ram[tr.physical + 3], ram[tr.physical + 4],
+                                     ram[tr.physical + 5], ram[tr.physical + 6], ram[tr.physical + 7]);
+                    else std::fprintf(stderr, "[xbox360] show pa: %08llx -> none (%s)\n", static_cast<unsigned long long>(ea), tr.why ? tr.why : "");
+                    p = *end == ',' ? end + 1 : end;
+                }
+            }
             // The frame-time ring's pictures over the stretch (perf_report's, as the overlay's graph
             // takes them): how many, their mean and longest machine time.
             {
