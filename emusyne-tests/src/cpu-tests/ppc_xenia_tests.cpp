@@ -54,7 +54,9 @@
 #include <csignal>
 #if defined(_WIN32)
 #include <windows.h>
+#include <chrono>
 #include <immintrin.h>
+#include <thread>
 #else
 #include <pthread.h>
 #include <sys/mman.h>
