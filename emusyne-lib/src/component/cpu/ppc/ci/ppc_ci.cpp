@@ -3,6 +3,7 @@
 #include "ppc_ci_fault.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
+#include "helpers/window_segment.h"
 #include "helpers/jit_guards.h"
 
 #if defined(__APPLE__)
@@ -1940,6 +1941,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
     // chain is not entered (free running's native code would not see it).
     std::atomic_signal_fence(std::memory_order_seq_cst);
+    set_window_base(er->window);
     if (!tls.kicked) {
         if (!PPC_CI_SETJMP(er->jump)) {
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -2136,6 +2138,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
     to->aperture = t.aperture, to->window = t.window;
+    set_window_base(to->window);
     to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
@@ -2172,7 +2175,16 @@ void engine::link_fill(cell *link, void *const *p) {
     if (__atomic_load_n(&link->p.raw, __ATOMIC_ACQUIRE) != 0) return;
     const auto found = e->by_cells.find(reinterpret_cast<uintptr_t>(p[-2]));
     if (found == e->by_cells.end()) return;
+    // The block this leaves dropped meanwhile (its page written while a thread ran it): not linked. Its cells go once the thread
+    // is out, and a link kept in the other block's list would be written there when that gets its native code (link_native):
+    // memory freed, and by then perhaps another's.
+    auto from = e->by_cells.upper_bound(reinterpret_cast<uintptr_t>(link));
+    if (from == e->by_cells.begin()) return;
+    const block *const source = std::prev(from)->second;
+    if (link < source->cells.get() || link >= source->cells.get() + source->cell_count) return;
     block *const t = found->second;
+    // (Of one page, so that they go together: not where the page's address shows another now.)
+    if (source->physical >> 12 != t->physical >> 12) return;
     t->links_in.push_back(link);
     __atomic_store_n(&link->p.raw, reinterpret_cast<u64>(t->native ? t->native->P() : t->P()), __ATOMIC_RELEASE);
     ++e->ci_links;

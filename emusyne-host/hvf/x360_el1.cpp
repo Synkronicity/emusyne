@@ -52,6 +52,7 @@ extern "C" const char __executable_start, _end;
 #endif
 
 #if defined(X360_EL1_BOARD)
+#include "helpers/window_segment.h"
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -674,6 +675,18 @@ void prepare_workers() {
         for (auto &t : workers.threads)
             if (t.joinable()) t.join();
         return;
+    }
+#endif
+#if defined(_WIN32) || defined(EMUSYNE_HAS_KVM)
+    // The guest's window as a segment's base (helpers/window_segment.h; XBOX360_WINDOW_SEGMENT=0, a test switch: by its register):
+    // FS in WHP's VM, GS in KVM's (FS is the C library's thread there; CR4.FSGSBASE is on, and a VP's GS base stays its own over
+    // an exit).
+    if (const char *v = std::getenv("XBOX360_WINDOW_SEGMENT"); !(v && v[0] == '0')) {
+#if defined(_WIN32)
+        if (whp::fsgsbase()) g_window_segment = window_segment::fs;
+#else
+        g_window_segment = window_segment::gs;
+#endif
     }
 #endif
     g_cpu_workers.host = &workers;
