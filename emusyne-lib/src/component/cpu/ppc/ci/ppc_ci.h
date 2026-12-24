@@ -212,6 +212,8 @@ struct hot_counters {
     // Guard exits by what made the context off: MSR[FP] clear, FPSCR[RN] not nearest, FPSCR[NI],
     // MSR[VEC] clear, VSCR[NJ] clear.
     u64 guard_why[5]{};
+    // Units' guards inside blocks whose unavailable interrupt the loop raised (AArch64).
+    u64 unit_traps{};
     // Chains entered at a folded PC (key folding).
     u64 folded_entries{};
     // Kicks that armed a chain's pages (the vCPU stopped outside native code), and the time disarming took after (the

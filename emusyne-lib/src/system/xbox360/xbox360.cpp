@@ -2587,12 +2587,12 @@ void core::setup_ci() {
         physical = static_cast<u32>(t.physical);
         return true;
     };
-    // XBOX360_FAULT_DIRECT=1: a storage interrupt native code's access raises taken at the site (core::data_fault), not by
-    // the interpreter's run of the instruction and its throw (~12 VM exits each). Off by default for now: with it Tomb Raider
-    // stands still at frame ~2,774 in four runs of five (the GPU given nothing more, every thread idle, nothing pending), and
-    // with the site's delivery held 80 us (XBOX360_FAULT_DIRECT_SPIN_US=80), as long as the throw took, it does not: a
-    // timing race elsewhere that a fast fault opens, being looked for (2026-12-24). Its CPU saving was 1-2%.
-    if (test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '1')
+    // A storage interrupt native code's access raises, taken at the site (core::data_fault): the fault handler delivers it and
+    // the chain goes on at the guest's handler, not by leaving native code to run the instruction again in the interpreter, whose
+    // throw of it cost ~12 VM exits for the unwinder each. XBOX360_FAULT_DIRECT=0: the interpreter's, as before. Tomb Raider's
+    // stall at frame ~2,775, which a fast fault opens, is its streamer's, with reads answered at once: its title gets the
+    // drive's own pace (disc_drive_timing).
+    if (!(test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '0'))
         m.data_fault = [](void *opaque, PPC::core &c, u64 ea, bool write) { return static_cast<core *>(opaque)->data_fault(c, ea, write); };
     m.data_would_fault = [](void *opaque, PPC::core &, u64 ea, bool write) {
         return static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read).what == translation::kind::fault;
@@ -5436,6 +5436,21 @@ void core::stall_report(u64 now) {
                              free_parked[t] ? 1 : 0);
         }
     }
+    // Each SATA port's drive: its status, a read the host has not finished (late), a transfer staged and how far it moved, its
+    // interrupt line, the bus master's command and status, the transfer's hold (sata_delays); the disc reader's reads asked
+    // and over. (Whether a stall is a read stuck in the machine or an interrupt the guest never acted on.)
+    for (u32 n = 0; n < 2; ++n) {
+        SATA::port &p = n ? sata_hdd : sata_dvd;
+        const ATA::core &d = p.drive;
+        u32 asked = 0, done = 0;
+        if (!n) disc_reads.counts(asked, done);
+        std::fprintf(stderr, "[xbox360 hitch]   %s: status %02x late %u, dma pending %d at %zu of %zu, irq %d taken %d seen %d; bus master command %02x "
+                             "status %02x; hold due %lld us released %d; reader asked %u done %u\n",
+                     p.name, d.status, static_cast<u32>(d.late), d.dma_pending, d.dma_position, d.dma_data.size(), d.irq, d.irq_taken, p.irq_seen,
+                     p.dma.command, p.dma.status,
+                     sata_delays[n].due ? static_cast<long long>((static_cast<i64>(sata_delays[n].due) - static_cast<i64>(machine_cycles)) / 3200) : -1,
+                     sata_delays[n].released, asked, done);
+    }
     // The waits that end a turn or a sleep, as microseconds from now (-1: none): each core's timer and slice end, each
     // thread's decrementer and park; the timeline against the frame's end; the device and GPU threads' places.
     const auto us = [&](u64 at) -> long long {
@@ -5709,6 +5724,30 @@ u32 core::finish_frame() {
                          "%.1f resolves into the front buffer\n",
                          static_cast<unsigned long long>(frames), wall, machine, 100.0 * machine / std::max(wall, 1e-9), waited,
                          flips / std::max(wall, 1e-9), fronts / std::max(wall, 1e-9));
+            // XBOX360_SHOW_PA=ea[,ea...] (a debugging aid): each address's translation now, as thread 0 would make it (for
+            // XBOX360_HW_WATCH, which takes physical addresses), and the doubleword there.
+            if (const char *show = test_env("XBOX360_SHOW_PA"); show && *show && ram) {
+                for (const char *p = show; *p;) {
+                    char *end{};
+                    const u64 ea = std::strtoull(p, &end, 16);
+                    if (end == p) break;
+                    // As each thread would make it (each core's TLB its own).
+                    char line[512];
+                    int at = std::snprintf(line, sizeof line, "[xbox360] show pa: %08llx:", static_cast<unsigned long long>(ea));
+                    for (u32 t = 0; t < THREADS && at < static_cast<int>(sizeof line) - 48; ++t) {
+                        PPC::core *was = running, *was_tls = tls_cpu;
+                        running = tls_cpu = &threads[t];
+                        const translation tr = translate(ea, access::read);
+                        running = was, tls_cpu = was_tls;
+                        if (tr.what == translation::kind::ram && tr.physical + 4 <= RAM_SIZE)
+                            at += std::snprintf(line + at, sizeof line - at, " t%u %08llx=%02x%02x%02x%02x", t, static_cast<unsigned long long>(tr.physical),
+                                                ram[tr.physical], ram[tr.physical + 1], ram[tr.physical + 2], ram[tr.physical + 3]);
+                        else at += std::snprintf(line + at, sizeof line - at, " t%u none", t);
+                    }
+                    std::fprintf(stderr, "%s\n", line);
+                    p = *end == ',' ? end + 1 : end;
+                }
+            }
             // The frame-time ring's pictures over the stretch (perf_report's, as the overlay's graph
             // takes them): how many, their mean and longest machine time.
             {
