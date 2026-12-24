@@ -3032,6 +3032,7 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         counts.presents = xbox_window_presents;
         counts.unshown = xbox_pictures_unshown;
         counts.refresh_ns = vrr_display ? 0 : g_display_cycle_ns.load(std::memory_order_relaxed);
+        counts.pipelines = jsm::render_census.pipelines.load(std::memory_order_relaxed);
         g_xbox_render_scale_shown = xbox_auto_scale.follow(counts, fits, frame_limit);
     }
     // Auto stepping with the GPU's load changes scale as the game plays: its targets come from kept, pooled memory.

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 #include "helpers/int.h"
 #include "helpers/render_scale.h"
 
@@ -57,7 +58,8 @@ struct auto_scale {
     // scanout's start changes, a game that flips by PCRTC_START: Riddick.
     struct counts {
         u64 now_ns{}, frames{}, vblanks{}, behind{}, gpu_wait_ns{}, machine_wait_ns{}, gpu_busy_ns{}, gpu_timed{},
-            cycles{}, idle{}, fence{}, board{}, flips{}, starts{}, overlay{}, presents{}, unshown{}, refresh_ns{};
+            cycles{}, idle{}, fence{}, board{}, flips{}, starts{}, overlay{}, presents{}, unshown{}, refresh_ns{},
+            pipelines{}; // draws' own, built so far
     };
     u32 follow(const counts &c, u32 fits, u32 limit = 0);
     void reset() { *this = {}; }
@@ -81,6 +83,13 @@ private:
     i32 trial{};
     u32 trial_from{}, trial_looks{};
     f64 trial_fps{}, trial_after{};
+    // A step down while draws' own pipelines were being built says nothing of the scale: the general ones that draw meanwhile
+    // are slow on some GPUs. Taken back once the burst is over (Halo 2's first play on an Intel UHD, two bursts of 40 in 15 s,
+    // stayed at 1x). A burst is four in two looks: one now and then slows nothing, and would have the scale go up and down
+    // with each on a GPU too slow for it.
+    bool doubtful{};
+    u32 before_burst{}; // the cap ahead of the first such step
+    u64 built{}, burst_ns{}; // those built in the last look; the last look in a burst
 };
 
 inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
@@ -92,6 +101,8 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
     if (c.now_ns - look.now_ns < 2'000'000'000ull) return shown(fits);
     const counts was = look;
     look = c;
+    const u64 built_before = std::exchange(built, c.pipelines >= was.pipelines ? c.pipelines - was.pipelines : 0);
+    if (built + built_before >= 4) burst_ns = c.now_ns;
     const u64 vblanks = c.frames >= was.frames ? c.frames - was.frames : 0;
     // A window the machine hardly ran (paused): nothing to judge, and its time does not count toward a retry or
     // a probe, or a pause would raise the scale and the game would drop it again once running.
@@ -146,6 +157,7 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
         fenced * 20 < ran && machine_waited < 0.05 && (timed ? gpu_busy * more < 0.6 : gpu_waited * more < 0.9);
     const char *const load_said = timed ? "the GPU busy" : "the render thread waiting on the GPU";
     const u32 was_cap = cap;
+    const bool in_burst = burst_ns && c.now_ns - burst_ns < 5'000'000'000ull;
     if (settling) {
         settling = false;
         last_fps = 0.0;
@@ -155,6 +167,8 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
     if (vblanks >= 30 && ((gpu_bound && (behind || window_behind)) || fence_held || render_held)) {
         if (current > scale_steps[0]) {
             retry_s = raised_ns && c.now_ns - raised_ns < 30'000'000'000ull ? std::min(retry_s * 2.0, 120.0) : 15.0;
+            if (in_burst && !doubtful) before_burst = cap;
+            doubtful = in_burst;
             cap = scale_step_below(current);
             raised_ns = 0;
             if (gpu_bound && behind)
@@ -173,6 +187,12 @@ inline u32 auto_scale::follow(const counts &c, u32 fits, u32 limit) {
         }
         trial = 0;
         quiet_ns = c.now_ns;
+    } else if (doubtful && !in_burst) {
+        doubtful = false;
+        trial = 0;
+        cap = before_burst;
+        raised_ns = quiet_ns = c.now_ns;
+        std::fprintf(stderr, "[xbox] render scale Auto: %.3gx again, the game's shaders built\n", shown(fits) / 6.0);
     } else if (trial && ++trial_looks < 2) {
         trial_after = fps;
     } else if (trial) {
