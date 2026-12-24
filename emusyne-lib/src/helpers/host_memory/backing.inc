@@ -138,6 +138,20 @@ bool page_table_write_fault(u32 physical) {
 
 static void revoke_write_aliases(u32 page);
 
+// Edits that reach the guest's other CPUs together, 32 at a time (the backend's hold, where it has one): next() before each.
+struct held_edits {
+    u32 edits{};
+    static void hold(bool on) { if (g_backing.backend.hold) g_backing.backend.hold(g_backing.backend.opaque, on); }
+    void next() {
+        if (edits % 32 == 0) {
+            if (edits) hold(false);
+            hold(true);
+        }
+        ++edits;
+    }
+    ~held_edits() { if (edits) hold(false); }
+};
+
 bool write_log_reprotect(const u64 *bits, size_t pages) {
     [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
@@ -146,27 +160,20 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
 #endif
     // Neighbouring pages are protected with one call: each call over a lone page splits RAM's
     // mapping in the kernel.
-    // Sixteen pages at a time reach the other CPUs together: each page had asked them all twice (RAM's own mapping, then the
-    // guest's window onto it).
-    struct held_edits {
-        u32 pages{};
-        static void hold(bool on) { if (g_backing.backend.hold) g_backing.backend.hold(g_backing.backend.opaque, on); }
-        held_edits() { hold(true); }
-        ~held_edits() { hold(false); }
-        void one_more() { if (++pages % 16 == 0) hold(false), hold(true); }
-    } edits;
+    held_edits edits; // (each page had asked the other CPUs twice: RAM's own mapping, then the guest's window onto it)
     u32 run = 0, run_pages = 0;
     const auto protect_run = [&] {
         if (!run_pages) return true;
+        edits.next();
         if (protect_memory(g_backing.ram + (static_cast<u64>(run) << 12), static_cast<size_t>(run_pages) << 12,
                            PROT_READ) != 0)
             return false;
         for (u32 page = run; page < run + run_pages; ++page) {
             g_write_log.protected_page[page] = 1;
             g_backing.protection.hold(page, host_memory::ram_protection::write_log);
+            edits.next();
             revoke_write_aliases(page);
             g_counters.write_log_protections++;
-            edits.one_more();
         }
         run_pages = 0;
         return true;

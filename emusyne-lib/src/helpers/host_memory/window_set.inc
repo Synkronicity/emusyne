@@ -204,6 +204,7 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
     if ((!vcpu().window_pool && g_context_set.all.empty()) || end <= begin) return;
     const u32 first = begin >> 12, last = std::min<u32>((end - 1) >> 12, ram_page_count() - 1);
     if (first > last) return;
+    held_edits edits;
     if (write_only)
         for (u32 w = first >> 6; w <= last >> 6 && w < write_only->size(); ++w) {
             u64 bits = (*write_only)[w];
@@ -212,6 +213,7 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
             for (; bits; bits &= bits - 1) {
                 const u32 page = w * 64 + static_cast<u32>(__builtin_ctzll(bits));
                 if (write_alias_possible(page)) g_counters.pending_write_revokes++;
+                edits.next();
                 revoke_write_aliases(page);
             }
         }
@@ -234,6 +236,7 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
                 if (context->alias_listed[linear] == page + 1) context->alias_listed[linear] = 0;
                 if (__atomic_load_n(&context->physical_page[linear], __ATOMIC_ACQUIRE) == page + 1 &&
                     context->mapping_flags[linear]) {
+                    edits.next();
                     revoke_linear_view(context, linear);
                     g_counters.pending_revokes++;
                 }
