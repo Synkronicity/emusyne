@@ -5008,6 +5008,9 @@ void core::profile_begin() {
                 line_sample &s = profile_line.emplace_back();
                 s.ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - profile_began).count());
                 for (u32 t = 0; t < 8; ++t) s.where[t] = static_cast<u8>(free_where[t == 7 ? GPUT : t].load(std::memory_order_relaxed));
+                // (A held ring's poll that passes goes on with the ring's commands: at work then, not held.)
+                if (s.where[7] == 14 && !xenos_gpu.cp.held()) s.where[7] = 12;
+                if (s.where[7] == 3 && xenos_gpu.cp.held()) s.where[7] = 14;
                 for (u32 t = 0; t < THREADS; ++t) s.pc[t] = std::atomic_ref<u32>(threads[t].profile_pc).load(std::memory_order_relaxed);
                 s.flips = static_cast<u32>(perf_flips.load(std::memory_order_relaxed));
                 s.frame = static_cast<u32>(frames);
