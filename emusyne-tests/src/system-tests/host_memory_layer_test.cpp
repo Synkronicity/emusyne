@@ -42,6 +42,14 @@
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
+// The RAM write log's part the layer calls (helpers/ram_write_log.h): the pages a caught store was told of.
+namespace jsm {
+static struct {
+    std::vector<size_t> pages;
+    void stored(size_t page) { pages.push_back(page); }
+} g_ram_write_log;
+}
+
 namespace layer_test {
 
 // A guest that is not x86: the binding the layer needs, and a policy that records what it is told.
@@ -73,6 +81,7 @@ struct mapping_backend {
     i32 (*protect)(void *, void *address, size_t bytes, i32 protection){};
     i32 (*unmap)(void *, void *address, size_t bytes){};
     i32 (*commit)(void *, void *address, size_t bytes){};
+    void (*settle)(void *){};
 };
 
 static constexpr u32 WINDOW_VIEWS = 2;
@@ -177,6 +186,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical, void *ent
 
 #include "helpers/host_memory/backing.inc"
 #include "helpers/host_memory/aperture.inc"
+#include "helpers/host_memory/watch.inc"
 #include "helpers/host_memory/window_set.inc"
 #include "helpers/host_memory/fault.inc"
 #include "helpers/host_memory/lifecycle.inc"
@@ -513,7 +523,9 @@ static int run() {
     g_calls.clear();
     CHECK(write_log_reprotect(bits, 256) && write_log_protected(5 << 12));
     CHECK(called('p', g_backing.ram + 5 * 4096, 4096, PROT_READ));
+    jsm::g_ram_write_log.pages.clear();
     CHECK(page_table_write_fault(5 << 12) && !write_log_protected(5 << 12));
+    CHECK(jsm::g_ram_write_log.pages == std::vector<size_t>{5}); // told of the store at once
     CHECK(called('p', g_backing.ram + 5 * 4096, 4096, PROT_READ | PROT_WRITE) && g_policy.write_fault_pages.back() == 5);
     u64 fetched[(1u << 20) / 4096 / 64]{};
     CHECK(write_log_fetch(fetched, 256) && fetched[0] == (u64{1} << 5));
