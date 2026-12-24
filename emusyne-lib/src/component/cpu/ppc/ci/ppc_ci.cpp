@@ -1385,7 +1385,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         c.fn = sf ? pick_bc_modes<true>(bo, kind, lk, keyed) : pick_bc_modes<false>(bo, kind, lk, false);
         return c.fn != nullptr;
     }
-    if (!engine::in_place()) return false;
+    const bool place = engine::in_place();
+    // XBOX360_EXEC_CELLS=1 (a test switch): the register-only instructions below get their cell where chains do not go on in
+    // place too; it continues the block (CI_NEXT2) unless the instruction changed the PC or a mode chains are entered by, and
+    // only then needs going on in place (without it, the chain leaves there). With going on in place off on macOS they are
+    // exits each (Mass Effect's icbi and tlbiel, Red Dead's FP and VMX). Off by default for now: it opens the same timing race
+    // as going on in place and faults at the site (Skyrim stood still 1 of 6, Tomb Raider 1 of 4 at frame 2,775, 2026-12-24).
+    static const bool exec_cells = test_env("XBOX360_EXEC_CELLS") && test_env("XBOX360_EXEC_CELLS")[0] == '1';
+    if (!place && !exec_cells) return false;
     const auto whole = [&](handler h) {
         c.fn = h;
         c.p.raw = reinterpret_cast<u64>(e->exec);
@@ -1401,6 +1408,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         out.charge_back = true;
         return true;
     }
+    if (!place) return false;
     // Those that change translations: the chain goes on from the next instruction as after a change of mode.
     if (id == op_id::tlbiel || id == op_id::tlbie || id == op_id::slbie || id == op_id::slbia || id == op_id::slbmte) {
         whole(&h_msr_leave);
@@ -1670,11 +1678,73 @@ void engine::finish_slice(core &c, run_state &rs) {
     rs.budget -= static_cast<i64>(n);
 }
 
+// XBOX360_FAULT_VERIFY=1 (a test switch): a native access the guest's translation refuses leaves for the interpreter as
+// before faults were taken at the site, and its run of the instruction is checked against what the site would have
+// raised: a storage interrupt at that instruction, DAR the native access's address (=12: every register, against the site's
+// own delivery, with XBOX360_FAULT_DIRECT=1). What differs is printed.
+static bool fault_verify() {
+    static const bool on = std::getenv("XBOX360_FAULT_VERIFY") && std::getenv("XBOX360_FAULT_VERIFY")[0] == '1';
+    return on;
+}
+static thread_local struct { u64 pc; u64 ea; u32 word; bool write, armed, delivered; } fault_check{};
+static thread_local regs_t fault_direct_regs{}; // what the site's delivery left (XBOX360_FAULT_VERIFY=12)
+static std::atomic<u64> fault_regs_differ{};
+static std::atomic<u64> fault_checks{}, fault_none{}, fault_dar{};
+
 u64 engine::step(core &c, run_state &rs) {
     if (profile) c.profile_pc = static_cast<u32>(c.regs.pc);
+    const bool checking = fault_check.armed && fault_check.pc == c.regs.pc;
+    fault_check.armed = false;
     const u64 n = c.run(1);
     rs.budget -= static_cast<i64>(n);
     tls.hot.interpreted += n;
+    if (checking) {
+        const u64 k = fault_checks.fetch_add(1, std::memory_order_relaxed);
+        const bool storage = (c.regs.pc & 0xffff) == 0x300 || (c.regs.pc & 0xffff) == 0x380;
+        const bool taken = storage && c.regs.srr0 == fault_check.pc;
+        if (!taken) {
+            const u64 m = fault_none.fetch_add(1, std::memory_order_relaxed);
+            if (m < 40 || (m & (m - 1)) == 0)
+                std::fprintf(stderr, "[fault-verify] %llu: native %s of %08llx at %llx (word %08x): the interpreter took no storage "
+                                     "interrupt (pc now %llx, msr %llx, %llu of %llu checked)\n",
+                             static_cast<unsigned long long>(m + 1), fault_check.write ? "write" : "read",
+                             static_cast<unsigned long long>(fault_check.ea), static_cast<unsigned long long>(fault_check.pc), fault_check.word,
+                             static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.msr),
+                             static_cast<unsigned long long>(m + 1), static_cast<unsigned long long>(k + 1));
+        } else if (fault_check.delivered) {
+            // Field by field against the site's delivery.
+            const regs_t &d = fault_direct_regs, &r = c.regs;
+            char what[512]{};
+            size_t at = 0;
+            const auto note = [&](const char *name, u64 a, u64 b) {
+                if (a != b && at < sizeof what - 64) at += std::snprintf(what + at, sizeof what - at, " %s %llx/%llx", name, static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
+            };
+            note("pc", d.pc, r.pc), note("msr", d.msr, r.msr), note("srr0", d.srr0, r.srr0), note("srr1", d.srr1, r.srr1);
+            note("dar", d.dar, r.dar), note("dsisr", d.dsisr, r.dsisr), note("lr", d.lr, r.lr), note("ctr", d.ctr, r.ctr);
+            note("xer", d.xer, r.xer), note("cr", d.cr_value(), r.cr_value()), note("fpscr", d.fpscr, r.fpscr), note("vscr", d.vscr, r.vscr);
+            note("reserved", d.reserved, r.reserved), note("reserve_ea", d.reserve_ea, r.reserve_ea);
+            for (unsigned g = 0; g < 32; ++g) {
+                char n[8]; std::snprintf(n, sizeof n, "r%u", g); note(n, d.gpr[g], r.gpr[g]);
+                std::snprintf(n, sizeof n, "f%u", g); note(n, d.fpr[g], r.fpr[g]);
+            }
+            for (unsigned v = 0; v < 128; ++v)
+                if (std::memcmp(&d.vr[v], &r.vr[v], sizeof d.vr[v])) { char n[8]; std::snprintf(n, sizeof n, "v%u", v); note(n, 1, 0); }
+            if (at) {
+                const u64 m = fault_regs_differ.fetch_add(1, std::memory_order_relaxed);
+                if (m < 60 || (m & (m - 1)) == 0)
+                    std::fprintf(stderr, "[fault-verify] %llu: native %s of %08llx at %llx (word %08x): site/interpreter differ:%s\n",
+                                 static_cast<unsigned long long>(m + 1), fault_check.write ? "write" : "read",
+                                 static_cast<unsigned long long>(fault_check.ea), static_cast<unsigned long long>(fault_check.pc), fault_check.word, what);
+            }
+        } else if ((c.regs.dar & 0xffffffffull) != fault_check.ea) {
+            const u64 m = fault_dar.fetch_add(1, std::memory_order_relaxed);
+            if (m < 40 || (m & (m - 1)) == 0)
+                std::fprintf(stderr, "[fault-verify] %llu: native %s of %08llx at %llx (word %08x): the interpreter's DAR %llx (DSISR %llx)\n",
+                             static_cast<unsigned long long>(m + 1), fault_check.write ? "write" : "read",
+                             static_cast<unsigned long long>(fault_check.ea), static_cast<unsigned long long>(fault_check.pc), fault_check.word,
+                             static_cast<unsigned long long>(c.regs.dar), static_cast<unsigned long long>(c.regs.dsisr));
+        }
+    }
     return n;
 }
 
@@ -3628,7 +3698,8 @@ bool engine::guest_pc_at(u64 native_pc, u64 &guest_pc) {
 }
 
 // Whether an instruction touches memory at every address: lvrx and stvrx at a quadword's start move no byte and cannot fault, where
-// native code may read the quadword all the same (its fault is then none of the guest's).
+// native code may read the quadword all the same (its fault is then none of the guest's: Tomb Raider's lvrx at 8012cf58, its
+// address on a page boundary, stood the game still once that was raised as a storage interrupt).
 static bool always_accesses(u32 word) {
     const op_entry *const e = decode(word);
     const op_id id = e ? vmx_base(e->id) : op_id::none;
@@ -3696,10 +3767,22 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // The guest's own translation refuses it (a page the kernel has not mapped yet, or a store to one read-only): the
     // storage interrupt taken here and the chain goes on at the handler, as after the interpreter's run of the
     // instruction (which raises it by a throw: ~12 exits from the VM to the host each, for libunwind's lookups).
-    // (Not one that may touch nothing: the interpreter's run knows.)
-    const u32 word_at = sg.physical + 4 * instruction;
-    if (!forced_slow && !outside && m.data_fault && m.ram(m.opaque) && always_accesses(load_be32(m.ram(m.opaque) + word_at)) &&
-        m.data_fault(m.opaque, c, linear, write)) {
+    if (fault_verify()) {
+        if (!forced_slow && !outside && m.data_would_fault && m.data_would_fault(m.opaque, c, linear, write)) {
+            const u8 *ram = m.ram(m.opaque);
+            const u32 at_physical = sg.physical + 4 * instruction;
+            fault_check = {c.regs.pc, linear, ram ? load_be32(ram + at_physical) : 0, write, true, false};
+            // =12: the site's delivery made on the registers, kept, and undone for the interpreter's run.
+            static const bool full = std::getenv("XBOX360_FAULT_VERIFY")[0] == '1' && std::getenv("XBOX360_FAULT_VERIFY")[1] == '2';
+            if (full && m.data_fault) {
+                const regs_t before = c.regs;
+                if (m.data_fault(m.opaque, c, linear, write)) fault_direct_regs = c.regs, fault_check.delivered = true;
+                c.regs = before;
+            }
+        }
+    } else if (!forced_slow && !outside && m.data_fault && m.ram(m.opaque) &&
+               always_accesses(load_be32(m.ram(m.opaque) + sg.physical + 4 * instruction)) && m.data_fault(m.opaque, c, linear, write)) {
+        // (Not one that may touch nothing: the interpreter's run knows.)
         if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
         else if (nb->mir ? jit::block_count : jit::cycle_tally) active->count += static_cast<i64>(sg.n - instruction);
         active->budget -= 1; // the instruction, as the interpreter's step would charge it
@@ -3707,6 +3790,29 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         active->exit = exit_kind::mode; // the interrupt changed the MSR: the next chain's context from it
         ++stats.native_faults_taken;
         lock.unlock();
+        // XBOX360_FAULT_DIRECT_SPIN_US=n (a test switch): the site's delivery held n us, as long as the interpreter's run with its
+        // throw took (a timing race told from a semantic one).
+        static const u64 spin_us = std::getenv("XBOX360_FAULT_DIRECT_SPIN_US") ? std::strtoull(std::getenv("XBOX360_FAULT_DIRECT_SPIN_US"), nullptr, 10) : 0;
+        // XBOX360_FAULT_DIRECT_SPIN_WHERE=title or kernel: held only for faults at the title's code (0x82000000-0x8fffffff) or the rest.
+        static const int spin_where = [] {
+            const char *w = std::getenv("XBOX360_FAULT_DIRECT_SPIN_WHERE");
+            return !w ? 0 : w[0] == 't' ? 1 : w[0] == 'k' ? 2 : 0;
+        }();
+        const bool title_pc = static_cast<u32>(c.regs.srr0) >= 0x82000000u && static_cast<u32>(c.regs.srr0) < 0x90000000u;
+        // XBOX360_FAULT_DIRECT_FENCE=1 (a test switch): a full barrier where the site takes the interrupt, in place of a hold
+        // (a store of this thread's, or one it saw, made visible to every core before its handler runs: a memory-order race told
+        // from a timing one).
+        static const bool fence = std::getenv("XBOX360_FAULT_DIRECT_FENCE") != nullptr;
+        if (fence) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+#if defined(__aarch64__)
+            asm volatile("dsb ish" ::: "memory");
+#endif
+        }
+        if (spin_us && (!spin_where || (spin_where == 1) == title_pc)) {
+            const u64 until = host_ticks() + spin_us * host_tick_hz() / 1'000'000; // (no hold where the rate is unknown: x86-64)
+            while (host_ticks() < until) std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
         PPC_CI_LONGJMP(*static_cast<decltype(active->jump) *>(tls.jump));
     }
     // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).

@@ -2582,9 +2582,16 @@ void core::setup_ci() {
         physical = static_cast<u32>(t.physical);
         return true;
     };
-    // XBOX360_FAULT_DIRECT=0: native code's faults left to the interpreter's run of the instruction, as before.
-    if (!(test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '0'))
+    // XBOX360_FAULT_DIRECT=1: a storage interrupt native code's access raises taken at the site (core::data_fault), not by
+    // the interpreter's run of the instruction and its throw (~12 VM exits each). Off by default for now: with it Tomb Raider
+    // stands still at frame ~2,774 in four runs of five (the GPU given nothing more, every thread idle, nothing pending), and
+    // with the site's delivery held 80 us (XBOX360_FAULT_DIRECT_SPIN_US=80), as long as the throw took, it does not: a
+    // timing race elsewhere that a fast fault opens, being looked for (2026-12-24). Its CPU saving was 1-2%.
+    if (test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '1')
         m.data_fault = [](void *opaque, PPC::core &c, u64 ea, bool write) { return static_cast<core *>(opaque)->data_fault(c, ea, write); };
+    m.data_would_fault = [](void *opaque, PPC::core &, u64 ea, bool write) {
+        return static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read).what == translation::kind::fault;
+    };
     m.device = [](void *opaque, PPC::core &, u64 ea, bool write) {
         const translation t = static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read);
         // XBOX360_DEMOTE_TRACE=1: what the access reached, for the CI's line after it.
@@ -5384,6 +5391,16 @@ void core::stall_report(u64 now) {
                      c.irq_hint, free_bells[t].rung.load(std::memory_order_relaxed), free_bells[t].sleeping.load(std::memory_order_relaxed),
                      IIC::pending(iic.blocks[t]), static_cast<u32>(IIC::priority(iic.blocks[t]) & 0xff), c.spin_yield,
                      core_slice_end[t / 2] ? static_cast<long long>((static_cast<i64>(core_slice_end[t / 2]) - static_cast<i64>(now)) * 1'000'000 / static_cast<i64>(host_clock.counter_hz)) : -1);
+        // In the idle loop: the byte it polls (its processor block's +8), which another processor's store hands it work by,
+        // and whether this thread is parked on it.
+        if (idle_top_of(c.regs.pc) && ram) {
+            const u64 ea = c.regs.gpr[13] + 8;
+            const translation tr = translate(c.mode64() ? ea : ea & 0xffffffffu, access::read);
+            if (tr.what == translation::kind::ram && tr.physical < RAM_SIZE)
+                std::fprintf(stderr, "[xbox360 hitch]     t%u's idle byte (r13 %llx + 8, physical %llx) = %02x, parked %d\n", t,
+                             static_cast<unsigned long long>(c.regs.gpr[13]), static_cast<unsigned long long>(tr.physical), ram[tr.physical],
+                             free_parked[t] ? 1 : 0);
+        }
     }
     // The waits that end a turn or a sleep, as microseconds from now (-1: none): each core's timer and slice end, each
     // thread's decrementer and park; the timeline against the frame's end; the device and GPU threads' places.
