@@ -623,6 +623,34 @@ kvm_flush_resume_done:
 .global kvm_flush_resume_end
 kvm_flush_resume_end:
 
+/* Another VP edited the tables (kvm_runtime.cpp's remote_invalidate, the flush vector): this VP's TLB flushed and the
+   generation it now has noted in its line of kvm_flush_lines (seen at 0, its paravirtual EOI flag at 8), without leaving the VM
+   or keeping more than three registers. The generation is read before the flush: an edit after the read asks again. */
+.global kvm_flush_interrupt
+kvm_flush_interrupt:
+    push rax
+    push rcx
+    push rdx
+    str eax
+    movzx eax, ax
+    lea eax, [rax*4 - 0x60]     /* the TSS selector, 0x18 + 16 * VP: its 64-byte line */
+    lea rdx, [rip + kvm_flush_lines]
+    add rdx, rax
+    mov rcx, qword ptr [rip + kvm_tables_generation]
+    mov rax, cr3
+    mov cr3, rax
+    mov qword ptr [rdx], rcx
+    btr dword ptr [rdx + 8], 0  /* set: KVM takes the end of the interrupt without the MSR */
+    jc 1f
+    mov ecx, 0x80B
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+1:  pop rdx
+    pop rcx
+    pop rax
+    iretq
+
 .section .bss
 .p2align 6
 /* Each VP's IRETQ frame for the resume exits (kvm::max_vps of them). */

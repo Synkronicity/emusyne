@@ -178,7 +178,8 @@ struct resident_timer_stats { uint64_t interrupts{}, arms{}, waits{}, halts{}, r
                                        checkpoint_arms{}, checkpoint_hits{}, naps{}, same_arms{},
                                        wakes{}, wakes_requested{};
                                        uint64_t pv_eoi_skips{}, arms_later{}, arms_earlier{}, arms_from_idle{};
-                                       uint64_t kicks_in_vm{}, kicks_by_host{}, kicks_joined{}; };
+                                       uint64_t kicks_in_vm{}, kicks_by_host{}, kicks_joined{};
+                                       uint64_t lazy_arms{}, early_fires{}, unwanted_fires{}; };
 bool resident_nap(uint64_t ticks);
 bool set_resident_wake_handler(timer_handler handler, void *opaque);
 void request_resident_wake(); // from any host thread: an MSI into the VM, KVM_SIGNAL_MSI
