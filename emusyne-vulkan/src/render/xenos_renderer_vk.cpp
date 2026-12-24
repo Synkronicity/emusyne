@@ -7789,7 +7789,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                               SAMPLING_STAGES);
             };
             const bool pictured = c.keep_picture && resolve_pictures[n].img;
-            if (direct_resolves && c.gpu_memory && c.keep && !c.traced && !verify_encode) {
+            // (XBOX360_DIRECT_RESOLVES=3, a test for replays, which keep none on the GPU: one not kept is read from its target too, the
+            // bytes the GPU made of it brought back.)
+            static const bool unkept_too = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
+            if (direct_resolves && c.gpu_memory && (c.keep || (unkept_too && encoded_readback)) && !c.traced && !verify_encode) {
                 // Kept on the GPU: converted from the target itself, no copy of it made first.
                 const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
                 const bool multisampled = t->samples != VK_SAMPLE_COUNT_1_BIT;
