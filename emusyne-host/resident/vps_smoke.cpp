@@ -104,7 +104,11 @@ int edit(void *) {
         if (self) for (unsigned k = 0; k < 50; ++k) word->store(n * 50 + k, std::memory_order_relaxed);
         else {
             shared_open.store(false);
-            if (!rt::protect_memory(reinterpret_cast<uint64_t>(shared_page), PAGE, true, false)) return 1;
+            // Every second time with another edit in one hold: seen by the others before the hold ends, as each alone is.
+            if (n & 1) rt::hold_edits(true);
+            bool closed = rt::protect_memory(reinterpret_cast<uint64_t>(shared_page), PAGE, true, false);
+            if (n & 1) closed &= rt::protect_memory(reinterpret_cast<uint64_t>(page), PAGE, true, true), rt::hold_edits(false);
+            if (!closed) return 1;
             std::array<uint64_t, MOST> was{};
             const auto *const words = reinterpret_cast<const volatile uint64_t *>(shared_page);
             for (unsigned v = 0; v < vps; ++v) was[v] = words[8 * v];

@@ -2931,6 +2931,7 @@ int enter(int (*fn)(void *), void *arg) {
     }
 }
 
+void hold_edits(bool on) { state.tables.hold(on); }
 vp_stats get_vp_stats() {
     return {state.flushed_inside.load(), state.remote_invalidations_alone.load(), state.remote_invalidations.load(), state.flushes_sent.load(), state.entry_flushes.load(), 0};
 }

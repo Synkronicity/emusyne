@@ -12,6 +12,10 @@ public:
     // remote false: no other VP holds a translation of it (a VP's own guard page), so none is stopped.
     bool protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident, bool remote = true);
     bool unmap(uint64_t va, size_t bytes, bool resident);
+    // Edits between hold(true) and hold(false), by one thread, reach the other VPs together, before the second returns. The
+    // tables' lock is held between them (this thread's own edits, a fault's among them, go on under it), interrupts off
+    // inside the VM: briefly.
+    void hold(bool on);
     bool translate(uint64_t va, uint64_t &pa, uint64_t &flags) const;
     uint64_t *leaf_entry(uint64_t va) const;
     uint64_t root_physical() const { return physical_; }
@@ -45,6 +49,9 @@ public:
 private:
     std::atomic<uint64_t> generation_{0};
     friend struct stage1_lock;
+    // hold's (the lock's holder's): under way, the edits' steps so far, the interrupt flag as it found it.
+    bool held_{};
+    uint64_t held_steps_{}, held_flags_{};
     uint64_t *pool_{};
     uint64_t physical_{};
     size_t capacity_{}, used_{};

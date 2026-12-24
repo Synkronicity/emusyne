@@ -8,7 +8,7 @@ namespace whp {
 struct stage1_lock {
     stage1_tables &t;
     uint64_t flags{};
-    bool in_vm{};
+    bool in_vm{}, nested{}, kept{};
     explicit stage1_lock(stage1_tables &tables) : t(tables) {
         uint16_t cs;
         asm volatile("mov %%cs, %0" : "=r"(cs));
@@ -16,6 +16,9 @@ struct stage1_lock {
         if (in_vm) asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
         uint64_t teb;
         asm volatile("mov %%gs:0x30, %0" : "=r"(teb));
+        // (Inside this thread's own hold: the lock is its already.)
+        nested = t.lock_.load(std::memory_order_relaxed) == teb && t.held_;
+        if (nested) return;
         for (uint64_t free = 0; !t.lock_.compare_exchange_weak(free, teb, std::memory_order_acquire); free = 0)
             while (t.lock_.load(std::memory_order_relaxed)) {
                 if (in_vm && t.while_waiting) t.while_waiting();
@@ -23,7 +26,16 @@ struct stage1_lock {
             }
         t.lock_owner_site.store(reinterpret_cast<uint64_t>(__builtin_return_address(0)), std::memory_order_relaxed);
     }
+    // Goes on without its scope (hold): given back by one that adopts it.
+    void keep() { kept = true; }
+    struct adopt {};
+    stage1_lock(stage1_tables &tables, uint64_t flags_then, adopt) : t(tables), flags(flags_then) {
+        uint16_t cs;
+        asm volatile("mov %%cs, %0" : "=r"(cs));
+        in_vm = (cs & 3) == 0;
+    }
     ~stage1_lock() {
+        if (kept || nested) return; // (interrupts stay off till the hold ends)
         t.lock_.store(0, std::memory_order_release);
         if (in_vm && (flags & 0x200)) asm volatile("sti" ::: "memory");
         if (in_vm && t.after_release) t.after_release();
@@ -41,11 +53,12 @@ class tlb_updates {
     bool &host_pending_;
     std::atomic<uint64_t> &generation_;
     void (*remote_invalidate_)(uint64_t, uint64_t);
+    uint64_t *held_steps_; // where a hold adds them up (null: none under way)
 public:
     tlb_updates(size_t bytes, bool resident, bool &host_pending, std::atomic<uint64_t> &generation,
-                void (*remote_invalidate)(uint64_t, uint64_t))
+                void (*remote_invalidate)(uint64_t, uint64_t), uint64_t *held_steps)
         : resident_(resident), full_(bytes > 16 * 4096), host_pending_(host_pending), generation_(generation),
-          remote_invalidate_(remote_invalidate) {}
+          remote_invalidate_(remote_invalidate), held_steps_(held_steps) {}
     void replace(uint64_t &entry, uint64_t value, uint64_t va) {
         const uint64_t old = entry;
         const bool was_present = (old & 1) != 0;
@@ -71,7 +84,8 @@ public:
             uint64_t root;
             asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
         }
-        if (steps_ && remote_invalidate_) remote_invalidate_(generation_.load(std::memory_order_acquire), steps_);
+        if (steps_ && held_steps_) *held_steps_ += steps_;
+        else if (steps_ && remote_invalidate_) remote_invalidate_(generation_.load(std::memory_order_acquire), steps_);
     }
 };
 }
@@ -150,7 +164,7 @@ bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, b
                        bool resident, bool large_backing) {
     if (!valid_range(va, bytes) || (pa & 4095) || pa >= (1ull << 48) || bytes > (1ull << 48) - pa) return false;
     const stage1_lock held(*this);
-    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate);
+    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate, held_ ? &held_steps_ : nullptr);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, true, range_end);
@@ -189,7 +203,7 @@ bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, b
 bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident, bool remote) {
     if (!valid_range(va, bytes) || (writable && !readable)) return false;
     const stage1_lock held(*this);
-    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote ? remote_invalidate : nullptr);
+    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote ? remote_invalidate : nullptr, held_ ? &held_steps_ : nullptr);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, false, range_end);
@@ -222,7 +236,7 @@ bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writa
 bool stage1_tables::unmap(uint64_t va, size_t bytes, bool resident) {
     if (!valid_range(va, bytes)) return false;
     const stage1_lock held(*this);
-    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate);
+    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate, held_ ? &held_steps_ : nullptr);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, false, range_end);
@@ -244,6 +258,22 @@ bool stage1_tables::unmap(uint64_t va, size_t bytes, bool resident) {
         }
     }
     return true;
+}
+
+void stage1_tables::hold(bool on) {
+    if (on) {
+        stage1_lock held(*this);
+        if (held.nested) return; // (one inside another ends with the first hold(false))
+        held_ = true, held_steps_ = 0, held_flags_ = held.flags;
+        held.keep();
+        return;
+    }
+    uint64_t teb;
+    asm volatile("mov %%gs:0x30, %0" : "=r"(teb));
+    if (lock_.load(std::memory_order_relaxed) != teb || !held_) return;
+    const stage1_lock held(*this, held_flags_, stage1_lock::adopt{});
+    held_ = false;
+    if (const uint64_t steps = held_steps_; steps && remote_invalidate) remote_invalidate(generation_.load(std::memory_order_acquire), steps);
 }
 
 bool stage1_tables::translate(uint64_t va, uint64_t &pa, uint64_t &flags) const {

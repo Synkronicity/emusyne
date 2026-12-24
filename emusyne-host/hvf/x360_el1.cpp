@@ -1123,6 +1123,8 @@ bool install_x360_memory(jsm_system &machine) {
 #endif
 #if defined(EMUSYNE_HAS_KVM)
         const auto hold_verb = +[](void *, bool on) { kvm::hold_edits(on); };
+#elif defined(EMUSYNE_HAS_WHP)
+        const auto hold_verb = +[](void *, bool on) { whp::hold_edits(on); };
 #else
         constexpr void (*hold_verb)(void *, bool) = nullptr;
 #endif

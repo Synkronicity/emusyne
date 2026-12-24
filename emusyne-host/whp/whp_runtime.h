@@ -87,6 +87,9 @@ uint64_t generation();
 bool initialized();
 struct memory_stats { uint64_t faults{}, mappings{}, table_bytes{}, service_flushes{}; };
 memory_stats get_memory_stats();
+// Page-table edits between hold_edits(true) and hold_edits(false), by one thread, reach the other VPs together, before the second
+// returns: one flush asked of each and waited for. The tables' lock is held between them, interrupts off inside the VM: briefly.
+void hold_edits(bool on);
 // Edits the other VPs saw by their flush vectors (and the vectors sent) and by being stopped, those with no other awake, and the
 // flushes at an entry (host_flushes: KVM's runtime alone has them).
 struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, flushes_sent{}, entry_flushes{}, host_flushes{}; };
