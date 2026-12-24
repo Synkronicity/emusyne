@@ -257,7 +257,8 @@ private:
         size_t capacity{};
     };
     VkCommandBuffer begin_command();
-    void submit_and_wait(VkCommandBuffer command);
+    // `before`: command buffers recorded and ended, submitted ahead of `command`.
+    void submit_and_wait(VkCommandBuffer command, std::vector<VkCommandBuffer> before = {});
     VkShaderModule load_shader(const u32 *code, size_t bytes);
     VkImageView make_view(VkImage image, VkFormat format, VkImageAspectFlags aspect,
                           VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D,

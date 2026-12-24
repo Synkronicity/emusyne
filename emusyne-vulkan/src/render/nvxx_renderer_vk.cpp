@@ -402,11 +402,12 @@ VkCommandBuffer NVxx_renderer::begin_command() {
     return command;
 }
 
-void NVxx_renderer::submit_and_wait(VkCommandBuffer command) {
+void NVxx_renderer::submit_and_wait(VkCommandBuffer command, std::vector<VkCommandBuffer> before) {
     vkEndCommandBuffer(command);
+    before.push_back(command);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &command;
+    submit.commandBufferCount = static_cast<u32>(before.size());
+    submit.pCommandBuffers = before.data();
     VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence{};
     vkCreateFence(ctx->device, &fence_info, nullptr, &fence);
@@ -416,7 +417,7 @@ void NVxx_renderer::submit_and_wait(VkCommandBuffer command) {
         check(vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     }
     vkDestroyFence(ctx->device, fence, nullptr);
-    vkFreeCommandBuffers(ctx->device, command_pool, 1, &command);
+    vkFreeCommandBuffers(ctx->device, command_pool, static_cast<u32>(before.size()), before.data());
 }
 
 // IEEE arithmetic: the SignedZeroInfNanPreserve capability and its execution mode for 32-bit
