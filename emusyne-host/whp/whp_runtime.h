@@ -145,7 +145,7 @@ fpu_guard_stats get_fpu_guard_stats();
 uint64_t guest_counter();
 uint64_t guest_counter_frequency();
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us);
-// On the host: asleep for `ns`, to within microseconds below 2 ms, half a millisecond above. Windows' own Sleep, which the C++
+// On the host: asleep for `ns`, to within microseconds below 1 ms, half a millisecond above. Windows' own Sleep, which the C++
 // library's sleep_for comes to, goes by the system's timer: 50 us asked for were 12 to 15 ms (1 to 2 with the timer raised).
 void host_sleep(uint64_t ns);
 void schedule_service_timer(uint64_t compare);
