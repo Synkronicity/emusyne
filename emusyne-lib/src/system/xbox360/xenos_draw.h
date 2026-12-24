@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <span>
@@ -67,6 +68,39 @@ struct shader {
     // The steps (by their place in the program) that fetch vertices, fetch textures, and export a colour: the capture asks for
     // each at every draw, and a shader has a few of them among tens of steps.
     std::vector<u16> vertex_steps, texture_steps, colour_steps;
+    // What a capture reads of each, together: a step is a few lines of 64 bytes, and tens of them were read for every draw.
+    struct vertex_read {
+        i32 guard;
+        u32 offset, stride, format;
+        i32 exp_adjust;
+        u32 slot;
+    };
+    struct texture_read {
+        i32 guard;
+        u8 slot, dimension, query;
+    };
+    struct colour_write {
+        i32 guard;
+        u32 target;
+    };
+    std::vector<vertex_read> vertex_reads;
+    std::vector<texture_read> texture_reads;
+    std::vector<colour_write> colour_writes;
+    // The guards the boolean constants meet (UCODE::guards_met), and the last ones asked for (the command processor's thread's
+    // alone, or a replay's).
+    [[nodiscard]] u64 met(const u32 *booleans) const {
+        if (program.guards.empty()) return 0;
+        if (!met_known || std::memcmp(met_for.data(), booleans, sizeof met_for)) {
+            std::memcpy(met_for.data(), booleans, sizeof met_for);
+            last_met = UCODE::guards_met(program, std::span<const u32, UCODE::BOOL_COUNT>(met_for));
+            met_known = true;
+        }
+        return last_met;
+    }
+    static bool runs(i32 guard, u64 met) { return guard < 0 || ((met >> guard) & 1); }
+    mutable std::array<u32, UCODE::BOOL_COUNT> met_for{};
+    mutable u64 last_met{};
+    mutable bool met_known{};
     // fetches_by_vertex_index's last answer, and the guards met it was for (the command processor's thread's alone).
     mutable u64 by_index_met{};
     mutable i8 by_index{-1};
@@ -198,6 +232,37 @@ struct command_registers {
     [[nodiscard]] u32 &reg_of(u32 index) { return context[context_at(index)]; }
 };
 
+// Words written once each, none cleared first, their memory kept for the next use.
+class word_list {
+public:
+    word_list() = default;
+    word_list(const word_list &o) { *this = o; }
+    word_list(word_list &&o) noexcept : words(std::move(o.words)), count(std::exchange(o.count, 0)), room(std::exchange(o.room, 0)) {}
+    word_list &operator=(const word_list &o) {
+        if (this != &o) std::copy_n(o.data(), o.count, remake(o.count));
+        return *this;
+    }
+    word_list &operator=(word_list &&o) noexcept {
+        words = std::move(o.words), count = std::exchange(o.count, 0), room = std::exchange(o.room, 0);
+        return *this;
+    }
+    // `n` words to be written, what was there gone.
+    u32 *remake(u32 n) {
+        if (n > room) room = std::max(n, 2 * room), words.reset(new u32[room]);
+        count = n;
+        return words.get();
+    }
+    [[nodiscard]] const u32 *data() const { return words.get(); }
+    u32 operator[](size_t n) const { return words[n]; }
+    [[nodiscard]] size_t size() const { return count; }
+    [[nodiscard]] bool empty() const { return !count; }
+    void clear() { count = 0; }
+
+private:
+    std::unique_ptr<u32[]> words;
+    u32 count{}, room{};
+};
+
 // The rest, put back to these values for each use.
 struct command_fields {
     // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
@@ -208,7 +273,7 @@ struct command_fields {
     std::shared_ptr<const shader> vs, ps;
     // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
     // (All 8 KB copied for each draw, twice, had been a tenth of the command processor's time in Red Dead Redemption's town.)
-    std::vector<u32> alu;
+    word_list alu;
     u32 alu_vs{};
     // Appended, not resized and copied over: resize's zero fill was ~8% of the command processor's thread in the town.
     // The shaders the constants were taken for (their runs say where each lies): put_constants follows these, not vs and ps.
@@ -216,17 +281,19 @@ struct command_fields {
     void take_constants(const u32 *file, const shader *vs_of, const shader *ps_of) {
         taken_vs = vs_of, taken_ps = ps_of;
         const u32 *vs_from = file + command_registers::ALU_BASE, *ps_from = vs_from + command_registers::ALU_COUNT / 2;
-        alu.clear();
         u32 words = 0;
         for (const shader *s : {vs_of, ps_of})
             if (s)
                 for (const auto &[first, count] : s->constant_runs) words += 4u * count;
-        alu.reserve(words);
-        if (vs_of)
-            for (const auto &[first, count] : vs_of->constant_runs) alu.insert(alu.end(), vs_from + 4 * first, vs_from + 4 * (first + count));
-        alu_vs = static_cast<u32>(alu.size());
-        if (ps_of)
-            for (const auto &[first, count] : ps_of->constant_runs) alu.insert(alu.end(), ps_from + 4 * first, ps_from + 4 * (first + count));
+        u32 *to = alu.remake(words);
+        // (Four words at a time: the runs are a few constants long, too short to call for.)
+        const auto take = [&](const shader *s, const u32 *from) {
+            for (const auto &[first, count] : s->constant_runs)
+                for (const u32 *at = from + 4 * first, *end = at + 4 * count; at < end; at += 4, to += 4) __builtin_memcpy(to, at, 16);
+        };
+        if (vs_of) take(vs_of, vs_from);
+        alu_vs = static_cast<u32>(to - alu.data());
+        if (ps_of) take(ps_of, ps_from);
     }
     // Into 512 of four words each, the vertex shader's first, each run at its place (those neither reads left as they are
     // there).
@@ -235,12 +302,12 @@ struct command_fields {
         const u32 *from = alu.data();
         if (taken_vs)
             for (const auto &[first, count] : taken_vs->constant_runs) {
-                std::memcpy(block + 16 * size_t{first}, from, 16 * size_t{count});
+                for (u32 i = 0; i < count; ++i) __builtin_memcpy(block + 16 * (size_t{first} + i), from + 4 * i, 16);
                 from += 4 * count;
             }
         if (taken_ps)
             for (const auto &[first, count] : taken_ps->constant_runs) {
-                std::memcpy(block + 2 * size_t{command_registers::ALU_COUNT} + 16 * size_t{first}, from, 16 * size_t{count});
+                for (u32 i = 0; i < count; ++i) __builtin_memcpy(block + 2 * size_t{command_registers::ALU_COUNT} + 16 * (size_t{first} + i), from + 4 * i, 16);
                 from += 4 * count;
             }
     }
@@ -675,7 +742,7 @@ public:
     };
     [[nodiscard]] const answer &about(u32 address, u32 bytes) const {
         if (stale) derive();
-        answer &a = answers[((address >> 12) * 0x9E3779B1u) >> 26];
+        answer &a = answers[((address ^ bytes << 5) * 0x9E3779B1u) >> 24];
         if (a.version == version && a.address == address && a.bytes == bytes) return a;
         a = {};
         a.address = address, a.bytes = bytes, a.version = version, a.one = true;
@@ -720,7 +787,7 @@ private:
     mutable bool unkept{};
     mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
     mutable u32 version{}; // counted up as the list's derived things are made again: an answer is of one version
-    mutable std::array<answer, 64> answers{};
+    mutable std::array<answer, 256> answers{};
     void derive() const {
         if (!++version) {
             for (auto &a : answers) a = {};
@@ -864,10 +931,74 @@ struct renderer_port {
 // the renderer drops (drop_textures, applied after the batch that carries it), so a key found here
 // is in the renderer's cache when the draw that names it is drawn. Kept under the GPU's lock.
 struct texture_index {
+    // What the renderer holds under a key: its bytes, its last use (`use`, counted up), and an index buffer's least and greatest
+    // index (render_command::index_least).
     struct entry {
-        u64 bytes{}, used{};
+        u64 key{}, bytes{}, used{};
+        u32 least{~0u}, most{};
     };
-    std::unordered_map<u64, entry> held;
+    // By key, open addressing in one array of 16 bytes a slot. An entry stays where it is until it is let go, and its memory
+    // after that: whoever kept its address asks whether its key is still the one it knew (recent_key::held). No key is 0.
+    class held_table {
+    public:
+        [[nodiscard]] entry *find(u64 key) {
+            if (slots_.empty()) return nullptr;
+            for (size_t i = home(key);; i = (i + 1) & mask_) {
+                if (slots_[i].key == key) return &items_[slots_[i].at];
+                if (!slots_[i].key) return nullptr;
+            }
+        }
+        // A new one, or the one there.
+        entry &at(u64 key) {
+            if (entry *e = find(key)) return *e;
+            if (2 * (size_ + 1) > slots_.size()) grow();
+            u32 n = static_cast<u32>(items_.size());
+            if (spare_.empty()) items_.emplace_back();
+            else n = spare_.back(), spare_.pop_back();
+            place(key, n), ++size_;
+            entry &e = items_[n];
+            e = {};
+            e.key = key;
+            return e;
+        }
+        void erase(u64 key) {
+            if (slots_.empty()) return;
+            size_t i = home(key);
+            while (slots_[i].key != key) {
+                if (!slots_[i].key) return;
+                i = (i + 1) & mask_;
+            }
+            items_[slots_[i].at] = {}, spare_.push_back(slots_[i].at), --size_;
+            // Those after it that would no longer be reached move back.
+            for (size_t j = (i + 1) & mask_; slots_[j].key; j = (j + 1) & mask_)
+                if (((j - home(slots_[j].key)) & mask_) >= ((j - i) & mask_)) slots_[i] = slots_[j], i = j;
+            slots_[i] = {};
+        }
+        [[nodiscard]] size_t size() const { return size_; }
+
+    private:
+        struct slot {
+            u64 key{};
+            u32 at{};
+        };
+        [[nodiscard]] size_t home(u64 key) const { return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 20) & mask_; }
+        void place(u64 key, u32 at) {
+            size_t i = home(key);
+            while (slots_[i].key) i = (i + 1) & mask_;
+            slots_[i] = {key, at};
+        }
+        void grow() {
+            std::vector<slot> old(std::max<size_t>(1024, 2 * slots_.size()));
+            old.swap(slots_), mask_ = slots_.size() - 1;
+            for (const slot &s : old)
+                if (s.key) place(s.key, s.at);
+        }
+        std::vector<slot> slots_;
+        std::deque<entry> items_;
+        std::vector<u32> spare_;
+        size_t size_{}, mask_{};
+    };
+    held_table held;
     u64 held_bytes{}, use{};
     // Keys by address and layout: a texture read again is not hashed again. With the RAM write log
     // (helpers/ram_write_log.h) a key stands while the log says its pages are unwritten since its
@@ -935,36 +1066,48 @@ struct texture_index {
     // Keys the write log has vouched for, by region (kept_region_key's `where`), each good while the log's count of changes and
     // this index's of what it forgot stand: a picture asks for a key of the same few thousand regions tens of thousands of
     // times, and each had been looked up and its pages asked for one by one. XBOX360_RECENT_KEYS=0 (a test switch): none.
-    struct recent_key {
-        u64 where{}, changes{~u64{}}, key{};
+    // Where the log's count has moved on, the region's own pages are asked about, by its key's stamp (0: none; ask as before).
+    // Two in a set, the newer first; a line of the cache each, with what the key leads to: a draw's buffer had been looked up
+    // in this, in buffer_run (48 MB), in the held buffers' node map, and moved in a list of all of them.
+    struct alignas(64) recent_key {
+        u64 where{}, changes{~u64{}}, key{}, stamp{};
+        entry *held{}; // what is held under the key its region was last asked for with (held_of), if its key is still that
         u32 bytes{}, forgotten{};
     };
-    static constexpr size_t RECENT_KEYS = 4096;
+    static constexpr u32 RECENT_SETS_LOG2 = 13;
     std::vector<recent_key> recent;
+    // The entry of `table` under `key`, by the region's record where that knows it.
+    static entry *held_of(held_table &table, u64 key, recent_key *region) {
+        if (region && region->held && region->held->key == key) return region->held;
+        entry *const e = table.find(key);
+        if (region && e) region->held = e;
+        return e;
+    }
     u32 forgotten{};
     u64 key_recent{};
     // What to drop first past the limit: (last use, key), the least first, each last use as it was when put here (a use since
     // is found as it comes up, and goes back in with that).
     std::priority_queue<std::pair<u64, u64>, std::vector<std::pair<u64, u64>>, std::greater<>> by_use;
     void hold(u64 key, u64 bytes) {
-        held[key] = {bytes, ++use};
+        auto &e = held.at(key);
+        e.bytes = bytes, e.used = ++use;
         held_bytes += bytes;
         by_use.emplace(use, key);
         added.push_back(key);
         if (const auto again = std::find(dropped.begin(), dropped.end(), key); again != dropped.end()) dropped.erase(again);
         while (held_bytes > LIMIT && held.size() > 1 && !by_use.empty()) {
             const auto [used, oldest] = by_use.top();
-            const auto it = held.find(oldest);
-            if (it != held.end() && it->second.used == used && oldest == key) break;
+            const entry *const it = held.find(oldest);
+            if (it && it->used == used && oldest == key) break;
             by_use.pop();
-            if (it == held.end()) continue; // taken back
-            if (it->second.used != used) {
-                by_use.emplace(it->second.used, oldest);
+            if (!it) continue; // taken back
+            if (it->used != used) {
+                by_use.emplace(it->used, oldest);
                 continue;
             }
-            held_bytes -= it->second.bytes;
+            held_bytes -= it->bytes;
             dropped.push_back(oldest);
-            held.erase(it);
+            held.erase(oldest);
         }
     }
     // Dropped since the last command recorded: carried by the next one.
@@ -977,16 +1120,11 @@ struct texture_index {
     // ~750 MB of vertex copies a gigabyte copied, ~30 MB of them distinct); every draw had copied
     // its own, on the device thread and again on the render worker. Their keys, the bytes they
     // hold, and those dropped and added as above.
-    // They are many (tens of thousands: a draw's copy is the part of a buffer its indices reach), so
-    // their least recently used order is a list (touched and dropped in constant time), and their
-    // keys by place a map of their own, cleared past a million.
-    struct buffer_entry {
-        u64 bytes{};
-        std::list<u64>::iterator at;
-        u32 least{~0u}, most{}; // an index buffer's least and greatest index (render_command::index_least)
-    };
-    std::unordered_map<u64, buffer_entry> held_buffers;
-    std::list<u64> buffer_order; // least recently used first
+    // They are many (tens of thousands: a draw's copy is the part of a buffer its indices reach): their
+    // keys by place a map of their own, cleared past a million. What to drop first as the textures' (by_use):
+    // a use is a number written, not a move in a list of them all (four or five waits for memory, twice a draw).
+    held_table held_buffers;
+    std::priority_queue<std::pair<u64, u64>, std::vector<std::pair<u64, u64>>, std::greater<>> buffers_by_use;
     u64 held_buffer_bytes{};
     std::vector<u64> buffers_dropped, buffers_added;
     static constexpr size_t BUFFER_RUN_LIMIT = size_t{1} << 20;
@@ -998,7 +1136,7 @@ struct texture_index {
     // Vertex buffers kept by the RAM write log, and hashed.
     u64 buffers_kept{}, buffers_hashed{};
     static constexpr u64 BUFFER_LIMIT = u64{256} << 20;
-    void touch_buffer(buffer_entry &e) { buffer_order.splice(buffer_order.end(), buffer_order, e.at); }
+    void touch_buffer(entry &e) { e.used = ++use; }
     // RAM may have changed where the log cannot say: every region's key made again at its next read.
     void forget_reads() {
         ++forgotten;
@@ -1007,16 +1145,15 @@ struct texture_index {
     }
     void take_back() {
         for (u64 key : added)
-            if (const auto it = held.find(key); it != held.end()) {
-                held_bytes -= it->second.bytes;
-                held.erase(it);
+            if (const entry *e = held.find(key)) {
+                held_bytes -= e->bytes;
+                held.erase(key);
             }
         added.clear();
         for (u64 key : buffers_added)
-            if (const auto it = held_buffers.find(key); it != held_buffers.end()) {
-                held_buffer_bytes -= it->second.bytes;
-                buffer_order.erase(it->second.at);
-                held_buffers.erase(it);
+            if (const entry *e = held_buffers.find(key)) {
+                held_buffer_bytes -= e->bytes;
+                held_buffers.erase(key);
             }
         buffers_added.clear();
     }
