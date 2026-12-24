@@ -146,6 +146,15 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
 #endif
     // Neighbouring pages are protected with one call: each call over a lone page splits RAM's
     // mapping in the kernel.
+    // Sixteen pages at a time reach the other CPUs together: each page had asked them all twice (RAM's own mapping, then the
+    // guest's window onto it).
+    struct held_edits {
+        u32 pages{};
+        static void hold(bool on) { if (g_backing.backend.hold) g_backing.backend.hold(g_backing.backend.opaque, on); }
+        held_edits() { hold(true); }
+        ~held_edits() { hold(false); }
+        void one_more() { if (++pages % 16 == 0) hold(false), hold(true); }
+    } edits;
     u32 run = 0, run_pages = 0;
     const auto protect_run = [&] {
         if (!run_pages) return true;
@@ -157,6 +166,7 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
             g_backing.protection.hold(page, host_memory::ram_protection::write_log);
             revoke_write_aliases(page);
             g_counters.write_log_protections++;
+            edits.one_more();
         }
         run_pages = 0;
         return true;

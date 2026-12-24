@@ -48,6 +48,10 @@ struct mapping_backend {
     // the guest's CPUs take such edits lazily (HVF's vCPUs invalidate their TLBs when they next enter). The RAM
     // write log arms pages with it: a store through a translation the guest still caches would escape the log.
     void (*settle)(void *){};
+    // Optional: edits made between hold(true) and hold(false) reach the guest's other CPUs together, before hold(false)
+    // returns, where each would else ask every one of them and wait (KVM's several VPs). Held briefly: another CPU's
+    // edits wait for it.
+    void (*hold)(void *, bool){};
 };
 
 // A fault in memory a guest owns, as every host hands it over: the host address that faulted, which

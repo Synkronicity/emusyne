@@ -1121,9 +1121,14 @@ bool install_x360_memory(jsm_system &machine) {
             return r.error;
         };
 #endif
+#if defined(EMUSYNE_HAS_KVM)
+        const auto hold_verb = +[](void *, bool on) { kvm::hold_edits(on); };
+#else
+        constexpr void (*hold_verb)(void *, bool) = nullptr;
+#endif
         const host_memory::mapping_backend verbs{&mapping, &mapper::backing, &mapper::window, &map_verb,
                                                  &mapper::protect, &unmap_verb, commit_verb,
-                                                 [](void *) { settle_resident_edits(); }};
+                                                 [](void *) { settle_resident_edits(); }, hold_verb};
         if (!PPC::host_mmu::install_mapping_backend(verbs)) {
             std::fprintf(stderr, "[el1-x360] the host memory layer refused the mapping verbs\n");
             return false;
