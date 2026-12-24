@@ -230,6 +230,34 @@ struct compiler {
     // kick arms as well as an off context: time to exit. Back edges store to it too (8 bytes on, so
     // the handler knows one), their registers' map a site.
     bool free{};
+    // A unit's guard before its first instruction, not at the block's entry (XBOX360_JIT_UNIT_GUARDS=0: at the entry, as before
+    // 2026-12-24): one store to the unit's page (UNIT_GUARD) before the first FP instruction, one before the first VMX one and,
+    // apart, before the first VMX load, store or move (MOVE_GUARD: those need MSR[VEC] alone, not VSCR[NJ]), as the x86-64
+    // tier's. An entry guard for the units a block uses fired whether or not its path reached them: with the kernel turning
+    // FP and VMX on lazily, at the first instruction that needs one, a block whose FP was on a path not taken left at its
+    // entry every time it ran with the unit off (Mass Effect's loads: 870,000 such exits a second). `fp_on` and the rest: the
+    // stores made so far on this path.
+    bool unit_guards{}, fp_on{}, vec_on{}, vec_moves{};
+    // Which kinds of store the block has on any of its paths (a side tail starts its own afresh): the check that each unit
+    // its emitters use has its guard somewhere (compile_pass's inline_units).
+    bool fp_seen{}, vec_seen{}, moves_seen{};
+    void unit_guard(u32 op, u32 index) {
+        const op_entry *e = PPC::decode(op);
+        if (!e || !e->name) return;
+        const std::string_view name = e->name;
+        const u32 primary = op >> 26;
+        const bool vec = primary == 4 || primary == 5 || primary == 6 || (primary == 31 && (name.starts_with("lv") || name.starts_with("stv"))),
+                   fp = primary == 59 || primary == 63 || name.starts_with("lf") || name.starts_with("stf");
+        const auto is = [&](std::initializer_list<std::string_view> starts) {
+            return std::any_of(starts.begin(), starts.end(), [&](std::string_view s) { return name.starts_with(s); });
+        };
+        const bool moves = vec && is({"lv", "stv", "mfvscr", "mtvscr", "vor", "vand", "vxor", "vnor", "vsel", "vperm", "vsldoi", "vsplt", "vmrg"});
+        if ((!vec && !fp) || (fp && fp_on) || (vec && vec_on) || (moves && vec_moves)) return;
+        (fp ? fp_on : moves ? vec_moves : vec_on) = true;
+        (fp ? fp_seen : moves ? moves_seen : vec_seen) = true;
+        note_site(index);
+        a.str_off(ZR, RS, 4096 * (1 + (vec ? G_VEC : G_FP)) + (moves ? MOVE_GUARD : UNIT_GUARD), 8);
+    }
     bool went_round{};
     std::vector<u32> calls, call_slots;
     // The device access being emitted's specialization (io_spec), and how many the block has.
@@ -4306,6 +4334,8 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     compiler c(L, sf);
     c.guarded = guarded;
     c.free = free_layout;
+    static const bool entry_units = std::getenv("XBOX360_JIT_UNIT_GUARDS") && std::getenv("XBOX360_JIT_UNIT_GUARDS")[0] == '0';
+    c.unit_guards = guarded && !entry_units;
     buffer &a = c.a;
     // The entry. Exact: the budget into its register (a link enters one instruction on, the budget
     // live), the block's guard where it has one (its page patched in at the end), then the CI's
@@ -4452,6 +4482,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         for (u32 i = 0; i < ts.words.size(); ++i) {
             const bool io = i < ts.io.size() && ts.io[i];
             c.cur_spec = io && i < ts.specs.size() ? ts.specs[i] : io_spec{};
+            if (c.unit_guards) c.unit_guard(ts.words[i], i);
             const compiler::result r = io ? c.emit_io(ts.words[i], cia, i) : c.emit(ts.words[i], cia, i);
             if (r == compiler::result::end_before) {
                 if (ends_at_op) *ends_at_op = ts.words[i];
@@ -4528,8 +4559,11 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
                 }
                 u64 tcia = tl.ea;
                 bool tclosed = false;
+                // Its units guarded afresh: it is reached from an exit anywhere on the path, before its stores or after.
+                c.fp_on = c.vec_on = c.vec_moves = false;
                 for (u32 i = 0; i < tl.words.size(); ++i) {
                     c.cur_spec = io_spec{};
+                    if (c.unit_guards) c.unit_guard(tl.words[i], i);
                     const compiler::result r = c.emit(tl.words[i], tcia, i);
                     if (r == compiler::result::end_before) break;
                     ++segs[s].n;
@@ -4591,7 +4625,26 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->sf = sf;
     b->n = n;
     b->segments = std::move(segs);
-    b->page = c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
+    // Its units' guards inline where each unit it uses has one (a unit its emitters use that no store names, the entry's guard
+    // for it, as before: a safety net).
+    const bool inline_units = c.unit_guards && !(c.uses_fp && !c.fp_seen) && !(c.uses_vec && !c.vec_seen && !c.moves_seen);
+    // XBOX360_JIT_UNIT_LOG=n (a debugging aid): the first n blocks whose units fell back to the entry's guard, and why.
+    if (c.unit_guards && !inline_units) {
+        static const long log_n = std::getenv("XBOX360_JIT_UNIT_LOG") ? std::strtol(std::getenv("XBOX360_JIT_UNIT_LOG"), nullptr, 10) : 0;
+        static std::atomic<long> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < log_n) {
+            std::string words;
+            for (const auto &sg : t.segments)
+                for (size_t i = 0; i < sg.words.size() && i < 24; ++i) {
+                    char text[96];
+                    PPC::disassemble(sg.words[i], sg.ea + 4 * i, text, sizeof text);
+                    words += std::string("; ") + text;
+                }
+            std::fprintf(stderr, "[jit units] block %08llx: entry guard kept (uses fp %d guarded %d, vec %d guarded %d/%d)%s\n",
+                         static_cast<unsigned long long>(t.segments[0].ea), c.uses_fp, c.fp_seen, c.uses_vec, c.vec_seen, c.moves_seen, words.c_str());
+        }
+    }
+    b->page = inline_units ? G_EVENT : c.uses_fp ? (c.uses_vec ? G_FP_VEC : G_FP) : (c.uses_vec ? G_VEC : G_EVENT);
     // The entry's one guard store, str xzr, [x22, #4096 * (1 + page)], and the back edges' (free
     // running's), 8 bytes on.
     const u32 guard = 0xF9000000u | ((4096 * (1 + b->page)) / 8) << 10 | RS << 5 | ZR;

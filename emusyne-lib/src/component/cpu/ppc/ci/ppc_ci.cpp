@@ -1834,6 +1834,9 @@ static_assert(offsetof(run_state, entry_sp) == jit::RS_ENTRY_SP && offsetof(run_
 typedef void (*entry_fn)(core *cpu, const cell *c, run_state *rs, u8 *ap, handler h) PPC_CI_CC;
 constexpr u8 ARMED[5] = {0, 0b1010, 0b1100, 0b1110, 0b1111};
 thread_local run_state *contexts[5]{};
+// AArch64: a unit's guard inside a block fired with that unit off (on_guard, which restored the registers there): 1 FP, 2 VMX;
+// the run loop takes it (its guard case).
+thread_local u8 t_unit_fired{};
 // The modes of each guest thread this host thread runs, by PIR (jit::mode_entry).
 struct mode_table { jit::mode_entry entry[8][32]; };
 thread_local std::unique_ptr<mode_table> t_modes;
@@ -1862,6 +1865,25 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     while (k < EXIT_CONTEXT && contexts[k] != rs) ++k;
     rs->exit = !asked && k < EXIT_CONTEXT && (ARMED[k] >> g & 1) ? exit_kind::guard : exit_kind::event;
     const engine_thread_state &t = engine::thread_state();
+#if defined(__aarch64__)
+    // A unit's guard before its first instruction in the block (UNIT_GUARD, MOVE_GUARD): the registers restored at that
+    // instruction and the budget given back for the rest (engine::unit_guard), then out to the run loop, which raises the
+    // unit's unavailable interrupt there (or, a kick's, takes the kick there). VMX's loads, stores and moves go on where
+    // MSR[VEC] is set (VSCR[NJ] armed the page): the store passed over.
+    if (const u64 off = address & 4095; (off == jit::UNIT_GUARD || off == jit::MOVE_GUARD) && t.self) {
+        const core &cpu = *reinterpret_cast<const core *>(context.gpr[HOST_CPU_REG]);
+        if (rs->exit == exit_kind::guard && off == jit::MOVE_GUARD && (cpu.regs.msr & MSR_VEC)) {
+            rs->exit = exit_kind::none;
+            context.pc += 4;
+            return true;
+        }
+        if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
+        t.self->unit_guard(context.gpr.data(), context.simd_low.data(), context.pc);
+        if (rs->exit == exit_kind::guard) t_unit_fired = g == jit::G_FP ? 1 : 2;
+        context.pc = reinterpret_cast<u64>(jit::unwind_stub());
+        return true;
+    }
+#endif
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
 #if defined(__x86_64__)
     // A block's entry: the PC its address, from the header before its code, where a link that wrote none came in (the x86-64
@@ -3421,6 +3443,21 @@ u64 engine::run(core &c, u64 budget) {
                 // interpreter cells raise what the guard stood for (FP unavailable) or follow the
                 // FPSCR's modes.
                 ++tls.hot.guard_exits;
+                // A unit's guard inside a block (on_guard restored the registers at the instruction that needs the unit): its
+                // unavailable interrupt there, as h_unit_off raises it; where the unit is on but not in the fast path's mode
+                // (FPSCR[NI] or [RN], VSCR[NJ]), that instruction the interpreter's.
+                if (const u8 u = std::exchange(t_unit_fired, u8{0})) {
+                    const bool fp = u == 1;
+                    if (!(c.regs.msr & (fp ? MSR_FP : MSR_VEC))) {
+                        ++tls.hot.unit_traps;
+                        const u64 here = c.regs.pc;
+                        c.cia = here;
+                        c.regs.pc = c.next_address(here + 4);
+                        c.interrupt(fp ? VEC_FP_UNAVAILABLE : VEC_VMX_UNAVAILABLE, here, 0);
+                        --rs.budget;
+                    } else if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
+                    break;
+                }
                 if (!(c.regs.msr & MSR_FP)) ++tls.hot.guard_why[0];
                 if (c.regs.fpscr & 3) ++tls.hot.guard_why[1];
                 if (c.regs.fpscr & 4) ++tls.hot.guard_why[2];
@@ -4080,6 +4117,7 @@ void engine::print_stats() const {
                      static_cast<unsigned long long>(s.exit_context_kicks), static_cast<unsigned long long>(s.armed_kicks),
                      static_cast<double>(s.disarm_ticks) * us);
     }
+    if (s.unit_traps) std::fprintf(stderr, "[ppc-jit] units' guards inside blocks, their interrupts raised there: %llu\n", static_cast<unsigned long long>(s.unit_traps));
     std::fprintf(stderr, "[ppc-jit] guard exits where: MSR[FP] clear %llu, FPSCR[RN] not nearest %llu, FPSCR[NI] %llu, MSR[VEC] clear %llu, VSCR[NJ] clear %llu\n",
                  static_cast<unsigned long long>(s.guard_why[0]), static_cast<unsigned long long>(s.guard_why[1]),
                  static_cast<unsigned long long>(s.guard_why[2]), static_cast<unsigned long long>(s.guard_why[3]),
