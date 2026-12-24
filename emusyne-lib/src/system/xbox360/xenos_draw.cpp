@@ -679,9 +679,10 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
             for (const auto &[place, times] : places) top.push_back({times * place.second, place});
             std::sort(top.rbegin(), top.rend());
             const auto ls = log.stats();
-            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled, %llu watched, %llu armings before a session's end",
+            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled (%llu for armings that bought nothing), %llu watched, "
+                                 "%llu armings before a session's end",
                          static_cast<unsigned long long>(ls.sessions), static_cast<unsigned long long>(ls.folded),
-                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.watched_pages),
+                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.cooled_idle), static_cast<unsigned long long>(ls.watched_pages),
                          static_cast<unsigned long long>(ls.armed_early));
             std::vector<std::pair<u64, u32>> sp;
             for (const auto &[page, times] : stored_pages) sp.push_back({times, page});

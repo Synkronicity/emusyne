@@ -21,11 +21,22 @@ constexpr uint32_t near_sessions = 2, cool_sessions = 512;
 // (Civilization Revolution's textures, at load) are trusted again.
 constexpr uint8_t cool_streak_armed = 2;
 constexpr uint32_t near_sessions_armed = 64;
-// But a page read so often in one session that it is not trusted in (cooling, or not armed till the session's end) is watched and
+// But a page read so much in one session that it is not trusted in (cooling, or not armed till the session's end) is watched and
 // armed there and then, once a session at most: each of those reads hashed its whole region again. Tomb Raider's ridge, some 48
 // sessions a second: 512 of cooling are ten seconds, a 24 KB texture was hashed some 300 times a picture and 3.9 GB of every 4 the
 // command processor hashed was so, 28% of its time; an arming and the store it catches are microseconds.
-constexpr uint8_t asked_enough = 8;
+// By the bytes read of the page, not the reads: eight times the page. An arming and its caught store cost what hashing some
+// hundreds of KB does (the tables edited, every other CPU interrupted to flush, the store's fault), and a read of a few dozen
+// bytes costs nothing to hash. Counted by reads, Far Cry 3's pages of per-object records, each read by the next draw as the game
+// writes the one after, were armed and caught 5,000 times a second: 8% of the command processor's thread in the arming alone.
+constexpr uint32_t asked_enough = 8 * 4096;
+// Armed marks: an arming a store ends before any read was vouched for bought nothing, and cost its edit of the tables, the
+// other CPUs' flushes and the store's fault. Two such running and the page cools, twice as long each time it is armed again
+// for nothing after that (512 sessions, 1,024 ... 16,384), and its early arming (asked_enough) takes as many times the bytes.
+// A read vouched for starts it afresh. Far Cry 3 fills a pool of 128 KB vertex buffers in turn, each drawn from once and filled
+// again a second or so later: too far apart for the streak, every page of every one was armed and caught each time round,
+// 4,850 times a second (Steam Deck, its cage scene).
+constexpr uint8_t idle_arms_enough = 2, cool_level_most = 5;
 }
 
 void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
@@ -46,6 +57,9 @@ void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
     streak.assign(pages, 0);
     asked_in.assign(pages, 0);
     asked.assign(pages, 0);
+    vouched.assign(pages, 0);
+    idle_arms.assign(pages, 0);
+    cool_level.assign(pages, 0);
     host = log;
     changed.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -108,7 +122,22 @@ void ram_write_log::begin_session() {
             const uint8_t needed = host.armed_marks ? cool_streak_armed : cool_streak;
             streak[page] = (!host.armed_marks || last_dirty[page]) && session_index - last_dirty[page] <= near ? static_cast<uint8_t>(streak[page] + 1) : static_cast<uint8_t>(1);
             last_dirty[page] = session_index;
-            if (streak[page] >= needed) {
+            // Armed marks: the arming this store ended, vouched for or not.
+            bool idle = false;
+            if (host.armed_marks) {
+                if (vouched[page]) idle_arms[page] = 0, cool_level[page] = 0;
+                else if (idle_arms[page] < idle_arms_enough) ++idle_arms[page];
+                vouched[page] = 0;
+                idle = idle_arms[page] >= idle_arms_enough;
+            }
+            if (idle) {
+                // (One more for nothing after this cooling cools it again, for twice as long.)
+                cool_until[page] = session_index + (cool_sessions << cool_level[page]);
+                if (cool_level[page] < cool_level_most) ++cool_level[page];
+                idle_arms[page] = idle_arms_enough - 1;
+                streak[page] = 0;
+                ++cooled, ++cooled_idle;
+            } else if (streak[page] >= needed) {
                 cool_until[page] = session_index + cool_sessions;
                 streak[page] = 0;
                 ++cooled;
@@ -142,6 +171,7 @@ void ram_write_log::arm() {
                 const size_t page = w * 64 + static_cast<size_t>(__builtin_ctzll(left));
                 marks[page].compare_exchange_strong(was, now, std::memory_order_acq_rel);
                 last_armed[page].store(now, std::memory_order_relaxed);
+                vouched[page] = 0;
             }
     }
     std::fill(to_rearm.begin(), to_rearm.end(), 0);
@@ -157,7 +187,10 @@ void ram_write_log::watch(const uint8_t *p, size_t bytes) {
         const bool cooling = !(watched[page >> 6] & bit) && static_cast<int32_t>(session_index - cool_until[page]) < 0;
         if (host.armed_marks && (cooling || (to_rearm[page >> 6] & bit))) {
             if (asked_in[page] != session_index) asked_in[page] = session_index, asked[page] = 0;
-            if (asked[page] < asked_enough && ++asked[page] == asked_enough) at_once = true, cool_until[page] = session_index;
+            // The read's bytes on this page.
+            const size_t from = std::max(page << 12, static_cast<size_t>(p - base)), to = std::min((page + 1) << 12, static_cast<size_t>(p - base) + bytes);
+            const uint32_t enough = asked_enough << cool_level[page];
+            if (asked[page] < enough && (asked[page] += static_cast<uint32_t>(to - from)) >= enough) at_once = true, cool_until[page] = session_index;
         }
         if (watched[page >> 6] & bit) continue;
         if (static_cast<int32_t>(session_index - cool_until[page]) < 0) continue;
@@ -183,6 +216,8 @@ bool ram_write_log::unwritten(const uint8_t *p, size_t bytes, uint64_t since) co
         if (!((watched[page >> 6] >> (page & 63)) & 1)) return false;
         if (marks[page].load(std::memory_order_acquire) > since) return false;
     }
+    if (host.armed_marks)
+        for (size_t page = first; page <= last; ++page) vouched[page] = 1;
     return true;
 }
 
@@ -227,6 +262,6 @@ ram_write_log::page_history ram_write_log::history(const uint8_t *p) const {
 ram_write_log::stats_t ram_write_log::stats() const {
     uint64_t count = 0;
     for (uint64_t w : watched) count += static_cast<uint64_t>(__builtin_popcountll(w));
-    return {sessions, folded, cooled, count, armed_early};
+    return {sessions, folded, cooled, count, armed_early, cooled_idle};
 }
 }
