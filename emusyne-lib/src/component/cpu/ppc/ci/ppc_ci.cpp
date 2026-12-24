@@ -3600,6 +3600,14 @@ bool engine::guest_pc_at(u64 native_pc, u64 &guest_pc) {
     return at != nullptr;
 }
 
+// Whether an instruction touches memory at every address: lvrx and stvrx at a quadword's start move no byte and cannot fault, where
+// native code may read the quadword all the same (its fault is then none of the guest's).
+static bool always_accesses(u32 word) {
+    const op_entry *const e = decode(word);
+    const op_id id = e ? vmx_base(e->id) : op_id::none;
+    return id != op_id::lvrx && id != op_id::lvrxl && id != op_id::stvrx && id != op_id::stvrxl;
+}
+
 bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
     run_state *const active = tls.active;
     lock.lock();
@@ -3661,7 +3669,10 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // The guest's own translation refuses it (a page the kernel has not mapped yet, or a store to one read-only): the
     // storage interrupt taken here and the chain goes on at the handler, as after the interpreter's run of the
     // instruction (which raises it by a throw: ~12 exits from the VM to the host each, for libunwind's lookups).
-    if (!forced_slow && !outside && m.data_fault && m.data_fault(m.opaque, c, linear, write)) {
+    // (Not one that may touch nothing: the interpreter's run knows.)
+    const u32 word_at = sg.physical + 4 * instruction;
+    if (!forced_slow && !outside && m.data_fault && m.ram(m.opaque) && always_accesses(load_be32(m.ram(m.opaque) + word_at)) &&
+        m.data_fault(m.opaque, c, linear, write)) {
         if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
         else if (nb->mir ? jit::block_count : jit::cycle_tally) active->count += static_cast<i64>(sg.n - instruction);
         active->budget -= 1; // the instruction, as the interpreter's step would charge it
