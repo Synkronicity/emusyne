@@ -2543,6 +2543,9 @@ void core::setup_ci() {
         physical = static_cast<u32>(t.physical);
         return true;
     };
+    // XBOX360_FAULT_DIRECT=0: native code's faults left to the interpreter's run of the instruction, as before.
+    if (!(test_env("XBOX360_FAULT_DIRECT") && test_env("XBOX360_FAULT_DIRECT")[0] == '0'))
+        m.data_fault = [](void *opaque, PPC::core &c, u64 ea, bool write) { return static_cast<core *>(opaque)->data_fault(c, ea, write); };
     m.device = [](void *opaque, PPC::core &, u64 ea, bool write) {
         const translation t = static_cast<core *>(opaque)->translate(ea, write ? access::write : access::read);
         // XBOX360_DEMOTE_TRACE=1: what the access reached, for the CI's line after it.

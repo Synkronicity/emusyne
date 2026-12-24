@@ -1496,6 +1496,38 @@ void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
            static_cast<unsigned long long>(t.physical), t.why);
 }
 
+// Native code's refused access (ci::machine::data_fault), the instruction at c.regs.pc: where its translation refuses
+// it, the interrupt fault() would raise taken here with c.interrupt instead, so the CI goes on at the handler. fault()
+// raises by a throw, and a throw unwinds through libunwind, whose lookup of each frame (dyld's) reads a register the VM
+// traps: ~12 exits to the host a fault, ~460 faults a second in Mirror's Edge. No fault (RAM, a device, a page the GPU
+// keeps): false, and the interpreter runs the instruction.
+bool core::data_fault(PPC::core &c, u64 ea, bool store) {
+    const translation t = translate(ea, store ? access::write : access::read);
+    if (t.what != translation::kind::fault) return false;
+    c.cia = c.regs.pc;
+    if (mmu_trace)
+        std::fprintf(stderr, "[xbox360 mmu] thread %u: %s at %016llx (pc %016llx, native code's): %s\n", c.regs.pir,
+                     store ? "write" : "read", static_cast<unsigned long long>(ea), static_cast<unsigned long long>(c.cia), t.why);
+    switch (t.fault) {
+        case translation::cause::segment:
+            c.regs.dar = ea;
+            c.interrupt(PPC::VEC_DSEG, c.cia, 0);
+            return true;
+        case translation::cause::not_found:
+            c.tlb_miss_hint(t.physical, ea, t.shift);
+            c.regs.dar = ea;
+            c.regs.dsisr = PPC::DSISR_NOT_FOUND | (store ? PPC::DSISR_STORE : 0);
+            c.interrupt(PPC::VEC_DSI, c.cia, 0);
+            return true;
+        case translation::cause::protection:
+            c.regs.dar = ea;
+            c.regs.dsisr = PPC::DSISR_PROTECTION | (store ? PPC::DSISR_STORE : 0);
+            c.interrupt(PPC::VEC_DSI, c.cia, 0);
+            return true;
+        default: return false; // no_execute (a fetch's) or none: the interpreter's, as before
+    }
+}
+
 // A RAM page's translation goes in the cache (xbox360_bus.h).
 void core::xlat_fill(u64 ea, access a, const translation &t) {
     if (!xlat_enabled || t.what != translation::kind::ram) return;

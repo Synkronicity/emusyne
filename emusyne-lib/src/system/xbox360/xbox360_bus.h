@@ -1332,6 +1332,9 @@ private:
     bool write_checked(u64 ea, u32 size, u64 value, translation &t);
     void write_translated(u64 ea, u32 size, u64 value, const translation &t);
     void fault(const translation &t, u64 ea, u32 size, const char *what);
+    // A data access's storage or segment interrupt for thread c, taken without a throw (xbox360_memory.cpp): true if
+    // ea's translation refuses the access.
+    bool data_fault(PPC::core &c, u64 ea, bool store);
     void mapping_changed(const PPC::mapping_change &change);
     // What the change does to the traces that run on into other pages without a check (ci::engine::mapping_gone).
     void code_mapping_changed(const PPC::mapping_change &change);

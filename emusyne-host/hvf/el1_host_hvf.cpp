@@ -21,12 +21,14 @@
 #include <libproc.h>
 #include <cstdio>
 #include <cstring>
+#include <array>
 #include <map>
 #include <unordered_map>
 #include <vector>
 #include <string>
 #include <algorithm>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <thread>
@@ -468,6 +470,8 @@ static void flush_again(void *context);
 
 static std::map<int64_t, uint64_t> svc_census;
 static std::map<uint64_t, uint64_t> sysreg_sites;
+// EL1_TRACE_SYSREG=2: each site's callers too, by the frame pointers (a key per chain: the return addresses' mix).
+static std::map<uint64_t, std::array<uint64_t, 5>> sysreg_chains;
 static std::atomic<uint64_t> demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
 static std::atomic<uint64_t> adopted_pages{}, forgotten_bytes{};
 // A guest left mid-run: why, set once.
@@ -1644,13 +1648,17 @@ bool shutdown() {
     std::vector<std::pair<uint64_t, uint64_t>> top(sysreg_sites.begin(), sysreg_sites.end());
     std::sort(top.begin(), top.end(), [](auto a, auto b) { return a.second > b.second; });
     for (size_t n = 0; n < top.size() && n < 8; ++n) {
-        Dl_info si{};
-        dladdr(reinterpret_cast<void *>(top[n].first), &si);
-        std::fprintf(stderr, "[el1] clock-site %llu x %#llx (%s+%#llx in %s)\n",
-            static_cast<unsigned long long>(top[n].second), static_cast<unsigned long long>(top[n].first),
-            si.dli_sname ? si.dli_sname : "?",
-            static_cast<unsigned long long>(top[n].first - reinterpret_cast<uint64_t>(si.dli_saddr)),
-            si.dli_fname ? si.dli_fname : "?");
+        const auto chain = sysreg_chains.find(top[n].first);
+        const std::array<uint64_t, 5> sites = chain != sysreg_chains.end() ? chain->second : std::array<uint64_t, 5>{top[n].first};
+        for (size_t k = 0; k < sites.size() && sites[k]; ++k) {
+            Dl_info si{};
+            dladdr(reinterpret_cast<void *>(sites[k]), &si);
+            std::fprintf(stderr, "[el1] %s %llu x %#llx (%s+%#llx in %s)\n", k ? "  called from" : "clock-site",
+                static_cast<unsigned long long>(top[n].second), static_cast<unsigned long long>(sites[k]),
+                si.dli_sname ? si.dli_sname : "?",
+                static_cast<unsigned long long>(sites[k] - reinterpret_cast<uint64_t>(si.dli_saddr)),
+                si.dli_fname && strrchr(si.dli_fname, '/') ? strrchr(si.dli_fname, '/') + 1 : "?");
+        }
     }
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
     if (!mapping_audit::checkpoint("vm-destroyed")) return false;
@@ -2208,6 +2216,21 @@ int enter(int (*fn)(void *), void *arg) {
             // in libdispatch, three runs of 2026-12-23) had said nothing of the abort that began it.
             fprintf(stderr, "[el1] unmappable %s abort at %#llx, pc %#llx lr %#llx (names below)\n", ec == 0x20 ? "exec" : "data",
                     static_cast<unsigned long long>(fva), static_cast<unsigned long long>(apc), static_cast<unsigned long long>(alr));
+            {
+                // The callers' return addresses raw, before anything that looks names up: the names below have died in
+                // dladdr or the identity audit (an intermittent write into a freed vector's old address, now a Metal cache
+                // file's mapping, 2026-12-23, twice), leaving no caller. With the program's slide: atos -o BIN -s SLIDE ADDR.
+                uint64_t rfp = 0;
+                hv_vcpu_get_reg(vcpu, HV_REG_FP, &rfp);
+                fprintf(stderr, "[el1]   raw callers (the program's slide %#llx):", static_cast<unsigned long long>(_dyld_get_image_vmaddr_slide(0)));
+                for (int d = 0; d < 16 && rfp >= 0x1000 && !(rfp & 7); d++) {
+                    const uint64_t next = reinterpret_cast<const uint64_t *>(rfp)[0];
+                    fprintf(stderr, " %#llx", static_cast<unsigned long long>(reinterpret_cast<const uint64_t *>(rfp)[1]));
+                    if (next <= rfp) break;
+                    rfp = next;
+                }
+                fprintf(stderr, "\n");
+            }
             Dl_info di{}, dl{};
             dladdr(reinterpret_cast<void *>(apc), &di);
             dladdr(reinterpret_cast<void *>(alr), &dl);
@@ -2335,7 +2358,26 @@ int enter(int (*fn)(void *), void *arg) {
             if (trace_sysreg) {
                 uint64_t tlr;
                 EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_LR, &tlr));
-                sysreg_sites[tlr]++;
+                uint64_t key = tlr;
+                static const bool deep = std::strtoull(getenv("EL1_TRACE_SYSREG"), nullptr, 10) >= 2;
+                if (deep) {
+                    // The VM's stacks are the process's own memory at the same addresses: the frame records (x29: the
+                    // caller's x29, then its return address) read directly, each above the last within 8 MB.
+                    std::array<uint64_t, 5> chain{tlr};
+                    uint64_t fp{};
+                    EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_FP, &fp));
+                    const uint64_t first = fp;
+                    for (size_t n = 1; n < chain.size() && fp && !(fp & 15) && fp - first < (8u << 20); ++n) {
+                        chain[n] = reinterpret_cast<const uint64_t *>(fp)[1];
+                        const uint64_t next = reinterpret_cast<const uint64_t *>(fp)[0];
+                        if (next <= fp) break;
+                        fp = next;
+                    }
+                    key = 0;
+                    for (const uint64_t a : chain) key = (key ^ a) * 0x9E3779B97F4A7C15ull;
+                    sysreg_chains.emplace(key, chain);
+                }
+                sysreg_sites[key]++;
             }
             commpage_refresh();
             continue;
