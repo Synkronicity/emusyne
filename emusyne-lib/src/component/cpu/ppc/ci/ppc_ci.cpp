@@ -2942,8 +2942,9 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.spin_yield = at(&c.spin_yield);
     if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
     L.leave = at(&c.leave_ask);
-    // XBOX360_RETURN_NOTES=0 (a test switch): every return by the aperture.
-    if (jit::x64_tier() && jit::by_table_stub() && !(std::getenv("XBOX360_RETURN_NOTES") && std::getenv("XBOX360_RETURN_NOTES")[0] == '0'))
+    // XBOX360_RETURN_NOTES=1: a return jumps to the code its call noted; =2: checked against the aperture too. Otherwise by the
+    // aperture: the notes' code, ~50 bytes a call, cost a host of 4 MB L3 3% more cycles a picture in Tomb Raider than they saved.
+    if (const char *notes = std::getenv("XBOX360_RETURN_NOTES"); notes && notes[0] != '0' && jit::x64_tier() && jit::by_table_stub())
         L.notes = at(&c.notes[0]), L.note_at = at(&c.note_at);
     L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
