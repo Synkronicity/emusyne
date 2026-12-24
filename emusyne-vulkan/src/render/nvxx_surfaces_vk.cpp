@@ -1867,6 +1867,9 @@ void NVxx_renderer::render_scale_now() {
     const u32 sixths = std::min(requested_sixths, fit_sixths);
     if (sixths == render_sixths && requested_draw_both == draw_both &&
         requested_shrunk == shrunk) return;
+    // The change's own time, which the automatic scale judges it by, from here on: what the GPU still had to draw is not its
+    // doing (1.9 s of a first play's slow shaders on an Intel UHD turned it off for Halo 2).
+    finish_render();
     struct census_time {
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~census_time() {
@@ -1875,7 +1878,6 @@ void NVxx_renderer::render_scale_now() {
             jsm::render_census.scale_changes.fetch_add(1, std::memory_order_release);
         }
     } census;
-    finish_render();
     render_sixths = sixths;
     draw_both = requested_draw_both;
     shrunk = requested_shrunk;
@@ -1955,6 +1957,7 @@ void NVxx_renderer::render_scale_now() {
     constexpr VkFormatFeatureFlags blit_both = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const bool blits = (properties.optimalTilingFeatures & blit_both) == blit_both;
     std::vector<gpu_surface> words;
+    std::vector<VkCommandBuffer> parts; // recorded, submitted with the last
     // Room for each carried target's two word images first: old_words and new_words are references into words, and a
     // reallocation between taking them would leave the first one pointing at freed memory.
     words.reserve(2 * carried.size());
@@ -1976,10 +1979,12 @@ void NVxx_renderer::render_scale_now() {
             continue;
         }
         // Else through its Z24S8 words: drawn into a colour image at the old scale, scaled nearest (words are not
-        // to be filtered), and drawn into the new image as a zeta buffer's colour image is. Each buffer's in commands of its
-        // own: Intel's driver for its older GPUs (igvk64 31.0.101.2137) crashes at the second one's vkCmdBeginRendering.
+        // to be filtered), and drawn into the new image as a zeta buffer's colour image is. Each buffer's in a command
+        // buffer of its own: Intel's driver for its older GPUs (igvk64 31.0.101.2137) crashes at the second one's
+        // vkCmdBeginRendering. They are submitted together, and waited for once.
         if (!words.empty()) {
-            submit_and_wait(carry);
+            vkEndCommandBuffer(carry);
+            parts.push_back(carry);
             carry = begin_command();
         }
         gpu_surface &old_words = words.emplace_back(), &new_words = words.emplace_back();
@@ -2005,7 +2010,7 @@ void NVxx_renderer::render_scale_now() {
         colour_as_zeta(carry, *depth, new_words);
     }
     hold_target_pools();
-    submit_and_wait(carry);
+    submit_and_wait(carry, parts);
     for (auto &[was, depth] : carried) {
         depth_target gone = was;
         destroy_depth(gone);
