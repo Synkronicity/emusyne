@@ -130,6 +130,7 @@ struct NVxx_renderer {
     counter draw_cpu_ns;
     counter generic_pipeline_ns{jsm::render_census.generic_pipeline_ns},
         generic_pipeline_count{jsm::render_census.generic_pipelines};
+    counter own_pipeline_ns{}, own_pipeline_count{}; // a draw's own, built while it waited (get_pipeline)
     // Texture switches (switch_textures), and those to bytes an image kept from an earlier one holds.
     counter switched_textures, reused_versions;
     // MoltenVK compiles under its pipeline cache's lock, so the threads that build specialized pipelines
@@ -388,6 +389,15 @@ private:
     u64 generic_key(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
                     bool blender = false) const;
     u32 fragment_variant(const NVxx::graphics::render_state_t &state, NVxx::target_blend blend) const;
+    // The batch being recorded: its draws, their states and the next draw's place (look_ahead).
+    struct {
+        const std::vector<prepared_draw> *draws;
+        const std::vector<draw_state_gpu> *states;
+        const size_t *next;
+    } recording{};
+    // A generic pipeline's key in `pipelines`, and whether it is built.
+    u64 generic_place(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend, u32 features) const;
+    bool generic_built(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend, u32 features);
     void prebuild_generic();
     struct generic_prebuild;
     std::unique_ptr<generic_prebuild> prebuild;
@@ -459,6 +469,9 @@ private:
         u64 asked_count[2]{}, new_count[2]{}, preload_built[2]{}, preload_dropped[2]{};
     };
     std::unique_ptr<pipeline_compiler> compiler{std::make_unique<pipeline_compiler>()};
+    // Draws' own pipelines built while the draw waits: those the batch's draws to come lack too, and the building.
+    void look_ahead(std::vector<pipeline_compiler::job> &jobs);
+    void build_own(const std::vector<pipeline_compiler::job> &jobs);
     std::unordered_map<specialized_key, VkPipeline, specialized_key_hash> specialized{};
     bool specializing{true};
     // A specialized pipeline takes the color keys' modes as constants too, except on Adreno, whose

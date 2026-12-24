@@ -1976,7 +1976,12 @@ void NVxx_renderer::render_scale_now() {
             continue;
         }
         // Else through its Z24S8 words: drawn into a colour image at the old scale, scaled nearest (words are not
-        // to be filtered), and drawn into the new image as a zeta buffer's colour image is.
+        // to be filtered), and drawn into the new image as a zeta buffer's colour image is. Each buffer's in commands of its
+        // own: Intel's driver for its older GPUs (igvk64 31.0.101.2137) crashes at the second one's vkCmdBeginRendering.
+        if (!words.empty()) {
+            submit_and_wait(carry);
+            carry = begin_command();
+        }
         gpu_surface &old_words = words.emplace_back(), &new_words = words.emplace_back();
         if (!make_color_image(old_words, was.width, was.height, was.sixths) ||
             !make_color_image(new_words, depth->width, depth->height, depth->sixths))
