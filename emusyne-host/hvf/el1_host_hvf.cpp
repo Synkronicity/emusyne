@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <thread>
 #include <atomic>
+#include <bit>
 #include <mutex>
 #include <optional>
 #include <pthread.h>
@@ -449,10 +450,62 @@ static std::atomic<unsigned> requests_queued{};
 struct queued_request {
     ~queued_request() { requests_queued.fetch_sub(1, std::memory_order_release); }
 };
-static void request_again(unsigned index, dispatch_function_t again, int64_t delay_ns) {
+static void kick_again(void *context);
+static void flush_again(void *context);
+// Requests re-sent by way of another thread (the relay's): the asker only marks the request and triggers a kqueue event, which
+// allocates nothing. A vCPU's own thread re-sends a kick or a flush from its run loop (take_kick, take_flush), where the guest
+// code it left may stand inside the allocator, whose heaps are each thread's own and unlocked: dispatch_after_f there made its
+// timer source out of that heap in the middle of the guest side's malloc, and the heap gave the block out twice (a dispatch
+// source's type, _dispatch_source_type_interval, over a free block's link; core threads' heaps corrupted in about one Skyrim
+// run in three once chains went on in place and built blocks there, 2026-12-23). At most one of each kind is on its way for a
+// vCPU at a time (rekick_queued, reflush_queued), so a bit each.
+namespace relay {
+std::atomic<uint32_t> kicks{}, flushes{};
+int queue = -1;
+std::thread thread;
+std::atomic<bool> stopping{};
+void run() {
+    pthread_setname_np("el1 requests");
+    for (;;) {
+        struct kevent64_s event{};
+        kevent64(queue, nullptr, 0, &event, 1, 0, nullptr);
+        if (stopping.load(std::memory_order_acquire)) return;
+        usleep(5); // the asker's delay: its vCPU out of the asm stub or the runtime's lock it stood in
+        for (uint32_t m = kicks.exchange(0, std::memory_order_acq_rel); m; m &= m - 1)
+            kick_again(reinterpret_cast<void *>(static_cast<uintptr_t>(std::countr_zero(m))));
+        for (uint32_t m = flushes.exchange(0, std::memory_order_acq_rel); m; m &= m - 1)
+            flush_again(reinterpret_cast<void *>(static_cast<uintptr_t>(std::countr_zero(m))));
+    }
+}
+void trigger() {
+    struct kevent64_s event{};
+    EV_SET64(&event, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, 0, 0);
+    kevent64(queue, &event, 1, nullptr, 0, 0, nullptr);
+}
+// With the VM: before its vCPUs run, ended after they all have.
+void start() {
+    if (thread.joinable()) return;
+    queue = kqueue();
+    struct kevent64_s event{};
+    EV_SET64(&event, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0, 0, 0);
+    kevent64(queue, &event, 1, nullptr, 0, 0, nullptr);
+    stopping.store(false, std::memory_order_release);
+    kicks.store(0), flushes.store(0);
+    thread = std::thread(run);
+}
+void stop() {
+    if (!thread.joinable()) return;
+    stopping.store(true, std::memory_order_release);
+    trigger();
+    thread.join();
+    close(queue);
+    queue = -1;
+}
+} // namespace relay
+static void request_again(unsigned index, dispatch_function_t again, int64_t) {
     requests_queued.fetch_add(1, std::memory_order_relaxed);
-    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay_ns), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-                     reinterpret_cast<void *>(static_cast<uintptr_t>(index)), again);
+    (again == &kick_again ? relay::kicks : relay::flushes).fetch_or(1u << index, std::memory_order_acq_rel);
+    relay::trigger();
 }
 static bool ask_exit(unsigned index, std::atomic<bool> &queued, dispatch_function_t again) {
     if (asking_exit) {
@@ -465,8 +518,6 @@ static bool ask_exit(unsigned index, std::atomic<bool> &queued, dispatch_functio
     asking_exit = false;
     return asked;
 }
-static void kick_again(void *context);
-static void flush_again(void *context);
 
 static std::map<int64_t, uint64_t> svc_census;
 static std::map<uint64_t, uint64_t> sysreg_sites;
@@ -1622,6 +1673,7 @@ bool shutdown() {
         return false;
     }
     vm_live = false;
+    relay::stop();
     release_session();
     identity_memory::audit("at the end");
     std::fprintf(stderr, "[el1] VM destroyed on owner; payloads=%llu host-services=%llu "
@@ -1740,6 +1792,7 @@ int enter(int (*fn)(void *), void *arg) {
         vm_ever_created = true;
         EL1_CHECK(hv_vm_create(cfg));
         vm_live = true;
+        relay::start();
         os_release(cfg);
         read_watchpoint_count();
         for (const auto &span : resident_backings)
