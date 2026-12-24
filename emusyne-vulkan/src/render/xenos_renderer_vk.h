@@ -465,6 +465,7 @@ private:
         u64 bytes{}, used{};
         u32 begin{}, end{}; // the texture's bytes
         u64 looked{};       // range_writes_ever when last compared with the writes
+        bool stale{};       // written over since: decoded again in part (parts_written) when next read
     };
     // The GPU copies' writes as the batches' walks meet them (a resolve's destination range, or a whole copy made or
     // joined), newest last, with their write serials: a texture's bytes are as they were while no write since overlaps
@@ -474,6 +475,10 @@ private:
     struct range_write {
         u32 begin{}, end{};
         u64 serial{};
+        // The write alone of a rectangle of a tiled surface at `begin` (a resolve into a copy as it was): the surface's pitch
+        // (a multiple of 32; 0: not one, every byte of the range may be new) and texel size.
+        u32 pitch{}, texel_log2{};
+        u32 x{}, y{}, w{}, h{};
     };
     std::deque<range_write> range_writes;
     u64 range_floor{}, range_writes_ever{};
@@ -482,13 +487,16 @@ private:
             if (it->begin < end && it->end > begin) return std::max(it->serial, range_floor);
         return range_floor;
     }
-    void note_range_write(u32 begin, u32 end, u64 serial) {
-        range_writes.push_back({begin, end, serial});
+    // What the writes since `serial` over a tiled 2D texture's bytes changed of it, as rectangles of its texels; false where
+    // that is not known (a whole copy made anew, another pitch or texel size).
+    bool parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u32 texel_log2, u32 width, u32 height, std::vector<VkRect2D> &parts) const;
+    void note_range_write(const range_write &w) {
+        range_writes.push_back(w);
         ++range_writes_ever;
         if (range_writes.size() > 4096) range_floor = std::max(range_floor, range_writes.front().serial), range_writes.pop_front();
     }
     std::map<std::tuple<u32, u64, u32, u64>, cached_decode> decode_cache;
-    u64 decode_cache_bytes{}, decode_cache_budget{256ull << 20}, decode_cache_hits{}, decode_cache_made{};
+    u64 decode_cache_bytes{}, decode_cache_budget{256ull << 20}, decode_cache_hits{}, decode_cache_made{}, decode_cache_parts{};
     // Vertex buffers kept by their key (render_command::vertex_keys, the command processor's
     // texture_index held_buffers): made once from the command that brings their bytes, bound as
     // they are by draws whose streams are all in one, let go with the batch that drops them
