@@ -5436,6 +5436,21 @@ void core::stall_report(u64 now) {
                              free_parked[t] ? 1 : 0);
         }
     }
+    // Each SATA port's drive: its status, a read the host has not finished (late), a transfer staged and how far it moved, its
+    // interrupt line, the bus master's command and status, the transfer's hold (sata_delays); the disc reader's reads asked
+    // and over. (Whether a stall is a read stuck in the machine or an interrupt the guest never acted on.)
+    for (u32 n = 0; n < 2; ++n) {
+        SATA::port &p = n ? sata_hdd : sata_dvd;
+        const ATA::core &d = p.drive;
+        u32 asked = 0, done = 0;
+        if (!n) disc_reads.counts(asked, done);
+        std::fprintf(stderr, "[xbox360 hitch]   %s: status %02x late %u, dma pending %d at %zu of %zu, irq %d taken %d seen %d; bus master command %02x "
+                             "status %02x; hold due %lld us released %d; reader asked %u done %u\n",
+                     p.name, d.status, static_cast<u32>(d.late), d.dma_pending, d.dma_position, d.dma_data.size(), d.irq, d.irq_taken, p.irq_seen,
+                     p.dma.command, p.dma.status,
+                     sata_delays[n].due ? static_cast<long long>((static_cast<i64>(sata_delays[n].due) - static_cast<i64>(machine_cycles)) / 3200) : -1,
+                     sata_delays[n].released, asked, done);
+    }
     // The waits that end a turn or a sleep, as microseconds from now (-1: none): each core's timer and slice end, each
     // thread's decrementer and park; the timeline against the frame's end; the device and GPU threads' places.
     const auto us = [&](u64 at) -> long long {
