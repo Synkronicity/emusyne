@@ -3,6 +3,7 @@
 #include "ppc_ci_fault.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
+#include "helpers/window_segment.h"
 #include "helpers/jit_guards.h"
 
 #if defined(__APPLE__)
@@ -1940,6 +1941,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
     // chain is not entered (free running's native code would not see it).
     std::atomic_signal_fence(std::memory_order_seq_cst);
+    set_window_base(er->window);
     if (!tls.kicked) {
         if (!PPC_CI_SETJMP(er->jump)) {
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -2136,6 +2138,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
     to->aperture = t.aperture, to->window = t.window;
+    set_window_base(to->window);
     to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));

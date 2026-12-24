@@ -1,7 +1,7 @@
 // Xenia's PowerPC instruction tests, run on emusyne's PPC core.
 //
 // usage: ppc-xenia-tests [DIR] [--only TEXT] [--verbose] [--jit]
-//        ppc-xenia-tests --fuzz COUNT [--seed N] [--only NAMES] (x86-64 Windows: random programs through its JIT tier)
+//        ppc-xenia-tests --fuzz COUNT [--seed N] [--only NAMES] [--segment] (x86-64 Windows: random programs through its JIT tier)
 //
 // DIR (default ~/dev/ppc_xenia) holds the .ppctest files tools/ppc_xenia_tests.py makes from
 // xenia's src/xenia/cpu/ppc/testing. Each test runs as Xenia's runner runs it: fresh zeroed
@@ -63,6 +63,7 @@
 #include "component/cpu/ppc/ci/ppc_ci.h"
 #include "component/cpu/ppc/jit/ppc_jit.h"
 #include "helpers/jit_guards.h"
+#include "helpers/window_segment.h"
 #include "helpers/mir_code_allocator.h"
 #endif
 
@@ -467,6 +468,15 @@ struct tally {
 // FPSCR[RN] as the host's FPCR rounding (engine::enter's: RN nearest, zero, +inf, -inf).
 constexpr u64 RMODE_OF_RN[4] = {0, 3, 1, 2};
 
+// --segment: the window as a segment's base (helpers/window_segment.h). Windows drops a user thread's FS base at a context
+// switch: an access then is to the guest's address itself, faults, and is made again (on_native_fault).
+const void *segment_window = nullptr;
+void enter_window(const u8 *window) {
+    if (g_window_segment == window_segment::none) return;
+    segment_window = window;
+    set_window_base(window);
+}
+
 // A fault inside native code (a wild access, a dispatch to an address the test has no slot for) is
 // that test's failure, not the run's end: back to the call, the host pc noted.
 #if defined(_WIN32)
@@ -480,6 +490,10 @@ fuzz_step fuzz_fault(EXCEPTION_POINTERS *e, u64 address);
 [[noreturn]] void native_landing() { __builtin_longjmp(native_jump, 1); }
 LONG CALLBACK on_native_fault(EXCEPTION_POINTERS *e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (in_native && segment_window && code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->ExceptionInformation[1] < (1ull << 32) + 64) {
+        set_window_base(segment_window);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     const fuzz_step step =
         in_native && code == EXCEPTION_ACCESS_VIOLATION ? fuzz_fault(e, e->ExceptionRecord->ExceptionInformation[1]) : fuzz_step::none;
     if (step == fuzz_step::go_on) return EXCEPTION_CONTINUE_EXECUTION;
@@ -565,6 +579,7 @@ result run_native(const test_case &t, PPC::core &cpu, u8 *window, tally &n) {
     if (std::string error = prepare(cpu, t); !error.empty()) return {outcome::fail, error};
     cpu.mem = {&memory, window_memory::read, window_memory::write, window_memory::fetch};
     e.rs->window = window;
+    enter_window(window);
     e.rs->aperture = e.aperture;
     std::vector<std::unique_ptr<PPC::jit::native_block>> blocks;
     const u32 code_end = START_ADDRESS + static_cast<u32>(t.code->size());
@@ -1143,6 +1158,7 @@ struct fuzzer {
                 slot(static_cast<u32>(seg.ea) + 4 * k, PPC::jit::code_tag(seg.physical + 4 * k + (gone ? 0x10'0000 : 0), p.sf));
             }
         e.rs->window = window, e.rs->aperture = e.aperture;
+        enter_window(window);
         e.rs->count = 0, e.rs->budget = p.budget, e.rs->exit = PPC::ci::exit_kind::none;
         trapped = nullptr, faulted = sites_missing = false;
         DWORD old = 0;
@@ -1299,16 +1315,27 @@ fuzz_step fuzz_fault(EXCEPTION_POINTERS *e, u64 address) { return fuzzer::on_fau
 int main(int argc, char **argv) {
     std::string dir;
     std::string only;
-    bool verbose = false, jit = false;
+    bool verbose = false, jit = false, segment = false;
     u64 fuzz = 0, seed = 1;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
         else if (!std::strcmp(argv[i], "--verbose")) verbose = true;
         else if (!std::strcmp(argv[i], "--jit")) jit = true;
+        else if (!std::strcmp(argv[i], "--segment")) segment = true;
         else if (!std::strcmp(argv[i], "--fuzz") && i + 1 < argc) fuzz = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
         else dir = argv[i];
     }
+#if defined(__x86_64__)
+    if (segment) g_window_segment =
+#if defined(_WIN32)
+        window_segment::fs;
+#else
+        window_segment::gs;
+#endif
+#else
+    (void)segment;
+#endif
 #if !defined(PPC_TESTS_JIT)
     if (jit) {
         std::printf("ppc-xenia-tests: --jit needs an AArch64 host or x86-64 Windows: skipped\n");

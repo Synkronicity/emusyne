@@ -29,6 +29,7 @@
 #include "../whp/whp_heap_memory.h"
 #include "../whp/whp_runtime.h"
 #include "helpers/host_memory/win32.h"
+#include "helpers/window_segment.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -616,6 +617,10 @@ void prepare_workers() {
             if (t.joinable()) t.join();
         return;
     }
+#endif
+#if defined(_WIN32)
+    // The guest's window as FS's base (helpers/window_segment.h; XBOX360_WINDOW_SEGMENT=0, a test switch: by its register).
+    if (const char *v = std::getenv("XBOX360_WINDOW_SEGMENT"); whp::fsgsbase() && !(v && v[0] == '0')) g_window_segment = window_segment::fs;
 #endif
     g_cpu_workers.host = &workers;
     g_cpu_workers.available = WORKERS;

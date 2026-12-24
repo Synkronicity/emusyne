@@ -38,6 +38,7 @@
 #include "component/cpu/ppc/ppc.h"
 #include "helpers/jit_guards.h"
 #include "helpers/report_unmodelled.h"
+#include "helpers/window_segment.h"
 
 namespace PPC::ci {
 struct run_state;
@@ -326,6 +327,7 @@ void *mode_stub(const layout &L) {
         a.store_imm(true, at(RS, L.rs_at), 0);
         a.store(true, at(RS, L.rs_aperture), AP);
         a.store(true, at(RS, L.rs_window), RSI);
+        if (g_window_segment != window_segment::none) a.write_base(g_window_segment == window_segment::gs, RSI);
         a.movzx16(RAX, e(offsetof(mode_entry, fold)));
         a.store16(at(RS, L.rs_fold), RAX);
         // The dispatch.
@@ -398,7 +400,11 @@ struct tier {
     std::deque<label> labels;
     std::deque<state> kept;
 
-    tier(const layout &l, const trace &tr, bool mode64, bool free_layout) : L(l), t(tr), sf(mode64), free(free_layout) {}
+    // The segment whose base the window is (window_segment.h), 0 none: in 32-bit mode, where every address is a 32-bit sum.
+    const u8 segment;
+
+    tier(const layout &l, const trace &tr, bool mode64, bool free_layout)
+        : L(l), t(tr), sf(mode64), free(free_layout), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {}
 
     // ---- Registers ----
     u16 gpr_pool() const {
@@ -1049,6 +1055,7 @@ struct tier {
     // The window's memory at (rA or 0) + (rB or a displacement), aligned down to `align`. rcx (and in 64-bit mode rax)
     // scratch. `low`: the address's low four bits into edx.
     mem window(int ra, int rb, i64 disp, u32 align = 1, bool low = false) {
+        if (segment) return in_segment(ra, rb, disp, align, low);
         if (rb >= 0 && is_known(static_cast<u32>(rb))) touch(static_cast<u32>(rb)), disp = static_cast<i64>(s.value[rb]), rb = -1;
         if (ra < 0 && rb >= 0) ra = rb, rb = -1; // (rA 0: the index by itself)
         if (ra >= 0 && is_known(static_cast<u32>(ra)) && (rb < 0 || fits32(static_cast<i64>(s.value[ra])))) {
@@ -1083,6 +1090,38 @@ struct tier {
             a.cmov(CC_NE, true, RCX, a.k64(ABOVE_4GB));
         }
         return at(WIN, RCX, 0, 0);
+    }
+    // The same where the window is a segment's base (window_segment.h): the address as it is, its 32-bit sum the processor's.
+    mem in_segment(int ra, int rb, i64 disp, u32 align, bool low) {
+        const auto known = [&](int r) { return r >= 0 && is_known(static_cast<u32>(r)); };
+        for (int *const r : {&ra, &rb})
+            if (known(*r)) touch(static_cast<u32>(*r)), disp += static_cast<i64>(s.value[*r]), *r = -1;
+        if (ra < 0) ra = rb, rb = -1;
+        mem m;
+        m.disp = static_cast<i32>(static_cast<u32>(disp)), m.seg = segment;
+        if (ra >= 0) m.base = use(static_cast<u32>(ra));
+        if (rb >= 0) m.index = use(static_cast<u32>(rb));
+        if (ra < 0) {
+            if (low) a.mov_imm_flags(RDX, static_cast<u32>(m.disp) & 15);
+            m.disp &= -static_cast<i32>(align);
+            return m;
+        }
+        if (!low && align == 1) return m;
+        m.seg = 0;
+        a.lea(false, RCX, m);
+        if (low) a.mov(false, RDX, RCX), a.alui(AND, false, RDX, 15);
+        if (align > 1) a.alui(AND, false, RCX, -static_cast<i32>(align));
+        m = at(RCX), m.seg = segment;
+        return m;
+    }
+    // An access's own host address into a register.
+    void host_address(u8 to, const mem &m) {
+        if (!m.seg) return a.lea(true, to, m);
+        mem plain = m;
+        plain.seg = 0;
+        if (m.base == NOREG) a.mov_imm_flags(to, static_cast<u32>(m.disp));
+        else a.lea(false, to, plain);
+        a.alu(ADD, true, to, at(RS, L.rs_window));
     }
     // Keyed code's data address in rcx (rax spent), above 4 GB: its low word where the cached interpreter folds it (folds() in
     // ppc_ci.cpp has the three forms and why), else outside the window.
@@ -2639,7 +2678,7 @@ struct tier {
                 const bool left = bid == op_id::stvlx || bid == op_id::stvlxl;
                 const u8 x = vuse(vd);
                 const mem m = window(base, idx, 0, left ? 1 : 16, true);
-                a.lea(true, RCX, m);
+                host_address(RCX, m);
                 if (left) {
                     a.v38(0x00, 0, x, rev32());
                     a.neg(false, RDX), a.alui(ADD, false, RDX, 16);
@@ -3547,7 +3586,7 @@ struct tier {
             a.put8(0x49), a.put8(0x8b), a.put8(0x84), a.put8(0x24), a.put32(L.leave);
             a.put8(0x49), a.put8(0xc7), a.put8(0x84), a.put8(0x06), a.put32(4096u * (1 + page)), a.put32(0);
         } else if (guarded) a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + page)), a.put32(0);
-        a.mov(true, WIN, at(RS, L.rs_window)); // (r13 arrives holding the CI's cells)
+        if (!segment) a.mov(true, WIN, at(RS, L.rs_window)); // (r13 arrives holding the CI's cells)
         round = 0;
         if (t.loops && !peel) head = s, a.bind(head_at);
         begin_round();
