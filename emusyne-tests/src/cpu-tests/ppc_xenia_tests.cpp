@@ -1072,21 +1072,29 @@ struct fuzzer {
     static inline u64 asked{}, units_off{};
     static inline u8 *unit_page{};
     static inline bool unit_faulted{};
-    // Its exits linked to a block that only stops (with room for the prologue a link enters past), or linked and cut again.
-    static void link_exits(PPC::jit::native_block &nb, bool cut) {
-        static PPC::jit::native_block stop;
-        if (!stop.code) {
-            g_jit_guards.code_writable = true;
-            u8 code[64];
-            std::memset(code, 0x90, sizeof code);
-            const u8 jump[6] = {0xff, 0x25}; // jmp [rip]
-            const u64 to = reinterpret_cast<u64>(PPC::jit::ret_stub());
-            std::memcpy(code + 40, jump, 6), std::memcpy(code + 46, &to, 8);
-            stop.free_layout = stop.guarded = stop.mir = stop.x64 = true;
-            if (!PPC::jit::place_code(stop, code, sizeof code)) return;
-        }
+    // Its exits each linked to a block that writes its address as the PC, as a block entered by a link does where it leaves, and
+    // stops (with room for the prologue a link enters past), or linked and cut again.
+    static void link_exits(PPC::jit::native_block &nb, bool cut, u32 pc_at) {
+        static std::vector<std::unique_ptr<PPC::jit::native_block>> stops;
+        constexpr u32 ROOM = 40;
+        g_jit_guards.code_writable = true;
+        size_t n = 0;
         for (const auto &l : nb.links) {
-            stop.ea = l.ea;
+            if (n == stops.size()) {
+                auto stop = std::make_unique<PPC::jit::native_block>();
+                u8 code[ROOM + 32];
+                std::memset(code, 0x90, sizeof code);
+                const u8 store[] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x89, 0x84, 0x24}, jump[6] = {0xff, 0x25}; // mov rax, ea; mov [r12 + pc], rax; jmp [rip]
+                const u64 to = reinterpret_cast<u64>(PPC::jit::ret_stub());
+                std::memcpy(code + ROOM, store, sizeof store), std::memcpy(code + ROOM + 14, &pc_at, 4);
+                std::memcpy(code + ROOM + 18, jump, 6), std::memcpy(code + ROOM + 24, &to, 8);
+                stop->free_layout = stop->guarded = stop->mir = stop->x64 = true;
+                if (!PPC::jit::place_code(*stop, code, sizeof code)) return;
+                stops.push_back(std::move(stop));
+            }
+            PPC::jit::native_block &stop = *stops[n++];
+            stop.ea = l.ea, stop.keyed = nb.keyed;
+            std::memcpy(stop.code + ROOM + 2, &stop.ea, 8);
             linked += PPC::jit::link(nb, l.offset, stop);
             if (cut) PPC::jit::unlink(nb, l.offset);
         }
@@ -1168,7 +1176,7 @@ struct fuzzer {
         write_mode(false);
         if (!nb) return ++declined, std::string();
         if (ran) *ran += nb->n;
-        if (p.free && p.state % 4) link_exits(*nb, p.state % 4 == 1);
+        if (p.free && p.state % 4) link_exits(*nb, p.state % 4 == 1, e.L.pc);
 
         u8 *window = window_;
         window_memory memory{window};

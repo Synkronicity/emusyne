@@ -1864,6 +1864,14 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
 #if defined(__x86_64__)
+    // A block's entry: the PC its address, from the header before its code, where a link that wrote none came in (the x86-64
+    // tier's dispatch). A keyed block's has its low word already, and its key stays.
+    if (!(address & 4095)) {
+        const u64 code = context.pc - jit::mir_prologue_guard_offset(t.free);
+        const u64 ea = *reinterpret_cast<const u64 *>(code - jit::BEFORE_CODE);
+        u64 &pc = reinterpret_cast<core *>(context.gpr[HOST_CPU_REG])->regs.pc;
+        if (static_cast<u32>(pc) != static_cast<u32>(ea)) pc = ea;
+    }
     // On in place by a handler of the CI's, on the chain's own stack: a MIR block has a frame of its own under it here, which its
     // way out would have dropped. (Left, to 2026-12-22: C ran on it, off its alignment, and a function that saves an XMM register
     // faulted: Red Dead Redemption's boot, once.)

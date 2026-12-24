@@ -4040,6 +4040,7 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     // one (time to exit). Layouts never mix. A MIR block's prologue is this layout too, less the
     // cycle tally's count (none links there).
     if (b.free_layout != to.free_layout) return false;
+    if (b.x64 && b.keyed != to.keyed) return false; // (an exit without a key leaves the PC to the block it enters: dispatch)
     if (cycle_tally && (b.mir || to.mir)) return false;
     if (b.x64 && (offset & native_block::link::NOTE)) { // (entered as by the aperture: from its start)
         u8 *const at = b.code + (offset & ~native_block::link::NOTE);

@@ -422,6 +422,8 @@ bool trace_waits_only(const trace &t);
 // The MIR tier's prologue before its code (the budget's load, the guard's store): their sizes on this host.
 u32 mir_prologue_budget_bytes();
 u32 mir_prologue_guard_bytes(bool free_layout);
+// The guard's store itself, the prologue's last instruction: its bytes from the code's start (x86-64).
+u32 mir_prologue_guard_offset(bool free_layout);
 // A native block's code into the pool behind its 16-byte header, its P record filled (the MIR
 // tier's copy of MIR's code).
 bool place_code(native_block &b, const void *code, size_t bytes);

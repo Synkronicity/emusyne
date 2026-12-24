@@ -98,6 +98,7 @@ constexpr bool host_vmx_lowering() { return true; }
 #endif
 
 u32 mir_prologue_budget_bytes() { return PROLOGUE_BUDGET_BYTES; }
+u32 mir_prologue_guard_offset(bool free_layout) { return !free_layout ? PROLOGUE_BUDGET_BYTES : word_kicks ? PROLOGUE_WORD_GUARD_BYTES - 12 : 0; }
 u32 mir_prologue_guard_bytes(bool free_layout) { return word_kicks && free_layout ? PROLOGUE_WORD_GUARD_BYTES : PROLOGUE_GUARD_BYTES; }
 
 int mir_tier_mode() {

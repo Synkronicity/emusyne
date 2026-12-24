@@ -992,16 +992,23 @@ struct tier {
     void dispatch(u64 target, bool absolute = false) {
         note_calls();
         count_exit(target, false);
-        if (absolute && t.keyed) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(target));
-        else store_pc(target);
         const bool near = (target >> 12) == (trace_start >> 12);
         const auto far = near ? t.far_exits.end() : std::find_if(t.far_exits.begin(), t.far_exits.end(), [&](const auto &e) { return e.first == target; });
-        if (linking && final && (near || far != t.far_exits.end())) {
+        const bool links_there = linking && final && (near || far != t.far_exits.end());
+        // The PC for the aperture's way alone: the block a link enters has its address in the header before its code, for the one
+        // thing there that asks before it writes the PC itself, its entry's guard (on_guard). A keyed exit writes it for its key.
+        // XBOX360_JIT_LINKS_WRITE_PC=1 (a test switch): before every exit.
+        static const bool always = std::getenv("XBOX360_JIT_LINKS_WRITE_PC") != nullptr;
+        const bool late = links_there && !t.keyed && !always;
+        if (absolute && t.keyed) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(target));
+        else if (!late) store_pc(target);
+        if (links_there) {
             while ((a.pos() + 1) % 4) a.nops(4 - (a.pos() + 1) % 4);
             a.put8(0xe9);
             links.push_back({a.pos(), target, near ? (t.segments[0].physical & ~0xfffu) | static_cast<u32>(target & 0xfff) : far->second});
             a.put32(0); // to the next instruction until linked
         }
+        if (late) store_pc(target);
         a.mov_imm_flags(RAX, target & 0xffffffffull);
         dispatch_tail();
     }
