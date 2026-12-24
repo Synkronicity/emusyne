@@ -772,6 +772,7 @@ private:
     VkPipelineLayout resolve_direct_layout{}, untile_direct_layout{};
     std::array<VkPipeline, 4> resolve_direct_pipelines{};
     VkPipeline untile_direct_pipeline{};
+    u32 unpack_family{VK_QUEUE_FAMILY_IGNORED}; // the queue family 2x depth is handed to before it is read (target_barrier)
     bool direct_resolves{}, direct_decodes{};
     // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.
     bool storable(VkFormat format, u32 &image_format);
@@ -907,6 +908,8 @@ private:
     buffer zpd_running;
     bool zpd_verify{};
     u64 zpd_checked{}, zpd_mismatched{};
+    void target_barrier(VkCommandBuffer cb, const target &t, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
+                        VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) const;
     template <typename F>
     void dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw, target *colour, target *zt, F &&end_pass);
     void write_dumps(in_flight &slot);

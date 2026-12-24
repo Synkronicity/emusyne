@@ -601,26 +601,47 @@ struct xenos_2x_sample_positions {
     // must outlive the pipeline's creation.
     void apply(const vk_context *vk, VkPipelineMultisampleStateCreateInfo &multisample) {
         if (!vk->sample_locations_2x || multisample.rasterizationSamples != VK_SAMPLE_COUNT_2_BIT) return;
+        fill();
+        state.pNext = multisample.pNext;
+        multisample.pNext = &state;
+    }
+    void fill() {
         state.sampleLocationsEnable = VK_TRUE;
         state.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
         state.sampleLocationsInfo.sampleLocationsPerPixel = VK_SAMPLE_COUNT_2_BIT;
         state.sampleLocationsInfo.sampleLocationGridSize = {1, 1};
         state.sampleLocationsInfo.sampleLocationsCount = 2;
         state.sampleLocationsInfo.pSampleLocations = locations;
-        state.pNext = multisample.pNext;
-        multisample.pNext = &state;
     }
 };
 
-void depth_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
-                   VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+// `placed`: a 2x depth image drawn with Xenos's sample positions (make_image's flag). A layout change
+// must be told them, for a driver that unpacks compressed depth in it.
+void depth_barrier(VkCommandBuffer cb, VkImage image, bool placed, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
+                   VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                   u32 src_family = VK_QUEUE_FAMILY_IGNORED, u32 dst_family = VK_QUEUE_FAMILY_IGNORED) {
     widen(src_stage, dst_stage, src_access, dst_access);
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    if (placed) {
+        // (Of static life: a recorded command keeps the pointer, not what it points to.)
+        static const xenos_2x_sample_positions positions = [] {
+            xenos_2x_sample_positions p;
+            p.fill();
+            return p;
+        }();
+        static const VkSampleLocationsInfoEXT info = [] {
+            VkSampleLocationsInfoEXT i = positions.state.sampleLocationsInfo;
+            i.pSampleLocations = positions.locations;
+            return i;
+        }();
+        b.pNext = &info;
+    }
     b.oldLayout = from;
     b.newLayout = to;
     b.srcAccessMask = src_access;
     b.dstAccessMask = dst_access;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.srcQueueFamilyIndex = src_family;
+    b.dstQueueFamilyIndex = dst_family;
     b.image = image;
     b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
     vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
@@ -811,9 +832,8 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = usage;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    // A 2x depth target drawn with Xenos's sample positions (xenos_2x_sample_positions). (Its layout
-    // changes do not pass the positions along, as the extension asks for depth that keeps its
-    // contents through them; MoltenVK keeps no compressed depth that would need them.)
+    // A 2x depth target drawn with Xenos's sample positions (xenos_2x_sample_positions), which its
+    // layout changes pass along (target_barrier).
     if (vk->sample_locations_2x && samples == VK_SAMPLE_COUNT_2_BIT && (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
         ii.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
     VmaAllocationCreateInfo aci{};
@@ -1031,6 +1051,14 @@ bool xenos_renderer::setup(vk_context *context) {
         const char *keep = std::getenv("XBOX360_HOST_BARRIERS");
         host_barriers = (keep && keep[0] == '1') || driver.driverID != VK_DRIVER_ID_MOLTENVK ||
                         properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        // AMD's driver, and a queue family besides ours: 2x depth is unpacked before it is read (target_barrier).
+        // XBOX360_UNPACK_DEPTH=0: not.
+        const char *unpack = std::getenv("XBOX360_UNPACK_DEPTH");
+        u32 families = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(vk->phys, &families, nullptr);
+        if (vk->sample_locations_2x && families > 1 && !(unpack && unpack[0] == '0') &&
+            (driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE))
+            unpack_family = vk->queue_family ? 0 : 1;
     }
     vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false);
     rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false);
@@ -1933,11 +1961,10 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
                                             : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     const VkPipelineStageFlags kept_stage = depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                   : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    const auto barrier = depth ? depth_barrier : image_barrier;
     // After the batches before it (the rows a grown target keeps are theirs).
     submit_drain();
     VkCommandBuffer cb = vk->begin_oneshot();
-    barrier(cb, made.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+    target_barrier(cb, made, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     const VkImageSubresourceRange all{aspect, 0, 1, 0, 1};
     if (depth) {
@@ -1950,7 +1977,7 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     if (found != targets.end()) {
         // Grown: the rows it had, kept.
         target &old = found->second;
-        barrier(cb, old.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
+        target_barrier(cb, old, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkImageCopy region{};
         region.srcSubresource = region.dstSubresource = {aspect, 0, 0, 1};
@@ -1961,7 +1988,7 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
         report_unmodelled("xenos renderer", depth ? "EDRAM's depth and stencil before anything is drawn into them: zeros (no source gives its power-on contents)"
                                                   : "EDRAM before anything is drawn into it: zeros (no source gives its power-on contents)");
     }
-    barrier(cb, made.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+    target_barrier(cb, made, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
             VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     vk->end_oneshot(cb);
     if (found != targets.end()) {
@@ -2471,13 +2498,12 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
         const VkRect2D &r = fills[0].second[0];
         if (!r.offset.x && !r.offset.y && r.extent.width >= t.width && r.extent.height >= t.height) {
             if (!fill_value(t, fills[0].first, value)) return false;
-            const auto barrier = t.depth ? depth_barrier : image_barrier;
-            barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+            target_barrier(cb, t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
                     VK_PIPELINE_STAGE_TRANSFER_BIT);
             const VkImageSubresourceRange all{aspect, 0, 1, 0, 1};
             if (t.depth) vkCmdClearDepthStencilImage(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil, 1, &all);
             else vkCmdClearColorImage(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &all);
-            barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access, VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
+            target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access, VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
             ++fill_clears_whole;
             return true;
         }
@@ -2790,7 +2816,6 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                               : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     const VkPipelineStageFlags kept_stage = t.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                     : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    const auto barrier = t.depth ? depth_barrier : image_barrier;
     // Many regions: drawn in one pass, each pixel (each sample) read from its source's place.
     // XBOX360_EDRAM_BLITS=1: copied a region at a time always.
     static const bool blits = std::getenv("XBOX360_EDRAM_BLITS") != nullptr;
@@ -2882,9 +2907,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                                    : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             const VkPipelineStageFlags u_stage = u.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                          : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            const auto b = u.depth ? depth_barrier : image_barrier;
-            if (to_read) b(cb, u.img.handle, u_kept, readable_of(u), u_access, read_access, u_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-            else b(cb, u.img.handle, readable_of(u), u_kept, read_access, u_access, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, u_stage);
+            if (to_read) target_barrier(cb, u, u_kept, readable_of(u), u_access, read_access, u_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            else target_barrier(cb, u, readable_of(u), u_kept, read_access, u_access, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, u_stage);
         };
         for (const source_draw &d : sources) source_barrier(*d.u, true);
         const VkRect2D area{{bx0, by0}, {static_cast<u32>(bx1 - bx0), static_cast<u32>(by1 - by0)}};
@@ -2934,18 +2958,18 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         report_unmodelled("xenos renderer", "EDRAM tiles a target of another MSAA mode wrote last: not carried over (it can only be drawn here, and that could not be done)");
         copies.erase(from);
     }
-    barrier(cb, t.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+    target_barrier(cb, t, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
     for (auto &[from, regions] : copies) {
         const target &u = targets.find(from)->second;
-        barrier(cb, u.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
+        target_barrier(cb, u, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         vkCmdCopyImage(cb, u.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        static_cast<u32>(regions.size()), regions.data());
-        barrier(cb, u.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT, kept_access,
+        target_barrier(cb, u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT, kept_access,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     }
-    barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+    target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
             VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     phase(PHASE_OTHER);
 }
@@ -3865,6 +3889,27 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     return differ;
 }
 
+// A target's layout change (its colour, or its depth and stencil).
+//
+// AMD keeps depth as planes over 8x8 blocks, and its texture units read them so, at the standard sample
+// positions, whatever a pipeline placed: 2x depth read back came half a pixel off wherever a block was
+// still a plane, and the 1x passes that test against it failed there (Mass Effect: people drawn black
+// in 8x8 blocks). The driver unpacks depth only for a queue that cannot read planes; so such depth,
+// before it is read, is handed to another queue family and taken back (unpack_family).
+void xenos_renderer::target_barrier(VkCommandBuffer cb, const target &t, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
+                                    VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) const {
+    if (!t.depth) return image_barrier(cb, t.img.handle, from, to, src_access, dst_access, src_stage, dst_stage);
+    const bool placed = vk->sample_locations_2x && t.samples == VK_SAMPLE_COUNT_2_BIT;
+    if (placed && unpack_family != VK_QUEUE_FAMILY_IGNORED && from == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+        to != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        constexpr VkImageLayout between = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        depth_barrier(cb, t.img.handle, placed, from, between, src_access, 0, src_stage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, vk->queue_family, unpack_family);
+        depth_barrier(cb, t.img.handle, placed, between, to, 0, dst_access, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst_stage, unpack_family, vk->queue_family);
+        return;
+    }
+    depth_barrier(cb, t.img.handle, placed, from, to, src_access, dst_access, src_stage, dst_stage);
+}
+
 // XBOX360_TARGET_DUMP=folder,n,...: a draw's single-sampled depth target as its depth (floats) and
 // stencil, and its first colour target if 8:8:8:8, copied out before it draws.
 template <typename F>
@@ -3878,7 +3923,7 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
         make_buffer(VkDeviceSize{4} * zt->width * zt->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.depth) &&
         make_buffer((VkDeviceSize{zt->width} * zt->height + 3) & ~VkDeviceSize{3}, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.stencil)) {
         d.width = zt->width, d.height = zt->height;
-        depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds,
+        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds,
                       VK_ACCESS_TRANSFER_READ_BIT, tests, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy r{};
         r.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
@@ -3886,7 +3931,7 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
         vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.depth.handle, 1, &r);
         r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.stencil.handle, 1, &r);
-        depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                       VK_ACCESS_TRANSFER_READ_BIT, ds, VK_PIPELINE_STAGE_TRANSFER_BIT, tests);
     }
     const bool half = colour && colour->img.format == VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -4159,8 +4204,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
             error = "xenos renderer: no memory to read EDRAM's targets back";
             return false;
         }
-        const auto barrier = t.depth ? depth_barrier : image_barrier;
-        barrier(cb, t.img.handle, kept_of(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, access_of(t), VK_ACCESS_TRANSFER_READ_BIT, stage_of(t),
+        target_barrier(cb, t, kept_of(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, access_of(t), VK_ACCESS_TRANSFER_READ_BIT, stage_of(t),
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy r{};
         r.imageSubresource = {t.depth ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 0, 1};
@@ -4170,7 +4214,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
             r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
             vkCmdCopyImageToBuffer(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, reads[n].stencil.handle, 1, &r);
         }
-        barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_of(t), VK_ACCESS_TRANSFER_READ_BIT, access_of(t),
+        target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_of(t), VK_ACCESS_TRANSFER_READ_BIT, access_of(t),
                 VK_PIPELINE_STAGE_TRANSFER_BIT, stage_of(t));
     }
     vk->end_oneshot(cb);
@@ -4267,8 +4311,7 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
                                                   : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         const VkPipelineStageFlags kept_stage = t.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                         : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        const auto barrier = t.depth ? depth_barrier : image_barrier;
-        barrier(cb, t.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+        target_barrier(cb, t, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy r{};
         r.imageSubresource = {t.depth ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 0, 1};
@@ -4278,7 +4321,7 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
             r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
             vkCmdCopyBufferToImage(cb, stencil, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
         }
-        barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+        target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     }
     vk->end_oneshot(cb);
@@ -7669,14 +7712,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     if (const VkImageView stencil = stencil_view(*zt)) {
                         // Kept on the GPU: converted from the depth target itself, no copies of it made first.
                         const VkImageLayout readable = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-                        depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access, VK_ACCESS_SHADER_READ_BIT,
+                        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access, VK_ACCESS_SHADER_READ_BIT,
                                       ds_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                         phase(PHASE_ENCODE);
                         const direct_source from{zt->img.view, stencil, readable, multisampled ? 3u : 2u, ((c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7) << 8};
                         const bool encoded = encode_resolve(c, r, true, &from);
                         resolves.push_back(r);
                         if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
-                        depth_barrier(cb, zt->img.handle, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, ds_access,
+                        target_barrier(cb, *zt, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, ds_access,
                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds_stages);
                         phase(PHASE_OTHER);
                         goto clears;
@@ -7719,7 +7762,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     vkCmdFillBuffer(cb, r.stencil.handle, 0, VK_WHOLE_SIZE, 0);
                     memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                    depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access,
+                    target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access,
                                   VK_ACCESS_SHADER_READ_BIT, ds_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     const depth_sample_push push{c.rect_x, c.rect_y, c.rect_w, c.rect_h, (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7,
                                                  depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 1u : 0u};
@@ -7727,7 +7770,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, depth_sample_layout, 0, 1, &set, 0, nullptr);
                     vkCmdPushConstants(cb, depth_sample_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                     vkCmdDispatch(cb, (c.rect_w + 7) / 8, (c.rect_h + 7) / 8, 1);
-                    depth_barrier(cb, zt->img.handle, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                    target_barrier(cb, *zt, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                                   ds_access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds_stages);
                     memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -7740,7 +7783,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     phase(PHASE_OTHER);
                     goto clears;
                 }
-                depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                               ds_access, VK_ACCESS_TRANSFER_READ_BIT, ds_stages, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 VkBufferImageCopy copy{};
                 copy.imageOffset = {static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0};
@@ -7749,7 +7792,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.readback.handle, 1, &copy);
                 copy.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
                 vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.stencil.handle, 1, &copy);
-                depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                target_barrier(cb, *zt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                               VK_ACCESS_TRANSFER_READ_BIT, ds_access, VK_PIPELINE_STAGE_TRANSFER_BIT, ds_stages);
                 phase(PHASE_ENCODE);
                 const bool encoded = !c.gpu_memory || encode_resolve(c, r, true);
