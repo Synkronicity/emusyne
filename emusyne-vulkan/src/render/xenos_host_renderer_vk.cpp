@@ -1,6 +1,9 @@
 #include "render/xenos_host_renderer_vk.h"
 
 #ifdef JSM_VULKAN
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
