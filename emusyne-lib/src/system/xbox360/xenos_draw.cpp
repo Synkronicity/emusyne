@@ -613,6 +613,12 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
 // A decode of `bytes` the renderer will keep under `key`: held, the least recently used let go past the index's limit.
 static void hold_decoded(texture_index &idx, u64 key, u64 bytes) { idx.hold(key, bytes); }
 
+// XBOX360_RECENT_KEYS=0, or the write log checked at each use: no region's key kept past the question.
+static bool recent_keys_off() {
+    static const bool off = (test_env("XBOX360_RECENT_KEYS") && test_env("XBOX360_RECENT_KEYS")[0] == '0') || test_env("XBOX360_VERIFY_WRITE_LOG");
+    return off;
+}
+
 u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                     u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
                     texture_index::recent_key **region = nullptr, const std::vector<byte_range> *only = nullptr) {
@@ -638,7 +644,7 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
     // processor's time, ~5 pictures a second.
     constexpr u32 CHUNK = 64 * 1024;
     // Vouched for since the log last changed: as it was.
-    static const bool recent_off = (test_env("XBOX360_RECENT_KEYS") && test_env("XBOX360_RECENT_KEYS")[0] == '0') || test_env("XBOX360_VERIFY_WRITE_LOG");
+    const bool recent_off = recent_keys_off();
     const u64 where = (seed ^ (u64{at} * 0x9E3779B97F4A7C15ull)) + n;
     const bool lasting = !recent_off && log.in_session();
     const u64 changes = lasting ? log.changes() : 0;
@@ -1121,6 +1127,13 @@ static u64 texture_key(texture_index &idx, const u8 *ram, u64 ram_size, u32 addr
 
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
+    // The index's epoch (0: none: no session of the write log, a dump noting what is read, XBOX360_TEXTURE_EPOCH=0).
+    static const bool epochs = !recent_keys_off() && !(test_env("XBOX360_TEXTURE_EPOCH") && test_env("XBOX360_TEXTURE_EPOCH")[0] == '0');
+    const auto epoch_now = [&]() -> u64 {
+        if (!epochs || !held_textures || !jsm::g_ram_write_log.in_session() || g_reads || texture_census_now.load(std::memory_order_relaxed)) return 0;
+        return held_textures->epoch_now(jsm::g_ram_write_log.changes(), unsettled_list ? unsettled_list->version_now() : 0);
+    };
+    u64 epoch = epoch_now();
     for (const auto &t : s.texture_reads) {
         if (!shader::runs(t.guard, met) || t.query >= 3) continue;
         const u32 slot = t.slot;
@@ -1148,15 +1161,26 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         texture_index::known_texture *const known = held_textures ? &held_textures->known_at(c, t.dimension) : nullptr;
         if (known && known->bytes && known->dimension == t.dimension && !__builtin_memcmp(known->words.data(), c, sizeof known->words) &&
             !texture_census_now.load(std::memory_order_relaxed)) {
+            ++held_textures->known_asked;
+            if (epoch && known->epoch == epoch && epoch == held_textures->epoch) {
+                ++held_textures->known_stood;
+                out.texture_keys[slot] = known->held->key;
+                known->held->used = ++held_textures->use;
+                continue;
+            }
             const u32 address = c[1] & ~0xfffu, mip_address = c[5] & ~0xfffu;
             if (!overlaps_pending(address, known->bytes) && !(known->mip_count && overlaps_pending(mip_address, known->mip_bytes))) {
                 texture_index &idx = *held_textures;
+                if (!epoch || epoch != idx.epoch) epoch = epoch_now(); // (before the log is asked)
+                const u64 asked = idx.key_calls, stood = idx.key_recent;
                 const u64 key = texture_key(idx, ram, ram_size, address, known->bytes, known->seed, mip_address, known->mip_bytes, known->mip_count,
                                             known->map ? &idx.texel_maps[known->map - 1] : nullptr);
                 if (!(known->held && known->held->key == key)) known->held = idx.held.find(key);
                 if (known->held) {
                     out.texture_keys[slot] = key;
                     known->held->used = ++idx.use;
+                    // (Every region's key vouched for by the log since `epoch` was read: not one hashed just now.)
+                    known->epoch = idx.key_calls - asked == idx.key_recent - stood ? epoch : 0;
                     continue;
                 }
             }
@@ -1604,7 +1628,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             out.texture_keys[slot] = key;
             if (known && !mips_left) {
                 std::copy_n(c, 6, known->words.begin());
-                known->bytes = bytes, known->mip_bytes = mip_bytes, known->seed = seed, known->held = nullptr;
+                known->bytes = bytes, known->mip_bytes = mip_bytes, known->seed = seed, known->held = nullptr, known->epoch = 0;
                 known->dimension = static_cast<u8>(t.dimension), known->mip_count = static_cast<u8>(mip_count), known->map = map;
             }
             if (auto *const have = idx->held.find(key)) {

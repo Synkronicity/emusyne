@@ -821,6 +821,11 @@ public:
                 if (p.region == a.region) a.lo = std::min<u64>(a.lo, p.begin), a.hi = std::max<u64>(a.hi, p.end);
         return a;
     }
+    // Counted up as the list changes: what was asked of it stands while this does.
+    [[nodiscard]] u32 version_now() const {
+        if (stale) derive();
+        return version;
+    }
     // Those not kept on the GPU (their bytes are RAM's once their job retires): whether any, the range they span, and the
     // least serial among them (~0: none): none has retired while the renderer's retired serial is below it.
     [[nodiscard]] bool any_unkept() const {
@@ -1158,8 +1163,19 @@ struct texture_index {
         entry *held{}; // (if its key is still that)
         u32 map{};     // its texel_map in texel_maps, one on (0: none)
         u8 dimension{}, mip_count{};
+        u64 epoch{}; // while this is the index's, it is what `held` holds, under its key (0: not known to be)
     };
     static_assert(sizeof(known_texture) == 64);
+    // Moved on by whatever may change a known texture's answer: a store the write log saw, another pending resolve, a texture
+    // let go. Between most draws nothing does, and each texture of each draw had asked the pending resolves, the log and the
+    // regions' records again, waiting for memory each time.
+    u64 epoch{1}, epoch_changes{~u64{}};
+    u32 epoch_pending{};
+    u64 epoch_now(u64 changes, u32 pending) {
+        if (changes != epoch_changes || pending != epoch_pending) epoch_changes = changes, epoch_pending = pending, ++epoch;
+        return epoch;
+    }
+    u64 known_asked{}, known_stood{}; // known textures looked up; those the epoch answered
     // Which bytes each shape of texture's texels come from (xenos_texture.h texel_map), by the shape's hash: made once each.
     std::deque<texel_map> texel_maps;
     std::unordered_map<u64, u32> texel_map_of; // (one on; 0: a shape whose bytes all count)
@@ -1198,6 +1214,7 @@ struct texture_index {
             held_bytes -= it->bytes;
             dropped.push_back(oldest);
             held.erase(oldest);
+            ++epoch;
         }
     }
     // Dropped since the last command recorded: carried by the next one.
@@ -1229,7 +1246,7 @@ struct texture_index {
     void touch_buffer(entry &e) { e.used = ++use; }
     // RAM may have changed where the log cannot say: every region's key made again at its next read.
     void forget_reads() {
-        ++forgotten;
+        ++forgotten, ++epoch;
         run.clear();
         buffer_run.clear();
     }
@@ -1238,6 +1255,7 @@ struct texture_index {
             if (const entry *e = held.find(key)) {
                 held_bytes -= e->bytes;
                 held.erase(key);
+                ++epoch;
             }
         added.clear();
         for (u64 key : buffers_added)

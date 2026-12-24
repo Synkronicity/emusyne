@@ -1795,6 +1795,8 @@ void core::free_stop() {
     std::fprintf(stderr, "[xbox360] textures copied for the renderer: %llu (%.0f MB); shapes with bytes no texel comes from: %zu, their texels' bytes hashed %llu times\n",
                  static_cast<unsigned long long>(xenos_gpu.cp.texture_counts().textures_copied), xenos_gpu.cp.texture_counts().texture_bytes_copied / 1048576.0,
                  xenos_gpu.cp.texture_counts().texel_maps.size(), static_cast<unsigned long long>(xenos_gpu.cp.texture_counts().ranges_hashed));
+    std::fprintf(stderr, "[xbox360] known textures looked up %llu times, unchanged since the last %llu\n",
+                 static_cast<unsigned long long>(xenos_gpu.cp.texture_counts().known_asked), static_cast<unsigned long long>(xenos_gpu.cp.texture_counts().known_stood));
     if (xenos_gpu.vblanks_merged) std::fprintf(stderr, "[xbox360] vertical blanks that fell together with a later one: %llu\n", static_cast<unsigned long long>(xenos_gpu.vblanks_merged));
     if (xenos_gpu.cp.keep_resolves)
     {
