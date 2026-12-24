@@ -1399,6 +1399,7 @@ i32 run_game(const run_config &input_config)
             counts.flips = gpu.guest_frames();
             counts.starts = gpu.scanout_starts;
             counts.overlay = gpu.pvideo.frames_shown;
+            counts.pipelines = jsm::render_census.pipelines.load(std::memory_order_relaxed);
             const u32 sixths = auto_scale.follow(counts, cfg.auto_scale,
                                                  static_cast<u32>(std::max(0, static_cast<XBOX::core *>(sys)->frame_limit.load(std::memory_order_relaxed))));
             if (sixths != g_gf3_live.render_sixths.load(std::memory_order_relaxed))
