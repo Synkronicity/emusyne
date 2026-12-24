@@ -3752,7 +3752,15 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
             std::atomic_thread_fence(std::memory_order_seq_cst);
             asm volatile("dsb ish" ::: "memory");
         }
-        if (spin_us && (!spin_where || (spin_where == 1) == title_pc)) {
+        // XBOX360_FAULT_DIRECT_SPIN_EA=lo-hi (hex): held only for faults whose address is in [lo, hi).
+        static const std::pair<u32, u32> spin_ea = [] {
+            const char *v = std::getenv("XBOX360_FAULT_DIRECT_SPIN_EA");
+            char *end{};
+            const u32 lo = v ? static_cast<u32>(std::strtoull(v, &end, 16)) : 0;
+            return v && *end == '-' ? std::pair<u32, u32>{lo, static_cast<u32>(std::strtoull(end + 1, nullptr, 16))} : std::pair<u32, u32>{0, ~0u};
+        }();
+        const bool in_ea = linear >= spin_ea.first && linear < spin_ea.second;
+        if (spin_us && in_ea && (!spin_where || (spin_where == 1) == title_pc)) {
             u64 hz; asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
             const u64 until = host_ticks() + spin_us * hz / 1'000'000;
             while (host_ticks() < until) __builtin_arm_yield();

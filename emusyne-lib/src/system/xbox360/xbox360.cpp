@@ -5650,16 +5650,20 @@ u32 core::finish_frame() {
                     char *end{};
                     const u64 ea = std::strtoull(p, &end, 16);
                     if (end == p) break;
-                    PPC::core *was = running;
-                    if (!tls_cpu) running = &threads[0];
-                    const translation tr = translate(ea, access::read);
-                    running = was;
-                    if (tr.what == translation::kind::ram && tr.physical + 8 <= RAM_SIZE)
-                        std::fprintf(stderr, "[xbox360] show pa: %08llx -> %08llx: %02x%02x%02x%02x %02x%02x%02x%02x\n",
-                                     static_cast<unsigned long long>(ea), static_cast<unsigned long long>(tr.physical), ram[tr.physical],
-                                     ram[tr.physical + 1], ram[tr.physical + 2], ram[tr.physical + 3], ram[tr.physical + 4],
-                                     ram[tr.physical + 5], ram[tr.physical + 6], ram[tr.physical + 7]);
-                    else std::fprintf(stderr, "[xbox360] show pa: %08llx -> none (%s)\n", static_cast<unsigned long long>(ea), tr.why ? tr.why : "");
+                    // As each thread would make it (each core's TLB its own).
+                    char line[512];
+                    int at = std::snprintf(line, sizeof line, "[xbox360] show pa: %08llx:", static_cast<unsigned long long>(ea));
+                    for (u32 t = 0; t < THREADS && at < static_cast<int>(sizeof line) - 48; ++t) {
+                        PPC::core *was = running, *was_tls = tls_cpu;
+                        running = tls_cpu = &threads[t];
+                        const translation tr = translate(ea, access::read);
+                        running = was, tls_cpu = was_tls;
+                        if (tr.what == translation::kind::ram && tr.physical + 4 <= RAM_SIZE)
+                            at += std::snprintf(line + at, sizeof line - at, " t%u %08llx=%02x%02x%02x%02x", t, static_cast<unsigned long long>(tr.physical),
+                                                ram[tr.physical], ram[tr.physical + 1], ram[tr.physical + 2], ram[tr.physical + 3]);
+                        else at += std::snprintf(line + at, sizeof line - at, " t%u none", t);
+                    }
+                    std::fprintf(stderr, "%s\n", line);
                     p = *end == ',' ? end + 1 : end;
                 }
             }
