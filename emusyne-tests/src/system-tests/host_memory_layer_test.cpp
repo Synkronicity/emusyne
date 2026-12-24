@@ -83,6 +83,7 @@ struct mapping_backend {
     i32 (*unmap)(void *, void *address, size_t bytes){};
     i32 (*commit)(void *, void *address, size_t bytes){};
     void (*settle)(void *){};
+    void (*hold)(void *, bool){};
 };
 
 static constexpr u32 WINDOW_VIEWS = 2;
@@ -205,6 +206,14 @@ struct backend_call {
 static std::vector<backend_call> g_calls;
 static size_t g_host_page;
 
+// The backend's hold: how deep now, how often taken, the edits (protect, unmap) of the hold in progress, the most in one, and
+// those made outside any.
+static struct { int depth{}, taken{}, edits{}, most{}, outside{}; } g_held;
+static void count_edit() {
+    if (!g_held.depth) ++g_held.outside;
+    else g_held.most = std::max(g_held.most, ++g_held.edits);
+}
+
 static bool whole_pages(const void *address, size_t bytes, u64 offset = 0) {
     return !(reinterpret_cast<uintptr_t>(address) % g_host_page) && !(bytes % g_host_page) && !(offset % g_host_page);
 }
@@ -229,14 +238,20 @@ static mapping_backend fake_backend() {
     };
     backend.protect = [](void *, void *address, size_t bytes, i32 protection) -> i32 {
         g_calls.push_back({'p', static_cast<u8 *>(address), bytes, protection, 0, -1, 0});
+        count_edit();
         return whole_pages(address, bytes) ? ::mprotect(address, bytes, protection) : 0;
     };
     backend.unmap = [](void *, void *address, size_t bytes) -> i32 {
         g_calls.push_back({'u', static_cast<u8 *>(address), bytes, 0, 0, -1, 0});
+        count_edit();
         if (whole_pages(address, bytes) &&
             ::mmap(address, bytes, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED)
             return -1;
         return 0;
+    };
+    backend.hold = [](void *, bool on) {
+        g_held.depth += on ? 1 : -1;
+        if (on) ++g_held.taken, g_held.edits = 0;
     };
     return backend;
 }
@@ -530,6 +545,25 @@ static int run() {
     CHECK(called('p', g_backing.ram + 5 * 4096, 4096, PROT_READ | PROT_WRITE) && g_policy.write_fault_pages.back() == 5);
     u64 fetched[(1u << 20) / 4096 / 64]{};
     CHECK(write_log_fetch(fetched, 256) && fetched[0] == (u64{1} << 5));
+
+    // Edits of many pages held together: forty pages' views taken away in two holds, none outside, each released; the same
+    // pages armed for the write log likewise. None held where there is nothing to take.
+    activate_context(a);
+    for (u32 k = 0; k < 40; ++k) CHECK(map_page(0xB0'0000 + k * 0x1000, 0x8'0000 + k * 0x1000, true));
+    g_held = {};
+    revoke_pending_ram(0x8'0000, 0xA'8000, {}, nullptr);
+    CHECK(!a->mapping_flags[0xB00] && !a->mapping_flags[0xB27]);
+    CHECK(!g_held.depth && g_held.taken == 2 && !g_held.outside && g_held.most == 32 * static_cast<int>(1 + HOST_DISPATCH_BACKING_BANKS));
+    g_held = {};
+    revoke_pending_ram(0x8'0000, 0xA'8000, {}, nullptr);
+    CHECK(!g_held.depth && !g_held.taken);
+    for (u32 k = 0; k < 40; ++k) CHECK(map_page(0xB0'0000 + k * 0x1000, 0x8'0000 + k * 0x1000, true));
+    std::fill(std::begin(bits), std::end(bits), 0);
+    for (u32 page = 0x80; page < 0xA8; ++page) bits[page >> 6] |= u64{1} << (page & 63);
+    g_held = {};
+    CHECK(write_log_reprotect(bits, 256) && write_log_protected(0x80 << 12) && write_log_protected(0xA7 << 12));
+    CHECK(a->mapping_flags[0xB00] == 1 && a->mapping_flags[0xB27] == 1);
+    CHECK(!g_held.depth && g_held.taken == 2 && !g_held.outside);
 
     // A context dropped entirely: every mapping revoked, a new token, the policy told.
     const u32 token = b->token;
