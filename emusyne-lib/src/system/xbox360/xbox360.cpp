@@ -678,9 +678,9 @@ bool core::threads_may_split() const {
 // 2n+1. A host thread's own index (worker_loop's) is not a hardware thread's past core 0's.
 static constexpr std::array<const char *, 3> CORE_NAMES{"Xenon core 0 (hardware threads 0-1)", "Xenon core 1 (hardware threads 2-3)",
                                                        "Xenon core 2 (hardware threads 4-5)"};
-static constexpr std::array<const char *, 6> HW_THREAD_NAMES{"Xenon hardware thread 0 (core 0)", "Xenon hardware thread 1 (core 0)",
-                                                            "Xenon hardware thread 2 (core 1)", "Xenon hardware thread 3 (core 1)",
-                                                            "Xenon hardware thread 4 (core 2)", "Xenon hardware thread 5 (core 2)"};
+static constexpr std::array<const char *, 6> HW_THREAD_NAMES{"Xenon thread 0 (core 0)", "Xenon thread 1 (core 0)",
+                                                            "Xenon thread 2 (core 1)", "Xenon thread 3 (core 1)",
+                                                            "Xenon thread 4 (core 2)", "Xenon thread 5 (core 2)"};
 
 int core::worker_loop(unsigned index) {
     if (index == DEVICE) {
@@ -765,7 +765,7 @@ int core::worker_loop(unsigned index) {
             bound = true;
         }
         // Three cores: workers past the cores' only compile (the loop above, until the next start).
-        if (free_running.load(std::memory_order_acquire) && core_mode && index >= CORES) {
+        if (free_running.load(std::memory_order_acquire) && core_mode && !runs_core(index)) {
             name_host_thread("PowerPC JIT compiles");
             continue;
         }
@@ -1347,7 +1347,7 @@ bool core::free_turn(PPC::core &c) {
     if (dec_local && arm_running) {
         // A timer that has fired is armed again where its deadline still stands (it came a little
         // before the decrementer or the timeline counted it): chunks end only at timers and kicks.
-        const u64 armed_at = core_mode ? core_timer_at[t / 2] : timer_at[t];
+        const u64 armed_at = core_mode ? core_timer_at[worker_of(t)] : timer_at[t];
         arm_dec(c, armed_at && host_clock.counter() >= armed_at);
     }
     if (jitter_permille) jitter(t);
@@ -1476,7 +1476,7 @@ u64 core::dec_counter(PPC::core &c) {
 // arms the event pages, so native code leaves at its next block entry and the chunk loop takes it.
 void core::arm_dec(PPC::core &c, bool fired) {
     if (core_mode) {
-        core_arm(c.regs.pir / 2, fired);
+        core_arm(worker_of(c.regs.pir), fired);
         return;
     }
     // Thread 0's one timer is for its decrementer or the timeline's next event, whichever comes
@@ -1544,8 +1544,10 @@ void core::free_wake(u32 t) {
             ++free_kicks;
             // Whichever of the two runs leaves at its next guard store by its word, with no interrupt sent; a chain of the
             // CI's at its chunk's end.
-            if (ci.asks_by_word()) PPC::jit::ask_leave(threads[t]), PPC::jit::ask_leave(threads[t ^ 1]);
-            else g_cpu_workers.kick(g_cpu_workers.host, w);
+            if (ci.asks_by_word()) {
+                PPC::jit::ask_leave(threads[t]);
+                if (shares_core(t)) PPC::jit::ask_leave(threads[t ^ 1]);
+            } else g_cpu_workers.kick(g_cpu_workers.host, w);
         }
         return;
     }
@@ -2236,6 +2238,7 @@ void core::run_free(u64 budget) {
                     std::fprintf(stderr, "[xbox360] XBOX360_HOST_CORES=3 needs each vCPU's own timer (EL1, XBOX360_LOCAL_DEC and "
                                          "XBOX360_DEC_ARM_RUNNING on) and the device thread's timeline: six host threads as before\n");
             }
+            core_split = core_mode && asked == 4 ? 1 : 0;
             const char *slice = test_env("XBOX360_CORE_SLICE_US");
             core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : 100) / 1'000'000;
             core_timer_at = core_slice_end = {};
@@ -2258,7 +2261,7 @@ void core::run_free(u64 budget) {
         else pool.kick.notify_all();
         std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on %s%s\n",
                      static_cast<unsigned long long>(machine_cycles),
-                     core_mode ? "three host threads, a core's two on each" : "host threads of their own (XBOX360_HOST_CORES=6)",
+                     core_split ? "four host threads, core 0's two each on one of its own" : core_mode ? "three host threads, a core's two on each" : "host threads of their own (XBOX360_HOST_CORES=6)",
                      device_timeline ? ", the timeline and the GPU on a device thread" : device_thread ? ", the GPU on a device thread" : "");
     }
     PPC::core &c0 = threads[0];
@@ -2787,7 +2790,7 @@ void core::begin_hold() {
     if (!free_running.load(std::memory_order_acquire) || free_hold.load(std::memory_order_relaxed)) return;
     // Three cores: thread 0's core runs only inside frames, which stop with the pause (its two threads held so); the other two
     // cores hold their threads at their next turn (core_hold).
-    held_threads.store(core_mode ? 3u : 0u, std::memory_order_relaxed);
+    held_threads.store(!core_mode ? 0u : shares_core(0) ? 3u : 1u, std::memory_order_relaxed);
     hold_began = std::chrono::steady_clock::now();
     hold_frame = std::atomic_ref<u64>(frames).load(std::memory_order_relaxed);
     free_hold.store(true, std::memory_order_seq_cst);
@@ -4095,10 +4098,10 @@ struct loaded_bytes final : sha_bytes {
 // across two pages). Where any of it is not RAM, or the bytes overlap the state, the displaced mflr
 // r12 runs and the guest's own code goes on.
 void core::core_loop(u32 w, u64 end) {
-    const u32 a = 2 * w, b = a + 1;
+    const auto [a, b] = turns_of(w);
     tls_core = static_cast<int>(w);
-    name_host_thread(CORE_NAMES[w]);
-    place_host_thread(static_cast<int>(w), CORES);
+    name_host_thread(a != b ? CORE_NAMES[w] : HW_THREAD_NAMES[a]);
+    place_host_thread(static_cast<int>(w), CORES + static_cast<u32>(std::popcount(core_split)));
     // The frame's host thread runs the first core. A frame whose end the clock is past as it begins (this thread was elsewhere:
     // a file written, a window dragged) still gives the core this long: with none, and every next frame late too, its two
     // threads never ran again and the game stood still for good.
@@ -4116,7 +4119,8 @@ void core::core_loop(u32 w, u64 end) {
         }
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
-        for (const u32 t : {a, b}) {
+        for (u32 t = a; t <= b; ++t) {
+            const u32 o = t ^ 1;
             // This thread's bell taken before it looks at what rang it: one after that is for its next turn.
             free_bells[t].rung.exchange(0, std::memory_order_seq_cst);
             if (PPC::jit::word_kicks) (void)PPC::jit::leave_asked(threads[t]); // (it looks now at what it was asked for)
@@ -4127,8 +4131,8 @@ void core::core_loop(u32 w, u64 end) {
             // 43 s (2026-12-16: a game started after another, its boot standing 40 s at a time).
             // A quarter slice after its sibling handed the core over at a spin hint: the sibling looks at what it spins on
             // again soon (it may wait on another core's thread, a few microseconds away).
-            core_slice_end[w] = core_runnable[t ^ 1] || free_bells[t ^ 1].rung.load(std::memory_order_seq_cst)
-                                    ? host_clock.counter() + (core_spun[t ^ 1] ? core_slice_ticks / 4 : core_slice_ticks)
+            core_slice_end[w] = a != b && (core_runnable[o] || free_bells[o].rung.load(std::memory_order_seq_cst))
+                                    ? host_clock.counter() + (core_spun[o] ? core_slice_ticks / 4 : core_slice_ticks)
                                     : 0;
             // A late frame's turns end by its least too. Its end was rung before its first turn (the timeline already there), the
             // ring and the kick were spent on that turn, and nothing rings again: a thread spinning on the kernel's tick count, its
@@ -4139,10 +4143,10 @@ void core::core_loop(u32 w, u64 end) {
             tls_cpu = &threads[t];
             // Its spin hint hands the core over where the other had work at its last turn and did not end that turn at
             // a spin hint itself (two spinning would trade the core at every round of their loops).
-            std::atomic_ref<u8>(threads[t].spin_yield).store(core_runnable[t ^ 1] && !core_spun[t ^ 1] ? 1 : 0, std::memory_order_relaxed);
+            std::atomic_ref<u8>(threads[t].spin_yield).store(a != b && core_runnable[o] && !core_spun[o] ? 1 : 0, std::memory_order_relaxed);
             core_runnable[t] = free_turn(threads[t]);
             // Its time to its next turn (the guest profile's): the other thread's turn where it has work, else parked.
-            free_where[t].store(core_runnable[t] ? WHERE_SIBLING : 3, std::memory_order_relaxed);
+            free_where[t].store(core_runnable[t] && a != b ? WHERE_SIBLING : 3, std::memory_order_relaxed);
             core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
             ran = ran || core_runnable[t];
         }
@@ -4174,7 +4178,7 @@ void core::core_loop(u32 w, u64 end) {
 // else the ask can be for (its core's other thread rung or due, the slice's or the frame's end, the idle loop, a stop) is the
 // turn's: false, the ask and the bell as they were.
 bool core::asked_in_place(PPC::core &c) {
-    const u32 t = c.regs.pir, o = t ^ 1, w = t / 2;
+    const u32 t = c.regs.pir, w = worker_of(t), o = shares_core(t) ? t ^ 1 : t;
     if (!core_mode || t >= THREADS || tls_core != static_cast<int>(w) || tls_cpu != &c || lock_every_turn || jitter_permille) return false;
     // Taken before it looks at what rang them, as core_loop takes them.
     free_bells[t].rung.exchange(0, std::memory_order_seq_cst);
@@ -4184,9 +4188,9 @@ bool core::asked_in_place(PPC::core &c) {
         if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire) || pool.quit || !free_running.load(std::memory_order_acquire) ||
             free_hold.load(std::memory_order_acquire))
             return true;
-        if (free_bells[o].rung.load(std::memory_order_seq_cst) || (core_slice_end[w] && now >= core_slice_end[w])) return true;
-        if (park_until[o] && now >= park_until[o]) return true;
-        if (const u64 due = dec_counter(threads[o]); due != ~0ull && now >= due) return true;
+        if ((o != t && free_bells[o].rung.load(std::memory_order_seq_cst)) || (core_slice_end[w] && now >= core_slice_end[w])) return true;
+        if (o != t && park_until[o] && now >= park_until[o]) return true;
+        if (const u64 due = o != t ? dec_counter(threads[o]) : ~0ull; due != ~0ull && now >= due) return true;
         if (!w && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= free_end.load(std::memory_order_acquire)) return true;
         return idle_parking && idle_top_of(c.regs.pc);
     };
@@ -4206,8 +4210,8 @@ bool core::asked_in_place(PPC::core &c) {
 }
 
 void core::core_hold(u32 w) {
-    const u32 a = 2 * w, b = a + 1;
-    held_threads.fetch_or(3u << a, std::memory_order_acq_rel);
+    const auto [a, b] = turns_of(w);
+    held_threads.fetch_or((a != b ? 3u : 1u) << a, std::memory_order_acq_rel);
     free_where[a].store(12, std::memory_order_relaxed);
     free_where[b].store(12, std::memory_order_relaxed);
     // Its timer disarmed (the decrementers count time base ticks, which stand still with the machine): armed again at the
@@ -4227,14 +4231,14 @@ void core::core_hold(u32 w) {
 }
 
 void core::core_wait(u32 w, u64 until) {
-    const u32 a = 2 * w, b = a + 1;
+    const auto [a, b] = turns_of(w);
     free_bell &ba = free_bells[a], &bb = free_bells[b];
     // A ring of either since they were last looked at: they look again first. The bells stay as they are, for each one's turn to
     // take (core_loop): cleared here, the second thread's was lost to the first one's turn, which then had no end, and where the
     // first spun for the second (the kernel's rendezvous) both stood until its decrementer ran out, 43 s later (one boot in
     // eight of a game's, 2026-12-22).
     if (ba.rung.load(std::memory_order_seq_cst) || bb.rung.load(std::memory_order_seq_cst)) return;
-    for (const u32 t : {a, b}) {
+    for (u32 t = a; t <= b; ++t) {
         if (const u64 d = dec_counter(threads[t]); d != ~0ull && (!until || d < until)) until = d;
         if (park_until[t] && (!until || park_until[t] < until)) until = park_until[t];
     }
@@ -4258,10 +4262,10 @@ void core::core_wait(u32 w, u64 until) {
 }
 
 void core::core_arm(u32 w, bool fired) {
-    const u32 a = 2 * w, b = a + 1;
+    const auto [a, b] = turns_of(w);
     u64 at = std::min(dec_counter(threads[a]), dec_counter(threads[b]));
     if (core_slice_end[w]) at = std::min(at, core_slice_end[w]);
-    for (const u32 t : {a, b})
+    for (u32 t = a; t <= b; ++t)
         if (park_until[t]) at = std::min(at, park_until[t]);
     if (at == ~0ull || (at == core_timer_at[w] && !fired)) return;
     host_clock.arm(at);
@@ -4700,7 +4704,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         const spin_barrier &b = barriers[n - BARRIER_CALL_BASE];
         const u64 at = c.cia;
         const u32 t = c.regs.pir;
-        if (!core_mode || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || t >= THREADS) {
+        if (!shares_core(t) || !free_running.load(std::memory_order_relaxed) || &cpu() != &c) {
             PPC::decode(b.store)->exec(c, b.store);
             return true;
         }

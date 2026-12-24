@@ -308,14 +308,25 @@ struct core final : jsm_system {
     bool core_mode{};
     static constexpr u32 CORES = THREADS / 2;
     u64 core_slice_ticks{};
-    std::array<u64, CORES> core_timer_at{}, core_slice_end{};
+    // Bit n: core n's second thread on a host thread of its own, worker CORES + n (XBOX360_HOST_CORES=4: core 0's), its first
+    // alone on the core's. Rise of the Tomb Raider's picture hangs on thread 0 (28 ms of it), thread 1's work (13 ms) beside it.
+    u32 core_split{};
+    std::array<u64, THREADS> core_timer_at{}, core_slice_end{};
+    [[nodiscard]] bool shares_core(u32 t) const { return core_mode && t < THREADS && !(core_split >> (t / 2) & 1); }
+    // Whether worker w runs guest threads, and which: from `a` to `b`, one or two.
+    [[nodiscard]] bool runs_core(u32 w) const { return w < CORES || (w < THREADS && (core_split >> (w - CORES) & 1)); }
+    struct turns { u32 a, b; };
+    [[nodiscard]] turns turns_of(u32 w) const {
+        const u32 n = w < CORES ? w : w - CORES, a = 2 * n + (w < CORES ? 0 : 1);
+        return {a, core_split >> n & 1 ? a : a + 1};
+    }
     // Whether each thread ran at its last turn (its sibling's chunks end at the slice while it does).
     std::array<bool, THREADS> core_runnable{};
     // Whether each thread's last turn ended at a spin hint (PPC::core::spin_yield): its sibling's hint does not hand the
     // core back to it.
     std::array<bool, THREADS> core_spun{};
     // The host thread a guest thread's bell wakes and kicks.
-    u32 worker_of(u32 t) const { return core_mode && t < THREADS ? t / 2 : t; }
+    u32 worker_of(u32 t) const { return !core_mode || t >= THREADS ? t : (t & 1) && !shares_core(t) ? CORES + t / 2 : t / 2; }
     // The calling host thread's core (-1: none), while it runs a core's loop.
     static inline thread_local int tls_core = -1;
     // Core w's threads until free running stops or, on the machine's thread (w 0), the frame's end.
