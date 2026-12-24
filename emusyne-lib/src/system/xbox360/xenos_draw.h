@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "helpers/int.h"
+#include "xenos_texture.h"
 #include "xenos_ucode.h"
 
 // Draw capture for the renderer (XENOS_GPU_PLAN.md, "The renderer"), as NV2X's render commands: the
@@ -1155,8 +1156,17 @@ struct texture_index {
         u32 bytes{}, mip_bytes{}; // (bytes 0: none here)
         u64 seed{};
         entry *held{}; // (if its key is still that)
+        u32 map{};     // its texel_map in texel_maps, one on (0: none)
         u8 dimension{}, mip_count{};
     };
+    static_assert(sizeof(known_texture) == 64);
+    // Which bytes each shape of texture's texels come from (xenos_texture.h texel_map), by the shape's hash: made once each.
+    std::deque<texel_map> texel_maps;
+    std::unordered_map<u64, u32> texel_map_of; // (one on; 0: a shape whose bytes all count)
+    // Textures the renderer lacked: their bytes copied for it.
+    u64 textures_copied{}, texture_bytes_copied{};
+    // Regions hashed by their texels' ranges alone.
+    u64 ranges_hashed{};
     static constexpr u32 KNOWN_LOG2 = 12;
     std::vector<known_texture> known;
     known_texture &known_at(const u32 *words, u32 dimension) {

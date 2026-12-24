@@ -6,6 +6,7 @@
 // fetch constant's endian mode first; the block is then the S3TC block every DXT decoder reads
 // (EXT_texture_compression_s3tc, the D3D formats of the same names).
 #include <cstddef>
+#include <vector>
 
 #include "helpers/int.h"
 
@@ -170,6 +171,24 @@ constexpr u32 MAX_MIP_LEVELS = 13;
 // apart, then the next level (Xenia's notes on the layout: the level's slice stride times the array
 // size).
 u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 max_level, mip_level *out, u32 layers = 1);
+
+// Which of a texture's bytes its texels come from. A level smaller than its 32x32 tile leaves most of the tile unused (a 64x64
+// DXT1 level a quarter of 8 KB filled), and a game keeps other data there: Rise of the Tomb Raider writes in its textures' gaps
+// all the time, and each write had made the texture a new one, copied, decoded and uploaded again (680 a second, nine in ten
+// of them with every texel as it was).
+struct byte_range {
+    u32 at{}, bytes{};
+};
+struct texel_map {
+    std::vector<byte_range> base, mips; // in order, none touching the next; empty: the region counts whole
+    u32 mips_from{};                    // `mips` are from here in the mip area; the bytes before it count whole
+    u64 salt{};                         // its shape's own (for the keys made by it)
+};
+constexpr u32 TEXEL_MAP_LIMIT = 128 * 1024; // the largest region given by ranges
+// A texture's: `bytes` at its base (its faces or layers `faces`, each `gap` from the last, the base's texels from (base_x, base_y)
+// of each), its `count` levels in `levels` as mip_levels gives them and `mip_bytes` of them all.
+texel_map map_texels(u32 format, u32 pitch, u32 width, u32 height, u32 base_x, u32 base_y, bool tiled, u32 faces, u32 gap, u32 bytes,
+                     const mip_level *levels, u32 count, u32 mip_bytes);
 
 // A cube map's faces follow each other, each from a 4 KB boundary (Xenia's subresource alignment,
 // documentation only): face n at n times this from the texture's address.
