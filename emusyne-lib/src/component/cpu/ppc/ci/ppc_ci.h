@@ -322,10 +322,17 @@ struct engine {
     std::unique_ptr<std::atomic<u64>[]> traced_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
     std::unique_ptr<std::atomic<u32>[]> run_into{new std::atomic<u32>[1u << 20]{}}; // (mapping_of)
     std::atomic<u32> run_into_count{};
-    void note_traced(u32 page) { traced_pages[(page >> 6) & ((1u << 14) - 1)].fetch_or(1ull << (page & 63), std::memory_order_acq_rel); }
+    void note_traced(u32 page) {
+        traced_pages[(page >> 6) & ((1u << 14) - 1)].fetch_or(1ull << (page & 63), std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     // Whether anything was built from, or is being compiled from, a page of RAM since it was last invalidated: an icbi of one
-    // with nothing has nothing to do (a loader's flush of a buffer, a line at a time).
+    // with nothing has nothing to do (a loader's flush of a buffer, a line at a time). Asked without the engine's lock, so
+    // whoever reads a page's words for code marks it first, a full barrier between, as there is here between the stores and the
+    // look: either this sees the mark, and drops what was read, or the reader sees the stores. (Traces marked the pages they
+    // follow into after reading them: a page written and flushed in between left native code of its old words.)
     [[nodiscard]] bool holds_code(u32 page) const {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         const u32 w = (page >> 6) & ((1u << 14) - 1);
         return (built_pages[w].load(std::memory_order_acquire) | traced_pages[w].load(std::memory_order_acquire)) >> (page & 63) & 1;
     }

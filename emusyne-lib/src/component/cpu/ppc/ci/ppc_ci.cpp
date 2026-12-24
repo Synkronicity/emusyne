@@ -1504,6 +1504,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         std::atomic<u64> &w = built_pages[page >> 6];
         const u64 bit = 1ull << (page & 63);
         if (!(w.load(std::memory_order_relaxed) & bit) && !(w.fetch_or(bit, std::memory_order_acq_rel) & bit)) m.code_page_first(m.opaque, page);
+        std::atomic_thread_fence(std::memory_order_seq_cst); // (holds_code)
     }
     // Real mode in 64-bit mode: a keyed block, built at the key-folded address (its low word: the
     // caller's PC folds, or is below 4 GB), its branches and exits carrying the entry PC's key.
@@ -2572,6 +2573,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
     while (t.segments.size() < 24 && total < 384) {
         u32 physical{};
         if (!m.code_page(m.opaque, c, ea, physical)) break;
+        note_traced(physical >> 12); // before its words are read (holds_code)
         jit::trace_segment seg{ea, physical, {}, {}};
         u64 cia = ea;
         u32 at = physical;
@@ -2694,8 +2696,8 @@ jit::trace engine::build_trace(core &c, const block &b) {
 }
 
 void engine::enqueue(core &c, block *b, u64 store_key) {
-    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
     note_traced(b->physical >> 12);
+    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
     if (traces) {
         job.t = build_trace(c, *b);
         job.traced = !job.t.segments.empty();
@@ -2709,7 +2711,7 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
             if (const u32 page = seg.physical >> 12; page != (b->physical >> 12)) {
                 bool listed = false;
                 for (const auto &[p, g] : job.pages) listed |= p == page;
-                if (!listed) job.pages.push_back({page, page_generation[page]}), note_traced(page);
+                if (!listed) job.pages.push_back({page, page_generation[page]});
             }
         job.t.mappings_followed = job.traced && m.follows_mappings && m.follows_mappings(m.opaque, c, b->sf);
         // The pages it runs on into and those it leaves to by a constant address: the first as copied, the second to link to.
