@@ -5567,15 +5567,16 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     bool chosen = nav.accept;
     const float rows_top = a.y + 110 * s;
     const float row_h = std::min(62 * s, (hint_y - 8 * s - rows_top) / static_cast<float>(count));
+    const float row_gap = std::min(6 * s, row_h * 0.1f); // (many rows on a small screen: less between them, and smaller text)
     for (int i = 0; i < count; ++i) {
         const float top = rows_top + static_cast<float>(i) * row_h;
-        const ImVec2 ra{a.x + 16 * s, top}, rb{b.x - 16 * s, top + row_h - 6 * s};
+        const ImVec2 ra{a.x + 16 * s, top}, rb{b.x - 16 * s, top + row_h - row_gap};
         if (items[i].action == header) {
             // A section's title over a rule, or the rule alone.
-            const float rule_y = top + row_h - 10 * s;
+            const float title = std::min(18 * s, row_h * 0.65f), rule_y = top + row_h - std::min(10 * s, row_h * 0.17f);
             dl->AddLine({ra.x + 22 * s, rule_y}, {rb.x - 18 * s, rule_y}, COL_DIM, 1.5f * s);
             if (!items[i].label.empty())
-                text(dl, 18 * s, {ra.x + 22 * s, rule_y - 24 * s}, scaled(accent, 1.0f), items[i].label.c_str());
+                text(dl, title, {ra.x + 22 * s, rule_y - title * 4 / 3}, scaled(accent, 1.0f), items[i].label.c_str());
             continue;
         }
         // The mouse over an item focuses it; a click chooses it, a right click steps its value back.
@@ -5631,10 +5632,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         // short beyond that: never over each other.
         if (!value.empty() && focused) value = "‹ " + value + " ›";
         const float left = ra.x + 22 * s, right = rb.x - 18 * s, room = right - left, gap = 18 * s;
-        float size = 24 * s;
+        float size = std::min(24 * s, row_h * 0.88f);
         const float need = text_size(size, items[i].label.c_str()).x + (value.empty() ? 0.0f : gap + text_size(size, value.c_str()).x);
-        if (need > room) size = std::max(18 * s, size * room / need);
-        const float label_y = top + (row_h - 6 * s - size) * 0.5f;
+        if (need > room) size = std::max(std::min(18 * s, size), size * room / need);
+        const float label_y = top + (row_h - row_gap - size) * 0.5f;
         const float value_w = value.empty() ? 0.0f : std::min(text_size(size, value.c_str()).x, room * 0.6f);
         const ImU32 color = focused ? COL_TEXT : COL_DIM;
         text_fit(dl, size, {left, label_y}, color, items[i].label, room - (value.empty() ? 0.0f : value_w + gap));
