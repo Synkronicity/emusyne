@@ -244,6 +244,9 @@ int main() {
         target_link_options(emusyne-whp-runtime INTERFACE "-Wl,--delayload=winhvplatform.dll")
         # The runtime owns libc++ system_clock even for standalone WHP probes.
         target_link_options(emusyne-whp-runtime INTERFACE "-Wl,--wrap=_ZNSt3__16chrono12system_clock3nowEv")
+        # And its sleeps (whp_time.cpp: Windows' Sleep is a millisecond at best).
+        target_link_options(emusyne-whp-runtime INTERFACE
+                "-Wl,--wrap=_ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILx1ELx1000000000EEEEE")
         add_library(emusyne-whp-allocator STATIC whp/whp_allocator.c)
         target_include_directories(emusyne-whp-allocator PUBLIC
             ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/mimalloc/include)

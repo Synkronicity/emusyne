@@ -677,6 +677,21 @@ void set_vp_kick_handler(void (*fn)(void *, uint64_t), void *opaque) {
     vp_kick_fn = fn;
 }
 
+void host_sleep(uint64_t ns) {
+    if (!ns) return;
+    if (dynamic.hz && ns < 2'000'000) {
+        // (By the host's own counter: the VM's offset from it is set while threads sleep here.)
+        static volatile uint64_t never_written{};
+        const uint64_t from = __rdtsc(), ticks = static_cast<uint64_t>(static_cast<unsigned __int128>(ns) * dynamic.hz / 1'000'000'000);
+        for (uint64_t gone = 0; gone < ticks; gone = __rdtsc() - from) wait_for_change(&never_written, 0, ticks - gone);
+        return;
+    }
+    static thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(std::max<uint64_t>(1, ns / 100));
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+    else Sleep(static_cast<DWORD>((ns + 999'999) / 1'000'000));
+}
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us) {
     wait_for_change(word, seen, std::max<uint64_t>(1, dynamic.hz * us / 1'000'000));
 }

@@ -109,3 +109,14 @@ std::chrono::system_clock::time_point resident_system_clock_now() noexcept {
     return std::chrono::system_clock::time_point(
         std::chrono::duration_cast<std::chrono::system_clock::duration>(tick_duration(unix_ticks)));
 }
+
+// std::this_thread::sleep_for (libc++'s, one function in its library).
+void resident_sleep_for(const std::chrono::nanoseconds &) asm("__wrap__ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILx1ELx1000000000EEEEE");
+void resident_sleep_for(const std::chrono::nanoseconds &duration) {
+    uint64_t ns = duration.count() > 0 ? static_cast<uint64_t>(duration.count()) : 0;
+    if (!ns) return;
+    whp::run_on_host(+[](void *of) {
+        whp::host_sleep(*static_cast<uint64_t *>(of));
+        return 0;
+    }, &ns);
+}
