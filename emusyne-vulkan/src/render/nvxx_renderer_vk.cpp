@@ -83,6 +83,30 @@ const u32 nvxx_blend_depth_fragment_spv[] = {
 const u32 nvxx_blend_depth_plane_fragment_spv[] = {
 #include "nvxx_blend_depth_plane.frag.spv.inc"
 };
+const u32 nvxx_uber_plain_fragment_spv[] = {
+#include "nvxx_uber_plain.frag.spv.inc"
+};
+const u32 nvxx_uber_depth_fragment_spv[] = {
+#include "nvxx_uber_depth.frag.spv.inc"
+};
+const u32 nvxx_uber_depth_plane_fragment_spv[] = {
+#include "nvxx_uber_depth_plane.frag.spv.inc"
+};
+const u32 nvxx_uber_blend_fragment_spv[] = {
+#include "nvxx_uber_blend.frag.spv.inc"
+};
+const u32 nvxx_uber_blend_depth_fragment_spv[] = {
+#include "nvxx_uber_blend_depth.frag.spv.inc"
+};
+const u32 nvxx_uber_blend_depth_plane_fragment_spv[] = {
+#include "nvxx_uber_blend_depth_plane.frag.spv.inc"
+};
+const u32 nvxx_dual_plain_fragment_spv[] = {
+#include "nvxx_dual_plain.frag.spv.inc"
+};
+const u32 nvxx_dual_depth_fragment_spv[] = {
+#include "nvxx_dual_depth.frag.spv.inc"
+};
 const u32 nvxx_reads_fragment_spv[] = {
 #include "nvxx_reads.frag.spv.inc"
 };
@@ -207,8 +231,12 @@ u32 effective_blend_factor(u32 value) {
     }
 }
 
+// A factor of a generic pipeline's blend (uber_state): the fragment shader's second output (nvxx.frag blend_dual).
+constexpr u32 by_shader = 0x5343;
+
 VkBlendFactor blend_factor(u32 value) {
     switch (effective_blend_factor(value)) {
+        case by_shader: return VK_BLEND_FACTOR_SRC1_COLOR;
         case 0x0000: return VK_BLEND_FACTOR_ZERO;
         case 0x0001: return VK_BLEND_FACTOR_ONE;
         case 0x0300: return VK_BLEND_FACTOR_SRC_COLOR;
@@ -278,16 +306,16 @@ VkBlendOp blend_op(u32 value) {
 
 using colour_write = NVxx_renderer::colour_write;
 
-u64 hash_render_state(const NVxx::graphics::render_state_t &state, bool dynamic, bool shader_blends,
+u64 hash_render_state(const NVxx::graphics::render_state_t &state, bool dynamic, bool dynamic_polygon, bool shader_blends,
                       colour_write writing) {
     const bool blend = state.blend_enable != 0 && !shader_blends;
     std::array<u32, 20> key{blend, blend ? state.blend_sfactor : 0, blend ? state.blend_dfactor : 0,
                             blend ? state.blend_equation : 0,
                             shader_blends ? 0x100u | static_cast<u32>(writing) : state.color_mask,
                             writes_depth(state)};
+    const u32 face_mode = state.cull_enable && state.cull_face == 0x0404 ? state.back_polygon_mode : state.front_polygon_mode;
+    if (dynamic && !dynamic_polygon) key[7] = face_mode, key[8] = state.depth_clamp;
     if (!dynamic) {
-        const u32 face_mode = state.cull_enable && state.cull_face == 0x0404 ? state.back_polygon_mode
-                                                                             : state.front_polygon_mode;
         const bool stencil = state.stencil_test_enable != 0;
         const u32 more[] = {face_mode, state.cull_enable ? state.cull_face : 0, state.front_face,
                             state.depth_test_enable, state.depth_test_enable ? state.depth_func : 0, state.depth_mask,
@@ -328,6 +356,36 @@ VkPipelineColorBlendAttachmentState blend_attachment(const NVxx::graphics::rende
     if (state.color_mask & 0x00010000u) attachment.colorWriteMask |= VK_COLOR_COMPONENT_R_BIT;
     if (state.color_mask & 0x01000000u) attachment.colorWriteMask |= VK_COLOR_COMPONENT_A_BIT;
     return attachment;
+}
+
+// The state of the generic pipeline that draws a draw's, where the blender's setting is built in: the shader makes the source
+// and the target's factor (nvxx.frag blend_dual), so one setting serves every blend whose factors read no target, no blend and
+// any channel mask, and a few more the rest. The rasteriser's is set while drawing but for the polygon mode and depth clamp.
+constexpr u32 every_channel = 0x01010101u;
+NVxx::graphics::render_state_t uber_state(const NVxx::graphics::render_state_t &state, NVxx::target_blend target, bool line_quads) {
+    NVxx::graphics::render_state_t uber = state;
+    const auto of_target = [](u32 factor) { return factor >= 0x0304 && factor <= 0x0308; };
+    const auto blend = [&uber](u32 equation, u32 source, u32 factor, u32 mask = every_channel) {
+        uber.blend_enable = 1;
+        uber.blend_equation = equation, uber.blend_sfactor = source, uber.blend_dfactor = factor, uber.color_mask = mask;
+    };
+    const u32 equation = state.blend_equation & ~signed_equation;
+    const u32 source = effective_blend_factor(state.blend_sfactor), factor = effective_blend_factor(state.blend_dfactor);
+    if (target != NVxx::target_blend::none || !state.blend_enable) blend(0x8006, 1, by_shader);
+    else if (equation == 0x8007 || equation == 0x8008) blend(equation, 1, 1);
+    else if (equation == 0x8006 && source == 0x0306 && !factor) blend(0x8006, 1, by_shader); // the target times the source
+    else {
+        const u32 op = equation == 0x800a || equation == 0x800b ? equation : 0x8006;
+        const bool own_mask = op == 0x800a || of_target(factor); // a channel left out has no way to keep the target's
+        blend(op, of_target(source) ? source : 1, of_target(factor) ? factor : by_shader, own_mask ? state.color_mask : every_channel);
+    }
+    uber.w_buffer = writes_depth(state);
+    uber.depth_replace = 0;
+    uber.depth_clamp = 2;
+    uber.front_polygon_mode = uber.back_polygon_mode =
+        line_quads ? 0x1b02 : state.cull_enable && state.cull_face == 0x0404 ? state.back_polygon_mode : state.front_polygon_mode;
+    uber.color_space_convert = 0;
+    return uber;
 }
 } // namespace
 
@@ -945,6 +1003,23 @@ bool NVxx_renderer::setup(vk_context *context) {
             reads_depth_plane_fragment_shader =
                 load_draw_shader(nvxx_reads_depth_plane_fragment_spv, sizeof nvxx_reads_depth_plane_fragment_spv);
     }
+    // The generic pipelines' (prebuild_generic): Apple's are the reading ones, above.
+    if (!shader_blends() && ctx->props.vendorID != 0x5143) {
+        const auto uber = [this](u32 variant, const auto &code) { uber_shaders[variant] = load_draw_shader(code, sizeof code); };
+        uber(0, nvxx_uber_plain_fragment_spv);
+        uber(1, nvxx_uber_depth_fragment_spv);
+        if (w_plane) uber(5, nvxx_uber_depth_plane_fragment_spv);
+        if (blend_fragment_shader) {
+            uber(2, nvxx_uber_blend_fragment_spv);
+            uber(3, nvxx_uber_blend_depth_fragment_spv);
+            if (w_plane) uber(7, nvxx_uber_blend_depth_plane_fragment_spv);
+        }
+        if (ctx->dual_source_blend && ctx->dynamic_raster && !ctx->dynamic_blend && !w_plane) {
+            dual_shaders[0] = load_draw_shader(nvxx_dual_plain_fragment_spv, sizeof nvxx_dual_plain_fragment_spv);
+            dual_shaders[1] = load_draw_shader(nvxx_dual_depth_fragment_spv, sizeof nvxx_dual_depth_fragment_spv);
+            range_by_pixel = true; // the depth clamp is built in there: on for all, and each draw's range the shader's
+        }
+    }
     if (!vertex_shader || !fragment_shader) return false;
     clear_vertex = load_shader(nvxx_clear_vertex_spv, sizeof nvxx_clear_vertex_spv);
     blit_fragment = load_shader(nvxx_blit_spv, sizeof nvxx_blit_spv);
@@ -1139,8 +1214,9 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (vertex_check) std::fprintf(stderr, "\nNVxx_renderer: vertex check mode on");
     // Before any draw asks for a pipeline, and the pack queued once the generic pipelines are built.
     open_shader_pack();
-    if (!(shader_blends() && ctx->dynamic_raster)) specialized_transform({0});
-    if (shader_blends() && ctx->dynamic_raster) start_fixed();
+    const bool all_dynamic = shader_blends() && ctx->dynamic_raster && ctx->dynamic_polygon;
+    if (!all_dynamic) specialized_transform({0});
+    if (all_dynamic) start_fixed();
     prebuild_generic();
 
     std::vector<u8> white{255, 255, 255, 255};
@@ -1578,7 +1654,7 @@ u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topo
         return 0x6e767800000000ull | static_cast<u64>(fragment_variant(state, blend)) << 8 |
                static_cast<u64>(assembly == topology::line_quads ? topology::triangles : assembly);
     const bool shader_blending = blends_in_shader(blend, blender);
-    return hash_render_state(state, ctx->dynamic_raster, shader_blending, writing_of(state, blend, blender)) ^
+    return hash_render_state(state, ctx->dynamic_raster, ctx->dynamic_polygon, shader_blending, writing_of(state, blend, blender)) ^
            (static_cast<u64>(assembly) * 0x9e3779b97f4a7c15ull) ^ (shader_blending ? 0 : static_cast<u64>(blend) * 0xc2b2ae3d27d4eb4full) ^
            (plane_depth(state) ? 0x5851f42d4c957f2dull : 0);
 }
@@ -1606,6 +1682,7 @@ struct NVxx_renderer::generic_prebuild {
         joined = true;
     }
 
+    void add_dual();
     ~generic_prebuild() { join(); }
 };
 
@@ -1613,17 +1690,54 @@ NVxx_renderer::NVxx_renderer() = default;
 NVxx_renderer::~NVxx_renderer() = default;
 NVxx_renderer &NVxx_renderer::operator=(NVxx_renderer &&) noexcept = default;
 
+// Every generic pipeline of a GPU that sets no blend while drawing: uber_state's kinds, each without and with its own depth.
+void NVxx_renderer::generic_prebuild::add_dual() {
+    struct kind { u32 equation, source, factor, mask = every_channel; };
+    static constexpr kind kinds[] = {
+        {0x8006, 1, by_shader}, // most draws'
+        {0x800b, 1, by_shader}, {0x800a, 1, by_shader}, {0x8007, 1, 1}, {0x8008, 1, 1},
+        {0x8006, 0x0304, by_shader}, {0x8006, 0x0305, by_shader}, {0x8006, 0x0306, by_shader}, {0x8006, 0x0307, by_shader},
+        {0x8006, 0x0308, by_shader},
+        {0x8006, 1, 0x0304}, {0x8006, 1, 0x0305}, {0x8006, 1, 0x0306}, {0x8006, 1, 0x0307},
+        {0x800b, 1, 0x0304}, {0x800b, 1, 0x0305},
+        {0x8006, 0x0304, 0x0305}, {0x8006, 0x0305, 0x0304}, {0x8006, 0x0304, 0x0305, 0x00010101u}, {0x8006, 0x0305, 0x0304, 0x00010101u},
+    };
+    const auto add = [&](const kind &blend, topology assembly, u32 depth, u32 features = 0, u32 polygon = 0x1b02,
+                         NVxx::target_blend target = NVxx::target_blend::none) {
+        NVxx::graphics::render_state_t state{};
+        state.blend_enable = 1;
+        state.blend_equation = blend.equation, state.blend_sfactor = blend.source, state.blend_dfactor = blend.factor;
+        state.color_mask = blend.mask;
+        state.w_buffer = depth;
+        state.front_polygon_mode = state.back_polygon_mode = polygon;
+        // (as get_generic_pipeline asks for it)
+        jobs.push_back({uber_state(state, target, false), assembly, target, {}, features});
+    };
+    for (u32 depth : {0u, 1u}) {
+        for (const kind &blend : kinds) add(blend, topology::triangles, depth);
+        for (const kind &blend : {kinds[0], kind{0x8006, 0x0306, by_shader}}) add(blend, topology::triangles, depth, wrap_bit);
+        for (topology assembly : {topology::points, topology::lines}) add(kinds[0], assembly, depth);
+        for (u32 polygon : {0x1b00u, 0x1b01u}) add(kinds[0], topology::triangles, depth, 0, polygon);
+        if (self->uber_shaders[2])
+            for (NVxx::target_blend target : {NVxx::target_blend::one, NVxx::target_blend::dst_alpha})
+                add(kinds[0], topology::triangles, depth, 0, 0x1b02, target);
+    }
+}
+
 void NVxx_renderer::prebuild_generic() {
     if (fixed) return;
+    const bool ubers = uber_shaders[0];
     // Without the dynamic state a generic pipeline draws with the one blend, depth and cull state it was built with, and these
     // with none a game's draws have: they build their own (get_pipeline).
-    if (specializing && ctx->props.vendorID != 0x5143 && !(ctx->dynamic_raster && ctx->dynamic_blend)) {
+    if (specializing && ubers && !dual_shaders[0] && !ctx->dynamic_blend) {
         queue_shader_pack();
         return;
     }
     prebuild = std::make_unique<generic_prebuild>();
     auto &work = *prebuild;
     work.self = this;
+    if (dual_shaders[0]) work.add_dual();
+    else
     for (topology assembly : {topology::triangles, topology::points, topology::lines})
         for (u32 variant = 0; variant < 4; ++variant) {
             const bool blending = variant >= 2;
@@ -1635,6 +1749,7 @@ void NVxx_renderer::prebuild_generic() {
             // So do the draws with a stage whose nearest texel the shader picks (nearest_reads).
             for (u32 features : {0u, wrap_bit, snap_bit}) {
                 if (features == wrap_bit && assembly != topology::triangles) continue;
+                if (features == snap_bit && ubers) continue; // the uber shaders' own
                 work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}, features});
                 // With the plane a w-buffer's pipelines are their own, apart from the other draws writing their depth.
                 if (w_plane && (variant & 1)) {
@@ -1689,7 +1804,7 @@ void NVxx_renderer::adopt_prebuild() {
     u32 built = 0;
     for (const auto &j : prebuild->jobs)
         if (j.pipeline) {
-            pipelines.emplace(generic_key(j.state, j.assembly, j.blend) ^ static_cast<u64>(j.features) << 16, j.pipeline);
+            pipelines.emplace(generic_place(j.state, j.assembly, j.blend, j.features), j.pipeline);
             ++built;
         }
     prebuild->adopted = true;
@@ -1796,8 +1911,24 @@ void NVxx_renderer::build_own(const std::vector<pipeline_compiler::job> &jobs) {
     for (size_t n = 0; n < jobs.size(); ++n) specialized.emplace(jobs[n].key, work.made[n]);
 }
 
-u64 NVxx_renderer::generic_place(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
-                                 u32 features) const {
+// What the generic pipeline that serves a draw is built from: the uber shaders take the draw's features from its state, all but
+// the vertex stage's (wrap_bit).
+NVxx_renderer::generic_form NVxx_renderer::generic_form_of(const NVxx::graphics::render_state_t &state, topology assembly,
+                                                           NVxx::target_blend blend, u32 features) const {
+    generic_form form{state, assembly, features};
+    if (shader_blends() || !uber_shaders[0]) return form;
+    form.features &= wrap_bit;
+    form.state.color_space_convert = 0;
+    if (dual_shaders[0]) {
+        form.state = uber_state(state, blend, assembly == topology::line_quads);
+        if (assembly == topology::line_quads) form.assembly = topology::triangles;
+    } else if (ctx->dynamic_blend) form.state.blend_equation &= ~signed_equation;
+    return form;
+}
+
+u64 NVxx_renderer::generic_place(const NVxx::graphics::render_state_t &drawn, topology drawn_as, NVxx::target_blend blend,
+                                 u32 drawn_features) const {
+    const auto [state, assembly, features] = generic_form_of(drawn, drawn_as, blend, drawn_features);
     return generic_key(state, assembly, blend) ^
            static_cast<u64>((state.blend_equation & signed_equation) | features |
                             (state.color_space_convert ? color_space_bit : 0)) << 16;
@@ -1813,15 +1944,22 @@ VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_stat
                                                NVxx::target_blend blend, u32 features) {
     const bool biased = features & biased_bit;
     adopt_prebuild();
-    // The fixed set has no color space conversion: a draw with it (a movie) builds its generic pipeline.
-    if (fixed && !state.color_space_convert)
+    if (fixed)
         return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased, features & wrap_bit,
                                           features & snap_bit));
     const u64 key = generic_place(state, assembly, blend, features);
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     const timed_ns building{generic_pipeline_ns};
     generic_pipeline_count.add(1);
-    const VkPipeline generic = build_pipeline(state, assembly, nullptr, blend, false, features);
+    const generic_form form = generic_form_of(state, assembly, blend, features);
+    // None is to be built during play: a kind the startup set lacks says so, once each.
+    if (console_diagnostics && prebuild)
+        std::fprintf(stderr, "[nvxx] not among the pipelines built at the start: topology %u target %u features %x blend %u %x %x %x mask %08x "
+                             "depth %u clamp %u polygon %x signed %u movie %u\n",
+                     static_cast<u32>(form.assembly), static_cast<u32>(blend), form.features, form.state.blend_enable, form.state.blend_sfactor,
+                     form.state.blend_dfactor, form.state.blend_equation, form.state.color_mask, writes_depth(form.state), form.state.depth_clamp,
+                     form.state.front_polygon_mode, (state.blend_equation & signed_equation) != 0, state.color_space_convert);
+    const VkPipeline generic = build_pipeline(form.state, form.assembly, nullptr, blend, false, form.features);
     if (generic) pipelines.emplace(key, generic);
     return generic;
 }
@@ -2140,6 +2278,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     const bool shader_blending = blends_in_shader(target, fragment && blender);
     const colour_write writing = writing_of(state, target, fragment && blender);
     VkShaderModule trimmed{};
+    const bool uber = !fragment && !shader_blending && uber_shaders[0];
+    if (uber) shaders[1].module = dual_shaders[0] && variant < 2 ? dual_shaders[variant] : uber_shaders[variant];
     if (shader_blending)
         shaders[1].module = plane_depth(state)    ? reads_depth_plane_fragment_shader
                             : writes_depth(state) ? reads_depth_fragment_shader : reads_fragment_shader;
@@ -2170,8 +2310,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
                     shaders[1].module = trimmed;
                     shaders[1].pSpecializationInfo = nullptr;
                 }
-    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (extra & ~wrap_bit) |
-                                    (state.color_space_convert ? color_space_bit : 0)) {
+    } else if (const u32 features = uber ? 0 : (state.blend_equation & signed_equation ? signed_bit : 0) | (extra & ~wrap_bit) |
+                                               (state.color_space_convert ? color_space_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
         constants[1] = exact_edges;
@@ -2246,10 +2386,10 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         for (VkDynamicState state_kind : {VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_FRONT_FACE_EXT,
                                           VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT,
                                           VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT,
-                                          VK_DYNAMIC_STATE_STENCIL_OP_EXT, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT,
-                                          VK_DYNAMIC_STATE_POLYGON_MODE_EXT})
+                                          VK_DYNAMIC_STATE_STENCIL_OP_EXT, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT})
             dynamics.push_back(state_kind);
-        if (ctx->depth_clamp) dynamics.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+        if (ctx->dynamic_polygon) dynamics.push_back(VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
+        if (ctx->dynamic_polygon && ctx->depth_clamp) dynamics.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
         if (ctx->dynamic_blend)
             for (VkDynamicState state_kind : {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
                                               VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
@@ -2358,9 +2498,9 @@ void NVxx_renderer::set_raster_state(VkCommandBuffer command, const NVxx::graphi
     }
     if (changed(&raster_values::cull)) ctx->CmdSetCullMode(command, v.cull);
     if (changed(&raster_values::front)) ctx->CmdSetFrontFace(command, static_cast<VkFrontFace>(v.front));
-    if (changed(&raster_values::polygon)) ctx->CmdSetPolygonMode(command, static_cast<VkPolygonMode>(v.polygon));
+    if (ctx->dynamic_polygon && changed(&raster_values::polygon)) ctx->CmdSetPolygonMode(command, static_cast<VkPolygonMode>(v.polygon));
     if (changed(&raster_values::bias_enable)) ctx->CmdSetDepthBiasEnable(command, v.bias_enable);
-    if (ctx->depth_clamp && changed(&raster_values::clamp)) ctx->CmdSetDepthClampEnable(command, v.clamp);
+    if (ctx->dynamic_polygon && ctx->depth_clamp && changed(&raster_values::clamp)) ctx->CmdSetDepthClampEnable(command, v.clamp);
     if (changed(&raster_values::depth_test)) ctx->CmdSetDepthTestEnable(command, v.depth_test);
     if (changed(&raster_values::depth_write)) ctx->CmdSetDepthWriteEnable(command, v.depth_write);
     if (changed(&raster_values::depth_op)) ctx->CmdSetDepthCompareOp(command, static_cast<VkCompareOp>(v.depth_op));
@@ -4331,6 +4471,9 @@ void NVxx_renderer::teardown() {
     if (fragment_shader) vkDestroyShaderModule(ctx->device, fragment_shader, nullptr);
     if (depth_fragment_shader) vkDestroyShaderModule(ctx->device, depth_fragment_shader, nullptr);
     if (blend_fragment_shader) vkDestroyShaderModule(ctx->device, blend_fragment_shader, nullptr);
+    for (auto *modules : {uber_shaders.data(), dual_shaders.data()})
+        for (u32 n = 0; n < (modules == uber_shaders.data() ? uber_shaders.size() : dual_shaders.size()); ++n)
+            if (modules[n]) vkDestroyShaderModule(ctx->device, std::exchange(modules[n], VkShaderModule{}), nullptr);
     if (blend_depth_fragment_shader) vkDestroyShaderModule(ctx->device, blend_depth_fragment_shader, nullptr);
     for (VkShaderModule module : {reads_fragment_shader, reads_depth_fragment_shader})
         if (module) vkDestroyShaderModule(ctx->device, module, nullptr);

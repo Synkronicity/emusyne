@@ -33,7 +33,7 @@ layout(location=12) noperspective in vec2 v_snap;
 // Each of the primitive's vertices' place on the screen (NDC) times w, and w, as the vertex stage made them.
 layout(location=11) pervertexEXT in vec3 v_plane[3];
 #endif
-#ifdef NVXX_TARGET_BLEND
+#if defined(NVXX_TARGET_BLEND)||defined(NVXX_DUAL)
 layout(location=0,index=0) out vec4 out_color;
 layout(location=0,index=1) out vec4 out_factor;
 #else
@@ -138,10 +138,20 @@ uint window_mode(){return SPECIALIZED!=0u?SPEC_WINDOW_MODE:sw(112u+(0));}
 #endif
 // Adreno's compiler, folding the color keys' modes, fails some pipelines and builds others wrong.
 uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
-// Constants of every pipeline.
-#define biased() ((SPEC_ALPHA_TEST&0x200u)!=0u)
-#define signed_blend() ((SPEC_ALPHA_TEST&0x400u)!=0u)
-#define color_space_convert() ((SPEC_ALPHA_TEST&0x800u)!=0u)
+// Constants of a draw's own pipelines. The generic ones (NVXX_UBER), built as the machine starts, take them from the draw's
+// state, so that one draws whatever comes. The reading ones, Apple's fixed set, have the first two as constants too.
+#ifdef NVXX_UBER
+#define draw_bits() sw(63u)
+#else
+#define draw_bits() SPEC_ALPHA_TEST
+#endif
+#define biased() ((draw_bits()&0x200u)!=0u)
+#define signed_blend() ((draw_bits()&0x400u)!=0u)
+#ifdef NVXX_READS_TARGET
+#define color_space_convert() (((SPECIALIZED==0u?sw(63u):SPEC_ALPHA_TEST)&0x800u)!=0u)
+#else
+#define color_space_convert() ((draw_bits()&0x800u)!=0u)
+#endif
 // Above 1x, a textured draw in the screen's own pixels (screen_shape_draw), in pipelines of its own: nvxx_stage.glsl. The
 // generic pipelines, which draw until those are built, go by the draw's flag: nvxx.vert has moved its corners.
 #define screen_2d() ((SPEC_ALPHA_TEST&0x4000u)!=0u||(SPECIALIZED==0u&&(pc.flags&0x200000u)!=0u))
@@ -153,7 +163,7 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 // whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
 // grid lands on, and host samplers break a tie at an edge their own ways (NVIDIA's unlike the card's), so the texel is
 // chosen here, as the card does, and sampled at its centre, where no sampler meets an edge.
-#define snapped() ((SPEC_ALPHA_TEST&0x1000u)!=0u)
+#define snapped() ((draw_bits()&0x1000u)!=0u)
 #define nearest_stage(ti) (snapped()&&((ti).z&0x1000000u)!=0u)
 // A coordinate on a texel's edge picks the texel above the edge (the console's probe); a float interpolation lands a
 // hair either side of it, so one within 1/8192 texel under the edge counts as on it. No wider: a title that sets its
@@ -300,7 +310,7 @@ void set_texel(uint i,vec4 v){if(i==0u)t[0]=v;else if(i==1u)t[1]=v;else if(i==2u
 #endif
 vec4 signed_bytes(vec4 s){vec4 n=floor(s*255.0+0.5);return n-256.0*step(128.0,n);}
 
-#ifdef NVXX_READS_TARGET
+#if defined(NVXX_READS_TARGET)||defined(NVXX_DUAL)
 // SET_BLEND_FUNC_SFACTOR and _DFACTOR with GL's values; a factor for alpha takes a colour
 // factor's alpha. k is SET_BLEND_COLOR.
 vec4 blend_factor(uint f,vec4 s,vec4 d,vec4 k){
@@ -316,6 +326,36 @@ vec4 blend_factor(uint f,vec4 s,vec4 d,vec4 k){
         default:return vec4(1);
     }
 }
+#endif
+#ifdef NVXX_DUAL
+// A draw's blend and channel mask for a blender whose setting is not the draw's (NVxx_renderer::uber_state), on a GPU that
+// sets no blend while drawing: out_color times 1, or the source's factor where that reads the target, and the target times
+// out_factor, or the target's factor where that does.
+bool of_target(uint f){return f>=0x0304u&&f<=0x0308u;}
+void blend_dual(vec4 s){
+    uint control=sw(60u),mask=sw(61u),equation=control&0xffffu;
+    bool most=false;
+    out_color=s;out_factor=vec4(0);
+    if((control>>31)!=0u){
+        if(equation>=0xf005u)out_factor=vec4(1); // a pass of the signed equations (signed_blend)
+        else if(equation==0x8007u)most=true;
+        else if(equation!=0x8008u){
+            uint sf=sw(59u)&0xffffu,df=sw(59u)>>16;
+            vec4 k=unpack_argb(sw(62u));
+            if(sf==0x0306u&&df==0u&&equation==0x8006u){out_color=vec4(0);out_factor=s;}
+            else {
+                if(!of_target(sf))out_color=s*blend_factor(sf,s,vec4(0),k);
+                out_factor=blend_factor(df,s,vec4(0),k);
+            }
+        }
+    }
+    // A channel the mask leaves out keeps the target's: nothing times 1, and the target times 1 (or min's most).
+    bvec4 kept=bvec4((mask&0x10000u)==0u,(mask&0x100u)==0u,(mask&1u)==0u,(mask&0x1000000u)==0u);
+    out_color=mix(out_color,vec4(most?1.0:0.0),kept);
+    out_factor=mix(out_factor,vec4(1),kept);
+}
+#endif
+#ifdef NVXX_READS_TARGET
 // SET_BLEND_EQUATION: GL's add, subtracts, min and max, and FUNC_REVERSE_SUBTRACT_SIGNED (F005h) and
 // FUNC_ADD_SIGNED (F006h), which take the source's bytes as two's complement and no factors.
 // SET_COLOR_MASK: blue bit 0, green 8,
@@ -633,5 +673,15 @@ void main(){
     // The signed blend equations through a blender: the positive bytes, then the negative ones' magnitudes.
     if(signed_blend()&&(pc.flags&0x18000u)!=0u)
         out_color=max((pc.flags&0x8000u)!=0u?signed_bytes(out_color):-signed_bytes(out_color),0.0)/255.0;
+#ifdef NVXX_DUAL
+    blend_dual(out_color);
+#endif
+#if defined(NVXX_UBER)&&defined(NVXX_TARGET_BLEND)
+    {
+        uint mask=sw(61u);
+        bvec4 kept=bvec4((mask&0x10000u)==0u,(mask&0x100u)==0u,(mask&1u)==0u,(mask&0x1000000u)==0u);
+        out_color=mix(out_color,vec4(0),kept);out_factor=mix(out_factor,vec4(1),kept);
+    }
+#endif
 #endif
 }
