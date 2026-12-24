@@ -191,6 +191,18 @@ bool capture_environment() {
     return add(environment, (count + 1) * sizeof(*environment));
 }
 
+// Whether a mapped file is in the user's cache folder (confstr's _CS_DARWIN_USER_CACHE_DIR, its real path).
+static bool in_user_caches(const char *path) {
+    static const std::string caches = [] {
+        char dir[PATH_MAX]{}, real[PATH_MAX]{};
+        if (!confstr(_CS_DARWIN_USER_CACHE_DIR, dir, sizeof dir) || !realpath(dir, real)) return std::string();
+        std::string s = real;
+        if (!s.empty() && s.back() != '/') s += '/';
+        return s;
+    }();
+    return !caches.empty() && !std::strncmp(path, caches.c_str(), caches.size());
+}
+
 bool capture_images_and_files() {
     size_t cache_bytes = 0;
     const auto cache_begin = reinterpret_cast<uintptr_t>(
@@ -219,31 +231,28 @@ bool capture_images_and_files() {
     const bool ok = regions([&](uint64_t address, size_t bytes, const auto &info) {
         if (!info.external_pager || !(info.protection & VM_PROT_READ) ||
             info.flags & (VM_REGION_FLAG_JIT_ENABLED | VM_REGION_FLAG_TPRO_ENABLED)) return true;
+        char path[PROC_PIDPATHINFO_MAXSIZE]{};
+        const bool named = proc_regionfilename(getpid(), address, path, sizeof path) > 0;
+        // The user's cache folder first (below): the shared cache's range has holes, and the kernel maps other files into them.
+        // Metal's cache (functions.data at 0x1EA658000, inside 0x1885F0000-0x354BF4000) was taken for the shared cache and kept
+        // the VM's, and the boot crash below went on (one boot in about twenty, 2026-12-23 evening).
+        if (named && in_user_caches(path)) {
+            ++left_out, left_bytes += bytes;
+            return true;
+        }
         // dyld attests ownership of this mapped cache range even when Mach cannot name its
         // backing file.
         if (cache_begin && address >= cache_begin && bytes <= cache_bytes &&
             address - cache_begin <= cache_bytes - bytes)
             return add(reinterpret_cast<void *>(address), bytes);
-        char path[PROC_PIDPATHINFO_MAXSIZE]{};
         struct stat st{};
-        if (proc_regionfilename(getpid(), address, path, sizeof path) <= 0 ||
-            stat(path, &st) || !S_ISREG(st.st_mode)) return true;
+        if (!named || stat(path, &st) || !S_ISREG(st.st_mode)) return true;
         // Not the frameworks' own caches (the user's cache folder: Metal's shader caches above all). Metal maps its cache file
         // and, compiling, grows it and maps it again elsewhere, on its own threads, which forget_memory never hears of: the old
         // range stayed the VM's, read-only, and the host's heap given those addresses next faulted at its first write inside the
         // VM (a vector's emplace_back, as a game began where Metal compiled new shaders, 2026-12-23). Nothing in the VM reads
         // them.
-        static const std::string caches = [] {
-            char dir[PATH_MAX]{}, real[PATH_MAX]{};
-            if (!confstr(_CS_DARWIN_USER_CACHE_DIR, dir, sizeof dir) || !realpath(dir, real)) return std::string();
-            std::string s = real;
-            if (!s.empty() && s.back() != '/') s += '/';
-            return s;
-        }();
-        if (!caches.empty() && !std::strncmp(path, caches.c_str(), caches.size())) {
-            ++left_out, left_bytes += bytes;
-            return true;
-        }
+        // (Left out above.)
         return add(reinterpret_cast<void *>(address), bytes);
     });
     if (left_out)
