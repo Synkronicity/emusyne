@@ -201,7 +201,7 @@ struct core final : jsm_system {
     bool swap_resolved(u32 begin, u32 end, u64 serial);
     void swap_compose();
     // A flip now: counted, and (into r) which and when, and when its picture is to be seen.
-    void flipped(XENOS::present_request &r);
+    void flipped(XENOS::present_request &r, bool by_guest = true); // by_guest: a guest thread's (its handler's perhaps)
     // Which field each flip's picture is for and when it is seen, in real time (flip_catcher). XBOX360_FLIP_CATCHER=0: every
     // flip by its own time against its field's scanout alone. display_follows: the frontend's display has a variable refresh.
     flip_catcher catcher;
@@ -212,7 +212,9 @@ struct core final : jsm_system {
     // after it (before the hard one), how late the latest: a vertical blank's handler that runs late shows here.
     std::array<std::atomic<u64>, 3> flips_by{};
     std::atomic<u64> flip_latest{0};
-    std::atomic<u64> shown_held{0}, shown_composed{0}, shown_at_end{0}; // pictures held and shown, composed at the flip, at a frame's end
+    // Pictures held and shown at their flip, composed at it, changed without one (taken as a flip); composed for a field without a
+    // flip from a surface in RAM; changes left to the next field.
+    std::atomic<u64> shown_held{0}, shown_composed{0}, shown_changed{0}, shown_from_ram{0}, left_to_flip{0};
     // How late the clock's events went out, in machine cycles behind the host's clock: milliseconds and vertical blanks.
     struct lateness {
         u64 count{}, total{}, worst{}, over_1ms{}, over_5ms{}, worst_frame{};
@@ -306,14 +308,25 @@ struct core final : jsm_system {
     bool core_mode{};
     static constexpr u32 CORES = THREADS / 2;
     u64 core_slice_ticks{};
-    std::array<u64, CORES> core_timer_at{}, core_slice_end{};
+    // Bit n: core n's second thread on a host thread of its own, worker CORES + n (XBOX360_HOST_CORES=4: core 0's), its first
+    // alone on the core's. Rise of the Tomb Raider's picture hangs on thread 0 (28 ms of it), thread 1's work (13 ms) beside it.
+    u32 core_split{};
+    std::array<u64, THREADS> core_timer_at{}, core_slice_end{};
+    [[nodiscard]] bool shares_core(u32 t) const { return core_mode && t < THREADS && !(core_split >> (t / 2) & 1); }
+    // Whether worker w runs guest threads, and which: from `a` to `b`, one or two.
+    [[nodiscard]] bool runs_core(u32 w) const { return w < CORES || (w < THREADS && (core_split >> (w - CORES) & 1)); }
+    struct turns { u32 a, b; };
+    [[nodiscard]] turns turns_of(u32 w) const {
+        const u32 n = w < CORES ? w : w - CORES, a = 2 * n + (w < CORES ? 0 : 1);
+        return {a, core_split >> n & 1 ? a : a + 1};
+    }
     // Whether each thread ran at its last turn (its sibling's chunks end at the slice while it does).
     std::array<bool, THREADS> core_runnable{};
     // Whether each thread's last turn ended at a spin hint (PPC::core::spin_yield): its sibling's hint does not hand the
     // core back to it.
     std::array<bool, THREADS> core_spun{};
     // The host thread a guest thread's bell wakes and kicks.
-    u32 worker_of(u32 t) const { return core_mode && t < THREADS ? t / 2 : t; }
+    u32 worker_of(u32 t) const { return !core_mode || t >= THREADS ? t : (t & 1) && !shares_core(t) ? CORES + t / 2 : t / 2; }
     // The calling host thread's core (-1: none), while it runs a core's loop.
     static inline thread_local int tls_core = -1;
     // Core w's threads until free running stops or, on the machine's thread (w 0), the frame's end.
@@ -768,6 +781,12 @@ struct core final : jsm_system {
         }
         ~xma_guard() { c.xma_busy.store(false, std::memory_order_release); }
     };
+    // Its BAR0's I/O address, as audio_io: a CPU's access to its registers takes only its own lock, not the machine's
+    // (xma_access). A kick decodes there and then: under the machine's lock every other thread's device access stood behind it.
+    std::atomic<u32> xma_io{};
+    static constexpr u32 XMA_REGISTERS = 0x2a8; // (past them, the locked path)
+    // One 32-bit access to a register of the decoder, its lock held: false where it is refused (`why`).
+    bool xma_access(u32 offset, bool writing, u64 &value, char *why, size_t why_size);
     // Free running, the audio's millisecond (the XMA decoder's service, the audio engines played on)
     // is work of its own, as the original Xbox's APU has a thread of its own: the timeline only
     // notes the machine time it is owed up to and queues one job (submit_shared), which an idle
@@ -924,11 +943,6 @@ struct core final : jsm_system {
     // since. Changed with the pages' bits under the lock, so a page is marked again or taken back, never half of each.
     std::array<std::atomic<u64>, RAM_SIZE / 4096> kept_serials{};
     std::array<u64, RAM_SIZE / 4096 / 64> taken_bits{};
-    // By page: whether that newest resolve lands (render_command::land); a load there before it has gets RAM as it is (raw_loads).
-    std::array<std::atomic<u64>, RAM_SIZE / 4096 / 64> land_bits{};
-    std::atomic<u64> raw_loads{0};
-    void land_pages(u32 begin, u32 end);
-    [[nodiscard]] bool lands_there(u32 begin, u32 end) const;
     std::mutex kept_lock;
     // The kept pages of [begin, end) into RAM one at a time, where the GPU has finished them: true where none is left.
     // Pages the GPU is still making are waited for (their own submission, no lock held); a resolve not handed over yet, or

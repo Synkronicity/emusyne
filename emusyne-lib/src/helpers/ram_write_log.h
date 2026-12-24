@@ -68,7 +68,7 @@ public:
         }
     }
     static constexpr uint64_t UNARMED = ~uint64_t{0} - 1, WRITTEN = ~uint64_t{0};
-    struct stats_t { uint64_t sessions, folded, cooled, watched_pages; };
+    struct stats_t { uint64_t sessions, folded, cooled, watched_pages, armed_early; };
     [[nodiscard]] stats_t stats() const;
 
 private:
@@ -86,7 +86,11 @@ private:
     std::vector<uint64_t> watched, fetched, to_rearm;
     std::vector<uint32_t> last_dirty, cool_until;
     std::vector<uint8_t> streak;
-    uint64_t sessions{}, folded{}, cooled{};
+    // How often a page not trusted was asked to be watched in the session `asked_in` (armed marks: watch).
+    std::vector<uint32_t> asked_in;
+    std::vector<uint8_t> asked;
+    void arm();
+    uint64_t sessions{}, folded{}, cooled{}, armed_early{};
 };
 extern ram_write_log &g_ram_write_log;
 }

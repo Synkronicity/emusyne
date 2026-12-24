@@ -38,6 +38,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <memory>
+#include "helpers/patient_lock.h"
 #include <mutex>
 #include <utility>
 #include <vector>

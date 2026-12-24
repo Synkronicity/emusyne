@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <csetjmp>
 #include <map>
+#include "helpers/patient_lock.h"
 #include <mutex>
 #include <atomic>
 #include <memory>
@@ -488,7 +489,7 @@ struct engine {
     void *wake_opaque{};
 
   private:
-    std::recursive_mutex lock;
+    patient_lock<std::recursive_mutex> lock;
     static inline thread_local engine_thread_state tls{};
     std::atomic<u64> epoch{1};
     // This engine's number among every engine made (never 0): a host thread's state for another
@@ -528,6 +529,7 @@ struct engine {
     void *best_p(block *b);
     jit::layout jit_layout{};
     std::map<uintptr_t, jit::native_block *> by_code;
+    std::atomic<u64> natives_gone{1}; // moved before any native code is freed (unit_guard's cache)
     u64 next_serial{1};
     struct compile_job {
         u64 serial{}, store_key{}, ea{};

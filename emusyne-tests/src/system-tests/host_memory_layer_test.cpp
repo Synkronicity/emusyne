@@ -2,6 +2,7 @@
 #include "helpers/console_diagnostics.h"
 #include "helpers/host_memory/runs.h"
 #include "helpers/host_memory/protection.h"
+#include "helpers/patient_lock.h"
 #include <cstdio>
 
 #if (defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))) || (defined(__x86_64__) && defined(__linux__))

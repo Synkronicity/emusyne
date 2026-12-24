@@ -267,6 +267,7 @@ void core::reset() {
         audio_publish();
     }
     audio_io.store(0, std::memory_order_relaxed);
+    xma_io.store(0, std::memory_order_relaxed);
     ethernet.reset();
     xma.reset();
     xmad.reset();
@@ -595,7 +596,6 @@ void core::reset() {
         }, reinterpret_cast<u64>(&k), begin, end);
     };
     xenos_gpu.kept_page = [](void *m, u32 physical) { return static_cast<core *>(m)->kept_page(physical); };
-    xenos_gpu.land_pages = [](void *m, u32 begin, u32 end) { static_cast<core *>(m)->land_pages(begin, end); };
     xenos_gpu.keep_pages = [](void *m, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) {
         auto &k = *static_cast<core *>(m);
         if (!k.gpu_errands_now()) return k.mark_kept(begin, end, true, serial, taken);
@@ -681,9 +681,9 @@ bool core::threads_may_split() const {
 // 2n+1. A host thread's own index (worker_loop's) is not a hardware thread's past core 0's.
 static constexpr std::array<const char *, 3> CORE_NAMES{"Xenon core 0 (hardware threads 0-1)", "Xenon core 1 (hardware threads 2-3)",
                                                        "Xenon core 2 (hardware threads 4-5)"};
-static constexpr std::array<const char *, 6> HW_THREAD_NAMES{"Xenon hardware thread 0 (core 0)", "Xenon hardware thread 1 (core 0)",
-                                                            "Xenon hardware thread 2 (core 1)", "Xenon hardware thread 3 (core 1)",
-                                                            "Xenon hardware thread 4 (core 2)", "Xenon hardware thread 5 (core 2)"};
+static constexpr std::array<const char *, 6> HW_THREAD_NAMES{"Xenon thread 0 (core 0)", "Xenon thread 1 (core 0)",
+                                                            "Xenon thread 2 (core 1)", "Xenon thread 3 (core 1)",
+                                                            "Xenon thread 4 (core 2)", "Xenon thread 5 (core 2)"};
 
 int core::worker_loop(unsigned index) {
     if (index == DEVICE) {
@@ -768,7 +768,7 @@ int core::worker_loop(unsigned index) {
             bound = true;
         }
         // Three cores: workers past the cores' only compile (the loop above, until the next start).
-        if (free_running.load(std::memory_order_acquire) && core_mode && index >= CORES) {
+        if (free_running.load(std::memory_order_acquire) && core_mode && !runs_core(index)) {
             name_host_thread("PowerPC JIT compiles");
             continue;
         }
@@ -1377,7 +1377,7 @@ bool core::free_turn(PPC::core &c) {
     if (dec_local && arm_running) {
         // A timer that has fired is armed again where its deadline still stands (it came a little
         // before the decrementer or the timeline counted it): chunks end only at timers and kicks.
-        const u64 armed_at = core_mode ? core_timer_at[t / 2] : timer_at[t];
+        const u64 armed_at = core_mode ? core_timer_at[worker_of(t)] : timer_at[t];
         arm_dec(c, armed_at && host_clock.counter() >= armed_at);
     }
     if (jitter_permille) jitter(t);
@@ -1506,14 +1506,14 @@ u64 core::dec_counter(PPC::core &c) {
 // arms the event pages, so native code leaves at its next block entry and the chunk loop takes it.
 void core::arm_dec(PPC::core &c, bool fired) {
     if (core_mode) {
-        core_arm(c.regs.pir / 2, fired);
+        core_arm(worker_of(c.regs.pir), fired);
         return;
     }
     // Thread 0's one timer is for its decrementer or the timeline's next event, whichever comes
     // first: a decrementer written mid-chunk (mtdec, often its longest count, 43 s) must not put
     // the timeline's off, or thread 0's chunk, which only a timer or a kick ends, runs on that long.
     if (c.regs.pir == 0 && !device_timeline) {
-        if (const u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~0ull); at != ~0ull && (at != timer_at[0] || fired)) {
+        if (const u64 at = std::min(dec_counter(c), timeline_due ? timeline_due : ~u64{0}); at != ~0ull && (at != timer_at[0] || fired)) {
             host_clock.arm(at);
             timer_at[0] = at;
             dec_armed[0] = ~0ull;
@@ -1574,8 +1574,10 @@ void core::free_wake(u32 t) {
             ++free_kicks;
             // Whichever of the two runs leaves at its next guard store by its word, with no interrupt sent; a chain of the
             // CI's at its chunk's end.
-            if (ci.asks_by_word()) PPC::jit::ask_leave(threads[t]), PPC::jit::ask_leave(threads[t ^ 1]);
-            else g_cpu_workers.kick(g_cpu_workers.host, w);
+            if (ci.asks_by_word()) {
+                PPC::jit::ask_leave(threads[t]);
+                if (shares_core(t)) PPC::jit::ask_leave(threads[t ^ 1]);
+            } else g_cpu_workers.kick(g_cpu_workers.host, w);
         }
         return;
     }
@@ -1786,14 +1788,14 @@ void core::free_stop() {
                      static_cast<unsigned long long>(catcher.late), static_cast<unsigned long long>(catcher.handler_late),
                      static_cast<unsigned long long>(catcher.next_field), static_cast<unsigned long long>(catcher.followed),
                      static_cast<double>(catcher.buffer) / flip_catcher::MILLISECOND, static_cast<unsigned long long>(catcher.resets));
-    std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, at a frame's end %llu\n",
-                 static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_at_end.load()));
+    std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, changed without one (a fade: taken as a flip) %llu; "
+                         "no flip in the field and the surface in RAM: %llu; changes left to the next field, theirs having its picture: %llu\n",
+                 static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_changed.load()),
+                 static_cast<unsigned long long>(shown_from_ram.load()), static_cast<unsigned long long>(left_to_flip.load()));
     if (xenos_gpu.vblanks_merged) std::fprintf(stderr, "[xbox360] vertical blanks that fell together with a later one: %llu\n", static_cast<unsigned long long>(xenos_gpu.vblanks_merged));
     if (xenos_gpu.cp.keep_resolves)
     {
         const auto &k = xenos_gpu.cp.kept_release_causes;
-        std::fprintf(stderr, "[xbox360] small resolves into RAM with their batch: %llu; loads there that got RAM as it was, the GPU not done: %llu\n",
-                     static_cast<unsigned long long>(xenos_gpu.cp.landed.load()), static_cast<unsigned long long>(raw_loads.load()));
         std::fprintf(stderr, "[xbox360] resolves kept on the GPU: %llu accesses reached them (CPU or device), %llu releases into RAM (%.1f MB; "
                              "%llu trapped, %llu draws, %llu memory exports, %llu budget, %llu CP writes, %llu polls); %u pages kept now; "
                              "%llu textures put together from the copies and RAM\n",
@@ -2266,6 +2268,7 @@ void core::run_free(u64 budget) {
                     std::fprintf(stderr, "[xbox360] XBOX360_HOST_CORES=3 needs each vCPU's own timer (EL1, XBOX360_LOCAL_DEC and "
                                          "XBOX360_DEC_ARM_RUNNING on) and the device thread's timeline: six host threads as before\n");
             }
+            core_split = core_mode && asked == 4 ? 1 : 0;
             const char *slice = test_env("XBOX360_CORE_SLICE_US");
             core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : 100) / 1'000'000;
             core_timer_at = core_slice_end = {};
@@ -2288,7 +2291,7 @@ void core::run_free(u64 budget) {
         else pool.kick.notify_all();
         std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on %s%s\n",
                      static_cast<unsigned long long>(machine_cycles),
-                     core_mode ? "three host threads, a core's two on each" : "host threads of their own (XBOX360_HOST_CORES=6)",
+                     core_split ? "four host threads, core 0's two each on one of its own" : core_mode ? "three host threads, a core's two on each" : "host threads of their own (XBOX360_HOST_CORES=6)",
                      device_timeline ? ", the timeline and the GPU on a device thread" : device_thread ? ", the GPU on a device thread" : "");
     }
     PPC::core &c0 = threads[0];
@@ -2820,7 +2823,7 @@ void core::begin_hold() {
     if (!free_running.load(std::memory_order_acquire) || free_hold.load(std::memory_order_relaxed)) return;
     // Three cores: thread 0's core runs only inside frames, which stop with the pause (its two threads held so); the other two
     // cores hold their threads at their next turn (core_hold).
-    held_threads.store(core_mode ? 3u : 0u, std::memory_order_relaxed);
+    held_threads.store(!core_mode ? 0u : shares_core(0) ? 3u : 1u, std::memory_order_relaxed);
     hold_began = std::chrono::steady_clock::now();
     hold_frame = std::atomic_ref<u64>(frames).load(std::memory_order_relaxed);
     free_hold.store(true, std::memory_order_seq_cst);
@@ -3293,7 +3296,7 @@ u64 core::steady_at(u64 machine) const {
     return static_cast<u64>(std::max<i64>(at + static_cast<i64>(machine - now) * 5 / 16, 1));
 }
 
-void core::flipped(XENOS::present_request &r) {
+void core::flipped(XENOS::present_request &r, bool by_guest) {
     const u64 now = rt_machine_at(host_clock.counter());
     const u64 at = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     flip_at.store(at, std::memory_order_relaxed);
@@ -3306,7 +3309,7 @@ void core::flipped(XENOS::present_request &r) {
     static const bool by_field = !(test_env("XBOX360_FLIP_CATCHER") && test_env("XBOX360_FLIP_CATCHER")[0] == '0');
     if (by_field && shown && pictures_at_flip()) {
         // The vertical blank's handler: a guest thread's flip inside an interrupt, or before that blank is acknowledged.
-        const bool handler = tls_cpu && (xenos_gpu.vblank_pending() || iic.blocks[tls_cpu->regs.pir].in_service_count);
+        const bool handler = by_guest && tls_cpu && (xenos_gpu.vblank_pending() || iic.blocks[tls_cpu->regs.pir].in_service_count);
         const std::lock_guard held(catcher_lock);
         const u64 buffer = catcher.buffer;
         due = catcher.flip(now, f, handler, display_follows.load(std::memory_order_relaxed));
@@ -4128,10 +4131,10 @@ struct loaded_bytes final : sha_bytes {
 // across two pages). Where any of it is not RAM, or the bytes overlap the state, the displaced mflr
 // r12 runs and the guest's own code goes on.
 void core::core_loop(u32 w, u64 end) {
-    const u32 a = 2 * w, b = a + 1;
+    const auto [a, b] = turns_of(w);
     tls_core = static_cast<int>(w);
-    name_host_thread(CORE_NAMES[w]);
-    place_host_thread(static_cast<int>(w), CORES);
+    name_host_thread(a != b ? CORE_NAMES[w] : HW_THREAD_NAMES[a]);
+    place_host_thread(static_cast<int>(w), CORES + static_cast<u32>(std::popcount(core_split)));
     // The frame's host thread runs the first core. A frame whose end the clock is past as it begins (this thread was elsewhere:
     // a file written, a window dragged) still gives the core this long: with none, and every next frame late too, its two
     // threads never ran again and the game stood still for good.
@@ -4149,7 +4152,8 @@ void core::core_loop(u32 w, u64 end) {
         }
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
-        for (const u32 t : {a, b}) {
+        for (u32 t = a; t <= b; ++t) {
+            const u32 o = t ^ 1;
             // This thread's bell taken before it looks at what rang it: one after that is for its next turn.
             free_bells[t].rung.exchange(0, std::memory_order_seq_cst);
             if (PPC::jit::word_kicks) (void)PPC::jit::leave_asked(threads[t]); // (it looks now at what it was asked for)
@@ -4160,8 +4164,8 @@ void core::core_loop(u32 w, u64 end) {
             // 43 s (2026-12-16: a game started after another, its boot standing 40 s at a time).
             // A quarter slice after its sibling handed the core over at a spin hint: the sibling looks at what it spins on
             // again soon (it may wait on another core's thread, a few microseconds away).
-            core_slice_end[w] = core_runnable[t ^ 1] || free_bells[t ^ 1].rung.load(std::memory_order_seq_cst)
-                                    ? host_clock.counter() + (core_spun[t ^ 1] ? core_slice_ticks / 4 : core_slice_ticks)
+            core_slice_end[w] = a != b && (core_runnable[o] || free_bells[o].rung.load(std::memory_order_seq_cst))
+                                    ? host_clock.counter() + (core_spun[o] ? core_slice_ticks / 4 : core_slice_ticks)
                                     : 0;
             // A late frame's turns end by its least too. Its end was rung before its first turn (the timeline already there), the
             // ring and the kick were spent on that turn, and nothing rings again: a thread spinning on the kernel's tick count, its
@@ -4172,10 +4176,10 @@ void core::core_loop(u32 w, u64 end) {
             tls_cpu = &threads[t];
             // Its spin hint hands the core over where the other had work at its last turn and did not end that turn at
             // a spin hint itself (two spinning would trade the core at every round of their loops).
-            std::atomic_ref<u8>(threads[t].spin_yield).store(core_runnable[t ^ 1] && !core_spun[t ^ 1] ? 1 : 0, std::memory_order_relaxed);
+            std::atomic_ref<u8>(threads[t].spin_yield).store(a != b && core_runnable[o] && !core_spun[o] ? 1 : 0, std::memory_order_relaxed);
             core_runnable[t] = free_turn(threads[t]);
             // Its time to its next turn (the guest profile's): the other thread's turn where it has work, else parked.
-            free_where[t].store(core_runnable[t] ? WHERE_SIBLING : 3, std::memory_order_relaxed);
+            free_where[t].store(core_runnable[t] && a != b ? WHERE_SIBLING : 3, std::memory_order_relaxed);
             core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
             ran = ran || core_runnable[t];
         }
@@ -4207,7 +4211,7 @@ void core::core_loop(u32 w, u64 end) {
 // else the ask can be for (its core's other thread rung or due, the slice's or the frame's end, the idle loop, a stop) is the
 // turn's: false, the ask and the bell as they were.
 bool core::asked_in_place(PPC::core &c) {
-    const u32 t = c.regs.pir, o = t ^ 1, w = t / 2;
+    const u32 t = c.regs.pir, w = worker_of(t), o = shares_core(t) ? t ^ 1 : t;
     if (!core_mode || t >= THREADS || tls_core != static_cast<int>(w) || tls_cpu != &c || lock_every_turn || jitter_permille) return false;
     // Taken before it looks at what rang them, as core_loop takes them.
     free_bells[t].rung.exchange(0, std::memory_order_seq_cst);
@@ -4217,9 +4221,9 @@ bool core::asked_in_place(PPC::core &c) {
         if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire) || pool.quit || !free_running.load(std::memory_order_acquire) ||
             free_hold.load(std::memory_order_acquire))
             return true;
-        if (free_bells[o].rung.load(std::memory_order_seq_cst) || (core_slice_end[w] && now >= core_slice_end[w])) return true;
-        if (park_until[o] && now >= park_until[o]) return true;
-        if (const u64 due = dec_counter(threads[o]); due != ~0ull && now >= due) return true;
+        if ((o != t && free_bells[o].rung.load(std::memory_order_seq_cst)) || (core_slice_end[w] && now >= core_slice_end[w])) return true;
+        if (o != t && park_until[o] && now >= park_until[o]) return true;
+        if (const u64 due = o != t ? dec_counter(threads[o]) : ~0ull; due != ~0ull && now >= due) return true;
         if (!w && std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= free_end.load(std::memory_order_acquire)) return true;
         return idle_parking && idle_top_of(c.regs.pc);
     };
@@ -4239,8 +4243,8 @@ bool core::asked_in_place(PPC::core &c) {
 }
 
 void core::core_hold(u32 w) {
-    const u32 a = 2 * w, b = a + 1;
-    held_threads.fetch_or(3u << a, std::memory_order_acq_rel);
+    const auto [a, b] = turns_of(w);
+    held_threads.fetch_or((a != b ? 3u : 1u) << a, std::memory_order_acq_rel);
     free_where[a].store(12, std::memory_order_relaxed);
     free_where[b].store(12, std::memory_order_relaxed);
     // Its timer disarmed (the decrementers count time base ticks, which stand still with the machine): armed again at the
@@ -4260,14 +4264,14 @@ void core::core_hold(u32 w) {
 }
 
 void core::core_wait(u32 w, u64 until) {
-    const u32 a = 2 * w, b = a + 1;
+    const auto [a, b] = turns_of(w);
     free_bell &ba = free_bells[a], &bb = free_bells[b];
     // A ring of either since they were last looked at: they look again first. The bells stay as they are, for each one's turn to
     // take (core_loop): cleared here, the second thread's was lost to the first one's turn, which then had no end, and where the
     // first spun for the second (the kernel's rendezvous) both stood until its decrementer ran out, 43 s later (one boot in
     // eight of a game's, 2026-12-22).
     if (ba.rung.load(std::memory_order_seq_cst) || bb.rung.load(std::memory_order_seq_cst)) return;
-    for (const u32 t : {a, b}) {
+    for (u32 t = a; t <= b; ++t) {
         if (const u64 d = dec_counter(threads[t]); d != ~0ull && (!until || d < until)) until = d;
         if (park_until[t] && (!until || park_until[t] < until)) until = park_until[t];
     }
@@ -4291,10 +4295,10 @@ void core::core_wait(u32 w, u64 until) {
 }
 
 void core::core_arm(u32 w, bool fired) {
-    const u32 a = 2 * w, b = a + 1;
+    const auto [a, b] = turns_of(w);
     u64 at = std::min(dec_counter(threads[a]), dec_counter(threads[b]));
     if (core_slice_end[w]) at = std::min(at, core_slice_end[w]);
-    for (const u32 t : {a, b})
+    for (u32 t = a; t <= b; ++t)
         if (park_until[t]) at = std::min(at, park_until[t]);
     if (at == ~0ull || (at == core_timer_at[w] && !fired)) return;
     host_clock.arm(at);
@@ -4771,7 +4775,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         const spin_barrier &b = barriers[n - BARRIER_CALL_BASE];
         const u64 at = c.cia;
         const u32 t = c.regs.pir;
-        if (!core_mode || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || t >= THREADS) {
+        if (!shares_core(t) || !free_running.load(std::memory_order_relaxed) || &cpu() != &c) {
             PPC::decode(b.store)->exec(c, b.store);
             return true;
         }
@@ -5076,6 +5080,9 @@ void core::profile_begin() {
                 line_sample &s = profile_line.emplace_back();
                 s.ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - profile_began).count());
                 for (u32 t = 0; t < 8; ++t) s.where[t] = static_cast<u8>(free_where[t == 7 ? GPUT : t].load(std::memory_order_relaxed));
+                // (A held ring's poll that passes goes on with the ring's commands: at work then, not held.)
+                if (s.where[7] == 14 && !xenos_gpu.cp.held()) s.where[7] = 12;
+                if (s.where[7] == 3 && xenos_gpu.cp.held()) s.where[7] = 14;
                 for (u32 t = 0; t < THREADS; ++t) s.pc[t] = std::atomic_ref<u32>(threads[t].profile_pc).load(std::memory_order_relaxed);
                 s.flips = static_cast<u32>(perf_flips.load(std::memory_order_relaxed));
                 s.frame = static_cast<u32>(frames);
@@ -5292,7 +5299,7 @@ void core::profile_end() {
             all[pc] += n;
         }
         std::sort(blocks.rbegin(), blocks.rend());
-        for (size_t i = 0; i < blocks.size() && i < 25; ++i)
+        for (size_t i = 0; i < blocks.size() && i < 40; ++i)
             std::fprintf(stderr, "[xbox360 profile]   %08x %6.2f%%\n", blocks[i].second, 100.0 * blocks[i].first / total);
     }
     if (guest_all)
@@ -6081,21 +6088,41 @@ void core::scan_out() {
         XENOS::present_request r{};
         picture_request(s, r);
         r.flips = picture_flips, r.flip_at = picture_flip_at;
-        // The surface as it stands at the frame's end is the coming scanout's.
-        if (flip_catcher::field f{}; pictures_at_flip()) {
-            const u64 now = rt_machine_at(host_clock.counter());
-            if (xenos_gpu.field_at(now, f)) {
-                const std::lock_guard held(catcher_lock);
-                r.due = steady_at(std::max(now, catcher.soft(f)));
-            }
-        }
-        // Shown at its flip already and unchanged since: nothing to compose.
+        // Every picture is a flip's, by one rule (flip_catcher). What the surface shows now is one of: its flip's picture,
+        // unchanged (nothing to do); something else in a field that has its picture (the next field's: looked at again then,
+        // where no flip has come); a picture of its own made without a flip, the same memory through another colour table or
+        // window (a fade): that change is a flip, and its picture kept as a flip's is; or a surface in RAM, whose writes are not
+        // followed: composed for the field, not known to be new, so it takes no flip's place.
         bool there = false;
         if (pictures_at_flip()) {
-            const std::lock_guard held(swaps_lock);
-            for (const auto &k : swaps) there |= k.bytes && k.address == r.address && k.r.same_picture(r) && swap_current(k);
+            bool changed = false;
+            {
+                const std::lock_guard held(swaps_lock);
+                for (auto &k : swaps) {
+                    if (!k.bytes || k.address != r.address) continue;
+                    const bool same = k.r.same_picture(r), current = swap_current(k);
+                    there |= same && current;
+                    changed |= !same;
+                }
+            }
+            if (flip_catcher::field f{}; !there && xenos_gpu.field_at(rt_machine_at(host_clock.counter()), f)) {
+                const std::lock_guard held(catcher_lock);
+                there = catcher.has_picture(f);
+                if (there) left_to_flip.fetch_add(1, std::memory_order_relaxed);
+                else r.due = steady_at(std::max(rt_machine_at(host_clock.counter()), catcher.soft(f)));
+            }
+            if (!there && changed) {
+                flipped(r, false);
+                const std::lock_guard held(swaps_lock);
+                for (auto &k : swaps)
+                    if (k.bytes && k.address == r.address) {
+                        const bool current = swap_current(k);
+                        k.r = r;
+                        r.ticket = k.ticket = current ? ++tickets : 0;
+                    }
+                shown_changed.fetch_add(1, std::memory_order_relaxed);
+            } else if (!there) shown_from_ram.fetch_add(1, std::memory_order_relaxed);
         }
-        if (!there) shown_at_end.fetch_add(1, std::memory_order_relaxed);
         if (there || xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
             if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
                 xenos_gpu.cp.renderer.take_picture(xenos_gpu.cp.renderer.context, out, MAX_PICTURE_WIDTH, out_w, out_h,

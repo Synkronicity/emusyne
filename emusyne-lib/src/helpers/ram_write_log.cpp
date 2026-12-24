@@ -21,6 +21,11 @@ constexpr uint32_t near_sessions = 2, cool_sessions = 512;
 // (Civilization Revolution's textures, at load) are trusted again.
 constexpr uint8_t cool_streak_armed = 2;
 constexpr uint32_t near_sessions_armed = 64;
+// But a page read so often in one session that it is not trusted in (cooling, or not armed till the session's end) is watched and
+// armed there and then, once a session at most: each of those reads hashed its whole region again. Tomb Raider's ridge, some 48
+// sessions a second: 512 of cooling are ten seconds, a 24 KB texture was hashed some 300 times a picture and 3.9 GB of every 4 the
+// command processor hashed was so, 28% of its time; an arming and the store it catches are microseconds.
+constexpr uint8_t asked_enough = 8;
 }
 
 void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
@@ -39,6 +44,8 @@ void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
     last_dirty.assign(pages, 0);
     cool_until.assign(pages, 0);
     streak.assign(pages, 0);
+    asked_in.assign(pages, 0);
+    asked.assign(pages, 0);
     host = log;
     changed.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -113,6 +120,12 @@ void ram_write_log::begin_session() {
 
 void ram_write_log::end_session() {
     if (!active()) return;
+    arm();
+    open = false;
+}
+
+// The pages watched since the last arming, armed and in effect.
+void ram_write_log::arm() {
     bool any = false;
     for (uint64_t w : to_rearm) any |= w != 0;
     if (any && !host.rearm(host.context, to_rearm.data(), pages)) {
@@ -132,15 +145,20 @@ void ram_write_log::end_session() {
             }
     }
     std::fill(to_rearm.begin(), to_rearm.end(), 0);
-    open = false;
 }
 
 void ram_write_log::watch(const uint8_t *p, size_t bytes) {
     size_t first, last;
     if (!open || !range(p, bytes, first, last)) return;
     uint64_t now = 0;
+    bool at_once = false;
     for (size_t page = first; page <= last; ++page) {
         const uint64_t bit = uint64_t{1} << (page & 63);
+        const bool cooling = !(watched[page >> 6] & bit) && static_cast<int32_t>(session_index - cool_until[page]) < 0;
+        if (host.armed_marks && (cooling || (to_rearm[page >> 6] & bit))) {
+            if (asked_in[page] != session_index) asked_in[page] = session_index, asked[page] = 0;
+            if (asked[page] < asked_enough && ++asked[page] == asked_enough) at_once = true, cool_until[page] = session_index;
+        }
         if (watched[page >> 6] & bit) continue;
         if (static_cast<int32_t>(session_index - cool_until[page]) < 0) continue;
         if (!now) now = stamp();
@@ -155,6 +173,7 @@ void ram_write_log::watch(const uint8_t *p, size_t bytes) {
             raise(page, now);
         }
     }
+    if (at_once) ++armed_early, arm();
 }
 
 bool ram_write_log::unwritten(const uint8_t *p, size_t bytes, uint64_t since) const {
@@ -208,6 +227,6 @@ ram_write_log::page_history ram_write_log::history(const uint8_t *p) const {
 ram_write_log::stats_t ram_write_log::stats() const {
     uint64_t count = 0;
     for (uint64_t w : watched) count += static_cast<uint64_t>(__builtin_popcountll(w));
-    return {sessions, folded, cooled, count};
+    return {sessions, folded, cooled, count, armed_early};
 }
 }

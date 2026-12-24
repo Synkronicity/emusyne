@@ -480,7 +480,12 @@ kvm_resume_fault_context:
     or rax, 8
     mov cr0, rax
 2:
-    lea r10, [rip + kvm_iret_frame]
+    /* This VP's frame: its TSS selector, 0x18 + 16 * VP, picks a 64-byte slot (IRETQ takes the flags from the frame). */
+    str r10d
+    movzx r10d, r10w
+    lea r10, [r10*4 - 0x60]
+    lea rax, [rip + kvm_iret_frames]
+    add r10, rax
     mov rax, [r11+128]
     mov [r10+0], rax            /* RIP */
     mov qword ptr [r10+8], 8    /* CS */
@@ -521,7 +526,12 @@ kvm_resume_fault_context_sse:
     or rax, 8
     mov cr0, rax
 2:
-    lea r10, [rip + kvm_iret_frame]
+    /* This VP's frame: its TSS selector, 0x18 + 16 * VP, picks a 64-byte slot (IRETQ takes the flags from the frame). */
+    str r10d
+    movzx r10d, r10w
+    lea r10, [r10*4 - 0x60]
+    lea rax, [rip + kvm_iret_frames]
+    add r10, rax
     mov rax, [r11+128]
     mov [r10+0], rax            /* RIP */
     mov qword ptr [r10+8], 8    /* CS */
@@ -563,7 +573,12 @@ kvm_resume_fault_context_extended:
     or rax, 8
     mov cr0, rax
 2:
-    lea r10, [rip + kvm_iret_frame]
+    /* This VP's frame: its TSS selector, 0x18 + 16 * VP, picks a 64-byte slot (IRETQ takes the flags from the frame). */
+    str r10d
+    movzx r10d, r10w
+    lea r10, [r10*4 - 0x60]
+    lea rax, [rip + kvm_iret_frames]
+    add r10, rax
     mov rax, [r11+128]
     mov [r10+0], rax            /* RIP */
     mov qword ptr [r10+8], 8    /* CS */
@@ -590,10 +605,61 @@ kvm_resume_fault_context_extended:
     mov r11, [r11+88]
     iretq
 
+/* A VP sent here by its run loop (kvm_runtime.cpp's redirect_through_flush): its TLB flushed, then on where it was
+   through the IRETQ frame its run loop put in the VP's own slot of kvm_flush_frames (RIP, CS, RFLAGS, RSP, SS), RSP at it,
+   interrupts off till then. Nothing of the interrupted stack is touched: it may be no stack (a resume exit's RSP is at its
+   VP's IRETQ frame, the other VPs' beside it). */
+.global kvm_flush_resume
+.global kvm_flush_resume_saved
+.global kvm_flush_resume_done
+kvm_flush_resume:
+    push rax
+kvm_flush_resume_saved:
+    mov rax, cr3
+    mov cr3, rax
+kvm_flush_resume_done:
+    pop rax
+    iretq
+.global kvm_flush_resume_end
+kvm_flush_resume_end:
+
+/* Another VP edited the tables (kvm_runtime.cpp's remote_invalidate, the flush vector): this VP's TLB flushed and the
+   generation it now has noted in its line of kvm_flush_lines (seen at 0, its paravirtual EOI flag at 8), without leaving the VM
+   or keeping more than three registers. The generation is read before the flush: an edit after the read asks again. */
+.global kvm_flush_interrupt
+kvm_flush_interrupt:
+    push rax
+    push rcx
+    push rdx
+    str eax
+    movzx eax, ax
+    lea eax, [rax*4 - 0x60]     /* the TSS selector, 0x18 + 16 * VP: its 64-byte line */
+    lea rdx, [rip + kvm_flush_lines]
+    add rdx, rax
+    mov rcx, qword ptr [rip + kvm_tables_generation]
+    mov rax, cr3
+    mov cr3, rax
+    mov qword ptr [rdx], rcx
+    btr dword ptr [rdx + 8], 0  /* set: KVM takes the end of the interrupt without the MSR */
+    jc 1f
+    mov ecx, 0x80B
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+1:  pop rdx
+    pop rcx
+    pop rax
+    iretq
+
 .section .bss
 .p2align 6
-.global kvm_iret_frame
-kvm_iret_frame:
-    .zero 64
+/* Each VP's IRETQ frame for the resume exits (kvm::max_vps of them). */
+.global kvm_iret_frames
+kvm_iret_frames:
+    .zero 64 * 16
+/* Each VP's slot for kvm_flush_resume, 128 bytes: the frame at 64, the pushes below it. */
+.global kvm_flush_frames
+kvm_flush_frames:
+    .zero 128 * 16
 
 .section .note.GNU-stack,"",@progbits

@@ -5,6 +5,7 @@
 #include "ppc_host_mmu.h"
 
 #include <map>
+#include "helpers/patient_lock.h"
 #include <mutex>
 
 #include "helpers/console_diagnostics.h"
@@ -200,10 +201,23 @@ static std::map<u64, u64> g_context_keys;
 // stepped before one is chosen for it): a thread makes the context its current one, which keeps it from being chosen, and
 // then looks at the step again; the chooser steps first and then looks at who has it.
 static std::atomic<u64> contexts_moved{1};
+// (Four of each mode: a thread goes to and fro between a few address spaces, some thousand times a second, and each one not here
+// takes the layer's lock and a search.)
 struct own_contexts {
+    static constexpr u32 WAYS = 4;
     u64 at{};
-    std::array<u64, 32> key{};
-    std::array<window_context *, 32> context{};
+    std::array<std::array<u64, WAYS>, 32> key{};
+    std::array<std::array<window_context *, WAYS>, 32> context{};
+    std::array<u8, 32> next{};
+    window_context *find(u32 mode, u64 k) const {
+        for (u32 w = 0; w < WAYS; ++w)
+            if (context[mode][w] && key[mode][w] == k) return context[mode][w];
+        return nullptr;
+    }
+    void keep(u32 mode, u64 k, window_context *c) {
+        const u32 w = next[mode]++ % WAYS;
+        key[mode][w] = k, context[mode][w] = c;
+    }
 };
 static thread_local own_contexts t_contexts;
 static void contexts_gone() { contexts_moved.fetch_add(1, std::memory_order_seq_cst); }
@@ -213,8 +227,8 @@ bool select_context(u64 key) {
     if (vcpu().current && vcpu().current->key == key) return true;
     own_contexts &own = t_contexts;
     const u32 mode = static_cast<u32>(key & 31);
-    if (own.at == contexts_moved.load(std::memory_order_acquire) && own.context[mode] && own.key[mode] == key) {
-        window_context *const context = own.context[mode], *const was = vcpu().current;
+    if (window_context *const context = own.at == contexts_moved.load(std::memory_order_acquire) ? own.find(mode, key) : nullptr) {
+        window_context *const was = vcpu().current;
         std::atomic_ref<window_context *>(vcpu().current).store(context, std::memory_order_seq_cst);
         if (contexts_moved.load(std::memory_order_seq_cst) == own.at) {
             mirror_context(context);
@@ -228,7 +242,7 @@ bool select_context(u64 key) {
     for (window_context *context : g_context_set.all)
         if (context->key == key) {
             activate_context(context);
-            own.key[mode] = key, own.context[mode] = context;
+            own.keep(mode, key, context);
             return true;
         }
     window_context *context = nullptr;

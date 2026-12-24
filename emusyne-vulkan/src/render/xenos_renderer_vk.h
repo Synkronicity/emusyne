@@ -857,12 +857,6 @@ private:
         u64 handed{}; // `handed` as it was submitted
         batch_resources made;
         std::vector<readback> readbacks;
-        // Small resolves that land (render_command::land): their destinations' bytes, into RAM as the batch retires.
-        struct landing {
-            buffer bytes;
-            u32 address{}, size{};
-        };
-        std::vector<landing> landings;
         // XBOX360_TARGET_DUMP: a draw's depth (floats), stencil and first colour target (8:8:8:8),
         // copied out before it draws and written as files once the batch is done.
         struct target_dump {

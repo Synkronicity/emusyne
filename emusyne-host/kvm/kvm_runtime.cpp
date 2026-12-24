@@ -1,5 +1,6 @@
 #include "kvm_runtime.h"
 #include "../resident/host_service_ids.h"
+#include "helpers/test_env.h"
 #include "kvm_code_memory.h"
 #include "sysv_unwind.h"
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <fcntl.h>
 #include <new>
 #include <cpuid.h>
+#include <linux/futex.h>
 #include <linux/kvm.h>
 #include <asm/kvm_para.h>
 #include <malloc.h>
@@ -27,6 +29,8 @@
 #include <sys/uio.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <chrono>
+#include <thread>
 #include <vector>
 #include <x86intrin.h>
 
@@ -51,6 +55,26 @@ extern "C" void kvm_simd_error();
 extern "C" void kvm_device_not_available();
 extern "C" void kvm_page_fault();
 extern "C" void kvm_general_protection();
+extern "C" void kvm_flush_resume();
+extern "C" void kvm_flush_resume_saved();
+extern "C" void kvm_flush_resume_done();
+extern "C" void kvm_flush_resume_end();
+extern "C" unsigned char kvm_flush_frames[];
+extern "C" void kvm_flush_interrupt();
+// What the flush vector's entry reads and writes: the tables' generation, moved by an edit another VP's TLB may not outlive (while
+// several VPs exist), and each VP's line: the generation its TLB was last flushed at, and its paravirtual EOI flag
+// (KVM_FEATURE_PV_EOI: KVM sets bit 0 when it injects an interrupt whose EOI can be skipped; the handler then clears it instead of
+// writing the EOI MSR).
+struct alignas(64) flush_line {
+    std::atomic<uint64_t> seen{};
+    volatile uint32_t eoi_flag{};
+    bool eoi_enabled{};
+};
+static_assert(sizeof(flush_line) == 64);
+extern "C" {
+std::atomic<uint64_t> kvm_tables_generation{1};
+flush_line kvm_flush_lines[max_vps];
+}
 // The same entries for a host with AVX-512's state (kvm_extended_state): they save it as well.
 extern "C" void kvm_timer_interrupt_extended();
 extern "C" void kvm_wake_interrupt_extended();
@@ -93,9 +117,9 @@ constexpr uint64_t pool_physical = 0x100000;
 constexpr size_t arena_bytes = 2ull << 20;
 constexpr size_t stack_bytes = 8ull << 20;
 constexpr unsigned fill_service = host_memory::service_id::fill, commit_service = host_memory::service_id::commit;
-constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_spurious_vector = 0xFF;
+constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_flush_vector = 0xF2, apic_spurious_vector = 0xFF;
 constexpr uint32_t msr_apic_base = 0x1B, msr_tsc_deadline = 0x6E0, msr_x2apic_eoi = 0x80B,
-                   msr_x2apic_svr = 0x80F, msr_x2apic_lvt_timer = 0x832;
+                   msr_x2apic_svr = 0x80F, msr_x2apic_icr = 0x830, msr_x2apic_lvt_timer = 0x832;
 
 struct region { uintptr_t hva; size_t bytes; uint64_t gpa; bool writable; uint32_t slot; };
 // Guest-physical address width: CPUID 0x80000008, the host's, which the VM shares.
@@ -134,20 +158,16 @@ struct runtime {
 } state;
 uint64_t vm_generation{};
 
+// The handlers are every VP's; each VP's own timer state is in vp_apics.
 struct resident_apic_state {
     timer_handler handler{};
     void *opaque{};
     timer_handler wake_handler{};
     void *wake_opaque{};
-    bool configured{};
-    volatile uint64_t armed{};
-    volatile uint64_t nap_until{};
+    timer_handler kick_handler{};
+    void *kick_opaque{};
     resident_timer_stats stats{};
 } apic;
-// Paravirtual EOI, KVM_FEATURE_PV_EOI: KVM sets bit 0 here when it injects an interrupt
-// whose EOI can be skipped; the handler then clears it instead of writing the EOI MSR.
-alignas(64) volatile uint32_t pv_eoi_flag;
-bool pv_eoi_enabled{};
 struct guard_state {
     uint64_t page{};
     checkpoint_handler handler{};
@@ -159,11 +179,117 @@ struct guard_state {
     uint64_t arms{}, hits{}, late_opens{};
 };
 guard_state guards[guard_pages];
-int tables_busy = 0;
-struct tables_guard {
-    tables_guard() { __atomic_add_fetch(&tables_busy, 1, __ATOMIC_RELAXED); asm volatile("" ::: "memory"); }
-    ~tables_guard() { asm volatile("" ::: "memory"); __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED); }
+// ---- Several VPs (kvm_runtime.h). Until a second VP is made every path is the one VP's as it was: no lock, no
+// generation, no thread-local read (many_vps).
+constexpr size_t vp_tss_bytes = 4096, vp_ist1_bytes = 256ull << 10, vp_ist2_bytes = 1ull << 20;
+constexpr size_t vp_block_bytes = vp_tss_bytes + vp_ist1_bytes + vp_ist2_bytes + stack_bytes;
+constexpr uint64_t tss_selector(unsigned vp) { return 0x18 + 16 * uint64_t{vp}; }
+constexpr unsigned host_function_service = host_memory::service_id::host_function;
+thread_local unsigned tl_vp = ~0u;
+std::atomic<bool> many_vps{};
+inline unsigned vp_index() {
+    if (!many_vps.load(std::memory_order_relaxed)) return 0;
+    const unsigned vp = tl_vp;
+    return vp == ~0u ? 0 : vp;
+}
+struct vp_slot {
+    int fd = -1;
+    kvm_run *run{};
+    uint8_t *block{}; // a VP after the first: its TSS, IST1, IST2 and run stack, in that order
+    pid_t tid{};
+    bool created{}, entered{};
+    std::atomic<bool> running{};
+    // A kick its host side takes (vp_kick where no IPI carries it), in the run loop before it enters; one its VM side's
+    // edit of the tables put off (after_tables_release).
+    std::atomic<bool> kick_pending{}, kick_deferred{};
+    // A flush its own host side asked for (a guard armed from there); asleep at a hlt, where an edit neither stops nor
+    // waits for it: it looks at the tables' generation as it wakes (wake_translations).
+    std::atomic<bool> flush_requested{}, sleeps_at_hlt{};
+    // vp_sleep's futex word (1: woken) and whether it waits on it.
+    std::atomic<uint32_t> host_woken{};
+    std::atomic<bool> host_sleeping{};
+    std::atomic<uint64_t> deadline{};
+    std::atomic<bool> report{}; // KVM_VP_WATCH's: where it stands, said at its next stop
+    std::atomic<bool> sample{}; // KVM_VP_PROFILE's
 };
+std::array<vp_slot, max_vps> vp_slots{};
+std::atomic<unsigned> vps_bound{1}; // VP 0 the first thread to enter unprepared; prepared ones from 1
+std::atomic<bool> vp0_taken{};
+bool vp_in_fault[max_vps]{};
+// Each VP's local APIC timer and wakes (apic holds the handlers).
+struct vp_apic_state {
+    bool configured{};
+    volatile uint64_t armed{}, nap_until{};
+    volatile uint64_t wanted{}; // several VPs: the deadline asked for; the APIC may hold an earlier one, which arms it
+    std::atomic<bool> woken{}, halted{};
+};
+std::array<vp_apic_state, max_vps> vp_apics{};
+inline vp_apic_state &my_apic() { return vp_apics[vp_index()]; }
+uint64_t pending_generation{}; // under the lock
+// The lock: one editor at a time, the same thread again (nested edits, a fill inside an edit's fault), interrupts off
+// inside the VM while it is held (no interrupt on the holder's VP takes it again).
+std::atomic<uintptr_t> tables_owner{};
+unsigned tables_depth{};
+uint64_t tables_flags{};
+thread_local char tl_identity;
+inline uintptr_t this_thread_identity() { return reinterpret_cast<uintptr_t>(&tl_identity); }
+struct vp_counts_state {
+    std::atomic<uint64_t> remote_invalidations{}, remote_alone{}, remote_kicks{}, entry_flushes{}, guard_faults{}, guard_arms{}, host_flushes{}, flush_ipis{};
+} vp_counts;
+std::atomic<uint64_t> progress_marks{};
+pid_t process_id{};
+// Test switches, read once as the VM is made. The run loop's host side runs while its VP is stopped anywhere, inside C's locks too:
+// it takes no lock the VP's own side may hold, so no function's static (its guard is such a lock), no stdio and no allocation.
+struct {
+    bool flush_from_host{}; // KVM_FLUSH_FROM_HOST=1: every flush by KVM
+    bool flush_by_stop{};   // KVM_FLUSH_BY_STOP=1: other VPs flushed by stopping them, as at first
+    bool exact_timers{};    // KVM_EXACT_TIMERS=1: the APIC written at every arm
+    bool syscall_trace{};   // KVM_SYSCALL_TRACE=1: every forwarded call and its result
+} switches;
+void (*vp_kick_fn)(void *, uint64_t){};
+void *vp_kick_opaque{};
+struct vp_guard {
+    uint64_t page{};
+    vp_guard_handler handler{};
+    void *opaque{};
+    bool armed{}, wanted{};
+};
+std::array<std::array<vp_guard, vp_guard_count>, max_vps> vp_guards{};
+std::atomic<bool> vp_guards_used{};
+// What a VP after the first is made with: VP 0's (initialize).
+struct vp_template {
+    kvm_sregs sregs{};
+    struct { kvm_cpuid2 header; kvm_cpuid_entry2 entries[256]; } cpuid{};
+    bool xsave{};
+    uint64_t xcr0{};
+    uintptr_t ist_lift{};
+} vp_made_as;
+
+int tables_busy = 0;
+void tables_lock();
+void tables_unlock();
+struct tables_guard {
+    bool locked{};
+    tables_guard() {
+        __atomic_add_fetch(&tables_busy, 1, __ATOMIC_RELAXED);
+        asm volatile("" ::: "memory");
+        if (many_vps.load(std::memory_order_acquire)) tables_lock(), locked = true;
+    }
+    ~tables_guard() {
+        if (locked) tables_unlock();
+        asm volatile("" ::: "memory");
+        __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED);
+    }
+};
+void remote_invalidate(uint64_t generation);
+// A present entry changed: with several VPs, the tables' generation moved and every other VP's TLB flushed before the
+// outermost edit returns (at once where no edit holds the lock).
+void note_changed_present() {
+    if (!many_vps.load(std::memory_order_relaxed)) return;
+    const uint64_t generation = kvm_tables_generation.fetch_add(1, std::memory_order_seq_cst) + 1;
+    if (tables_owner.load(std::memory_order_relaxed) == this_thread_identity()) pending_generation = generation;
+    else remote_invalidate(generation);
+}
 // KVM_RUN returns at once: immediate_exit, then a signal to the vCPU thread.
 constexpr unsigned dynamic_service = host_memory::service_id::dynamic;
 struct dynamic_timer_state {
@@ -246,8 +372,13 @@ uint64_t *leaf_for(uint64_t va, bool create) {
     return &table[(va >> 12) & 511];
 }
 
-void invalidate(uint64_t va, size_t pages) {
-    if (!resident()) { state.tables_dirty = true; return; }
+// changed: entries that were present (a new entry needs nothing: x86 caches no non-present one).
+void invalidate(uint64_t va, size_t pages, bool changed = false) {
+    if (changed) note_changed_present();
+    if (!resident()) {
+        if (!many_vps.load(std::memory_order_relaxed)) state.tables_dirty = true;
+        return;
+    }
     if (pages > 64) { reload_cr3(); return; }
     for (size_t n = 0; n < pages; ++n) invlpg(va + n * page);
 }
@@ -256,14 +387,18 @@ void invalidate(uint64_t va, size_t pages) {
 // x86 caches no non-present entry.
 class tlb_updates {
     const bool resident_ = resident(), full_;
-    bool changed_{};
+    bool changed_{}, noted_{};
 public:
     explicit tlb_updates(size_t bytes) : full_(bytes > 16 * page) {}
     void replace(uint64_t &entry, uint64_t value, uint64_t va) {
-        const bool was_present = entry & pte_present;
+        const uint64_t was = entry;
         entry = value;
-        if (!was_present) return;
-        if (!resident_) state.tables_dirty = true;
+        if (!(was & pte_present)) return;
+        // Another VP's older translation matters only where the entry lost something. Given the right to write, that VP
+        // faults at its next write there and is sent back (stale_write_fault).
+        const bool lost = !(value & pte_present) || ((was ^ value) & (pte_address | pte_large)) || (was & ~value & pte_writable) || (~was & value & pte_nx);
+        if (lost && !noted_) noted_ = true, note_changed_present();
+        if (!resident_) { if (!many_vps.load(std::memory_order_relaxed)) state.tables_dirty = true; }
         else if (full_) changed_ = true;
         else invlpg(va);
     }
@@ -432,7 +567,19 @@ int host_fill(void *, void *request) noexcept {
     // A guard page wanted before it was mapped.
     for (unsigned i = 0; i != guard_pages; ++i)
         if (guards[i].page && guards[i].wanted && !guards[i].armed) protect_guard(i);
+    if (many_vps.load(std::memory_order_relaxed))
+        for (unsigned i = 0; i != vp_guard_count; ++i) {
+            const vp_guard &g = vp_guards[vp_index()][i];
+            if (g.page && g.wanted && !g.armed) protect_vp_guard(i);
+        }
     return 0;
+}
+
+// run_on_host's service: the function, on the calling VP's host side.
+struct host_function_request { int (*fn)(void *); void *context; };
+int host_function(void *, void *request) noexcept {
+    const auto &r = *static_cast<host_function_request *>(request);
+    return r.fn(r.context);
 }
 
 int host_commit(void *, void *) noexcept { return 0; }
@@ -571,6 +718,19 @@ kvm_clone_trampoline:
 extern "C" { clone_block *pending_clone_ref = &pending_clone; }
 std::atomic_flag clone_lock = ATOMIC_FLAG_INIT;
 
+void report_guest_abort(const kvm_regs &r) {
+    const uint64_t g[16] = {r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15};
+    std::fprintf(stderr, "[kvm] an abort inside the VM (thread %ld); its frames:\n", (long)syscall(SYS_gettid));
+    // SYSCALL left the caller's return point in RCX and RSP untouched.
+    sysv_unwind::walk(r.rcx, g, true, [](uint64_t pc, void *) noexcept {
+        Dl_info info{};
+        const bool named = dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_sname;
+        std::fprintf(stderr, "[kvm]   %llx %s+%#llx\n", (unsigned long long)pc, named ? info.dli_sname : "?",
+                     (unsigned long long)(named ? pc - reinterpret_cast<uintptr_t>(info.dli_saddr) : 0));
+        return pc == reinterpret_cast<uint64_t>(&kvm_payload_return); // (the entry: the last)
+    }, nullptr);
+}
+
 void forward_syscall(kvm_regs &r) {
     const long nr = static_cast<long>(r.rax);
     ++state.exits.forwarded_syscalls;
@@ -607,8 +767,14 @@ void forward_syscall(kvm_regs &r) {
         }
         default: break;
     }
+    // An abort inside the VM (glibc's raise): where it came from, before the process ends.
+    if ((nr == SYS_tgkill && r.rdx == SIGABRT) || (nr == SYS_kill && r.rsi == SIGABRT)) report_guest_abort(r);
     const long result = raw_syscall(nr, static_cast<long>(r.rdi), static_cast<long>(r.rsi),
         static_cast<long>(r.rdx), static_cast<long>(r.r10), static_cast<long>(r.r8), static_cast<long>(r.r9));
+#if EMUSYNE_TEST_ENV
+    if (switches.syscall_trace) std::fprintf(stderr, "[kvm-sys] VP %u nr %ld (%llx %llx %llx) from %llx -> %ld\n", vp_index(), nr, (unsigned long long)r.rdi,
+                            (unsigned long long)r.rsi, (unsigned long long)r.rdx, (unsigned long long)r.rcx, result);
+#endif
     note_forwarded_writes(nr, r, result);
     r.rax = static_cast<uint64_t>(result);
 }
@@ -658,25 +824,57 @@ void *profiler_thread(void *) {
 void apic_configure() {
     wrmsr(msr_x2apic_svr, 0x100 | apic_spurious_vector); // software-enabled
     wrmsr(msr_x2apic_lvt_timer, apic_timer_vector | (2u << 17)); // TSC-deadline, unmasked
-    apic.configured = true;
+    my_apic().configured = true;
 }
 
 inline void end_of_interrupt() {
-    if (pv_eoi_enabled) {
+    flush_line &line = kvm_flush_lines[vp_index()];
+    if (line.eoi_enabled) {
         bool skipped;
-        asm volatile("btrl $0, %0; setc %1" : "+m"(pv_eoi_flag), "=q"(skipped)::"memory");
+        asm volatile("btrl $0, %0; setc %1" : "+m"(line.eoi_flag), "=q"(skipped)::"memory");
         if (skipped) { ++apic.stats.pv_eoi_skips; return; }
     }
     wrmsr(msr_x2apic_eoi, 0);
 }
 
+// Around a hlt, interrupts off: from the first to the second this VP uses no translation another VP's edit may change
+// (its stacks and the runtime's own data keep theirs). The mark and the generation are written and read in opposite
+// orders here and by the editor (remote_invalidate), so one of the two sees the other's.
+inline void sleep_translations() {
+    if (many_vps.load(std::memory_order_relaxed)) vp_slots[vp_index()].sleeps_at_hlt.store(true, std::memory_order_seq_cst);
+}
+inline void wake_translations() {
+    if (!many_vps.load(std::memory_order_relaxed)) return;
+    vp_slot &s = vp_slots[vp_index()];
+    if (!s.sleeps_at_hlt.load(std::memory_order_relaxed)) return;
+    s.sleeps_at_hlt.store(false, std::memory_order_seq_cst);
+    const uint64_t generation = kvm_tables_generation.load(std::memory_order_seq_cst);
+    flush_line &line = kvm_flush_lines[vp_index()];
+    if (generation == line.seen.load(std::memory_order_relaxed)) return;
+    reload_cr3();
+    line.seen.store(generation, std::memory_order_seq_cst);
+}
+
 bool resident_timer_interrupt(fault_context &context) {
+    wake_translations();
     end_of_interrupt();
     ++apic.stats.interrupts;
-    const bool nap = apic.nap_until && apic.armed == apic.nap_until;
-    apic.armed = 0;
+    vp_apic_state &a = my_apic();
+    const bool nap = a.nap_until && a.armed == a.nap_until;
+    a.armed = 0;
     if (nap || !apic.handler) return true;
-    apic.nap_until = 0;
+    if (many_vps.load(std::memory_order_relaxed)) {
+        // Early (the deadline since put later), or no longer wanted.
+        if (!a.wanted) { ++apic.stats.unwanted_fires; return true; }
+        if (__rdtsc() < a.wanted) {
+            ++apic.stats.early_fires;
+            a.armed = a.wanted;
+            wrmsr(msr_tsc_deadline, a.wanted);
+            return true;
+        }
+        a.wanted = 0;
+    }
+    a.nap_until = 0;
     const timer_registers registers{&context};
     const uint64_t next = apic.handler(apic.opaque, context.pc, __rdtsc(), registers);
     if (next) resident_schedule_service_timer(next);
@@ -684,13 +882,22 @@ bool resident_timer_interrupt(fault_context &context) {
 }
 
 bool resident_wake_interrupt(fault_context &context) {
+    wake_translations();
     end_of_interrupt();
     ++apic.stats.wakes;
+    // A kick sent this way (vp_kick): taken here, as the run loop takes one at a stop. No edit of the tables is under way
+    // on this VP: its lock keeps interrupts off.
+    if (apic.kick_handler && many_vps.load(std::memory_order_relaxed) &&
+        vp_slots[vp_index()].kick_pending.exchange(false, std::memory_order_acq_rel)) {
+        ++apic.stats.kicks_in_vm;
+        const timer_registers registers{&context};
+        (void)apic.kick_handler(apic.kick_opaque, context.pc, __rdtsc(), registers);
+    }
     if (!apic.wake_handler) return true;
     const timer_registers registers{&context};
     const uint64_t next = apic.wake_handler(apic.wake_opaque, context.pc, __rdtsc(), registers);
     if (next) {
-        apic.nap_until = 0;
+        my_apic().nap_until = 0;
         resident_schedule_service_timer(next);
     }
     return true;
@@ -699,7 +906,7 @@ bool resident_wake_interrupt(fault_context &context) {
 struct payload { int (*fn)(void *); void *arg; };
 int resident_payload(void *opaque) {
     const auto &p = *static_cast<payload *>(opaque);
-    if ((apic.handler || apic.wake_handler) && !apic.configured) apic_configure();
+    if ((apic.handler || apic.wake_handler || apic.kick_handler) && !my_apic().configured) apic_configure();
     return p.fn(p.arg);
 }
 
@@ -732,10 +939,12 @@ void report_context(const host_memory::x86_64_fault_context &c) {
 
 void dump_vcpu(const char *why) {
     kvm_regs r{}; kvm_sregs s{};
-    ioctl(state.vcpu, KVM_GET_REGS, &r);
-    ioctl(state.vcpu, KVM_GET_SREGS, &s);
-    std::fprintf(stderr, "[kvm] %s: rip=%llx rsp=%llx rax=%llx rcx=%llx rdx=%llx rdi=%llx rsi=%llx cr2=%llx\n", why,
-                 r.rip, r.rsp, r.rax, r.rcx, r.rdx, r.rdi, r.rsi, s.cr2);
+    const unsigned vp = vp_index();
+    const int fd = vp ? vp_slots[vp].fd : state.vcpu;
+    ioctl(fd, KVM_GET_REGS, &r);
+    ioctl(fd, KVM_GET_SREGS, &s);
+    std::fprintf(stderr, "[kvm] VP %u %s: rip=%llx rsp=%llx rax=%llx rcx=%llx rdx=%llx rdi=%llx rsi=%llx cr2=%llx\n",
+                 vp, why, r.rip, r.rsp, r.rax, r.rcx, r.rdx, r.rdi, r.rsi, s.cr2);
 }
 } // namespace
 
@@ -758,11 +967,35 @@ static bool lay_out_extended_state() {
 
 namespace {
 bool deliver_fault(fault_context &context) {
-    if (state.in_fault) return false;
-    state.in_fault = true;
+    bool &in_fault = vp_in_fault[vp_index()];
+    if (in_fault) return false;
+    in_fault = true;
     const bool handled = state.fault && state.fault(state.fault_opaque, context);
-    state.in_fault = false;
+    in_fault = false;
     return handled;
+}
+
+// The 4 KB entry mapping va, read only (no table made, no large page split); null where there is none.
+uint64_t *existing_leaf(uint64_t va) {
+    uint64_t *table = state.root;
+    for (int level = 3; level > 0; --level) {
+        const uint64_t entry = table[(va >> (12 + 9 * level)) & 511];
+        if (!(entry & pte_present) || (level < 3 && (entry & pte_large))) return nullptr;
+        table = table_at(entry & pte_address);
+    }
+    return &table[(va >> 12) & 511];
+}
+// Whether a write fault met a translation older than the tables (with several VPs: a right given since, which this
+// VP's TLB had not seen): its entry writable now.
+bool stale_write_fault(uint64_t address) {
+    uint64_t *table = state.root;
+    for (int level = 3; level >= 0; --level) {
+        const uint64_t entry = table[(address >> (12 + 9 * level)) & 511];
+        if (!(entry & pte_present) || !(entry & pte_writable)) return false;
+        if (level == 0 || (level < 3 && (entry & pte_large))) return true;
+        table = table_at(entry & pte_address);
+    }
+    return false;
 }
 
 // The FPU guard's store: the fault handler's, as #NM.
@@ -777,6 +1010,20 @@ extern "C" bool kvm_resident_page_fault(host_memory::x86_64_fault_context *frame
     fault_context *context = static_cast<fault_context *>(frame);
     if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
     if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
+    // Several VPs: a write to this VP's guard page, or one that met a translation older than the tables (a write to a
+    // present page: one not present yet is filled as any other).
+    if (many_vps.load(std::memory_order_relaxed) && context->error < 0x10000 && (context->error & 3) == 3) {
+        for (vp_guard &g : vp_guards[vp_index()])
+            if (g.page && context->address - g.page < page) {
+                if (!g.armed) { invlpg(g.page); return true; } // opened since: its translation was older
+                ++vp_counts.guard_faults;
+                return g.handler && g.handler(g.opaque, context->address, *context);
+            }
+        if (stale_write_fault(context->address)) {
+            invlpg(context->address);
+            return true;
+        }
+    }
     // A #PF write to an armed guard page.
     guard_state *hit = nullptr;
     if (context->error < 0x10000 && (context->error & 2))
@@ -1070,6 +1317,7 @@ bool initialize() {
     gate(7, pick(&kvm_device_not_available_extended, &kvm_device_not_available, &kvm_device_not_available_sse), 1);
     gate(apic_timer_vector, pick(&kvm_timer_interrupt_extended, &kvm_timer_interrupt, &kvm_timer_interrupt_sse), 2);
     gate(apic_wake_vector, pick(&kvm_wake_interrupt_extended, &kvm_wake_interrupt, &kvm_wake_interrupt_sse), 2);
+    gate(apic_flush_vector, &kvm_flush_interrupt, 2);
     gate(apic_spurious_vector, &kvm_spurious_interrupt, 2);
 
     state.vcpu = ioctl(state.vm, KVM_CREATE_VCPU, 0);
@@ -1103,7 +1351,8 @@ bool initialize() {
     segment(sregs.gs, 0x10, false, 0);
     sregs.tr = {};
     sregs.tr.base = tss; sregs.tr.limit = 103; sregs.tr.selector = 0x18; sregs.tr.type = 0xb; sregs.tr.present = 1;
-    sregs.gdt.base = reinterpret_cast<uintptr_t>(state.arena); sregs.gdt.limit = 39;
+    sregs.gdt.base = reinterpret_cast<uintptr_t>(state.arena);
+    sregs.gdt.limit = static_cast<uint16_t>(tss_selector(max_vps) - 1); // every VP's TSS (0x18 + 16 * VP)
     sregs.idt.base = reinterpret_cast<uintptr_t>(state.arena + 0x1000); sregs.idt.limit = 4095;
     sregs.cr3 = root_physical;
     sregs.cr4 = 0x20 | 0x200 | 0x400 | 0x10000 | (host_xsave ? 0x40000 : 0); // PAE OSFXSR OSXMMEXCPT FSGSBASE OSXSAVE
@@ -1122,9 +1371,23 @@ bool initialize() {
     msrs.entries[2] = {0xC0000084, 0, 0}; // SFMASK
     msrs.entries[3] = {msr_apic_base, 0, 0xFEE00000ull | 0x100 | 0x800 | 0x400}; // BSP, enabled, x2APIC
     if (ioctl(state.vcpu, KVM_SET_MSRS, &msrs) != 4) return fail("KVM_SET_MSRS");
+    // The VPs after the first are made as this one (make_vp).
+    vp_made_as.sregs = sregs;
+    std::memcpy(&vp_made_as.cpuid, &cpuid, sizeof cpuid);
+    vp_made_as.xsave = host_xsave;
+    vp_made_as.xcr0 = host_xcr0;
+    vp_made_as.ist_lift = ist_lift;
+    vp_slots[0].fd = state.vcpu;
+    vp_slots[0].run = state.run;
+    process_id = getpid();
+    switches.flush_from_host = test_env("KVM_FLUSH_FROM_HOST") != nullptr;
+    switches.flush_by_stop = test_env("KVM_FLUSH_BY_STOP") != nullptr;
+    switches.exact_timers = test_env("KVM_EXACT_TIMERS") != nullptr;
+    switches.syscall_trace = test_env("KVM_SYSCALL_TRACE") != nullptr;
 
     if (!set_host_service(fill_service, {nullptr, sizeof(fill_request), &host_fill}) ||
-        !set_host_service(commit_service, {nullptr, 0, &host_commit})) return false;
+        !set_host_service(commit_service, {nullptr, 0, &host_commit}) ||
+        !set_host_service(host_function_service, {nullptr, sizeof(host_function_request), &host_function})) return false;
     // glibc's heap grows and shrinks by brk around frees.
     mallopt(M_TOP_PAD, 64 << 20);
     mallopt(M_TRIM_THRESHOLD, 1 << 30);
@@ -1152,13 +1415,302 @@ const char *abandoned_reason() {
     return guest_abandoned.load(std::memory_order_acquire) ? abandon_reason : nullptr;
 }
 
+namespace {
+// The calling thread's slot: its VP's, or for a host thread outside the VM one of its own (vp_sleep's).
+vp_slot &own_slot() {
+    if (tl_vp != ~0u) return vp_slots[tl_vp];
+    static thread_local vp_slot host_thread_slot;
+    return host_thread_slot;
+}
+
+// A VP stopped wherever it runs (a handler with interrupts off included): the kick signal to its thread, whose KVM_RUN
+// returns (a signal that comes outside it is held for it).
+void stop_vp(unsigned vp) {
+    syscall(SYS_tgkill, process_id, vp_slots[vp].tid, SIGRTMIN + kick_signal_offset);
+}
+
+// Whether a VP may still use a translation older than the tables' `generation`: it runs, awake, and has not entered since.
+bool holds_older(unsigned vp, uint64_t generation) {
+    const vp_slot &s = vp_slots[vp];
+    return s.running.load(std::memory_order_seq_cst) && kvm_flush_lines[vp].seen.load(std::memory_order_seq_cst) < generation &&
+           !s.sleeps_at_hlt.load(std::memory_order_seq_cst);
+}
+
+// The VP goes on through kvm_flush_resume: an IRETQ frame (its RIP, CS, RFLAGS, RSP and SS) in a slot of its own, never on the
+// stack it was stopped on, and interrupts off until its CR3 is reloaded (an interrupt taken at the entry would run on the old
+// translations). One stopped inside the stub keeps the frame it has there, and flushes again where it had already.
+void redirect_through_flush(kvm_run &run, unsigned vp) {
+    kvm_regs &r = run.s.regs.regs;
+    const auto at = [](void (*code)()) { return reinterpret_cast<uint64_t>(code); };
+    if (r.rip >= at(&kvm_flush_resume) && r.rip < at(&kvm_flush_resume_end)) {
+        if (r.rip < at(&kvm_flush_resume_done)) return;
+        r.rip = r.rip == at(&kvm_flush_resume_done) ? at(&kvm_flush_resume_saved) : at(&kvm_flush_resume); // RAX saved still, or back
+        run.kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+        return;
+    }
+    auto *frame = reinterpret_cast<uint64_t *>(kvm_flush_frames + 128 * vp + 64);
+    frame[0] = r.rip;
+    frame[1] = 0x08;
+    frame[2] = r.rflags;
+    frame[3] = r.rsp;
+    frame[4] = 0x10;
+    r.rsp = reinterpret_cast<uint64_t>(frame);
+    r.rip = at(&kvm_flush_resume);
+    r.rflags &= ~uint64_t{0x200};
+    run.kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+}
+
+// Whether an exception or an interrupt was on its way into the VP as it stopped (its delivery met a page KVM had yet to map):
+// KVM delivers it at the next entry, on whatever RIP and RSP the VP has then.
+bool event_under_way(const vp_slot &s) {
+    kvm_vcpu_events events{};
+    if (ioctl(s.fd, KVM_GET_VCPU_EVENTS, &events) < 0) return false;
+    return events.exception.injected || events.exception.pending || events.interrupt.injected || events.nmi.injected;
+}
+
+// The VP's TLB flushed by KVM at its next entry, its registers as they are: a changed control register does that
+// (KVM_SET_SREGS resets the VP's MMU and flushes), here CR4.PCE, which means nothing at CPL 0. Some microseconds.
+void flush_from_host(const vp_slot &s) {
+    kvm_sregs sregs{};
+    if (ioctl(s.fd, KVM_GET_SREGS, &sregs) < 0) { fail("KVM_GET_SREGS (a flush)"); return; }
+    sregs.cr4 ^= 0x100;
+    if (ioctl(s.fd, KVM_SET_SREGS, &sregs) < 0) fail("KVM_SET_SREGS (a flush)");
+}
+
+// Before each entry with several VPs: marked running first, so an edit after this look waits for it (remote_invalidate);
+// its TLB flushed where the tables changed since it last entered or its host side asked. One asleep at its hlt flushes
+// itself as it wakes; its registers are left as they are.
+void before_entry(vp_slot &s, kvm_run &run, unsigned vp, bool first) {
+    s.running.store(true, std::memory_order_seq_cst);
+    if (first) { // the entry reloads CR3 itself, and there are no stopped registers yet
+        kvm_flush_lines[vp].seen.store(kvm_tables_generation.load(std::memory_order_seq_cst), std::memory_order_seq_cst);
+        return;
+    }
+    if (s.sleeps_at_hlt.load(std::memory_order_seq_cst)) return;
+    const uint64_t generation = kvm_tables_generation.load(std::memory_order_seq_cst);
+    if (generation != kvm_flush_lines[vp].seen.load(std::memory_order_relaxed) || s.flush_requested.load(std::memory_order_acquire)) {
+        s.flush_requested.store(false, std::memory_order_release);
+        // An event under way is the interrupted code's: delivered on the stub it would hand its handler the stub's RIP and RSP,
+        // and a fault's handler goes on in C below that RSP, over the other VPs' slots. Its flush is KVM's then.
+        if (switches.flush_from_host || event_under_way(s)) flush_from_host(s), ++vp_counts.host_flushes;
+        else redirect_through_flush(run, vp);
+        kvm_flush_lines[vp].seen.store(generation, std::memory_order_seq_cst);
+        ++vp_counts.entry_flushes;
+    }
+    // A kick for the resident handler, sent where the target's APIC was not on yet: its interrupt now.
+    if (s.kick_pending.load(std::memory_order_acquire) && !vp_kick_fn && apic.kick_handler && vp_apics[vp].configured) {
+        kvm_msi msi{};
+        msi.address_lo = 0xFEE00000u | (vp << 12);
+        msi.data = apic_wake_vector;
+        ioctl(state.vm, KVM_SIGNAL_MSI, &msi);
+    }
+}
+
+// KVM_VP_WATCH=ms (a test switch; 0: at SIGUSR2 only): every VP stopped that often and where it stands said. The VP may be stopped
+// anywhere, inside a lock of C's too: no lock is taken here (write, no stdio, no dladdr), and frames are the image's offsets.
+uint64_t vp_watch_image{};
+std::atomic<bool> vp_watch_asked{};
+void report_vp(unsigned vp, vp_slot &s, kvm_run &run) {
+    const kvm_regs &r = run.s.regs.regs;
+    kvm_mp_state mp{};
+    ioctl(s.fd, KVM_GET_MP_STATE, &mp);
+    // Its timer as noted and as the APIC has it, and the APIC's interrupts of the runtime's class (0xE0-0xFF: F0 the timer,
+    // F1 the wake): asked for and in service (one left in service keeps every other out).
+    struct { kvm_msrs header; kvm_msr_entry entry; } deadline{};
+    deadline.header.nmsrs = 1;
+    deadline.entry.index = msr_tsc_deadline;
+    ioctl(s.fd, KVM_GET_MSRS, &deadline);
+    kvm_lapic_state lapic{};
+    ioctl(s.fd, KVM_GET_LAPIC, &lapic);
+    uint32_t irr = 0, isr = 0;
+    std::memcpy(&irr, lapic.regs + 0x270, 4);
+    std::memcpy(&isr, lapic.regs + 0x170, 4);
+    const uint64_t now = __rdtsc();
+    const auto away = [&](uint64_t at) { return at ? static_cast<long long>(static_cast<double>(static_cast<int64_t>(at - now)) * 1e6 / static_cast<double>(state.tsc_hz)) : 0ll; };
+    struct line { char text[1200]; int used; } l;
+    l.used = std::snprintf(l.text, sizeof l.text, "[kvm-vp] VP %u rip %llx rsp %llx rflags %llx mp %u; hlt %d woken %d halted %d kick %d deferred %d; seen %llu of %llu; "
+                           "tables held %d; timer noted %d (%lld us) in the APIC %d (%lld us); asked %08x in service %08x EOI flag %u; frames",
+                           vp, (unsigned long long)(r.rip - vp_watch_image), (unsigned long long)r.rsp, (unsigned long long)r.rflags, mp.mp_state,
+                           s.sleeps_at_hlt.load(), vp_apics[vp].woken.load(), vp_apics[vp].halted.load(), s.kick_pending.load(), s.kick_deferred.load(),
+                           (unsigned long long)kvm_flush_lines[vp].seen.load(), (unsigned long long)kvm_tables_generation.load(), tables_owner.load() != 0,
+                           vp_apics[vp].armed != 0, away(vp_apics[vp].armed), deadline.entry.data != 0, away(deadline.entry.data), irr, isr, kvm_flush_lines[vp].eoi_flag);
+    // One at a time: the walk keeps its modules in one place. (A lock of the host sides' alone: its holder is never stopped.)
+    static std::atomic_flag walking = ATOMIC_FLAG_INIT;
+    while (walking.test_and_set(std::memory_order_acquire)) sched_yield();
+    struct done { ~done() { walking.clear(std::memory_order_release); } } leaving;
+    const uint64_t g[16] = {r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15};
+    // In a system call's stub the caller is in RCX (SYSCALL's), RSP as it was.
+    const auto stub = reinterpret_cast<uint64_t>(&kvm_syscall);
+    const bool in_call = r.rip >= stub && r.rip < stub + 32;
+    if (!code_memory::contains(r.rip, 1))
+        sysv_unwind::walk(in_call ? r.rcx : r.rip, g, in_call, [](uint64_t pc, void *opaque) noexcept {
+            auto &l = *static_cast<line *>(opaque);
+            if (l.used < 1100) l.used += std::snprintf(l.text + l.used, sizeof l.text - static_cast<size_t>(l.used), " %llx", (unsigned long long)(pc - vp_watch_image));
+            // (The entry is the last: above it is the end of the stack.)
+            return l.used >= 1100 || code_memory::contains(pc, 1) || pc == reinterpret_cast<uint64_t>(&kvm_payload_return);
+        }, &l);
+    l.text[l.used++] = '\n';
+    [[maybe_unused]] const ssize_t written = write(2, l.text, static_cast<size_t>(l.used));
+}
+// KVM_VP_PROFILE=path (a test switch): every VP sampled KVM_VP_PROFILE_HZ (250) times a second from KVM_VP_PROFILE_DELAY_S on: where it
+// is and its frames, or on its host side the call it is in, by the same frames. Kept in memory, written as the VM closes: lines of
+// unix ns, VP, v (in the VM), h (its host side) or z (asleep at a hlt), and the image's offsets innermost first (j: the JIT's code).
+struct vp_sample { uint64_t ns; uint8_t vp, where, count; uint64_t pc[14]; };
+vp_sample *vp_samples{};
+constexpr size_t vp_sample_most = 1u << 20;
+std::atomic<size_t> vp_sampled{};
+std::atomic<bool> vp_profile_stop{};
+std::thread vp_profile_thread;
+void sample_vp(unsigned vp, vp_slot &s, bool host) {
+    const size_t at = vp_sampled.fetch_add(1, std::memory_order_relaxed);
+    if (at >= vp_sample_most) return;
+    vp_sample &m = vp_samples[at];
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    m.ns = static_cast<uint64_t>(now.tv_sec) * 1000000000ull + static_cast<uint64_t>(now.tv_nsec);
+    m.vp = static_cast<uint8_t>(vp);
+    m.where = host ? 'h' : s.sleeps_at_hlt.load(std::memory_order_relaxed) ? 'z' : 'v';
+    const kvm_regs &r = s.run->s.regs.regs;
+    m.pc[0] = r.rip, m.count = 1;
+    if (m.where == 'z' || code_memory::contains(r.rip, 1)) return;
+    const uint64_t g[16] = {r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15};
+    const auto stub = reinterpret_cast<uint64_t>(&kvm_syscall);
+    const bool in_call = r.rip >= stub && r.rip < stub + 32;
+    static std::atomic_flag walking = ATOMIC_FLAG_INIT; // (constant: no guard; the walk keeps its modules in one place)
+    while (walking.test_and_set(std::memory_order_acquire)) sched_yield();
+    sysv_unwind::walk(in_call ? r.rcx : r.rip, g, in_call, [](uint64_t pc, void *opaque) noexcept {
+        auto &m = *static_cast<vp_sample *>(opaque);
+        if (m.count < 14) m.pc[m.count++] = pc;
+        return m.count == 14 || code_memory::contains(pc, 1) || pc == reinterpret_cast<uint64_t>(&kvm_payload_return);
+    }, &m);
+    walking.clear(std::memory_order_release);
+}
+void start_vp_profile() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (!test_env("KVM_VP_PROFILE")) return;
+        const char *hz = test_env("KVM_VP_PROFILE_HZ"), *delay = test_env("KVM_VP_PROFILE_DELAY_S");
+        const auto period = std::chrono::nanoseconds(1000000000ull / std::max(1ull, hz ? std::strtoull(hz, nullptr, 10) : 250));
+        const auto wait = std::chrono::seconds(delay ? std::strtoull(delay, nullptr, 10) : 0);
+        vp_samples = static_cast<vp_sample *>(mmap(nullptr, vp_sample_most * sizeof(vp_sample), PROT_READ | PROT_WRITE,
+                                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+        if (vp_samples == MAP_FAILED) { vp_samples = nullptr; return; }
+        sysv_unwind::walk_from_here([](uint64_t, void *) noexcept { return false; }, nullptr);
+        vp_profile_thread = std::thread([period, wait] {
+            for (const auto until = std::chrono::steady_clock::now() + wait; std::chrono::steady_clock::now() < until && !vp_profile_stop;)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            for (auto next = std::chrono::steady_clock::now(); !vp_profile_stop; std::this_thread::sleep_until(next)) {
+                next += period;
+                for (unsigned v = 0; v < max_vps; ++v) {
+                    vp_slot &s = vp_slots[v];
+                    if (!s.created || !s.entered) continue;
+                    // Asleep, or on its host side since: from here, its registers as it left the VM. Else at its stop.
+                    if (s.sleeps_at_hlt.load() || !s.running.load()) sample_vp(v, s, !s.sleeps_at_hlt.load());
+                    else s.sample.store(true), stop_vp(v);
+                }
+            }
+        });
+    });
+}
+void write_vp_profile() {
+    if (!vp_samples || !vp_profile_thread.joinable()) return;
+    vp_profile_stop = true;
+    vp_profile_thread.join();
+    Dl_info image{};
+    dladdr(reinterpret_cast<void *>(&kvm_guest_entry), &image);
+    const auto base = reinterpret_cast<uint64_t>(image.dli_fbase);
+    if (FILE *f = std::fopen(test_env("KVM_VP_PROFILE"), "w")) {
+        const size_t n = std::min(vp_sampled.load(), vp_sample_most);
+        for (size_t i = 0; i < n; ++i) {
+            const vp_sample &m = vp_samples[i];
+            std::fprintf(f, "%llu %u %c", (unsigned long long)m.ns, m.vp, m.where ? m.where : '?');
+            for (unsigned k = 0; k < m.count; ++k)
+                if (code_memory::contains(m.pc[k], 1)) std::fprintf(f, " j%llx", (unsigned long long)m.pc[k]);
+                else {
+                    Dl_info in{};
+                    if (m.pc[k] - base < 0x10000000) std::fprintf(f, " %llx", (unsigned long long)(m.pc[k] - base));
+                    else if (dladdr(reinterpret_cast<void *>(m.pc[k]), &in) && in.dli_fname)
+                        std::fprintf(f, " %s!%s", std::strrchr(in.dli_fname, '/') ? std::strrchr(in.dli_fname, '/') + 1 : in.dli_fname, in.dli_sname ? in.dli_sname : "?");
+                    else std::fprintf(f, " ?");
+                }
+            std::fputc('\n', f);
+        }
+        std::fclose(f);
+        std::fprintf(stderr, "[kvm-vp] %zu samples written\n", n);
+    }
+    munmap(vp_samples, vp_sample_most * sizeof(vp_sample));
+    vp_samples = nullptr;
+}
+void start_vp_watch() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char *e = test_env("KVM_VP_WATCH");
+        if (!e) return;
+        const unsigned ms = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
+        Dl_info image{};
+        dladdr(reinterpret_cast<void *>(&kvm_guest_entry), &image);
+        vp_watch_image = reinterpret_cast<uint64_t>(image.dli_fbase);
+        sysv_unwind::walk_from_here([](uint64_t, void *) noexcept { return false; }, nullptr); // (its list of modules, made now)
+        struct sigaction asked{};
+        asked.sa_handler = [](int) { vp_watch_asked.store(true); };
+        asked.sa_flags = SA_RESTART;
+        sigaction(SIGUSR2, &asked, nullptr);
+        std::thread([ms] {
+            for (unsigned waited = 0;; waited += 100) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (!vp_watch_asked.exchange(false) && (!ms || waited < ms)) continue;
+                waited = 0;
+                if (!state.initialized) continue;
+                for (unsigned v = 0; v < max_vps; ++v)
+                    if (vp_slots[v].created && vp_slots[v].tid) vp_slots[v].report.store(true), stop_vp(v);
+                // One that has not said it is on its host side, in a system call or a service: its registers as it left the VM.
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                for (unsigned v = 0; v < max_vps; ++v)
+                    if (vp_slots[v].created && vp_slots[v].entered && vp_slots[v].report.exchange(false)) {
+                        const kvm_regs &r = vp_slots[v].run->s.regs.regs;
+                        char text[200];
+                        const int n = std::snprintf(text, sizeof text, "[kvm-vp] VP %u on its host side: call %llu (%llx %llx %llx %llx), running %d\n", v,
+                                                    (unsigned long long)r.rax, (unsigned long long)r.rdi, (unsigned long long)r.rsi, (unsigned long long)r.rdx,
+                                                    (unsigned long long)r.r10, vp_slots[v].running.load());
+                        [[maybe_unused]] const ssize_t written = write(2, text, static_cast<size_t>(n));
+                        report_vp(v, vp_slots[v], *vp_slots[v].run);
+                    }
+            }
+        }).detach();
+    });
+}
+
+// A kick for the host side (vp_kick's where no IPI carries it), on this VP's thread with its stopped registers; put off
+// while its VM side is inside an edit of the tables (after_tables_release brings it out again).
+void take_host_kick(vp_slot &s, kvm_run &run) {
+    if (!vp_kick_fn || !s.kick_pending.load(std::memory_order_acquire)) return;
+    if (tables_owner.load(std::memory_order_relaxed) == this_thread_identity()) {
+        s.kick_deferred.store(true, std::memory_order_release);
+        return;
+    }
+    if (s.kick_pending.exchange(false, std::memory_order_acq_rel)) vp_kick_fn(vp_kick_opaque, run.s.regs.regs.rip);
+}
+} // namespace
+
 int enter(int (*fn)(void *), void *arg) {
     mark_all_written();
-    if (!state.initialized || state.running || !fn) return -1;
-    if (!attach_current_thread()) return -1;
-    dynamic.vcpu_thread = pthread_self();
+    if (!state.initialized || !fn) return -1;
+    // The thread's VP: the one it was prepared for, VP 0 for the first to enter unprepared, else one made now.
+    if (tl_vp == ~0u && vp0_taken.exchange(true) && !prepare_vcpu_thread()) return -1;
+    const unsigned vp = tl_vp == ~0u ? 0 : tl_vp;
+    vp_slot &slot = vp_slots[vp];
+    if (vp == 0) {
+        if (state.running) return -1;
+        if (!attach_current_thread()) return -1;
+        tl_vp = 0;
+        dynamic.vcpu_thread = pthread_self();
+    }
+    if (!slot.entered) {
+        slot.tid = static_cast<pid_t>(syscall(SYS_gettid));
+        slot.created = true;
+    }
     static const char *const profile_path = std::getenv("KVM_PROFILE"); // read once: enter runs every frame
-    if (!profiler.running && !profiler.tried && profile_path) {
+    if (vp == 0 && !profiler.running && !profiler.tried && profile_path) {
         profiler.tried = true;
         const char *path = profile_path;
         profiler.file = std::fopen(path, "w");
@@ -1194,36 +1746,49 @@ int enter(int (*fn)(void *), void *arg) {
             profiler.file = nullptr;
         }
     }
-    if (!state.scanned) {
+    if (tables_guard busy; !state.scanned) { // (with several VPs, one thread's work: the others wait for it)
         bool ignored{};
         if (!scan_maps(0, ignored)) return -1;
         state.scanned = true;
         std::fprintf(stderr, "[kvm] gave the VM %zu host regions; page tables %zu KiB\n",
                      state.region_count, state.pool_used >> 10);
+    }
+    if (!slot.entered) {
+        // This thread's TLS (the runtime's per-VP state is read there, the fault path's too) and stack in the VM now: a
+        // fault inside the fault path could not be filled.
+        {
+            tables_guard busy;
+            bool found{};
+            for (const uintptr_t at : {reinterpret_cast<uintptr_t>(&tl_vp), reinterpret_cast<uintptr_t>(&slot)})
+                if (!region_for(at) && !scan_maps(at, found)) return -1;
+        }
         // Paravirtual EOI: the flag's guest-physical address.
-        if (const region *r = region_for(reinterpret_cast<uintptr_t>(&pv_eoi_flag))) {
+        if (const region *r = region_for(reinterpret_cast<uintptr_t>(&kvm_flush_lines[vp].eoi_flag))) {
             struct { kvm_msrs header; kvm_msr_entry entry; } pv{};
             pv.header.nmsrs = 1;
-            pv.entry = {MSR_KVM_PV_EOI_EN, 0, (r->gpa + (reinterpret_cast<uintptr_t>(&pv_eoi_flag) - r->hva)) | KVM_MSR_ENABLED};
-            pv_eoi_enabled = ioctl(state.vcpu, KVM_SET_MSRS, &pv) == 1;
-            std::fprintf(stderr, "[kvm-apic] paravirtual EOI %s\n", pv_eoi_enabled ? "on" : "refused");
+            pv.entry = {MSR_KVM_PV_EOI_EN, 0, (r->gpa + (reinterpret_cast<uintptr_t>(&kvm_flush_lines[vp].eoi_flag) - r->hva)) | KVM_MSR_ENABLED};
+            kvm_flush_lines[vp].eoi_enabled = ioctl(slot.fd, KVM_SET_MSRS, &pv) == 1;
+            if (vp == 0) std::fprintf(stderr, "[kvm-apic] paravirtual EOI %s\n", kvm_flush_lines[vp].eoi_enabled ? "on" : "refused");
         }
+        slot.entered = true;
     }
     payload p{fn, arg};
     kvm_regs regs{};
     regs.rip = reinterpret_cast<uintptr_t>(&kvm_guest_entry);
     regs.rdi = reinterpret_cast<uintptr_t>(&resident_payload);
     regs.rsi = reinterpret_cast<uintptr_t>(&p);
-    regs.rsp = reinterpret_cast<uintptr_t>(state.stack + stack_bytes);
-    regs.rflags = (apic.handler || apic.wake_handler) ? 0x202 : 0x2;
-    if (ioctl(state.vcpu, KVM_SET_REGS, &regs) < 0) return fail("KVM_SET_REGS"), -1;
+    regs.rsp = vp ? reinterpret_cast<uintptr_t>(slot.block + vp_block_bytes) : reinterpret_cast<uintptr_t>(state.stack + stack_bytes);
+    regs.rflags = (apic.handler || apic.wake_handler || apic.kick_handler) ? 0x202 : 0x2;
+    if (ioctl(slot.fd, KVM_SET_REGS, &regs) < 0) return fail("KVM_SET_REGS"), -1;
     kvm_sregs sregs{};
-    if (ioctl(state.vcpu, KVM_GET_SREGS, &sregs) < 0) return fail("KVM_GET_SREGS"), -1;
+    if (ioctl(slot.fd, KVM_GET_SREGS, &sregs) < 0) return fail("KVM_GET_SREGS"), -1;
     uint64_t fs_base;
     asm volatile("rdfsbase %0" : "=r"(fs_base));
     sregs.fs.base = fs_base;
-    if (ioctl(state.vcpu, KVM_SET_SREGS, &sregs) < 0) return fail("KVM_SET_SREGS"), -1;
-    state.tables_dirty = false;
+    if (ioctl(slot.fd, KVM_SET_SREGS, &sregs) < 0) return fail("KVM_SET_SREGS"), -1;
+    if (vp == 0) state.tables_dirty = false;
+    // The guest entry reloads CR3: the tables as they are now.
+    kvm_flush_lines[vp].seen.store(kvm_tables_generation.load(std::memory_order_seq_cst), std::memory_order_seq_cst);
     sigset_t kick_set, thread_mask;
     sigemptyset(&kick_set);
     sigaddset(&kick_set, SIGRTMIN + kick_signal_offset);
@@ -1235,12 +1800,13 @@ int enter(int (*fn)(void *), void *arg) {
         auto *mask = reinterpret_cast<kvm_signal_mask *>(raw);
         mask->len = 8;
         std::memcpy(mask->sigset, &run_mask, 8);
-        if (ioctl(state.vcpu, KVM_SET_SIGNAL_MASK, mask) < 0) return fail("KVM_SET_SIGNAL_MASK"), -1;
+        if (ioctl(slot.fd, KVM_SET_SIGNAL_MASK, mask) < 0) return fail("KVM_SET_SIGNAL_MASK"), -1;
     }
     pthread_sigmask(SIG_BLOCK, &kick_set, nullptr);
     struct restore_mask { sigset_t mask; ~restore_mask() { pthread_sigmask(SIG_SETMASK, &mask, nullptr); } } restore{thread_mask};
-    state.run->kvm_valid_regs = KVM_SYNC_X86_REGS;
-    state.run->kvm_dirty_regs = 0;
+    kvm_run &run = *slot.run;
+    run.kvm_valid_regs = KVM_SYNC_X86_REGS;
+    run.kvm_dirty_regs = 0;
     // From here a failure leaves the guest mid-run, with whatever it held (el1::abandoned_reason).
     struct abandon_on_failure {
         bool returned{};
@@ -1248,20 +1814,32 @@ int enter(int (*fn)(void *), void *arg) {
             if (!returned) note_abandoned("its run in the VM stopped where KVM cannot follow (the [kvm] lines say where)");
         }
     } running;
-    for (;;) {
-        state.running = true;
-        const int rc = ioctl(state.vcpu, KVM_RUN, 0);
-        state.running = false;
+    for (bool first = true;;) {
+        const bool many = many_vps.load(std::memory_order_acquire);
+        if (many) {
+            if (!first) take_host_kick(slot, run);
+            before_entry(slot, run, vp, first);
+        }
+        first = false;
+        if (vp == 0) state.running = true;
+        const int rc = ioctl(slot.fd, KVM_RUN, 0);
+        if (vp == 0) state.running = false;
+        if (many) slot.running.store(false, std::memory_order_release);
         if (rc < 0) {
             if (errno == EINTR || errno == EAGAIN) {
-                state.run->immediate_exit = 0;
+                run.immediate_exit = 0;
                 const timespec now{0, 0};
                 while (sigtimedwait(&kick_set, nullptr, &now) > 0) {}
+#if EMUSYNE_TEST_ENV
+                if (slot.report.exchange(false)) report_vp(vp, slot, run);
+                if (slot.sample.exchange(false)) sample_vp(vp, slot, false);
+#endif
+                if (vp) continue; // (its kick and the tables' generation are looked at as it enters again)
                 if (profiler.file && __atomic_exchange_n(&profiler.pending, 0, __ATOMIC_ACQ_REL)) record_sample();
                 if (__atomic_exchange_n(&dynamic.fired, 0, __ATOMIC_ACQ_REL)) {
                     ++dynamic.handled;
                     const uint64_t next = dynamic.handler
-                        ? dynamic.handler(dynamic.opaque, state.run->s.regs.regs.rip, __rdtsc(), timer_registers{}) : 0;
+                        ? dynamic.handler(dynamic.opaque, run.s.regs.regs.rip, __rdtsc(), timer_registers{}) : 0;
                     const uint64_t current = dynamic.target, watchdog = next > dynamic.grace ? next - dynamic.grace : 1;
                     if (next) dynamic.target = current && current < watchdog ? current : watchdog;
                 } else if (dynamic.handler) ++dynamic.stale;
@@ -1272,12 +1850,14 @@ int enter(int (*fn)(void *), void *arg) {
             return -1;
         }
         ++state.exits.exits;
-        kvm_run &run = *state.run;
         kvm_regs &r = run.s.regs.regs;
         if (run.exit_reason == KVM_EXIT_IO && run.io.direction == KVM_EXIT_IO_OUT) {
             switch (run.io.port) {
                 case 0xE0:
                     forward_syscall(r);
+                    // Several VPs: the OUT stepped over here, so the registers are where the VP goes on. KVM steps over it
+                    // itself only where RIP is as it left it, and the entry may send the VP elsewhere first (a flush, a kick).
+                    if (many) r.rip += 2;
                     run.kvm_dirty_regs = KVM_SYNC_X86_REGS;
                     continue;
                 case 0xE9: {
@@ -1285,11 +1865,12 @@ int enter(int (*fn)(void *), void *arg) {
                     const auto &h = id < state.services.size() ? state.services[id] : host_service_handler{};
                     r.rax = h.invoke ? static_cast<uint64_t>(static_cast<int64_t>(h.invoke(h.opaque, reinterpret_cast<void *>(r.rsi))))
                                      : static_cast<uint64_t>(-1);
-                    if (state.tables_dirty) {
+                    if (vp == 0 && !many && state.tables_dirty) {
                         r.rip = reinterpret_cast<uintptr_t>(&kvm_service_return_flush);
                         state.tables_dirty = false;
                         ++state.service_flushes;
                     }
+                    if (many) r.rip += 2; // (as 0xE0's)
                     run.kvm_dirty_regs = KVM_SYNC_X86_REGS;
                     continue;
                 }
@@ -1332,6 +1913,23 @@ int enter(int (*fn)(void *), void *arg) {
 }
 
 bool shutdown() {
+    write_vp_profile();
+    if (state.initialized && test_env("KVM_VP_STATS")) {
+        const auto n = [](const std::atomic<uint64_t> &c) { return static_cast<unsigned long long>(c.load()); };
+        const auto &t = apic.stats;
+        std::fprintf(stderr, "[kvm-vp] exits: %llu calls, %llu services, %llu fills; edits seen by others: %llu waited for, %llu with none to wait for; %llu flush "
+                             "IPIs, %llu stops, %llu flushes at an entry (%llu KVM's)\n",
+                     (unsigned long long)state.exits.forwarded_syscalls, (unsigned long long)state.exits.host_services, (unsigned long long)state.exits.fills,
+                     n(vp_counts.remote_invalidations), n(vp_counts.remote_alone), n(vp_counts.flush_ipis), n(vp_counts.remote_kicks), n(vp_counts.entry_flushes),
+                     n(vp_counts.host_flushes));
+        std::fprintf(stderr, "[kvm-vp] timers: %llu written, %llu left as armed, %llu the same; %llu interrupts (%llu early, %llu unwanted); %llu halts, %llu wakes "
+                             "(%llu sent), kicks %llu in the VM, %llu by a stop, %llu joined\n",
+                     (unsigned long long)t.arms, (unsigned long long)t.lazy_arms, (unsigned long long)t.same_arms, (unsigned long long)t.interrupts,
+                     (unsigned long long)t.early_fires, (unsigned long long)t.unwanted_fires, (unsigned long long)t.halts, (unsigned long long)t.wakes,
+                     (unsigned long long)t.wakes_requested, (unsigned long long)t.kicks_in_vm, (unsigned long long)t.kicks_by_host, (unsigned long long)t.kicks_joined);
+        for (size_t i = 0; i < state.syscalls.size(); ++i)
+            if (state.syscalls[i] > 5000) std::fprintf(stderr, "[kvm-vp]   call %zu: %llu\n", i, (unsigned long long)state.syscalls[i]);
+    }
     if (dynamic.thread_running) {
         dynamic.stop = 1;
         pthread_join(dynamic.thread, nullptr);
@@ -1348,6 +1946,27 @@ bool shutdown() {
     }
     wakes_open = false;
     while (wakes_under_way.load()) sched_yield();
+    // The VPs after the first: their vCPUs and stacks (the VM's memory ends with it).
+    for (unsigned vp = 1; vp < max_vps; ++vp) {
+        vp_slot &s = vp_slots[vp];
+        if (s.run) munmap(s.run, state.run_bytes);
+        if (s.fd >= 0) close(s.fd);
+        if (s.block) munmap(s.block, vp_block_bytes);
+    }
+    for (vp_slot &s : vp_slots) s.~vp_slot(), new (&s) vp_slot{};
+    for (vp_apic_state &a : vp_apics) a.~vp_apic_state(), new (&a) vp_apic_state{};
+    for (auto &each : vp_guards) each = {};
+    for (flush_line &line : kvm_flush_lines) line.seen.store(0), line.eoi_flag = 0, line.eoi_enabled = false;
+    for (bool &f : vp_in_fault) f = false;
+    many_vps.store(false);
+    vps_bound.store(1);
+    vp0_taken.store(false);
+    vp_guards_used.store(false);
+    vp_kick_fn = nullptr;
+    vp_kick_opaque = nullptr;
+    tables_owner.store(0);
+    tables_depth = 0;
+    pending_generation = 0;
     if (state.run && state.run != MAP_FAILED) munmap(state.run, state.run_bytes);
     if (state.vcpu >= 0) close(state.vcpu);
     if (state.vm >= 0) close(state.vm);
@@ -1477,7 +2096,7 @@ write_log_stats get_write_log_stats() { return {wlog.on, wlog.host_marks, wlog.h
 
 // The stopped vCPU's registers: KVM_CAP_SYNC_REGS, x86 encoding order.
 static __u64 *stopped_register(unsigned n) {
-    auto &r = state.run->s.regs.regs;
+    auto &r = vp_slots[vp_index()].run->s.regs.regs;
     __u64 *slots[16] = {&r.rax, &r.rcx, &r.rdx, &r.rbx, &r.rsp, &r.rbp, &r.rsi, &r.rdi,
                            &r.r8, &r.r9, &r.r10, &r.r11, &r.r12, &r.r13, &r.r14, &r.r15};
     return n < 16 ? slots[n] : nullptr;
@@ -1491,7 +2110,7 @@ uint64_t timer_registers::get(unsigned n) const {
 
 void timer_registers::set(unsigned n, uint64_t value) const {
     if (context) { if (n < 16) context->gpr[n] = value; return; }
-    if (__u64 *slot = stopped_register(n)) { *slot = value; state.run->kvm_dirty_regs |= KVM_SYNC_X86_REGS; }
+    if (__u64 *slot = stopped_register(n)) { *slot = value; vp_slots[vp_index()].run->kvm_dirty_regs |= KVM_SYNC_X86_REGS; }
 }
 
 bool timer_registers::protect_guard(unsigned index) const {
@@ -1722,8 +2341,14 @@ bool set_resident_timer_handler(timer_handler handler, void *opaque) {
     if (state.running || !state.initialized) return false;
     apic.handler = handler;
     apic.opaque = opaque;
-    apic.configured = false;
-    apic.armed = 0;
+    for (vp_apic_state &a : vp_apics) {
+        a.configured = false;
+        a.armed = 0;
+        a.wanted = 0;
+        a.nap_until = 0;
+        a.woken.store(false);
+        a.halted.store(false);
+    }
     if (handler) std::fprintf(stderr, "[kvm-apic] resident service timer: in-kernel x2APIC, TSC-deadline, vector %02x\n",
                               apic_timer_vector);
     return true;
@@ -1731,20 +2356,34 @@ bool set_resident_timer_handler(timer_handler handler, void *opaque) {
 
 void resident_schedule_service_timer(uint64_t compare) {
     if (!resident()) return;
-    if (!apic.configured) apic_configure();
-    if (compare == apic.armed) { ++apic.stats.same_arms; return; }
-    if (!apic.armed) ++apic.stats.arms_from_idle;
-    else if (compare > apic.armed) ++apic.stats.arms_later;
+    vp_apic_state &a = my_apic();
+    if (!a.configured) apic_configure();
+    if (many_vps.load(std::memory_order_relaxed) && !switches.exact_timers) {
+        // Each write of the deadline leaves the guest (KVM, some 1.3 us), and a turn's end is put later at nearly every turn: one
+        // armed for no later than this stands, and its interrupt arms what is wanted then.
+        a.wanted = compare ? compare : 1;
+        if (const uint64_t now = a.armed; now && now <= a.wanted) { ++apic.stats.lazy_arms; return; }
+    } else if (a.wanted = compare ? compare : 1; compare == a.armed) { ++apic.stats.same_arms; return; }
+    // What is noted and what the APIC has change together: the last deadline's interrupt between them (its handler arms the next)
+    // would leave the note saying one and the APIC holding the other.
+    uint64_t flags;
+    asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+    if (!a.armed) ++apic.stats.arms_from_idle;
+    else if (compare > a.armed) ++apic.stats.arms_later;
     else ++apic.stats.arms_earlier;
-    apic.armed = compare;
+    a.armed = compare;
     wrmsr(msr_tsc_deadline, compare ? compare : 1); // a past deadline fires at once
     ++apic.stats.arms;
+    if (flags & 0x200) asm volatile("sti" ::: "memory");
 }
 
 void resident_unschedule_service_timer() {
-    if (!resident() || !apic.armed) return;
+    if (!resident()) return;
+    vp_apic_state &a = my_apic();
+    a.wanted = 0;
+    if (!a.armed || (many_vps.load(std::memory_order_relaxed) && !switches.exact_timers)) return; // (its interrupt finds nothing wanted)
     wrmsr(msr_tsc_deadline, 0);
-    apic.armed = 0;
+    a.armed = 0;
 }
 
 void resident_wait_until(uint64_t counter) {
@@ -1753,9 +2392,11 @@ void resident_wait_until(uint64_t counter) {
     for (;;) {
         asm volatile("cli" ::: "memory");
         if (__rdtsc() >= counter) break;
-        if (apic.armed != counter) resident_schedule_service_timer(counter);
+        if (my_apic().wanted != counter || !my_apic().armed) resident_schedule_service_timer(counter);
         ++apic.stats.halts;
+        sleep_translations();
         asm volatile("sti; hlt" ::: "memory");
+        wake_translations();
     }
     asm volatile("sti" ::: "memory");
 }
@@ -1765,35 +2406,42 @@ void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
     ++apic.stats.waits;
     asm volatile("cli" ::: "memory");
     if (!*woken && __rdtsc() < counter) {
-        if (apic.armed != counter) resident_schedule_service_timer(counter);
+        if (my_apic().wanted != counter || !my_apic().armed) resident_schedule_service_timer(counter);
         ++apic.stats.halts;
+        sleep_translations();
         asm volatile("sti; hlt" ::: "memory");
+        wake_translations();
     }
     asm volatile("sti" ::: "memory");
 }
 
 bool resident_nap(uint64_t ticks) {
-    if (!resident() || !apic.configured) return false;
+    if (!resident() || !my_apic().configured) return false;
     uint64_t flags;
     asm volatile("pushfq; popq %0" : "=r"(flags)::"memory");
     if (!(flags & 0x200)) return false;
     asm volatile("cli" ::: "memory");
-    const uint64_t prior = apic.armed, until = __rdtsc() + ticks;
+    vp_apic_state &a = my_apic();
+    const uint64_t prior = a.armed, until = __rdtsc() + ticks;
     if (prior && prior <= until) {
         ++apic.stats.naps;
+        sleep_translations();
         asm volatile("sti; hlt" ::: "memory");
+        wake_translations();
         return true;
     }
     resident_schedule_service_timer(until);
-    apic.nap_until = until;
+    a.nap_until = until;
     ++apic.stats.naps;
+    sleep_translations();
     asm volatile("sti; hlt" ::: "memory");
     asm volatile("cli" ::: "memory");
-    const bool napping = apic.nap_until == until;
-    apic.nap_until = 0;
+    wake_translations();
+    const bool napping = a.nap_until == until;
+    a.nap_until = 0;
     if (napping) {
         if (prior) resident_schedule_service_timer(prior);
-        else if (apic.armed == until) resident_unschedule_service_timer();
+        else if (a.armed == until) resident_unschedule_service_timer();
     }
     asm volatile("sti" ::: "memory");
     return true;
@@ -1809,7 +2457,7 @@ bool set_resident_wake_handler(timer_handler handler, void *opaque) {
 void request_resident_wake() {
     wakes_under_way.fetch_add(1);
     struct done { ~done() { wakes_under_way.fetch_sub(1); } } leaving;
-    if (!wakes_open.load() || state.vm < 0 || !apic.configured || !apic.wake_handler) return;
+    if (!wakes_open.load() || state.vm < 0 || !vp_apics[0].configured || !apic.wake_handler) return;
     kvm_msi msi{};
     msi.address_lo = 0xFEE00000; // APIC ID 0, physical destination
     msi.data = apic_wake_vector; // fixed delivery, edge
@@ -1822,5 +2470,361 @@ resident_timer_stats get_resident_timer_stats() {
     stats.checkpoint_arms = guards[0].arms;
     stats.checkpoint_hits = guards[0].hits;
     return stats;
+}
+
+// ---- Several VPs.
+namespace {
+// The tables' lock (tables_guard's). Inside the VM interrupts stay off while it is held: an interrupt on the holder's VP
+// cannot take it again, and a kick waits for its end.
+void tables_lock() {
+    const uintptr_t me = this_thread_identity();
+    if (tables_owner.load(std::memory_order_relaxed) == me) { ++tables_depth; return; }
+    uint64_t flags = 0;
+    const bool inside = resident();
+    if (inside) asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+    for (uintptr_t none = 0; !tables_owner.compare_exchange_weak(none, me, std::memory_order_acquire, std::memory_order_relaxed); none = 0)
+        _mm_pause();
+    tables_depth = 1;
+    tables_flags = inside ? flags & 0x200 : 0;
+}
+int host_nothing(void *) { return 0; }
+// Inside the VM, after the lock is released: a kick its host side put off meanwhile goes there now (a host call exits;
+// the run loop takes it before the VP enters again).
+void after_tables_release() {
+    if (tl_vp == ~0u || !resident() || !vp_slots[tl_vp].kick_deferred.exchange(false, std::memory_order_acq_rel)) return;
+    run_on_host(&host_nothing, nullptr);
+}
+void tables_unlock() {
+    if (--tables_depth) return;
+    const uint64_t generation = std::exchange(pending_generation, 0);
+    const uint64_t flags = tables_flags;
+    tables_owner.store(0, std::memory_order_release);
+    if (flags & 0x200) asm volatile("sti" ::: "memory");
+    if (generation) remote_invalidate(generation);
+    after_tables_release();
+}
+
+// Other VPs' TLBs after an edit that took something away: each running VP flushes at the flush vector, inside the VM, and notes
+// the generation. One that has its interrupts off for long, or no APIC on yet, is stopped after some 20 us (a signal: out of the VM
+// whatever it runs, flushed as it enters again). An editor waiting here flushes itself for another's edit, interrupts off or not:
+// two editors never wait for each other.
+void send_vector(unsigned vp, unsigned vector);
+void remote_invalidate(uint64_t generation) {
+    const unsigned self = tl_vp;
+    const bool inside = resident();
+    bool waited = false;
+    for (unsigned v = 0; v < max_vps; ++v) {
+        if (v == self || !vp_slots[v].created || !holds_older(v, generation)) continue;
+        waited = true;
+        if (switches.flush_by_stop || !vp_apics[v].configured) stop_vp(v), ++vp_counts.remote_kicks;
+        else send_vector(v, apic_flush_vector), ++vp_counts.flush_ipis;
+    }
+    if (!waited) { ++vp_counts.remote_alone; return; }
+    ++vp_counts.remote_invalidations;
+    const uint64_t patience = state.tsc_hz / 50000;
+    uint64_t since = __rdtsc();
+    for (;;) {
+        bool waiting = false;
+        const bool late = __rdtsc() - since > patience;
+        for (unsigned v = 0; v < max_vps; ++v) {
+            if (v == self || !vp_slots[v].created || !holds_older(v, generation)) continue;
+            waiting = true;
+            if (late) stop_vp(v), ++vp_counts.remote_kicks;
+        }
+        if (!waiting) return;
+        if (late) since = __rdtsc();
+        if (inside && self != ~0u) {
+            const uint64_t now = kvm_tables_generation.load(std::memory_order_seq_cst);
+            if (kvm_flush_lines[self].seen.load(std::memory_order_relaxed) != now) {
+                reload_cr3();
+                kvm_flush_lines[self].seen.store(now, std::memory_order_seq_cst);
+            }
+        }
+        _mm_pause();
+    }
+}
+
+// The IPI for a VP's wake vector: through this VP's local APIC from inside (the ICR, x2APIC: an in-kernel exit), an MSI
+// from a host thread.
+void send_vector(unsigned vp, unsigned vector) {
+    if (resident()) {
+        if (!my_apic().configured) apic_configure();
+        wrmsr(msr_x2apic_icr, uint64_t{vp} << 32 | vector); // fixed, physical, edge
+        return;
+    }
+    kvm_msi msi{};
+    msi.address_lo = 0xFEE00000u | (vp << 12);
+    msi.data = vector;
+    ioctl(state.vm, KVM_SIGNAL_MSI, &msi);
+}
+void send_wake_vector(unsigned vp) { send_vector(vp, apic_wake_vector); }
+
+// A VP after the first: its TSS, IST and run stacks in a block of its own given to the VM, its TSS in the GDT, and its
+// vCPU set up as VP 0's (initialize), its APIC not the bootstrap one.
+bool make_vp(unsigned vp) {
+    vp_slot &s = vp_slots[vp];
+    // How long KVM spins for a VP asleep at a hlt before its thread sleeps (its own default is 200 us). Several VPs sleep and wake
+    // some 18000 times a second between them, most for less than that: none here. Tomb Raider's ridge on the Steam Deck, 15 W for
+    // everything: the core threads 81, 71 and 62% busy instead of 83, 76 and 68, the pictures as many. KVM_HALT_POLL_US=n (a test switch).
+    if (!many_vps.load()) {
+        const char *us = test_env("KVM_HALT_POLL_US");
+        kvm_enable_cap spin{};
+        spin.cap = KVM_CAP_HALT_POLL;
+        spin.args[0] = us ? std::strtoull(us, nullptr, 10) * 1000 : 0;
+        if (ioctl(state.vm, KVM_ENABLE_CAP, &spin) < 0) std::fprintf(stderr, "[kvm] the kernel does not take a limit for its spinning at a hlt\n");
+    }
+    many_vps.store(true, std::memory_order_seq_cst);
+    if (!s.block) {
+        void *block = mmap(nullptr, vp_block_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (block == MAP_FAILED) return fail("mmap (a VP's stacks)");
+        s.block = static_cast<uint8_t *>(block);
+    }
+    {
+        tables_guard busy;
+        if (!region_for(reinterpret_cast<uintptr_t>(s.block)) && !give_range(reinterpret_cast<uintptr_t>(s.block), vp_block_bytes, true, false))
+            return false;
+    }
+    const auto put = [](uint8_t *at, uint64_t value) { std::memcpy(at, &value, sizeof value); };
+    uint8_t *const tss = s.block;
+    std::memset(tss, 0, vp_tss_bytes);
+    put(tss + 36, reinterpret_cast<uintptr_t>(s.block + vp_tss_bytes + vp_ist1_bytes) - vp_made_as.ist_lift); // IST1
+    put(tss + 44, reinterpret_cast<uintptr_t>(s.block + vp_tss_bytes + vp_ist1_bytes + vp_ist2_bytes) - vp_made_as.ist_lift); // IST2
+    const uint16_t no_io_bitmap = 104;
+    std::memcpy(tss + 102, &no_io_bitmap, sizeof no_io_bitmap);
+    const auto t = reinterpret_cast<uintptr_t>(tss);
+    put(state.arena + tss_selector(vp), 103 | ((t & 0xffffff) << 16) | (0x89ull << 40) | ((t & 0xff000000ull) << 32));
+    put(state.arena + tss_selector(vp) + 8, t >> 32);
+
+    s.fd = ioctl(state.vm, KVM_CREATE_VCPU, vp);
+    if (s.fd < 0) return fail("KVM_CREATE_VCPU");
+    s.run = static_cast<kvm_run *>(mmap(nullptr, state.run_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, s.fd, 0));
+    if (s.run == MAP_FAILED) { s.run = nullptr; return fail("mmap kvm_run"); }
+    // CPUID's initial APIC IDs this VP's (leaf 1 EBX[31:24], leaf 0Bh EDX).
+    auto cpuid = vp_made_as.cpuid;
+    for (uint32_t i = 0; i < cpuid.header.nent; ++i) {
+        kvm_cpuid_entry2 &e = cpuid.entries[i];
+        if (e.function == 1) e.ebx = (e.ebx & 0x00ffffffu) | vp << 24;
+        if (e.function == 0xb || e.function == 0x1f) e.edx = vp;
+    }
+    if (ioctl(s.fd, KVM_SET_CPUID2, &cpuid) < 0) return fail("KVM_SET_CPUID2");
+    uint64_t zero = 0;
+    kvm_device_attr tsc{0, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, reinterpret_cast<uint64_t>(&zero)};
+    if (ioctl(s.fd, KVM_SET_DEVICE_ATTR, &tsc) < 0) return fail("KVM_VCPU_TSC_OFFSET");
+    kvm_sregs sregs = vp_made_as.sregs;
+    sregs.tr = {};
+    sregs.tr.base = t; sregs.tr.limit = 103; sregs.tr.selector = static_cast<uint16_t>(tss_selector(vp)); sregs.tr.type = 0xb; sregs.tr.present = 1;
+    if (ioctl(s.fd, KVM_SET_SREGS, &sregs) < 0) return fail("KVM_SET_SREGS");
+    if (vp_made_as.xsave) {
+        kvm_xcrs xcrs{};
+        xcrs.nr_xcrs = 1; xcrs.xcrs[0].xcr = 0; xcrs.xcrs[0].value = vp_made_as.xcr0;
+        if (ioctl(s.fd, KVM_SET_XCRS, &xcrs) < 0) return fail("KVM_SET_XCRS");
+    }
+    struct { kvm_msrs header; kvm_msr_entry entries[4]; } msrs{};
+    msrs.header.nmsrs = 4;
+    msrs.entries[0] = {0xC0000082, 0, reinterpret_cast<uint64_t>(&kvm_syscall)}; // LSTAR
+    msrs.entries[1] = {0xC0000081, 0, (0x10ull << 48) | (0x08ull << 32)}; // STAR
+    msrs.entries[2] = {0xC0000084, 0, 0}; // SFMASK
+    msrs.entries[3] = {msr_apic_base, 0, 0xFEE00000ull | 0x800 | 0x400}; // enabled, x2APIC (not the bootstrap one)
+    if (ioctl(s.fd, KVM_SET_MSRS, &msrs) != 4) return fail("KVM_SET_MSRS");
+    // With the in-kernel APIC a vCPU after the first waits for INIT and SIPI (a PC's processors at reset): this one runs.
+    kvm_mp_state runnable{KVM_MP_STATE_RUNNABLE};
+    if (ioctl(s.fd, KVM_SET_MP_STATE, &runnable) < 0) return fail("KVM_SET_MP_STATE");
+    kvm_flush_lines[vp].seen.store(kvm_tables_generation.load());
+    s.created = true;
+    return true;
+}
+} // namespace
+
+bool prepare_vcpu_thread() {
+    if (tl_vp != ~0u) return true;
+    if (!state.initialized) return false;
+    static std::mutex making;
+    const std::lock_guard held(making);
+    const unsigned vp = vps_bound.fetch_add(1);
+    if (vp >= max_vps) {
+        std::fprintf(stderr, "[kvm] more threads than the VM's %u VPs\n", max_vps);
+        return false;
+    }
+    if (!install_kick() || !make_vp(vp)) return false;
+    start_vp_watch();
+    start_vp_profile();
+    vp_slots[vp].tid = static_cast<pid_t>(syscall(SYS_gettid));
+    tl_vp = vp;
+    return true;
+}
+unsigned current_vp() { return tl_vp == ~0u ? 0 : tl_vp; }
+
+bool counter_ready() { return state.tsc_hz != 0; }
+uint64_t counter_hz() { return state.tsc_hz; }
+uint64_t host_counter() { return __rdtsc(); }
+void calibrate_counter_in_vm() {}
+
+void vp_sleep() {
+    vp_slot &s = own_slot();
+    s.host_sleeping.store(true, std::memory_order_seq_cst);
+    if (!s.host_woken.exchange(0, std::memory_order_seq_cst)) {
+        timespec wait{}, *timeout = nullptr;
+        bool due = false;
+        if (const uint64_t d = s.deadline.load(std::memory_order_acquire); d && state.tsc_hz) {
+            const uint64_t now = __rdtsc();
+            if (now >= d) due = true;
+            else {
+                const uint64_t ns = std::min<uint64_t>(static_cast<uint64_t>(static_cast<unsigned __int128>(d - now) * 1000000000 / state.tsc_hz),
+                                                       1000000000);
+                wait = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
+                timeout = &wait;
+            }
+        }
+        if (!due) syscall(SYS_futex, reinterpret_cast<uint32_t *>(&s.host_woken), FUTEX_WAIT_PRIVATE, 0, timeout, nullptr, 0);
+        s.host_woken.exchange(0, std::memory_order_seq_cst); // (as resident_woke's)
+    }
+    s.host_sleeping.store(false, std::memory_order_release);
+}
+void vp_wake(unsigned vp) {
+    if (vp >= max_vps) return;
+    vp_slot &s = vp_slots[vp];
+    s.host_woken.store(1, std::memory_order_seq_cst);
+    if (s.host_sleeping.load(std::memory_order_seq_cst))
+        syscall(SYS_futex, reinterpret_cast<uint32_t *>(&s.host_woken), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+bool vp_kick(unsigned vp) {
+    if (vp >= max_vps || !vp_slots[vp].created || (!apic.kick_handler && !vp_kick_fn)) return false;
+    vp_slot &s = vp_slots[vp];
+    // One not taken yet stands for this one too: whichever takes it looks at everything rung before.
+    if (s.kick_pending.exchange(true, std::memory_order_acq_rel)) {
+        ++apic.stats.kicks_joined;
+        return true;
+    }
+    // The wake vector to the target's local APIC: its interrupt takes the kick (resident_wake_interrupt). A target outside
+    // the VM takes it as it enters again.
+    if (apic.kick_handler && vp_apics[vp].configured) {
+        send_wake_vector(vp);
+        return true;
+    }
+    ++apic.stats.kicks_by_host;
+    stop_vp(vp);
+    return true;
+}
+void vp_set_deadline(uint64_t counter) { own_slot().deadline.store(counter, std::memory_order_release); }
+void set_vp_kick_handler(void (*fn)(void *, uint64_t), void *opaque) {
+    vp_kick_opaque = opaque;
+    vp_kick_fn = fn;
+}
+bool set_resident_kick_handler(timer_handler handler, void *opaque) {
+    if (!state.initialized) return false;
+    apic.kick_handler = handler;
+    apic.kick_opaque = opaque;
+    return true;
+}
+
+int run_on_host(int (*fn)(void *), void *context) {
+    if (!resident()) return fn(context);
+    host_function_request request{fn, context};
+    return call_host_service(host_function_service, &request);
+}
+void note_progress() { progress_marks.fetch_add(1, std::memory_order_relaxed); }
+
+bool register_allocations_while_running() {
+    tables_guard busy;
+    bool ignored{};
+    return scan_maps(0, ignored);
+}
+
+void prepare_resident_vp() {
+    if (resident() && (apic.handler || apic.wake_handler || apic.kick_handler) && !my_apic().configured) apic_configure();
+}
+bool resident_timer_ready() { return apic.handler != nullptr; }
+
+void resident_idle_until_woken() {
+    if (!resident()) { vp_sleep(); return; }
+    vp_apic_state &a = my_apic();
+    if (!a.configured) apic_configure();
+    asm volatile("cli" ::: "memory");
+    a.halted.store(true, std::memory_order_seq_cst);
+    if (!a.woken.load(std::memory_order_seq_cst)) {
+        ++apic.stats.halts;
+        sleep_translations();
+        asm volatile("sti; hlt" ::: "memory"); // STI's shadow: a pending interrupt is taken at the HLT
+        asm volatile("cli" ::: "memory");
+        wake_translations();
+    }
+    a.halted.store(false, std::memory_order_relaxed);
+    asm volatile("sti" ::: "memory");
+}
+// Cleared by a locked exchange: the caller looks for work next, and with a plain store that look could pass the clear. Work and
+// its wake coming between the two were then lost: the look saw none, the clear wiped the wake, and the VP slept on.
+void resident_woke() { my_apic().woken.exchange(false, std::memory_order_seq_cst); }
+void resident_wake_vp(unsigned vp) {
+    if (vp >= max_vps) return;
+    vp_apic_state &a = vp_apics[vp];
+    a.woken.store(true, std::memory_order_seq_cst);
+    // (Its own, from its timer's interrupt at the hlt: awake already.)
+    if (!a.halted.load(std::memory_order_seq_cst) || (vp == tl_vp && resident())) return;
+    ++apic.stats.wakes_requested;
+    send_wake_vector(vp);
+}
+
+bool set_vp_guard_page(unsigned vp, unsigned index, void *pointer, vp_guard_handler handler, void *opaque) {
+    const auto address = reinterpret_cast<uint64_t>(pointer);
+    if (vp >= max_vps || index >= vp_guard_count || (address & (page - 1))) return false;
+    tables_guard busy;
+    vp_guard &g = vp_guards[vp][index];
+    // The page it replaces opens.
+    if (g.armed && g.page != address)
+        if (uint64_t *leaf = existing_leaf(g.page)) __atomic_or_fetch(leaf, pte_writable, __ATOMIC_SEQ_CST);
+    g = {address, handler, opaque, false, false};
+    // Its own 4 KB entry where it is mapped already (a large page split), so arming it is one bit.
+    if (address && region_for(address) && !leaf_for(address, false)) return false;
+    if (address) vp_guards_used.store(true, std::memory_order_relaxed);
+    return true;
+}
+bool protect_vp_guard(unsigned index) {
+    if (index >= vp_guard_count) return false;
+    const unsigned vp = vp_index();
+    vp_guard &g = vp_guards[vp][index];
+    if (!g.page) return false;
+    g.wanted = true;
+    if (g.armed) return true;
+    uint64_t *leaf = existing_leaf(g.page);
+    if (!leaf && region_for(g.page)) {
+        tables_guard busy;
+        leaf = leaf_for(g.page, false);
+    }
+    if (!leaf || !(*leaf & pte_present)) return true; // not mapped yet: armed at its fill
+    __atomic_and_fetch(leaf, ~pte_writable, __ATOMIC_SEQ_CST);
+    g.armed = true;
+    ++vp_counts.guard_arms;
+    // From its host side the VP's TLB still holds the page writable: flushed as it enters again.
+    if (resident()) invlpg(g.page);
+    else vp_slots[vp].flush_requested.store(true, std::memory_order_release);
+    return true;
+}
+void unprotect_vp_guard(unsigned index) {
+    if (index >= vp_guard_count) return;
+    vp_guard &g = vp_guards[vp_index()][index];
+    g.wanted = false;
+    if (!g.armed) return;
+    if (uint64_t *leaf = existing_leaf(g.page)) __atomic_or_fetch(leaf, pte_writable, __ATOMIC_SEQ_CST);
+    g.armed = false;
+    if (resident()) invlpg(g.page); // (from the host side, a store meeting the old translation is written again)
+}
+
+uint64_t vp_register(unsigned vp, unsigned n) {
+    if (vp >= max_vps || n >= 16 || !vp_slots[vp].run) return 0;
+    const kvm_regs &r = vp_slots[vp].run->s.regs.regs;
+    const __u64 values[16] = {r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15};
+    return values[n];
+}
+void set_vp_register(unsigned vp, unsigned n, uint64_t value) {
+    if (vp >= max_vps || n >= 16 || !vp_slots[vp].run) return;
+    kvm_regs &r = vp_slots[vp].run->s.regs.regs;
+    __u64 *slots[16] = {&r.rax, &r.rcx, &r.rdx, &r.rbx, &r.rsp, &r.rbp, &r.rsi, &r.rdi, &r.r8, &r.r9, &r.r10, &r.r11, &r.r12, &r.r13, &r.r14, &r.r15};
+    *slots[n] = value;
+    vp_slots[vp].run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+}
+
+vp_stats get_vp_stats() {
+    return {vp_counts.remote_invalidations.load(), vp_counts.remote_alone.load(), vp_counts.remote_kicks.load(),
+            vp_counts.entry_flushes.load(), vp_counts.guard_faults.load(), vp_counts.guard_arms.load(), vp_counts.host_flushes.load()};
 }
 }

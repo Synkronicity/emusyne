@@ -433,7 +433,6 @@ void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *
         }
         if (on) {
             if (serial) kept_serials[page].store(serial, std::memory_order_relaxed);
-            if (land_bits[page >> 6].load(std::memory_order_relaxed) & bit) land_bits[page >> 6].fetch_and(~bit, std::memory_order_relaxed);
             // (Most resolves go where the last went: their pages marked already, nothing written.)
             if (!(kept_bits[page >> 6].load(std::memory_order_relaxed) & bit) &&
                 !(kept_bits[page >> 6].fetch_or(bit, std::memory_order_acq_rel) & bit)) {
@@ -449,20 +448,6 @@ void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *
     }
     revoke_run(last + 1);
     if (marked) xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // the interpreter's cached pointers dropped
-}
-
-void core::land_pages(u32 begin, u32 end) {
-    const std::lock_guard held(kept_lock);
-    for (u32 page = begin >> 12; page < RAM_SIZE >> 12 && u64{page} << 12 < end; ++page) land_bits[page >> 6].fetch_or(u64{1} << (page & 63), std::memory_order_relaxed);
-}
-
-// Whether every page of [begin, end) still kept is one whose newest resolve lands.
-bool core::lands_there(u32 begin, u32 end) const {
-    for (u32 page = begin >> 12; page < RAM_SIZE >> 12 && u64{page} << 12 < end; ++page) {
-        const u64 bit = u64{1} << (page & 63);
-        if ((kept_bits[page >> 6].load(std::memory_order_acquire) & bit) && !(land_bits[page >> 6].load(std::memory_order_relaxed) & bit)) return false;
-    }
-    return true;
 }
 
 // What reaches a kept page now (bytes_at): 0 a CPU's read, 1 its write, 2 a device.
@@ -680,18 +665,8 @@ void core::settle_kept_now(u32 physical, u32 bytes) {
         }
         ~stage_note() { if (stage < 3) next(); }
     } stages{pause_stages, machine_lock::ticks(), 0};
-    // A CPU's load from a small resolve that lands, the GPU not done with it: RAM as it is, as a console gives it (what says the
-    // GPU is done comes after the resolve has landed). The pages stay trapped until a load finds them made.
-    if (u64 wait_for = 0; kept_direction == 0 && lands_there(begin, end) && !take_back_now(begin, end, wait_for) && wait_for) {
-        raw_loads.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    const u64 stood_from = host_clock.counter();
-    if (take_back(begin, end)) {
-        ok = true, take_ahead((end - 1) >> 12);
-        // A load that stood for the GPU (a fifth of a millisecond or more): the resolves there land from now on.
-        if (kept_direction == 0 && host_clock.counter() - stood_from > host_clock.counter_hz / 5000) xenos_gpu.cp.note_late_read(physical);
-    } else {
+    if (take_back(begin, end)) ok = true, take_ahead((end - 1) >> 12);
+    else {
         // (Another thread may hold the GPU's lock long: interrupts taken meanwhile.)
         stages.next();
         if (threaded)
@@ -1269,7 +1244,10 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         audio_held.emplace(*this);
     }
     std::optional<xma_guard> xma_held;
-    if (device == xma_bar) xma_held.emplace(*this);
+    if (device == xma_bar) {
+        xma_io.store(io - offset, std::memory_order_release);
+        xma_held.emplace(*this);
+    }
     std::optional<gpu_guard> gpu_held;
     if (device == gpu) {
         if (bar == 0) {
@@ -1286,38 +1264,18 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
         sfcx.settle_context = this;
         sfcx.settle_ram = [](void *m, u32 physical, u32 bytes) { static_cast<core *>(m)->settle_kept(physical, bytes); };
     }
-    if (device == xma_bar && xmad.trace) {
-        // XBOX360_XMA_TRACE: each place in the guest's code that reaches a decoder register (its
-        // thread, pc and link register), the first time only.
-        static std::set<std::tuple<u32, bool, u32, u32>> seen;
-        const PPC::core &by = cpu();
-        const u32 pc = static_cast<u32>(by.regs.pc), lr = static_cast<u32>(by.regs.lr);
-        if (seen.size() < 4096 && seen.insert({offset, writing, pc, lr}).second)
-            std::fprintf(stderr, "[xma] %s +0x%03x by thread %u pc %08x lr %08x (value %08x)\n", writing ? "write" : "read", offset,
-                         static_cast<unsigned>(&by - threads.data()), pc, lr, writing ? static_cast<u32>(swap_lanes(value, 4)) : 0u);
+    if (device == xma_bar) {
+        ok = xma_access(offset, writing, value, why, sizeof why);
+        if (!ok) cpu().stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
+        return ok;
     }
-    if (writing && device == xma_bar && offset >= 0x140 && offset <= 0x164 && !(offset & 3)) {
-        // A kick: the contexts named run (xbox360_xma.h), served at once, then each millisecond. XBOX360_XMA_KICK=0: from
-        // the next millisecond, as before 2026-12-16.
-        static const bool at_once = !(test_env("XBOX360_XMA_KICK") && test_env("XBOX360_XMA_KICK")[0] == '0');
-        const u32 word = (offset - 0x140) / 4, bits = static_cast<u32>(swap_lanes(value, 4));
-        xmad.kick(word, bits);
-        if (u32 contexts; at_once && ram && xma.peek(0x0, contexts)) xmad.serve_kicked(word, bits, ram, RAM_SIZE, contexts, machine_cycles);
-        ok = true;
-    } else if (writing) {
+    if (writing) {
         const u32 reg = static_cast<u32>(swap_lanes(value, 4));
-        // A lock (+0x240-0x264) or clear (+0x280-0x2A4) stops the contexts it names.
-        if (device == xma_bar && !(offset & 3) && ((offset >= 0x240 && offset <= 0x264) || (offset >= 0x280 && offset <= 0x2a4))) {
-            u32 array = 0;
-            if (!xma.peek(0x0, array)) array = 0;
-            xmad.stop((offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4, reg, offset >= 0x280, ram, ram ? RAM_SIZE : 0, array);
-        }
         ok = device == pci_bridge_bar ? pci_bridge.write(offset, reg, why, sizeof why)
              : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
              : device == flash_bar ? sfcx.write(offset, reg, why, sizeof why)
              : device == audio_bar ? audio.write(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
-             : device == xma_bar ? xma.write(offset, reg, why, sizeof why)
                               : smc.write(offset, reg, why, sizeof why);
         // Its clock armed again with a millisecond owed (smc.clock_tick): the next at once.
         if (smc.clock_raise) {
@@ -1335,19 +1293,6 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
             sfcx.irq_raise = false;
             pci_interrupt(13);
         }
-    } else if (device == xma_bar && offset == 0x18) {
-        // The context being decoded (Xenia's CurrentContextIndex, low 9 bits): the exports wait
-        // while it is the one they release (1888: 0x800CA4B0). The contexts are served between
-        // slices (xbox360_xma.h), so none is mid-decode when the CPU looks: 0x1FF, an index no
-        // context has (320 of them; inferred).
-        value = swap_lanes(0x1ff, 4);
-        ok = true;
-    } else if (device == xma_bar && offset >= 0x40 && offset <= 0x64) {
-        // The XMA decoder's running contexts, a bit each (+0x40, ten words: xbox360_bar_registers.cpp,
-        // xma_registers): those kicked and not locked or cleared since (inferred: the exports read
-        // it before locking one).
-        value = swap_lanes(xmad.running[(offset - 0x40) / 4], 4);
-        ok = true;
     } else {
         u32 reg{};
         ok = device == pci_bridge_bar ? pci_bridge.read(offset, reg, why, sizeof why)
@@ -1355,7 +1300,6 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
              : device == gpu  ? xenos_gpu.read(offset, reg, machine_cycles, why, sizeof why)
              : device == flash_bar ? sfcx.read(offset, reg, why, sizeof why)
              : device == audio_bar ? audio.read(offset, reg, machine_cycles, audio_memory(), why, sizeof why)
-             : device == xma_bar ? xma.read(offset, reg, why, sizeof why)
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);
         if (device == audio_bar) {
@@ -1366,6 +1310,58 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     if (device == audio_bar) audio_publish();
     if (!ok) cpu().stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
     return ok;
+}
+
+// The XMA decoder's registers (xma_guard held): the kicks, stops and running bits are the decoder's (xbox360_xma.h).
+bool core::xma_access(u32 offset, bool writing, u64 &value, char *why, size_t why_size) {
+    if (xmad.trace) {
+        // XBOX360_XMA_TRACE: each place in the guest's code that reaches a decoder register (its
+        // thread, pc and link register), the first time only.
+        static std::set<std::tuple<u32, bool, u32, u32>> seen;
+        const PPC::core &by = cpu();
+        const u32 pc = static_cast<u32>(by.regs.pc), lr = static_cast<u32>(by.regs.lr);
+        if (seen.size() < 4096 && seen.insert({offset, writing, pc, lr}).second)
+            std::fprintf(stderr, "[xma] %s +0x%03x by thread %u pc %08x lr %08x (value %08x)\n", writing ? "write" : "read", offset,
+                         static_cast<unsigned>(&by - threads.data()), pc, lr, writing ? static_cast<u32>(swap_lanes(value, 4)) : 0u);
+    }
+    u32 reg = static_cast<u32>(swap_lanes(value, 4));
+    if (writing && offset >= 0x140 && offset <= 0x164 && !(offset & 3)) {
+        // A kick: the contexts named run (xbox360_xma.h), served at once, then each millisecond. XBOX360_XMA_KICK=0: from
+        // the next millisecond, as before 2026-12-16.
+        static const bool at_once = !(test_env("XBOX360_XMA_KICK") && test_env("XBOX360_XMA_KICK")[0] == '0');
+        const u32 word = (offset - 0x140) / 4, bits = static_cast<u32>(swap_lanes(value, 4));
+        xmad.kick(word, bits);
+        if (u32 contexts; at_once && ram && xma.peek(0x0, contexts))
+            xmad.serve_kicked(word, bits, ram, RAM_SIZE, contexts, std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire));
+        return true;
+    }
+    if (writing) {
+        // A lock (+0x240-0x264) or clear (+0x280-0x2A4) stops the contexts it names.
+        if (!(offset & 3) && ((offset >= 0x240 && offset <= 0x264) || (offset >= 0x280 && offset <= 0x2a4))) {
+            u32 array = 0;
+            if (!xma.peek(0x0, array)) array = 0;
+            xmad.stop((offset - (offset >= 0x280 ? 0x280 : 0x240)) / 4, reg, offset >= 0x280, ram, ram ? RAM_SIZE : 0, array);
+        }
+        return xma.write(offset, reg, why, why_size);
+    }
+    if (offset == 0x18) {
+        // The context being decoded (Xenia's CurrentContextIndex, low 9 bits): the exports wait
+        // while it is the one they release (1888: 0x800CA4B0). The contexts are served between
+        // slices (xbox360_xma.h), so none is mid-decode when the CPU looks: 0x1FF, an index no
+        // context has (320 of them; inferred).
+        value = swap_lanes(0x1ff, 4);
+        return true;
+    }
+    if (offset >= 0x40 && offset <= 0x64) {
+        // The XMA decoder's running contexts, a bit each (+0x40, ten words: xbox360_bar_registers.cpp,
+        // xma_registers): those kicked and not locked or cleared since (inferred: the exports read
+        // it before locking one).
+        value = swap_lanes(xmad.running[(offset - 0x40) / 4], 4);
+        return true;
+    }
+    if (!xma.read(offset, reg, why, why_size)) return false;
+    value = swap_lanes(reg, 4);
+    return true;
 }
 
 // The interrupt controller: true when it took the access; false and stopped where it refused one;
@@ -1468,6 +1464,7 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
     char why[200];
     if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
         audio_io.store(0, std::memory_order_release); // a BAR may move: found again by a locked access
+        xma_io.store(0, std::memory_order_release);
         gpu_io.store(0, std::memory_order_release);
         if (size > 4 ||
             !pci.config_write(io - PCI::CONFIG_BASE, size, static_cast<u32>(swap_lanes(value, size)), why, sizeof why)) {
@@ -1691,6 +1688,13 @@ u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
             if (ok) return swap_lanes(reg, 4);
             // Refused: the locked path below stops the machine with its reason.
         }
+        // The XMA decoder's: its own lock too.
+        if (const u32 base = xma_io.load(std::memory_order_acquire); base && io - base < XMA_REGISTERS) {
+            char why[200];
+            u64 v{};
+            const xma_guard held(*this);
+            if (xma_access(io - base, false, v, why, sizeof why)) return v;
+        }
         // The GPU's registers: its own lock, not the machine's. The CP's interrupt status and scratch
         // registers without it (XENOS::core::lock_free), and the display block under its own lock
         // only (GPU::core::display_hold): the kernel's graphics interrupt handler reaches them while
@@ -1835,7 +1839,7 @@ bool core::load_split(u64 ea, u32 size, access a, u64 &out, translation &t) {
 
 // The store's pages are checked first, so a fault on the second leaves memory as it was.
 bool core::write_split(u64 ea, u32 size, u64 value, translation &t) {
-    for (const u64 at : {ea, (ea + size - 1) & ~0xfffull}) {
+    for (const u64 at : {ea, (ea + size - 1) & ~u64{0xfff}}) {
         t = translate(at, access::write);
         if (t.what == translation::kind::fault) {
             t.fault_at = at;
@@ -1878,6 +1882,14 @@ void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
         if (ipi) ipi_writes.fetch_add(1, std::memory_order_relaxed), ipi_ticks.fetch_add(machine_lock::ticks() - from, std::memory_order_relaxed);
         if (taken) return;
     }
+    // The XMA decoder's: its own lock too (a kick decodes under it). One refused is made again below, which says why.
+    if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io))
+        if (const u32 base = xma_io.load(std::memory_order_acquire); base && io - base < XMA_REGISTERS) {
+            char why[200];
+            u64 v = value;
+            const xma_guard held(*this);
+            if (xma_access(io - base, true, v, why, sizeof why)) return;
+        }
     // The GPU's registers: its own lock, not the machine's (a write of the ring's write pointer
     // runs the command processor; its interrupts go to the interrupt controller, its own lock).
     if (u32 io{}; size == 4 && !(t.physical & 3) && io_window(t.physical, 4, io)) {
