@@ -467,7 +467,7 @@ bool census_on(u64 f) {
 bool core::load_coming(u32 address, u32 first, u32 words) {
     static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
     const u64 b = address & 0x1ffffffcu, e = b + 4ull * words;
-    if (off || pending.empty() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
+    if (off || pending.empty() || !pending.any_exported() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
     const pending_surface *home = nullptr;
     const auto &slim = pending.slims();
     for (size_t n = slim.size(); n-- > 0 && !home;)
@@ -1325,7 +1325,8 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     for (const auto &p : pending) resolve |= !p.kept && at < p.end && at + 4 > p.begin;
                 }
                 std::vector<pending_surface> polled;
-                if (test_env("XBOX360_POLL_LOG"))
+                static const bool poll_log = test_env("XBOX360_POLL_LOG") != nullptr;
+                if (poll_log)
                     for (const auto &p : pending)
                         if (at < p.end && at + 4 > p.begin) polled.push_back(p);
                 const auto later = deferred_writes.find(at & ~3u);
@@ -2478,8 +2479,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     }
     render_command &c = commands.next_place(); // pushed at the end where it is recorded; captured into again where not
     bool recorded = false;
-    u64 t0;
-    t0 = emu_rdtsc();
+    const u64 t0 = CAPTURE_TIMES ? emu_rdtsc() : 0;
     // The draw that stops the machine: its shaders' words, the boolean constants and the texture
     // fetch constants its shaders read, to read what it asked for.
     const auto stopping = [&] {
@@ -2528,10 +2528,8 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, &pending, &textures))
         return stopping();
-    {
-        u64 t1;
-        t1 = emu_rdtsc();
-        capture_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+    if constexpr (CAPTURE_TIMES) {
+        capture_ticks.fetch_add(emu_rdtsc() - t0, std::memory_order_relaxed);
         u64 bytes = 0;
         for (const auto &m : c.memory) bytes += m.bytes.size();
         capture_bytes.fetch_add(bytes, std::memory_order_relaxed);

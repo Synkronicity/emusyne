@@ -609,8 +609,10 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
     struct timed {
         texture_index &idx;
         u64 from;
-        ~timed() { idx.key_ticks += emu_rdtsc() - from; }
-    } timing{idx, emu_rdtsc()};
+        ~timed() {
+            if constexpr (CAPTURE_TIMES) idx.key_ticks += emu_rdtsc() - from;
+        }
+    } timing{idx, CAPTURE_TIMES ? emu_rdtsc() : 0};
     ++idx.key_calls;
     idx.key_chunks += (n + 65535) / 65536;
     note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
@@ -681,6 +683,7 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
 // shader's fetches (`ps`, by indices it computes) take their buffers whole.
 // The counter's ticks now, for a capture's parts (render_command::capture_parts).
 inline u64 part_ticks() {
+    if constexpr (!CAPTURE_TIMES) return 0;
     u64 t;
     t = emu_rdtsc();
     return t;
@@ -688,7 +691,9 @@ inline u64 part_ticks() {
 struct part_timer {
     u32 &into;
     u64 from = part_ticks();
-    ~part_timer() { into += static_cast<u32>(part_ticks() - from); }
+    ~part_timer() {
+        if constexpr (CAPTURE_TIMES) into += static_cast<u32>(part_ticks() - from);
+    }
 };
 
 // A buffer's key seen before (then no longer counted as seen once: it is about to be held); a first sight is noted.
@@ -1649,7 +1654,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     // A tessellated draw (VGT_OUTPUT_PATH_CNTL 0x2284's path_select 1, line, triangle or quad patches
     // 0x10-0x12; Halo 3's water, by Xenia's notes): tessellation is not modelled. Not drawn, loudly,
     // the game going on without it.
-    if ((out.reg(0x2284) & 3) == 1 && (out.initiator & 0x3f) >= 0x10 && (out.initiator & 0x3f) <= 0x12) {
+    if ((out.reg(CTX::VGT_OUTPUT_PATH_CNTL) & 3) == 1 && (out.initiator & 0x3f) >= 0x10 && (out.initiator & 0x3f) <= 0x12) {
         report_unmodelled("xenos draw", "a tessellated draw (patches): not drawn (tessellation is not modelled)", out.initiator & 0x3f);
         recorded = false;
         return true;
@@ -2194,10 +2199,13 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
             if (st.what == UCODE::step::kind::vertex_fetch) {
                 const auto &f = st.vfetch;
                 s->vertex_steps.push_back(static_cast<u16>(n));
+                if (f.slot < 96) s->fetch_parts |= 1u << 2 * f.slot / command_registers::FETCH_PART;
                 s->vertex_reads.push_back({st.guard, f.offset, f.stride, f.format, f.exp_adjust, f.slot});
             }
             if (st.what == UCODE::step::kind::texture_fetch) {
                 s->texture_steps.push_back(static_cast<u16>(n));
+                if (st.tfetch.slot < 32)
+                    s->fetch_parts |= 1u << 6 * st.tfetch.slot / command_registers::FETCH_PART | 1u << (6 * st.tfetch.slot + 5) / command_registers::FETCH_PART;
                 s->texture_reads.push_back({st.guard, static_cast<u8>(st.tfetch.slot), static_cast<u8>(st.tfetch.dimension), st.tfetch.query});
             }
             if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask)) s->colour_writes.push_back({st.guard, st.op.vector_dest});
@@ -2278,7 +2286,8 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
     out.initiator = initiator;
     out.take_context(file);
     out.take_constants(file, vs.get(), nullptr);
-    std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    out.fetch_taken = render_command::ALL_FETCH_PARTS;
+    out.take_fetch(file, out.fetch_taken);
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     if (!shader_usable(vs, "vertex", why, why_size)) return false;
     out.vs = vs;
@@ -2324,7 +2333,12 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             info = (info & ~(0xfu << 16)) | (2u << 16);
         }
     }
-    std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    {
+        // A draw's shaders' own; anything else reads a resolve's or a clear's rectangle by whichever slots it likes.
+        const u32 mode = file[CTX::RB_MODECONTROL] & 7;
+        out.fetch_taken = vs && ps && (mode == MODE_COLOR_DEPTH || mode == MODE_DEPTH) ? vs->fetch_parts | ps->fetch_parts : render_command::ALL_FETCH_PARTS;
+        out.take_fetch(file, out.fetch_taken);
+    }
     type_texture_constants(out.fetch.data(), vs, file);
     type_texture_constants(out.fetch.data(), ps, file);
     out.capture_parts[4] += static_cast<u32>(part_ticks() - setup_from);

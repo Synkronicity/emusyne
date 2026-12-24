@@ -242,7 +242,10 @@ i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
 // constants, the fetch constants and what the renderer adds.
 void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, const u32 *binding, bool gamma_as_linear) {
     c.put_constants(k);
-    std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
+    for (u32 left = c.fetch_taken; left; left &= left - 1) {
+        const u32 at = X::render_command::FETCH_PART * static_cast<u32>(std::countr_zero(left));
+        std::memcpy(k + FETCH_AT + 4 * at, c.fetch.data() + at, 4 * X::render_command::FETCH_PART);
+    }
     fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
     std::memcpy(k + VERTEX_BASE_AT, vertex_base, 96 * 4);
     std::memcpy(k + TEXTURE_BINDING_AT, binding, 32 * 4);
@@ -8360,7 +8363,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const auto f = [&](u32 r) { return std::bit_cast<float>(c.reg(r)); };
                     std::fprintf(stderr, "[xenos tall] %ux%u area to (%d,%d): window %08x-%08x offset %08x screen %08x-%08x vport x %g+%g y %g+%g vte %08x clip %08x count %u\n",
                                  extent.width, extent.height, ax, ay, c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR),
-                                 c.reg(CTX::PA_SC_WINDOW_OFFSET), c.reg(0x200e), c.reg(0x200f), f(CTX::PA_CL_VPORT_XSCALE), f(CTX::PA_CL_VPORT_XSCALE + 1),
+                                 c.reg(CTX::PA_SC_WINDOW_OFFSET), c.reg(CTX::PA_SC_SCREEN_SCISSOR_TL), c.reg(CTX::PA_SC_SCREEN_SCISSOR_TL + 1), f(CTX::PA_CL_VPORT_XSCALE), f(CTX::PA_CL_VPORT_XSCALE + 1),
                                  f(CTX::PA_CL_VPORT_XSCALE + 2), f(CTX::PA_CL_VPORT_XSCALE + 3), c.reg(CTX::PA_CL_VTE_CNTL), c.reg(CTX::PA_CL_CLIP_CNTL),
                                  c.initiator >> 16);
                 }
@@ -8505,7 +8508,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         {
             // The constant blend colour, RB_BLEND_RED-ALPHA (0x2105-0x2108, floats), for the constant factors.
             float constants[4];
-            for (u32 i = 0; i < 4; ++i) constants[i] = std::bit_cast<float>(c.reg(0x2105 + i));
+            for (u32 i = 0; i < 4; ++i) constants[i] = std::bit_cast<float>(c.reg(CTX::RB_BLEND_RED + i));
             vkCmdSetBlendConstants(cb, constants);
         }
         vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, (stencil >> 8) & 0xff);
