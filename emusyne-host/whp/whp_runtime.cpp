@@ -62,6 +62,7 @@ extern "C" void whp_unhandled();
 extern "C" void whp_timer_interrupt();
 extern "C" void whp_wake_interrupt();
 extern "C" void whp_spurious_interrupt();
+extern "C" void whp_flush_interrupt();
 extern "C" void whp_service_exit();
 extern "C" void whp_service_return();
 extern "C" void whp_service_return_flush();
@@ -98,6 +99,8 @@ struct runtime {
     std::array<std::atomic<uint64_t>, 64> calls_by_service{}, ticks_by_service{};
     std::array<std::atomic<uint64_t>, 16> service_ticks{}, service_calls{}; // by VP
     std::atomic<uint64_t> remote_invalidations{}, remote_invalidations_alone{}; // alone: no other VP awake to stop
+    std::atomic<uint64_t> flushed_inside{}, flushes_sent{}; // edits every VP saw by its flush vector; the vectors sent
+    std::atomic<uint64_t> entry_flushes{};
     uint64_t service_flushes{};
 } state;
 
@@ -105,7 +108,6 @@ struct runtime {
 // stacks of its own (IST1, IST2 and the run stack) and a TSS of its own; the GDT, the IDT, the page tables and the
 // services are the partition's. A thread is bound to its VP before it first enters (prepare_vcpu_thread for the
 // threads that enter while another VP runs: memory is registered only while none runs).
-constexpr unsigned max_vps = 16;
 constexpr size_t vp_stacks_bytes = 4ull << 20;
 thread_local unsigned tl_vp = ~0u;
 unsigned this_vp() { return tl_vp == ~0u ? 0 : tl_vp; }
@@ -126,12 +128,21 @@ struct vp_slot {
     // Where its host side is (a source line; a stall's diagnosis).
     std::atomic<uint32_t> host_at{};
     std::atomic<uint64_t> deadline{};
-    // The tables' generation its TLB was last flushed at (the run loop's, each entry).
-    std::atomic<uint64_t> seen_generation{};
     // The host service it is in (id + 1, 0 none) and its request's first word (a host call's function): a stall's
     // diagnosis.
     std::atomic<uint64_t> in_service{}, service_word{};
 };
+// The tables' generation each VP's TLB was last flushed at, by the VP itself or its thread's run loop (whp_flush_interrupt
+// writes it: a line of 64 bytes each).
+}
+struct alignas(64) flush_line { std::atomic<uint64_t> seen{}; };
+static_assert(sizeof(flush_line) == 64);
+extern "C" {
+flush_line whp_flush_lines[max_vps];
+const std::atomic<uint64_t> *whp_tables_generation = state.tables.generation_at();
+volatile uint32_t *whp_apic_page{}; // null: x2APIC
+}
+namespace {
 // The calling thread's slot: its VP's, or for a host thread outside the VM one of its own (never the first VP's).
 vp_slot &own_slot();
 void (*vp_kick_fn)(void *, uint64_t){};
@@ -162,7 +173,6 @@ struct fault_state {
     bool has_fault{}, last_fault_handled{}, in_fault{};
 };
 thread_local fault_state tl_fault{};
-thread_local uint64_t tl_seen_generation{};
 uintptr_t tss_of(unsigned vp) { return reinterpret_cast<uintptr_t>(state.arena + 0x2000 + 0x80 * vp); }
 uint64_t run_stack_of(unsigned vp) {
     return vp ? reinterpret_cast<uintptr_t>(vp_slots[vp].stacks + vp_stacks_bytes) - 8
@@ -345,7 +355,7 @@ struct dynamic_timer_state {
 // The local APIC register page relocated to the top of the VP's guest-physical space, 36 bits:
 // the hypervisor rejects an APIC base at 64 GB.
 constexpr uint64_t apic_physical = (1ull << 36) - 4096;
-constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_spurious_vector = 0xFF;
+constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_flush_vector = 0xF2, apic_spurious_vector = 0xFF;
 struct resident_timer_state {
     volatile uint32_t *regs{}; // (in x2APIC mode only a sign that there is an APIC: its registers are MSRs)
     bool x2{};
@@ -386,15 +396,16 @@ struct vp_guard_counts { std::atomic<uint64_t> faults{}, stale{}, arms{}, disarm
 std::array<vp_guard_counts, max_vps> vp_guard_stats{};
 void program_service_timer(uint64_t compare);
 vp_apic_state &my_apic();
-// The wake vector from this VP to another through its local APIC. Each write of an APIC register is an intercept, so
+// A vector from this VP to another through its local APIC. Each write of an APIC register is an intercept, so
 // the high half (the destination's APIC ID: its VP index) only where it changes.
-void send_wake_vector(unsigned vp) {
+void send_vector(unsigned vp, unsigned vector) {
     uint64_t flags;
     asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
     if (vp_apic_state &a = my_apic(); !apic.x2 && a.icr_high != vp << 24) apic_write(0x310, a.icr_high = vp << 24);
-    apic_write(0x300, apic_wake_vector | 0x4000, vp); // ICR: fixed, physical, assert (x2APIC's in one, the destination its high half)
+    apic_write(0x300, vector | 0x4000, vp); // ICR: fixed, physical, assert (x2APIC's in one, the destination its high half)
     if (flags & 0x200) asm volatile("sti" ::: "memory");
 }
+void send_wake_vector(unsigned vp) { send_vector(vp, apic_wake_vector); }
 vp_apic_state &my_apic() {
     if (tl_vp != ~0u) return vp_apics[tl_vp];
     static thread_local vp_apic_state host_thread_apic; // a host thread's: never armed (resident() is false there)
@@ -559,14 +570,16 @@ void calibrate_counter_in_vm() {
     done.store(true, std::memory_order_release);
 }
 
-// Other VPs' TLBs after a present entry lost a right (stage1_tables::remote_invalidate): each running VP stopped
-// until it enters again with the tables' generation, which reloads its CR3. A cancel stops it whatever it runs (a
+// Other VPs' TLBs after a present entry lost a right (stage1_tables::remote_invalidate): each running VP flushes at the flush
+// vector, inside the VM, and notes the generation. One that has not within some 20 us (its interrupts off, or no APIC on yet) is
+// stopped until it enters again with the tables' generation, which reloads its CR3. A cancel stops it whatever it runs (a
 // handler with interrupts off included); asked again until it is seen, in case one came before its run began.
+// (Every VP had been stopped for every edit: two exits and entries on each, some thousand times a second on the 360's.)
 namespace {
 // Whether a VP may still use a translation older than the tables' `generation`: it runs, awake, and has not flushed since.
 bool holds_older(unsigned vp, uint64_t generation) {
     const vp_slot &s = vp_slots[vp];
-    return s.running.load(std::memory_order_seq_cst) && s.seen_generation.load(std::memory_order_seq_cst) < generation &&
+    return s.running.load(std::memory_order_seq_cst) && whp_flush_lines[vp].seen.load(std::memory_order_seq_cst) < generation &&
            !s.sleeps_at_hlt.load(std::memory_order_seq_cst);
 }
 int host_remote_invalidate(void *opaque) {
@@ -598,7 +611,58 @@ void after_tables_release() {
     run_on_host(&host_nothing, nullptr);
 }
 
-void remote_invalidate(uint64_t generation) {
+inline void flush_this_tlb() {
+    uint64_t root;
+    asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
+}
+// This VP waits for the tables' lock, its interrupts off: it flushes itself for the holder's edit.
+void flush_while_waiting() {
+    if (tl_vp == ~0u) return;
+    std::atomic<uint64_t> &seen = whp_flush_lines[tl_vp].seen;
+    const uint64_t generation = state.tables.generation();
+    if (generation == seen.load(std::memory_order_relaxed)) return;
+    flush_this_tlb();
+    seen.store(generation, std::memory_order_seq_cst);
+}
+// The flush vector to each VP that may hold an older translation: whether all have flushed in time.
+bool flush_inside(uint64_t generation) {
+    // WHP_FLUSH_BY_STOP=1 (a test switch): every VP stopped, as before 2026-12-24.
+    static const bool by_stop = test_env("WHP_FLUSH_BY_STOP") != nullptr;
+    const bool inside = resident();
+    if (by_stop || !apic.regs || !dynamic.hz || (inside && (tl_vp == ~0u || !vp_apics[tl_vp].configured))) return false;
+    bool all = true;
+    for (unsigned v = 0; v < max_vps; ++v) {
+        if (v == tl_vp || !holds_older(v, generation)) continue;
+        if (!vp_apics[v].configured) { all = false; continue; }
+        if (inside) send_vector(v, apic_flush_vector);
+        else {
+            WHV_INTERRUPT_CONTROL flush{};
+            flush.Type = WHvX64InterruptTypeFixed;
+            flush.DestinationMode = WHvX64InterruptDestinationModePhysical;
+            flush.TriggerMode = WHvX64InterruptTriggerModeEdge;
+            flush.Destination = v;
+            flush.Vector = apic_flush_vector;
+            WHvRequestInterrupt(state.partition, &flush, sizeof flush);
+        }
+        ++state.flushes_sent;
+    }
+    if (!all) return false;
+    for (const uint64_t since = __rdtsc(), patience = dynamic.hz / 50000;;) {
+        bool waiting = false;
+        for (unsigned v = 0; v < max_vps && !waiting; ++v) waiting = v != tl_vp && holds_older(v, generation);
+        if (!waiting) break;
+        if (__rdtsc() - since > patience) return false;
+        YieldProcessor();
+    }
+    ++state.flushed_inside;
+    return true;
+}
+
+void remote_invalidate(uint64_t generation, uint64_t steps) {
+    // An editor inside invalidated its own as it went: up to date again where it was before.
+    if (tl_vp != ~0u && resident())
+        if (std::atomic<uint64_t> &seen = whp_flush_lines[tl_vp].seen; seen.load(std::memory_order_relaxed) == generation - steps)
+            seen.store(generation, std::memory_order_seq_cst);
     // Only this VP (or none) running: nothing else holds a translation.
     const unsigned running = vps_running.load(std::memory_order_seq_cst);
     if (!running || (running == 1 && tl_vp != ~0u && vp_slots[tl_vp].running.load(std::memory_order_relaxed))) return;
@@ -608,6 +672,7 @@ void remote_invalidate(uint64_t generation) {
         ++state.remote_invalidations_alone;
         return;
     }
+    if (flush_inside(generation)) return;
     if (resident()) run_on_host(&host_remote_invalidate, &generation);
     else host_remote_invalidate(&generation);
 }
@@ -953,10 +1018,6 @@ void apic_configure() {
 }
 
 std::atomic<uint64_t> put_back{}; // exceptions that came with the flush stub's address (whp_resident_page_fault)
-inline void flush_this_tlb() {
-    uint64_t root;
-    asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
-}
 // Around a hlt, interrupts off: from the first to the second this VP uses no translation another VP's edit may change
 // (its stacks and the runtime's own data keep theirs). The mark and the generation are read and written in opposite orders
 // here and by the editor (remote_invalidate), so one of the two sees the other's.
@@ -971,10 +1032,10 @@ inline void wake_translations() {
     if (!s.sleeps_at_hlt.load(std::memory_order_relaxed)) return;
     s.sleeps_at_hlt.store(false, std::memory_order_seq_cst);
     const uint64_t generation = state.tables.generation();
-    if (generation == s.seen_generation.load(std::memory_order_relaxed)) return;
+    std::atomic<uint64_t> &seen = whp_flush_lines[tl_vp].seen;
+    if (generation == seen.load(std::memory_order_relaxed)) return;
     flush_this_tlb();
-    tl_seen_generation = generation;
-    s.seen_generation.store(generation, std::memory_order_seq_cst);
+    seen.store(generation, std::memory_order_seq_cst);
 }
 
 // What an interrupt does first: the translations of a VP it wakes, and a flush put off at a hlt (the run loop's).
@@ -2044,6 +2105,7 @@ bool initialize() {
         !add_memory(state.pool, pool_bytes, true) || !add_memory(state.arena, arena_bytes, true) ||
         !add_module(reinterpret_cast<void *>(&initialize))) { shutdown(); return false; }
     state.tables.remote_invalidate = &remote_invalidate;
+    state.tables.while_waiting = &flush_while_waiting;
     state.tables.after_release = &after_tables_release;
 
     auto put = [](size_t offset, uint64_t value) { std::memcpy(state.arena + offset, &value, sizeof(value)); };
@@ -2068,6 +2130,7 @@ bool initialize() {
     put(0x2000 + 44, reinterpret_cast<uintptr_t>(state.arena + 0x140000));
     gate(apic_timer_vector, avx ? reinterpret_cast<void *>(&whp_timer_interrupt) : reinterpret_cast<void *>(&whp_timer_interrupt_sse), 2);
     gate(apic_wake_vector, avx ? reinterpret_cast<void *>(&whp_wake_interrupt) : reinterpret_cast<void *>(&whp_wake_interrupt_sse), 2);
+    gate(apic_flush_vector, reinterpret_cast<void *>(&whp_flush_interrupt), 2);
     gate(apic_spurious_vector, reinterpret_cast<void *>(&whp_spurious_interrupt), 2);
     // CR4: PAE, OSFXSR, OSXMMEXCPT, and OSXSAVE only where the CPU has XSAVE; XCR0 x87 and SSE, and AVX's state
     // where it has AVX. CR4.FSGSBASE where the CPU has it, CPUID.(7,0):EBX[0].
@@ -2088,6 +2151,7 @@ bool initialize() {
               !clock.InterruptClockFrequency ? "no APIC timer frequency" : nullptr;
         if (!failed) {
             apic.regs = static_cast<volatile uint32_t *>(page);
+            whp_apic_page = apic.x2 ? nullptr : apic.regs;
             apic.apic_hz = clock.InterruptClockFrequency;
         } else std::fprintf(stderr, "[whp] the local APIC could not be placed (%s, GPA %llx); no resident service timer\n",
                             failed, static_cast<unsigned long long>(apic_physical));
@@ -2596,7 +2660,7 @@ int enter(int (*fn)(void *), void *arg) {
         const uint64_t generation = state.tables.generation();
         if (vp_slots[vp].sleeps_at_hlt.load(std::memory_order_acquire)) {
             if (vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) vp_slots[vp].flush_on_wake.store(true, std::memory_order_release);
-        } else if (generation != tl_seen_generation || vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) {
+        } else if (generation != whp_flush_lines[vp].seen.load(std::memory_order_relaxed) || vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) {
             // Through the flush stub, inside: the VP's RIP pushed on its stack (its own memory, mapped).
             WHV_REGISTER_NAME names[]{WHvX64RegisterRip, WHvX64RegisterRsp};
             WHV_REGISTER_VALUE values[2]{};
@@ -2614,9 +2678,9 @@ int enter(int (*fn)(void *), void *arg) {
                 if (!ok(WHvSetVirtualProcessorRegisters(state.partition, vp, names, 2, values), "redirect VP to a TLB flush"))
                     return -1;
             }
-            tl_seen_generation = generation;
+            whp_flush_lines[vp].seen.store(generation, std::memory_order_seq_cst);
+            ++state.entry_flushes;
         }
-        vp_slots[vp].seen_generation.store(tl_seen_generation, std::memory_order_seq_cst);
         vp_slots[vp].host_at.store(__LINE__);
         const HRESULT rc = WHvRunVirtualProcessor(state.partition, vp, &out, sizeof(out));
         vp_slots[vp].host_at.store(__LINE__);
@@ -2867,6 +2931,9 @@ int enter(int (*fn)(void *), void *arg) {
     }
 }
 
+vp_stats get_vp_stats() {
+    return {state.flushed_inside.load(), state.remote_invalidations_alone.load(), state.remote_invalidations.load(), state.flushes_sent.load(), state.entry_flushes.load(), 0};
+}
 memory_stats get_memory_stats() { return {state.faults, state.mappings, state.tables.used_bytes(), state.service_flushes}; }
 uint64_t generation() { return vm_generation; }
 bool initialized() { return state.initialized; }
@@ -2979,9 +3046,10 @@ bool shutdown() {
                 std::fprintf(stderr, " %zu:%llu (%.0f ms)", i, (unsigned long long)n,
                              1e3 * static_cast<double>(state.ticks_by_service[i].load()) / static_cast<double>(dynamic.hz ? dynamic.hz : 1));
         std::fprintf(stderr, "\n");
-        std::fprintf(stderr, "[whp] host-service-tlb-flushes=%llu fills=%llu fill-bytes=%llu remote-invalidations=%llu (and %llu with no other VP awake)\n",
+        std::fprintf(stderr, "[whp] host-service-tlb-flushes=%llu fills=%llu fill-bytes=%llu remote-invalidations=%llu by flush vectors (%llu sent), %llu by stops (and %llu with no other VP awake)\n",
             (unsigned long long)state.service_flushes, (unsigned long long)state.fills,
-            (unsigned long long)state.fill_bytes, (unsigned long long)state.remote_invalidations.load(),
+            (unsigned long long)state.fill_bytes, (unsigned long long)state.flushed_inside.load(), (unsigned long long)state.flushes_sent.load(),
+            (unsigned long long)state.remote_invalidations.load(),
             (unsigned long long)state.remote_invalidations_alone.load());
         std::fprintf(stderr, "[whp] large-leaf-installs=%llu large-leaf-splits=%llu\n",
             (unsigned long long)state.tables.large_leaf_installs(), (unsigned long long)state.tables.large_leaf_splits());

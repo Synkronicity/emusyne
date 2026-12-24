@@ -23,10 +23,14 @@ public:
     // Bumped by every change to a present entry, whoever made it: a VP whose TLB was filled at an older
     // generation reloads CR3 before it runs again (the VP that made a resident edit invalidated its own).
     uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
+    const std::atomic<uint64_t> *generation_at() const { return &generation_; }
     // Other VPs' TLBs after an edit that took a right away or moved a page (x86 has no broadcast invalidation): called
-    // with the edit's generation, under the tables' lock, before the edit returns. A right added needs nothing: a stale
-    // entry's fault is spurious, and the fault invalidates it.
-    void (*remote_invalidate)(uint64_t generation){};
+    // with the edit's generation and how many of its steps are the edit's own, under the tables' lock, before the edit
+    // returns. A right added needs nothing: a stale entry's fault is spurious, and the fault invalidates it.
+    void (*remote_invalidate)(uint64_t generation, uint64_t steps){};
+    // Called over and over inside the VM while the lock is another's: its holder may wait for this VP to flush, whose
+    // interrupts are off here.
+    void (*while_waiting)(){};
     // Called inside the VM after the lock's release (a kick deferred while this thread's VM side held it).
     void (*after_release)(){};
 private:

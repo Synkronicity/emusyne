@@ -151,6 +151,38 @@ whp_wake_interrupt:
 whp_spurious_interrupt:
     iretq
 
+/* Another VP edited the tables (whp_runtime.cpp's remote_invalidate, the flush vector): this VP's TLB flushed and the generation
+   it now has noted in its line of whp_flush_lines, without leaving the VM or keeping more than three registers. The generation is
+   read before the flush: an edit after the read asks again. */
+.global whp_flush_interrupt
+whp_flush_interrupt:
+    push rax
+    push rcx
+    push rdx
+    str eax
+    movzx eax, ax
+    lea eax, [rax*4 - 0x60]     /* the TSS selector, 0x18 + 16 * VP: its 64-byte line */
+    lea rdx, [rip + whp_flush_lines]
+    add rdx, rax
+    mov rcx, qword ptr [rip + whp_tables_generation]
+    mov rcx, qword ptr [rcx]
+    mov rax, cr3
+    mov cr3, rax
+    mov qword ptr [rdx], rcx
+    mov rdx, qword ptr [rip + whp_apic_page]
+    test rdx, rdx
+    jz 1f
+    mov dword ptr [rdx + 0xB0], 0   /* the end of the interrupt: xAPIC's by the page, x2APIC's by its MSR */
+    jmp 2f
+1:  mov ecx, 0x80B
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+2:  pop rdx
+    pop rcx
+    pop rax
+    iretq
+
 .global whp_tlb_flush
 whp_tlb_flush:
     /* Entered only because the host redirected a stopped VP whose TLB predates another VP's (or the

@@ -17,7 +17,10 @@ struct stage1_lock {
         uint64_t teb;
         asm volatile("mov %%gs:0x30, %0" : "=r"(teb));
         for (uint64_t free = 0; !t.lock_.compare_exchange_weak(free, teb, std::memory_order_acquire); free = 0)
-            while (t.lock_.load(std::memory_order_relaxed)) __builtin_ia32_pause();
+            while (t.lock_.load(std::memory_order_relaxed)) {
+                if (in_vm && t.while_waiting) t.while_waiting();
+                __builtin_ia32_pause();
+            }
         t.lock_owner_site.store(reinterpret_cast<uint64_t>(__builtin_return_address(0)), std::memory_order_relaxed);
     }
     ~stage1_lock() {
@@ -33,13 +36,14 @@ constexpr uint64_t accessed_dirty = (1ull << 5) | (1ull << 6);
 constexpr uint64_t large_page = 1ull << 7, large_bytes = 1ull << 21;
 
 class tlb_updates {
-    bool resident_, full_, changed_{}, remote_{};
+    bool resident_, full_, changed_{};
+    uint64_t steps_{};
     bool &host_pending_;
     std::atomic<uint64_t> &generation_;
-    void (*remote_invalidate_)(uint64_t);
+    void (*remote_invalidate_)(uint64_t, uint64_t);
 public:
     tlb_updates(size_t bytes, bool resident, bool &host_pending, std::atomic<uint64_t> &generation,
-                void (*remote_invalidate)(uint64_t))
+                void (*remote_invalidate)(uint64_t, uint64_t))
         : resident_(resident), full_(bytes > 16 * 4096), host_pending_(host_pending), generation_(generation),
           remote_invalidate_(remote_invalidate) {}
     void replace(uint64_t &entry, uint64_t value, uint64_t va) {
@@ -54,7 +58,7 @@ public:
         // whose VP the caller flushes).
         if (remote_invalidate_ && (!(value & 1) || ((old & 2) && !(value & 2)) || (!(old & nx) && (value & nx)) ||
                                    ((old ^ value) & (address_mask | large_page)))) {
-            remote_ = true;
+            ++steps_;
             generation_.fetch_add(1, std::memory_order_acq_rel);
         }
         if (!resident_) { host_pending_ = true; return; }
@@ -67,7 +71,7 @@ public:
             uint64_t root;
             asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
         }
-        if (remote_ && remote_invalidate_) remote_invalidate_(generation_.load(std::memory_order_acquire));
+        if (steps_ && remote_invalidate_) remote_invalidate_(generation_.load(std::memory_order_acquire), steps_);
     }
 };
 }
