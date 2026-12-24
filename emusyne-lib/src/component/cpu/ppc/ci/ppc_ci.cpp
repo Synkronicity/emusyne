@@ -2112,7 +2112,12 @@ void engine::merge_hot() {
 
 bool engine::keyed_native(u64 ea) {
     static const char *const v = test_env("XBOX360_JIT_KEYED");
+#if defined(__aarch64__)
+    // AArch64: the direct tier's (ppc_jit.cpp), where chains go on in place (its mode changes are a64_mode_stub's).
+    static const bool on = in_place() && !(v && !std::strcmp(v, "0"));
+#else
     static const bool on = jit::x64_tier() && in_place() && jit::mir_tier_mode() == 2 && !(v && !std::strcmp(v, "0"));
+#endif
     static const std::pair<u64, u64> range = [] {
         char *end = nullptr;
         const u64 lo = v ? std::strtoull(v, &end, 16) : 0;
@@ -3058,6 +3063,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture);
     L.th_window = offsetof(engine_thread_state, window), L.th_active = offsetof(engine_thread_state, active);
     L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
+    L.th_kicked = offsetof(engine_thread_state, kicked);
     L.fp_off_bits = rn_off() ? 7 : 4;
     L.irq_pending = at(&c.irq_pending), L.irq_priority = at(&c.irq_priority), L.irq_counts = at(&c.irq_counts), L.dec_pending = at(&c.dec_pending);
     L.contexts_moved = &host_mmu::contexts_moved_step(), L.context_clock = &host_mmu::context_use_clock();
