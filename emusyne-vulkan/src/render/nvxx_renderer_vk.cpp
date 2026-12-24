@@ -1615,6 +1615,12 @@ NVxx_renderer &NVxx_renderer::operator=(NVxx_renderer &&) noexcept = default;
 
 void NVxx_renderer::prebuild_generic() {
     if (fixed) return;
+    // Without the dynamic state a generic pipeline draws with the one blend, depth and cull state it was built with, and these
+    // with none a game's draws have: they build their own (get_pipeline).
+    if (specializing && ctx->props.vendorID != 0x5143 && !(ctx->dynamic_raster && ctx->dynamic_blend)) {
+        queue_shader_pack();
+        return;
+    }
     prebuild = std::make_unique<generic_prebuild>();
     auto &work = *prebuild;
     work.self = this;
@@ -1696,16 +1702,36 @@ void NVxx_renderer::adopt_prebuild() {
 VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                                        const fragment_words *fragment, NVxx::target_blend blend, bool *reads,
                                        bool blender) {
+    const u32 features = fragment ? fragment->words[41] & (biased_bit | snap_bit | wrap_bit) : 0;
     if (fragment && specializing) {
         const specialized_key wanted{generic_key(state, assembly, blend, blender), *fragment};
         auto found = specialized.find(wanted);
         if (found == specialized.end()) {
-            std::lock_guard guard(compiler->lock);
-            for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
-            compiler->built.clear();
-            found = specialized.find(wanted);
-            if (found == specialized.end() && compiler->asked.insert(wanted).second)
-                enqueue_compile({wanted, state, assembly, {}, blend, blender});
+            // Its own, built here, where the generic one it would draw with meanwhile is not built either: without the dynamic
+            // state (Intel's older GPUs) each new blend, depth or cull state has a generic one of its own, 3 s there with the
+            // draw waiting, 17 of them in Nickelodeon Party Blast's first minute. A draw's own is cut to what it uses.
+            bool here = !fixed && ctx->props.vendorID != 0x5143 && !generic_built(state, assembly, blend, features);
+            std::vector<pipeline_compiler::job> jobs;
+            {
+                std::lock_guard guard(compiler->lock);
+                for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
+                compiler->built.clear();
+                found = specialized.find(wanted);
+                if (found == specialized.end() && compiler->asked.insert(wanted).second) {
+                    pipeline_compiler::job own{wanted, state, assembly, {}, blend, blender};
+                    if (!here) enqueue_compile(std::move(own));
+                    else {
+                        jobs.push_back(std::move(own));
+                        look_ahead(jobs);
+                        if (!shader_pack_path.empty())
+                            for (const auto &job : jobs) note_in_pack(job, pipeline_compiler::draws);
+                    }
+                } else here = false;
+            }
+            if (here) {
+                build_own(jobs);
+                found = specialized.find(wanted);
+            }
         }
         if (found != specialized.end() && found->second) {
             if (reads) *reads = blends_in_shader(blend, blender);
@@ -1713,7 +1739,74 @@ VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &sta
         }
     }
     if (reads) *reads = blends_in_shader(blend);
-    return get_generic_pipeline(state, assembly, blend, fragment ? fragment->words[41] & (biased_bit | snap_bit | wrap_bit) : 0);
+    return get_generic_pipeline(state, assembly, blend, features);
+}
+
+// The draws to come in the batch being recorded that lack both pipelines too, for build_own to build with the one waited for: a
+// new scene brings a dozen at once (Halo 2's menu, 12 of 0.3 s each on an Intel UHD). What a draw's own passes would change of
+// its state is left to it (record_draw). The caller holds compiler->lock.
+void NVxx_renderer::look_ahead(std::vector<pipeline_compiler::job> &jobs) {
+    if (!recording.draws || shader_blends()) return;
+    constexpr size_t most = 64;
+    for (size_t n = *recording.next; n < recording.draws->size() && jobs.size() < most; ++n) {
+        const prepared_draw &draw = (*recording.draws)[n];
+        if (!draw.command || draw.back_records) continue;
+        NVxx::graphics::render_state_t state = draw.command->rs;
+        if ((state.blend_equation & signed_equation) || (shows_both_faces(state) && state.front_polygon_mode != state.back_polygon_mode))
+            continue;
+        if (!state.depth_clamp && ((range_by_pixel && draw.assembly != topology::line_quads) || clip_past_buffer(*draw.command)))
+            state.depth_clamp = 2;
+        const fragment_words fragment = fragment_words_of((*recording.states)[draw.state_index]);
+        const specialized_key key{generic_key(state, draw.assembly, NVxx::target_blend::none, true), fragment};
+        if (specialized.contains(key) || compiler->asked.contains(key) ||
+            generic_built(state, draw.assembly, NVxx::target_blend::none, fragment.words[41] & (biased_bit | snap_bit | wrap_bit)))
+            continue;
+        compiler->asked.insert(key);
+        jobs.push_back({key, state, draw.assembly, {}, NVxx::target_blend::none, true});
+    }
+}
+
+// Draws' own pipelines, built side by side while the draw waits.
+void NVxx_renderer::build_own(const std::vector<pipeline_compiler::job> &jobs) {
+    const timed_ns building{own_pipeline_ns};
+    own_pipeline_count.add(jobs.size());
+    struct shared_work {
+        NVxx_renderer *self;
+        const std::vector<pipeline_compiler::job> &jobs;
+        std::vector<VkPipeline> made;
+        std::atomic<size_t> next{0};
+        void run() {
+            for (size_t n; (n = next.fetch_add(1)) < jobs.size();)
+                made[n] = self->build_pipeline(jobs[n].state, jobs[n].assembly, &jobs[n].key.fragment, jobs[n].blend, jobs[n].blender, 0);
+        }
+    } work{this, jobs, std::vector<VkPipeline>(jobs.size())};
+    std::vector<pthread_t> threads;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, static_cast<size_t>(16) << 20); // the drivers' compilers want deep stacks
+    const size_t helpers = std::min<size_t>(jobs.size(), static_cast<size_t>(std::max(WorkPool::physical_cores(), 1))) - 1;
+    for (size_t n = 0; n < helpers; ++n) {
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, [](void *of) -> void * { static_cast<shared_work *>(of)->run(); return nullptr; }, &work) == 0)
+            threads.push_back(thread);
+    }
+    pthread_attr_destroy(&attributes);
+    work.run();
+    for (pthread_t thread : threads) pthread_join(thread, nullptr);
+    for (size_t n = 0; n < jobs.size(); ++n) specialized.emplace(jobs[n].key, work.made[n]);
+}
+
+u64 NVxx_renderer::generic_place(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
+                                 u32 features) const {
+    return generic_key(state, assembly, blend) ^
+           static_cast<u64>((state.blend_equation & signed_equation) | features |
+                            (state.color_space_convert ? color_space_bit : 0)) << 16;
+}
+
+bool NVxx_renderer::generic_built(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
+                                  u32 features) {
+    adopt_prebuild();
+    return pipelines.contains(generic_place(state, assembly, blend, features));
 }
 
 VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
@@ -1724,9 +1817,7 @@ VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_stat
     if (fixed && !state.color_space_convert)
         return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased, features & wrap_bit,
                                           features & snap_bit));
-    const u64 key = generic_key(state, assembly, blend) ^
-                    static_cast<u64>((state.blend_equation & signed_equation) | features |
-                                     (state.color_space_convert ? color_space_bit : 0)) << 16;
+    const u64 key = generic_place(state, assembly, blend, features);
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     const timed_ns building{generic_pipeline_ns};
     generic_pipeline_count.add(1);
@@ -3193,6 +3284,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                             0, nullptr);
     vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
     size_t next_draw = 0;
+    recording = {&draws, &states, &next_draw};
+    const struct recording_over {
+        NVxx_renderer &self;
+        ~recording_over() { self.recording = {}; }
+    } recording_ends{*this};
     display_candidate = nullptr;
     // On the Metal path every pass loads and stores its whole attachments. A barrier, a texture read
     // from a surface drawn to earlier, cannot sit inside a pass.
