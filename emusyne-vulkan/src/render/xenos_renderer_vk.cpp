@@ -236,6 +236,52 @@ void fetch_fast_of(const u32 *fetch, u8 *to, u32 slots) {
     }
 }
 
+i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
+
+// A draw's constants block, at `k` (mapped, write-combined: written once, in order, never read): what its shaders read of the
+// constants, the fetch constants and what the renderer adds.
+void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, const u32 *binding, bool gamma_as_linear) {
+    c.put_constants(k);
+    std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
+    fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
+    std::memcpy(k + VERTEX_BASE_AT, vertex_base, 96 * 4);
+    std::memcpy(k + TEXTURE_BINDING_AT, binding, 32 * 4);
+    const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
+    std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
+    // The guards met: each stage's first 32, then (at the block's end) its next 32.
+    const u32 met[2] = {static_cast<u32>(c.vs_met), static_cast<u32>(c.ps_met)};
+    std::memcpy(k + GUARDS_AT, met, sizeof met);
+    const u32 met_hi[2] = {static_cast<u32>(c.vs_met >> 32), static_cast<u32>(c.ps_met >> 32)};
+    std::memcpy(k + GUARDS_HI_AT, met_hi, sizeof met_hi);
+    {
+        const u32 off = c.reg(CTX::PA_SC_WINDOW_OFFSET);
+        const bool moved = (c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1;
+        const i32 window[2] = {moved ? signed15(off) : 0, moved ? signed15(off >> 16) : 0};
+        const u32 prim = c.initiator & 0x3f, kind = prim == 1 ? 1u : (prim == 2 || prim == 3) ? 2u : 0u;
+        std::memcpy(k + WINDOW_AT, window, sizeof window);
+        std::memcpy(k + PRIMITIVE_AT, &kind, 4);
+    }
+    {
+        // Each colour target's exponent bias (RB_COLORn_INFO bits 20-25, signed): its output times 2^bias.
+        float scale[4];
+        for (u32 i = 0; i < 4; ++i) scale[i] = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
+        std::memcpy(k + COLOR_SCALE_AT, scale, sizeof scale);
+    }
+    std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
+    {
+        // The targets held as half floats whose own formats hold less (xenos.frag's xenos_held):
+        // 2:10:10:10 unsigned normalised, 7e3 (2:10:10:10 float, and as 16:16:16:16), 16:16:16:16 fixed.
+        u32 clamped = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 g = (c.reg(CTX::color_info(i)) >> 16) & 0xf;
+            // (An 8:8:8:8 gamma target held linear, gamma_as_linear: clamped as unsigned normalised, encoded
+            // on its way into EDRAM's bytes.)
+            clamped |= (g == 2 || (g == 1 && gamma_as_linear) ? 1u : g == 3 || g == 0xc ? 0x10u : g == 4 || g == 5 ? 0x100u : g == 1 ? 0x1000u : 0u) << i;
+        }
+        std::memcpy(k + CLAMP_AT, &clamped, 4);
+    }
+}
+
 // xenos_resolve.comp's and xenos_untile.comp's push constants.
 // xenos_colour_sample.comp's push constants.
 struct colour_sample_push {
@@ -348,8 +394,6 @@ u32 gpu_swap(u32 v, u32 mode) {
         default: return v;
     }
 }
-
-i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
 
 template<u32 Mode>
 u32 swap_as(u32 v) {
@@ -1370,7 +1414,7 @@ void xenos_renderer::submit_start() {
             submitter &to = *static_cast<submitter *>(context);
             {
                 const std::lock_guard held(to.lock);
-                to.queue.push_back({cb, VK_NULL_HANDLE, c, {}});
+                to.queue.push_back({cb, VK_NULL_HANDLE, c, {}, {}});
             }
             to.wake.notify_one();
         };
@@ -1397,6 +1441,9 @@ void xenos_renderer::submit_start() {
                 continue;
             }
             if (!next.done.empty()) recorder->give_back(std::move(next.done));
+            for (auto &k : next.kept)
+                if (let_go) let_go(std::move(k));
+            next.kept.clear();
             const VkCommandBuffer cb = next.cb;
             const VkFence fence = next.fence;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1406,6 +1453,8 @@ void xenos_renderer::submit_start() {
             // Failed: the fence signalled by an empty submission where it can be (retire waits on
             // it), the error reported at the next batch.
             if (r != VK_SUCCESS) vkQueueSubmit(queue, 0, nullptr, fence);
+            submitted.fetch_add(1);
+            if (fences.passed) fences.passed();
             held.lock();
             s.busy = false;
             if (r != VK_SUCCESS && s.error.empty())
@@ -1447,11 +1496,59 @@ VkCommandBuffer xenos_renderer::begin_batch(in_flight &slot) {
     else begin(slot.cb);
     return slot.cb;
 }
+xenos_renderer::side_thread::~side_thread() {
+    {
+        const std::lock_guard held(lock);
+        stopping = true;
+    }
+    wake.notify_one();
+    if (thread.joinable()) thread.join();
+}
+void xenos_renderer::side_thread::run(std::function<void()> &&what) {
+    if (!thread.joinable())
+        thread = std::thread([this] {
+#if defined(__APPLE__)
+            pthread_setname_np("xenos-beside");
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif !defined(_WIN32)
+            pthread_setname_np(pthread_self(), "xenos-beside");
+#endif
+            std::unique_lock held(lock);
+            for (;;) {
+                wake.wait(held, [this] { return stopping || job; });
+                if (!job) return;
+                const std::function<void()> mine = std::exchange(job, nullptr);
+                busy = true;
+                held.unlock();
+                mine();
+                held.lock();
+                busy = false;
+                done.notify_one();
+            }
+        });
+    {
+        const std::lock_guard held(lock);
+        job = std::move(what);
+    }
+    wake.notify_one();
+}
+// (Not begun yet: done here.)
+void xenos_renderer::side_thread::wait() {
+    std::unique_lock held(lock);
+    if (const std::function<void()> mine = std::exchange(job, nullptr)) {
+        held.unlock();
+        mine();
+        return;
+    }
+    done.wait(held, [this] { return !busy; });
+}
+
 void xenos_renderer::drop_batch() {
     if (!recorder || !recorder->recording()) return;
     auto chunks = recorder->end();
     submit_drain();
     recorder->give_back(std::move(chunks));
+    kept_for_batch.clear();
 }
 
 bool xenos_renderer::submit(VkCommandBuffer cb, VkFence fence, std::string &error) {
@@ -1466,13 +1563,16 @@ bool xenos_renderer::submit(VkCommandBuffer cb, VkFence fence, std::string &erro
     command_recorder::chunk_list chunks;
     if (recorder && recorder->records(cb)) chunks = recorder->end();
     {
-        const std::lock_guard held(submits->lock);
+        std::unique_lock held(submits->lock);
         if (!submits->error.empty()) {
             error = submits->error;
+            submits->idle.wait(held, [this] { return submits->queue.empty() && !submits->busy; });
+            kept_for_batch.clear();
             return false;
         }
-        submits->queue.push_back({cb, fence, nullptr, std::move(chunks)});
+        submits->queue.push_back({cb, fence, nullptr, std::move(chunks), std::exchange(kept_for_batch, {})});
     }
+    ++handed;
     submits->wake.notify_one();
     return true;
 }
@@ -1594,7 +1694,7 @@ void xenos_renderer::teardown() {
     }
     drain_pools();
     for (auto &slot : slots) {
-        if (slot.fence) vkDestroyFence(device, slot.fence, nullptr);
+        if (slot.fence) fences.let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
         if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
         if (slot.pool) vkDestroyDescriptorPool(device, slot.pool, nullptr);
         if (slot.queries) vkDestroyQueryPool(device, slot.queries, nullptr);
@@ -2963,6 +3063,16 @@ void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators,
     param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
 }
 
+VkPipeline xenos_renderer::pipeline_there(const X::render_command &c) const {
+    if (!c.vs || !c.ps) return VK_NULL_HANDLE;
+    u32 interpolators, param_gen;
+    draw_inputs(c, interpolators, param_gen);
+    const recipe r = recipe_of(c, interpolators, param_gen, nullptr);
+    if (r.wire) return VK_NULL_HANDLE;
+    const auto found = pipelines.find(r.key());
+    return found != pipelines.end() ? found->second : VK_NULL_HANDLE;
+}
+
 VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
                                     const formats *in_pass) {
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
@@ -4115,6 +4225,7 @@ void xenos_renderer::retire(in_flight &slot) {
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
     vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+    fences.let_go(slot.fence);
     vkResetFences(device, 1, &slot.fence);
     if (!slot.dumps.empty()) write_dumps(slot);
     if (!slot.zpd.empty()) settle_samples(slot);
@@ -5210,6 +5321,14 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
     return error.empty();
 }
 
+void xenos_renderer::watch_oldest() {
+    for (u32 i = 0; i < IN_FLIGHT; ++i)
+        if (const in_flight &slot = slots[(next_slot + i) % IN_FLIGHT]; slot.used) {
+            if (submitted.load() >= slot.handed) fences.watch(device, slot.fence);
+            return;
+        }
+}
+
 void xenos_renderer::complete_within(u64 timeout_ns) {
     for (u32 i = 0; i < IN_FLIGHT; ++i) {
         in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
@@ -5319,10 +5438,17 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     }
     // The draws' new pipelines to the compile threads, the first draw's first.
     // (Those there already: known to the draws below, not looked for again.)
+    // (Looked for beside this thread while the textures are, no pipeline made meanwhile: those not there are asked for after.)
     std::vector<VkPipeline> ahead(commands.size());
+    struct beside_done {
+        side_thread &beside;
+        ~beside_done() { beside.wait(); }
+    } beside_waited{beside};
     if (pack)
-        for (size_t n = commands.size(); n-- > 0;)
-            if (commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
+        beside.run([this, &commands, &ahead] {
+            for (size_t n = 0; n < ahead.size(); ++n)
+                if (const auto &c = std::as_const(commands)[n]; c.what == X::render_command::kind::draw) ahead[n] = pipeline_there(c);
+        });
 
     // The slot: free once the batch that used it last has retired.
     in_flight &slot = slots[next_slot];
@@ -5409,10 +5535,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
 
     // Textures: each draw's, untiled into an image before the passes.
     struct bound_textures {
-        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images{};
-        std::array<u32, 32> binding{};
+        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images;
+        std::array<u32, 32> binding;
     };
-    std::vector<bound_textures> textures(commands.size());
+    const std::unique_ptr<bound_textures[]> textures(new bound_textures[commands.size()]); // (each set as its command is come to)
     // The batch's texture sets, by what they hold.
     std::vector<std::pair<std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS>, VkDescriptorSet>> texture_sets;
     // Each set's index there, by a hash of what it holds (each draw had looked through them all, newest first, for one
@@ -5563,6 +5689,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     for (size_t n = 0; n < commands.size(); ++n) {
         auto &bound = textures[n];
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        bound.binding.fill(0);
         const auto &c = commands[n];
         for (const auto &[from, to] : c.drop_kept)
             if (std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; })) ++walked_version;
@@ -6425,6 +6552,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (error.empty()) error = what;
         if (current) vkCmdEndRenderPass(cb);
         vkEndCommandBuffer(cb);
+        drop_batch(); // (its constants may be being written)
         release();
         for (auto &r : resolves) free_buffer(r.readback), free_buffer(r.stencil), free_buffer(r.encoded);
         return false;
@@ -7287,6 +7415,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (n) drop(commands[n - 1]);
         }
     } last_drops{drop_kept, commands};
+    beside.wait();
+    if (pack)
+        for (size_t n = commands.size(); n-- > 0;)
+            if (!ahead[n] && commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
     const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
         commands.look_ahead(n);
@@ -7959,46 +8091,18 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             constants_at = VkDeviceSize{BLOCK_STRIDE} * chunk_used++;
         }
         auto *k = static_cast<u8 *>(constants.mapped) + constants_at;
-        c.put_constants(k);
-        std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
-        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
-        std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
-        std::memcpy(k + TEXTURE_BINDING_AT, textures[n].binding.data(), 32 * 4);
-        const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
-        std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
-        // The guards met: each stage's first 32, then (at the block's end) its next 32.
-        const u32 met[2] = {static_cast<u32>(c.vs_met), static_cast<u32>(c.ps_met)};
-        std::memcpy(k + GUARDS_AT, met, sizeof met);
-        const u32 met_hi[2] = {static_cast<u32>(c.vs_met >> 32), static_cast<u32>(c.ps_met >> 32)};
-        std::memcpy(k + GUARDS_HI_AT, met_hi, sizeof met_hi);
-        {
-            const u32 off = c.reg(CTX::PA_SC_WINDOW_OFFSET);
-            const bool moved = (c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1;
-            const i32 window[2] = {moved ? signed15(off) : 0, moved ? signed15(off >> 16) : 0};
-            const u32 prim = c.initiator & 0x3f, kind = prim == 1 ? 1u : (prim == 2 || prim == 3) ? 2u : 0u;
-            std::memcpy(k + WINDOW_AT, window, sizeof window);
-            std::memcpy(k + PRIMITIVE_AT, &kind, 4);
+        // By the thread that makes the batch's commands, where the batch is kept for it.
+        if (recorder && recorder->recording() && batch_owner.get() == &commands) {
+            if (kept_for_batch.empty()) kept_for_batch.push_back(batch_owner);
+            const u32 *base = recorder->keep(vertex_base.data(), vertex_base.size()), *binding = recorder->keep(textures[n].binding.data(), 32);
+            recorder->put([k, base, binding, from = &c, gamma = gamma_as_linear, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
+                write_constants(k, *from, base, binding, gamma);
+                vmaFlushAllocation(allocator, allocation, constants_at, CONSTANT_BYTES);
+            });
+        } else {
+            write_constants(k, c, vertex_base.data(), textures[n].binding.data(), gamma_as_linear);
+            vmaFlushAllocation(vk->allocator, constants.allocation, constants_at, CONSTANT_BYTES);
         }
-        {
-            // Each colour target's exponent bias (RB_COLORn_INFO bits 20-25, signed): its output times 2^bias.
-            float scale[4];
-            for (u32 i = 0; i < 4; ++i) scale[i] = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
-            std::memcpy(k + COLOR_SCALE_AT, scale, sizeof scale);
-        }
-        std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
-        {
-            // The targets held as half floats whose own formats hold less (xenos.frag's xenos_held):
-            // 2:10:10:10 unsigned normalised, 7e3 (2:10:10:10 float, and as 16:16:16:16), 16:16:16:16 fixed.
-            u32 clamped = 0;
-            for (u32 i = 0; i < 4; ++i) {
-                const u32 g = (c.reg(CTX::color_info(i)) >> 16) & 0xf;
-                // (An 8:8:8:8 gamma target held linear, gamma_as_linear: clamped as unsigned normalised, encoded
-                // on its way into EDRAM's bytes.)
-                clamped |= (g == 2 || (g == 1 && gamma_as_linear) ? 1u : g == 3 || g == 0xc ? 0x10u : g == 4 || g == 5 ? 0x100u : g == 1 ? 0x1000u : 0u) << i;
-            }
-            std::memcpy(k + CLAMP_AT, &clamped, 4);
-        }
-        vmaFlushAllocation(vk->allocator, constants.allocation, constants_at, CONSTANT_BYTES);
 
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = slot.pool;
@@ -8677,6 +8781,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         submit_drain();
         vkQueueSubmit(vk->queue, 1, &none, slot.fence);
         vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+        fences.let_go(slot.fence);
         vkResetFences(device, 1, &slot.fence);
         times.empty_ms += job_times::ms(e0, job_times::clock::now());
     }
@@ -8690,6 +8795,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     const auto t3 = job_times::clock::now();
     // In flight: its resolves' destinations kept for its retirement.
     slot.used = true;
+    slot.handed = handed;
     slot.number = ++submissions;
     next_slot = (next_slot + 1) % IN_FLIGHT;
     for (auto &r : resolves) {

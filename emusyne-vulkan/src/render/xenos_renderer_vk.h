@@ -20,6 +20,7 @@
 #include <vulkan/vulkan.h>
 
 #include "helpers/int.h"
+#include "render/fence_watch.h"
 #include "render/render_worker.h"
 #include "render/xenos_recorder_vk.h"
 #include "render/xenos_shader_spirv.h"
@@ -70,6 +71,10 @@ struct xenos_renderer {
     [[nodiscard]] bool busy() const { return completed < submissions; }
     void complete(bool wait);
     void complete_within(u64 timeout_ns);
+    // The oldest batch not yet retired waited for on `fences`' thread, where it is with the GPU (else `fences.passed` is called
+    // once the submissions' thread has handed it over).
+    void watch_oldest();
+    fence_watch fences;
     [[nodiscard]] u64 submissions_made() const { return submissions; }
     [[nodiscard]] u64 submissions_completed() const { return completed; }
     size_t queued_behind{};
@@ -294,6 +299,9 @@ private:
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
     // taken from the threads as the pack's (pack_take).
     VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr);
+    // A draw's own pipeline where it is made already; nothing is changed or asked for (another thread may ask while the worker
+    // makes no pipeline).
+    VkPipeline pipeline_there(const XBOX360::XENOS::render_command &c) const;
     u64 ahead_queued{};
     // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
     static void draw_inputs(const XBOX360::XENOS::render_command &c, u32 &interpolators, u32 &param_gen);
@@ -838,6 +846,7 @@ private:
         VkQueryPool queries{};
         bool used{};
         u64 number{};
+        u64 handed{}; // `handed` as it was submitted
         batch_resources made;
         std::vector<readback> readbacks;
         // Small resolves that land (render_command::land): their destinations' bytes, into RAM as the batch retires.
@@ -1026,16 +1035,42 @@ private:
             VkFence fence{};
             const command_recorder::chunk *run{};
             command_recorder::chunk_list done;
+            std::vector<std::shared_ptr<void>> kept; // what the chunks read, let go once they are run (let_go)
         };
         std::deque<item> queue;
         bool busy{}, stop{};
         std::string error;
     };
     std::unique_ptr<submitter> submits;
+    // Batches handed to that thread, and those of them submitted.
+    u64 handed{};
+    std::atomic<u64> submitted{};
     // The batch's commands kept for that thread to make (XBOX360_RECORD_THREAD, on unless 0; none without the thread). The
     // batches' command buffers are of a pool of their own, which that thread alone uses.
     std::unique_ptr<command_recorder> recorder;
     VkCommandPool batch_pool{};
+    // The batch's commands, where they may outlive its draw(): what is put down for the thread may then read them, with
+    // anything else in `kept`; whoever takes what is let go does so on a thread of its own (let_go; none: here).
+public:
+    std::shared_ptr<void> batch_owner;
+    std::function<void(std::shared_ptr<void> &&)> let_go;
+
+private:
+    std::vector<std::shared_ptr<void>> kept_for_batch;
+    // One thing done beside the worker's own (a thread of its own, made at its first use): run it, then wait for it.
+    class side_thread {
+    public:
+        ~side_thread();
+        void run(std::function<void()> &&job);
+        void wait();
+
+    private:
+        std::thread thread;
+        std::mutex lock;
+        std::condition_variable wake, done;
+        std::function<void()> job;
+        bool busy{}, stopping{};
+    } beside;
     // XBOX360_PASS_CENSUS=1: render passes begun by kind (0 EDRAM copies drawn, 1 a resolve's clear,
     // 2 draws) and their attachments' bytes over the framebuffer (what a tiled GPU loads and stores
     // each), printed each 600 batches.

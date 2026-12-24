@@ -53,6 +53,7 @@ private:
     std::condition_variable wake, done;
     std::deque<std::function<void(Renderer &)>> jobs;
     bool busy{}, stopping{};
+    bool poked{}; // the renderer's oldest submission may have finished (watch_oldest)
     u64 queued{}, started{};
     std::deque<std::pair<u64, u64>> completing;
     std::atomic<u64> finished{}, recorded{};
@@ -65,6 +66,14 @@ private:
 template<typename Renderer>
 void render_worker<Renderer>::launch(const char *name) {
     stopping = false;
+    if constexpr (requires { renderer.watch_oldest(); })
+        renderer.fences.passed = [this] {
+            {
+                const std::lock_guard held(lock);
+                poked = true;
+            }
+            wake.notify_one();
+        };
     thread = std::thread([this, name] {
 #if defined(__APPLE__)
         pthread_setname_np(name);
@@ -167,9 +176,19 @@ void render_worker<Renderer>::loop() {
     std::unique_lock guard(lock);
     for (;;) {
         if (jobs.empty() && renderer.busy()) {
+            if constexpr (requires { renderer.watch_oldest(); }) {
+                poked = false;
+                renderer.watch_oldest();
+                wake.wait(guard, [this] { return stopping || poked || !jobs.empty(); });
+                if (!jobs.empty()) continue;
+            }
+            const bool ending = stopping;
             busy = true;
             guard.unlock();
-            renderer.complete_within(idle_wait_ns);
+            if constexpr (requires { renderer.watch_oldest(); }) {
+                if (!ending) renderer.complete(false);
+                else renderer.complete_within(idle_wait_ns);
+            } else renderer.complete_within(idle_wait_ns);
             guard.lock();
             busy = false;
             finish_jobs();
