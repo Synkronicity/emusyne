@@ -350,7 +350,8 @@ struct engine {
     void print_stats() const;
     // XBOX360_EXIT_CENSUS: where native code and the CI's chains leave for the interpreter.
     bool exit_census{};
-    // XBOX360_GO_ON=0 (a test switch): no chain goes on in place; every mode change and interpreted instruction ends it.
+    // XBOX360_GO_ON=0 (a test switch): no chain goes on in place; every mode change and interpreted instruction ends it. Off by
+    // default on macOS (XBOX360_GO_ON=1: on), till why Skyrim stands still with it is found (ppc_ci.cpp in_place).
     static bool in_place();
     // Whether a keyed block (the hypervisor's real mode) at ea gets native code. XBOX360_JIT_KEYED (a test switch) = 0: none, the
     // CI's alone; lo-hi (hex): those starting there.

@@ -97,6 +97,7 @@ void render_worker<Renderer>::stop() {
     wake.notify_all();
     thread.join();
     renderer.teardown();
+    if constexpr (requires { renderer.watch_oldest(); }) renderer.fences->end(); // it calls back into this worker
 }
 
 template<typename Renderer>
