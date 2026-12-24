@@ -2827,6 +2827,16 @@ void set_vp_register(unsigned vp, unsigned n, uint64_t value) {
     vp_slots[vp].run->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
 }
 
+void hold_edits(bool on) {
+    if (on) {
+        __atomic_add_fetch(&tables_busy, 1, __ATOMIC_RELAXED);
+        if (many_vps.load(std::memory_order_acquire)) tables_lock();
+        return;
+    }
+    if (tables_owner.load(std::memory_order_relaxed) == this_thread_identity()) tables_unlock();
+    __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED);
+}
+
 vp_stats get_vp_stats() {
     return {vp_counts.remote_invalidations.load(), vp_counts.remote_alone.load(), vp_counts.remote_kicks.load(),
             vp_counts.entry_flushes.load(), vp_counts.guard_faults.load(), vp_counts.guard_arms.load(), vp_counts.host_flushes.load()};
