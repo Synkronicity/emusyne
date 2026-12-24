@@ -2230,6 +2230,28 @@ int enter(int (*fn)(void *), void *arg) {
                     rfp = next;
                 }
                 fprintf(stderr, "\n");
+                // And what the host has there, and how the VM came to have it, before any name is looked up too.
+                char rfile[PROC_PIDPATHINFO_MAXSIZE]{};
+                proc_regionfilename(getpid(), fva, rfile, sizeof rfile);
+                fprintf(stderr, "[el1]   %s; ESR %#llx; the host's region %s %#llx + %#llx prot %x max %x ext %u, %s; the VM's own: %d\n",
+                        write ? "a write" : execute ? "a fetch" : "a read", static_cast<unsigned long long>(syn), leaf ? "(leaf)" : "(none)",
+                        static_cast<unsigned long long>(region_start), static_cast<unsigned long long>(region_bytes), info.protection,
+                        info.max_protection, info.external_pager, rfile[0] ? rfile : "anonymous", identity_memory::contains(page, page_bytes) ? 1 : 0);
+                // The allocator's view, and the host's regions round it (an allocator segment whose memory went, a file in its place?).
+                fprintf(stderr, "[el1]   the allocator counts it its own: %d; the host's regions round it:\n", heap_memory::allocator_owns(fva) ? 1 : 0);
+                for (mach_vm_address_t at = (fva & ~((64ull << 20) - 1)) - (64ull << 20), stop = at + (192ull << 20); at < stop;) {
+                    mach_vm_address_t q = at;
+                    mach_vm_size_t sz = 0;
+                    uint32_t d = 0;
+                    vm_region_submap_short_info_data_64_t ri{};
+                    mach_msg_type_number_t cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+                    if (mach_vm_region_recurse(mach_task_self(), &q, &sz, &d, reinterpret_cast<vm_region_recurse_info_t>(&ri), &cnt) != KERN_SUCCESS || q >= stop) break;
+                    char f[PROC_PIDPATHINFO_MAXSIZE]{};
+                    proc_regionfilename(getpid(), q, f, sizeof f);
+                    fprintf(stderr, "[el1]     %#llx + %#llx prot %x tag %u %s%s\n", static_cast<unsigned long long>(q), static_cast<unsigned long long>(sz),
+                            ri.protection, ri.user_tag, f[0] ? f : "anonymous", heap_memory::allocator_owns(q) ? " (the allocator's)" : "");
+                    at = q + sz;
+                }
             }
             Dl_info di{}, dl{};
             dladdr(reinterpret_cast<void *>(apc), &di);
