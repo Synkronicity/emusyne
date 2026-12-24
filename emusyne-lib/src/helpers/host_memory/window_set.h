@@ -42,7 +42,7 @@ static inline void bind_vcpu(u32 index) { vcpu_binding<VCPUS>::bind(index); }
 // it; a nested entry on the same thread passes. A guest's own entries that call the layer's
 // internals hold it too. Never held across policy_fault, nor across any call that may not return.
 template<u32 N> struct layer_lock {
-    static inline std::mutex mutex;
+    static inline patient_lock<std::mutex> mutex;
     static inline thread_local u32 depth = 0;
     struct guard {
         guard() { if (depth++ == 0) mutex.lock(); }

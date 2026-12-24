@@ -476,7 +476,16 @@ void index_extent(const render_command &out, u32 &least_out, u32 &most_out) {
 namespace {
 // One region's key (kept_region_key's), its session already open.
 u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
-                 u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
+                 u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed, u64 *stamp_of = nullptr,
+                 const std::vector<byte_range> *only = nullptr) {
+    // Its bytes' hash: `only` those, put together, where it is given.
+    const auto bytes_hash = [&]() -> u64 {
+        if (!only) return XXH3_64bits_withSeed(ram + at, n, seed);
+        alignas(64) static thread_local u8 together[TEXEL_MAP_LIMIT];
+        size_t have = 0;
+        for (const byte_range &p : *only) std::memcpy(together + have, ram + at + p.at, p.bytes), have += p.bytes;
+        return XXH3_64bits_withSeed(together, have, seed);
+    };
     auto &log = jsm::g_ram_write_log;
     const bool logged = log.in_session();
     const u64 where = seed ^ (u64{at} * 0x9E3779B97F4A7C15ull);
@@ -487,14 +496,14 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
     static std::unordered_map<u64, std::vector<u8>> verify_bytes;
     // A mismatch whose pages show a store or note now (the log no longer vouches for them) is a store that came
     // after the log was asked, landing while the check hashed: as the GPU reading before it, not a miss.
-    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key &&
+    if (reuse && logged && verify && bytes_hash() != seen->key &&
         (std::atomic_thread_fence(std::memory_order_acquire), !log.unwritten(ram + at, n, seen->stamp))) {
         static std::atomic<u64> raced{0};
         const u64 k = raced.fetch_add(1, std::memory_order_relaxed) + 1;
         if ((k & (k - 1)) == 0) std::fprintf(stderr, "[xenos draw] the write log's check raced a store (%llu so far): not a miss\n", static_cast<unsigned long long>(k));
         reuse = false;
     }
-    if (reuse && logged && verify && XXH3_64bits_withSeed(ram + at, n, seed) != seen->key) {
+    if (reuse && logged && verify && bytes_hash() != seen->key) {
         ++idx.log_missed;
         std::fprintf(stderr, "[xenos draw] the RAM write log missed a write: %s at %08x (%u bytes); hashed at stamp %llu, the log now at %llu\n",
                      what, at, n, static_cast<unsigned long long>(seen->stamp), static_cast<unsigned long long>(log.stamp()));
@@ -534,6 +543,7 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
     }
     if (reuse) {
         ++kept;
+        if (stamp_of) *stamp_of = logged ? seen->stamp : 0;
         return seen->key;
     }
     // Watched before it is read: a store while it is hashed makes the next read hash again.
@@ -543,7 +553,7 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
     static const bool hash_census = test_env("XBOX360_HASH_CENSUS") != nullptr;
     u64 h0 = 0;
     if (hash_census) h0 = emu_rdtsc();
-    const u64 k = XXH3_64bits_withSeed(ram + at, n, seed);
+    const u64 k = bytes_hash();
     if (hash_census) {
         u64 h1, hz;
         h1 = emu_rdtsc();
@@ -571,9 +581,10 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
             for (const auto &[place, times] : places) top.push_back({times * place.second, place});
             std::sort(top.rbegin(), top.rend());
             const auto ls = log.stats();
-            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled, %llu watched",
+            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled, %llu watched, %llu armings before a session's end",
                          static_cast<unsigned long long>(ls.sessions), static_cast<unsigned long long>(ls.folded),
-                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.watched_pages));
+                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.watched_pages),
+                         static_cast<unsigned long long>(ls.armed_early));
             std::vector<std::pair<u64, u32>> sp;
             for (const auto &[page, times] : stored_pages) sp.push_back({times, page});
             std::sort(sp.rbegin(), sp.rend());
@@ -591,8 +602,9 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
             total = 0;
         }
     }
-    ++hashed;
+    ++hashed, idx.ranges_hashed += only != nullptr;
     run.put(where, {k, stamp});
+    if (stamp_of) *stamp_of = stamp;
     if (verify) verify_bytes[where].assign(ram + at, ram + at + n);
     return k;
 }
@@ -601,21 +613,22 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
 // A decode of `bytes` the renderer will keep under `key`: held, the least recently used let go past the index's limit.
 static void hold_decoded(texture_index &idx, u64 key, u64 bytes) { idx.hold(key, bytes); }
 
+// XBOX360_RECENT_KEYS=0, or the write log checked at each use: no region's key kept past the question.
+static bool recent_keys_off() {
+    static const bool off = (test_env("XBOX360_RECENT_KEYS") && test_env("XBOX360_RECENT_KEYS")[0] == '0') || test_env("XBOX360_VERIFY_WRITE_LOG");
+    return off;
+}
+
 u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
-                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed) {
+                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
+                    texture_index::recent_key **region = nullptr, const std::vector<byte_range> *only = nullptr) {
     struct timed {
         texture_index &idx;
         u64 from;
         ~timed() {
-            u64 t;
-            t = emu_rdtsc();
-            idx.key_ticks += t - from;
+            if constexpr (CAPTURE_TIMES) idx.key_ticks += emu_rdtsc() - from;
         }
-    } timing{idx, [] {
-        u64 t;
-        t = emu_rdtsc();
-        return t;
-    }()};
+    } timing{idx, CAPTURE_TIMES ? emu_rdtsc() : 0};
     ++idx.key_calls;
     idx.key_chunks += (n + 65535) / 65536;
     note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
@@ -631,23 +644,36 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
     // processor's time, ~5 pictures a second.
     constexpr u32 CHUNK = 64 * 1024;
     // Vouched for since the log last changed: as it was.
-    static const bool recent_off = (test_env("XBOX360_RECENT_KEYS") && test_env("XBOX360_RECENT_KEYS")[0] == '0') || test_env("XBOX360_VERIFY_WRITE_LOG");
+    const bool recent_off = recent_keys_off();
     const u64 where = (seed ^ (u64{at} * 0x9E3779B97F4A7C15ull)) + n;
     const bool lasting = !recent_off && log.in_session();
     const u64 changes = lasting ? log.changes() : 0;
-    if (lasting && idx.recent.empty()) idx.recent.resize(texture_index::RECENT_KEYS);
-    texture_index::recent_key *const last = lasting ? &idx.recent[(where * 0xD6E8FEB86659FD93ull) >> 52] : nullptr;
-    if (last && last->where == where && last->changes == changes && last->bytes == n && last->forgotten == idx.forgotten) {
-        ++kept, ++idx.key_recent;
-        return last->key;
-    }
-    const auto remember = [&](u64 key) {
-        if (last) *last = {where, changes, key, n, idx.forgotten};
+    if (lasting && idx.recent.empty()) idx.recent.resize(size_t{2} << texture_index::RECENT_SETS_LOG2);
+    texture_index::recent_key *const set = lasting ? &idx.recent[2 * ((where * 0xD6E8FEB86659FD93ull) >> (64 - texture_index::RECENT_SETS_LOG2))] : nullptr;
+    if (set)
+        for (auto *r = set; r < set + 2; ++r) {
+            if (r->where != where || r->bytes != n || r->forgotten != idx.forgotten) continue;
+            // (`changes` was read before the question, as an answer kept with it needs.)
+            if (r->changes != changes && !(r->stamp && log.unwritten(ram + at, n, r->stamp))) break;
+            r->changes = changes;
+            ++kept, ++idx.key_recent;
+            if (region) *region = r;
+            return r->key;
+        }
+    // `vouched`: the log said so just now; else (hashed just now) its pages are asked about at the next read.
+    const auto remember = [&](u64 key, u64 stamp, bool vouched) {
+        if (!set) return key;
+        auto *r = set[1].where == where && set[1].bytes == n ? set + 1 : set;
+        if (r == set && !(set[0].where == where && set[0].bytes == n)) set[1] = set[0], set[0].held = nullptr;
+        r->where = where, r->changes = vouched ? changes : ~u64{0}, r->key = key, r->stamp = stamp, r->bytes = n, r->forgotten = idx.forgotten;
+        if (region) *region = r;
         return key;
     };
+    static_assert(TEXEL_MAP_LIMIT <= 2 * CHUNK);
     if (n <= 2 * CHUNK) {
-        const u64 before = hashed, key = kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed);
-        return hashed == before ? remember(key) : key;
+        u64 stamp = 0;
+        const u64 before = hashed, key = kept_one_key(idx, run, ram, ram_size, at, n, seed, what, kept, hashed, &stamp, only);
+        return remember(key, stamp, hashed == before);
     }
     const u32 count = (n + CHUNK - 1) / CHUNK;
     u64 chunk_keys[256];
@@ -665,7 +691,7 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
     }
     ++(chunks_hashed ? hashed : kept);
     const u64 key = XXH3_64bits_withSeed(keys, sizeof(u64) * count, seed);
-    return chunks_hashed ? key : remember(key);
+    return chunks_hashed ? key : remember(key, 0, true);
 }
 
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only
@@ -674,6 +700,7 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
 // shader's fetches (`ps`, by indices it computes) take their buffers whole.
 // The counter's ticks now, for a capture's parts (render_command::capture_parts).
 inline u64 part_ticks() {
+    if constexpr (!CAPTURE_TIMES) return 0;
     u64 t;
     t = emu_rdtsc();
     return t;
@@ -681,7 +708,9 @@ inline u64 part_ticks() {
 struct part_timer {
     u32 &into;
     u64 from = part_ticks();
-    ~part_timer() { into += static_cast<u32>(part_ticks() - from); }
+    ~part_timer() {
+        if constexpr (CAPTURE_TIMES) into += static_cast<u32>(part_ticks() - from);
+    }
 };
 
 // A buffer's key seen before (then no longer counted as seen once: it is about to be held); a first sight is noted.
@@ -694,20 +723,27 @@ bool seen_before(texture_index &idx, u64 key) {
 
 // A buffer the renderer keeps from this draw on (its bytes ride with the draw's command); the least recently used dropped
 // past the limit. Its entry.
-texture_index::buffer_entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
-    idx.buffer_order.push_back(key);
-    auto &entry = idx.held_buffers[key] = {bytes, std::prev(idx.buffer_order.end())};
+texture_index::entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
+    auto &entry = idx.held_buffers.at(key);
+    entry.bytes = bytes, entry.used = ++idx.use;
+    idx.buffers_by_use.emplace(entry.used, key);
     idx.held_buffer_bytes += bytes;
     idx.buffers_added.push_back(key);
     if (!idx.buffers_dropped.empty())
         if (const auto again = std::find(idx.buffers_dropped.begin(), idx.buffers_dropped.end(), key); again != idx.buffers_dropped.end())
             idx.buffers_dropped.erase(again);
-    while (idx.held_buffer_bytes > texture_index::BUFFER_LIMIT && idx.buffer_order.size() > 1 && idx.buffer_order.front() != key) {
-        const u64 oldest = idx.buffer_order.front();
-        idx.buffer_order.pop_front();
-        const auto it = idx.held_buffers.find(oldest);
-        idx.held_buffer_bytes -= it->second.bytes;
-        idx.held_buffers.erase(it);
+    while (idx.held_buffer_bytes > texture_index::BUFFER_LIMIT && idx.held_buffers.size() > 1 && !idx.buffers_by_use.empty()) {
+        const auto [used, oldest] = idx.buffers_by_use.top();
+        const auto *const it = idx.held_buffers.find(oldest);
+        if (it && it->used == used && oldest == key) break;
+        idx.buffers_by_use.pop();
+        if (!it) continue; // taken back
+        if (it->used != used) {
+            idx.buffers_by_use.emplace(it->used, oldest);
+            continue;
+        }
+        idx.held_buffer_bytes -= it->bytes;
+        idx.held_buffers.erase(oldest);
         idx.buffers_dropped.push_back(oldest);
     }
     return entry;
@@ -718,46 +754,50 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
     u32 lo = 0, hi = 0;
     if (s.by_index < 0 || s.by_index_met != met) s.by_index = fetches_by_vertex_index(s.program, met), s.by_index_met = met;
     const bool ranged = s.by_index && index_range(out, lo, hi);
+    // (A bit a slot; `first` and `end` those of the slots used alone: a draw has a few of the 96.)
     std::array<u64, 96> first, end;
-    first.fill(~0ull);
-    end.fill(0);
-    std::array<bool, 96> used{}, whole{};
-    for (const u16 n : s.vertex_steps) {
-        const auto &st = s.program.steps[n];
-        if (!UCODE::runs(st, met)) continue;
-        const auto &f = st.vfetch;
+    std::array<u32, 3> used{}, whole{};
+    const auto use = [&](u32 slot) {
+        u32 &bits = used[slot / 32];
+        if (!(bits >> slot % 32 & 1)) bits |= 1u << slot % 32, first[slot] = ~0ull, end[slot] = 0;
+    };
+    const auto each = [&](const auto &f) {
+        for (u32 w = 0; w < used.size(); ++w)
+            for (u32 left = used[w]; left; left &= left - 1)
+                if (!f(32 * w + static_cast<u32>(std::countr_zero(left)))) return false;
+        return true;
+    };
+    for (const auto &f : s.vertex_reads) {
+        if (!shader::runs(f.guard, met)) continue;
         if (!vertex_format_known(f.format)) return fail(why, why_size, "a vertex fetch's format", f.format);
         if (f.exp_adjust) return fail(why, why_size, "a vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
-        used[f.slot] = true;
+        use(f.slot);
         first[f.slot] = std::min(first[f.slot], u64{lo} * f.stride + f.offset);
         end[f.slot] = std::max(end[f.slot], u64{hi} * f.stride + f.offset + 4);
     }
     if (ps)
-        for (const u16 n : ps->vertex_steps) {
-            const auto &st = ps->program.steps[n];
-            if (!UCODE::runs(st, ps_met)) continue;
-            const auto &f = st.vfetch;
+        for (const auto &f : ps->vertex_reads) {
+            if (!shader::runs(f.guard, ps_met)) continue;
             if (!vertex_format_known(f.format)) return fail(why, why_size, "a pixel shader's vertex fetch's format", f.format);
             if (f.exp_adjust) return fail(why, why_size, "a pixel shader's vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
-            used[f.slot] = whole[f.slot] = true;
+            use(f.slot), whole[f.slot / 32] |= 1u << f.slot % 32;
             report_unmodelled("xenos draw", "a vertex fetch in a pixel shader: its buffer whole, from the draw's vertex memory, by slot", f.slot);
         }
     // Where a stream is a pending memory export's, the renderer gathers the draw's streams before its turn (export_reads):
     // every one's bytes here, none by the key of a kept buffer an earlier command may still bring.
     bool reads_exports = false;
     if (unsettled_unkept)
-        for (u32 slot = 0; slot < used.size() && !reads_exports; ++slot) {
-            if (!used[slot]) continue;
+        each([&](u32 slot) {
             const u64 at = out.fetch[2 * slot] & ~3u, to = at + (out.fetch[2 * slot + 1] & 0x3fffffcu);
-            if (!pending_covers(at, to)) continue;
-            for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
-        }
-    for (u32 slot = 0; slot < used.size(); ++slot) {
-        if (!used[slot]) continue;
+            if (pending_covers(at, to))
+                for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
+            return !reads_exports;
+        });
+    return each([&](u32 slot) {
         const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
         if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
         const u64 words = (d1 >> 2) & 0xffffff;
-        const bool part = ranged && !whole[slot];
+        const bool part = ranged && !(whole[slot / 32] >> slot % 32 & 1);
         const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
         const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
         out.vertex_slots[slot / 32] |= 1u << slot % 32;
@@ -767,41 +807,42 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
             if (out.what == render_command::kind::memory_export && gpu_memory_on() && in_one_copy(address, bytes)) {
                 out.vertex_bytes[slot] = bytes;
                 out.export_streams.emplace_back(slot, address);
-                continue;
+                return true;
             }
             if (note_export_reads(address, bytes, static_cast<i32>(slot), out)) {
                 out.vertex_bytes[slot] = bytes;
                 if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
-                continue;
+                return true;
             }
             out.needs_settle = true;
             out.needs_settle_why = "a vertex buffer in a pending resolve";
             out.needs_settle_begin = address, out.needs_settle_end = address + bytes;
-            return true;
+            return false;
         }
         out.vertex_bytes[slot] = bytes;
         // Kept by the renderer (texture_index's held_buffers): copied only where it lacks them.
         if (texture_index *idx = held_textures; idx && bytes && !reads_exports) {
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a vertex buffer outside RAM", address);
             const u64 length_seed = XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; // "VERTEXBU"
+            texture_index::recent_key *region = nullptr;
             const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, address, bytes,
-                                            length_seed, "a vertex buffer", idx->buffers_kept, idx->buffers_hashed);
-            if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
+                                            length_seed, "a vertex buffer", idx->buffers_kept, idx->buffers_hashed, &region);
+            if (auto *const have = idx->held_of(idx->held_buffers, key, region)) {
                 out.vertex_keys[slot] = key;
-                idx->touch_buffer(have->second);
-                continue;
+                idx->touch_buffer(*have);
+                return true;
             }
             if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
             // First seen: copied, not kept (most never come back).
-            if (!seen_before(*idx, key)) continue;
+            if (!seen_before(*idx, key)) return true;
             out.vertex_keys[slot] = key;
             hold_buffer(*idx, key, bytes);
-            continue;
+            return true;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
             return false;
-    }
-    return true;
+        return true;
+    }) || out.needs_settle; // (stopped there to be captured again)
 }
 
 // The screen positions of a draw with no viewport transform (PA_CL_VTE_CNTL: not divided by W), where its vertex shader
@@ -1026,7 +1067,11 @@ void flat_rectangle(render_command &out, const u8 *ram, u64 ram_size) {
         // Its depth: the third component alone need be the same.
         UCODE::vertex_fetch z = *f;
         z.offset += 2;
-        if (same_at_each(out, z, 1, ram, ram_size, v) && v[0] >= 0.0f && v[0] <= 1.0f) out.flat |= render_command::FLAT_DEPTH, out.flat_z = v[0];
+        // Outside 0 to 1 it is brought to the nearer where nothing is clipped (Rise of the Tomb Raider's clears of its colour through
+        // the depth: -3.7e-9).
+        const bool unclipped = (out.reg(CTX::PA_CL_CLIP_CNTL) >> 16) & 1;
+        if (same_at_each(out, z, 1, ram, ram_size, v) && ((v[0] >= 0.0f && v[0] <= 1.0f) || (unclipped && std::isfinite(v[0]))))
+            out.flat |= render_command::FLAT_DEPTH, out.flat_z = std::clamp(v[0], 0.0f, 1.0f);
     }
     // Its colour: the pixel shader one step, an interpolator to its first output.
     const UCODE::step *only = nullptr;
@@ -1058,10 +1103,10 @@ long target_dump_base = 0;
 // as one in the command: capture, its debugging aids and the renderer take it as the texture it is.
 void type_texture_constants(u32 *fetch, const std::shared_ptr<const shader> &s, const u32 *file) {
     if (!s || !s->parsed) return;
-    const u64 met = UCODE::guards_met(s->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
-    for (const auto &st : s->program.steps) {
-        if (st.what != UCODE::step::kind::texture_fetch || !UCODE::runs(st, met)) continue;
-        u32 *const c = fetch + 6 * st.tfetch.slot;
+    const u64 met = s->met(file + UCODE::BOOL_BASE);
+    for (const auto &t : s->texture_reads) {
+        if (!shader::runs(t.guard, met)) continue;
+        u32 *const c = fetch + 6 * t.slot;
         if ((c[0] & 3) != 0 || !UCODE::fetched_as_texture(c)) continue;
         c[0] |= 2;
         report_unmodelled("xenos draw", "a texture fetch's constant of type 0, a texture's in all else: taken as a texture (Mass "
@@ -1069,14 +1114,36 @@ void type_texture_constants(u32 *fetch, const std::shared_ptr<const shader> &s, 
     }
 }
 
+// A texture's key: its bytes', by its layout's hash (`seed`), its mip levels' with them; of the regions `map` gives ranges in,
+// those ranges' alone (what else lies there changes nothing it shows).
+static u64 texture_key(texture_index &idx, const u8 *ram, u64 ram_size, u32 address, u32 bytes, u64 seed, u32 mip_address, u32 mip_bytes, u32 mip_count,
+                       const texel_map *map) {
+    const auto part = [&](u32 at, u32 n, u64 part_seed, const std::vector<byte_range> *only) {
+        return kept_region_key(idx, idx.run, ram, ram_size, at, n, only ? part_seed ^ map->salt : part_seed, "a texture", idx.log_kept, idx.hashed, nullptr, only);
+    };
+    u64 key = part(address, bytes, seed, map && !map->base.empty() ? &map->base : nullptr);
+    if (!mip_count) return key;
+    const u32 whole = map && !map->mips.empty() ? map->mips_from : mip_bytes;
+    u64 mips = whole ? part(mip_address, whole, seed + 1, nullptr) : 0;
+    if (whole < mip_bytes) mips = std::rotl(mips, 17) ^ part(mip_address + whole, mip_bytes - whole, seed + 2, &map->mips);
+    return key ^ (mips * 0xC2B2AE3D27D4EB4Full + mip_count);
+}
+
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
-    for (const u16 n : s.texture_steps) {
-        const auto &st = s.program.steps[n];
-        if (!UCODE::runs(st, met) || st.tfetch.query >= 3) continue;
-        const u32 slot = st.tfetch.slot;
+    // The index's epoch (0: none: no session of the write log, a dump noting what is read, XBOX360_TEXTURE_EPOCH=0).
+    static const bool epochs = !recent_keys_off() && !(test_env("XBOX360_TEXTURE_EPOCH") && test_env("XBOX360_TEXTURE_EPOCH")[0] == '0');
+    const auto epoch_now = [&]() -> u64 {
+        if (!epochs || !held_textures || !jsm::g_ram_write_log.in_session() || g_reads || texture_census_now.load(std::memory_order_relaxed)) return 0;
+        return held_textures->epoch_now(jsm::g_ram_write_log.changes(), unsettled_list ? unsettled_list->version_now() : 0);
+    };
+    u64 epoch = epoch_now();
+    for (const auto &t : s.texture_reads) {
+        if (!shader::runs(t.guard, met) || t.query >= 3) continue;
+        const u32 slot = t.slot;
+        const bool met_before = out.texture_slots >> slot & 1;
         out.texture_slots |= 1u << slot;
-        if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot]) continue;
+        if (met_before && (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot])) continue;
         u32 *const c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) {
             // A fetch from a slot whose constant is not a texture's (BioShock Infinite's first draws
@@ -1093,6 +1160,34 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             }
             report_unmodelled("xenos draw", "a texture fetch from a fetch constant not of the texture type: the blank texture (zeros; what the chip fetches has no source)", c[0] & 3);
             continue;
+        }
+        // Known by its constant, its bytes RAM's as they were then, and held.
+        texture_index::known_texture *const known = held_textures ? &held_textures->known_at(c, t.dimension) : nullptr;
+        if (known && known->bytes && known->dimension == t.dimension && !__builtin_memcmp(known->words.data(), c, sizeof known->words) &&
+            !texture_census_now.load(std::memory_order_relaxed)) {
+            ++held_textures->known_asked;
+            if (epoch && known->epoch == epoch && epoch == held_textures->epoch) {
+                ++held_textures->known_stood;
+                out.texture_keys[slot] = known->held->key;
+                known->held->used = ++held_textures->use;
+                continue;
+            }
+            const u32 address = c[1] & ~0xfffu, mip_address = c[5] & ~0xfffu;
+            if (!overlaps_pending(address, known->bytes) && !(known->mip_count && overlaps_pending(mip_address, known->mip_bytes))) {
+                texture_index &idx = *held_textures;
+                if (!epoch || epoch != idx.epoch) epoch = epoch_now(); // (before the log is asked)
+                const u64 asked = idx.key_calls, stood = idx.key_recent;
+                const u64 key = texture_key(idx, ram, ram_size, address, known->bytes, known->seed, mip_address, known->mip_bytes, known->mip_count,
+                                            known->map ? &idx.texel_maps[known->map - 1] : nullptr);
+                if (!(known->held && known->held->key == key)) known->held = idx.held.find(key);
+                if (known->held) {
+                    out.texture_keys[slot] = key;
+                    known->held->used = ++idx.use;
+                    // (Every region's key vouched for by the log since `epoch` was read: not one hashed just now.)
+                    known->epoch = idx.key_calls - asked == idx.key_recent - stood ? epoch : 0;
+                    continue;
+                }
+            }
         }
         if ((c[0] >> 2) & 0xff) {
             if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
@@ -1139,7 +1234,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // notes). BioShock Infinite's colour grading: 16 layers of 16x16, each resolved from a 16x16
         // block of one 512x16 target.
         const bool stacked = dimension == 1 && ((c[1] >> 10) & 1);
-        if (stacked && st.tfetch.dimension != 2) return fail(why, why_size, "a stacked texture fetched other than as 3D", c[1]);
+        if (stacked && t.dimension != 2) return fail(why, why_size, "a stacked texture fetched other than as 3D", c[1]);
         if ((dimension == 2 || stacked) && (c[4] & 1) != ((c[4] >> 1) & 1))
             report_unmodelled("xenos draw", "a 3D or stacked texture's volume filters, magnifying and minifying, differing: "
                                             "between layers by the minifying one", c[4]);
@@ -1230,8 +1325,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 }
             key = XXH3_64bits_withSeed(parts.data(), parts.size() * sizeof parts[0], key) | 1;
             out.texture_keys[slot] = key;
-            if (const auto have = idx->held.find(key); have != idx->held.end()) {
-                have->second.used = ++idx->use;
+            if (auto *const have = idx->held.find(key)) {
+                have->used = ++idx->use;
                 return 1;
             }
             note_read(address, static_cast<u32>(bytes));
@@ -1435,9 +1530,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                             key = XXH3_64bits(w, sizeof w) | 1;
                         }
                         out.texture_keys[slot] = key;
-                        if (const auto have = idx->held.find(key); have != idx->held.end()) {
+                        if (auto *const have = idx->held.find(key)) {
                             // Held: bound by its key alone.
-                            have->second.used = ++idx->use;
+                            have->used = ++idx->use;
                             out.texture_pending[slot] = 0;
                             out.texture_overlay_begin[slot] = out.texture_overlay_end[slot] = 0;
                             continue;
@@ -1487,12 +1582,13 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         }();
         const u32 mip_address = c[5] & ~0xfffu;
         u32 mip_count = 0, mip_bytes = 0;
+        bool mips_left = false; // it has some, not to be read now
+        mip_level levels[MAX_MIP_LEVELS];
         if (!mips_off && (dimension == 1 || dimension == 3) && mip_address && ((c[4] >> 6) & 0xf)) {
-            mip_level levels[MAX_MIP_LEVELS];
             const u32 layers = dimension == 3 ? 6 : depth;
             mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels, layers);
             if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes * layers;
-            if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0;
+            if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0, mips_left = true;
         }
         // XBOX360_TEXTURE_LOG=1 (a debugging aid): each texture a draw binds, the first time its
         // address, format and size are seen: what XBOX360_DEBUG_ONE_TEXTURE's addresses pick from.
@@ -1516,15 +1612,31 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             const u64 layout_words[3] = {u64{c[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41 | u64{mip_count} << 52,
                                          u64{width} << 32 | height, stride | texture_decode_bits(c) << 32};
             const u64 seed = XXH3_64bits(layout_words, sizeof layout_words);
-            // A region's bytes hashed, or its last hash kept where the RAM write log saw no store to it.
-            const auto region_key = [&](u32 at, u32 n, u64 region_seed) {
-                return kept_region_key(*idx, idx->run, ram, ram_size, at, n, region_seed, "a texture", idx->log_kept, idx->hashed);
-            };
-            u64 key = region_key(address, bytes, seed);
-            if (mip_count) key ^= region_key(mip_address, mip_bytes, seed + 1) * 0xC2B2AE3D27D4EB4Full + mip_count;
+            // Which of its bytes its texels come from, by its shape (a 3D texture's: all). XBOX360_TEXEL_KEYS=0 (a test switch): all.
+            static const bool by_texels = !(test_env("XBOX360_TEXEL_KEYS") && test_env("XBOX360_TEXEL_KEYS")[0] == '0');
+            u32 map = 0;
+            if (by_texels && dimension != 2) {
+                const u64 words[2] = {seed, u64{base_x} | u64{base_y} << 16 | u64{(c[5] >> 11) & 1} << 32 | u64{(c[4] >> 6) & 0xf} << 33};
+                const u64 shape = XXH3_64bits(words, sizeof words);
+                if (idx->texel_map_of.size() > 65536) idx->texel_map_of.clear(), idx->texel_maps.clear(), std::fill(idx->known.begin(), idx->known.end(), texture_index::known_texture{});
+                const auto [found, is_new] = idx->texel_map_of.try_emplace(shape, 0u);
+                if (is_new) {
+                    texel_map made = map_texels(format, pitch, width, height, base_x, base_y, tiled, faces, slice_gap, bytes, levels, mip_count, mip_bytes);
+                    made.salt = shape;
+                    if (!made.base.empty() || !made.mips.empty()) idx->texel_maps.push_back(std::move(made)), found->second = static_cast<u32>(idx->texel_maps.size());
+                }
+                map = found->second;
+            }
+            // Its bytes hashed, or its last hash kept where the RAM write log saw no store to them.
+            const u64 key = texture_key(*idx, ram, ram_size, address, bytes, seed, mip_address, mip_bytes, mip_count, map ? &idx->texel_maps[map - 1] : nullptr);
             out.texture_keys[slot] = key;
-            if (const auto have = idx->held.find(key); have != idx->held.end()) {
-                have->second.used = ++idx->use;
+            if (known && !mips_left) {
+                std::copy_n(c, 6, known->words.begin());
+                known->bytes = bytes, known->mip_bytes = mip_bytes, known->seed = seed, known->held = nullptr, known->epoch = 0;
+                known->dimension = static_cast<u8>(t.dimension), known->mip_count = static_cast<u8>(mip_count), known->map = map;
+            }
+            if (auto *const have = idx->held.find(key)) {
+                have->used = ++idx->use;
                 continue;
             }
             if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture (new key)", why, why_size)) return false;
@@ -1533,6 +1645,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // The renderer's from this draw on; the least recently used dropped past the limit.
             const u64 decoded = u64{width} * height * faces * 4 * (mip_count ? 4 : 3) / 3;
             idx->hold(key, decoded);
+            ++idx->textures_copied, idx->texture_bytes_copied += bytes + mip_bytes;
             continue;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "a texture", why, why_size)) return false;
@@ -1613,7 +1726,7 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     // A tessellated draw (VGT_OUTPUT_PATH_CNTL 0x2284's path_select 1, line, triangle or quad patches
     // 0x10-0x12; Halo 3's water, by Xenia's notes): tessellation is not modelled. Not drawn, loudly,
     // the game going on without it.
-    if ((out.reg(0x2284) & 3) == 1 && (out.initiator & 0x3f) >= 0x10 && (out.initiator & 0x3f) <= 0x12) {
+    if ((out.reg(CTX::VGT_OUTPUT_PATH_CNTL) & 3) == 1 && (out.initiator & 0x3f) >= 0x10 && (out.initiator & 0x3f) <= 0x12) {
         report_unmodelled("xenos draw", "a tessellated draw (patches): not drawn (tessellation is not modelled)", out.initiator & 0x3f);
         recorded = false;
         return true;
@@ -2155,8 +2268,19 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
     if (s->parsed)
         for (size_t n = 0; n < s->program.steps.size(); ++n) {
             const auto &st = s->program.steps[n];
-            if (st.what == UCODE::step::kind::vertex_fetch) s->vertex_steps.push_back(static_cast<u16>(n));
-            if (st.what == UCODE::step::kind::texture_fetch) s->texture_steps.push_back(static_cast<u16>(n));
+            if (st.what == UCODE::step::kind::vertex_fetch) {
+                const auto &f = st.vfetch;
+                s->vertex_steps.push_back(static_cast<u16>(n));
+                if (f.slot < 96) s->fetch_parts |= 1u << 2 * f.slot / command_registers::FETCH_PART;
+                s->vertex_reads.push_back({st.guard, f.offset, f.stride, f.format, f.exp_adjust, f.slot});
+            }
+            if (st.what == UCODE::step::kind::texture_fetch) {
+                s->texture_steps.push_back(static_cast<u16>(n));
+                if (st.tfetch.slot < 32)
+                    s->fetch_parts |= 1u << 6 * st.tfetch.slot / command_registers::FETCH_PART | 1u << (6 * st.tfetch.slot + 5) / command_registers::FETCH_PART;
+                s->texture_reads.push_back({st.guard, static_cast<u8>(st.tfetch.slot), static_cast<u8>(st.tfetch.dimension), st.tfetch.query});
+            }
+            if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask)) s->colour_writes.push_back({st.guard, st.op.vector_dest});
             if (st.what == UCODE::step::kind::alu && st.op.exporting && (st.op.vector_mask | st.op.scalar_mask)) s->colour_steps.push_back(static_cast<u16>(n));
             if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.query == 0 && st.tfetch.slot < 32) s->fetch_slots |= 1u << st.tfetch.slot;
             else if (st.what == UCODE::step::kind::alu) {
@@ -2169,6 +2293,8 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
                     }
             }
         }
+    for (u32 slot = 0; slot < 32; ++slot)
+        if (s->program.slot_filters[slot]) s->filter_slots |= 1u << slot;
     for (u32 i = 0; i < s->constants;) {
         if (!(s->constants_read[i >> 6] >> (i & 63) & 1)) {
             ++i;
@@ -2232,11 +2358,12 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
     out.initiator = initiator;
     out.take_context(file);
     out.take_constants(file, vs.get(), nullptr);
-    std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    out.fetch_taken = render_command::ALL_FETCH_PARTS;
+    out.take_fetch(file, out.fetch_taken);
     std::copy_n(file + UCODE::LOOP_BASE, UCODE::LOOP_COUNT, out.loops.begin());
     if (!shader_usable(vs, "vertex", why, why_size)) return false;
     out.vs = vs;
-    out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+    out.vs_met = vs->met(file + UCODE::BOOL_BASE);
     if (!copy_vertices(*vs, out.vs_met, nullptr, 0, ram, ram_size, out, why, why_size)) return false;
     if (!out.needs_settle && !copy_textures(*vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
     if (out.needs_settle) return true;
@@ -2278,7 +2405,12 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             info = (info & ~(0xfu << 16)) | (2u << 16);
         }
     }
-    std::copy_n(file + render_command::FETCH_BASE, render_command::FETCH_COUNT, out.fetch.begin());
+    {
+        // A draw's shaders' own; anything else reads a resolve's or a clear's rectangle by whichever slots it likes.
+        const u32 mode = file[CTX::RB_MODECONTROL] & 7;
+        out.fetch_taken = vs && ps && (mode == MODE_COLOR_DEPTH || mode == MODE_DEPTH) ? vs->fetch_parts | ps->fetch_parts : render_command::ALL_FETCH_PARTS;
+        out.take_fetch(file, out.fetch_taken);
+    }
     type_texture_constants(out.fetch.data(), vs, file);
     type_texture_constants(out.fetch.data(), ps, file);
     out.capture_parts[4] += static_cast<u32>(part_ticks() - setup_from);
@@ -2364,8 +2496,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     // texels and filters those (texture_as16). Unsigned, biased and gamma components keep that
     // precision (xenos_texel_signs converts the filtered value itself); signed ones and the integer
     // number format are taken from the filtered value rounded to a byte, as the 8-bit formats' are.
-    for (u32 slot = 0; slot < 32; ++slot) {
-        const u32 *c = &out.fetch[6 * slot];
+    for (u32 left = (vs ? vs->fetch_slots : 0) | (ps ? ps->fetch_slots : 0); left; left &= left - 1) {
+        const u32 *c = &out.fetch[6 * static_cast<u32>(std::countr_zero(left))];
         if ((c[0] & 3) != 2 || !texture_as16(c[1] & 0x3f)) continue;
         bool rounded = c[3] & 1;
         for (u32 k = 0; k < 4; ++k) rounded |= ((c[0] >> (2 + 2 * k)) & 3) == 1;
@@ -2394,11 +2526,12 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         if (!shader_usable(vs, "vertex", why, why_size) || !shader_usable(ps, "pixel", why, why_size)) return false;
         out.vs = vs;
         out.ps = ps;
-        out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
-        out.ps_met = UCODE::guards_met(ps->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+        out.vs_met = vs->met(file + UCODE::BOOL_BASE);
+        out.ps_met = ps->met(file + UCODE::BOOL_BASE);
         // The shaders' own texture filters (UCODE::program::slot_filters) in place of their fetch
         // constants' (the pixel shader's where both fetch a slot).
-        for (u32 slot = 0; slot < 32; ++slot) {
+        for (u32 left = ps->filter_slots | vs->filter_slots; left; left &= left - 1) {
+            const u32 slot = static_cast<u32>(std::countr_zero(left));
             const u16 f = ps->program.slot_filters[slot] ? ps->program.slot_filters[slot] : vs->program.slot_filters[slot];
             u32 *c = &out.fetch[6 * slot];
             if (f && (c[0] & 3) == 2) UCODE::apply_fetch_filters(c, f);
@@ -2407,8 +2540,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
         // The command keeps the normalised mask in RB_COLOR_MASK's place.
         u32 written = 0;
-        for (const u16 n : ps->colour_steps)
-            if (const auto &st = ps->program.steps[n]; UCODE::runs(st, out.ps_met)) written |= 0xfu << (4 * st.op.vector_dest);
+        for (const auto &w : ps->colour_writes)
+            if (shader::runs(w.guard, out.ps_met)) written |= 0xfu << (4 * w.target);
         out.reg_of(CTX::RB_COLOR_MASK) &= written;
         {
             const part_timer timed{out.capture_parts[5]};
@@ -2438,12 +2571,13 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
                 const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
                 const u32 how[4] = {bytes, out.index_32, out.index_endian & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
                 const u64 seed = XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
+                texture_index::recent_key *region = nullptr;
                 const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, seed, "an index buffer",
-                                                idx->buffers_kept, idx->buffers_hashed);
-                if (const auto have = idx->held_buffers.find(key); have != idx->held_buffers.end()) {
+                                                idx->buffers_kept, idx->buffers_hashed, &region);
+                if (auto *const have = idx->held_of(idx->held_buffers, key, region)) {
                     out.index_key = key;
-                    out.index_least = have->second.least, out.index_most = have->second.most;
-                    idx->touch_buffer(have->second);
+                    out.index_least = have->least, out.index_most = have->most;
+                    idx->touch_buffer(*have);
                 } else {
                     if (!copy_memory(ram, ram_size, at, bytes, out, out.indices, "an index buffer", why, why_size)) return false;
                     if (seen_before(*idx, key)) {
@@ -2462,7 +2596,7 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     if (mode == MODE_COPY) {
         if (!shader_usable(vs, "vertex", why, why_size)) return false;
         out.vs = vs;
-        out.vs_met = UCODE::guards_met(vs->program, std::span<const u32, UCODE::BOOL_COUNT>(file + UCODE::BOOL_BASE, UCODE::BOOL_COUNT));
+        out.vs_met = vs->met(file + UCODE::BOOL_BASE);
         return capture_resolve(ram, ram_size, out, recorded, why, why_size);
     }
     return fail(why, why_size, "a draw in an EDRAM mode other than colour-and-depth, depth and copy", out.reg(CTX::RB_MODECONTROL));

@@ -47,6 +47,7 @@ void vp_wake(unsigned vp);
 bool vp_kick(unsigned vp);
 void vp_set_deadline(uint64_t counter);
 void set_vp_kick_handler(void (*fn)(void *opaque, uint64_t pc), void *opaque);
+constexpr unsigned max_vps = 16;
 // The calling thread's VP (0 before it is bound), and whether it is bound.
 unsigned current_vp();
 bool set_fault_handler(void *opaque, fault_handler handler);
@@ -86,6 +87,13 @@ uint64_t generation();
 bool initialized();
 struct memory_stats { uint64_t faults{}, mappings{}, table_bytes{}, service_flushes{}; };
 memory_stats get_memory_stats();
+// Page-table edits between hold_edits(true) and hold_edits(false), by one thread, reach the other VPs together, before the second
+// returns: one flush asked of each and waited for. The tables' lock is held between them, interrupts off inside the VM: briefly.
+void hold_edits(bool on);
+// Edits the other VPs saw by their flush vectors (and the vectors sent) and by being stopped, those with no other awake, and the
+// flushes at an entry (host_flushes: KVM's runtime alone has them).
+struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, flushes_sent{}, entry_flushes{}, host_flushes{}; };
+vp_stats get_vp_stats();
 bool add_runtime_modules();
 // Whether the CPU has AVX: its fault entries and exits keep the YMM upper halves, else _sse ones do without. Set once,
 // before the VP first runs. Resume through resume_fault_context, which picks the exit.
@@ -137,6 +145,9 @@ fpu_guard_stats get_fpu_guard_stats();
 uint64_t guest_counter();
 uint64_t guest_counter_frequency();
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us);
+// On the host: asleep for `ns`, to within microseconds below 2 ms, half a millisecond above. Windows' own Sleep, which the C++
+// library's sleep_for comes to, goes by the system's timer: 50 us asked for were 12 to 15 ms (1 to 2 with the timer raised).
+void host_sleep(uint64_t ns);
 void schedule_service_timer(uint64_t compare);
 void unschedule_service_timer();
 void wait_until(uint64_t counter);

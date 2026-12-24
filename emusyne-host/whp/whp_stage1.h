@@ -12,6 +12,10 @@ public:
     // remote false: no other VP holds a translation of it (a VP's own guard page), so none is stopped.
     bool protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident, bool remote = true);
     bool unmap(uint64_t va, size_t bytes, bool resident);
+    // Edits between hold(true) and hold(false), by one thread, reach the other VPs together, before the second returns. The
+    // tables' lock is held between them (this thread's own edits, a fault's among them, go on under it), interrupts off
+    // inside the VM: briefly.
+    void hold(bool on);
     bool translate(uint64_t va, uint64_t &pa, uint64_t &flags) const;
     uint64_t *leaf_entry(uint64_t va) const;
     uint64_t root_physical() const { return physical_; }
@@ -23,10 +27,14 @@ public:
     // Bumped by every change to a present entry, whoever made it: a VP whose TLB was filled at an older
     // generation reloads CR3 before it runs again (the VP that made a resident edit invalidated its own).
     uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
+    const std::atomic<uint64_t> *generation_at() const { return &generation_; }
     // Other VPs' TLBs after an edit that took a right away or moved a page (x86 has no broadcast invalidation): called
-    // with the edit's generation, under the tables' lock, before the edit returns. A right added needs nothing: a stale
-    // entry's fault is spurious, and the fault invalidates it.
-    void (*remote_invalidate)(uint64_t generation){};
+    // with the edit's generation and how many of its steps are the edit's own, under the tables' lock, before the edit
+    // returns. A right added needs nothing: a stale entry's fault is spurious, and the fault invalidates it.
+    void (*remote_invalidate)(uint64_t generation, uint64_t steps){};
+    // Called over and over inside the VM while the lock is another's: its holder may wait for this VP to flush, whose
+    // interrupts are off here.
+    void (*while_waiting)(){};
     // Called inside the VM after the lock's release (a kick deferred while this thread's VM side held it).
     void (*after_release)(){};
 private:
@@ -41,6 +49,9 @@ public:
 private:
     std::atomic<uint64_t> generation_{0};
     friend struct stage1_lock;
+    // hold's (the lock's holder's): under way, the edits' steps so far, the interrupt flag as it found it.
+    bool held_{};
+    uint64_t held_steps_{}, held_flags_{};
     uint64_t *pool_{};
     uint64_t physical_{};
     size_t capacity_{}, used_{};

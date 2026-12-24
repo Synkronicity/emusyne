@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <span>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "helpers/int.h"
+#include "xenos_texture.h"
 #include "xenos_ucode.h"
 
 // Draw capture for the renderer (XENOS_GPU_PLAN.md, "The renderer"), as NV2X's render commands: the
@@ -51,6 +53,8 @@ struct shader {
     char refused[240]{};
     // The texture slots its fetches sample (query 0, a result from the image): a bit each.
     u32 fetch_slots{};
+    u32 fetch_parts{}; // the parts of the fetch constants its fetches read (command_registers::take_fetch)
+    u32 filter_slots{}; // those with a filter of the shader's own (UCODE::program::slot_filters)
     // Whether it may discard a pixel (a kill among its instructions).
     bool kills{};
     // The float constants it reads of its 256: those before this one (all where it indexes them by a register).
@@ -67,6 +71,39 @@ struct shader {
     // The steps (by their place in the program) that fetch vertices, fetch textures, and export a colour: the capture asks for
     // each at every draw, and a shader has a few of them among tens of steps.
     std::vector<u16> vertex_steps, texture_steps, colour_steps;
+    // What a capture reads of each, together: a step is a few lines of 64 bytes, and tens of them were read for every draw.
+    struct vertex_read {
+        i32 guard;
+        u32 offset, stride, format;
+        i32 exp_adjust;
+        u32 slot;
+    };
+    struct texture_read {
+        i32 guard;
+        u8 slot, dimension, query;
+    };
+    struct colour_write {
+        i32 guard;
+        u32 target;
+    };
+    std::vector<vertex_read> vertex_reads;
+    std::vector<texture_read> texture_reads;
+    std::vector<colour_write> colour_writes;
+    // The guards the boolean constants meet (UCODE::guards_met), and the last ones asked for (the command processor's thread's
+    // alone, or a replay's).
+    [[nodiscard]] u64 met(const u32 *booleans) const {
+        if (program.guards.empty()) return 0;
+        if (!met_known || std::memcmp(met_for.data(), booleans, sizeof met_for)) {
+            std::memcpy(met_for.data(), booleans, sizeof met_for);
+            last_met = UCODE::guards_met(program, std::span<const u32, UCODE::BOOL_COUNT>(met_for));
+            met_known = true;
+        }
+        return last_met;
+    }
+    static bool runs(i32 guard, u64 met) { return guard < 0 || ((met >> guard) & 1); }
+    mutable std::array<u32, UCODE::BOOL_COUNT> met_for{};
+    mutable u64 last_met{};
+    mutable bool met_known{};
     // fetches_by_vertex_index's last answer, and the guards met it was for (the command processor's thread's alone).
     mutable u64 by_index_met{};
     mutable i8 by_index{-1};
@@ -98,7 +135,8 @@ constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 
               PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208, PA_SU_VTX_CNTL = 0x2302, RB_COPY_CONTROL = 0x2318,
               RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231a, RB_COPY_DEST_INFO = 0x231b, RB_DEPTH_CLEAR = 0x231d,
               RB_COLOR_CLEAR = 0x231e, RB_COLOR_CLEAR_LO = 0x231f, VGT_MULTI_PRIM_IB_RESET_INDX = 0x2103, RB_ALPHA_REF = 0x210e, RB_COLOR1_INFO = 0x2003,
-              RB_BLENDCONTROL1 = 0x2209, SQ_CONTEXT_MISC = 0x2181;
+              RB_BLENDCONTROL1 = 0x2209, SQ_CONTEXT_MISC = 0x2181, PA_SC_SCREEN_SCISSOR_TL = 0x200e, RB_BLEND_RED = 0x2105,
+              VGT_OUTPUT_PATH_CNTL = 0x2284;
 // Render target i's RB_COLOR_INFO (RB_COLOR1_INFO-RB_COLOR3_INFO from 1) and RB_BLENDCONTROL (RB_BLENDCONTROL1-3 at 0x2209).
 constexpr u32 color_info(u32 i) { return i ? RB_COLOR1_INFO - 1 + i : RB_COLOR_INFO; }
 constexpr u32 blend_control(u32 i) { return i ? RB_BLENDCONTROL1 - 1 + i : RB_BLENDCONTROL0; }
@@ -178,24 +216,109 @@ struct command_slots {
     }
 };
 
+// The capture's parts timed for XBOX360_GUEST_PROFILE's report: a build of one's own (the counter read some twenty times a draw
+// was a thirtieth of the command processor's time).
+inline constexpr bool CAPTURE_TIMES = false;
+
+[[gnu::error("a register a command does not keep: command_registers::KEPT")]] void register_not_kept();
 // The registers at the command, written whole by each capture that has any.
 struct command_registers {
-    // The registers at the command: the context (0x2000-0x23FF), the float constants
-    // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
+    // The registers at the command: of the context (0x2000-0x23FF) those anything reads of a command (KEPT: a draw's whole
+    // context, 2 KB copied and read back from as many places, was a twentieth of the command processor's time), the float
+    // constants (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
     // constants (0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two).
     static constexpr u32 CONTEXT_BASE = 0x2000, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
                          FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
-    // (Of each 128 registers of the context only the first 64 are the chip's: those kept.)
-    static constexpr u32 context_at(u32 index) { return ((index >> 7) & 7) << 6 | (index & 63); }
-    std::array<u32, 512> context{};
+    struct run {
+        u32 first, count;
+    };
+    static constexpr std::array<run, 11> KEPT{{
+        {CTX::RB_SURFACE_INFO, 6}, // to RB_COLOR3_INFO
+        {CTX::PA_SC_SCREEN_SCISSOR_TL, 2},
+        {CTX::PA_SC_WINDOW_OFFSET, 3},
+        {CTX::VGT_INDX_OFFSET, 7}, // VGT_MULTI_PRIM_IB_RESET_INDX, RB_COLOR_MASK, RB_BLEND_RED to RB_BLEND_ALPHA
+        {CTX::RB_STENCILREFMASK_BF, 9}, // RB_STENCILREFMASK, RB_ALPHA_REF, the viewport's six
+        {CTX::SQ_PROGRAM_CNTL, 2},
+        {CTX::RB_DEPTHCONTROL, 12}, // to RB_BLENDCONTROL3
+        {CTX::VGT_OUTPUT_PATH_CNTL, 1},
+        {CTX::PA_SU_VTX_CNTL, 1},
+        {CTX::RB_COPY_CONTROL, 8}, // to RB_COLOR_CLEAR_LO
+        {CTX::PA_SU_POLY_OFFSET_FRONT_SCALE, 4},
+    }};
+    static constexpr u32 KEPT_COUNT = [] {
+        u32 n = 0;
+        for (const run &r : KEPT) n += r.count;
+        return n;
+    }();
+    static constexpr u8 NOT_KEPT = 0xff;
+    // Where each register of the context is among those kept.
+    static constexpr std::array<u8, 0x400> KEPT_AT = [] {
+        std::array<u8, 0x400> at{};
+        at.fill(NOT_KEPT);
+        u8 n = 0;
+        for (const run &r : KEPT)
+            for (u32 i = 0; i < r.count; ++i) at[r.first + i - CONTEXT_BASE] = n++;
+        return at;
+    }();
+    static constexpr u32 context_at(u32 index) { return KEPT_AT[index - CONTEXT_BASE]; }
+    std::array<u32, KEPT_COUNT> context{};
     void take_context(const u32 *file) {
-        for (u32 b = 0; b < 8; ++b) std::copy_n(file + CONTEXT_BASE + 128 * b, 64, context.begin() + 64 * b);
+        u32 *to = context.data();
+        [&]<size_t... R>(std::index_sequence<R...>) {
+            ((__builtin_memcpy(to, file + KEPT[R].first, 4 * KEPT[R].count), to += KEPT[R].count), ...);
+        }(std::make_index_sequence<KEPT.size()>{});
     }
+    // Sixteen words a part, a bit each: a draw's are those its shaders' slots lie in (shader::fetch_parts), the rest as an
+    // earlier use of the place left them.
+    static constexpr u32 FETCH_PART = 16, ALL_FETCH_PARTS = (1u << FETCH_COUNT / FETCH_PART) - 1;
     std::array<u32, FETCH_COUNT> fetch{};
+    void take_fetch(const u32 *file, u32 parts) {
+        for (; parts; parts &= parts - 1) {
+            const u32 at = FETCH_PART * static_cast<u32>(std::countr_zero(parts));
+            __builtin_memcpy(fetch.data() + at, file + FETCH_BASE + at, 4 * FETCH_PART);
+        }
+    }
     // The loop constants (UCODE::LOOP_BASE), which both shaders' loops read.
     std::array<u32, 32> loops{};
-    [[nodiscard]] u32 reg(u32 index) const { return context[context_at(index)]; }
-    [[nodiscard]] u32 &reg_of(u32 index) { return context[context_at(index)]; }
+    [[nodiscard, gnu::always_inline]] u32 reg(u32 index) const {
+        if (__builtin_constant_p(context_at(index) == NOT_KEPT) && context_at(index) == NOT_KEPT) register_not_kept();
+        return context[context_at(index)];
+    }
+    [[nodiscard, gnu::always_inline]] u32 &reg_of(u32 index) {
+        if (__builtin_constant_p(context_at(index) == NOT_KEPT) && context_at(index) == NOT_KEPT) register_not_kept();
+        return context[context_at(index)];
+    }
+};
+
+// Words written once each, none cleared first, their memory kept for the next use.
+class word_list {
+public:
+    word_list() = default;
+    word_list(const word_list &o) { *this = o; }
+    word_list(word_list &&o) noexcept : words(std::move(o.words)), count(std::exchange(o.count, 0)), room(std::exchange(o.room, 0)) {}
+    word_list &operator=(const word_list &o) {
+        if (this != &o) std::copy_n(o.data(), o.count, remake(o.count));
+        return *this;
+    }
+    word_list &operator=(word_list &&o) noexcept {
+        words = std::move(o.words), count = std::exchange(o.count, 0), room = std::exchange(o.room, 0);
+        return *this;
+    }
+    // `n` words to be written, what was there gone.
+    u32 *remake(u32 n) {
+        if (n > room) room = std::max(n, 2 * room), words.reset(new u32[room]);
+        count = n;
+        return words.get();
+    }
+    [[nodiscard]] const u32 *data() const { return words.get(); }
+    u32 operator[](size_t n) const { return words[n]; }
+    [[nodiscard]] size_t size() const { return count; }
+    [[nodiscard]] bool empty() const { return !count; }
+    void clear() { count = 0; }
+
+private:
+    std::unique_ptr<u32[]> words;
+    u32 count{}, room{};
 };
 
 // The rest, put back to these values for each use.
@@ -206,9 +329,10 @@ struct command_fields {
     // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
     enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
     std::shared_ptr<const shader> vs, ps;
+    u32 fetch_taken{}; // the parts of the fetch constants it has (command_registers::take_fetch)
     // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
     // (All 8 KB copied for each draw, twice, had been a tenth of the command processor's time in Red Dead Redemption's town.)
-    std::vector<u32> alu;
+    word_list alu;
     u32 alu_vs{};
     // Appended, not resized and copied over: resize's zero fill was ~8% of the command processor's thread in the town.
     // The shaders the constants were taken for (their runs say where each lies): put_constants follows these, not vs and ps.
@@ -216,17 +340,19 @@ struct command_fields {
     void take_constants(const u32 *file, const shader *vs_of, const shader *ps_of) {
         taken_vs = vs_of, taken_ps = ps_of;
         const u32 *vs_from = file + command_registers::ALU_BASE, *ps_from = vs_from + command_registers::ALU_COUNT / 2;
-        alu.clear();
         u32 words = 0;
         for (const shader *s : {vs_of, ps_of})
             if (s)
                 for (const auto &[first, count] : s->constant_runs) words += 4u * count;
-        alu.reserve(words);
-        if (vs_of)
-            for (const auto &[first, count] : vs_of->constant_runs) alu.insert(alu.end(), vs_from + 4 * first, vs_from + 4 * (first + count));
-        alu_vs = static_cast<u32>(alu.size());
-        if (ps_of)
-            for (const auto &[first, count] : ps_of->constant_runs) alu.insert(alu.end(), ps_from + 4 * first, ps_from + 4 * (first + count));
+        u32 *to = alu.remake(words);
+        // (Four words at a time: the runs are a few constants long, too short to call for.)
+        const auto take = [&](const shader *s, const u32 *from) {
+            for (const auto &[first, count] : s->constant_runs)
+                for (const u32 *at = from + 4 * first, *end = at + 4 * count; at < end; at += 4, to += 4) __builtin_memcpy(to, at, 16);
+        };
+        if (vs_of) take(vs_of, vs_from);
+        alu_vs = static_cast<u32>(to - alu.data());
+        if (ps_of) take(ps_of, ps_from);
     }
     // Into 512 of four words each, the vertex shader's first, each run at its place (those neither reads left as they are
     // there).
@@ -235,12 +361,12 @@ struct command_fields {
         const u32 *from = alu.data();
         if (taken_vs)
             for (const auto &[first, count] : taken_vs->constant_runs) {
-                std::memcpy(block + 16 * size_t{first}, from, 16 * size_t{count});
+                for (u32 i = 0; i < count; ++i) __builtin_memcpy(block + 16 * (size_t{first} + i), from + 4 * i, 16);
                 from += 4 * count;
             }
         if (taken_ps)
             for (const auto &[first, count] : taken_ps->constant_runs) {
-                std::memcpy(block + 2 * size_t{command_registers::ALU_COUNT} + 16 * size_t{first}, from, 16 * size_t{count});
+                for (u32 i = 0; i < count; ++i) __builtin_memcpy(block + 2 * size_t{command_registers::ALU_COUNT} + 16 * (size_t{first} + i), from + 4 * i, 16);
                 from += 4 * count;
             }
     }
@@ -312,7 +438,7 @@ struct command_fields {
     // Its capture's time (the counter's ticks) by part, for the profile: vertex buffers, textures, the index buffer, a
     // resolve's destination; the command's set-up (registers, fetch constants); the shaders' constants; a draw's
     // capture whole (its vertex buffers and textures within it); a resolve's capture whole.
-    std::array<u32, 8> capture_parts{};
+    std::array<u32, 8> capture_parts{}; // (CAPTURE_TIMES)
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
@@ -329,9 +455,6 @@ struct command_fields {
     // Kept, and the CPU keeps coming back for this memory (core::early_encode): its bytes made in RAM's layout with its
     // batch, not put off until something reads them, so a release waits only for that batch.
     bool encode_now{};
-    // Kept, and small, where the CPU reads without asking whether the GPU is done (core::lands): its bytes go into RAM with
-    // its batch besides, and a write that says the GPU has come this far waits for them.
-    bool land{};
     // Carried on (chain): pages of its destination the CPU had taken back from the GPU copy (cp_port::keep_pages), with
     // RAM's bytes as they were trapped again: newer than the copy's, laid over them before it is encoded.
     struct ram_page {
@@ -404,6 +527,9 @@ struct render_command : command_slots, command_registers, command_fields {
     [[nodiscard]] bool depth_resolve() const { return what == kind::resolve && resolve_source() == 4; }
     // As new but for the registers, the memory of its lists kept.
     void reset() {
+        if (!std::exchange(fresh, false)) clear();
+    }
+    void clear() {
         clear_slots();
         auto constants = std::move(alu);
         auto copies = std::move(memory);
@@ -412,6 +538,55 @@ struct render_command : command_slots, command_registers, command_fields {
         alu = std::move(constants), memory = std::move(copies);
     }
     render_command *next_spare{}; // command_list's
+    // Cleared by whoever gave it back (command_list), and not captured into since: the capture's reset has nothing to clear.
+    bool fresh{};
+
+    // Its lines asked for ahead of their use, all at once. A record is ~100 lines of 64 bytes, long out of the caches when the
+    // renderer comes to it (the capturing thread runs a queue of batches ahead), and used again for the next capture as late:
+    // each line was waited for by itself, from memory that the GPU keeps busy too (a flag read of each of a batch's commands
+    // took 1,300 cycles a command, Red Dead Redemption's town).
+    // For the renderer: what it reads of a draw. The slots' lines are those a draw's own slots are in, so its masks are read:
+    // ask for those (ahead_masks) a few commands sooner.
+    void ahead_masks() const {
+        __builtin_prefetch(&vertex_slots);
+        ask(static_cast<const command_fields *>(this), sizeof(command_fields));
+    }
+    void ahead() const {
+        ask(&context, sizeof context);
+        for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
+        ask(&loops, sizeof loops);
+        for (u32 w = 0; w < 3; ++w)
+            if (vertex_slots[w])
+                for (const u32 n : {32 * w + static_cast<u32>(std::countr_zero(vertex_slots[w])), 32 * w + 31 - static_cast<u32>(std::countl_zero(vertex_slots[w]))})
+                    __builtin_prefetch(&vertices[n]), __builtin_prefetch(&vertex_skip[n]), __builtin_prefetch(&vertex_keys[n]), __builtin_prefetch(&vertex_bytes[n]);
+        if (texture_slots) {
+            const u32 top = 31 - static_cast<u32>(std::countl_zero(texture_slots));
+            for (u32 n = 0; n <= top; n += 8) __builtin_prefetch(&texture_keys[n]);
+            for (u32 n = 0; n <= top; n += 16)
+                for (const void *at : std::initializer_list<const void *>{&textures[n], &texture_mips[n], &texture_links[n], &texture_link_view[n], &texture_pending[n],
+                                                                          &texture_overlay_begin[n], &texture_overlay_end[n]})
+                    __builtin_prefetch(at);
+        }
+        ask(alu.data(), std::min<size_t>(4 * alu.size(), 1024));
+        if (!memory.empty()) __builtin_prefetch(memory.data());
+    }
+    // For the capture: what it writes of any draw.
+    void ahead_to_write() const {
+        ask<1>(&context, sizeof context), ask<1>(&loops, sizeof loops);
+        for (const u32 n : {0u, 16u, 32u, 160u, 176u}) __builtin_prefetch(&fetch[n], 1); // (where most draws' are)
+        ask<1>(static_cast<const command_fields *>(this), sizeof(command_fields));
+        ask<1>(&vertex_slots, 64);
+        for (const void *at : std::initializer_list<const void *>{&vertices[80], &vertex_skip[80], &vertex_keys[88], &vertex_bytes[80], &textures, &texture_mips, &texture_keys,
+                                                                  &texture_keys[8], &texture_links, &texture_link_view, &texture_pending, &texture_overlay_begin, &texture_overlay_end})
+            __builtin_prefetch(at, 1);
+    }
+
+private:
+    template <int Write = 0>
+    static void ask(const void *from, size_t bytes) {
+        for (auto at = reinterpret_cast<uintptr_t>(from) & ~uintptr_t{63}, end = reinterpret_cast<uintptr_t>(from) + bytes; at < end; at += 64)
+            __builtin_prefetch(reinterpret_cast<const void *>(at), Write);
+    }
 };
 
 // Commands in order, each in a place of its own that it is captured into and never moved from; places are used again once
@@ -435,12 +610,16 @@ class command_list {
         if (!spares) return new render_command;
         render_command *c = spares;
         spares = std::exchange(c->next_spare, nullptr);
+        if (spares) spares->ahead_to_write();
         return c;
     }
     void give_back(size_t from) {
         if (from >= list.size()) return;
         render_command *first = nullptr, *last = list[from];
-        for (size_t n = from; n < list.size(); ++n) list[n]->reset(), list[n]->next_spare = first, first = list[n];
+        for (size_t n = from; n < list.size(); ++n) {
+            if (n + 4 < list.size()) list[n + 4]->ahead_masks();
+            list[n]->clear(), list[n]->fresh = true, list[n]->next_spare = first, first = list[n];
+        }
         list.resize(from);
         render_command *old = back_of->first.load(std::memory_order_relaxed);
         do last->next_spare = old;
@@ -497,10 +676,15 @@ public:
     void push_back(render_command &&c) {
         render_command *const to = take();
         *to = std::move(c);
-        to->next_spare = nullptr;
+        to->next_spare = nullptr, to->fresh = false;
         list.push_back(to);
     }
     void swap_places(size_t a, size_t b) { std::swap(list[a], list[b]); }
+    // For whoever goes through them in order, at command n: those to come asked for (render_command::ahead).
+    void look_ahead(size_t n) const {
+        if (n + 8 < list.size()) list[n + 8]->ahead_masks();
+        if (n + 4 < list.size()) list[n + 4]->ahead();
+    }
     void cut(size_t size) { give_back(size); } // those from `size` on given back
     void clear() { give_back(0); }
 };
@@ -614,7 +798,7 @@ public:
     };
     [[nodiscard]] const answer &about(u32 address, u32 bytes) const {
         if (stale) derive();
-        answer &a = answers[((address >> 12) * 0x9E3779B1u) >> 26];
+        answer &a = answers[((address ^ bytes << 5) * 0x9E3779B1u) >> 24];
         if (a.version == version && a.address == address && a.bytes == bytes) return a;
         a = {};
         a.address = address, a.bytes = bytes, a.version = version, a.one = true;
@@ -637,6 +821,11 @@ public:
                 if (p.region == a.region) a.lo = std::min<u64>(a.lo, p.begin), a.hi = std::max<u64>(a.hi, p.end);
         return a;
     }
+    // Counted up as the list changes: what was asked of it stands while this does.
+    [[nodiscard]] u32 version_now() const {
+        if (stale) derive();
+        return version;
+    }
     // Those not kept on the GPU (their bytes are RAM's once their job retires): whether any, the range they span, and the
     // least serial among them (~0: none): none has retired while the renderer's retired serial is below it.
     [[nodiscard]] bool any_unkept() const {
@@ -645,6 +834,11 @@ public:
     }
     [[nodiscard]] u64 unkept_from() const { return any_unkept() ? unkept_lo : ~0ull; }
     [[nodiscard]] u64 unkept_to() const { return any_unkept() ? unkept_hi : 0; }
+    // Whether any is a memory export's.
+    [[nodiscard]] bool any_exported() const {
+        if (stale) derive();
+        return exports;
+    }
     [[nodiscard]] u64 least_unkept_serial() const {
         if (stale) derive();
         return least_serial;
@@ -656,10 +850,10 @@ private:
     mutable std::vector<slim> slims_;
     mutable std::array<u64, 16384> covered{}; // a bit a 4 KB page of the 4 GB an address can name (RAM's: the first 2,048 words)
     mutable u64 first_word{1}, last_word{0};  // the words of `covered` with bits set (first > last: none)
-    mutable bool unkept{};
+    mutable bool unkept{}, exports{};
     mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
     mutable u32 version{}; // counted up as the list's derived things are made again: an answer is of one version
-    mutable std::array<answer, 64> answers{};
+    mutable std::array<answer, 256> answers{};
     void derive() const {
         if (!++version) {
             for (auto &a : answers) a = {};
@@ -668,8 +862,9 @@ private:
         for (u64 w = first_word; w <= last_word; ++w) covered[w] = 0;
         first_word = 1, last_word = 0;
         slims_.clear();
-        unkept = false, unkept_lo = ~0ull, unkept_hi = 0, least_serial = ~0ull;
+        unkept = false, unkept_lo = ~0ull, unkept_hi = 0, least_serial = ~0ull, exports = false;
         for (const auto &p : list) {
+            exports |= p.exported;
             slims_.push_back({p.begin, p.end, p.region, p.kept, p.gpu, p.exported, p.serial});
             if (!p.kept) {
                 unkept = true, unkept_lo = std::min<u64>(unkept_lo, p.begin), unkept_hi = std::max<u64>(unkept_hi, p.end);
@@ -803,10 +998,74 @@ struct renderer_port {
 // the renderer drops (drop_textures, applied after the batch that carries it), so a key found here
 // is in the renderer's cache when the draw that names it is drawn. Kept under the GPU's lock.
 struct texture_index {
+    // What the renderer holds under a key: its bytes, its last use (`use`, counted up), and an index buffer's least and greatest
+    // index (render_command::index_least).
     struct entry {
-        u64 bytes{}, used{};
+        u64 key{}, bytes{}, used{};
+        u32 least{~0u}, most{};
     };
-    std::unordered_map<u64, entry> held;
+    // By key, open addressing in one array of 16 bytes a slot. An entry stays where it is until it is let go, and its memory
+    // after that: whoever kept its address asks whether its key is still the one it knew (recent_key::held). No key is 0.
+    class held_table {
+    public:
+        [[nodiscard]] entry *find(u64 key) {
+            if (slots_.empty()) return nullptr;
+            for (size_t i = home(key);; i = (i + 1) & mask_) {
+                if (slots_[i].key == key) return &items_[slots_[i].at];
+                if (!slots_[i].key) return nullptr;
+            }
+        }
+        // A new one, or the one there.
+        entry &at(u64 key) {
+            if (entry *e = find(key)) return *e;
+            if (2 * (size_ + 1) > slots_.size()) grow();
+            u32 n = static_cast<u32>(items_.size());
+            if (spare_.empty()) items_.emplace_back();
+            else n = spare_.back(), spare_.pop_back();
+            place(key, n), ++size_;
+            entry &e = items_[n];
+            e = {};
+            e.key = key;
+            return e;
+        }
+        void erase(u64 key) {
+            if (slots_.empty()) return;
+            size_t i = home(key);
+            while (slots_[i].key != key) {
+                if (!slots_[i].key) return;
+                i = (i + 1) & mask_;
+            }
+            items_[slots_[i].at] = {}, spare_.push_back(slots_[i].at), --size_;
+            // Those after it that would no longer be reached move back.
+            for (size_t j = (i + 1) & mask_; slots_[j].key; j = (j + 1) & mask_)
+                if (((j - home(slots_[j].key)) & mask_) >= ((j - i) & mask_)) slots_[i] = slots_[j], i = j;
+            slots_[i] = {};
+        }
+        [[nodiscard]] size_t size() const { return size_; }
+
+    private:
+        struct slot {
+            u64 key{};
+            u32 at{};
+        };
+        [[nodiscard]] size_t home(u64 key) const { return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 20) & mask_; }
+        void place(u64 key, u32 at) {
+            size_t i = home(key);
+            while (slots_[i].key) i = (i + 1) & mask_;
+            slots_[i] = {key, at};
+        }
+        void grow() {
+            std::vector<slot> old(std::max<size_t>(1024, 2 * slots_.size()));
+            old.swap(slots_), mask_ = slots_.size() - 1;
+            for (const slot &s : old)
+                if (s.key) place(s.key, s.at);
+        }
+        std::vector<slot> slots_;
+        std::deque<entry> items_;
+        std::vector<u32> spare_;
+        size_t size_{}, mask_{};
+    };
+    held_table held;
     u64 held_bytes{}, use{};
     // Keys by address and layout: a texture read again is not hashed again. With the RAM write log
     // (helpers/ram_write_log.h) a key stands while the log says its pages are unwritten since its
@@ -874,36 +1133,88 @@ struct texture_index {
     // Keys the write log has vouched for, by region (kept_region_key's `where`), each good while the log's count of changes and
     // this index's of what it forgot stand: a picture asks for a key of the same few thousand regions tens of thousands of
     // times, and each had been looked up and its pages asked for one by one. XBOX360_RECENT_KEYS=0 (a test switch): none.
-    struct recent_key {
-        u64 where{}, changes{~u64{}}, key{};
+    // Where the log's count has moved on, the region's own pages are asked about, by its key's stamp (0: none; ask as before).
+    // Two in a set, the newer first; a line of the cache each, with what the key leads to: a draw's buffer had been looked up
+    // in this, in buffer_run (48 MB), in the held buffers' node map, and moved in a list of all of them.
+    struct alignas(64) recent_key {
+        u64 where{}, changes{~u64{}}, key{}, stamp{};
+        entry *held{}; // what is held under the key its region was last asked for with (held_of), if its key is still that
         u32 bytes{}, forgotten{};
     };
-    static constexpr size_t RECENT_KEYS = 4096;
+    static constexpr u32 RECENT_SETS_LOG2 = 13;
     std::vector<recent_key> recent;
+    // The entry of `table` under `key`, by the region's record where that knows it.
+    static entry *held_of(held_table &table, u64 key, recent_key *region) {
+        if (region && region->held && region->held->key == key) return region->held;
+        entry *const e = table.find(key);
+        if (region && e) region->held = e;
+        return e;
+    }
     u32 forgotten{};
     u64 key_recent{};
+    // What a fetch constant's texture comes to where its bytes are RAM's: their extent (its mips' too), its layout's hash and
+    // what is held under the key it last had. A picture's thousands of draws name the same few hundred constants again and
+    // again, and each had been worked out from its fields: a sixth of the command processor's time in Red Dead Redemption's
+    // town. By the constant and the fetch's own dimension, one in a set.
+    struct alignas(64) known_texture {
+        std::array<u32, 6> words{};
+        u32 bytes{}, mip_bytes{}; // (bytes 0: none here)
+        u64 seed{};
+        entry *held{}; // (if its key is still that)
+        u32 map{};     // its texel_map in texel_maps, one on (0: none)
+        u8 dimension{}, mip_count{};
+        u64 epoch{}; // while this is the index's, it is what `held` holds, under its key (0: not known to be)
+    };
+    static_assert(sizeof(known_texture) == 64);
+    // Moved on by whatever may change a known texture's answer: a store the write log saw, another pending resolve, a texture
+    // let go. Between most draws nothing does, and each texture of each draw had asked the pending resolves, the log and the
+    // regions' records again, waiting for memory each time.
+    u64 epoch{1}, epoch_changes{~u64{}};
+    u32 epoch_pending{};
+    u64 epoch_now(u64 changes, u32 pending) {
+        if (changes != epoch_changes || pending != epoch_pending) epoch_changes = changes, epoch_pending = pending, ++epoch;
+        return epoch;
+    }
+    u64 known_asked{}, known_stood{}; // known textures looked up; those the epoch answered
+    // Which bytes each shape of texture's texels come from (xenos_texture.h texel_map), by the shape's hash: made once each.
+    std::deque<texel_map> texel_maps;
+    std::unordered_map<u64, u32> texel_map_of; // (one on; 0: a shape whose bytes all count)
+    // Textures the renderer lacked: their bytes copied for it.
+    u64 textures_copied{}, texture_bytes_copied{};
+    // Regions hashed by their texels' ranges alone.
+    u64 ranges_hashed{};
+    static constexpr u32 KNOWN_LOG2 = 12;
+    std::vector<known_texture> known;
+    known_texture &known_at(const u32 *words, u32 dimension) {
+        if (known.empty()) known.resize(size_t{1} << KNOWN_LOG2);
+        u64 w[3];
+        __builtin_memcpy(w, words, sizeof w);
+        return known[((w[0] ^ std::rotl(w[1] * 0x9E3779B97F4A7C15ull, 23) ^ w[2] * 0xC2B2AE3D27D4EB4Full ^ dimension) * 0xD6E8FEB86659FD93ull) >> (64 - KNOWN_LOG2)];
+    }
     // What to drop first past the limit: (last use, key), the least first, each last use as it was when put here (a use since
     // is found as it comes up, and goes back in with that).
     std::priority_queue<std::pair<u64, u64>, std::vector<std::pair<u64, u64>>, std::greater<>> by_use;
     void hold(u64 key, u64 bytes) {
-        held[key] = {bytes, ++use};
+        auto &e = held.at(key);
+        e.bytes = bytes, e.used = ++use;
         held_bytes += bytes;
         by_use.emplace(use, key);
         added.push_back(key);
         if (const auto again = std::find(dropped.begin(), dropped.end(), key); again != dropped.end()) dropped.erase(again);
         while (held_bytes > LIMIT && held.size() > 1 && !by_use.empty()) {
             const auto [used, oldest] = by_use.top();
-            const auto it = held.find(oldest);
-            if (it != held.end() && it->second.used == used && oldest == key) break;
+            const entry *const it = held.find(oldest);
+            if (it && it->used == used && oldest == key) break;
             by_use.pop();
-            if (it == held.end()) continue; // taken back
-            if (it->second.used != used) {
-                by_use.emplace(it->second.used, oldest);
+            if (!it) continue; // taken back
+            if (it->used != used) {
+                by_use.emplace(it->used, oldest);
                 continue;
             }
-            held_bytes -= it->second.bytes;
+            held_bytes -= it->bytes;
             dropped.push_back(oldest);
-            held.erase(it);
+            held.erase(oldest);
+            ++epoch;
         }
     }
     // Dropped since the last command recorded: carried by the next one.
@@ -916,16 +1227,11 @@ struct texture_index {
     // ~750 MB of vertex copies a gigabyte copied, ~30 MB of them distinct); every draw had copied
     // its own, on the device thread and again on the render worker. Their keys, the bytes they
     // hold, and those dropped and added as above.
-    // They are many (tens of thousands: a draw's copy is the part of a buffer its indices reach), so
-    // their least recently used order is a list (touched and dropped in constant time), and their
-    // keys by place a map of their own, cleared past a million.
-    struct buffer_entry {
-        u64 bytes{};
-        std::list<u64>::iterator at;
-        u32 least{~0u}, most{}; // an index buffer's least and greatest index (render_command::index_least)
-    };
-    std::unordered_map<u64, buffer_entry> held_buffers;
-    std::list<u64> buffer_order; // least recently used first
+    // They are many (tens of thousands: a draw's copy is the part of a buffer its indices reach): their
+    // keys by place a map of their own, cleared past a million. What to drop first as the textures' (by_use):
+    // a use is a number written, not a move in a list of them all (four or five waits for memory, twice a draw).
+    held_table held_buffers;
+    std::priority_queue<std::pair<u64, u64>, std::vector<std::pair<u64, u64>>, std::greater<>> buffers_by_use;
     u64 held_buffer_bytes{};
     std::vector<u64> buffers_dropped, buffers_added;
     static constexpr size_t BUFFER_RUN_LIMIT = size_t{1} << 20;
@@ -937,25 +1243,25 @@ struct texture_index {
     // Vertex buffers kept by the RAM write log, and hashed.
     u64 buffers_kept{}, buffers_hashed{};
     static constexpr u64 BUFFER_LIMIT = u64{256} << 20;
-    void touch_buffer(buffer_entry &e) { buffer_order.splice(buffer_order.end(), buffer_order, e.at); }
+    void touch_buffer(entry &e) { e.used = ++use; }
     // RAM may have changed where the log cannot say: every region's key made again at its next read.
     void forget_reads() {
-        ++forgotten;
+        ++forgotten, ++epoch;
         run.clear();
         buffer_run.clear();
     }
     void take_back() {
         for (u64 key : added)
-            if (const auto it = held.find(key); it != held.end()) {
-                held_bytes -= it->second.bytes;
-                held.erase(it);
+            if (const entry *e = held.find(key)) {
+                held_bytes -= e->bytes;
+                held.erase(key);
+                ++epoch;
             }
         added.clear();
         for (u64 key : buffers_added)
-            if (const auto it = held_buffers.find(key); it != held_buffers.end()) {
-                held_buffer_bytes -= it->second.bytes;
-                buffer_order.erase(it->second.at);
-                held_buffers.erase(it);
+            if (const entry *e = held_buffers.find(key)) {
+                held_buffer_bytes -= e->bytes;
+                held_buffers.erase(key);
             }
         buffers_added.clear();
     }

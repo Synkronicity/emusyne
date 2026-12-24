@@ -1,5 +1,6 @@
 #pragma once
 
+#include "render/fence_watch.h"
 #include "helpers/int.h"
 #ifdef JSM_VULKAN
 #include <vulkan/vulkan.h>
@@ -67,6 +68,9 @@ struct dc_renderer {
     size_t queued_behind{};
     void complete(bool wait);
     void complete_within(u64 timeout_ns);
+    // The frame's fence waited for on `fences`' thread (render_worker's sleep); false where none is out.
+    bool watch_oldest();
+    std::unique_ptr<fence_watch> fences = std::make_unique<fence_watch>();
     [[nodiscard]] bool busy() const { return frame_pending; }
     [[nodiscard]] u64 submissions_made() const { return submitted_count; }
     [[nodiscard]] u64 submissions_completed() const { return completed_count; }

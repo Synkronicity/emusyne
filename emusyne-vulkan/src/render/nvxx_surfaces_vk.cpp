@@ -762,7 +762,10 @@ void NVxx_renderer::destroy_mip_chains() {
 }
 
 // Memory holds the pixels drawn there last in the rows that drawing laid them out in: a texture at
-// that drawing's pitch reads them as drawn, one at another pitch reads the same bytes as other rows.
+// that drawing's pitch reads them as drawn, one at another pitch reads the same bytes as other rows. So for a swizzled
+// texture of a swizzled drawing's size: Ghost Recon 2: Summit Strike draws a 256x256 color table, reads it, and draws a
+// 400x150 picture in rows there after; a batch that began between the first two read the second's rows as the table, and
+// the first player's half of the screen came out pink and green.
 void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &surface) {
     const u32 offset = surface.color_offset;
     gpu_surface *last = nullptr;
@@ -771,7 +774,7 @@ void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &s
     surface.drawn = ++draw_serial;
     ++surface.other_writes;
     surface.channels = gpu_surface::every_channel;
-    if (!last || last == &surface || last->pitch == surface.pitch) return;
+    if (!last || last == &surface || (last->pitch == surface.pitch && last->type == surface.type)) return;
     for (const auto &[key, depth] : depth_targets)
         if (depth.image && depth.zeta_offset == offset && depth.written > last->drawn) return;
     for (size_t i = 0; i < batch.commands.size(); ++i) {
@@ -783,9 +786,19 @@ void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &s
                 const auto &read = draw->stages[stage];
                 if (!((sampled >> stage) & 1) || !(read.control0 & (1u << 30)) || read.offset != offset) continue;
                 const NVxx::texture_layout layout = NVxx::layout_of(read);
-                if (!layout.linear) continue;
-                if (layout.pitch == surface.pitch) return;
-                if (layout.pitch == last->pitch && NVxx::texture_reads_target(layout.color, last->format)) {
+                if (!layout.linear) {
+                    const u32 texels = (read.format >> 20 & 0xf) | (read.format >> 24 & 0xf) << 8; // log2 of width, height
+                    const auto lies_so = [&](const gpu_surface &drawn) {
+                        return drawn.type == 2 && drawn.format >> 16 == texels && NVxx::texture_reads_target(layout.color, drawn.format);
+                    };
+                    if (lies_so(surface)) return;
+                    if (!lies_so(*last)) continue;
+                    last->drawn = ++draw_serial;
+                    ++last->other_writes;
+                    return;
+                }
+                if (surface.type == 1 && layout.pitch == surface.pitch) return;
+                if (last->type == 1 && layout.pitch == last->pitch && NVxx::texture_reads_target(layout.color, last->format)) {
                     last->drawn = ++draw_serial;
                     ++last->other_writes;
                     return;

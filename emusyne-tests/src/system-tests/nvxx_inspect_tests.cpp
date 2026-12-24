@@ -38,9 +38,9 @@ void clear(NVxx::core &gpu, u32 color) {
 }
 
 // A triangle into another target, its stage 0 reading the cleared one: the Inspector keeps that target as a seed.
-void read_target(NVxx::core &gpu) {
+void read_target(NVxx::core &gpu, const NVxx::graphics::surface_t &into = target_surface(drawn_target)) {
     NVxx::graphics::draw_capture_t draw{};
-    draw.surface_state = target_surface(drawn_target);
+    draw.surface_state = into;
     draw.prim = 5; // TRIANGLES
     draw.count = draw.records = 3;
     draw.slot.fill(-1);
@@ -128,6 +128,37 @@ int seed_at_flip(flip_kind kind) {
                  std::count(seed->pixels.begin(), seed->pixels.end(), drawn_after));
     return 1;
 }
+
+// Two sizes of one target, batch after batch: a screen drawn with its zeta buffer, then its upper half with none, as Ghost
+// Recon 2: Summit Strike draws its first player's half and that half's glow. Their images share the pixels, so neither is
+// put together from memory, where it would come back at the console's size. 0, 1 or 77 as above.
+int half_of_a_target() {
+    std::vector<u8> memory(1u << 20);
+    auto gpu = std::make_unique<NVxx::core>(NVxx::nv2a, static_cast<u32>(memory.size()));
+    gpu->port.context = &memory;
+    gpu->port.memory = [](void *context) { return static_cast<std::vector<u8> *>(context)->data(); };
+    gpu->port.backing_address = [](void *, u32 address) { return address; };
+    gpu->port.pending_published = [](void *) {};
+    gpu->reset();
+    NVxx_host_renderer host;
+    host.attach(*gpu);
+    host.render_sixths.store(2 * NVxx_renderer::scale_one);
+    clear(*gpu, shown);
+    for (u32 batch = 0; batch < 6; ++batch) {
+        NVxx::graphics::surface_t surface = target_surface(drawn_target);
+        if (batch & 1) {
+            surface.zeta_offset = 0;
+            surface.clip_h = side / 2;
+        }
+        read_target(*gpu, surface);
+        gpu->finish_renderer();
+        if (!gpu->host.renderer.finished) return 77;
+    }
+    if (!host.flush_overlaid_targets) return 0;
+    std::fprintf(stderr, "half of a target: put together from memory %llu times\n",
+                 static_cast<unsigned long long>(host.flush_overlaid_targets));
+    return 1;
+}
 }
 
 int main() {
@@ -140,6 +171,7 @@ int main() {
         }
         failed |= result;
     }
-    if (!failed) std::printf("nvxx inspect: seeds are read at the flip\n");
+    failed |= half_of_a_target();
+    if (!failed) std::printf("nvxx inspect: seeds are read at the flip; two sizes of a target share its pixels\n");
     return failed;
 }

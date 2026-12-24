@@ -31,10 +31,10 @@ inline bool dreamcast_resident() {
     const auto &host = host_capabilities();
     return host.resident && host.isa == host_memory::instruction_set::aarch64;
 }
-// The Xbox 360's adapter (hvf/x360_el1.cpp): Apple's EL1, and WHP's on x86-64.
+// The Xbox 360's adapter (hvf/x360_el1.cpp): Apple's EL1, and WHP's and KVM's on x86-64.
 inline bool x360_resident() {
     const auto &host = host_capabilities();
-#if defined(EMUSYNE_HAS_WHP)
+#if defined(EMUSYNE_HAS_WHP) || defined(EMUSYNE_HAS_KVM)
     return host.resident;
 #else
     return host.resident && host.isa == host_memory::instruction_set::aarch64;

@@ -106,6 +106,8 @@ const u32 RATES[4] = {24000, 32000, 44100, 48000};
 
 void xma_decoder::reset() {
     running = {};
+    pending = {};
+    left = left_to_job = left_to_cpu = 0;
     for (auto &c : contexts) c.reset();
     frames = broken = subframes = hits = 0;
     trace = std::getenv("XBOX360_XMA_TRACE") != nullptr;
@@ -173,6 +175,7 @@ void xma_decoder::stop(u32 word, u32 bits, bool clear, u8 *ram, u64 ram_size, u3
 
 void xma_decoder::service(u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
     now = at_time;
+    pending = {}; // (all of them running: served here)
     service_those(running, false, ram, ram_size, context_array);
 }
 
@@ -181,6 +184,48 @@ void xma_decoder::serve_kicked(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 co
     std::array<u32, 10> which{};
     which[word] = running[word] & bits;
     if (which[word]) service_those(which, true, ram, ram_size, context_array);
+}
+
+bool xma_decoder::decodes(u32 index, const u8 *ram, u64 ram_size, u32 context_array) const {
+    const u64 at = u64(context_array) + u64(index) * CONTEXT_BYTES;
+    if (index >= CONTEXTS || at + CONTEXT_BYTES > ram_size) return false;
+    const u32 w0 = be32(ram + at), w1 = be32(ram + at + 4), w9 = be32(ram + at + 36), blocks = field(w0, 22, 5);
+    if (!field(w1, 31, 1) || !blocks || !(field(w0, 20, 1) || field(w0, 21, 1))) return false;
+    u32 room = (field(w9, 0, 5) % blocks + blocks - field(w0, 27, 5) % blocks) % blocks;
+    if (!room) room = blocks;
+    return room / (field(w1, 29, 1) + 1) > (contexts[index] ? contexts[index]->pending : 0);
+}
+
+bool xma_decoder::leave_kicked(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
+    u32 later = 0;
+    for (u32 b = bits & running[word]; b; b &= b - 1) {
+        const u32 bit = static_cast<u32>(__builtin_ctz(b));
+        if (decodes(word * 32 + bit, ram, ram_size, context_array)) later |= 1u << bit;
+    }
+    pending[word] = (pending[word] & ~bits) | later;
+    if (const u32 at_once = bits & ~later) serve_kicked(word, at_once, ram, ram_size, context_array, at_time);
+    left += static_cast<u32>(__builtin_popcount(later));
+    return later != 0;
+}
+
+bool xma_decoder::serve_next(u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
+    for (u32 word = 0; word < pending.size(); ++word) {
+        if (!pending[word]) continue;
+        const u32 bit = pending[word] & -pending[word];
+        pending[word] &= ~bit;
+        ++left_to_job;
+        serve_kicked(word, bit, ram, ram_size, context_array, at_time);
+        return true;
+    }
+    return false;
+}
+
+void xma_decoder::serve_pending(u32 word, u32 bits, u8 *ram, u64 ram_size, u32 context_array, u64 at_time) {
+    const u32 owed = pending[word] & bits;
+    if (!owed) return;
+    pending[word] &= ~owed;
+    left_to_cpu += static_cast<u32>(__builtin_popcount(owed));
+    serve_kicked(word, owed, ram, ram_size, context_array, at_time);
 }
 
 // `alone`: on this thread, none of the machine's workers asked (the caller holds the machine's lock).

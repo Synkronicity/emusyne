@@ -51,9 +51,6 @@ struct cp_port {
     // The same, on, for resolve `serial`: `taken` gets the pages the CPU had taken back since an earlier one
     // (take_back), trapped again now: RAM's bytes there are newer than the copy's.
     void (*keep_pages)(void *, u32 begin, u32 end, u64 serial, std::vector<u32> *taken){};
-    // After it: that resolve lands (render_command::land). A CPU's load from those pages before the GPU has made them gets
-    // RAM as it is.
-    void (*land_pages)(void *, u32 begin, u32 end){};
     // The pages from `begin` to `end` put into RAM one by one where the renderer can at once (renderer_port::take_back),
     // and trapped no more: true where none is left kept. The rest needs release_kept.
     bool (*take_back)(void *, u32 begin, u32 end){};
@@ -283,19 +280,6 @@ public:
     // XBOX360_EARLY_ENCODE=0: none.
     std::array<u8, 0x2000> taken_back{};
     u64 encoded_early{};
-    // How often a CPU's load from each page stood waiting for a kept resolve the GPU was still making (note_late_read). The
-    // GPU's writes that say how far it has come wait for what they stand behind (late_writes), so a game that loads there all
-    // the same did not ask: a console hands it memory as it is, the last picture's result (Rise of the Tomb Raider reads its
-    // scene's brightness so, five loads a picture; its render thread stood a quarter of its time there, and the thread it
-    // shares a core with beside it). A small resolve to such a page lands from then on (render_command::land).
-    // XBOX360_LAND=0 (a test switch): waited for all the same.
-    std::array<std::atomic<u8>, 0x20000> late_reads{};
-    static constexpr u32 LATE_READS = 4, LAND_MOST = 0x10000;
-    std::atomic<u64> landed{0};
-    void note_late_read(u32 physical) {
-        if (std::atomic<u8> &n = late_reads[(physical >> 12) & 0x1ffff]; n.load(std::memory_order_relaxed) < LATE_READS) n.fetch_add(1, std::memory_order_relaxed);
-    }
-    [[nodiscard]] bool lands(u64 begin, u64 end) const;
     // The newest job handed to the renderer (a sampler's, on another thread).
     [[nodiscard]] u64 jobs_handed() const { return handed_job; }
     // Kept resolves whose destination's bytes the CPU had changed between their capture and their pages' trapping.
@@ -441,7 +425,11 @@ private:
     struct stream {
         u32 base{}, size{}, at{}, end{}, swap{};
         bool ring{};
+        const u8 *words{}; // where they lie, all of them in RAM (none: each read by itself, ram_read)
     };
+    [[nodiscard]] const u8 *words_of(u32 base, u32 count) const {
+        return !(base & 3) && port.ram && u64{base} + 4ull * count <= port.ram_size ? port.ram + base : nullptr;
+    }
     // An indirect buffer held at a WAIT_REG_MEM (its words from that packet on): resumed before the
     // ring, which has moved past the packet that called it. One level deep.
     stream held_ib{};
@@ -449,7 +437,19 @@ private:
     bool run(char *why, size_t why_size);
     // Runs an indirect buffer's stream to its end or a held wait (`held`, the stream kept).
     bool run_indirect(stream &s, bool &held, char *why, size_t why_size);
-    bool read(stream &s, u32 &word, char *why, size_t why_size);
+    bool read(stream &s, u32 &word, char *why, size_t why_size) {
+        if (!s.words || s.at == s.end) [[unlikely]] return read_slow(s, word, why, why_size);
+        __builtin_memcpy(&word, s.words + 4 * size_t{s.at}, 4);
+        switch (s.swap) {
+            case 0: break;
+            case 1: word = (word & 0x00ff00ffu) << 8 | (word >> 8 & 0x00ff00ffu); break;
+            case 2: word = __builtin_bswap32(word); break;
+            default: word = word << 16 | word >> 16; break;
+        }
+        if (++s.at == s.size && s.ring) s.at = 0;
+        return true;
+    }
+    bool read_slow(stream &s, u32 &word, char *why, size_t why_size);
     [[nodiscard]] const u8 *in_place(const stream &s, u32 count) const;
     bool write_registers(stream &s, u32 index, u32 count, char *why, size_t why_size);
     // The shaders last loaded from each place in RAM (by its address's hash): known again by comparing the words there.

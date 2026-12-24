@@ -18,6 +18,7 @@ enum shift_op : u8 { ROL, ROR, SHL = 4, SHR, SAR = 7 };
 struct mem {
     u8 base{NOREG}, index{NOREG}, scale{};
     i32 disp{}, pool{-1};
+    u8 seg{}; // a segment's prefix byte: the address the 32-bit sum of the rest, from that segment's base
 };
 constexpr mem at(u8 base, u32 disp = 0) { return {base, NOREG, 0, static_cast<i32>(disp)}; }
 constexpr mem at(u8 base, u8 index, u8 scale, i32 disp) { return {base, index, scale, disp}; }
@@ -59,6 +60,10 @@ struct assembler {
             fixes.push_back({pos(), static_cast<u32>(m.pool), pos() + 4 + imm_bytes});
             return put32(0);
         }
+        if (m.base == NOREG) { // (an address alone)
+            put8((r & 7) << 3 | 4), put8(0x25);
+            return put32(static_cast<u32>(m.disp));
+        }
         const u32 base = m.base & 7;
         const bool sib = m.index != NOREG || base == 4;
         const u32 mod = m.disp == 0 && base != 5 ? 0 : fits8(m.disp) ? 1 : 2;
@@ -70,6 +75,7 @@ struct assembler {
     static u32 high(u8 r) { return r != NOREG ? (r >> 3) & 1 : 0; }
     // pp: 0 none, 1 66, 2 F3, 3 F2. map: 0 one byte, 1 0F, 2 0F38, 3 0F3A. `byte`: register operands are bytes.
     void op(u32 pp, u32 map, u32 code, bool w, u32 r, const opnd &o, u32 imm_bytes = 0, bool byte = false) {
+        if (o.is_mem && o.m.seg) put8(o.m.seg), put8(0x67);
         if (pp) put8(pp == 1 ? 0x66 : pp == 2 ? 0xf3 : 0xf2);
         const u32 x = o.is_mem ? high(o.m.index) : 0, base = o.is_mem ? high(o.m.base) : high(o.r);
         const u32 rex = (w ? 8 : 0) | ((r >> 3) & 1) << 2 | x << 1 | base;
@@ -80,6 +86,7 @@ struct assembler {
         modrm(r, o, imm_bytes);
     }
     void vex(u32 pp, u32 map, u32 code, bool w, bool l, u32 r, u32 v, const opnd &o, u32 imm_bytes = 0) {
+        if (o.is_mem && o.m.seg) put8(o.m.seg), put8(0x67);
         const u32 x = o.is_mem ? high(o.m.index) : 0, base = o.is_mem ? high(o.m.base) : high(o.r);
         const u32 nr = ((r >> 3) & 1) ^ 1, tail = (~v & 15) << 3 | (l ? 4 : 0) | pp;
         if (map == 1 && !w && !x && !base) put8(0xc5), put8(nr << 7 | tail);
@@ -158,6 +165,8 @@ struct assembler {
     void store16(const mem &m, u8 s) { op(1, 0, 0x89, false, s, m); }
     void lock_cmpxchg(bool w, const mem &m, u8 s) { put8(0xf0), op(0, 1, 0xb1, w, s, m); }
     void lock_alu(alu_op n, bool w, const mem &m, u8 s) { put8(0xf0), alu_mem(n, w, m, s); }
+    // FS's or GS's base from a register (WRFSBASE, WRGSBASE).
+    void write_base(bool gs, u8 from) { op(2, 1, 0xae, true, gs ? 3 : 2, from); }
     void full_barrier() { put8(0xf0), alui(OR, false, x64::at(RSP), 0); }
     void push(u8 r) {
         if (r >= 8) put8(0x41);

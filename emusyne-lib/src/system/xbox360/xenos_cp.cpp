@@ -138,23 +138,15 @@ double trace_ms() {
 }
 } // namespace
 
-bool core::lands(u64 begin, u64 end) const {
-    static const bool off = test_env("XBOX360_LAND") && test_env("XBOX360_LAND")[0] == '0';
-    if (off || end <= begin || end - begin > LAND_MOST || end > u64{late_reads.size()} << 12) return false;
-    for (u64 page = begin >> 12; page <= (end - 1) >> 12; ++page)
-        if (late_reads[page].load(std::memory_order_relaxed) >= LATE_READS) return true;
-    return false;
-}
-
 bool core::batch_has_sync() const {
     return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && (!c.keep || c.land)) || c.what == render_command::kind::memory_export;
+        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export;
     });
 }
 
 bool core::batch_writes_ram() const {
     return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && (!c.keep || c.land)) || c.what == render_command::kind::memory_export ||
+        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export ||
                c.what == render_command::kind::zpd;
     });
 }
@@ -200,11 +192,11 @@ bool core::flush_batch(u32 why) {
     const bool writes_ram = batch_writes_ram();
     u8 sync_kind = 0;
     for (auto c = commands.rbegin(); c != commands.rend() && !sync_kind; ++c)
-        sync_kind = c->what == render_command::kind::resolve && (!c->keep || c->land) ? 1 : c->what == render_command::kind::memory_export ? 2 : 0;
+        sync_kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2 : 0;
     u8 kind = 0;
     if (writes_ram)
         for (auto c = commands.rbegin(); c != commands.rend() && !kind; ++c)
-            kind = c->what == render_command::kind::resolve && (!c->keep || c->land) ? 1 : c->what == render_command::kind::memory_export ? 2
+            kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2
                  : c->what == render_command::kind::zpd ? 3 : 0;
     pending_job = renderer.flush(renderer.context, commands);
     handed_job = std::max(handed_job, pending_job);
@@ -467,7 +459,7 @@ bool census_on(u64 f) {
 bool core::load_coming(u32 address, u32 first, u32 words) {
     static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
     const u64 b = address & 0x1ffffffcu, e = b + 4ull * words;
-    if (off || pending.empty() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
+    if (off || pending.empty() || !pending.any_exported() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
     const pending_surface *home = nullptr;
     const auto &slim = pending.slims();
     for (size_t n = slim.size(); n-- > 0 && !home;)
@@ -1047,7 +1039,7 @@ u32 core::left(const stream &s) const {
     return s.ring ? (s.end + s.size - s.at) % s.size : s.end - s.at;
 }
 
-bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
+bool core::read_slow(stream &s, u32 &word, char *why, size_t why_size) {
     if (s.at == s.end) {
         std::snprintf(why, why_size, "Xenos CP: a packet runs past the %s's end", s.ring ? "ring's write pointer" : "indirect buffer");
         return false;
@@ -1144,7 +1136,7 @@ bool core::run(char *why, size_t why_size) {
             return true;
         }
     }
-    stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true};
+    stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true, words_of(rb_base, ring_dwords())};
     while (s.at != s.end) {
         const u32 start = s.at;
         bool held = false;
@@ -1171,7 +1163,7 @@ bool core::run(char *why, size_t why_size) {
 bool core::indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_size) {
     if (address & 3)
         report_unmodelled("xenos CP", "an indirect buffer's address with low bits set (an endian mode?): its words swapped as the ring's", address & 3);
-    stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false};
+    stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false, words_of(address & ~3u, dwords)};
     return run_indirect(s, held, why, why_size);
 }
 
@@ -1238,11 +1230,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     const stream begin = s;
     auto word = [&](u32 &v) { return read(s, v, why, why_size); };
     // The packet's words not read yet: passed over, so that the next packet starts where it should.
+    // (They are there: left(s) was at least `count`.)
+    const auto pass_over = [&s](u32 words) { s.at = s.ring ? (s.at + words) % s.size : s.at + words; };
     auto skip_rest = [&] {
-        while (left(begin) - left(s) < count) {
-            u32 v = 0;
-            if (!word(v)) return false;
-        }
+        if (const u32 taken = left(begin) - left(s); taken < count) pass_over(count - taken);
         return true;
     };
     // Bit 0: predicated on the bins (Xenia): skipped unless BIN_SELECT and BIN_MASK share a bit.
@@ -1251,10 +1242,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         if (draw_trace && tracing.load(std::memory_order_relaxed))
             std::fprintf(stderr, "[xenos draw] skipped by bins: opcode %02x, mask %016llx select %016llx\n", opcode,
                          static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select));
-        for (u32 n = 0; n < count; ++n) {
-            u32 v = 0;
-            if (!word(v)) return false;
-        }
+        pass_over(count);
         return true;
     }
     // XBOX360_RESOLVE_TRACE=3 in the traced frames: every packet.
@@ -1269,10 +1257,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         case INVALIDATE_STATE:
             if (opcode != NOP)
                 report_unmodelled("xenos CP", "a packet taken with no effect modelled: ME_INIT, WAIT_FOR_IDLE, CONTEXT_UPDATE or INVALIDATE_STATE (by opcode)", opcode);
-            for (u32 n = 0; n < count; ++n) {
-                u32 v = 0;
-                if (!word(v)) return false;
-            }
+            pass_over(count);
             return true;
         case VIZ_QUERY: {
             // A visibility query's start or end (its id and flags in the word; Red Dead Redemption's):
@@ -1332,7 +1317,8 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     for (const auto &p : pending) resolve |= !p.kept && at < p.end && at + 4 > p.begin;
                 }
                 std::vector<pending_surface> polled;
-                if (test_env("XBOX360_POLL_LOG"))
+                static const bool poll_log = test_env("XBOX360_POLL_LOG") != nullptr;
+                if (poll_log)
                     for (const auto &p : pending)
                         if (at < p.end && at + 4 > p.begin) polled.push_back(p);
                 const auto later = deferred_writes.find(at & ~3u);
@@ -2485,8 +2471,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     }
     render_command &c = commands.next_place(); // pushed at the end where it is recorded; captured into again where not
     bool recorded = false;
-    u64 t0;
-    t0 = emu_rdtsc();
+    const u64 t0 = CAPTURE_TIMES ? emu_rdtsc() : 0;
     // The draw that stops the machine: its shaders' words, the boolean constants and the texture
     // fetch constants its shaders read, to read what it asked for.
     const auto stopping = [&] {
@@ -2535,10 +2520,8 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, &pending, &textures))
         return stopping();
-    {
-        u64 t1;
-        t1 = emu_rdtsc();
-        capture_ticks.fetch_add(t1 - t0, std::memory_order_relaxed);
+    if constexpr (CAPTURE_TIMES) {
+        capture_ticks.fetch_add(emu_rdtsc() - t0, std::memory_order_relaxed);
         u64 bytes = 0;
         for (const auto &m : c.memory) bytes += m.bytes.size();
         capture_bytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -2818,7 +2801,6 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         c.serial = ++resolve_serial;
         c.recorded_tick = store_check_tick();
         c.keep = keep_resolves && !keep_paused && c.gpu_memory && c.copy && !c.memory.empty();
-        c.land = c.keep && port.land_pages && lands(c.memory[0].address, u64{c.memory[0].address} + c.dest_extent);
         pending_surface p;
         p.serial = c.serial;
         p.frame = frame.load(std::memory_order_relaxed);
@@ -2861,7 +2843,6 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             if (pending.size() > 48 && !(resolve_serial & 15) && !tidy_pending(c, why, why_size)) return false;
             std::vector<u32> taken;
             port.keep_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), p.serial, &taken);
-            if (c.land) port.land_pages(port.context, p.begin, static_cast<u32>(p.end)), landed.fetch_add(1, std::memory_order_relaxed);
             // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
             for (const u32 page : taken) {
                 auto &b = c.taken_pages.emplace_back();

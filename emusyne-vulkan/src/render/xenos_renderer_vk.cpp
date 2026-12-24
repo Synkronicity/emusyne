@@ -27,6 +27,7 @@
 #include "system/xbox360/xenos_texture.h"
 #include "system/xbox360/xenos_tiling.h"
 #include "vma/vk_mem_alloc.h"
+#include "render/xenos_recorder_calls_vk.h"
 #define XXH_INLINE_ALL
 #include "vendor/xxhash/xxhash.h"
 
@@ -235,6 +236,55 @@ void fetch_fast_of(const u32 *fetch, u8 *to, u32 slots) {
     }
 }
 
+i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
+
+// A draw's constants block, at `k` (mapped, write-combined: written once, in order, never read): what its shaders read of the
+// constants, the fetch constants and what the renderer adds.
+void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, const u32 *binding, bool gamma_as_linear) {
+    c.put_constants(k);
+    for (u32 left = c.fetch_taken; left; left &= left - 1) {
+        const u32 at = X::render_command::FETCH_PART * static_cast<u32>(std::countr_zero(left));
+        std::memcpy(k + FETCH_AT + 4 * at, c.fetch.data() + at, 4 * X::render_command::FETCH_PART);
+    }
+    fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
+    std::memcpy(k + VERTEX_BASE_AT, vertex_base, 96 * 4);
+    std::memcpy(k + TEXTURE_BINDING_AT, binding, 32 * 4);
+    const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
+    std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
+    // The guards met: each stage's first 32, then (at the block's end) its next 32.
+    const u32 met[2] = {static_cast<u32>(c.vs_met), static_cast<u32>(c.ps_met)};
+    std::memcpy(k + GUARDS_AT, met, sizeof met);
+    const u32 met_hi[2] = {static_cast<u32>(c.vs_met >> 32), static_cast<u32>(c.ps_met >> 32)};
+    std::memcpy(k + GUARDS_HI_AT, met_hi, sizeof met_hi);
+    {
+        const u32 off = c.reg(CTX::PA_SC_WINDOW_OFFSET);
+        const bool moved = (c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1;
+        const i32 window[2] = {moved ? signed15(off) : 0, moved ? signed15(off >> 16) : 0};
+        const u32 prim = c.initiator & 0x3f, kind = prim == 1 ? 1u : (prim == 2 || prim == 3) ? 2u : 0u;
+        std::memcpy(k + WINDOW_AT, window, sizeof window);
+        std::memcpy(k + PRIMITIVE_AT, &kind, 4);
+    }
+    {
+        // Each colour target's exponent bias (RB_COLORn_INFO bits 20-25, signed): its output times 2^bias.
+        float scale[4];
+        for (u32 i = 0; i < 4; ++i) scale[i] = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
+        std::memcpy(k + COLOR_SCALE_AT, scale, sizeof scale);
+    }
+    std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
+    {
+        // The targets held as half floats whose own formats hold less (xenos.frag's xenos_held):
+        // 2:10:10:10 unsigned normalised, 7e3 (2:10:10:10 float, and as 16:16:16:16), 16:16:16:16 fixed.
+        u32 clamped = 0;
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 g = (c.reg(CTX::color_info(i)) >> 16) & 0xf;
+            // (An 8:8:8:8 gamma target held linear, gamma_as_linear: clamped as unsigned normalised, encoded
+            // on its way into EDRAM's bytes.)
+            clamped |= (g == 2 || (g == 1 && gamma_as_linear) ? 1u : g == 3 || g == 0xc ? 0x10u : g == 4 || g == 5 ? 0x100u : g == 1 ? 0x1000u : 0u) << i;
+        }
+        std::memcpy(k + CLAMP_AT, &clamped, 4);
+    }
+}
+
 // xenos_resolve.comp's and xenos_untile.comp's push constants.
 // xenos_colour_sample.comp's push constants.
 struct colour_sample_push {
@@ -271,7 +321,7 @@ struct untile_push {
     u32 faces, stride, tiled, endian;
     u32 kind, texel_log2, signs, memory_bytes;
     float scale;
-    u32 image_format, pad1, pad2;
+    u32 image_format, origin_x, origin_y;
 };
 static_assert(sizeof(resolve_push) == 48 && sizeof(untile_push) == 64);
 
@@ -347,8 +397,6 @@ u32 gpu_swap(u32 v, u32 mode) {
         default: return v;
     }
 }
-
-i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
 
 template<u32 Mode>
 u32 swap_as(u32 v) {
@@ -553,26 +601,47 @@ struct xenos_2x_sample_positions {
     // must outlive the pipeline's creation.
     void apply(const vk_context *vk, VkPipelineMultisampleStateCreateInfo &multisample) {
         if (!vk->sample_locations_2x || multisample.rasterizationSamples != VK_SAMPLE_COUNT_2_BIT) return;
+        fill();
+        state.pNext = multisample.pNext;
+        multisample.pNext = &state;
+    }
+    void fill() {
         state.sampleLocationsEnable = VK_TRUE;
         state.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
         state.sampleLocationsInfo.sampleLocationsPerPixel = VK_SAMPLE_COUNT_2_BIT;
         state.sampleLocationsInfo.sampleLocationGridSize = {1, 1};
         state.sampleLocationsInfo.sampleLocationsCount = 2;
         state.sampleLocationsInfo.pSampleLocations = locations;
-        state.pNext = multisample.pNext;
-        multisample.pNext = &state;
     }
 };
 
-void depth_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
-                   VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+// `placed`: a 2x depth image drawn with Xenos's sample positions (make_image's flag). A layout change
+// must be told them, for a driver that unpacks compressed depth in it.
+void depth_barrier(VkCommandBuffer cb, VkImage image, bool placed, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
+                   VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                   u32 src_family = VK_QUEUE_FAMILY_IGNORED, u32 dst_family = VK_QUEUE_FAMILY_IGNORED) {
     widen(src_stage, dst_stage, src_access, dst_access);
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    if (placed) {
+        // (Of static life: a recorded command keeps the pointer, not what it points to.)
+        static const xenos_2x_sample_positions positions = [] {
+            xenos_2x_sample_positions p;
+            p.fill();
+            return p;
+        }();
+        static const VkSampleLocationsInfoEXT info = [] {
+            VkSampleLocationsInfoEXT i = positions.state.sampleLocationsInfo;
+            i.pSampleLocations = positions.locations;
+            return i;
+        }();
+        b.pNext = &info;
+    }
     b.oldLayout = from;
     b.newLayout = to;
     b.srcAccessMask = src_access;
     b.dstAccessMask = dst_access;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.srcQueueFamilyIndex = src_family;
+    b.dstQueueFamilyIndex = dst_family;
     b.image = image;
     b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
     vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
@@ -644,8 +713,8 @@ void xenos_renderer::say_memory(const char *when) const {
     for (const auto &[key, pool] : buffer_pool) idle_buffers += pool.size();
     for (const auto &[key, t] : targets) target_bytes += size_t{t.img.width} * t.img.height * t.img.samples * (t.depth ? 5 : t.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t.img.format == TARGET_FORMAT || t.img.format == PACKED10_FORMAT || t.img.format == VK_FORMAT_R32_SFLOAT ? 4 : 8);
     for (const auto &[base, m] : memories) copies += m.size;
-    for (const auto &[key, k] : kept_buffers) vertices += k.bytes;
-    for (const auto &[key, k] : kept_index_buffers) vertices += k.bytes;
+    kept_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
+    kept_index_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
     std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
                          "idle pools %zu MB (%zu images of %zu MB, %zu buffers), EDRAM targets %zu MB (%zu), resolves' copies %zu MB (%zu), vertices and indices %zu MB; "
                          "pipelines %zu, shaders %zu\n",
@@ -763,9 +832,8 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = usage;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    // A 2x depth target drawn with Xenos's sample positions (xenos_2x_sample_positions). (Its layout
-    // changes do not pass the positions along, as the extension asks for depth that keeps its
-    // contents through them; MoltenVK keeps no compressed depth that would need them.)
+    // A 2x depth target drawn with Xenos's sample positions (xenos_2x_sample_positions), which its
+    // layout changes pass along (target_barrier).
     if (vk->sample_locations_2x && samples == VK_SAMPLE_COUNT_2_BIT && (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
         ii.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
     VmaAllocationCreateInfo aci{};
@@ -983,6 +1051,14 @@ bool xenos_renderer::setup(vk_context *context) {
         const char *keep = std::getenv("XBOX360_HOST_BARRIERS");
         host_barriers = (keep && keep[0] == '1') || driver.driverID != VK_DRIVER_ID_MOLTENVK ||
                         properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        // AMD's driver, and a queue family besides ours: 2x depth is unpacked before it is read (target_barrier).
+        // XBOX360_UNPACK_DEPTH=0: not.
+        const char *unpack = std::getenv("XBOX360_UNPACK_DEPTH");
+        u32 families = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(vk->phys, &families, nullptr);
+        if (vk->sample_locations_2x && families > 1 && !(unpack && unpack[0] == '0') &&
+            (driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE))
+            unpack_family = vk->queue_family ? 0 : 1;
     }
     vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false);
     rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false);
@@ -1284,10 +1360,16 @@ bool xenos_renderer::setup(vk_context *context) {
             report_unmodelled("xenos renderer", "16:16 and 16:16:16:16 fixed-point targets as half floats (steps of 1/32 near 32): the device "
                                                 "cannot blend or multisample 32-bit float targets");
     }
+    {
+        VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        ci.queueFamilyIndex = vk->queue_family;
+        if (vkCreateCommandPool(device, &ci, nullptr, &batch_pool) != VK_SUCCESS) return false;
+    }
     for (auto &slot : slots) {
         if (vkCreateDescriptorPool(device, &dpi, nullptr, &slot.pool) != VK_SUCCESS) return false;
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        ai.commandPool = vk->cmd_pool;
+        ai.commandPool = batch_pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
         if (vkAllocateCommandBuffers(device, &ai, &slot.cb) != VK_SUCCESS) return false;
@@ -1356,7 +1438,20 @@ void xenos_renderer::submit_start() {
     submits = std::make_unique<submitter>();
     submitter &s = *submits;
     const VkQueue queue = vk->queue;
-    s.thread = std::thread([&s, queue] {
+    if (const char *r = std::getenv("XBOX360_RECORD_THREAD"); !r || r[0] != '0') {
+        recorder = std::make_unique<command_recorder>();
+        recorder->hand_context = &s;
+        recorder->hand = [](void *context, VkCommandBuffer cb, const command_recorder::chunk *c) {
+            submitter &to = *static_cast<submitter *>(context);
+            {
+                const std::lock_guard held(to.lock);
+                to.queue.push_back({cb, VK_NULL_HANDLE, c, {}, {}});
+            }
+            to.wake.notify_one();
+        };
+        if (!command_recording::add(recorder.get())) recorder.reset();
+    }
+    s.thread = std::thread([this, &s, queue] {
 #if defined(__APPLE__)
         pthread_setname_np("xenos-submit");
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1365,10 +1460,23 @@ void xenos_renderer::submit_start() {
         for (;;) {
             s.wake.wait(held, [&s] { return s.stop || !s.queue.empty(); });
             if (s.queue.empty()) return;
-            const auto [cb, fence] = s.queue.front();
+            submitter::item next = std::move(s.queue.front());
             s.queue.pop_front();
             s.busy = true;
             held.unlock();
+            if (next.run) {
+                command_recorder::run(next.cb, *next.run);
+                held.lock();
+                s.busy = false;
+                if (s.queue.empty()) s.idle.notify_all();
+                continue;
+            }
+            if (!next.done.empty()) recorder->give_back(std::move(next.done));
+            for (auto &k : next.kept)
+                if (let_go) let_go(std::move(k));
+            next.kept.clear();
+            const VkCommandBuffer cb = next.cb;
+            const VkFence fence = next.fence;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.commandBufferCount = 1;
             si.pCommandBuffers = &cb;
@@ -1376,6 +1484,8 @@ void xenos_renderer::submit_start() {
             // Failed: the fence signalled by an empty submission where it can be (retire waits on
             // it), the error reported at the next batch.
             if (r != VK_SUCCESS) vkQueueSubmit(queue, 0, nullptr, fence);
+            submitted.fetch_add(1);
+            if (fences->passed) fences->passed();
             held.lock();
             s.busy = false;
             if (r != VK_SUCCESS && s.error.empty())
@@ -1393,6 +1503,8 @@ void xenos_renderer::submit_stop() {
     }
     submits->wake.notify_all();
     submits->thread.join();
+    if (recorder) command_recording::remove(recorder.get());
+    recorder.reset();
     submits.reset();
 }
 
@@ -1401,6 +1513,73 @@ void xenos_renderer::submit_drain() {
     if (!submits) return;
     std::unique_lock held(submits->lock);
     submits->idle.wait(held, [this] { return submits->queue.empty() && !submits->busy; });
+}
+
+VkCommandBuffer xenos_renderer::begin_batch(in_flight &slot) {
+    const auto begin = [](VkCommandBuffer to) {
+        vkResetCommandBuffer(to, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(to, &bi);
+    };
+    drop_batch(); // (one left by a failure)
+    if (recorder) recorder->begin(slot.cb), recorder->put(begin);
+    else begin(slot.cb);
+    return slot.cb;
+}
+xenos_renderer::side_thread::~side_thread() {
+    {
+        const std::lock_guard held(lock);
+        stopping = true;
+    }
+    wake.notify_one();
+    if (thread.joinable()) thread.join();
+}
+void xenos_renderer::side_thread::run(std::function<void()> &&what) {
+    if (!thread.joinable())
+        thread = std::thread([this] {
+#if defined(__APPLE__)
+            pthread_setname_np("xenos-beside");
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif !defined(_WIN32)
+            pthread_setname_np(pthread_self(), "xenos-beside");
+#endif
+            std::unique_lock held(lock);
+            for (;;) {
+                wake.wait(held, [this] { return stopping || job; });
+                if (!job) return;
+                const std::function<void()> mine = std::exchange(job, nullptr);
+                busy = true;
+                held.unlock();
+                mine();
+                held.lock();
+                busy = false;
+                done.notify_one();
+            }
+        });
+    {
+        const std::lock_guard held(lock);
+        job = std::move(what);
+    }
+    wake.notify_one();
+}
+// (Not begun yet: done here.)
+void xenos_renderer::side_thread::wait() {
+    std::unique_lock held(lock);
+    if (const std::function<void()> mine = std::exchange(job, nullptr)) {
+        held.unlock();
+        mine();
+        return;
+    }
+    done.wait(held, [this] { return !busy; });
+}
+
+void xenos_renderer::drop_batch() {
+    if (!recorder || !recorder->recording()) return;
+    auto chunks = recorder->end();
+    submit_drain();
+    recorder->give_back(std::move(chunks));
+    kept_for_batch.clear();
 }
 
 bool xenos_renderer::submit(VkCommandBuffer cb, VkFence fence, std::string &error) {
@@ -1412,14 +1591,19 @@ bool xenos_renderer::submit(VkCommandBuffer cb, VkFence fence, std::string &erro
         error = "xenos renderer: a batch's submission failed";
         return false;
     }
+    command_recorder::chunk_list chunks;
+    if (recorder && recorder->records(cb)) chunks = recorder->end();
     {
-        const std::lock_guard held(submits->lock);
+        std::unique_lock held(submits->lock);
         if (!submits->error.empty()) {
             error = submits->error;
+            submits->idle.wait(held, [this] { return submits->queue.empty() && !submits->busy; });
+            kept_for_batch.clear();
             return false;
         }
-        submits->queue.emplace_back(cb, fence);
+        submits->queue.push_back({cb, fence, nullptr, std::move(chunks), std::exchange(kept_for_batch, {})});
     }
+    ++handed;
     submits->wake.notify_one();
     return true;
 }
@@ -1444,8 +1628,9 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] images: %llu made, %llu taken from the pool again\n", static_cast<unsigned long long>(images_made),
                      static_cast<unsigned long long>(images_reused));
     if (flat_draws)
-        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part\n",
-                     static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears));
+        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu\n",
+                     static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears),
+                     static_cast<unsigned long long>(stencil_fills));
     if (kept_made || kept_gathered)
         std::fprintf(stderr, "[xenos renderer] kept vertex buffers: %llu made, %zu held at the end; draws bound to one as it is %llu, "
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
@@ -1481,13 +1666,14 @@ void xenos_renderer::teardown() {
     for (auto &[key, t] : texture_cache) free_image(t.img);
     texture_cache.clear();
     if (decode_cache_made)
-        std::fprintf(stderr, "[xenos renderer] decodes from resolves' GPU copies kept across batches: %llu made, %llu used again\n",
-                     static_cast<unsigned long long>(decode_cache_made), static_cast<unsigned long long>(decode_cache_hits));
+        std::fprintf(stderr, "[xenos renderer] decodes from resolves' GPU copies kept across batches: %llu made, %llu used again, %llu brought up to date in part\n",
+                     static_cast<unsigned long long>(decode_cache_made), static_cast<unsigned long long>(decode_cache_hits), static_cast<unsigned long long>(decode_cache_parts));
     for (auto &[key, d] : decode_cache) free_image(d.img);
     decode_cache.clear();
     decode_cache_bytes = 0;
-    for (auto &[key, k] : kept_buffers)
+    kept_buffers.each([&](kept_buffer &k) {
         if (k.arena < 0) free_buffer(k.b);
+    });
     kept_buffers.clear();
     for (auto &a : vertex_arenas) {
         vmaClearVirtualBlock(a.block);
@@ -1495,7 +1681,7 @@ void xenos_renderer::teardown() {
         free_buffer(a.b);
     }
     vertex_arenas.clear();
-    for (auto &[key, k] : kept_index_buffers) free_buffer(k.b);
+    kept_index_buffers.each([&](kept_buffer &k) { free_buffer(k.b); });
     kept_index_buffers.clear();
     if (links_cropped || links_reversed)
         std::fprintf(stderr, "[xenos renderer] linked textures cut from their pictures %llu, their components reversed %llu\n",
@@ -1540,13 +1726,15 @@ void xenos_renderer::teardown() {
     }
     drain_pools();
     for (auto &slot : slots) {
-        if (slot.fence) vkDestroyFence(device, slot.fence, nullptr);
-        if (slot.cb) vkFreeCommandBuffers(device, vk->cmd_pool, 1, &slot.cb);
+        if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
+        if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
         if (slot.pool) vkDestroyDescriptorPool(device, slot.pool, nullptr);
         if (slot.queries) vkDestroyQueryPool(device, slot.queries, nullptr);
         if (slot.samples) vkDestroyQueryPool(device, slot.samples, nullptr);
         slot = {};
     }
+    if (batch_pool) vkDestroyCommandPool(device, batch_pool, nullptr);
+    batch_pool = VK_NULL_HANDLE;
     next_slot = 0;
     submissions = completed = 0;
     for (auto &[key, p] : passes)
@@ -1773,11 +1961,10 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
                                             : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     const VkPipelineStageFlags kept_stage = depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                   : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    const auto barrier = depth ? depth_barrier : image_barrier;
     // After the batches before it (the rows a grown target keeps are theirs).
     submit_drain();
     VkCommandBuffer cb = vk->begin_oneshot();
-    barrier(cb, made.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+    target_barrier(cb, made, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     const VkImageSubresourceRange all{aspect, 0, 1, 0, 1};
     if (depth) {
@@ -1790,7 +1977,7 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     if (found != targets.end()) {
         // Grown: the rows it had, kept.
         target &old = found->second;
-        barrier(cb, old.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
+        target_barrier(cb, old, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkImageCopy region{};
         region.srcSubresource = region.dstSubresource = {aspect, 0, 0, 1};
@@ -1801,7 +1988,7 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
         report_unmodelled("xenos renderer", depth ? "EDRAM's depth and stencil before anything is drawn into them: zeros (no source gives its power-on contents)"
                                                   : "EDRAM before anything is drawn into it: zeros (no source gives its power-on contents)");
     }
-    barrier(cb, made.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+    target_barrier(cb, made, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
             VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     vk->end_oneshot(cb);
     if (found != targets.end()) {
@@ -2129,6 +2316,80 @@ void xenos_renderer::fill_tiles(const target &t, const pixel_rect &area, const e
         }
 }
 
+template <typename F>
+bool xenos_renderer::fill_stencil(VkCommandBuffer cb, const target &t, const pixel_rect &area, u32 value, F &&end_pass) {
+    if (!whole_tiles(t, area)) return false;
+    const u32 tw = tile_width(t.msaa, false), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
+    const u32 x1 = std::min(static_cast<u32>(area.x1), t.width), y1 = std::min(static_cast<u32>(area.y1), t.height);
+    const auto each = [&](const auto &f) {
+        for (u32 ty = static_cast<u32>(area.y0) / th; ty * th < y1; ++ty)
+            for (u32 tx = static_cast<u32>(area.x0) / tw; tx * tw < x1 && tx < per_row; ++tx)
+                if (!f((t.base + ty * per_row + tx) % EDRAM_TILES)) return false;
+        return true;
+    };
+    u64 known = 0;
+    if (!each([&](u32 k) {
+            const u64 from = edram_owner[k];
+            if (from == FILLED) return edram_fills[k].depth;
+            if (from == known) return from != 0;
+            const auto it = targets.find(from);
+            if (it == targets.end() || !it->second.depth) return false;
+            known = from;
+            return true;
+        }))
+        return false;
+    std::map<u64, std::vector<VkRect2D>> rects;
+    each([&](u32 k) {
+        const u64 from = edram_owner[k];
+        if (from == FILLED) {
+            edram_fill &f = edram_fills[k];
+            f.stencil = value, f.raw[0] = f.raw[1] = (f.raw[0] & ~0xffu) | value;
+            return true;
+        }
+        const target &u = targets.find(from)->second;
+        const u32 utw = tile_width(u.msaa, false), uth = tile_height(u.msaa), u_row = (u.pitch + utw - 1) / utw, at = (k + EDRAM_TILES - u.base % EDRAM_TILES) % EDRAM_TILES;
+        const u32 ux = at % u_row * utw, uy = at / u_row * uth;
+        if (ux >= u.width || uy >= u.height) return true;
+        const VkRect2D r{{static_cast<i32>(ux), static_cast<i32>(uy)}, {std::min(utw, u.width - ux), std::min(uth, u.height - uy)}};
+        auto &list = rects[from];
+        if (!list.empty() && list.back().offset.y == r.offset.y && list.back().offset.x + static_cast<i32>(list.back().extent.width) == r.offset.x)
+            list.back().extent.width += r.extent.width;
+        else list.push_back(r);
+        return true;
+    });
+    for (auto &[key, list] : rects) {
+        target &u = targets.find(key)->second;
+        std::vector<VkClearRect> at; // (rows of one span joined)
+        for (const VkRect2D &r : list) {
+            const auto above = std::find_if(at.begin(), at.end(), [&](const VkClearRect &p) {
+                return p.rect.offset.x == r.offset.x && p.rect.extent.width == r.extent.width && p.rect.offset.y + static_cast<i32>(p.rect.extent.height) == r.offset.y;
+            });
+            if (above != at.end()) above->rect.extent.height += r.extent.height;
+            else at.push_back({r, 0, 1});
+        }
+        VkExtent2D extent{u.width, u.height};
+        const VkFramebuffer fb = own_framebuffer(u, extent);
+        if (!fb) {
+            report_unmodelled("xenos renderer", "a depth target's own framebuffer could not be made: its stencil not cleared");
+            continue;
+        }
+        end_pass();
+        phase(phase_note{PHASE_CLEAR, static_cast<u8>(u.samples), static_cast<u16>(u.width), static_cast<u16>(u.height), static_cast<u32>(at.size()), u.img.format});
+        VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rbi.renderPass = pass_for(formats{}, u.msaa);
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, extent};
+        vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        VkClearAttachment a{VK_IMAGE_ASPECT_STENCIL_BIT, 0, {}};
+        a.clearValue.depthStencil.stencil = value;
+        vkCmdClearAttachments(cb, 1, &a, static_cast<u32>(at.size()), at.data());
+        vkCmdEndRenderPass(cb);
+        phase(PHASE_OTHER);
+    }
+    ++stencil_fills;
+    return true;
+}
+
 bool xenos_renderer::colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const {
     f = {};
     f.format = format;
@@ -2237,13 +2498,12 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
         const VkRect2D &r = fills[0].second[0];
         if (!r.offset.x && !r.offset.y && r.extent.width >= t.width && r.extent.height >= t.height) {
             if (!fill_value(t, fills[0].first, value)) return false;
-            const auto barrier = t.depth ? depth_barrier : image_barrier;
-            barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+            target_barrier(cb, t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
                     VK_PIPELINE_STAGE_TRANSFER_BIT);
             const VkImageSubresourceRange all{aspect, 0, 1, 0, 1};
             if (t.depth) vkCmdClearDepthStencilImage(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.depthStencil, 1, &all);
             else vkCmdClearColorImage(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value.color, 1, &all);
-            barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access, VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
+            target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access, VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
             ++fill_clears_whole;
             return true;
         }
@@ -2556,7 +2816,6 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                               : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     const VkPipelineStageFlags kept_stage = t.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                     : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    const auto barrier = t.depth ? depth_barrier : image_barrier;
     // Many regions: drawn in one pass, each pixel (each sample) read from its source's place.
     // XBOX360_EDRAM_BLITS=1: copied a region at a time always.
     static const bool blits = std::getenv("XBOX360_EDRAM_BLITS") != nullptr;
@@ -2648,9 +2907,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                                                    : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             const VkPipelineStageFlags u_stage = u.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                          : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            const auto b = u.depth ? depth_barrier : image_barrier;
-            if (to_read) b(cb, u.img.handle, u_kept, readable_of(u), u_access, read_access, u_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-            else b(cb, u.img.handle, readable_of(u), u_kept, read_access, u_access, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, u_stage);
+            if (to_read) target_barrier(cb, u, u_kept, readable_of(u), u_access, read_access, u_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            else target_barrier(cb, u, readable_of(u), u_kept, read_access, u_access, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, u_stage);
         };
         for (const source_draw &d : sources) source_barrier(*d.u, true);
         const VkRect2D area{{bx0, by0}, {static_cast<u32>(bx1 - bx0), static_cast<u32>(by1 - by0)}};
@@ -2671,6 +2929,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         vkCmdPushConstants(cb, copy_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof size, size);
         for (const source_draw &d : sources) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[d.u->depth != t.depth][d.u->msaa != 0]);
+            command_recording::forget_state(cb);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &d.set, 0, nullptr);
             vkCmdDraw(cb, 4, d.count, 0, d.first);
         }
@@ -2699,18 +2958,18 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
         report_unmodelled("xenos renderer", "EDRAM tiles a target of another MSAA mode wrote last: not carried over (it can only be drawn here, and that could not be done)");
         copies.erase(from);
     }
-    barrier(cb, t.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+    target_barrier(cb, t, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
     for (auto &[from, regions] : copies) {
         const target &u = targets.find(from)->second;
-        barrier(cb, u.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
+        target_barrier(cb, u, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         vkCmdCopyImage(cb, u.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        static_cast<u32>(regions.size()), regions.data());
-        barrier(cb, u.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT, kept_access,
+        target_barrier(cb, u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept, VK_ACCESS_TRANSFER_READ_BIT, kept_access,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     }
-    barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+    target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
             VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     phase(PHASE_OTHER);
 }
@@ -2904,6 +3163,16 @@ void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators,
     interpolators = std::min(16u, ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 8) & 0x3f) + 1);
     // The generated parameters' register (SQ_CONTEXT_MISC bits 8-15) where SQ_PROGRAM_CNTL asks for them.
     param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
+}
+
+VkPipeline xenos_renderer::pipeline_there(const X::render_command &c) const {
+    if (!c.vs || !c.ps) return VK_NULL_HANDLE;
+    u32 interpolators, param_gen;
+    draw_inputs(c, interpolators, param_gen);
+    const recipe r = recipe_of(c, interpolators, param_gen, nullptr);
+    if (r.wire) return VK_NULL_HANDLE;
+    const auto found = pipelines.find(r.key());
+    return found != pipelines.end() ? found->second : VK_NULL_HANDLE;
 }
 
 VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
@@ -3244,6 +3513,10 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
 
 void xenos_renderer::set_state(VkCommandBuffer cb, const recipe &r) {
     const fixed_state s = fixed_state_of(r, unblended_of(r));
+    if (recorder && recorder->records(cb)) return recorder->put([vk = vk, s](VkCommandBuffer to) { make_state(vk, to, s); });
+    make_state(vk, cb, s);
+}
+void xenos_renderer::make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s) {
     vk->CmdSetPrimitiveTopology(cb, s.topology);
     vk->CmdSetPrimitiveRestartEnable(cb, s.restart);
     vk->CmdSetPolygonMode(cb, s.raster.polygonMode);
@@ -3616,6 +3889,27 @@ u32 xenos_renderer::store_encoded(const readback &r, u8 *out, const u8 *check) {
     return differ;
 }
 
+// A target's layout change (its colour, or its depth and stencil).
+//
+// AMD keeps depth as planes over 8x8 blocks, and its texture units read them so, at the standard sample
+// positions, whatever a pipeline placed: 2x depth read back came half a pixel off wherever a block was
+// still a plane, and the 1x passes that test against it failed there (Mass Effect: people drawn black
+// in 8x8 blocks). The driver unpacks depth only for a queue that cannot read planes; so such depth,
+// before it is read, is handed to another queue family and taken back (unpack_family).
+void xenos_renderer::target_barrier(VkCommandBuffer cb, const target &t, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
+                                    VkAccessFlags dst_access, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) const {
+    if (!t.depth) return image_barrier(cb, t.img.handle, from, to, src_access, dst_access, src_stage, dst_stage);
+    const bool placed = vk->sample_locations_2x && t.samples == VK_SAMPLE_COUNT_2_BIT;
+    if (placed && unpack_family != VK_QUEUE_FAMILY_IGNORED && from == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+        to != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        constexpr VkImageLayout between = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        depth_barrier(cb, t.img.handle, placed, from, between, src_access, 0, src_stage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, vk->queue_family, unpack_family);
+        depth_barrier(cb, t.img.handle, placed, between, to, 0, dst_access, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst_stage, unpack_family, vk->queue_family);
+        return;
+    }
+    depth_barrier(cb, t.img.handle, placed, from, to, src_access, dst_access, src_stage, dst_stage);
+}
+
 // XBOX360_TARGET_DUMP=folder,n,...: a draw's single-sampled depth target as its depth (floats) and
 // stencil, and its first colour target if 8:8:8:8, copied out before it draws.
 template <typename F>
@@ -3629,7 +3923,7 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
         make_buffer(VkDeviceSize{4} * zt->width * zt->height, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.depth) &&
         make_buffer((VkDeviceSize{zt->width} * zt->height + 3) & ~VkDeviceSize{3}, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.stencil)) {
         d.width = zt->width, d.height = zt->height;
-        depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds,
+        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds,
                       VK_ACCESS_TRANSFER_READ_BIT, tests, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy r{};
         r.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
@@ -3637,7 +3931,7 @@ void xenos_renderer::dump_targets(VkCommandBuffer cb, in_flight &slot, u32 draw,
         vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.depth.handle, 1, &r);
         r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.stencil.handle, 1, &r);
-        depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                       VK_ACCESS_TRANSFER_READ_BIT, ds, VK_PIPELINE_STAGE_TRANSFER_BIT, tests);
     }
     const bool half = colour && colour->img.format == VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -3910,8 +4204,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
             error = "xenos renderer: no memory to read EDRAM's targets back";
             return false;
         }
-        const auto barrier = t.depth ? depth_barrier : image_barrier;
-        barrier(cb, t.img.handle, kept_of(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, access_of(t), VK_ACCESS_TRANSFER_READ_BIT, stage_of(t),
+        target_barrier(cb, t, kept_of(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, access_of(t), VK_ACCESS_TRANSFER_READ_BIT, stage_of(t),
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy r{};
         r.imageSubresource = {t.depth ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 0, 1};
@@ -3921,7 +4214,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
             r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
             vkCmdCopyImageToBuffer(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, reads[n].stencil.handle, 1, &r);
         }
-        barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_of(t), VK_ACCESS_TRANSFER_READ_BIT, access_of(t),
+        target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_of(t), VK_ACCESS_TRANSFER_READ_BIT, access_of(t),
                 VK_PIPELINE_STAGE_TRANSFER_BIT, stage_of(t));
     }
     vk->end_oneshot(cb);
@@ -4018,8 +4311,7 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
                                                   : VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         const VkPipelineStageFlags kept_stage = t.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                                         : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        const auto barrier = t.depth ? depth_barrier : image_barrier;
-        barrier(cb, t.img.handle, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
+        target_barrier(cb, t, kept, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy r{};
         r.imageSubresource = {t.depth ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 0, 1};
@@ -4029,7 +4321,7 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
             r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
             vkCmdCopyBufferToImage(cb, stencil, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
         }
-        barrier(cb, t.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
+        target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     }
     vk->end_oneshot(cb);
@@ -4054,20 +4346,11 @@ void xenos_renderer::retire(in_flight &slot) {
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
     vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+    fences->let_go(slot.fence);
     vkResetFences(device, 1, &slot.fence);
     if (!slot.dumps.empty()) write_dumps(slot);
     if (!slot.zpd.empty()) settle_samples(slot);
     const auto t1 = job_times::clock::now();
-    for (auto &l : slot.landings) {
-        // (No CPU store is lost: one to those pages waits until they are taken back, which is after this.)
-        vmaInvalidateAllocation(vk->allocator, l.bytes.allocation, 0, VK_WHOLE_SIZE);
-        if (memory && memory->ram && u64{l.address} + l.size <= memory->ram_size) {
-            std::memcpy(memory->ram + l.address, l.bytes.mapped, l.size);
-            jsm::g_ram_write_log.note(memory->ram + l.address, l.size);
-        }
-        free_buffer(l.bytes);
-    }
-    slot.landings.clear();
     for (auto &r : slot.readbacks) {
         // Where the GPU encoded the destination (encode_resolve), the rectangle's bytes are copied
         // into RAM from that; XBOX360_VERIFY_ENCODE=1 also converts the pixels here as before, into
@@ -4629,6 +4912,34 @@ VkImageView xenos_renderer::picture_view(VkImage img, VkFormat format, bool swap
     return v;
 }
 
+bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u32 texel_log2, u32 width, u32 height, std::vector<VkRect2D> &parts) const {
+    if (range_floor > serial) return false;
+    u64 texels = 0;
+    for (auto w = range_writes.rbegin(); w != range_writes.rend() && w->serial > serial; ++w) {
+        if (w->begin >= end || w->end <= begin) continue;
+        if (!w->pitch || w->pitch != pitch || w->texel_log2 != texel_log2) return false;
+        // Surfaces of one pitch and texel size whole 32x32 tiles apart: the one's tiles are the other's (of 8- and 16-bit
+        // texels a tile is no whole step of the banks: only from the same address).
+        const i64 apart = i64{w->begin} - i64{begin}, tile = i64{1024} << texel_log2, per_row = pitch / 32;
+        if (apart % tile || (apart && texel_log2 < 2)) return false;
+        const i64 tiles = apart / tile, row = (tiles >= 0 ? tiles : tiles - per_row + 1) / per_row, column = tiles - row * per_row;
+        const i64 x0 = column * 32 + w->x, y0 = row * 32 + w->y, x1 = x0 + w->w, y1 = y0 + w->h;
+        if (x1 > i64{pitch}) return false; // (on into the next row of tiles)
+        const i64 left = std::max<i64>(x0, 0), top = std::max<i64>(y0, 0), right = std::min<i64>(x1, width), bottom = std::min<i64>(y1, height);
+        if (right <= left || bottom <= top) continue; // (past its edges)
+        const VkRect2D part{{static_cast<i32>(left), static_cast<i32>(top)}, {static_cast<u32>(right - left), static_cast<u32>(bottom - top)}};
+        if (std::ranges::any_of(parts, [&](const VkRect2D &p) {
+                return p.offset.x <= part.offset.x && p.offset.y <= part.offset.y && p.offset.x + static_cast<i32>(p.extent.width) >= right &&
+                       p.offset.y + static_cast<i32>(p.extent.height) >= bottom;
+            }))
+            continue;
+        parts.push_back(part);
+        texels += u64{part.extent.width} * part.extent.height;
+        if (parts.size() > 8 || texels >= u64{width} * height) return false; // (as much as the whole)
+    }
+    return true;
+}
+
 bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made) {
     picture &kept = pictures[dest];
     image &pic = kept.img;
@@ -5149,6 +5460,15 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
     return error.empty();
 }
 
+bool xenos_renderer::watch_oldest() {
+    for (u32 i = 0; i < IN_FLIGHT; ++i)
+        if (const in_flight &slot = slots[(next_slot + i) % IN_FLIGHT]; slot.used) {
+            if (submitted.load() >= slot.handed) fences->watch(device, slot.fence);
+            return true;
+        }
+    return false;
+}
+
 void xenos_renderer::complete_within(u64 timeout_ns) {
     for (u32 i = 0; i < IN_FLIGHT; ++i) {
         in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
@@ -5181,6 +5501,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     {
         size_t kept = 0;
         for (size_t n = 0; n < commands.size(); ++n) {
+            commands.look_ahead(n);
             auto &c = commands[n];
             if (c.what == X::render_command::kind::zpd) {
                 zpd_writes.push_back({kept, c.zpd_at, c.zpd_endian, c.zpd_extra, c.zpd_frame});
@@ -5257,10 +5578,17 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     }
     // The draws' new pipelines to the compile threads, the first draw's first.
     // (Those there already: known to the draws below, not looked for again.)
+    // (Looked for beside this thread while the textures are, no pipeline made meanwhile: those not there are asked for after.)
     std::vector<VkPipeline> ahead(commands.size());
+    struct beside_done {
+        side_thread &beside;
+        ~beside_done() { beside.wait(); }
+    } beside_waited{beside};
     if (pack)
-        for (size_t n = commands.size(); n-- > 0;)
-            if (commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
+        beside.run([this, &commands, &ahead] {
+            for (size_t n = 0; n < ahead.size(); ++n)
+                if (const auto &c = std::as_const(commands)[n]; c.what == X::render_command::kind::draw) ahead[n] = pipeline_there(c);
+        });
 
     // The slot: free once the batch that used it last has retired.
     in_flight &slot = slots[next_slot];
@@ -5276,6 +5604,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     bool batch_done = false;
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
+        drop_batch();
         helpers->finish(); // they write into what is freed here
         for (VkImageView v : made.views) destroy_view(v);
         made.views.clear();
@@ -5296,11 +5625,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     };
     ++batch_number;
     vkResetDescriptorPool(device, slot.pool, 0);
-    vkResetCommandBuffer(slot.cb, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(slot.cb, &bi);
-    VkCommandBuffer cb = slot.cb;
+    VkCommandBuffer cb = begin_batch(slot);
     if (full_barriers()) {
         VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &all, 0, nullptr, 0, nullptr);
@@ -5350,10 +5675,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
 
     // Textures: each draw's, untiled into an image before the passes.
     struct bound_textures {
-        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images{};
-        std::array<u32, 32> binding{};
+        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images;
+        std::array<u32, 32> binding;
     };
-    std::vector<bound_textures> textures(commands.size());
+    const std::unique_ptr<bound_textures[]> textures(new bound_textures[commands.size()]); // (each set as its command is come to)
     // The batch's texture sets, by what they hold.
     std::vector<std::pair<std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS>, VkDescriptorSet>> texture_sets;
     // Each set's index there, by a hash of what it holds (each draw had looked through them all, newest first, for one
@@ -5418,6 +5743,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // A linked texture cut from its picture (crop_from), crop_w x crop_h from the origin, into img: no decode.
         VkImage crop_from{};
         u32 crop_w{}, crop_h{};
+        // An earlier decode of the same texture brought up to date: `parts` of it alone, its image already shader-readable.
+        bool again{};
+        std::vector<VkRect2D> parts;
         buffer texels;
         bool direct{}; // written into the image by the compute pass itself (direct_decodes), no staging buffer
         u32 base{};
@@ -5463,6 +5791,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // made: by the picture's address, the texture's view word and the resolve it follows.
     std::unordered_map<u32, size_t> picture_at;
     std::map<std::tuple<u32, u32, size_t>, VkImageView> crops;
+    // XBOX360_PARTIAL_DECODES=0: a kept decode written over in part is made anew whole, as before.
+    static const bool partial_decodes = !(std::getenv("XBOX360_PARTIAL_DECODES") && std::getenv("XBOX360_PARTIAL_DECODES")[0] == '0');
     // The decodes kept from earlier batches: those whose copy has been written again (or is gone) dropped, then the
     // least recently used past the budget, freed with this batch.
     if (!decode_cache.empty()) {
@@ -5483,7 +5813,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 written |= range_floor > made_at;
                 d.looked = range_writes_ever;
             }
-            if (m == memories.end() || (range_keys ? written : m->second.written != std::get<1>(it->first))) {
+            // (One written over is kept while it is read now and then: brought up to date in part when next read.)
+            it->second.stale |= written;
+            const bool updatable = partial_decodes && (it->second.img.usage & VK_IMAGE_USAGE_STORAGE_BIT) && batch_number - it->second.used <= 64;
+            if (m == memories.end() || (range_keys ? it->second.stale && !updatable : m->second.written != std::get<1>(it->first))) {
                 made.images.push_back(it->second.img);
                 decode_cache_bytes -= it->second.bytes;
                 it = decode_cache.erase(it);
@@ -5504,6 +5837,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     for (size_t n = 0; n < commands.size(); ++n) {
         auto &bound = textures[n];
         bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        bound.binding.fill(0);
         const auto &c = commands[n];
         for (const auto &[from, to] : c.drop_kept)
             if (std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; })) ++walked_version;
@@ -5515,8 +5849,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // Its write over the copy: its own range where it goes on in place, else the whole copy (made from the
             // captured bytes and the joined copies').
             const bool in_place = c.chain && walked_joined.size() == 1 && walked_joined[0].first == lo && walked_joined[0].second.size == hi - lo;
-            if (in_place) note_range_write(c.memory[0].address, c.memory[0].address + c.dest_extent, walked_writes);
-            else note_range_write(static_cast<u32>(lo), static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), walked_writes);
+            if (in_place) {
+                range_write w{.begin = c.memory[0].address, .end = c.memory[0].address + c.dest_extent, .serial = walked_writes};
+                // (Not where pages the CPU had taken back go in with it, nor into a 3D texture's slice.)
+                if (const u32 info = c.reg(CTX::RB_COPY_DEST_INFO); c.taken_pages.empty() && !(info & 8)) {
+                    w.pitch = ((c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff) + 31) & ~31u, w.texel_log2 = X::texel_bytes_log2((info >> 7) & 0x3f);
+                    w.x = c.rect_x, w.y = c.rect_y, w.w = c.rect_w, w.h = c.rect_h;
+                }
+                note_range_write(w);
+            } else note_range_write({.begin = static_cast<u32>(lo), .end = static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), .serial = walked_writes});
         }
         // (A memory export's that takes over the copies within its destination: run_export frees them.)
         if (!c.export_over.empty() &&
@@ -5670,6 +6011,39 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
                 pending_decode d;
                 u32 image_format = 0;
+                const auto push_of = [&]() -> untile_push {
+                    return {address - home_base, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3,
+                            static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size,
+                            std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), image_format, 0, 0};
+                };
+                // Decoded before, and written over since: the parts written decoded again into that image (the draws reading
+                // it as it was come before the resolves that wrote them), or all of it. Red Dead Redemption resolves its
+                // surfaces in two strips and reads each surface after either: every read had decoded all of it anew.
+                if (partial_decodes && range_keys && !overlay && tiled && faces == 1 && !volume && texture_end <= u64{home_base} + home->size) {
+                    auto last = decode_cache.end();
+                    for (auto it = decode_cache.begin(); it != decode_cache.end(); ++it)
+                        if (std::get<2>(it->first) == address && std::get<3>(it->first) == std::get<3>(key) &&
+                            (last == decode_cache.end() || std::get<1>(it->first) > std::get<1>(last->first)))
+                            last = it;
+                    if (last != decode_cache.end() && (last->second.img.usage & VK_IMAGE_USAGE_STORAGE_BIT) && last->second.host == host && storable(host, image_format)) {
+                        if (!parts_written(std::get<1>(last->first), address, texture_end, pitch, texel_log2, width, height, d.parts))
+                            d.parts.assign(1, VkRect2D{{0, 0}, {width, rows}});
+                        else ++decode_cache_parts;
+                        auto node = decode_cache.extract(last);
+                        node.key() = key;
+                        cached_decode &kept = decode_cache.insert(std::move(node)).position->second;
+                        kept.used = batch_number, kept.looked = range_writes_ever, kept.stale = false;
+                        d.img = kept.img;
+                        d.direct = d.again = true;
+                        d.base = home_base, d.written = home->written, d.rows = rows, d.push = push_of();
+                        decoded[key] = {kept.img.view, host};
+                        bound.images[used] = {sampler(f, !filterable(host)), kept.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                        bound.binding[slot] = in_order(slot, used++);
+                        if (times.phases && !d.parts.empty()) ++times.decode_shapes[{tf, d.parts[0].extent.width, d.parts[0].extent.height, 1u}];
+                        if (!d.parts.empty()) decodes[home->made_at == SIZE_MAX ? 0 : home->made_at + 1].push_back(std::move(d));
+                        continue;
+                    }
+                }
                 // (XBOX360_DECODE_DUMP reads the staging buffer.)
                 static const bool dumping = std::getenv("XBOX360_DECODE_DUMP") != nullptr;
                 d.direct = direct_decodes && !dumping && storable(host, image_format);
@@ -5754,12 +6128,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 d.base = home_base;
                 d.written = home->written;
                 d.rows = rows;
-                d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3,
-                          static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), image_format, 0, 0};
+                d.push = push_of();
+                if (overlay) d.push.offset = 0;
                 if (!overlay) decoded[key] = {d.img.view, host};
                 if (keep_decode) {
                     const u64 bytes = u64{width} * rows * host_bytes(host);
-                    decode_cache[key] = {d.img, host, bytes, batch_number, address, texture_end};
+                    decode_cache[key] = {d.img, host, bytes, batch_number, address, texture_end, range_writes_ever};
                     decode_cache_bytes += bytes;
                     ++decode_cache_made;
                 }
@@ -6366,6 +6740,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (error.empty()) error = what;
         if (current) vkCmdEndRenderPass(cb);
         vkEndCommandBuffer(cb);
+        drop_batch(); // (its constants may be being written)
         release();
         for (auto &r : resolves) free_buffer(r.readback), free_buffer(r.stencil), free_buffer(r.encoded);
         return false;
@@ -6815,7 +7190,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bytes, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &image, nullptr, nullptr}};
                 vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
-                image_barrier(cb, d.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                image_barrier(cb, d.img.handle, d.again ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                              d.again ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_SHADER_WRITE_BIT, d.again ? SAMPLING_STAGES : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             } else {
                 set = compute_set(untile_set_layout, {from, d.texels.handle});
@@ -6824,8 +7200,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             d.push.memory_bytes = d.seed.handle ? static_cast<u32>(d.seed.size) : m->second.size;
             const VkPipelineLayout own_layout = d.direct ? untile_direct_layout : untile_layout;
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, own_layout, 0, 1, &set, 0, nullptr);
-            vkCmdPushConstants(cb, own_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof d.push, &d.push);
-            vkCmdDispatch(cb, (d.push.width + 7) / 8, (d.push.height + 7) / 8, d.push.faces);
+            for (const VkRect2D &part : d.parts) {
+                d.push.origin_x = static_cast<u32>(part.offset.x), d.push.origin_y = static_cast<u32>(part.offset.y);
+                vkCmdPushConstants(cb, own_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof d.push, &d.push);
+                vkCmdDispatch(cb, (part.extent.width + 7) / 8, (part.extent.height + 7) / 8, 1);
+            }
+            if (!d.again) {
+                vkCmdPushConstants(cb, own_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof d.push, &d.push);
+                vkCmdDispatch(cb, (d.push.width + 7) / 8, (d.push.height + 7) / 8, d.push.faces);
+            }
             ++recording_makeup[5];
         }
         for (auto &d : list)
@@ -7210,14 +7593,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // (a later one naming the key again brought its bytes): freed when the batch retires.
     const auto drop_kept = [&](const X::render_command &c) {
         for (u64 key : c.drop_buffers)
-            if (const auto it = kept_buffers.find(key); it != kept_buffers.end()) {
-                for (const auto &o : it->second.also) made.slices.emplace_back(o.arena, o.slice);
-                if (it->second.arena >= 0) made.slices.emplace_back(static_cast<u32>(it->second.arena), it->second.slice);
-                else made.buffers.push_back(it->second.b);
-                kept_buffers.erase(it);
-            } else if (const auto index = kept_index_buffers.find(key); index != kept_index_buffers.end()) {
-                made.buffers.push_back(index->second.b);
-                kept_index_buffers.erase(index);
+            if (const auto *k = kept_buffers.find(key)) {
+                for (const auto &o : k->also) made.slices.emplace_back(o.arena, o.slice);
+                if (k->arena >= 0) made.slices.emplace_back(static_cast<u32>(k->arena), k->slice);
+                else made.buffers.push_back(k->b);
+                kept_buffers.erase(key);
+            } else if (const auto *index = kept_index_buffers.find(key)) {
+                made.buffers.push_back(index->b);
+                kept_index_buffers.erase(key);
             }
     };
     struct drops_after {
@@ -7228,8 +7611,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (n) drop(commands[n - 1]);
         }
     } last_drops{drop_kept, commands};
+    beside.wait();
+    if (pack)
+        for (size_t n = commands.size(); n-- > 0;)
+            if (!ahead[n] && commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
     const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
+        commands.look_ahead(n);
+        if (n + 2 < commands.size()) {
+            const auto &soon = commands[n + 2];
+            for (u32 w = 0; w < 3; ++w)
+                if (soon.vertex_slots[w]) kept_buffers.ahead(soon.vertex_keys[32 * w + static_cast<u32>(std::countr_zero(soon.vertex_slots[w]))]);
+            kept_index_buffers.ahead(soon.index_key);
+        }
         if (n) drop_kept(commands[n - 1]);
         last_drops.n = n + 1;
         struct stamp_after {
@@ -7318,14 +7712,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     if (const VkImageView stencil = stencil_view(*zt)) {
                         // Kept on the GPU: converted from the depth target itself, no copies of it made first.
                         const VkImageLayout readable = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-                        depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access, VK_ACCESS_SHADER_READ_BIT,
+                        target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access, VK_ACCESS_SHADER_READ_BIT,
                                       ds_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                         phase(PHASE_ENCODE);
                         const direct_source from{zt->img.view, stencil, readable, multisampled ? 3u : 2u, ((c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7) << 8};
                         const bool encoded = encode_resolve(c, r, true, &from);
                         resolves.push_back(r);
                         if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
-                        depth_barrier(cb, zt->img.handle, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, ds_access,
+                        target_barrier(cb, *zt, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, ds_access,
                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds_stages);
                         phase(PHASE_OTHER);
                         goto clears;
@@ -7368,7 +7762,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     vkCmdFillBuffer(cb, r.stencil.handle, 0, VK_WHOLE_SIZE, 0);
                     memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                    depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access,
+                    target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access,
                                   VK_ACCESS_SHADER_READ_BIT, ds_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     const depth_sample_push push{c.rect_x, c.rect_y, c.rect_w, c.rect_h, (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7,
                                                  depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 1u : 0u};
@@ -7376,7 +7770,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, depth_sample_layout, 0, 1, &set, 0, nullptr);
                     vkCmdPushConstants(cb, depth_sample_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                     vkCmdDispatch(cb, (c.rect_w + 7) / 8, (c.rect_h + 7) / 8, 1);
-                    depth_barrier(cb, zt->img.handle, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                    target_barrier(cb, *zt, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                                   ds_access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds_stages);
                     memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -7389,7 +7783,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     phase(PHASE_OTHER);
                     goto clears;
                 }
-                depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                               ds_access, VK_ACCESS_TRANSFER_READ_BIT, ds_stages, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 VkBufferImageCopy copy{};
                 copy.imageOffset = {static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0};
@@ -7398,7 +7792,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.readback.handle, 1, &copy);
                 copy.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
                 vkCmdCopyImageToBuffer(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.stencil.handle, 1, &copy);
-                depth_barrier(cb, zt->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                target_barrier(cb, *zt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                               VK_ACCESS_TRANSFER_READ_BIT, ds_access, VK_PIPELINE_STAGE_TRANSFER_BIT, ds_stages);
                 phase(PHASE_ENCODE);
                 const bool encoded = !c.gpu_memory || encode_resolve(c, r, true);
@@ -7438,7 +7832,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                               SAMPLING_STAGES);
             };
             const bool pictured = c.keep_picture && resolve_pictures[n].img;
-            if (direct_resolves && c.gpu_memory && c.keep && !c.traced && !verify_encode) {
+            // (XBOX360_DIRECT_RESOLVES=3, a test for replays, which keep none on the GPU: one not kept is read from its target too, the
+            // bytes the GPU made of it brought back.)
+            static const bool unkept_too = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
+            if (direct_resolves && c.gpu_memory && (c.keep || (unkept_too && encoded_readback)) && !c.traced && !verify_encode) {
                 // Kept on the GPU: converted from the target itself, no copy of it made first.
                 const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
                 const bool multisampled = t->samples != VK_SAMPLE_COUNT_1_BIT;
@@ -7665,7 +8062,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const u32 slot = streams[s];
             const u64 key = c.vertex_keys[slot];
             const i32 m = c.vertices[slot];
-            if (!key || m < 0 || kept_buffers.count(key)) continue;
+            if (!key || m < 0 || kept_buffers.find(key)) continue;
             const auto &bytes = c.memory[static_cast<size_t>(m)].bytes;
             kept_buffer k;
             k.bytes = static_cast<u32>(bytes.size() & ~size_t{3});
@@ -7673,20 +8070,20 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 return fail("xenos renderer: a kept vertex buffer could not be made");
             std::memcpy(k.b.mapped, bytes.data(), k.bytes);
             vmaFlushAllocation(vk->allocator, k.b.allocation, k.offset, k.arena >= 0 ? VkDeviceSize{k.bytes} : VK_WHOLE_SIZE);
-            kept_buffers.emplace(key, k);
+            kept_buffers.put(key, std::move(k));
             ++kept_made;
         }
         // And the kept indices it brings the bytes of (index_key with a copy), as early: a draw left out below (its
         // pipeline not built yet) must still leave them for the draws that name them after. A draw's own buffer of
         // them, converted each time, had been ~170,000 buffers a second in Red Dead Redemption's town.
-        if (c.index_key && c.indices >= 0 && !kept_index_buffers.count(c.index_key)) {
+        if (c.index_key && c.indices >= 0 && !kept_index_buffers.find(c.index_key)) {
             kept_buffer k;
             k.bytes = (c.initiator >> 16) * 4;
             if (!make_buffer(std::max<VkDeviceSize>(k.bytes, 4), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, k.b))
                 return fail("xenos renderer: a kept index buffer could not be made");
             converted_indices(c, static_cast<u32 *>(k.b.mapped));
             vmaFlushAllocation(vk->allocator, k.b.allocation, 0, VK_WHOLE_SIZE);
-            kept_index_buffers.emplace(c.index_key, k);
+            kept_index_buffers.put(c.index_key, std::move(k));
             ++index_made;
         }
         // Its shaders, its pipeline: one not built yet (async_pipelines) queued, the draw left out.
@@ -7751,14 +8148,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             else one_key = key;
         }
         buffer vertices = dummy_vertices, constants;
-        const auto kept_one = one_kept && any_stream ? kept_buffers.find(one_key) : kept_buffers.end();
+        const kept_buffer *const kept_one = one_kept && any_stream ? kept_buffers.find(one_key) : nullptr;
         if (const auto g = gathered_draws.find(n); g != gathered_draws.end()) {
             vertices = g->second.vertices;
             vertex_base = g->second.base;
-        } else if (kept_one != kept_buffers.end()) {
-            vertices = kept_one->second.b;
+        } else if (kept_one) {
+            vertices = kept_one->b;
             // (Its place in its arena: 0 for a buffer of its own.)
-            const u32 at = kept_one->second.offset / 4;
+            const u32 at = kept_one->offset / 4;
             for (u32 s = 0; s < stream_count; ++s)
                 if (const u32 slot = streams[s]; c.vertex_keys[slot]) vertex_base[slot] = at - c.vertex_skip[slot];
             ++kept_binds;
@@ -7785,10 +8182,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     if (m >= 0) {
                         src.bytes = c.memory[static_cast<size_t>(m)].bytes.data();
                         src.size = c.memory[static_cast<size_t>(m)].bytes.size() & ~size_t{3};
-                    } else if (const auto k = kept_buffers.find(key); k != kept_buffers.end()) {
-                        src.bytes = static_cast<const u8 *>(k->second.b.mapped);
-                        src.size = k->second.bytes;
-                        src.kept = &k->second;
+                    } else if (kept_buffer *const k = kept_buffers.find(key)) {
+                        src.bytes = static_cast<const u8 *>(k->b.mapped);
+                        src.size = k->bytes;
+                        src.kept = k;
                     } else {
                         // The command processor counts it held and this cache lacks it: never expected.
                         if (kept_missing++ < 8)
@@ -7893,46 +8290,18 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             constants_at = VkDeviceSize{BLOCK_STRIDE} * chunk_used++;
         }
         auto *k = static_cast<u8 *>(constants.mapped) + constants_at;
-        c.put_constants(k);
-        std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
-        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
-        std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
-        std::memcpy(k + TEXTURE_BINDING_AT, textures[n].binding.data(), 32 * 4);
-        const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
-        std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
-        // The guards met: each stage's first 32, then (at the block's end) its next 32.
-        const u32 met[2] = {static_cast<u32>(c.vs_met), static_cast<u32>(c.ps_met)};
-        std::memcpy(k + GUARDS_AT, met, sizeof met);
-        const u32 met_hi[2] = {static_cast<u32>(c.vs_met >> 32), static_cast<u32>(c.ps_met >> 32)};
-        std::memcpy(k + GUARDS_HI_AT, met_hi, sizeof met_hi);
-        {
-            const u32 off = c.reg(CTX::PA_SC_WINDOW_OFFSET);
-            const bool moved = (c.reg(CTX::PA_SU_SC_MODE_CNTL) >> 16) & 1;
-            const i32 window[2] = {moved ? signed15(off) : 0, moved ? signed15(off >> 16) : 0};
-            const u32 prim = c.initiator & 0x3f, kind = prim == 1 ? 1u : (prim == 2 || prim == 3) ? 2u : 0u;
-            std::memcpy(k + WINDOW_AT, window, sizeof window);
-            std::memcpy(k + PRIMITIVE_AT, &kind, 4);
+        // By the thread that makes the batch's commands, where the batch is kept for it.
+        if (recorder && recorder->recording() && batch_owner.get() == &commands) {
+            if (kept_for_batch.empty()) kept_for_batch.push_back(batch_owner);
+            const u32 *base = recorder->keep(vertex_base.data(), vertex_base.size()), *binding = recorder->keep(textures[n].binding.data(), 32);
+            recorder->put([k, base, binding, from = &c, gamma = gamma_as_linear, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
+                write_constants(k, *from, base, binding, gamma);
+                vmaFlushAllocation(allocator, allocation, constants_at, CONSTANT_BYTES);
+            });
+        } else {
+            write_constants(k, c, vertex_base.data(), textures[n].binding.data(), gamma_as_linear);
+            vmaFlushAllocation(vk->allocator, constants.allocation, constants_at, CONSTANT_BYTES);
         }
-        {
-            // Each colour target's exponent bias (RB_COLORn_INFO bits 20-25, signed): its output times 2^bias.
-            float scale[4];
-            for (u32 i = 0; i < 4; ++i) scale[i] = std::ldexp(1.0f, static_cast<i32>(c.reg(CTX::color_info(i)) << 6) >> 26);
-            std::memcpy(k + COLOR_SCALE_AT, scale, sizeof scale);
-        }
-        std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
-        {
-            // The targets held as half floats whose own formats hold less (xenos.frag's xenos_held):
-            // 2:10:10:10 unsigned normalised, 7e3 (2:10:10:10 float, and as 16:16:16:16), 16:16:16:16 fixed.
-            u32 clamped = 0;
-            for (u32 i = 0; i < 4; ++i) {
-                const u32 g = (c.reg(CTX::color_info(i)) >> 16) & 0xf;
-                // (An 8:8:8:8 gamma target held linear, gamma_as_linear: clamped as unsigned normalised, encoded
-                // on its way into EDRAM's bytes.)
-                clamped |= (g == 2 || (g == 1 && gamma_as_linear) ? 1u : g == 3 || g == 0xc ? 0x10u : g == 4 || g == 5 ? 0x100u : g == 1 ? 0x1000u : 0u) << i;
-            }
-            std::memcpy(k + CLAMP_AT, &clamped, 4);
-        }
-        vmaFlushAllocation(vk->allocator, constants.allocation, constants_at, CONSTANT_BYTES);
 
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = slot.pool;
@@ -8083,6 +8452,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     continue;
                 }
                 drawn("part of a tile, or a target's state");
+            } else if (fills_on && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
+                       ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) &&
+                       fill_stencil(cb, *zt, covered, z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0, end_pass)) {
+                // The stencil alone cleared (between a scene's lights, through that same 4x view: the whole depth had been carried
+                // over sample by sample, and back into the scene's target after. Red Dead Redemption's town: 5 ms of a picture.)
+                continue;
             } else drawn("not a clear");
             // A draw that writes no colour to a target (a Z pass) leaves that target's tiles to
             // whoever wrote them last: it may share EDRAM with the depth.
@@ -8190,7 +8565,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const auto f = [&](u32 r) { return std::bit_cast<float>(c.reg(r)); };
                     std::fprintf(stderr, "[xenos tall] %ux%u area to (%d,%d): window %08x-%08x offset %08x screen %08x-%08x vport x %g+%g y %g+%g vte %08x clip %08x count %u\n",
                                  extent.width, extent.height, ax, ay, c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR),
-                                 c.reg(CTX::PA_SC_WINDOW_OFFSET), c.reg(0x200e), c.reg(0x200f), f(CTX::PA_CL_VPORT_XSCALE), f(CTX::PA_CL_VPORT_XSCALE + 1),
+                                 c.reg(CTX::PA_SC_WINDOW_OFFSET), c.reg(CTX::PA_SC_SCREEN_SCISSOR_TL), c.reg(CTX::PA_SC_SCREEN_SCISSOR_TL + 1), f(CTX::PA_CL_VPORT_XSCALE), f(CTX::PA_CL_VPORT_XSCALE + 1),
                                  f(CTX::PA_CL_VPORT_XSCALE + 2), f(CTX::PA_CL_VPORT_XSCALE + 3), c.reg(CTX::PA_CL_VTE_CNTL), c.reg(CTX::PA_CL_CLIP_CNTL),
                                  c.initiator >> 16);
                 }
@@ -8335,7 +8710,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         {
             // The constant blend colour, RB_BLEND_RED-ALPHA (0x2105-0x2108, floats), for the constant factors.
             float constants[4];
-            for (u32 i = 0; i < 4; ++i) constants[i] = std::bit_cast<float>(c.reg(0x2105 + i));
+            for (u32 i = 0; i < 4; ++i) constants[i] = std::bit_cast<float>(c.reg(CTX::RB_BLEND_RED + i));
             vkCmdSetBlendConstants(cb, constants);
         }
         vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, (stencil >> 8) & 0xff);
@@ -8409,10 +8784,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             return true;
         };
         // Kept indices (index_key): their buffer (made above, from the command that brought their bytes) bound.
-        const auto kept_indices = c.index_key ? kept_index_buffers.find(c.index_key) : kept_index_buffers.end();
-        if (kept_indices != kept_index_buffers.end()) {
+        const kept_buffer *const kept_indices = c.index_key ? kept_index_buffers.find(c.index_key) : nullptr;
+        if (kept_indices) {
             ++index_binds;
-            vkCmdBindIndexBuffer(cb, kept_indices->second.b.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindIndexBuffer(cb, kept_indices->b.handle, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cb, count, 1, 0, 0, 0);
         } else if (c.index_key && c.indices < 0) {
             // The command processor counts them held and this cache lacks them: never expected. Not drawn.
@@ -8448,23 +8823,6 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         ++times.pass_ends[4];
     }
     writes_before(~size_t{0});
-    // The resolves that land: their destinations' bytes copied out of the copies that hold them, as the batch leaves them.
-    slot.landings.clear();
-    for (const auto &c : commands) {
-        if (c.what != X::render_command::kind::resolve || !c.land || c.memory.empty()) continue;
-        const u32 at = c.memory[0].address, size = c.dest_extent;
-        if (std::ranges::any_of(slot.landings, [&](const auto &l) { return l.address == at && l.size == size; })) continue;
-        const auto in = std::ranges::find_if(memories, [&](const auto &e) { return e.first <= at && u64{e.first} + e.second.size >= u64{at} + size; });
-        in_flight::landing l;
-        l.address = at, l.size = size;
-        if (in == memories.end() || !size || !make_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, l.bytes)) {
-            report_unmodelled("xenos renderer", "a small resolve that lands: its copy not found, or no buffer for it: RAM left as it was until it is asked for", at);
-            continue;
-        }
-        readback_copies.push_back({in->second.bytes.handle, l.bytes.handle, {at - in->first, 0, size}});
-        slot.landings.push_back(l);
-        host_reads = true;
-    }
     // A readback's copy reads its copy's bytes: put-off encodes into it (a kept resolve after it in the batch) first. And
     // those asked for (kind::encode).
     for (auto &[base, m] : memories)
@@ -8611,6 +8969,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         submit_drain();
         vkQueueSubmit(vk->queue, 1, &none, slot.fence);
         vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+        fences->let_go(slot.fence);
         vkResetFences(device, 1, &slot.fence);
         times.empty_ms += job_times::ms(e0, job_times::clock::now());
     }
@@ -8624,6 +8983,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     const auto t3 = job_times::clock::now();
     // In flight: its resolves' destinations kept for its retirement.
     slot.used = true;
+    slot.handed = handed;
     slot.number = ++submissions;
     next_slot = (next_slot + 1) % IN_FLIGHT;
     for (auto &r : resolves) {

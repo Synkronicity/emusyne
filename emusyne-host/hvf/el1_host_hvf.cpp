@@ -462,10 +462,13 @@ static void flush_again(void *context);
 namespace relay {
 std::atomic<uint32_t> kicks{}, flushes{};
 int queue = -1;
-std::thread thread;
+// Never destroyed: a process that ends with the VM up (el1::leave aside) has it running still, and a running std::thread's
+// destructor ends the process with abort.
+std::thread &thread = *new std::thread;
 std::atomic<bool> stopping{};
 void run() {
     pthread_setname_np("el1 requests");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); // as the queue's threads that sent these before
     for (;;) {
         struct kevent64_s event{};
         kevent64(queue, nullptr, 0, &event, 1, 0, nullptr);

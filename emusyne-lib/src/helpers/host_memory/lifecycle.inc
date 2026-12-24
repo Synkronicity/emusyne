@@ -164,6 +164,13 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             return false;
         }
     }
+#if defined(__linux__)
+    // Linux gives shared memory 2 MB pages only where they are asked for. In a VM a TLB miss walks the host's tables at every
+    // step of the guest's: with RAM and the dispatch cells on 4 KB pages, Rise of the Tomb Raider on the Steam Deck took 3%
+    // more of its main thread's cycles a picture.
+    (void)::madvise(ram, g_backing.ram_bytes, MADV_HUGEPAGE);
+    if (g_dispatch.enabled) (void)::madvise(dispatch_physical, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS, MADV_HUGEPAGE);
+#endif
     auto *physical_page = static_cast<u32 *>(calloc(LINEAR_PAGES, sizeof(u32)));
     auto *mapped_linear_page = static_cast<u32 *>(malloc(LINEAR_PAGES * sizeof(u32)));
     auto *mapping_flags = static_cast<u8 *>(calloc(LINEAR_PAGES, sizeof(u8)));
@@ -212,6 +219,9 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     if (!g_backing.window_reserver) {
         void *host = map_memory(nullptr, g_backing.ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         g_backing.host_ram = host == MAP_FAILED ? nullptr : static_cast<u8 *>(host);
+#if defined(__linux__)
+        if (g_backing.host_ram) (void)::madvise(host, g_backing.ram_bytes, MADV_HUGEPAGE);
+#endif
     }
 #endif
     g_backing.lfb = static_cast<u8 *>(lfb);

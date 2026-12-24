@@ -34,7 +34,8 @@ layout(push_constant) uniform Push {
     float scale; // 2^(the exponent adjust), kinds 3 and 5
     // TO_IMAGE: 0 8:8:8:8 unsigned normalised, 1 one 32-bit float, 2 two, 3 four, 4 two halves, 5 four, 6 four 16-bit
     // unsigned normalised.
-    uint image_format, pad1, pad2;
+    // origin: the first texel decoded, where only a part of the texture (one face) is.
+    uint image_format, origin_x, origin_y;
 } p;
 
 // The texel's word k of `words`.
@@ -194,7 +195,7 @@ void decode(uint x, uint y, uint face) {
 }
 
 void main() {
-    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y, face = gl_GlobalInvocationID.z;
+    const uint x = gl_GlobalInvocationID.x + p.origin_x, y = gl_GlobalInvocationID.y + p.origin_y, face = gl_GlobalInvocationID.z;
     if (x >= p.width || y >= p.height || face >= p.faces) return;
 #if TO_IMAGE == 0
     texel_index = (face * p.height + y) * p.width + x;

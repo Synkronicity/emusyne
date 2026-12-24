@@ -139,6 +139,64 @@ u32 mip_levels(u32 format, u32 width, u32 height, bool tiled, bool packed, u32 m
     return n;
 }
 
+namespace {
+// The 32-bit words (as the endian swap takes them) that hold a surface's texels from (x, y) on, `from` bytes on in the region.
+void mark_texels(std::vector<bool> &words, u32 format, u32 pitch, u32 x, u32 y, u32 width, u32 height, bool tiled, u32 from) {
+    const bool compressed = texture_compressed(format);
+    const u32 log2 = compressed ? block_bytes_log2(format) : texel_bytes_log2(format), block = compressed ? 4 : 1;
+    const u32 wide = compressed ? (pitch + 3) / 4 : pitch, x_end = (x + width + block - 1) / block, y_end = (y + height + block - 1) / block;
+    for (u32 by = y / block; by < y_end; ++by)
+        for (u32 bx = x / block; bx < x_end; ++bx) {
+            const u32 at = from + ((tiled ? tiled_offset_2d(bx, by, wide, log2) : by * wide + bx) << log2);
+            for (u32 w = at / 4; w <= (at + (1u << log2) - 1) / 4; ++w)
+                if (w < words.size()) words[w] = true;
+        }
+}
+// Their ranges; none where they are near enough the whole region.
+std::vector<byte_range> marked_ranges(const std::vector<bool> &words, u32 bytes) {
+    std::vector<byte_range> out;
+    u64 total = 0;
+    for (u32 w = 0; w < words.size(); ++w) {
+        if (!words[w]) continue;
+        const u32 begin = w;
+        while (w < words.size() && words[w]) ++w;
+        const u32 n = std::min(w * 4, bytes) - begin * 4;
+        out.push_back({begin * 4, n}), total += n;
+    }
+    if (total * 8 >= u64{bytes} * 7) out.clear();
+    return out;
+}
+} // namespace
+
+texel_map map_texels(u32 format, u32 pitch, u32 width, u32 height, u32 base_x, u32 base_y, bool tiled, u32 faces, u32 gap, u32 bytes,
+                     const mip_level *levels, u32 count, u32 mip_bytes) {
+    texel_map map;
+    if (bytes <= TEXEL_MAP_LIMIT) {
+        std::vector<bool> words((bytes + 3) / 4);
+        for (u32 face = 0; face < faces; ++face) mark_texels(words, format, pitch, base_x, base_y, width, height, tiled, face * gap);
+        map.base = marked_ranges(words, bytes);
+    }
+    // From the first level with room to spare to the end (a packed tail's levels at one offset, marked together).
+    for (u32 first = 0; first < count; ++first) {
+        const u32 from = levels[first].offset, rest = mip_bytes - from;
+        if (rest > TEXEL_MAP_LIMIT || (first && from == levels[first - 1].offset)) continue;
+        const auto mark = [&](u32 end, u32 size) {
+            std::vector<bool> words((size + 3) / 4);
+            for (u32 k = first; k < end; ++k)
+                for (u32 face = 0; face < faces; ++face)
+                    mark_texels(words, format, levels[k].pitch, levels[k].x, levels[k].y, levels[k].width, levels[k].height, tiled,
+                                levels[k].offset - from + face * levels[k].bytes);
+            return marked_ranges(words, size);
+        };
+        u32 end = first + 1;
+        while (end < count && levels[end].offset == from) ++end;
+        if (mark(end, levels[first].bytes * faces).empty()) continue; // (full: it counts whole, with those before it)
+        map.mips = mark(count, rest), map.mips_from = from;
+        break;
+    }
+    return map;
+}
+
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
     const u32 log2 = block_bytes_log2(format), blocks_wide = (pitch + 3) / 4, blocks_high = (height + 3) / 4;
     return tiled ? tiled_bytes_2d(blocks_wide, blocks_high, log2) : (blocks_wide * blocks_high) << log2;

@@ -105,6 +105,7 @@ void dc_renderer::wait_frame() {
     dbg_gpuexec_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - wait_start) .count());
 #endif
+    fences->let_go(frame_fence);
     vkResetFences(ctx->device, 1, &frame_fence);
     vkFreeCommandBuffers(ctx->device, cmd_pool, 1, &frame_cb);
     frame_cb = nullptr;
@@ -120,6 +121,11 @@ void dc_renderer::wait_frame() {
 void dc_renderer::complete(bool wait) {
     if (!frame_pending) return;
     if (wait || vkGetFenceStatus(ctx->device, frame_fence) == VK_SUCCESS) wait_frame();
+}
+
+bool dc_renderer::watch_oldest() {
+    if (frame_pending) fences->watch(ctx->device, frame_fence);
+    return frame_pending;
 }
 
 void dc_renderer::complete_within(u64 timeout_ns) {
@@ -977,6 +983,7 @@ void dc_renderer::teardown() {
     vkDeviceWaitIdle(ctx->device);
     wait_frame();
     if (frame_fence) {
+        fences->let_go(frame_fence);
         vkDestroyFence(ctx->device, frame_fence, nullptr);
         frame_fence = nullptr;
     }

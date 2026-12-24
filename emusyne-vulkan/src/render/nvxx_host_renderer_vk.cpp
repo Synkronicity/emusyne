@@ -915,12 +915,19 @@ bool NVxx_host_renderer::settle_first_shared(NVxx::core &gpu, bool overlays) {
         const auto found = targets.find(key);
         return found != targets.end() ? std::pair{found->second.width, found->second.height} : std::pair{0u, 0u};
     };
-    const auto alias = [&](const target_key &a, const target_key &b, std::pair<u32, u32> b_size) {
-        return a.color == b.color && a.pitch == b.pitch && a.format == b.format && size_of(a) == b_size;
-    };
     const auto record_of = [&](const target_key &key) -> const target_record * {
         const auto found = targets.find(key);
         return found != targets.end() ? &found->second : nullptr;
+    };
+    // At one address, pitch and format: one set of pixels. Of two sizes, the smaller is the larger's top-left corner, which
+    // their images share too (NVxx_renderer::layout_aliases): Ghost Recon 2: Summit Strike draws a split screen as 640x480
+    // with its zeta buffer, then the first player's glow over it as 640x240 with none.
+    const auto alias = [&](const target_key &a, const target_key &b, std::pair<u32, u32> b_size) {
+        if (a.color != b.color || a.pitch != b.pitch || a.format != b.format) return false;
+        if (size_of(a) == b_size) return true;
+        const target_record *first = record_of(a), *second = record_of(b);
+        // (b's first pass has no record yet: its format, which says how a swizzled target lies, is a's.)
+        return first && (!second || second->state.type == first->state.type) && (first->state.type == 1 || first->state.type == 2);
     };
     // One lies inside the other's rows: their images share those pixels too (NVxx_renderer::row_holder), at the render
     // scale (targets that share pixels have one scale). Composed from memory instead, the halves of a split screen came

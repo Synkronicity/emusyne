@@ -55,6 +55,79 @@ void dxt1_four_colours(u32 endian) {
           what);
 }
 
+// map_texels: a texture's levels decoded before and after every byte outside its ranges is changed are the same; and each range
+// is needed: a block of it changed (the first, middle and last of each) shows in some level.
+void texels_and_the_rest() {
+    u32 seed = 777;
+    const auto next = [&seed] { return seed = seed * 1664525u + 1013904223u; };
+    struct shape { u32 format, pitch, width, height, faces; bool tiled, packed; };
+    const shape shapes[] = {{TF_DXT1, 128, 128, 128, 1, true, true},  {TF_DXT1, 256, 256, 256, 1, true, true}, {TF_DXT4_5, 128, 128, 64, 1, true, true},
+                            {TF_DXN, 256, 200, 120, 1, true, false},  {TF_DXT1, 64, 60, 33, 1, false, false},  {TF_DXT1, 32, 16, 16, 1, true, true},
+                            {TF_DXT4_5, 64, 64, 64, 6, true, true},   {TF_DXT1, 1024, 1024, 1024, 1, true, true}, {TF_DXT3A, 512, 512, 256, 1, true, true}};
+    for (const shape &t : shapes) {
+        mip_level levels[MAX_MIP_LEVELS];
+        const u32 count = mip_levels(t.format, t.width, t.height, t.tiled, t.packed, 15, levels, t.faces);
+        const u32 mip_bytes = count ? levels[count - 1].offset + levels[count - 1].bytes * t.faces : 0;
+        u32 bx = 0, by = 0;
+        if (t.packed) packed_place(t.width, t.height, 0, 4, bx, by);
+        const u32 face = surface_bytes(t.format, t.pitch, t.height + by, t.tiled), gap = slice_stride(t.format, t.pitch, t.height, t.tiled);
+        const u32 bytes = (t.faces - 1) * gap + face;
+        std::vector<u8> base(bytes), mips(mip_bytes);
+        for (u8 &b : base) b = static_cast<u8>(next() >> 24);
+        for (u8 &b : mips) b = static_cast<u8>(next() >> 24);
+        const texel_map map = map_texels(t.format, t.pitch, t.width, t.height, bx, by, t.tiled, t.faces, gap, bytes, levels, count, mip_bytes);
+        // Every texel of every face and level, by the decoder (an odd endian mode: words swapped).
+        const auto seen = [&] {
+            std::vector<u32> all;
+            const auto add = [&](const u8 *from, size_t size, u32 pitch, u32 x, u32 y, u32 w, u32 h) {
+                std::vector<u32> region(size_t{x + w} * (y + h));
+                decode_compressed(t.format, from, size, pitch, x + w, y + h, 2, t.tiled, region.data());
+                for (u32 r = 0; r < h; ++r) all.insert(all.end(), region.begin() + (y + r) * (x + w) + x, region.begin() + (y + r) * (x + w) + x + w);
+            };
+            for (u32 f = 0; f < t.faces; ++f) {
+                add(base.data() + f * gap, base.size() - f * gap, t.pitch, bx, by, t.width, t.height);
+                for (u32 k = 0; k < count; ++k)
+                    add(mips.data() + levels[k].offset + f * levels[k].bytes, mips.size() - levels[k].offset - f * levels[k].bytes, levels[k].pitch, levels[k].x,
+                        levels[k].y, levels[k].width, levels[k].height);
+            }
+            return all;
+        };
+        const auto before = seen();
+        char what[120];
+        const auto say = [&](const char *about) {
+            std::snprintf(what, sizeof what, "format %u %ux%u, %u levels%s%s: %s", t.format, t.width, t.height, count, t.tiled ? ", tiled" : "", t.packed ? ", packed" : "", about);
+            return what;
+        };
+        const auto others = [&](std::vector<u8> &region, const std::vector<byte_range> &ranges, u32 from) {
+            if (ranges.empty()) return size_t{0};
+            std::vector<bool> in(region.size() - from);
+            for (const byte_range &p : ranges)
+                for (u32 i = 0; i < p.bytes; ++i) in[p.at + i] = true;
+            size_t changed = 0;
+            for (size_t i = 0; i < in.size(); ++i)
+                if (!in[i]) region[from + i] ^= 0xff, ++changed;
+            return changed;
+        };
+        const size_t changed = others(base, map.base, 0) + others(mips, map.mips, map.mips_from);
+        check(changed > 0, say("bytes no texel comes from"));
+        check(seen() == before, say("those changed, every texel as it was"));
+        const auto each_needed = [&](std::vector<u8> &region, const std::vector<byte_range> &ranges, u32 from) {
+            bool all = true;
+            for (size_t k = 0; k < ranges.size(); k += 1 + ranges.size() / 24)
+                for (const u32 i : {0u, ranges[k].bytes / 2, ranges[k].bytes - 1}) {
+                    // Its whole block: some of an edge block's texels lie outside the level.
+                    const u32 block = 1u << block_bytes_log2(t.format), at = from + ((ranges[k].at + i) & ~(block - 1));
+                    const std::vector<u8> was(region.begin() + at, region.begin() + at + block);
+                    for (u32 j = 0; j < block; ++j) region[at + j] = static_cast<u8>(next() >> 24);
+                    all &= seen() != before;
+                    std::copy(was.begin(), was.end(), region.begin() + at);
+                }
+            return all;
+        };
+        if (t.width <= 256) check(each_needed(base, map.base, 0) && each_needed(mips, map.mips, map.mips_from), say("each range shows in some texel"));
+    }
+}
+
 void dxt1_three_colours() {
     // Colour 0 below colour 1: index 2 the mean, 3 transparent black.
     const u32 words[2] = {0x001Fu | (0xF800u << 16), 0xE4E4E4E4u};
@@ -127,6 +200,7 @@ void tiled_and_linear_places() {
 
 int main() {
     for (u32 endian = 0; endian < 4; ++endian) dxt1_four_colours(endian);
+    texels_and_the_rest();
     dxt1_three_colours();
     dxt3_alpha();
     dxt5_alpha();

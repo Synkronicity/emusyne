@@ -3,6 +3,7 @@
 #include "ppc_ci_fault.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
+#include "helpers/window_segment.h"
 #include "helpers/jit_guards.h"
 
 #if defined(__APPLE__)
@@ -1511,6 +1512,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         std::atomic<u64> &w = built_pages[page >> 6];
         const u64 bit = 1ull << (page & 63);
         if (!(w.load(std::memory_order_relaxed) & bit) && !(w.fetch_or(bit, std::memory_order_acq_rel) & bit)) m.code_page_first(m.opaque, page);
+        std::atomic_thread_fence(std::memory_order_seq_cst); // (holds_code)
     }
     // Real mode in 64-bit mode: a keyed block, built at the key-folded address (its low word: the
     // caller's PC folds, or is below 4 GB), its branches and exits carrying the entry PC's key.
@@ -1678,13 +1680,14 @@ void engine::finish_slice(core &c, run_state &rs) {
 
 // XBOX360_FAULT_VERIFY=1 (a test switch): a native access the guest's translation refuses leaves for the interpreter as
 // before faults were taken at the site, and its run of the instruction is checked against what the site would have
-// raised: a storage interrupt at that instruction, DAR the native access's address. What differs is printed.
+// raised: a storage interrupt at that instruction, DAR the native access's address (=12: every register, against the site's
+// own delivery, with XBOX360_FAULT_DIRECT=1). What differs is printed.
 static bool fault_verify() {
     static const bool on = std::getenv("XBOX360_FAULT_VERIFY") && std::getenv("XBOX360_FAULT_VERIFY")[0] == '1';
     return on;
 }
 static thread_local struct { u64 pc; u64 ea; u32 word; bool write, armed, delivered; } fault_check{};
-static thread_local regs_t fault_direct_regs{}; // what the site's delivery left (XBOX360_FAULT_VERIFY=2)
+static thread_local regs_t fault_direct_regs{}; // what the site's delivery left (XBOX360_FAULT_VERIFY=12)
 static std::atomic<u64> fault_regs_differ{};
 static std::atomic<u64> fault_checks{}, fault_none{}, fault_dar{};
 
@@ -1861,6 +1864,14 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     const engine_thread_state &t = engine::thread_state();
     if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
 #if defined(__x86_64__)
+    // A block's entry: the PC its address, from the header before its code, where a link that wrote none came in (the x86-64
+    // tier's dispatch). A keyed block's has its low word already, and its key stays.
+    if (!(address & 4095)) {
+        const u64 code = context.pc - jit::mir_prologue_guard_offset(t.free);
+        const u64 ea = *reinterpret_cast<const u64 *>(code - jit::BEFORE_CODE);
+        u64 &pc = reinterpret_cast<core *>(context.gpr[HOST_CPU_REG])->regs.pc;
+        if (static_cast<u32>(pc) != static_cast<u32>(ea)) pc = ea;
+    }
     // On in place by a handler of the CI's, on the chain's own stack: a MIR block has a frame of its own under it here, which its
     // way out would have dropped. (Left, to 2026-12-22: C ran on it, off its alignment, and a function that saves an XMM register
     // faulted: Red Dead Redemption's boot, once.)
@@ -2009,6 +2020,7 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
     // chain is not entered (free running's native code would not see it).
     std::atomic_signal_fence(std::memory_order_seq_cst);
+    set_window_base(er->window);
     if (!tls.kicked) {
         if (!PPC_CI_SETJMP(er->jump)) {
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -2089,9 +2101,8 @@ bool engine::keyed_native(u64 ea) {
 
 bool engine::in_place() {
     // Off by default on macOS for now (XBOX360_GO_ON=1 turns it on): with it, Skyrim stood still at its first load in about four
-    // runs of five (every thread in the kernel's idle loop) and a core thread's heap was corrupted by a write after free in
-    // about one in three (a 160-byte block; seen as an unmappable abort in build's vector growth, or in libdispatch). Bisected
-    // to 0b12edca5, which brought it; none of either in five runs with it off (2026-12-23). The cause is being looked for.
+    // runs of five (every thread in the kernel's idle loop), and about one in eight without. Bisected to 0b12edca5, which
+    // brought it (2026-12-23). The cause is being looked for.
 #if defined(__APPLE__)
     static const bool on = test_env("XBOX360_GO_ON") && test_env("XBOX360_GO_ON")[0] == '1';
 #else
@@ -2127,7 +2138,7 @@ bool engine::fill_in_place(core &c, run_state *rs) {
     engine_thread_state &t = tls;
     engine *const e = t.self;
     // XBOX360_FILL_IN_PLACE=0 (a test switch): an empty slot's block not built from inside the chain; the chain leaves for the
-    // run loop, the rest of going on in place kept (to tell where go_on's write after free comes from).
+    // run loop, the rest of going on in place kept.
     static const bool refused = test_env("XBOX360_FILL_IN_PLACE") && test_env("XBOX360_FILL_IN_PLACE")[0] == '0';
     if (refused) return false;
     if (!e || c.stopped || c.suspended || t.kicked || (jit::word_kicks && jit::leave_waits(c)) || e->rebuild_page != ~0u || rs->budget <= 0) return false;
@@ -2169,6 +2180,12 @@ void engine::note_mode(core &c, bool fold, bool fold_pc) {
     e.fold = fold, e.fold_pc = fold_pc, e.fold_here = fold_pc && !(c.regs.msr & MSR_IR);
 }
 
+// The notes of calls stand for a place in an aperture: good while no context has changed its key (host_mmu's step).
+static void notes_with_contexts(core &c, const void *step) {
+    if (!step) return;
+    if (const u64 moved = __atomic_load_n(static_cast<const u64 *>(step), __ATOMIC_ACQUIRE); c.notes_moved != moved) c.forget_notes(), c.notes_moved = moved;
+}
+
 engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     engine_thread_state &t = tls;
     engine *const e = t.self;
@@ -2191,6 +2208,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         ++tls.hot.contexts;
         ++tls.hot.switches_by_thread[c.regs.pir & 7];
     }
+    notes_with_contexts(c, e->jit_layout.contexts_moved);
     t.window = t.aperture && e->m.window ? e->m.window(e->m.opaque) : nullptr;
     if (!t.window) {
         t.key = ~0ull; // the loop selects anew
@@ -2217,6 +2235,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     e->note_mode(c, fold, fold_pc);
     to->at = nullptr;
     to->aperture = t.aperture, to->window = t.window;
+    set_window_base(to->window);
     to->fold = fold, to->fold_pc = fold_pc && (!k || (e->m.keys_settled && e->m.keys_settled(e->m.opaque)));
     if (e->profile) c.profile_pc = static_cast<u32>(pc);
     void *const *const p = *reinterpret_cast<void *const *const *>(t.aperture + (static_cast<u64>(static_cast<u32>(pc)) << 1));
@@ -2240,6 +2259,7 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
         by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
         ++stats.native_blocks;
         stats.native_instructions_compiled += nb->n;
+        if (b->native) natives_gone.fetch_add(1, std::memory_order_acq_rel), forget_returns();
         b->native = std::move(nb);
         link_native(b);
     } else ++stats.native_refused;
@@ -2252,7 +2272,16 @@ void engine::link_fill(cell *link, void *const *p) {
     if (__atomic_load_n(&link->p.raw, __ATOMIC_ACQUIRE) != 0) return;
     const auto found = e->by_cells.find(reinterpret_cast<uintptr_t>(p[-2]));
     if (found == e->by_cells.end()) return;
+    // The block this leaves dropped meanwhile (its page written while a thread ran it): not linked. Its cells go once the thread
+    // is out, and a link kept in the other block's list would be written there when that gets its native code (link_native):
+    // memory freed, and by then perhaps another's.
+    auto from = e->by_cells.upper_bound(reinterpret_cast<uintptr_t>(link));
+    if (from == e->by_cells.begin()) return;
+    const block *const source = std::prev(from)->second;
+    if (link < source->cells.get() || link >= source->cells.get() + source->cell_count) return;
     block *const t = found->second;
+    // (Of one page, so that they go together: not where the page's address shows another now.)
+    if (source->physical >> 12 != t->physical >> 12) return;
     t->links_in.push_back(link);
     __atomic_store_n(&link->p.raw, reinterpret_cast<u64>(t->native ? t->native->P() : t->P()), __ATOMIC_RELEASE);
     ++e->ci_links;
@@ -2459,16 +2488,33 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
 }
 
 void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
-    const std::lock_guard held(lock);
-    const jit::native_block *nb = nullptr;
-    const auto holds = [&](const jit::native_block *b) {
-        return b && pc >= reinterpret_cast<uintptr_t>(b->code) && pc < reinterpret_cast<uintptr_t>(b->code) + b->code_bytes;
+    // Each thread's last guards by their pc, looked up without the engine's lock (a guest thread's first FP or VMX instruction
+    // after each switch: some thousand a second on each thread, at a few hundred places). A block's code goes only with its
+    // native_block, and natives_gone moves before any does; this thread is in the block it asks for, which cannot go meanwhile.
+    struct known {
+        u64 pc{}, gone{};
+        const engine *of{};
+        const jit::native_block *nb{};
+        const jit::site *at{};
     };
-    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin() && holds(std::prev(found)->second))
-        nb = std::prev(found)->second;
-    for (size_t g = graveyard.size(); !nb && g-- > 0;)
-        if (holds(graveyard[g]->native.get())) nb = graveyard[g]->native.get();
-    const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
+    static thread_local std::array<known, 256> guards{};
+    const u64 gone = natives_gone.load(std::memory_order_acquire);
+    known &k = guards[(pc ^ pc >> 9) & (guards.size() - 1)];
+    const jit::native_block *nb = nullptr;
+    const jit::site *at = nullptr;
+    if (k.pc == pc && k.gone == gone && k.of == this) nb = k.nb, at = k.at;
+    else {
+        const std::lock_guard held(lock);
+        const auto holds = [&](const jit::native_block *b) {
+            return b && pc >= reinterpret_cast<uintptr_t>(b->code) && pc < reinterpret_cast<uintptr_t>(b->code) + b->code_bytes;
+        };
+        if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin() && holds(std::prev(found)->second))
+            nb = std::prev(found)->second;
+        for (size_t g = graveyard.size(); !nb && g-- > 0;)
+            if (holds(graveyard[g]->native.get())) nb = graveyard[g]->native.get();
+        at = nb ? jit::site_at(*nb, pc) : nullptr;
+        k = {pc, gone, this, nb, at};
+    }
     if (!at) {
         std::fprintf(stderr, "[ppc-jit] a unit's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
         std::abort();
@@ -2641,6 +2687,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
     while (t.segments.size() < 24 && total < 384) {
         u32 physical{};
         if (!m.code_page(m.opaque, c, ea, physical)) break;
+        note_traced(physical >> 12); // before its words are read (holds_code)
         jit::trace_segment seg{ea, physical, {}, {}};
         u64 cia = ea;
         u32 at = physical;
@@ -2763,8 +2810,8 @@ jit::trace engine::build_trace(core &c, const block &b) {
 }
 
 void engine::enqueue(core &c, block *b, u64 store_key) {
-    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
     note_traced(b->physical >> 12);
+    compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
     if (traces) {
         job.t = build_trace(c, *b);
         job.traced = !job.t.segments.empty();
@@ -2778,7 +2825,7 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
             if (const u32 page = seg.physical >> 12; page != (b->physical >> 12)) {
                 bool listed = false;
                 for (const auto &[p, g] : job.pages) listed |= p == page;
-                if (!listed) job.pages.push_back({page, page_generation[page]}), note_traced(page);
+                if (!listed) job.pages.push_back({page, page_generation[page]});
             }
         job.t.mappings_followed = job.traced && m.follows_mappings && m.follows_mappings(m.opaque, c, b->sf);
         // The pages it runs on into and those it leaves to by a constant address: the first as copied, the second to link to.
@@ -2973,6 +3020,10 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.spin_yield = at(&c.spin_yield);
     if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
     L.leave = at(&c.leave_ask);
+    // XBOX360_RETURN_NOTES=1: a return jumps to the code its call noted; =2: checked against the aperture too. Otherwise by the
+    // aperture: the notes' code, ~50 bytes a call, cost a host of 4 MB L3 3% more cycles a picture in Tomb Raider than they saved.
+    if (const char *notes = std::getenv("XBOX360_RETURN_NOTES"); notes && notes[0] != '0' && jit::x64_tier() && jit::by_table_stub())
+        L.notes = at(&c.notes[0]), L.note_at = at(&c.note_at);
     L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
     L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
@@ -3019,6 +3070,7 @@ u64 engine::run(core &c, u64 budget) {
     run_state &rs = context_run_state(engine_serial);
     rs = run_state{};
     rs.budget = static_cast<i64>(budget);
+    if (auto &mine = noting[c.regs.pir & 7]; mine.load(std::memory_order_relaxed) != &c) mine.store(&c, std::memory_order_release);
     if (++tls.hot.unmerged >= 64) merge_hot();
     tls.left_at = 0; // (between runs is the machine's: turns, sleeps)
     ++tls.hot.runs;
@@ -3048,7 +3100,11 @@ u64 engine::run(core &c, u64 budget) {
             if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
             if (c.stopped) break;
         }
-        if (!shared) graveyard.clear();
+        if (!shared) {
+            natives_gone.fetch_add(1, std::memory_order_acq_rel);
+            if (!graveyard.empty()) forget_returns();
+            graveyard.clear();
+        }
         if (any_done.load(std::memory_order_acquire)) adopt();
         if (specs_stale.load(std::memory_order_acquire)) [[unlikely]] {
             const std::lock_guard held(lock);
@@ -3079,6 +3135,7 @@ u64 engine::run(core &c, u64 budget) {
             ++tls.hot.contexts;
             ++tls.hot.switches_by_thread[c.regs.pir & 7];
         }
+        notes_with_contexts(c, jit_layout.contexts_moved);
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
         u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
@@ -3424,18 +3481,25 @@ void engine::invalidate_page(u32 physical_page) {
             for (const far_exit &e : exits) jit::unlink(*e.from, e.offset), ++far_links_cut;
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
+    bool native_went = false;
     for (block *b : found->second) {
         const u64 store_key =
             (static_cast<u64>(static_cast<u32>(b->ea)) << 32) | b->physical | (b->sf ? 1ull << 31 : 0);
         if (auto it = blocks.find(store_key); it != blocks.end()) {
             by_cells.erase(reinterpret_cast<uintptr_t>(b->cells.get()));
-            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code)), drop_far_exits(*b->native);
+            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code)), drop_far_exits(*b->native), native_went = true;
             graveyard.push_back(std::move(it->second));
             blocks.erase(it);
             ++stats.invalidated_blocks;
         }
     }
     by_page.erase(found);
+    if (native_went) forget_returns();
+}
+
+void engine::forget_returns() {
+    for (const auto &c : noting)
+        if (core *const at = c.load(std::memory_order_acquire)) at->forget_notes();
 }
 
 // The MMU took away what `count` linear pages from `first` showed, or shows another page there: the traces that run on into
@@ -3487,6 +3551,7 @@ void engine::invalidate_all() {
     runs_into.clear();
     for (u32 page = 0; page < LINEAR_CODE_PAGES; ++page) run_into[page].store(0, std::memory_order_relaxed);
     run_into_count = 0;
+    forget_returns();
     // Every thread selects its context again before it next runs.
     epoch.fetch_add(1, std::memory_order_acq_rel);
     tls.key = ~0ull;
@@ -3495,6 +3560,8 @@ void engine::invalidate_all() {
 
 void engine::collect() {
     const std::lock_guard held(lock);
+    natives_gone.fetch_add(1, std::memory_order_acq_rel);
+    forget_returns();
     graveyard.clear();
 }
 
@@ -3505,6 +3572,8 @@ size_t engine::dropped() {
 
 void engine::collect_first(size_t n) {
     const std::lock_guard held(lock);
+    natives_gone.fetch_add(1, std::memory_order_acq_rel);
+    forget_returns();
     graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
 }
 
@@ -3636,20 +3705,13 @@ bool engine::guest_pc_at(u64 native_pc, u64 &guest_pc) {
     return at != nullptr;
 }
 
-// Whether the instruction at `physical` accesses storage whenever it runs, so a native fault at it is the guest's own. The
-// right halves of VMX's unaligned pair (lvrx, stvrx and their 128 forms) touch only the bytes of the block before their
-// address, none where it is aligned: native code reads or writes the whole block, which faults where the next page is
-// unmapped, an access the guest never made (Tomb Raider stood still once that was raised as a storage interrupt: lvrx at
-// 8012cf58 with its address on a page boundary, 2026-12-24). Those leave for the interpreter, which runs them exactly.
-static bool always_accesses(const u8 *ram, u32 physical) {
-    if (!ram) return false;
-    const op_entry *e = decode(load_be32(ram + physical));
-    if (!e) return false;
-    switch (e->id) {
-        case op_id::lvrx: case op_id::lvrxl: case op_id::stvrx: case op_id::stvrxl:
-        case op_id::lvrx128: case op_id::lvrxl128: case op_id::stvrx128: case op_id::stvrxl128: return false;
-        default: return true;
-    }
+// Whether an instruction touches memory at every address: lvrx and stvrx at a quadword's start move no byte and cannot fault, where
+// native code may read the quadword all the same (its fault is then none of the guest's: Tomb Raider's lvrx at 8012cf58, its
+// address on a page boundary, stood the game still once that was raised as a storage interrupt).
+static bool always_accesses(u32 word) {
+    const op_entry *const e = decode(word);
+    const op_id id = e ? vmx_base(e->id) : op_id::none;
+    return id != op_id::lvrx && id != op_id::lvrxl && id != op_id::stvrx && id != op_id::stvrxl;
 }
 
 bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs, const u64 *simd, u64 pc) {
@@ -3718,7 +3780,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
             const u8 *ram = m.ram(m.opaque);
             const u32 at_physical = sg.physical + 4 * instruction;
             fault_check = {c.regs.pc, linear, ram ? load_be32(ram + at_physical) : 0, write, true, false};
-            // =2: the site's delivery made on the registers, kept, and undone for the interpreter's run.
+            // =12: the site's delivery made on the registers, kept, and undone for the interpreter's run.
             static const bool full = std::getenv("XBOX360_FAULT_VERIFY")[0] == '1' && std::getenv("XBOX360_FAULT_VERIFY")[1] == '2';
             if (full && m.data_fault) {
                 const regs_t before = c.regs;
@@ -3726,8 +3788,9 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
                 c.regs = before;
             }
         }
-    } else if (!forced_slow && !outside && m.data_fault && always_accesses(m.ram(m.opaque), sg.physical + 4 * instruction) &&
-               m.data_fault(m.opaque, c, linear, write)) {
+    } else if (!forced_slow && !outside && m.data_fault && m.ram(m.opaque) &&
+               always_accesses(load_be32(m.ram(m.opaque) + sg.physical + 4 * instruction)) && m.data_fault(m.opaque, c, linear, write)) {
+        // (Not one that may touch nothing: the interpreter's run knows.)
         if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
         else if (nb->mir ? jit::block_count : jit::cycle_tally) active->count += static_cast<i64>(sg.n - instruction);
         active->budget -= 1; // the instruction, as the interpreter's step would charge it
@@ -3750,7 +3813,9 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         static const bool fence = std::getenv("XBOX360_FAULT_DIRECT_FENCE") != nullptr;
         if (fence) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
+#if defined(__aarch64__)
             asm volatile("dsb ish" ::: "memory");
+#endif
         }
         // XBOX360_FAULT_DIRECT_SPIN_EA=lo-hi (hex): held only for faults whose address is in [lo, hi).
         static const std::pair<u32, u32> spin_ea = [] {
@@ -3761,9 +3826,8 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         }();
         const bool in_ea = linear >= spin_ea.first && linear < spin_ea.second;
         if (spin_us && in_ea && (!spin_where || (spin_where == 1) == title_pc)) {
-            u64 hz; asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-            const u64 until = host_ticks() + spin_us * hz / 1'000'000;
-            while (host_ticks() < until) __builtin_arm_yield();
+            const u64 until = host_ticks() + spin_us * host_tick_hz() / 1'000'000; // (no hold where the rate is unknown: x86-64)
+            while (host_ticks() < until) std::atomic_signal_fence(std::memory_order_seq_cst);
         }
         PPC_CI_LONGJMP(*static_cast<decltype(active->jump) *>(tls.jump));
     }
@@ -4029,6 +4093,11 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(far_links_cut), static_cast<unsigned long long>(ci_links));
     std::fprintf(stderr, "[ppc-jit] code memory: blocks freed %llu, allocations reused %llu\n",
                  static_cast<unsigned long long>(freed), static_cast<unsigned long long>(reused));
+        if (jit::note_checks[0] | jit::note_checks[1] | jit::note_checks[2])
+            std::fprintf(stderr, "[ppc-jit] returns by notes checked: %llu to the aperture's code, %llu not linked, %llu to other native code (the last at %08llx: %llx, the aperture's %llx), %llu where the aperture has none now\n",
+                         static_cast<unsigned long long>(jit::note_checks[0]), static_cast<unsigned long long>(jit::note_checks[1]), static_cast<unsigned long long>(jit::note_checks[2]),
+                         static_cast<unsigned long long>(jit::note_checks[3]), static_cast<unsigned long long>(jit::note_checks[4]), static_cast<unsigned long long>(jit::note_checks[5]),
+                         static_cast<unsigned long long>(jit::note_checks[6]));
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");
     for (size_t i = 0; i < ends.size() && i < 24; ++i)
         std::fprintf(stderr, " %s %llu", ends[i].first.c_str(), static_cast<unsigned long long>(ends[i].second));

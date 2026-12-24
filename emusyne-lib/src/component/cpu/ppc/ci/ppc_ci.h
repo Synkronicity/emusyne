@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <csetjmp>
 #include <map>
+#include "helpers/patient_lock.h"
 #include <mutex>
 #include <atomic>
 #include <memory>
@@ -324,10 +325,17 @@ struct engine {
     std::unique_ptr<std::atomic<u64>[]> traced_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
     std::unique_ptr<std::atomic<u32>[]> run_into{new std::atomic<u32>[1u << 20]{}}; // (mapping_of)
     std::atomic<u32> run_into_count{};
-    void note_traced(u32 page) { traced_pages[(page >> 6) & ((1u << 14) - 1)].fetch_or(1ull << (page & 63), std::memory_order_acq_rel); }
+    void note_traced(u32 page) {
+        traced_pages[(page >> 6) & ((1u << 14) - 1)].fetch_or(1ull << (page & 63), std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     // Whether anything was built from, or is being compiled from, a page of RAM since it was last invalidated: an icbi of one
-    // with nothing has nothing to do (a loader's flush of a buffer, a line at a time).
+    // with nothing has nothing to do (a loader's flush of a buffer, a line at a time). Asked without the engine's lock, so
+    // whoever reads a page's words for code marks it first, a full barrier between, as there is here between the stores and the
+    // look: either this sees the mark, and drops what was read, or the reader sees the stores. (Traces marked the pages they
+    // follow into after reading them: a page written and flushed in between left native code of its old words.)
     [[nodiscard]] bool holds_code(u32 page) const {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         const u32 w = (page >> 6) & ((1u << 14) - 1);
         return (built_pages[w].load(std::memory_order_acquire) | traced_pages[w].load(std::memory_order_acquire)) >> (page & 63) & 1;
     }
@@ -346,7 +354,7 @@ struct engine {
     // XBOX360_EXIT_CENSUS: where native code and the CI's chains leave for the interpreter.
     bool exit_census{};
     // XBOX360_GO_ON=0 (a test switch): no chain goes on in place; every mode change and interpreted instruction ends it. Off by
-    // default on macOS (XBOX360_GO_ON=1: on), till the write after free it brought there is found (ppc_ci.cpp in_place).
+    // default on macOS (XBOX360_GO_ON=1: on), till why Skyrim stands still with it is found (ppc_ci.cpp in_place).
     static bool in_place();
     // Whether a keyed block (the hypervisor's real mode) at ea gets native code. XBOX360_JIT_KEYED (a test switch) = 0: none, the
     // CI's alone; lo-hi (hex): those starting there.
@@ -456,6 +464,8 @@ struct engine {
     // from, 0 none. The machine tells of each such page whose mapping goes or changes; read without the engine's lock.
     static constexpr u32 LINEAR_CODE_PAGES = 1u << 20;
     u32 mapping_of(u32 page) const { return run_into[page].load(std::memory_order_acquire); }
+    // Every thread's notes of calls forgotten: native code goes, or no longer stands for its address.
+    void forget_returns();
     void mapping_gone(u32 first, u32 count);
     void mappings_gone();
     // A change the machine found reaches a specialized cell's page (its own, finer test).
@@ -483,7 +493,7 @@ struct engine {
     void *wake_opaque{};
 
   private:
-    std::recursive_mutex lock;
+    patient_lock<std::recursive_mutex> lock;
     static inline thread_local engine_thread_state tls{};
     std::atomic<u64> epoch{1};
     // This engine's number among every engine made (never 0): a host thread's state for another
@@ -523,6 +533,8 @@ struct engine {
     void *best_p(block *b);
     jit::layout jit_layout{};
     std::map<uintptr_t, jit::native_block *> by_code;
+    std::atomic<u64> natives_gone{1}; // moved before any native code is freed (unit_guard's cache)
+    std::array<std::atomic<core *>, 8> noting{}; // the threads whose notes of calls may name native code (core::notes)
     u64 next_serial{1};
     struct compile_job {
         u64 serial{}, store_key{}, ea{};
