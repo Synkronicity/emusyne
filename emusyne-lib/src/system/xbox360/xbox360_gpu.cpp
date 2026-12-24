@@ -144,7 +144,17 @@ bool core::crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const {
 // Its interrupt where D1MODE_INT_MASK bit 4. The 1888 kernel's graphics DPC (0x8009DB88) starts
 // each processor's system time slice from it (0x8005E8A0). Both are taken at the end of the slice
 // they fall in (1024 cycles; a parallel quantum, 65,536): the board asks at display_due.
-bool core::display_events(u64 now, char *why, size_t why_size) {
+bool core::blank_due(u64 now, u64 &due) const {
+    const display_hold hold(*this);
+    u64 lines = 0, first = 0, blank_start = 0;
+    if (!frame_num || !crtc_lines(lines, first, blank_start)) return false;
+    const u64 at = frame_time(now), offset = blank_start * frame_num / lines;
+    if (!crossed(frame_time(vblank_checked), at, offset, frame_num)) return false;
+    due = machine_time(offset + ((at + frame_num - offset) / frame_num - 1) * frame_num);
+    return true;
+}
+
+bool core::display_events(u64 now, char *why, size_t why_size, u64 again) {
     clock = now;
     // The events under the display's lock; their interrupts raised after it is let go.
     bool vblank_raise = false, vline_raise = false;
@@ -158,7 +168,8 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         const u64 vblank_offset = mode ? blank_start * frame_num / lines : 0;
         const u32 mask_at = (INT_MASK - DISPLAY_BASE) / 4;
         const u32 mask = display_written[mask_at] ? std::byteswap(display[mask_at]) : 0;
-        if (crossed(frame_time(vblank_checked), at, vblank_offset, frame_num)) {
+        const bool blank = crossed(frame_time(vblank_checked), at, vblank_offset, frame_num);
+        if (blank && !again) {
             vblanks_unseen += vblank_occurred && (mask & 1);
             vblank_occurred = true;
             vblank_raise = mask & 1;
@@ -166,7 +177,8 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
             ++vblanks, vblanks_merged += n - was - 1;
             vblank_at = machine_time(vblank_offset + (n - 1) * frame_num);
         }
-        vblank_checked = now;
+        const bool left = blank && again;
+        if (!left) vblank_checked = now;
         u64 due = next_after(at, vblank_offset, frame_num);
         u64 vline_offset = 0;
         if (mode && vline_frame_offset(lines, first, blank_start, vline_offset)) {
@@ -176,7 +188,7 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
             }
             due = std::min(due, next_after(at, vline_offset, frame_num));
         }
-        display_due.store(machine_time(due));
+        display_due.store(left ? std::min(again, machine_time(due)) : machine_time(due));
         vline_checked = now;
     }
     const auto raise = [&](const char *what) {

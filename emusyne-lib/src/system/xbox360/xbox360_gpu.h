@@ -187,7 +187,10 @@ struct core {
     // The vertical blanks raised, the machine time the last was due at (frame_origin + n periods + its line's offset), and
     // those that fell together with a later one (two due between two looks: one interrupt for both).
     u64 vblanks{}, vblank_at{}, vblanks_merged{}, vblanks_unseen{}; // unseen: raised with the last not acknowledged yet
-    bool display_events(u64 now, char *why, size_t why_size);
+    // `again`: a vertical blank due by now is left for that time.
+    bool display_events(u64 now, char *why, size_t why_size, u64 again = 0);
+    // Whether a vertical blank is due by `now` and not raised yet, and when it was.
+    [[nodiscard]] bool blank_due(u64 now, u64 &at) const;
     [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
     // The field a flip at `now` is for: the one whose hard deadline (halfway through its active scanout) is the next to come,
     // so begun already where the flip is late for it. False before a mode is set.

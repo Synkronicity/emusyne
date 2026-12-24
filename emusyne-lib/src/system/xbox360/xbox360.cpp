@@ -451,6 +451,7 @@ void core::reset() {
         {
             const std::lock_guard catching(catcher_lock);
             catcher = {};
+            blanks = {};
         }
         for (auto *n : {&barriers_met, &barriers_alone, &barriers_waited, &barriers_late}) n->store(0, std::memory_order_relaxed);
         barrier_since.fill(0);
@@ -1788,6 +1789,10 @@ void core::free_stop() {
                      static_cast<unsigned long long>(catcher.late), static_cast<unsigned long long>(catcher.handler_late),
                      static_cast<unsigned long long>(catcher.next_field), static_cast<unsigned long long>(catcher.followed),
                      static_cast<double>(catcher.buffer) / flip_catcher::MILLISECOND, static_cast<unsigned long long>(catcher.resets));
+    if (blanks.waits)
+        std::fprintf(stderr, "[xbox360] vertical blanks that waited for the picture whose turn it was: %llu, %.2f ms on average, %llu of them met\n",
+                     static_cast<unsigned long long>(blanks.waits), static_cast<double>(blanks.cycles) / static_cast<double>(blanks.waits) / flip_catcher::MILLISECOND,
+                     static_cast<unsigned long long>(blanks.met));
     std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, changed without one (a fade: taken as a flip) %llu; "
                          "no flip in the field and the surface in RAM: %llu; changes left to the next field, theirs having its picture: %llu\n",
                  static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_changed.load()),
@@ -3404,9 +3409,10 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
     }();
     if (frames >= log[0] && frames <= log[1]) {
         const u64 now = rt_machine_at(host_clock.counter()), blank = xenos_gpu.vblank_at;
-        std::fprintf(stderr, "[flip] frame %llu: %s %08x%s by %s%d, %.2f ms after the vertical blank\n", static_cast<unsigned long long>(frames),
+        std::fprintf(stderr, "[flip] frame %llu: %s %08x%s by %s%d, %.2f ms after the vertical blank %llu was due\n", static_cast<unsigned long long>(frames),
                      resolve ? "a resolve into the surface shown" : "surface", address, changed || resolve ? "" : " (the same)", tls_cpu ? "thread " : "the GPU ",
-                     tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 0, (static_cast<double>(now) - static_cast<double>(blank)) / 3.2e6);
+                     tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 0, (static_cast<double>(now) - static_cast<double>(blank)) / 3.2e6,
+                     static_cast<unsigned long long>(xenos_gpu.vblanks));
     }
     // XBOX360_FLIP_TIMES=1: each picture's flip by the host's counter (the vCPU sampler's clock, mach_absolute_time on macOS).
     static const bool flip_times = test_env("XBOX360_FLIP_TIMES") != nullptr;
@@ -3416,6 +3422,10 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
     xenos_gpu.cp.front_address.store(address & 0x1ffff000u, std::memory_order_relaxed);
     XENOS::present_request r{};
     flipped(r);
+    {
+        const std::lock_guard held(catcher_lock);
+        blanks.flip(xenos_gpu.vblanks);
+    }
     if (!pictures_at_flip()) return;
     GPU::core::surface s{};
     if (!xenos_gpu.scanout(s) || !picture_request(s, r)) return;
@@ -3447,24 +3457,38 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
 // The display's events due at the timeline's time (gpu_thread: on the clock's thread, as each comes, none behind the GPU).
 bool core::clock_display() {
     const u64 before = xenos_gpu.vblanks, unseen = xenos_gpu.vblanks_unseen;
+    // The field a blank leads into: when its picture is to be seen, the grid the window paces to.
+    const auto pace = [this](u64 blank) {
+        auto *grid = xenos_gpu.cp.renderer.field_due;
+        if (!grid) return;
+        flip_catcher::field f{};
+        u64 due = 0;
+        if (pictures_at_flip() && xenos_gpu.field_at(blank, f)) {
+            const std::lock_guard held(catcher_lock);
+            due = steady_at(catcher.soft(f));
+        }
+        grid->store(due, std::memory_order_relaxed);
+    };
+    // XBOX360_BLANK_WAIT=1: a blank waits for the picture whose turn it is (blank_wait).
+    static const bool waits = test_env("XBOX360_BLANK_WAIT") && test_env("XBOX360_BLANK_WAIT")[0] == '1';
+    u64 again = 0, blank = 0;
+    bool waited = false;
+    if (flip_catcher::field f{}; waits && pictures_at_flip() && xenos_gpu.blank_due(machine_cycles, blank) && xenos_gpu.field_at(blank, f)) {
+        constexpr u64 LOOK = flip_catcher::MILLISECOND / 5;
+        const u64 now = std::max(machine_cycles, rt_machine_at(host_clock.counter())), limit = f.half - flip_catcher::MILLISECOND / 2;
+        const std::lock_guard held(catcher_lock);
+        waited = blanks.waiting_for != 0;
+        if (catcher.from_handler() && blanks.wait(before + 1, blank, now, limit)) again = std::max(std::min(now + LOOK, limit), machine_cycles + 1);
+    }
+    if (again && !waited) pace(blank);
     char why[200];
-    if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
+    if (!xenos_gpu.display_events(machine_cycles, why, sizeof why, again)) {
         cpu().stop("%s", why);
         return false;
     }
     if (xenos_gpu.vblanks != before) {
         const u64 real = rt_machine_at(host_clock.counter());
-        // The field this blank leads into: when its picture is to be seen, the grid the window paces to.
-        if (auto *grid = xenos_gpu.cp.renderer.field_due) {
-            flip_catcher::field f{};
-            u64 due = 0;
-            if (pictures_at_flip() && xenos_gpu.field_at(xenos_gpu.vblank_at, f)) {
-                const std::lock_guard held(catcher_lock);
-                due = steady_at(catcher.soft(f));
-            }
-            grid->store(due, std::memory_order_relaxed);
-        }
-        late_blank.note(real > xenos_gpu.vblank_at ? real - xenos_gpu.vblank_at : 0, frames);
+        if (!waited) pace(xenos_gpu.vblank_at), late_blank.note(real > xenos_gpu.vblank_at ? real - xenos_gpu.vblank_at : 0, frames);
         // XBOX360_VBLANK_LOG=1: when each was due and went out, in ms of the machine's and the host's clock.
         static const bool log = test_env("XBOX360_VBLANK_LOG") != nullptr;
         // One raised with the last not acknowledged: where the thread that takes them (2) stands.
@@ -5028,6 +5052,16 @@ bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
             return false;
         }
         interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
+    }
+    // Direct3D's swap callback, its argument (SCRATCH_REG5) the finished picture's surface.
+    if (const u32 surface = xenos_gpu.cp.file[XENOS::REG::SCRATCH_REG0 + 5] & 0x1ffff000u; surface && pictures_at_flip()) {
+        const std::lock_guard held(swaps_lock);
+        for (const auto &s : swaps)
+            if (s.bytes && (s.address & 0x1ffff000u) == surface) {
+                const std::lock_guard caught(catcher_lock);
+                blanks.finished(rt_machine_at(host_clock.counter()));
+                break;
+            }
     }
     report_unmodelled("xbox360 Xenos", "the command processor's INTERRUPT: each named thread's XPS routing (+0x1040058 + 4n) raised");
     return true;

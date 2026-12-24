@@ -1,6 +1,7 @@
 // The Xbox 360's scanout catcher (system/xbox360/xbox360_flip_catcher.h): which field a flip's picture is for, and when it is
 // seen. A 60 Hz field of 16.6 ms: scanout from 1 ms to 16 ms after the field's origin, halfway at 8.5 ms.
 #include <cstdio>
+#include <vector>
 
 #include "system/xbox360/xbox360_flip_catcher.h"
 
@@ -18,6 +19,29 @@ flip_catcher::field field_at(u64 now) {
     return {start_of(n), start_of(n) + half, start_of(n + 1)};
 }
 u64 flip(flip_catcher &c, u64 now, bool handler = false, bool follow = false) { return c.flip(now, field_at(now), handler, follow); }
+
+// A game that flips from its vertical blank's handler to the pictures finished at `done`: the blank each flip came in, the blanks
+// looked at every 0.2 ms while they wait (core::clock_display). A picture's callback takes 0.05 ms.
+struct shown { std::vector<u64> blank; std::vector<u64> late; };
+shown play(XBOX360::blank_wait &w, const std::vector<u64> &done, u64 blanks) {
+    shown out;
+    size_t told = 0, flipped = 0;
+    for (u64 n = 1; n <= blanks; ++n) {
+        const u64 due = start_of(n) - MS, limit = start_of(n) + 7 * MS;
+        u64 now = due;
+        for (;; now += MS / 5) {
+            while (told < done.size() && done[told] <= now) w.finished(done[told++]);
+            if (!w.wait(n, due, now, limit)) break;
+        }
+        if (flipped < told && done[flipped] + MS / 20 <= now) {
+            flipped = told;
+            w.flip(n);
+            out.blank.push_back(n);
+            out.late.push_back(now - due);
+        }
+    }
+    return out;
+}
 
 void check(const char *what, u64 got, u64 want) {
     if (got == want) return;
@@ -91,6 +115,53 @@ int main() {
         check_count("a field with a picture shown at once has one", c.has_picture(field_at(start_of(5) + 3 * MS)), 1);
         check_count("the next has none", c.has_picture(field_at(start_of(6) + MS)), 0);
         check("and it takes no field from the handler's flip", flip(c, start_of(5) + 3 * MS, true, true), start_of(5) + 3 * MS);
+    }
+    // Blanks that wait for the picture whose turn it is (blank_wait).
+    const auto due = [](u64 n) { return start_of(n) - MS; };
+    {
+        XBOX360::blank_wait w;
+        std::vector<u64> done;
+        for (u64 k = 1; k <= 20; ++k) done.push_back(due(2 * k) - 2 * MS); // every second blank, in time
+        done.push_back(due(42) + 3 * MS);  // 3 ms late
+        done.push_back(due(44) - MS);
+        done.push_back(due(46) + 10 * MS); // too late for it
+        done.push_back(due(49) - MS);
+        const shown s = play(w, done, 50);
+        check_count("all shown", s.blank.size(), done.size());
+        check_count("its turn: every second blank", w.turn(), 2);
+        check_count("a picture 3 ms late has its blank", s.blank[20], 42);
+        check_count("which waited for it and its callback", s.late[20] >= 3 * MS + XBOX360::blank_wait::HANDLED && s.late[20] < 4 * MS, 1);
+        check_count("the next on its own, not made to wait", s.blank[21] == 44 && s.late[21] == 0, 1);
+        check_count("one 10 ms late has the next blank", s.blank[22], 47);
+        check_count("in time", s.late[22], 0);
+        check_count("two waits, one met", w.waits * 10 + w.met, 21);
+        u64 most = 0;
+        for (size_t k = 0; k < 20; ++k) most = std::max(most, s.late[k]);
+        check_count("pictures in time wait for nothing", most, 0);
+    }
+    {
+        // The blanks between, not a picture's turn: no wait, though none is finished.
+        XBOX360::blank_wait w;
+        for (u64 n = 1; n <= 20; ++n) w.flip(2 * n);
+        check_count("not its turn yet", w.wait(41, due(41), due(41), due(41) + 8 * MS), 0);
+        check_count("its turn", w.wait(42, due(42), due(42), due(42) + 8 * MS), 1);
+        check_count("up to the limit", w.wait(42, due(42), due(42) + 8 * MS, due(42) + 8 * MS), 0);
+        check_count("the next waits too", w.wait(43, due(43), due(43), due(43) + 8 * MS), 1);
+        check_count("up to its limit", w.wait(43, due(43), due(43) + 8 * MS, due(43) + 8 * MS), 0);
+        check_count("two in vain, then none (a load)", w.wait(44, due(44), due(44), due(44) + 8 * MS), 0);
+        w.flip(60);
+        check_count("until a flip comes", w.wait(62, due(62), due(62), due(62) + 8 * MS), 1);
+    }
+    {
+        // Just finished as the blank falls due: the picture's callback goes before the blank's handler.
+        XBOX360::blank_wait w;
+        for (u64 n = 1; n <= 20; ++n) w.flip(n);
+        w.finished(due(21) - MS / 50);
+        check_count("a blank lets the callback go first", w.wait(21, due(21), due(21), due(21) + 8 * MS), 1);
+        check_count("no longer than it takes", w.wait(21, due(21), due(21) + MS / 5, due(21) + 8 * MS), 0);
+        XBOX360::blank_wait fresh;
+        for (u64 n = 1; n <= 15; ++n) fresh.flip(2 * n);
+        check_count("no wait before the game's rhythm is known", fresh.wait(32, due(32), due(32), due(32) + 8 * MS), 0);
     }
     std::printf("xbox360-flip-catcher-tests: %s\n", failures ? "FAILED" : "passed");
     return failures ? 1 : 0;

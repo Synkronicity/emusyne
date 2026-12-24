@@ -205,6 +205,7 @@ struct core final : jsm_system {
     // Which field each flip's picture is for and when it is seen, in real time (flip_catcher). XBOX360_FLIP_CATCHER=0: every
     // flip by its own time against its field's scanout alone. display_follows: the frontend's display has a variable refresh.
     flip_catcher catcher;
+    blank_wait blanks; // catcher_lock's too
     std::mutex catcher_lock;
     std::atomic<bool> display_follows{false};
     [[nodiscard]] u64 steady_at(u64 machine) const; // a machine time on the host's steady clock, ns
