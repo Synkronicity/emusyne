@@ -117,6 +117,8 @@ struct machine {
     // costs ~12 exits to the host); true if it was. False for anything else (RAM, a device, a page the GPU keeps): the
     // interpreter runs the instruction. Null: never.
     bool (*data_fault)(void *opaque, core &c, u64 ea, bool write){};
+    // Whether the guest's translation refuses the access (nothing raised): XBOX360_FAULT_VERIFY's test.
+    bool (*data_would_fault)(void *opaque, core &c, u64 ea, bool write){};
     // Whether what fold_keys says holds from here on, whatever a chain runs (the kernel up: real mode's mapping is made): PCs
     // fold in chains with FP or VEC off too. During the boot they do not (it hung at POST 69).
     bool (*keys_settled)(void *opaque){};

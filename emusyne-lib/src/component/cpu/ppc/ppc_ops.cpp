@@ -561,6 +561,7 @@ void reserve_load(core &c, u32 op, u32 size) {
     c.regs.reserve_ea = ea;
     c.regs.reserve_value = v;
     c.regs.reserved = true;
+    if (strong_order()) std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 void store_conditional(core &c, u32 op, u32 size) {
     const u64 ea = ea_mode(c, base(c, ra(op)) + gpr(c, rb(op)));
@@ -616,7 +617,10 @@ void op_dcbz(core &c, u32 op) {
 // One hardware thread and no caches: every access is already complete and in order.
 // sync, eieio and tlbsync: a host fence, for the machine's threads on host threads of their own.
 void op_sync(core &, u32) { std::atomic_thread_fence(std::memory_order_seq_cst); }
-void op_isync(core &c, u32) { c.context_synchronize(); }
+void op_isync(core &c, u32) {
+    if (strong_order()) std::atomic_thread_fence(std::memory_order_seq_cst);
+    c.context_synchronize();
+}
 inline u32 spr_field(u32 op) { return ((op >> 16) & 31) | (((op >> 11) & 31) << 5); }
 void op_mfspr(core &c, u32 op) {
     u64 v = 0;
@@ -1033,6 +1037,11 @@ bool run_host_call(core &c, u32 op, u64 cia, u64 &cycles) {
     if (c.mem.host_call && c.mem.host_call(c.mem.ctx, c, op & 0x03ffffffu, cycles)) return true;
     c.regs.pc = cia;
     return false;
+}
+
+bool strong_order() {
+    static const bool on = std::getenv("XBOX360_STRONG_ORDER") && std::getenv("XBOX360_STRONG_ORDER")[0] == '1';
+    return on;
 }
 
 int reserve_check() {

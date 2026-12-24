@@ -846,6 +846,7 @@ front::result front::emit_reservation(u32 op, std::string_view name, u32 index) 
         st(MIR_T_I64, L.reserve_ea, cpu, R(key));
         st(MIR_T_I64, L.reserve_value, cpu, R(v));
         st(MIR_T_U8, L.reserved, cpu, K(1));
+        if (PPC::strong_order()) put(MIR_new_insn(ctx, MIR_FENCE)); // XBOX360_STRONG_ORDER's test
         return result::done;
     }
     const MIR_reg_t stored = op2(MIR_MOV, K(0));
@@ -1630,6 +1631,7 @@ front::result front::emit(u32 op, u32 index) {
     }
     // isync: a staged HRMOR takes effect there (out before it for the interpreter); else nothing.
     if (name == "isync") {
+        if (PPC::strong_order()) put(MIR_new_insn(ctx, MIR_FENCE)); // XBOX360_STRONG_ORDER's test
         if (L.hrmor_staged == ~0u) return result::end_before;
         const MIR_reg_t shared = ld(MIR_T_I64, L.shared, cpu);
         const MIR_label_t none = label();

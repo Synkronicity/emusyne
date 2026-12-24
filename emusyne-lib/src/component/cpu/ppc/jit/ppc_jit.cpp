@@ -909,6 +909,10 @@ struct compiler {
     // The interpreter's own handler for op, called from native code (its operands and result
     // through the CPU's registers in memory), the host at nearest around it.
     result call_interpreter(u32 op, const op_entry *e);
+    // A D3D pack or unpack without an inline form (NORMPACKED32/64): the interpreter's handler by a call where it knows the
+    // type and placement (`known`; it stops at the rest, which native code could not see), else the block ends before it.
+    // Dead Space 2's NORMPACKED32 loop (8258a1bc-8258a784) left native code ~540,000 times a second for them.
+    result d3d_call(u32 op, bool known);
     // The vector registers' base (regs.vr need not be 16-aligned: vr128 is four u32s) into D1, and
     // a register's offset from it, a multiple of 16 that ldr/str q's scaled form takes exactly.
     void vbase() {
@@ -1442,6 +1446,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.str_off(T2, CPU, L.reserve_value, 8);
             a.movz(T3, 1, 0, false);
             a.str_off(T3, CPU, L.reserved, 1);
+            if (PPC::strong_order()) a.dmb_ish();
             return result::done;
         }
         const u32 v = R(rd);
@@ -1534,6 +1539,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // for the interpreter where one is staged; else nothing to do.
     if (id == op_id::isync) {
         if (L.hrmor_staged == ~0u) return result::end_before;
+        if (PPC::strong_order()) a.dmb_ish();
         load_far(T0, CPU, L.shared, 8);
         load_far(T0, T0, L.hrmor_staged, 1);
         const u32 none = a.cbz(T0);
@@ -3444,6 +3450,38 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         vst(2, d);
         return result::done;
     }
+    // stvebx: the byte of vS the address names (element b at byte b ^ 3, as the words lie), at the address. Where the cache
+    // holds vS, from its register (lane L = b ^ 3 of 16 is its d half L >> 3, shifted by 8 * (L & 7)), as stvehx. Just Cause 2
+    // left native code for it ~430,000 times a second (its loop at 82ccf3d4).
+    if (id == op_id::stvebx) {
+        if (!room({ra, rb})) return result::end_before;
+        uses_vec = true;
+        use(USE_VKEY + d, false);
+        const u32 h = vr_host[d] != 0xff ? vhold(d, true) : 0xff;
+        if (h == 0xff) vbase();
+        access k{};
+        k.size = 1;
+        k.indexed = true;
+        effective(op, k);
+        if (h != 0xff) {
+            a.fmov_x_d(T2, h);
+            a.umov_d1(T3, h);
+            a.tst_imm(T0, 8);
+            a.csel(T2, T3, T2, NE);
+            a.ubfm(T3, T0, 0, 2, false); // ea & 7
+            a.eor_imm(T3, T3, 3, false);
+            a.lsl_imm(T3, T3, 3, false);
+            a.lsrv(T2, T2, T3);
+        } else {
+            a.ubfm(T2, T0, 0, 3, false); // ea & 15
+            a.eor_imm(T2, T2, 3, false);
+            add_const(T3, D1, vreg(d));
+            a.ldr_reg(T2, T3, T2, 1);
+        }
+        note_site(index);
+        a.str_reg(T2, WIN, T1, 1);
+        return result::done;
+    }
     // stvehx: the halfword of vS the address names (element h at lane h ^ 1, as the words lie), at
     // the address aligned to 2. Where the cache holds vS, from its register (lane L = h ^ 1 of 8 is
     // its d half L >> 2, shifted by 16 * (L & 3)), as stvewx.
@@ -3483,7 +3521,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     // NORMSHORT2/4 and FLOAT16_2/4 (the packed 10- and 20-bit formats are the interpreter's).
     if (id == op_id::vupkd3d128) {
         const u32 type = ((op >> 16) & 31) >> 2;
-        if (type != 0 && type != 1 && type != 3 && type != 4 && type != 5) return result::end_before;
+        if (type != 0 && type != 1 && type != 3 && type != 4 && type != 5) return d3d_call(op, type <= 6);
         uses_vec = true;
         vbase();
         vld(0, vb);
@@ -3551,7 +3589,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     // FLOAT16_2/4 (the packed 10- and 20-bit formats, and pack 0, are the interpreter's).
     if (id == op_id::vpkd3d128) {
         const u32 imm = (op >> 16) & 31, type = imm >> 2, pack = imm & 3, shift = (op >> 6) & 3;
-        if ((type != 0 && type != 1 && type != 3 && type != 4 && type != 5) || pack == 0) return result::end_before;
+        if ((type != 0 && type != 1 && type != 3 && type != 4 && type != 5) || pack == 0) return d3d_call(op, type <= 6 && pack != 0);
         uses_vec = true;
         vbase();
         vld(0, vb);
@@ -3699,6 +3737,13 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         return call_interpreter(op, e);
     }
     return result::end_before;
+}
+
+compiler::result compiler::d3d_call(u32 op, bool known) {
+    const op_entry *e = PPC::decode(op);
+    if (!known || !e || !e->exec || std::getenv("XBOX360_JIT_NO_VMX_CALLS")) return result::end_before;
+    uses_vec = true;
+    return call_interpreter(op, e);
 }
 
 compiler::result compiler::call_interpreter(u32 op, const op_entry *e) {
