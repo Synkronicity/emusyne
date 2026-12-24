@@ -86,9 +86,10 @@ struct vk_context {
     PFN_vkCmdEndRenderingKHR CmdEndRendering{};
     // VkSamplerCreateInfo::mipLodBias has an effect (VK_KHR_portability_subset's samplerMipLodBias).
     bool sampler_lod_bias{true};
-    // VK_EXT_extended_dynamic_state, _2 and _3's polygon mode and depth clamp: the rasteriser and
-    // depth/stencil state set while drawing rather than baked into each pipeline.
-    bool dynamic_raster{};
+    // VK_EXT_extended_dynamic_state and _2: the rasteriser and depth/stencil state set while drawing rather than baked into
+    // each pipeline, but for the polygon mode and depth clamp, which are _3's (dynamic_polygon). Intel's driver for its older
+    // GPUs has the first two alone.
+    bool dynamic_raster{}, dynamic_polygon{};
     PFN_vkCmdSetCullModeEXT CmdSetCullMode{};
     PFN_vkCmdSetFrontFaceEXT CmdSetFrontFace{};
     PFN_vkCmdSetDepthTestEnableEXT CmdSetDepthTestEnable{};
@@ -100,7 +101,7 @@ struct vk_context {
     PFN_vkCmdSetPolygonModeEXT CmdSetPolygonMode{};
     PFN_vkCmdSetDepthClampEnableEXT CmdSetDepthClampEnable{};
     // Extended dynamic state 3's colour blend enable, equation and write mask: the blend set
-    // while drawing too.
+    // while drawing too (dynamic_polygon with it).
     bool dynamic_blend{};
     PFN_vkCmdSetColorBlendEnableEXT CmdSetColorBlendEnable{};
     PFN_vkCmdSetColorBlendEquationEXT CmdSetColorBlendEquation{};

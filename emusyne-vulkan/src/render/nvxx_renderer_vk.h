@@ -395,6 +395,12 @@ private:
         const std::vector<draw_state_gpu> *states;
         const size_t *next;
     } recording{};
+    struct generic_form {
+        NVxx::graphics::render_state_t state;
+        topology assembly;
+        u32 features;
+    };
+    generic_form generic_form_of(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend, u32 features) const;
     // A generic pipeline's key in `pipelines`, and whether it is built.
     u64 generic_place(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend, u32 features) const;
     bool generic_built(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend, u32 features);
@@ -489,6 +495,10 @@ private:
     bool add_descriptor_pool();
     VkShaderModule vertex_shader{}, fragment_shader{}, depth_fragment_shader{};
     VkShaderModule blend_fragment_shader{}, blend_depth_fragment_shader{};
+    // The generic pipelines', by fragment_variant: each taking from the draw's state what its own have as constants; and, where the
+    // GPU sets no blend while drawing, those that blend by a blender with one setting (uber_state).
+    std::array<VkShaderModule, 8> uber_shaders{};
+    std::array<VkShaderModule, 2> dual_shaders{};
     VkShaderModule reads_fragment_shader{}, reads_depth_fragment_shader{};
     // Where w_plane, for the draws to a w-buffer: the vertex stage giving the fragment stage each vertex's place
     // and 1/w, and the fragment variants taking w from them.
