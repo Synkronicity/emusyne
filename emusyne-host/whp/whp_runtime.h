@@ -47,6 +47,7 @@ void vp_wake(unsigned vp);
 bool vp_kick(unsigned vp);
 void vp_set_deadline(uint64_t counter);
 void set_vp_kick_handler(void (*fn)(void *opaque, uint64_t pc), void *opaque);
+constexpr unsigned max_vps = 16;
 // The calling thread's VP (0 before it is bound), and whether it is bound.
 unsigned current_vp();
 bool set_fault_handler(void *opaque, fault_handler handler);
@@ -86,6 +87,10 @@ uint64_t generation();
 bool initialized();
 struct memory_stats { uint64_t faults{}, mappings{}, table_bytes{}, service_flushes{}; };
 memory_stats get_memory_stats();
+// Edits the other VPs saw by their flush vectors (and the vectors sent) and by being stopped, those with no other awake, and the
+// flushes at an entry (host_flushes: KVM's runtime alone has them).
+struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, flushes_sent{}, entry_flushes{}, host_flushes{}; };
+vp_stats get_vp_stats();
 bool add_runtime_modules();
 // Whether the CPU has AVX: its fault entries and exits keep the YMM upper halves, else _sse ones do without. Set once,
 // before the VP first runs. Resume through resume_fault_context, which picks the exit.

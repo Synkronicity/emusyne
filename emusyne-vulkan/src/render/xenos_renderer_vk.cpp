@@ -321,7 +321,7 @@ struct untile_push {
     u32 faces, stride, tiled, endian;
     u32 kind, texel_log2, signs, memory_bytes;
     float scale;
-    u32 image_format, pad1, pad2;
+    u32 image_format, origin_x, origin_y;
 };
 static_assert(sizeof(resolve_push) == 48 && sizeof(untile_push) == 64);
 
@@ -1638,8 +1638,8 @@ void xenos_renderer::teardown() {
     for (auto &[key, t] : texture_cache) free_image(t.img);
     texture_cache.clear();
     if (decode_cache_made)
-        std::fprintf(stderr, "[xenos renderer] decodes from resolves' GPU copies kept across batches: %llu made, %llu used again\n",
-                     static_cast<unsigned long long>(decode_cache_made), static_cast<unsigned long long>(decode_cache_hits));
+        std::fprintf(stderr, "[xenos renderer] decodes from resolves' GPU copies kept across batches: %llu made, %llu used again, %llu brought up to date in part\n",
+                     static_cast<unsigned long long>(decode_cache_made), static_cast<unsigned long long>(decode_cache_hits), static_cast<unsigned long long>(decode_cache_parts));
     for (auto &[key, d] : decode_cache) free_image(d.img);
     decode_cache.clear();
     decode_cache_bytes = 0;
@@ -4869,6 +4869,34 @@ VkImageView xenos_renderer::picture_view(VkImage img, VkFormat format, bool swap
     return v;
 }
 
+bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u32 texel_log2, u32 width, u32 height, std::vector<VkRect2D> &parts) const {
+    if (range_floor > serial) return false;
+    u64 texels = 0;
+    for (auto w = range_writes.rbegin(); w != range_writes.rend() && w->serial > serial; ++w) {
+        if (w->begin >= end || w->end <= begin) continue;
+        if (!w->pitch || w->pitch != pitch || w->texel_log2 != texel_log2) return false;
+        // Surfaces of one pitch and texel size whole 32x32 tiles apart: the one's tiles are the other's (of 8- and 16-bit
+        // texels a tile is no whole step of the banks: only from the same address).
+        const i64 apart = i64{w->begin} - i64{begin}, tile = i64{1024} << texel_log2, per_row = pitch / 32;
+        if (apart % tile || (apart && texel_log2 < 2)) return false;
+        const i64 tiles = apart / tile, row = (tiles >= 0 ? tiles : tiles - per_row + 1) / per_row, column = tiles - row * per_row;
+        const i64 x0 = column * 32 + w->x, y0 = row * 32 + w->y, x1 = x0 + w->w, y1 = y0 + w->h;
+        if (x1 > i64{pitch}) return false; // (on into the next row of tiles)
+        const i64 left = std::max<i64>(x0, 0), top = std::max<i64>(y0, 0), right = std::min<i64>(x1, width), bottom = std::min<i64>(y1, height);
+        if (right <= left || bottom <= top) continue; // (past its edges)
+        const VkRect2D part{{static_cast<i32>(left), static_cast<i32>(top)}, {static_cast<u32>(right - left), static_cast<u32>(bottom - top)}};
+        if (std::ranges::any_of(parts, [&](const VkRect2D &p) {
+                return p.offset.x <= part.offset.x && p.offset.y <= part.offset.y && p.offset.x + static_cast<i32>(p.extent.width) >= right &&
+                       p.offset.y + static_cast<i32>(p.extent.height) >= bottom;
+            }))
+            continue;
+        parts.push_back(part);
+        texels += u64{part.extent.width} * part.extent.height;
+        if (parts.size() > 8 || texels >= u64{width} * height) return false; // (as much as the whole)
+    }
+    return true;
+}
+
 bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made) {
     picture &kept = pictures[dest];
     image &pic = kept.img;
@@ -5672,6 +5700,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // A linked texture cut from its picture (crop_from), crop_w x crop_h from the origin, into img: no decode.
         VkImage crop_from{};
         u32 crop_w{}, crop_h{};
+        // An earlier decode of the same texture brought up to date: `parts` of it alone, its image already shader-readable.
+        bool again{};
+        std::vector<VkRect2D> parts;
         buffer texels;
         bool direct{}; // written into the image by the compute pass itself (direct_decodes), no staging buffer
         u32 base{};
@@ -5717,6 +5748,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // made: by the picture's address, the texture's view word and the resolve it follows.
     std::unordered_map<u32, size_t> picture_at;
     std::map<std::tuple<u32, u32, size_t>, VkImageView> crops;
+    // XBOX360_PARTIAL_DECODES=0: a kept decode written over in part is made anew whole, as before.
+    static const bool partial_decodes = !(std::getenv("XBOX360_PARTIAL_DECODES") && std::getenv("XBOX360_PARTIAL_DECODES")[0] == '0');
     // The decodes kept from earlier batches: those whose copy has been written again (or is gone) dropped, then the
     // least recently used past the budget, freed with this batch.
     if (!decode_cache.empty()) {
@@ -5737,7 +5770,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 written |= range_floor > made_at;
                 d.looked = range_writes_ever;
             }
-            if (m == memories.end() || (range_keys ? written : m->second.written != std::get<1>(it->first))) {
+            // (One written over is kept while it is read now and then: brought up to date in part when next read.)
+            it->second.stale |= written;
+            const bool updatable = partial_decodes && (it->second.img.usage & VK_IMAGE_USAGE_STORAGE_BIT) && batch_number - it->second.used <= 64;
+            if (m == memories.end() || (range_keys ? it->second.stale && !updatable : m->second.written != std::get<1>(it->first))) {
                 made.images.push_back(it->second.img);
                 decode_cache_bytes -= it->second.bytes;
                 it = decode_cache.erase(it);
@@ -5770,8 +5806,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // Its write over the copy: its own range where it goes on in place, else the whole copy (made from the
             // captured bytes and the joined copies').
             const bool in_place = c.chain && walked_joined.size() == 1 && walked_joined[0].first == lo && walked_joined[0].second.size == hi - lo;
-            if (in_place) note_range_write(c.memory[0].address, c.memory[0].address + c.dest_extent, walked_writes);
-            else note_range_write(static_cast<u32>(lo), static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), walked_writes);
+            if (in_place) {
+                range_write w{.begin = c.memory[0].address, .end = c.memory[0].address + c.dest_extent, .serial = walked_writes};
+                // (Not where pages the CPU had taken back go in with it, nor into a 3D texture's slice.)
+                if (const u32 info = c.reg(CTX::RB_COPY_DEST_INFO); c.taken_pages.empty() && !(info & 8)) {
+                    w.pitch = ((c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff) + 31) & ~31u, w.texel_log2 = X::texel_bytes_log2((info >> 7) & 0x3f);
+                    w.x = c.rect_x, w.y = c.rect_y, w.w = c.rect_w, w.h = c.rect_h;
+                }
+                note_range_write(w);
+            } else note_range_write({.begin = static_cast<u32>(lo), .end = static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), .serial = walked_writes});
         }
         // (A memory export's that takes over the copies within its destination: run_export frees them.)
         if (!c.export_over.empty() &&
@@ -5925,6 +5968,39 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
                 pending_decode d;
                 u32 image_format = 0;
+                const auto push_of = [&]() -> untile_push {
+                    return {address - home_base, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3,
+                            static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size,
+                            std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), image_format, 0, 0};
+                };
+                // Decoded before, and written over since: the parts written decoded again into that image (the draws reading
+                // it as it was come before the resolves that wrote them), or all of it. Red Dead Redemption resolves its
+                // surfaces in two strips and reads each surface after either: every read had decoded all of it anew.
+                if (partial_decodes && range_keys && !overlay && tiled && faces == 1 && !volume && texture_end <= u64{home_base} + home->size) {
+                    auto last = decode_cache.end();
+                    for (auto it = decode_cache.begin(); it != decode_cache.end(); ++it)
+                        if (std::get<2>(it->first) == address && std::get<3>(it->first) == std::get<3>(key) &&
+                            (last == decode_cache.end() || std::get<1>(it->first) > std::get<1>(last->first)))
+                            last = it;
+                    if (last != decode_cache.end() && (last->second.img.usage & VK_IMAGE_USAGE_STORAGE_BIT) && last->second.host == host && storable(host, image_format)) {
+                        if (!parts_written(std::get<1>(last->first), address, texture_end, pitch, texel_log2, width, height, d.parts))
+                            d.parts.assign(1, VkRect2D{{0, 0}, {width, rows}});
+                        else ++decode_cache_parts;
+                        auto node = decode_cache.extract(last);
+                        node.key() = key;
+                        cached_decode &kept = decode_cache.insert(std::move(node)).position->second;
+                        kept.used = batch_number, kept.looked = range_writes_ever, kept.stale = false;
+                        d.img = kept.img;
+                        d.direct = d.again = true;
+                        d.base = home_base, d.written = home->written, d.rows = rows, d.push = push_of();
+                        decoded[key] = {kept.img.view, host};
+                        bound.images[used] = {sampler(f, !filterable(host)), kept.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                        bound.binding[slot] = in_order(slot, used++);
+                        if (times.phases && !d.parts.empty()) ++times.decode_shapes[{tf, d.parts[0].extent.width, d.parts[0].extent.height, 1u}];
+                        if (!d.parts.empty()) decodes[home->made_at == SIZE_MAX ? 0 : home->made_at + 1].push_back(std::move(d));
+                        continue;
+                    }
+                }
                 // (XBOX360_DECODE_DUMP reads the staging buffer.)
                 static const bool dumping = std::getenv("XBOX360_DECODE_DUMP") != nullptr;
                 d.direct = direct_decodes && !dumping && storable(host, image_format);
@@ -6009,12 +6085,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 d.base = home_base;
                 d.written = home->written;
                 d.rows = rows;
-                d.push = {overlay ? 0u : address - home_base, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3,
-                          static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), image_format, 0, 0};
+                d.push = push_of();
+                if (overlay) d.push.offset = 0;
                 if (!overlay) decoded[key] = {d.img.view, host};
                 if (keep_decode) {
                     const u64 bytes = u64{width} * rows * host_bytes(host);
-                    decode_cache[key] = {d.img, host, bytes, batch_number, address, texture_end};
+                    decode_cache[key] = {d.img, host, bytes, batch_number, address, texture_end, range_writes_ever};
                     decode_cache_bytes += bytes;
                     ++decode_cache_made;
                 }
@@ -7071,7 +7147,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bytes, nullptr},
                     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &image, nullptr, nullptr}};
                 vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
-                image_barrier(cb, d.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                image_barrier(cb, d.img.handle, d.again ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                              d.again ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_SHADER_WRITE_BIT, d.again ? SAMPLING_STAGES : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             } else {
                 set = compute_set(untile_set_layout, {from, d.texels.handle});
@@ -7080,8 +7157,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             d.push.memory_bytes = d.seed.handle ? static_cast<u32>(d.seed.size) : m->second.size;
             const VkPipelineLayout own_layout = d.direct ? untile_direct_layout : untile_layout;
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, own_layout, 0, 1, &set, 0, nullptr);
-            vkCmdPushConstants(cb, own_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof d.push, &d.push);
-            vkCmdDispatch(cb, (d.push.width + 7) / 8, (d.push.height + 7) / 8, d.push.faces);
+            for (const VkRect2D &part : d.parts) {
+                d.push.origin_x = static_cast<u32>(part.offset.x), d.push.origin_y = static_cast<u32>(part.offset.y);
+                vkCmdPushConstants(cb, own_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof d.push, &d.push);
+                vkCmdDispatch(cb, (part.extent.width + 7) / 8, (part.extent.height + 7) / 8, 1);
+            }
+            if (!d.again) {
+                vkCmdPushConstants(cb, own_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof d.push, &d.push);
+                vkCmdDispatch(cb, (d.push.width + 7) / 8, (d.push.height + 7) / 8, d.push.faces);
+            }
             ++recording_makeup[5];
         }
         for (auto &d : list)
