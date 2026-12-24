@@ -160,13 +160,13 @@ private:
     class recycler {
     public:
         ~recycler();
-        void give(std::shared_ptr<XBOX360::XENOS::command_list> &&list);
+        void give(std::shared_ptr<void> &&list);
 
     private:
         std::thread thread;
         std::mutex lock;
         std::condition_variable wake;
-        std::deque<std::shared_ptr<XBOX360::XENOS::command_list>> lists;
+        std::deque<std::shared_ptr<void>> lists;
         bool stopping{};
     } done_with;
     std::unique_ptr<xenos_render_worker> worker;

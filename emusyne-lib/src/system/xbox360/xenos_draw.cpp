@@ -1086,8 +1086,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
     for (const auto &t : s.texture_reads) {
         if (!shader::runs(t.guard, met) || t.query >= 3) continue;
         const u32 slot = t.slot;
+        const bool met_before = out.texture_slots >> slot & 1;
         out.texture_slots |= 1u << slot;
-        if (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot]) continue;
+        if (met_before && (out.textures[slot] >= 0 || out.texture_links[slot] || out.texture_keys[slot] || out.texture_pending[slot])) continue;
         u32 *const c = &out.fetch[6 * slot];
         if ((c[0] & 3) != 2) {
             // A fetch from a slot whose constant is not a texture's (BioShock Infinite's first draws
@@ -1104,6 +1105,25 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             }
             report_unmodelled("xenos draw", "a texture fetch from a fetch constant not of the texture type: the blank texture (zeros; what the chip fetches has no source)", c[0] & 3);
             continue;
+        }
+        // Known by its constant, its bytes RAM's as they were then, and held.
+        texture_index::known_texture *const known = held_textures ? &held_textures->known_at(c, t.dimension) : nullptr;
+        if (known && known->bytes && known->dimension == t.dimension && !__builtin_memcmp(known->words.data(), c, sizeof known->words) &&
+            !texture_census_now.load(std::memory_order_relaxed)) {
+            const u32 address = c[1] & ~0xfffu, mip_address = c[5] & ~0xfffu;
+            if (!overlaps_pending(address, known->bytes) && !(known->mip_count && overlaps_pending(mip_address, known->mip_bytes))) {
+                texture_index &idx = *held_textures;
+                u64 key = kept_region_key(idx, idx.run, ram, ram_size, address, known->bytes, known->seed, "a texture", idx.log_kept, idx.hashed);
+                if (known->mip_count)
+                    key ^= kept_region_key(idx, idx.run, ram, ram_size, mip_address, known->mip_bytes, known->seed + 1, "a texture", idx.log_kept, idx.hashed) *
+                               0xC2B2AE3D27D4EB4Full + known->mip_count;
+                if (!(known->held && known->held->key == key)) known->held = idx.held.find(key);
+                if (known->held) {
+                    out.texture_keys[slot] = key;
+                    known->held->used = ++idx.use;
+                    continue;
+                }
+            }
         }
         if ((c[0] >> 2) & 0xff) {
             if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
@@ -1498,12 +1518,13 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         }();
         const u32 mip_address = c[5] & ~0xfffu;
         u32 mip_count = 0, mip_bytes = 0;
+        bool mips_left = false; // it has some, not to be read now
         if (!mips_off && (dimension == 1 || dimension == 3) && mip_address && ((c[4] >> 6) & 0xf)) {
             mip_level levels[MAX_MIP_LEVELS];
             const u32 layers = dimension == 3 ? 6 : depth;
             mip_count = mip_levels(format, width, height, tiled, (c[5] >> 11) & 1, (c[4] >> 6) & 0xf, levels, layers);
             if (mip_count) mip_bytes = levels[mip_count - 1].offset + levels[mip_count - 1].bytes * layers;
-            if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0;
+            if (mip_count && (u64{mip_address} + mip_bytes > ram_size || overlaps_pending(mip_address, mip_bytes))) mip_count = mip_bytes = 0, mips_left = true;
         }
         // XBOX360_TEXTURE_LOG=1 (a debugging aid): each texture a draw binds, the first time its
         // address, format and size are seen: what XBOX360_DEBUG_ONE_TEXTURE's addresses pick from.
@@ -1534,6 +1555,11 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             u64 key = region_key(address, bytes, seed);
             if (mip_count) key ^= region_key(mip_address, mip_bytes, seed + 1) * 0xC2B2AE3D27D4EB4Full + mip_count;
             out.texture_keys[slot] = key;
+            if (known && !mips_left) {
+                std::copy_n(c, 6, known->words.begin());
+                known->bytes = bytes, known->mip_bytes = mip_bytes, known->seed = seed, known->held = nullptr;
+                known->dimension = static_cast<u8>(t.dimension), known->mip_count = static_cast<u8>(mip_count);
+            }
             if (auto *const have = idx->held.find(key)) {
                 have->used = ++idx->use;
                 continue;
@@ -2188,6 +2214,8 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
                     }
             }
         }
+    for (u32 slot = 0; slot < 32; ++slot)
+        if (s->program.slot_filters[slot]) s->filter_slots |= 1u << slot;
     for (u32 i = 0; i < s->constants;) {
         if (!(s->constants_read[i >> 6] >> (i & 63) & 1)) {
             ++i;
@@ -2383,8 +2411,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     // texels and filters those (texture_as16). Unsigned, biased and gamma components keep that
     // precision (xenos_texel_signs converts the filtered value itself); signed ones and the integer
     // number format are taken from the filtered value rounded to a byte, as the 8-bit formats' are.
-    for (u32 slot = 0; slot < 32; ++slot) {
-        const u32 *c = &out.fetch[6 * slot];
+    for (u32 left = (vs ? vs->fetch_slots : 0) | (ps ? ps->fetch_slots : 0); left; left &= left - 1) {
+        const u32 *c = &out.fetch[6 * static_cast<u32>(std::countr_zero(left))];
         if ((c[0] & 3) != 2 || !texture_as16(c[1] & 0x3f)) continue;
         bool rounded = c[3] & 1;
         for (u32 k = 0; k < 4; ++k) rounded |= ((c[0] >> (2 + 2 * k)) & 3) == 1;
@@ -2417,7 +2445,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
         out.ps_met = ps->met(file + UCODE::BOOL_BASE);
         // The shaders' own texture filters (UCODE::program::slot_filters) in place of their fetch
         // constants' (the pixel shader's where both fetch a slot).
-        for (u32 slot = 0; slot < 32; ++slot) {
+        for (u32 left = ps->filter_slots | vs->filter_slots; left; left &= left - 1) {
+            const u32 slot = static_cast<u32>(std::countr_zero(left));
             const u16 f = ps->program.slot_filters[slot] ? ps->program.slot_filters[slot] : vs->program.slot_filters[slot];
             u32 *c = &out.fetch[6 * slot];
             if (f && (c[0] & 3) == 2) UCODE::apply_fetch_filters(c, f);

@@ -1039,7 +1039,7 @@ u32 core::left(const stream &s) const {
     return s.ring ? (s.end + s.size - s.at) % s.size : s.end - s.at;
 }
 
-bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
+bool core::read_slow(stream &s, u32 &word, char *why, size_t why_size) {
     if (s.at == s.end) {
         std::snprintf(why, why_size, "Xenos CP: a packet runs past the %s's end", s.ring ? "ring's write pointer" : "indirect buffer");
         return false;
@@ -1136,7 +1136,7 @@ bool core::run(char *why, size_t why_size) {
             return true;
         }
     }
-    stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true};
+    stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true, words_of(rb_base, ring_dwords())};
     while (s.at != s.end) {
         const u32 start = s.at;
         bool held = false;
@@ -1163,7 +1163,7 @@ bool core::run(char *why, size_t why_size) {
 bool core::indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_size) {
     if (address & 3)
         report_unmodelled("xenos CP", "an indirect buffer's address with low bits set (an endian mode?): its words swapped as the ring's", address & 3);
-    stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false};
+    stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false, words_of(address & ~3u, dwords)};
     return run_indirect(s, held, why, why_size);
 }
 
@@ -1230,11 +1230,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     const stream begin = s;
     auto word = [&](u32 &v) { return read(s, v, why, why_size); };
     // The packet's words not read yet: passed over, so that the next packet starts where it should.
+    // (They are there: left(s) was at least `count`.)
+    const auto pass_over = [&s](u32 words) { s.at = s.ring ? (s.at + words) % s.size : s.at + words; };
     auto skip_rest = [&] {
-        while (left(begin) - left(s) < count) {
-            u32 v = 0;
-            if (!word(v)) return false;
-        }
+        if (const u32 taken = left(begin) - left(s); taken < count) pass_over(count - taken);
         return true;
     };
     // Bit 0: predicated on the bins (Xenia): skipped unless BIN_SELECT and BIN_MASK share a bit.
@@ -1243,10 +1242,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         if (draw_trace && tracing.load(std::memory_order_relaxed))
             std::fprintf(stderr, "[xenos draw] skipped by bins: opcode %02x, mask %016llx select %016llx\n", opcode,
                          static_cast<unsigned long long>(bin_mask), static_cast<unsigned long long>(bin_select));
-        for (u32 n = 0; n < count; ++n) {
-            u32 v = 0;
-            if (!word(v)) return false;
-        }
+        pass_over(count);
         return true;
     }
     // XBOX360_RESOLVE_TRACE=3 in the traced frames: every packet.
@@ -1261,10 +1257,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
         case INVALIDATE_STATE:
             if (opcode != NOP)
                 report_unmodelled("xenos CP", "a packet taken with no effect modelled: ME_INIT, WAIT_FOR_IDLE, CONTEXT_UPDATE or INVALIDATE_STATE (by opcode)", opcode);
-            for (u32 n = 0; n < count; ++n) {
-                u32 v = 0;
-                if (!word(v)) return false;
-            }
+            pass_over(count);
             return true;
         case VIZ_QUERY: {
             // A visibility query's start or end (its id and flags in the word; Red Dead Redemption's):

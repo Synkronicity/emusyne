@@ -531,7 +531,7 @@ void xenos_host_renderer::detach() {
     results.clear();
 }
 
-void xenos_host_renderer::recycler::give(std::shared_ptr<X::command_list> &&list) {
+void xenos_host_renderer::recycler::give(std::shared_ptr<void> &&list) {
     {
         const std::lock_guard guard(lock);
         lists.push_back(std::move(list));
@@ -546,7 +546,7 @@ void xenos_host_renderer::recycler::give(std::shared_ptr<X::command_list> &&list
                 for (;;) {
                     wake.wait(guard, [this] { return stopping || !lists.empty(); });
                     if (lists.empty()) return;
-                    std::shared_ptr<X::command_list> next = std::move(lists.front());
+                    std::shared_ptr<void> next = std::move(lists.front());
                     lists.pop_front();
                     guard.unlock();
                     next.reset();
@@ -585,7 +585,10 @@ u64 xenos_host_renderer::flush_hook(void *context, X::command_list &commands) {
             // their own; the CP waits for them where it must: settle).
             renderer.memory = &core->port;
             renderer.retired_out = &s->retired_serial;
+            if (!renderer.let_go) renderer.let_go = [s](std::shared_ptr<void> &&done) { s->done_with.give(std::move(done)); };
+            renderer.batch_owner = batch;
             result.ok = renderer.draw(*batch, result.stores, result.error);
+            renderer.batch_owner.reset();
             s->done_with.give(std::move(batch));
             s->busy_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);

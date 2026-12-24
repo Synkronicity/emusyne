@@ -425,7 +425,11 @@ private:
     struct stream {
         u32 base{}, size{}, at{}, end{}, swap{};
         bool ring{};
+        const u8 *words{}; // where they lie, all of them in RAM (none: each read by itself, ram_read)
     };
+    [[nodiscard]] const u8 *words_of(u32 base, u32 count) const {
+        return !(base & 3) && port.ram && u64{base} + 4ull * count <= port.ram_size ? port.ram + base : nullptr;
+    }
     // An indirect buffer held at a WAIT_REG_MEM (its words from that packet on): resumed before the
     // ring, which has moved past the packet that called it. One level deep.
     stream held_ib{};
@@ -433,7 +437,19 @@ private:
     bool run(char *why, size_t why_size);
     // Runs an indirect buffer's stream to its end or a held wait (`held`, the stream kept).
     bool run_indirect(stream &s, bool &held, char *why, size_t why_size);
-    bool read(stream &s, u32 &word, char *why, size_t why_size);
+    bool read(stream &s, u32 &word, char *why, size_t why_size) {
+        if (!s.words || s.at == s.end) [[unlikely]] return read_slow(s, word, why, why_size);
+        __builtin_memcpy(&word, s.words + 4 * size_t{s.at}, 4);
+        switch (s.swap) {
+            case 0: break;
+            case 1: word = (word & 0x00ff00ffu) << 8 | (word >> 8 & 0x00ff00ffu); break;
+            case 2: word = __builtin_bswap32(word); break;
+            default: word = word << 16 | word >> 16; break;
+        }
+        if (++s.at == s.size && s.ring) s.at = 0;
+        return true;
+    }
+    bool read_slow(stream &s, u32 &word, char *why, size_t why_size);
     [[nodiscard]] const u8 *in_place(const stream &s, u32 count) const;
     bool write_registers(stream &s, u32 index, u32 count, char *why, size_t why_size);
     // The shaders last loaded from each place in RAM (by its address's hash): known again by comparing the words there.

@@ -409,6 +409,7 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
         return false;
     }
     slot.used = true;
+    slot.handed = handed;
     slot.number = ++submissions;
     slot.on_retire.push_back([this, slot_index, ready = std::move(ready)] {
         vmaInvalidateAllocation(vk->allocator, displays[slot_index].pixels.allocation, 0, VK_WHOLE_SIZE);

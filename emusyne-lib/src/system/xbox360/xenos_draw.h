@@ -52,6 +52,7 @@ struct shader {
     char refused[240]{};
     // The texture slots its fetches sample (query 0, a result from the image): a bit each.
     u32 fetch_slots{};
+    u32 filter_slots{}; // those with a filter of the shader's own (UCODE::program::slot_filters)
     // Whether it may discard a pixel (a kill among its instructions).
     bool kills{};
     // The float constants it reads of its 256: those before this one (all where it indexes them by a register).
@@ -1082,6 +1083,25 @@ struct texture_index {
     }
     u32 forgotten{};
     u64 key_recent{};
+    // What a fetch constant's texture comes to where its bytes are RAM's: their extent (its mips' too), its layout's hash and
+    // what is held under the key it last had. A picture's thousands of draws name the same few hundred constants again and
+    // again, and each had been worked out from its fields: a sixth of the command processor's time in Red Dead Redemption's
+    // town. By the constant and the fetch's own dimension, one in a set.
+    struct alignas(64) known_texture {
+        std::array<u32, 6> words{};
+        u32 bytes{}, mip_bytes{}; // (bytes 0: none here)
+        u64 seed{};
+        entry *held{}; // (if its key is still that)
+        u8 dimension{}, mip_count{};
+    };
+    static constexpr u32 KNOWN_LOG2 = 12;
+    std::vector<known_texture> known;
+    known_texture &known_at(const u32 *words, u32 dimension) {
+        if (known.empty()) known.resize(size_t{1} << KNOWN_LOG2);
+        u64 w[3];
+        __builtin_memcpy(w, words, sizeof w);
+        return known[((w[0] ^ std::rotl(w[1] * 0x9E3779B97F4A7C15ull, 23) ^ w[2] * 0xC2B2AE3D27D4EB4Full ^ dimension) * 0xD6E8FEB86659FD93ull) >> (64 - KNOWN_LOG2)];
+    }
     // What to drop first past the limit: (last use, key), the least first, each last use as it was when put here (a use since
     // is found as it comes up, and goes back in with that).
     std::priority_queue<std::pair<u64, u64>, std::vector<std::pair<u64, u64>>, std::greater<>> by_use;
