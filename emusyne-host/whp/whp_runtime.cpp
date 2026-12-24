@@ -744,7 +744,9 @@ void set_vp_kick_handler(void (*fn)(void *, uint64_t), void *opaque) {
 
 void host_sleep(uint64_t ns) {
     if (!ns) return;
-    if (dynamic.hz && ns < 2'000'000) {
+    // Counted below a millisecond alone: without MWAITX (Intel) that is a spin. An idle worker's nap of 1 ms (the Xbox's DSP
+    // compilers, one thread each) is the timer's, or it takes a core whole.
+    if (dynamic.hz && ns < 1'000'000) {
         // (By the host's own counter: the VM's offset from it is set while threads sleep here.)
         static volatile uint64_t never_written{};
         const uint64_t from = __rdtsc(), ticks = static_cast<uint64_t>(static_cast<unsigned __int128>(ns) * dynamic.hz / 1'000'000'000);
