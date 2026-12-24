@@ -1047,7 +1047,7 @@ u32 core::left(const stream &s) const {
     return s.ring ? (s.end + s.size - s.at) % s.size : s.end - s.at;
 }
 
-bool core::read(stream &s, u32 &word, char *why, size_t why_size) {
+bool core::read_slow(stream &s, u32 &word, char *why, size_t why_size) {
     if (s.at == s.end) {
         std::snprintf(why, why_size, "Xenos CP: a packet runs past the %s's end", s.ring ? "ring's write pointer" : "indirect buffer");
         return false;
@@ -1144,7 +1144,7 @@ bool core::run(char *why, size_t why_size) {
             return true;
         }
     }
-    stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true};
+    stream s{rb_base, ring_dwords(), rptr, wptr, (rb_cntl >> 16) & 3, true, words_of(rb_base, ring_dwords())};
     while (s.at != s.end) {
         const u32 start = s.at;
         bool held = false;
@@ -1171,7 +1171,7 @@ bool core::run(char *why, size_t why_size) {
 bool core::indirect(u32 address, u32 dwords, bool &held, char *why, size_t why_size) {
     if (address & 3)
         report_unmodelled("xenos CP", "an indirect buffer's address with low bits set (an endian mode?): its words swapped as the ring's", address & 3);
-    stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false};
+    stream s{address & ~3u, 0, 0, dwords, (rb_cntl >> 16) & 3, false, words_of(address & ~3u, dwords)};
     return run_indirect(s, held, why, why_size);
 }
 
