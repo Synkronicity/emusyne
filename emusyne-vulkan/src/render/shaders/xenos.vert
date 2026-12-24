@@ -13,7 +13,8 @@ layout(push_constant) uniform xenos_draw_block {
     vec4 scale;    // PA_CL_VPORT_XSCALE, _YSCALE, _ZSCALE
     vec4 offset;   // PA_CL_VPORT_XOFFSET, _YOFFSET, _ZOFFSET
     uvec4 control; // PA_CL_VTE_CNTL; bit 0 pixel centres at whole coordinates, bit 1 the window
-                   // offset, bit 2 clipping off; a rectangle list; the first index
+                   // offset, bit 2 clipping off, bits 8-12 the vertex grid (PA_SU_VTX_CNTL's); a rectangle
+                   // list; the first index
 } xenos_draw;
 
 layout(location = 0) out vec4 o_interpolators[16];

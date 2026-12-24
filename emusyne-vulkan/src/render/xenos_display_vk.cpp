@@ -10,6 +10,7 @@
 #include "system/xbox360/xenos_cp.h"
 #include "system/xbox360/xenos_texture.h"
 #include "vma/vk_mem_alloc.h"
+#include "render/xenos_recorder_calls_vk.h"
 #ifdef __APPLE__
 #include <vulkan/vulkan_metal.h>
 #endif
@@ -280,11 +281,7 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     batch_resources &made = slot.made;
     ++batch_number;
     vkResetDescriptorPool(device, slot.pool, 0);
-    vkResetCommandBuffer(slot.cb, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(slot.cb, &bi);
-    const VkCommandBuffer cb = slot.cb;
+    const VkCommandBuffer cb = begin_batch(slot);
     // The surface's bytes: the window's rows of whole 32x32 tiles.
     const u64 aligned = (r.pitch + 31u) & ~31u, rows = (u64{r.y} + r.height + 31u) & ~u64{31};
     const u64 need = aligned * rows * 4;

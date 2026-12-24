@@ -8,9 +8,11 @@
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "render/host_display.h"
@@ -153,6 +155,20 @@ private:
     XBOX360::XENOS::core *cp{};
     void (*call_host)(int (*fn)(void *), void *context){};
     std::unique_ptr<vk_context> vk;
+    // The lists of commands the renderer is done with, cleared for their next use by a thread of its own: that was ~8% of the
+    // render worker's, the one Red Dead Redemption's town waits for.
+    class recycler {
+    public:
+        ~recycler();
+        void give(std::shared_ptr<XBOX360::XENOS::command_list> &&list);
+
+    private:
+        std::thread thread;
+        std::mutex lock;
+        std::condition_variable wake;
+        std::deque<std::shared_ptr<XBOX360::XENOS::command_list>> lists;
+        bool stopping{};
+    } done_with;
     std::unique_ptr<xenos_render_worker> worker;
     std::mutex results_lock;
     std::map<u64, job_result> results;

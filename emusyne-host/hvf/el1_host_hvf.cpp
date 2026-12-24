@@ -2204,6 +2204,10 @@ int enter(int (*fn)(void *), void *arg) {
             uint64_t apc = 0, alr = 0;
             hv_vcpu_get_reg(vcpu, HV_REG_PC, &apc);
             hv_vcpu_get_reg(vcpu, HV_REG_LR, &alr);
+            // Said before any name is looked up: a process that dies while dladdr reads the symbol tables (another thread fell over
+            // in libdispatch, three runs of 2026-12-23) had said nothing of the abort that began it.
+            fprintf(stderr, "[el1] unmappable %s abort at %#llx, pc %#llx lr %#llx (names below)\n", ec == 0x20 ? "exec" : "data",
+                    static_cast<unsigned long long>(fva), static_cast<unsigned long long>(apc), static_cast<unsigned long long>(alr));
             Dl_info di{}, dl{};
             dladdr(reinterpret_cast<void *>(apc), &di);
             dladdr(reinterpret_cast<void *>(alr), &dl);

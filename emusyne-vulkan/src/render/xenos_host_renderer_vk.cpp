@@ -1,6 +1,9 @@
 #include "render/xenos_host_renderer_vk.h"
 
 #ifdef JSM_VULKAN
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -528,6 +531,40 @@ void xenos_host_renderer::detach() {
     results.clear();
 }
 
+void xenos_host_renderer::recycler::give(std::shared_ptr<X::command_list> &&list) {
+    {
+        const std::lock_guard guard(lock);
+        lists.push_back(std::move(list));
+        if (!thread.joinable())
+            thread = std::thread([this] {
+#if defined(__APPLE__)
+                pthread_setname_np("xenos-recycle");
+#elif !defined(_WIN32)
+                pthread_setname_np(pthread_self(), "xenos-recycle");
+#endif
+                std::unique_lock guard(lock);
+                for (;;) {
+                    wake.wait(guard, [this] { return stopping || !lists.empty(); });
+                    if (lists.empty()) return;
+                    std::shared_ptr<X::command_list> next = std::move(lists.front());
+                    lists.pop_front();
+                    guard.unlock();
+                    next.reset();
+                    guard.lock();
+                }
+            });
+    }
+    wake.notify_one();
+}
+xenos_host_renderer::recycler::~recycler() {
+    {
+        const std::lock_guard guard(lock);
+        stopping = true;
+    }
+    wake.notify_one();
+    if (thread.joinable()) thread.join();
+}
+
 u64 xenos_host_renderer::flush_hook(void *context, X::command_list &commands) {
     auto &self = *static_cast<xenos_host_renderer *>(context);
     struct request {
@@ -541,7 +578,7 @@ u64 xenos_host_renderer::flush_hook(void *context, X::command_list &commands) {
         xenos_host_renderer *s = q.self;
         const std::lock_guard numbering(s->submit_lock);
         const u64 number = ++s->queued;
-        q.job = s->worker->run([s, batch = q.batch, number, core = s->cp](xenos_renderer &renderer) {
+        q.job = s->worker->run([s, batch = q.batch, number, core = s->cp](xenos_renderer &renderer) mutable {
             job_result result;
             const auto from = std::chrono::steady_clock::now();
             // Its resolves reach RAM when the batch retires, on this thread (a GPU's writes land on
@@ -549,6 +586,7 @@ u64 xenos_host_renderer::flush_hook(void *context, X::command_list &commands) {
             renderer.memory = &core->port;
             renderer.retired_out = &s->retired_serial;
             result.ok = renderer.draw(*batch, result.stores, result.error);
+            s->done_with.give(std::move(batch));
             s->busy_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
             s->jobs_done.fetch_add(1, std::memory_order_relaxed);

@@ -21,6 +21,7 @@
 
 #include "helpers/int.h"
 #include "render/render_worker.h"
+#include "render/xenos_recorder_vk.h"
 #include "render/xenos_shader_spirv.h"
 #include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_dump.h"
@@ -263,6 +264,7 @@ private:
     };
     static fixed_state fixed_state_of(const recipe &r, u32 unblended);
     void set_state(VkCommandBuffer cb, const recipe &r);
+    static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
     // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
@@ -517,11 +519,79 @@ private:
     // A batch's slices let go (with its buffers).
     void free_slices(batch_resources &r);
     u64 slices_made{};
-    std::unordered_map<u64, kept_buffer> kept_buffers;
+    // Kept buffers by key, open addressing in one array of 16 bytes a slot: looked up twice a draw, a node map's two or three
+    // waits for memory each time (~9% of the render worker's thread in Red Dead Redemption's town). Pointers stand until the
+    // next put. No key is 0.
+    class kept_table {
+    public:
+        [[nodiscard]] kept_buffer *find(u64 key) {
+            if (slots.empty()) return nullptr;
+            for (size_t i = home(key);; i = (i + 1) & mask) {
+                if (slots[i].key == key) return &items[slots[i].at];
+                if (!slots[i].key) return nullptr;
+            }
+        }
+        void ahead(u64 key) const {
+            if (!slots.empty()) __builtin_prefetch(&slots[home(key)]);
+        }
+        void put(u64 key, kept_buffer &&k) {
+            if (2 * (count + 1) > slots.size()) grow();
+            u32 at = static_cast<u32>(items.size());
+            if (spare.empty()) items.push_back(std::move(k));
+            else at = spare.back(), spare.pop_back(), items[at] = std::move(k);
+            place(key, at), ++count;
+        }
+        void erase(u64 key) {
+            if (slots.empty()) return;
+            size_t i = home(key);
+            while (slots[i].key != key) {
+                if (!slots[i].key) return;
+                i = (i + 1) & mask;
+            }
+            items[slots[i].at] = {}, spare.push_back(slots[i].at), --count;
+            // Those after it that would no longer be reached move back.
+            for (size_t j = (i + 1) & mask; slots[j].key; j = (j + 1) & mask)
+                if (((j - home(slots[j].key)) & mask) >= ((j - i) & mask)) slots[i] = slots[j], i = j;
+            slots[i] = {};
+        }
+        [[nodiscard]] size_t size() const { return count; }
+        void clear() { slots.clear(), items.clear(), spare.clear(), count = mask = 0; }
+        template <typename F> void each(F &&f) {
+            for (const slot &s : slots)
+                if (s.key) f(items[s.at]);
+        }
+        template <typename F> void each(F &&f) const {
+            for (const slot &s : slots)
+                if (s.key) f(items[s.at]);
+        }
+
+    private:
+        struct slot {
+            u64 key{};
+            u32 at{};
+        };
+        [[nodiscard]] size_t home(u64 key) const { return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 20) & mask; }
+        void place(u64 key, u32 at) {
+            size_t i = home(key);
+            while (slots[i].key) i = (i + 1) & mask;
+            slots[i] = {key, at};
+        }
+        void grow() {
+            std::vector<slot> old(std::max<size_t>(1024, 2 * slots.size()));
+            old.swap(slots), mask = slots.size() - 1;
+            for (const slot &s : old)
+                if (s.key) place(s.key, s.at);
+        }
+        std::vector<slot> slots;
+        std::vector<kept_buffer> items;
+        std::vector<u32> spare;
+        size_t count{}, mask{};
+    };
+    kept_table kept_buffers;
     // Index buffers kept the same way (render_command::index_key): the draw's indices as the host draws them (32 bits each,
     // swapped, the reset index made Vulkan's), made once from the command that brings their bytes and bound by every draw
     // that names them. Those made, draws bound to one, and draws that named one it lacked.
-    std::unordered_map<u64, kept_buffer> kept_index_buffers;
+    kept_table kept_index_buffers;
     u64 index_made{}, index_binds{}, index_missing{};
     // Draws bound to a kept buffer as it is, and those whose streams were put in a buffer of their own
     // (several buffers, or none kept); kept buffers made, and draws that named one it lacked.
@@ -949,11 +1019,23 @@ private:
         std::thread thread;
         std::mutex lock;
         std::condition_variable wake, idle;
-        std::deque<std::pair<VkCommandBuffer, VkFence>> queue;
+        // A chunk of a batch's commands to make (command_recorder), or, with none, its command buffer to submit and the chunks
+        // to give back.
+        struct item {
+            VkCommandBuffer cb{};
+            VkFence fence{};
+            const command_recorder::chunk *run{};
+            command_recorder::chunk_list done;
+        };
+        std::deque<item> queue;
         bool busy{}, stop{};
         std::string error;
     };
     std::unique_ptr<submitter> submits;
+    // The batch's commands kept for that thread to make (XBOX360_RECORD_THREAD, on unless 0; none without the thread). The
+    // batches' command buffers are of a pool of their own, which that thread alone uses.
+    std::unique_ptr<command_recorder> recorder;
+    VkCommandPool batch_pool{};
     // XBOX360_PASS_CENSUS=1: render passes begun by kind (0 EDRAM copies drawn, 1 a resolve's clear,
     // 2 draws) and their attachments' bytes over the framebuffer (what a tiled GPU loads and stores
     // each), printed each 600 batches.
@@ -961,6 +1043,10 @@ private:
     void submit_start();
     void submit_stop();
     void submit_drain();
+    // A slot's command buffer begun for its batch, kept by the recorder where there is one; and one not to be submitted after all:
+    // what it was made of can go.
+    VkCommandBuffer begin_batch(in_flight &slot);
+    void drop_batch();
     bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
     // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
