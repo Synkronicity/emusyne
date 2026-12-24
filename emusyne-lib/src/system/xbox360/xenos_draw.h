@@ -396,9 +396,6 @@ struct command_fields {
     // Kept, and the CPU keeps coming back for this memory (core::early_encode): its bytes made in RAM's layout with its
     // batch, not put off until something reads them, so a release waits only for that batch.
     bool encode_now{};
-    // Kept, and small, where the CPU reads without asking whether the GPU is done (core::lands): its bytes go into RAM with
-    // its batch besides, and a write that says the GPU has come this far waits for them.
-    bool land{};
     // Carried on (chain): pages of its destination the CPU had taken back from the GPU copy (cp_port::keep_pages), with
     // RAM's bytes as they were trapped again: newer than the copy's, laid over them before it is encoded.
     struct ram_page {

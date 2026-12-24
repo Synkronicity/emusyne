@@ -433,7 +433,6 @@ void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *
         }
         if (on) {
             if (serial) kept_serials[page].store(serial, std::memory_order_relaxed);
-            if (land_bits[page >> 6].load(std::memory_order_relaxed) & bit) land_bits[page >> 6].fetch_and(~bit, std::memory_order_relaxed);
             // (Most resolves go where the last went: their pages marked already, nothing written.)
             if (!(kept_bits[page >> 6].load(std::memory_order_relaxed) & bit) &&
                 !(kept_bits[page >> 6].fetch_or(bit, std::memory_order_acq_rel) & bit)) {
@@ -449,20 +448,6 @@ void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *
     }
     revoke_run(last + 1);
     if (marked) xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // the interpreter's cached pointers dropped
-}
-
-void core::land_pages(u32 begin, u32 end) {
-    const std::lock_guard held(kept_lock);
-    for (u32 page = begin >> 12; page < RAM_SIZE >> 12 && u64{page} << 12 < end; ++page) land_bits[page >> 6].fetch_or(u64{1} << (page & 63), std::memory_order_relaxed);
-}
-
-// Whether every page of [begin, end) still kept is one whose newest resolve lands.
-bool core::lands_there(u32 begin, u32 end) const {
-    for (u32 page = begin >> 12; page < RAM_SIZE >> 12 && u64{page} << 12 < end; ++page) {
-        const u64 bit = u64{1} << (page & 63);
-        if ((kept_bits[page >> 6].load(std::memory_order_acquire) & bit) && !(land_bits[page >> 6].load(std::memory_order_relaxed) & bit)) return false;
-    }
-    return true;
 }
 
 // What reaches a kept page now (bytes_at): 0 a CPU's read, 1 its write, 2 a device.
@@ -680,18 +665,8 @@ void core::settle_kept_now(u32 physical, u32 bytes) {
         }
         ~stage_note() { if (stage < 3) next(); }
     } stages{pause_stages, machine_lock::ticks(), 0};
-    // A CPU's load from a small resolve that lands, the GPU not done with it: RAM as it is, as a console gives it (what says the
-    // GPU is done comes after the resolve has landed). The pages stay trapped until a load finds them made.
-    if (u64 wait_for = 0; kept_direction == 0 && lands_there(begin, end) && !take_back_now(begin, end, wait_for) && wait_for) {
-        raw_loads.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    const u64 stood_from = host_clock.counter();
-    if (take_back(begin, end)) {
-        ok = true, take_ahead((end - 1) >> 12);
-        // A load that stood for the GPU (a fifth of a millisecond or more): the resolves there land from now on.
-        if (kept_direction == 0 && host_clock.counter() - stood_from > host_clock.counter_hz / 5000) xenos_gpu.cp.note_late_read(physical);
-    } else {
+    if (take_back(begin, end)) ok = true, take_ahead((end - 1) >> 12);
+    else {
         // (Another thread may hold the GPU's lock long: interrupts taken meanwhile.)
         stages.next();
         if (threaded)

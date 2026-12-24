@@ -920,11 +920,6 @@ struct core final : jsm_system {
     // since. Changed with the pages' bits under the lock, so a page is marked again or taken back, never half of each.
     std::array<std::atomic<u64>, RAM_SIZE / 4096> kept_serials{};
     std::array<u64, RAM_SIZE / 4096 / 64> taken_bits{};
-    // By page: whether that newest resolve lands (render_command::land); a load there before it has gets RAM as it is (raw_loads).
-    std::array<std::atomic<u64>, RAM_SIZE / 4096 / 64> land_bits{};
-    std::atomic<u64> raw_loads{0};
-    void land_pages(u32 begin, u32 end);
-    [[nodiscard]] bool lands_there(u32 begin, u32 end) const;
     std::mutex kept_lock;
     // The kept pages of [begin, end) into RAM one at a time, where the GPU has finished them: true where none is left.
     // Pages the GPU is still making are waited for (their own submission, no lock held); a resolve not handed over yet, or

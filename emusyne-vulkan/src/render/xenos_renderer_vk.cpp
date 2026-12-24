@@ -4119,16 +4119,6 @@ void xenos_renderer::retire(in_flight &slot) {
     if (!slot.dumps.empty()) write_dumps(slot);
     if (!slot.zpd.empty()) settle_samples(slot);
     const auto t1 = job_times::clock::now();
-    for (auto &l : slot.landings) {
-        // (No CPU store is lost: one to those pages waits until they are taken back, which is after this.)
-        vmaInvalidateAllocation(vk->allocator, l.bytes.allocation, 0, VK_WHOLE_SIZE);
-        if (memory && memory->ram && u64{l.address} + l.size <= memory->ram_size) {
-            std::memcpy(memory->ram + l.address, l.bytes.mapped, l.size);
-            jsm::g_ram_write_log.note(memory->ram + l.address, l.size);
-        }
-        free_buffer(l.bytes);
-    }
-    slot.landings.clear();
     for (auto &r : slot.readbacks) {
         // Where the GPU encoded the destination (encode_resolve), the rectangle's bytes are copied
         // into RAM from that; XBOX360_VERIFY_ENCODE=1 also converts the pixels here as before, into
@@ -8514,23 +8504,6 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         ++times.pass_ends[4];
     }
     writes_before(~size_t{0});
-    // The resolves that land: their destinations' bytes copied out of the copies that hold them, as the batch leaves them.
-    slot.landings.clear();
-    for (const auto &c : commands) {
-        if (c.what != X::render_command::kind::resolve || !c.land || c.memory.empty()) continue;
-        const u32 at = c.memory[0].address, size = c.dest_extent;
-        if (std::ranges::any_of(slot.landings, [&](const auto &l) { return l.address == at && l.size == size; })) continue;
-        const auto in = std::ranges::find_if(memories, [&](const auto &e) { return e.first <= at && u64{e.first} + e.second.size >= u64{at} + size; });
-        in_flight::landing l;
-        l.address = at, l.size = size;
-        if (in == memories.end() || !size || !make_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, l.bytes)) {
-            report_unmodelled("xenos renderer", "a small resolve that lands: its copy not found, or no buffer for it: RAM left as it was until it is asked for", at);
-            continue;
-        }
-        readback_copies.push_back({in->second.bytes.handle, l.bytes.handle, {at - in->first, 0, size}});
-        slot.landings.push_back(l);
-        host_reads = true;
-    }
     // A readback's copy reads its copy's bytes: put-off encodes into it (a kept resolve after it in the batch) first. And
     // those asked for (kind::encode).
     for (auto &[base, m] : memories)

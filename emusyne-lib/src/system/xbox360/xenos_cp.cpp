@@ -138,23 +138,15 @@ double trace_ms() {
 }
 } // namespace
 
-bool core::lands(u64 begin, u64 end) const {
-    static const bool off = test_env("XBOX360_LAND") && test_env("XBOX360_LAND")[0] == '0';
-    if (off || end <= begin || end - begin > LAND_MOST || end > u64{late_reads.size()} << 12) return false;
-    for (u64 page = begin >> 12; page <= (end - 1) >> 12; ++page)
-        if (late_reads[page].load(std::memory_order_relaxed) >= LATE_READS) return true;
-    return false;
-}
-
 bool core::batch_has_sync() const {
     return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && (!c.keep || c.land)) || c.what == render_command::kind::memory_export;
+        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export;
     });
 }
 
 bool core::batch_writes_ram() const {
     return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && (!c.keep || c.land)) || c.what == render_command::kind::memory_export ||
+        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export ||
                c.what == render_command::kind::zpd;
     });
 }
@@ -200,11 +192,11 @@ bool core::flush_batch(u32 why) {
     const bool writes_ram = batch_writes_ram();
     u8 sync_kind = 0;
     for (auto c = commands.rbegin(); c != commands.rend() && !sync_kind; ++c)
-        sync_kind = c->what == render_command::kind::resolve && (!c->keep || c->land) ? 1 : c->what == render_command::kind::memory_export ? 2 : 0;
+        sync_kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2 : 0;
     u8 kind = 0;
     if (writes_ram)
         for (auto c = commands.rbegin(); c != commands.rend() && !kind; ++c)
-            kind = c->what == render_command::kind::resolve && (!c->keep || c->land) ? 1 : c->what == render_command::kind::memory_export ? 2
+            kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2
                  : c->what == render_command::kind::zpd ? 3 : 0;
     pending_job = renderer.flush(renderer.context, commands);
     handed_job = std::max(handed_job, pending_job);
@@ -2818,7 +2810,6 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         c.serial = ++resolve_serial;
         c.recorded_tick = store_check_tick();
         c.keep = keep_resolves && !keep_paused && c.gpu_memory && c.copy && !c.memory.empty();
-        c.land = c.keep && port.land_pages && lands(c.memory[0].address, u64{c.memory[0].address} + c.dest_extent);
         pending_surface p;
         p.serial = c.serial;
         p.frame = frame.load(std::memory_order_relaxed);
@@ -2861,7 +2852,6 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             if (pending.size() > 48 && !(resolve_serial & 15) && !tidy_pending(c, why, why_size)) return false;
             std::vector<u32> taken;
             port.keep_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), p.serial, &taken);
-            if (c.land) port.land_pages(port.context, p.begin, static_cast<u32>(p.end)), landed.fetch_add(1, std::memory_order_relaxed);
             // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
             for (const u32 page : taken) {
                 auto &b = c.taken_pages.emplace_back();
