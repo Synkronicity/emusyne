@@ -341,9 +341,9 @@ i32 inspect_replay(i32 argc, char **argv) {
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay: the renderer could not start\n"); return 1; }
     // INSPECT_SCALE=s (tests): the frame at a render scale, 2, 1.5 or 3/2 as the frontend takes it.
     if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
-    // INSPECT_TINY_TARGETS=detect or both (tests): "Scaling tiny blur targets" Attempt to detect, or Draw both.
-    if (const char *tiny = test_env("INSPECT_TINY_TARGETS"); tiny && !std::strcmp(tiny, "detect"))
-        inspector.renderer.set_tiny_targets_scaled(false);
+    // INSPECT_TINY_TARGETS=shrink or both (tests): "Tiny blur targets" Shrink when read, or Draw both.
+    if (const char *tiny = test_env("INSPECT_TINY_TARGETS"); tiny && !std::strcmp(tiny, "shrink"))
+        inspector.renderer.set_tiny_shrunk(true);
     else if (tiny && !std::strcmp(tiny, "both")) // Draw both
         inspector.renderer.set_tiny_draw_both(true);
     // Replays until one leaves no pipeline to build, so every draw has its own pipeline: the images and timings
@@ -451,8 +451,8 @@ i32 inspect_replay_many(i32, char **) {
     NVxx_inspector inspector;
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay-many: the renderer could not start\n"); return 1; }
     if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
-    if (const char *tiny = test_env("INSPECT_TINY_TARGETS"); tiny && !std::strcmp(tiny, "detect"))
-        inspector.renderer.set_tiny_targets_scaled(false);
+    if (const char *tiny = test_env("INSPECT_TINY_TARGETS"); tiny && !std::strcmp(tiny, "shrink"))
+        inspector.renderer.set_tiny_shrunk(true);
     else if (tiny && !std::strcmp(tiny, "both")) // Draw both
         inspector.renderer.set_tiny_draw_both(true);
     const NVxx_inspector::options everything;
@@ -472,7 +472,6 @@ i32 inspect_replay_many(i32, char **) {
         const auto &frame = *frames.back();
         const NVxx_inspect_frame *warm = frames.size() > 1 && frames[frames.size() - 2]->number + 1 == frame.number
             ? frames[frames.size() - 2].get() : nullptr;
-        inspector.renderer.forget_usage(); // another game's targets
         for (u32 round = 0; round < 8; ++round) {
             inspector.replay(frame, warm, everything, seeds);
             if (!inspector.renderer.compiling()) break;

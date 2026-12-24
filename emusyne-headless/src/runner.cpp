@@ -748,7 +748,7 @@ i32 run_game(const run_config &input_config)
         g_gf3_live.exact_edges = g_gf3_live.precise_math || XBOX::quirks_of(xbox.disc_title).exact_edges;
         g_gf3_live.gpu_vertex_copies = run_option_value(cfg, "gpu_vertex_copies", 0) != 0;
         const int tiny = run_option_value(cfg, "tiny_blur_targets", 1);
-        g_gf3_live.tiny_targets_scaled.store(tiny != 0, std::memory_order_relaxed);
+        g_gf3_live.tiny_shrunk.store(tiny == 3, std::memory_order_relaxed);
         g_gf3_live.tiny_draw_both.store(tiny == 2, std::memory_order_relaxed);
         // The game's shader pack folder, which the GUI keeps under its settings folder.
         if (const char *pack = test_env("NVXX_SHADER_PACK"); pack && *pack) xbox.gpu.host.shader_pack_folder = pack;

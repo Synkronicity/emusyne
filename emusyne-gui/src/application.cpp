@@ -1625,14 +1625,14 @@ const char *xbox_picture_shape_name(int value)
     return names[std::clamp(value, 0, 2)];
 }
 
-// "Scaling tiny blur targets" (xbox_catalog.cpp tiny_blur_target_choices): a game's own choice, -1 where it has none
+// "Tiny blur targets" (xbox_catalog.cpp tiny_blur_target_choices): a game's own choice, -1 where it has none
 // and follows every game's ("Global").
 int xbox_tiny_targets_setting(AppSettings &settings, const std::string &game_id)
 {
     const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
     if (!core_key || game_id.empty()) return -1;
     const int game = settings.get_game_video_option(core_key, game_id.c_str(), "tiny_blur_targets");
-    return game >= 0 && game < xbox_tiny_targets_choices ? game : -1;
+    return game >= xbox_tiny_targets_off && game <= xbox_tiny_targets_shrink ? game : -1;
 }
 void set_xbox_tiny_targets_setting(AppSettings &settings, const std::string &game_id, int value)
 {
@@ -1640,21 +1640,20 @@ void set_xbox_tiny_targets_setting(AppSettings &settings, const std::string &gam
     if (!core_key || game_id.empty()) return;
     if (value < 0) settings.clear_game_video_option(core_key, game_id.c_str(), "tiny_blur_targets");
     else settings.set_game_video_option(core_key, game_id.c_str(), "tiny_blur_targets",
-                                        std::min(value, xbox_tiny_targets_choices - 1));
+                                        std::clamp(value, xbox_tiny_targets_off, xbox_tiny_targets_shrink));
 }
 // The choice a game runs with: its own, else every game's.
 static int xbox_tiny_targets_choice(AppSettings &settings, const std::string &game_id)
 {
     const int game = xbox_tiny_targets_setting(settings, game_id);
-    return game >= 0 ? game : std::clamp(mode_option_value(settings, jsm::systems::XBOX, "tiny_blur_targets"), 0,
-                                         xbox_tiny_targets_choices - 1);
+    return game >= 0 ? game : std::clamp(mode_option_value(settings, jsm::systems::XBOX, "tiny_blur_targets"),
+                                         xbox_tiny_targets_off, xbox_tiny_targets_shrink);
 }
 std::string xbox_tiny_targets_name(AppSettings &settings, int value)
 {
-    static constexpr const char *names[xbox_tiny_targets_choices]{"Attempt to detect (testing)", "Current rule (scale all)",
-                                                                  "Draw both (testing)"};
-    if (value < 0) return std::string("Global: ") + names[xbox_tiny_targets_choice(settings, {})];
-    return names[std::clamp(value, 0, xbox_tiny_targets_choices - 1)];
+    static constexpr const char *names[]{"Off (scale all)", "Draw both", "Shrink when read"};
+    if (value < 0) return std::string("Global: ") + names[xbox_tiny_targets_choice(settings, {}) - xbox_tiny_targets_off];
+    return names[std::clamp(value, xbox_tiny_targets_off, xbox_tiny_targets_shrink) - xbox_tiny_targets_off];
 }
 
 // The game image's size as the window last drew it, in the display's own pixels for each of the
@@ -3087,8 +3086,8 @@ void imgui_emusyne_app::follow_xbox_render_scale()
         }
     }
     const int tiny = xbox_tiny_targets_choice(settings, xbox_game_id(fsys));
-    xbox_host_renderer->tiny_targets_scaled.store(tiny != 0, std::memory_order_relaxed);
-    xbox_host_renderer->tiny_draw_both.store(tiny == 2, std::memory_order_relaxed);
+    xbox_host_renderer->tiny_shrunk.store(tiny == xbox_tiny_targets_shrink, std::memory_order_relaxed);
+    xbox_host_renderer->tiny_draw_both.store(tiny == xbox_tiny_targets_both, std::memory_order_relaxed);
     const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
     const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
     if (!xbox_scale_pending) {
@@ -7796,21 +7795,21 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
                     ImGui::SameLine();
                     const int tiny = xbox_tiny_targets_setting(settings, game_id);
                     const std::string tiny_name = xbox_tiny_targets_name(settings, tiny);
-                    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Global: Current rule (scale all)").x + ImGui::GetFrameHeight() * 1.5f);
+                    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Global: Shrink when read").x + ImGui::GetFrameHeight() * 1.5f);
                     if (ImGui::BeginCombo("Tiny blur targets (this game)", tiny_name.c_str())) {
-                        for (int n = -1; n < xbox_tiny_targets_choices; ++n)
+                        for (const int n : {-1, xbox_tiny_targets_off, xbox_tiny_targets_both, xbox_tiny_targets_shrink})
                             if (ImGui::Selectable(xbox_tiny_targets_name(settings, n).c_str(), n == tiny))
                                 set_xbox_tiny_targets_setting(settings, game_id, n);
                         ImGui::EndCombo();
                     }
                     if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Scaling tiny blur targets for this game.\n"
+                        ImGui::SetTooltip("The small pictures glows and blurs are made from, for this game.\n"
                                           "Global: the choice every game takes (Settings, Graphics).\n"
-                                          "Current rule (scale all), the default: every picture at the render scale.\n"
-                                          "Attempt to detect (testing): the small pictures glows and blurs shrink the scene into\n"
-                                          "keep the Xbox's size above 1x, as soft and as wide as on the console.\n"
-                                          "Draw both (testing): each small picture drawn at both sizes; drawn back over the\n"
-                                          "scene at the Xbox's size, anything else at the render scale.");
+                                          "Off (scale all), the default: every picture at the render scale.\n"
+                                          "Draw both: each small picture drawn at both sizes; drawn back over the\n"
+                                          "scene at the Xbox's size, anything else at the render scale.\n"
+                                          "Shrink when read: drawn at the render scale, but shrunk to the Xbox's size where\n"
+                                          "a glow or a blur reads it, as soft and as wide as on the console.");
                 }
             }
             if (!composite && fsys->can_hide_overscan()) {

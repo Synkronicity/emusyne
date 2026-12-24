@@ -5545,8 +5545,10 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
         else if (action == picture_shape) set_xbox_picture_shape_setting(app.settings, game_id, (xbox_picture_shape_setting(app.settings, game_id) + 3 + step) % 3);
         else if (action == tiny_targets) {
-            const int choices = xbox_tiny_targets_choices + 1; // Global first
-            set_xbox_tiny_targets_setting(app.settings, game_id, (xbox_tiny_targets_setting(app.settings, game_id) + 1 + choices + step) % choices - 1);
+            // Global first, then the choices from Off on.
+            constexpr int choices = 1 + xbox_tiny_targets_shrink;
+            const int now = std::max(xbox_tiny_targets_setting(app.settings, game_id), 0), next = (now + choices + step) % choices;
+            set_xbox_tiny_targets_setting(app.settings, game_id, next ? next : -1);
         }
         else if (action == quick_option) change_setting(app, quick_row(item), step, live_options, core_key);
         else if (action == present_option) step_present(item.key, step);
