@@ -862,6 +862,7 @@ template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_off(core *cpu, const cell *
     cpu->regs.pc = cpu->next_address(here + 4);
     cpu->interrupt(VECTOR, here, 0);
     --rs->budget;
+    engine::note_unit_trap();
     if (const auto on = engine::go_on(*cpu, rs, exit_kind::none); on.p) CI_GO_ON(on);
     rs->exit = exit_kind::mode;
 }
@@ -1879,6 +1880,17 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
         }
         if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
         t.self->unit_guard(context.gpr.data(), context.simd_low.data(), context.pc);
+        // Where chains go on in place: the unit's unavailable interrupt by the CI's handler on the chain's own stack
+        // (h_unit_off, as x86-64's: sp and x30 the chain's, as the unwind stub puts them back), which goes on at the
+        // interrupt's vector. With the unit on (FPSCR[NI], VSCR[NJ]) or the budget spent it leaves, and the loop's guard
+        // case runs the instruction.
+        if (rs->exit == exit_kind::guard && engine::in_place()) {
+            rs->exit = exit_kind::none;
+            context.sp = rs->entry_sp, context.gpr[30] = rs->entry_lr;
+            context.pc = g == jit::G_FP ? reinterpret_cast<u64>(&h_unit_off<MSR_FP, VEC_FP_UNAVAILABLE>)
+                                        : reinterpret_cast<u64>(&h_unit_off<MSR_VEC, VEC_VMX_UNAVAILABLE>);
+            return true;
+        }
         if (rs->exit == exit_kind::guard) t_unit_fired = g == jit::G_FP ? 1 : 2;
         context.pc = reinterpret_cast<u64>(jit::unwind_stub());
         return true;
@@ -2160,6 +2172,7 @@ void engine::step_in_place(core &c, run_state *rs) {
 }
 
 void engine::note_guarded() { ++tls.hot.went_on[static_cast<u8>(exit_kind::guard)]; }
+void engine::note_unit_trap() { ++tls.hot.unit_traps; }
 
 bool engine::fill_in_place(core &c, run_state *rs) {
     engine_thread_state &t = tls;

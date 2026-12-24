@@ -362,6 +362,8 @@ struct engine {
     // CI's alone; lo-hi (hex): those starting there.
     static bool keyed_native(u64 ea);
     static void note_guarded();
+    // A unit's unavailable interrupt raised in place (h_unit_off).
+    static void note_unit_trap();
     // The mode the thread is in now, entered by C, noted for native code to enter by itself (jit::mode_entry).
     void note_mode(core &c, bool fold, bool fold_pc);
     void merge_hot();
