@@ -1457,7 +1457,7 @@ void xenos_renderer::submit_start() {
             // it), the error reported at the next batch.
             if (r != VK_SUCCESS) vkQueueSubmit(queue, 0, nullptr, fence);
             submitted.fetch_add(1);
-            if (fences.passed) fences.passed();
+            if (fences->passed) fences->passed();
             held.lock();
             s.busy = false;
             if (r != VK_SUCCESS && s.error.empty())
@@ -1697,7 +1697,7 @@ void xenos_renderer::teardown() {
     }
     drain_pools();
     for (auto &slot : slots) {
-        if (slot.fence) fences.let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
+        if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
         if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
         if (slot.pool) vkDestroyDescriptorPool(device, slot.pool, nullptr);
         if (slot.queries) vkDestroyQueryPool(device, slot.queries, nullptr);
@@ -4228,7 +4228,7 @@ void xenos_renderer::retire(in_flight &slot) {
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
     vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
-    fences.let_go(slot.fence);
+    fences->let_go(slot.fence);
     vkResetFences(device, 1, &slot.fence);
     if (!slot.dumps.empty()) write_dumps(slot);
     if (!slot.zpd.empty()) settle_samples(slot);
@@ -5324,12 +5324,13 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
     return error.empty();
 }
 
-void xenos_renderer::watch_oldest() {
+bool xenos_renderer::watch_oldest() {
     for (u32 i = 0; i < IN_FLIGHT; ++i)
         if (const in_flight &slot = slots[(next_slot + i) % IN_FLIGHT]; slot.used) {
-            if (submitted.load() >= slot.handed) fences.watch(device, slot.fence);
-            return;
+            if (submitted.load() >= slot.handed) fences->watch(device, slot.fence);
+            return true;
         }
+    return false;
 }
 
 void xenos_renderer::complete_within(u64 timeout_ns) {
@@ -8784,7 +8785,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         submit_drain();
         vkQueueSubmit(vk->queue, 1, &none, slot.fence);
         vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
-        fences.let_go(slot.fence);
+        fences->let_go(slot.fence);
         vkResetFences(device, 1, &slot.fence);
         times.empty_ms += job_times::ms(e0, job_times::clock::now());
     }

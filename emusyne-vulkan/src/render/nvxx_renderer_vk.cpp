@@ -2822,6 +2822,7 @@ void NVxx_renderer::retire(submission &done) {
     for (const compose_buffer &made : done.composed) keep_compose_buffer(made);
     if (!done.overlay_sets.empty())
         vkFreeDescriptorSets(ctx->device, overlay_pool, static_cast<u32>(done.overlay_sets.size()), done.overlay_sets.data());
+    fences->let_go(done.fence);
     vkResetFences(ctx->device, 1, &done.fence);
     spare_fences.push_back(done.fence);
     retired_through = std::max(retired_through, done.number);
@@ -2974,6 +2975,12 @@ void NVxx_renderer::complete(bool wait) {
         if (work) work();
         completed_count = number;
     }
+}
+
+bool NVxx_renderer::watch_oldest() {
+    if (submissions.empty()) return false;
+    fences->watch(ctx->device, submissions.front().fence);
+    return true;
 }
 
 void NVxx_renderer::complete_within(u64 timeout_ns) {
