@@ -77,6 +77,8 @@ struct layout {
     u32 spin_yield{};
     // core::leave_ask (word_kicks): the guard stores' address's extra.
     u32 leave{};
+    // core::notes and note_at, for the x86-64 tier's returns (0: every return by the aperture).
+    u32 notes{}, note_at{};
     u32 rs_budget{}, rs_aperture{}, rs_window{}, rs_exit{};
     u32 rs_fold{}, rs_fold_pc{}; // whether data addresses and PCs with a key fold in this chain (a byte each)
     // run_state::spill: the x86-64 tier's scratch words (RS_SPILLS of them).
@@ -367,6 +369,9 @@ struct native_block {
     // native entry; the target's address and RAM offset. A MIR block's: `offset` indexes its link
     // words, each 0 until linked, then the target's native entry its exit jumps to.
     struct link {
+        // In `offset`: no exit but a call's note of where its caller goes on (core::notes; the x86-64 tier's), whose host address
+        // is by_table_stub's until linked.
+        static constexpr u32 NOTE = 1u << 31;
         u32 offset{};
         u64 ea{};
         u32 physical{};
@@ -455,6 +460,9 @@ bool lookups_past_reset();
 bool link(native_block &b, u32 offset, const native_block &target);
 // And back to the dispatch, as it was built.
 void unlink(native_block &b, u32 offset);
+// The x86-64 tier's: on by the aperture's record for the pc in rax (null where that tier is not).
+const void *by_table_stub();
+extern u64 note_checks[7]; // (XBOX360_RETURN_NOTES=2's counts)
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).
 inline native_block *owner_of_code(u8 *code) { return *reinterpret_cast<native_block **>(code - OWNER_BEFORE_CODE); }

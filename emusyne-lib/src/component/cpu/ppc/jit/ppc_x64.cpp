@@ -115,6 +115,9 @@ struct state {
     u8 vhost[VKEYS], vkey_of[16];
     u64 vdirty[3]{};
     bool vmx_mode{}, mxcsr_saved{};
+    // Calls the trace has followed and not yet come back from (the oldest first): noted for the returns only where it leaves.
+    struct call { u64 ea; u32 physical; } calls[4]{};
+    u8 calls_n{};
     state() {
         std::memset(host, NOREG, sizeof host), std::memset(key_of, NOREG, sizeof key_of);
         std::memset(vhost, NOREG, sizeof vhost), std::memset(vkey_of, NOREG, sizeof vkey_of);
@@ -128,16 +131,16 @@ struct state {
 
 // The ways out taken (tier::count_exit).
 struct exit_counts {
-    enum kind_t : u32 { START, AHEAD, BEHIND, NEAR, FAR, DYNAMIC, ENTRIES, KINDS };
+    enum kind_t : u32 { START, AHEAD, BEHIND, NEAR, FAR, DYNAMIC, NOTED, ENTRIES, KINDS };
     struct one { u64 trace{}, target{}, taken{}; u32 kind{}; };
     std::deque<one> all;
     std::mutex lock;
     ~exit_counts() {
         if (all.empty()) return;
         static constexpr const char *names[KINDS] = {"back to the trace's start", "ahead in the trace itself", "behind in it", "another block of its page",
-                                                     "another page", "through a register (returns, calls)", "entries"};
+                                                     "another page", "through a register (returns, calls)", "of them returns by a note", "entries"};
         u64 by[KINDS]{}, sum = 0;
-        for (const one &e : all) by[e.kind] += e.taken, sum += e.kind != ENTRIES ? e.taken : 0;
+        for (const one &e : all) by[e.kind] += e.taken, sum += e.kind != ENTRIES && e.kind != NOTED ? e.taken : 0;
         std::fprintf(stderr, "[ppc-x64 exits] %llu taken of %zu;", static_cast<unsigned long long>(sum), all.size());
         for (u32 k = 0; k < KINDS; ++k)
             std::fprintf(stderr, " %s %llu (%.1f%%);", names[k], static_cast<unsigned long long>(by[k]), sum ? 100.0 * static_cast<double>(by[k]) / static_cast<double>(sum) : 0.0);
@@ -346,6 +349,27 @@ void *mode_stub(const layout &L) {
     }();
     return stub;
 }
+
+} // namespace
+// XBOX360_RETURN_NOTES=2 (a test): each return by a note looked up in the aperture too. The same code; a note not linked yet; other
+// native code, the last such one's address, the note's code and the aperture's; no native code there.
+u64 note_checks[7]{};
+static bool notes_checked() {
+    static const bool on = std::getenv("XBOX360_RETURN_NOTES") && std::getenv("XBOX360_RETURN_NOTES")[0] == '2';
+    return on;
+}
+const void *by_table_stub() {
+    static const void *const stub = []() -> const void * {
+        assembler a;
+        a.mov(true, RCX, at(AP, RAX, 1, 0));
+        a.mov(true, WIN, at(RCX, static_cast<u32>(-16)));
+        a.jmp_to(at(RCX, static_cast<u32>(-8)));
+        a.finish();
+        return pool_keep(a.b.data(), a.b.size());
+    }();
+    return stub;
+}
+namespace {
 
 struct tier {
     enum class result { done, end_before, end_after, follow, back };
@@ -966,6 +990,7 @@ struct tier {
     // the engine follows its page (trace::far_exits).
     // `absolute`: an absolute branch's target, which has no key: the PC's goes.
     void dispatch(u64 target, bool absolute = false) {
+        note_calls();
         count_exit(target, false);
         if (absolute && t.keyed) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(target));
         else store_pc(target);
@@ -981,7 +1006,8 @@ struct tier {
         dispatch_tail();
     }
     // To the address in rdx, everything written back.
-    void dispatch_dynamic() {
+    void dispatch_dynamic(bool returns = false) {
+        note_calls();
         count_exit(0, true);
         a.store(true, at(CPU, L.pc), RDX);
         a.mov(sf, RAX, RDX);
@@ -1004,7 +1030,82 @@ struct tier {
                 else a.store_imm8(at(RS, L.rs_exit), L.exit_pc64), leave();
             }).from);
         }
-        dispatch_tail();
+        if (returns && L.notes && !t.keyed) return_tail();
+        else dispatch_tail();
+    }
+    // A return, everything written back and its pc in rax: by the newest note where that is this place's (core::notes).
+    void return_tail() {
+        store_budget();
+        a.lea(true, R8, at(AP, RAX, 1, 0));
+        a.movzx8(R10, at(CPU, L.note_at));
+        a.alu(CMP, true, R8, at(CPU, R10, 0, static_cast<i32>(L.notes)));
+        const u32 same = a.jcc8(CC_E);
+        a.mov(true, RCX, at(R8));
+        a.mov(true, WIN, at(RCX, static_cast<u32>(-16)));
+        a.jmp_to(at(RCX, static_cast<u32>(-8)));
+        a.bind8(same);
+        if (final && exit_census()) {
+            a.mov_imm(RCX, reinterpret_cast<u64>(exits_taken(trace_start, cia, exit_counts::NOTED)));
+            a.alui(ADD, true, at(RCX, 0), 1);
+        }
+        a.mov(true, R9, at(CPU, R10, 0, static_cast<i32>(L.notes + 8)));
+        a.lea(false, R10, at(R10, static_cast<u32>(-16)));
+        a.store8(at(CPU, L.note_at), R10);
+        if (notes_checked()) {
+            // The code there against the aperture's: the same, not linked yet, or another (its place kept, and by the aperture).
+            a.mov(true, RCX, at(R8));
+            a.mov(true, R8, at(RCX, static_cast<u32>(-8)));
+            a.mov_imm(R10, reinterpret_cast<u64>(&note_checks));
+            a.alu(CMP, true, R8, R9);
+            const u32 other = a.jcc8(CC_NE);
+            a.alui(ADD, true, at(R10, 0), 1), a.jmp_to(R9);
+            a.bind8(other);
+            a.mov_imm(R11, reinterpret_cast<u64>(by_table_stub()));
+            a.alu(CMP, true, R9, R11);
+            const u32 wrong = a.jcc8(CC_NE);
+            a.alui(ADD, true, at(R10, 8), 1), a.jmp_to(R9);
+            a.bind8(wrong);
+            // (The aperture's not native code: the CI's cells, or nothing there now.)
+            a.mov(true, R11, R8), a.alu(XOR, true, R11, R9), a.shi(SHR, true, R11, 36);
+            const u32 native = a.jcc8(CC_E);
+            a.alui(ADD, true, at(R10, 48), 1), a.jmp_to(R9);
+            a.bind8(native);
+            a.alui(ADD, true, at(R10, 16), 1), a.store(true, at(R10, 24), RAX), a.store(true, at(R10, 32), R9), a.store(true, at(R10, 40), R8);
+            a.jmp_to(at(RCX, static_cast<u32>(-8)));
+            return;
+        }
+        a.jmp_to(R9);
+    }
+    // A call from here, the instruction after it where its caller goes on: known till the trace leaves or comes back.
+    void called(u64 next) {
+        if (!L.notes || t.keyed || (next >> 12) != (cia >> 12) || ((next >> 12) != (trace_start >> 12) && !t.mappings_followed)) return;
+        if (s.calls_n == std::size(s.calls)) std::copy(s.calls + 1, s.calls + s.calls_n, s.calls), --s.calls_n;
+        const trace_segment &sg = t.segments[seg];
+        s.calls[s.calls_n++] = {next, sg.physical + static_cast<u32>(next - sg.ea)};
+    }
+    void came_back(u64 to) {
+        if (s.calls_n && s.calls[s.calls_n - 1].ea == to) --s.calls_n;
+    }
+    // Those calls' notes, everything written back (rdx kept): each its place in the aperture and the host code there, which is by the
+    // aperture until the engine links it.
+    void note_calls() {
+        for (u32 i = 0; i < s.calls_n; ++i) {
+            const auto &[ea, physical] = s.calls[i];
+            a.mov_imm(R8, ea);
+            a.lea(true, R8, at(AP, R8, 1, 0));
+            if (linking && final) {
+                while ((a.pos() + 3) % 4) a.nops(4 - (a.pos() + 3) % 4);
+                a.put8(0x4c), a.put8(0x8d), a.put8(0x0d); // lea r9, [rip + ...]
+                links.push_back({a.pos() | native_block::link::NOTE, ea, physical});
+                a.put32(0);
+            } else a.mov_imm(R9, reinterpret_cast<u64>(by_table_stub()));
+            a.movzx8(R10, at(CPU, L.note_at));
+            a.alui(ADD, false, R10, 16), a.alui(AND, false, R10, 16 * (core::NOTES - 1));
+            a.store8(at(CPU, L.note_at), R10);
+            a.store(true, at(CPU, R10, 0, static_cast<i32>(L.notes)), R8);
+            a.store(true, at(CPU, R10, 0, static_cast<i32>(L.notes + 8)), R9);
+        }
+        s.calls_n = 0;
     }
     void exit_to(u64 target, bool absolute = false) { write_back(), dispatch(target, absolute); }
     // Out at `pc` for the loop, the charge from `index` on given back.
@@ -1868,6 +1969,7 @@ struct tier {
         }
         if (kind == B) {
             if (lk) set_link(next);
+            if (lk && target != next) called(next);
             if (back) return result::back;
             if (has_follow) return result::follow;
             exit_to(target, aa);
@@ -1897,6 +1999,10 @@ struct tier {
             else if (!constant_target) a.mov(sf, RDX, rm(k)), a.alui(AND, sf, RDX, -4);
         } else constant_target = true;
         if (lk) set_link(next);
+        // (One that calls only where its condition holds: not noted.)
+        if (lk && !use_ctr && !conditional && !(constant_target && target == next)) called(next);
+        const bool returns = kind == BCLR && !lk;
+        if (returns && constant_target) came_back(target);
 
         // Jumps to l where the branch is (or is not) taken.
         const auto jump_if = [&](bool taken, label &l) {
@@ -1925,10 +2031,18 @@ struct tier {
             if (use_ctr || !conditional || (bi & 3) == 3 || taken != want_set) return;
             if (c.kind == field::CMP) c = {field::VAL, static_cast<u8>(8 >> (bi & 3))};
         };
-        const auto go = [this](bool is_constant, u64 to) {
+        const auto go = [this, returns](bool is_constant, u64 to) {
             write_back();
-            if (is_constant) dispatch(to);
-            else dispatch_dynamic();
+            if (is_constant) return dispatch(to);
+            if (returns && s.calls_n) {
+                // Out of a callee the trace followed a call into: back to that caller, most likely.
+                const u64 caller = s.calls[s.calls_n - 1].ea;
+                --s.calls_n;
+                a.mov_imm(RAX, caller), a.alu(CMP, true, RDX, RAX);
+                a.jcc(CC_NE, later([this] { dispatch_dynamic(); }).from);
+                return dispatch(caller);
+            }
+            dispatch_dynamic(returns);
         };
         if (back && kind == BCLR) {
             if (!(constant_target && target == trace_start)) {
@@ -1940,6 +2054,7 @@ struct tier {
         }
         if (has_follow && kind == BCLR) {
             // A return the trace expects: on where LR is that address.
+            came_back(follow_ea);
             if (!(constant_target && target == follow_ea)) {
                 if (constant_target) a.mov_imm(RDX, target);
                 a.mov_imm(RAX, follow_ea), a.alu(CMP, true, RDX, RAX);
@@ -3420,6 +3535,7 @@ struct tier {
     // The state the repeating round starts from: what the first round left, less what does not hold each round, the keys
     // the loop uses most in registers.
     void make_head() {
+        s.calls_n = 0; // (each round's own: a note is not made as the loop goes round)
         head = s;
         if (weaken_all) known_off = upper_off = dirty_on = ~0ull, cr_off = 0x1ff, vdirty_on[0] = vdirty_on[1] = vdirty_on[2] = ~0ull;
         head.known &= ~known_off;
@@ -3813,6 +3929,8 @@ kept:
         std::fprintf(stderr, "[ppc-x64-code] %s\n", text.c_str());
     }
     if (!place_code(b, c.a.b.data(), c.a.b.size())) return nullptr;
+    for (const auto &l : b.links)
+        if (l.offset & native_block::link::NOTE) unlink(b, l.offset); // (by_table_stub's place from here)
     if (ends_at_op) *ends_at_op = r == tier::result::end_before ? c.ended_at : 0;
     for (u32 op : c.handled) tally(&tallies::handlers, op);
     g_made.blocks.fetch_add(1, std::memory_order_relaxed);
@@ -3823,6 +3941,8 @@ kept:
 
 #else
 bool x64_tier() { return false; }
+u64 note_checks[7]{};
+const void *by_table_stub() { return nullptr; }
 std::unique_ptr<native_block> compile_trace_x64(const layout &, const trace &, bool, u32 *, bool) { return nullptr; }
 #endif
 

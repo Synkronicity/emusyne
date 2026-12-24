@@ -3996,6 +3996,13 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     // cycle tally's count (none links there).
     if (b.free_layout != to.free_layout) return false;
     if (cycle_tally && (b.mir || to.mir)) return false;
+    if (b.x64 && (offset & native_block::link::NOTE)) { // (entered as by the aperture: from its start)
+        u8 *const at = b.code + (offset & ~native_block::link::NOTE);
+        const i64 distance = reinterpret_cast<i64>(to.code) - reinterpret_cast<i64>(at + 4);
+        if (distance != static_cast<i32>(distance)) return false;
+        __atomic_store_n(reinterpret_cast<i32 *>(at), static_cast<i32>(distance), __ATOMIC_RELEASE);
+        return true;
+    }
     const bool covered = (b.page & to.page) == to.page;
     // The prologue's sizes: AArch64's words; a MIR block's on x86-64 its own (mir_prologue_*).
     const u32 budget_bytes = to.mir ? mir_prologue_budget_bytes() : 4, guard_bytes = to.mir ? mir_prologue_guard_bytes(to.free_layout) : 4;
@@ -4026,7 +4033,10 @@ bool link(native_block &b, u32 offset, const native_block &to) {
 }
 
 void unlink(native_block &b, u32 offset) {
-    if (b.x64) __atomic_store_n(reinterpret_cast<i32 *>(b.code + offset), 0, __ATOMIC_RELEASE);
+    if (b.x64 && (offset & native_block::link::NOTE)) {
+        u8 *const at = b.code + (offset & ~native_block::link::NOTE);
+        __atomic_store_n(reinterpret_cast<i32 *>(at), static_cast<i32>(static_cast<const u8 *>(by_table_stub()) - (at + 4)), __ATOMIC_RELEASE);
+    } else if (b.x64) __atomic_store_n(reinterpret_cast<i32 *>(b.code + offset), 0, __ATOMIC_RELEASE);
     else if (b.mir) {
         if (b.link_words) __atomic_store_n(&b.link_words[offset], u64{0}, __ATOMIC_RELEASE);
     } else {

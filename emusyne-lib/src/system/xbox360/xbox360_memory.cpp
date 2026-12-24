@@ -213,8 +213,11 @@ translation core::classify(translation t, u64 physical) {
 void core::code_mapping_changed(const PPC::mapping_change &c) {
     if (c.kind != PPC::mapping_change::tlb_entry && c.kind != PPC::mapping_change::tlbie_address) {
         if (c.kind == PPC::mapping_change::context && (c.begin == 318 ? !(c.end & PPC::LPCR_TL) : !c.end)) return;
+        ci.forget_returns();
         return ci.mappings_gone();
     }
+    // The notes of calls lead to code past the MMU too (PPC::core::notes): those of the two threads this TLB is, whatever it held.
+    for (u32 t = cpu().regs.pir & ~1u, end = t + 2; t < end && t < THREADS; ++t) threads[t].forget_notes();
     if (c.real_mode_only || c.begin >= c.end || c.end > 1ull << 28) return;
     std::atomic_thread_fence(std::memory_order_seq_cst); // (the TLB as written, before the traces are looked up: engine::enqueue)
     const bool named = c.kind == PPC::mapping_change::tlbie_address;

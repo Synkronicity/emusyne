@@ -2102,6 +2102,12 @@ void engine::note_mode(core &c, bool fold, bool fold_pc) {
     e.fold = fold, e.fold_pc = fold_pc, e.fold_here = fold_pc && !(c.regs.msr & MSR_IR);
 }
 
+// The notes of calls stand for a place in an aperture: good while no context has changed its key (host_mmu's step).
+static void notes_with_contexts(core &c, const void *step) {
+    if (!step) return;
+    if (const u64 moved = __atomic_load_n(static_cast<const u64 *>(step), __ATOMIC_ACQUIRE); c.notes_moved != moved) c.forget_notes(), c.notes_moved = moved;
+}
+
 engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     engine_thread_state &t = tls;
     engine *const e = t.self;
@@ -2124,6 +2130,7 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         ++tls.hot.contexts;
         ++tls.hot.switches_by_thread[c.regs.pir & 7];
     }
+    notes_with_contexts(c, e->jit_layout.contexts_moved);
     t.window = t.aperture && e->m.window ? e->m.window(e->m.opaque) : nullptr;
     if (!t.window) {
         t.key = ~0ull; // the loop selects anew
@@ -2174,7 +2181,7 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
         by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
         ++stats.native_blocks;
         stats.native_instructions_compiled += nb->n;
-        if (b->native) natives_gone.fetch_add(1, std::memory_order_acq_rel);
+        if (b->native) natives_gone.fetch_add(1, std::memory_order_acq_rel), forget_returns();
         b->native = std::move(nb);
         link_native(b);
     } else ++stats.native_refused;
@@ -2935,6 +2942,9 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.spin_yield = at(&c.spin_yield);
     if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
     L.leave = at(&c.leave_ask);
+    // XBOX360_RETURN_NOTES=0 (a test switch): every return by the aperture.
+    if (jit::x64_tier() && jit::by_table_stub() && !(std::getenv("XBOX360_RETURN_NOTES") && std::getenv("XBOX360_RETURN_NOTES")[0] == '0'))
+        L.notes = at(&c.notes[0]), L.note_at = at(&c.note_at);
     L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
     L.exit_budget = static_cast<u8>(exit_kind::budget), L.exit_pc64 = static_cast<u8>(exit_kind::pc64);
@@ -2981,6 +2991,7 @@ u64 engine::run(core &c, u64 budget) {
     run_state &rs = context_run_state(engine_serial);
     rs = run_state{};
     rs.budget = static_cast<i64>(budget);
+    if (auto &mine = noting[c.regs.pir & 7]; mine.load(std::memory_order_relaxed) != &c) mine.store(&c, std::memory_order_release);
     if (++tls.hot.unmerged >= 64) merge_hot();
     tls.left_at = 0; // (between runs is the machine's: turns, sleeps)
     ++tls.hot.runs;
@@ -3010,7 +3021,11 @@ u64 engine::run(core &c, u64 budget) {
             if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
             if (c.stopped) break;
         }
-        if (!shared) natives_gone.fetch_add(1, std::memory_order_acq_rel), graveyard.clear();
+        if (!shared) {
+            natives_gone.fetch_add(1, std::memory_order_acq_rel);
+            if (!graveyard.empty()) forget_returns();
+            graveyard.clear();
+        }
         if (any_done.load(std::memory_order_acquire)) adopt();
         if (specs_stale.load(std::memory_order_acquire)) [[unlikely]] {
             const std::lock_guard held(lock);
@@ -3041,6 +3056,7 @@ u64 engine::run(core &c, u64 budget) {
             ++tls.hot.contexts;
             ++tls.hot.switches_by_thread[c.regs.pir & 7];
         }
+        notes_with_contexts(c, jit_layout.contexts_moved);
         // The window as the layer has it now: it can move between its views after the selection.
         if (mine.aperture && m.window) mine.window = m.window(m.opaque);
         u8 *const aperture = mine.window ? mine.aperture : nullptr, *const window = mine.window;
@@ -3386,18 +3402,25 @@ void engine::invalidate_page(u32 physical_page) {
             for (const far_exit &e : exits) jit::unlink(*e.from, e.offset), ++far_links_cut;
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
+    bool native_went = false;
     for (block *b : found->second) {
         const u64 store_key =
             (static_cast<u64>(static_cast<u32>(b->ea)) << 32) | b->physical | (b->sf ? 1ull << 31 : 0);
         if (auto it = blocks.find(store_key); it != blocks.end()) {
             by_cells.erase(reinterpret_cast<uintptr_t>(b->cells.get()));
-            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code)), drop_far_exits(*b->native);
+            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code)), drop_far_exits(*b->native), native_went = true;
             graveyard.push_back(std::move(it->second));
             blocks.erase(it);
             ++stats.invalidated_blocks;
         }
     }
     by_page.erase(found);
+    if (native_went) forget_returns();
+}
+
+void engine::forget_returns() {
+    for (const auto &c : noting)
+        if (core *const at = c.load(std::memory_order_acquire)) at->forget_notes();
 }
 
 // The MMU took away what `count` linear pages from `first` showed, or shows another page there: the traces that run on into
@@ -3449,6 +3472,7 @@ void engine::invalidate_all() {
     runs_into.clear();
     for (u32 page = 0; page < LINEAR_CODE_PAGES; ++page) run_into[page].store(0, std::memory_order_relaxed);
     run_into_count = 0;
+    forget_returns();
     // Every thread selects its context again before it next runs.
     epoch.fetch_add(1, std::memory_order_acq_rel);
     tls.key = ~0ull;
@@ -3458,6 +3482,7 @@ void engine::invalidate_all() {
 void engine::collect() {
     const std::lock_guard held(lock);
     natives_gone.fetch_add(1, std::memory_order_acq_rel);
+    forget_returns();
     graveyard.clear();
 }
 
@@ -3469,6 +3494,7 @@ size_t engine::dropped() {
 void engine::collect_first(size_t n) {
     const std::lock_guard held(lock);
     natives_gone.fetch_add(1, std::memory_order_acq_rel);
+    forget_returns();
     graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
 }
 
@@ -3944,6 +3970,11 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(far_links_cut), static_cast<unsigned long long>(ci_links));
     std::fprintf(stderr, "[ppc-jit] code memory: blocks freed %llu, allocations reused %llu\n",
                  static_cast<unsigned long long>(freed), static_cast<unsigned long long>(reused));
+        if (jit::note_checks[0] | jit::note_checks[1] | jit::note_checks[2])
+            std::fprintf(stderr, "[ppc-jit] returns by notes checked: %llu to the aperture's code, %llu not linked, %llu to other native code (the last at %08llx: %llx, the aperture's %llx), %llu where the aperture has none now\n",
+                         static_cast<unsigned long long>(jit::note_checks[0]), static_cast<unsigned long long>(jit::note_checks[1]), static_cast<unsigned long long>(jit::note_checks[2]),
+                         static_cast<unsigned long long>(jit::note_checks[3]), static_cast<unsigned long long>(jit::note_checks[4]), static_cast<unsigned long long>(jit::note_checks[5]),
+                         static_cast<unsigned long long>(jit::note_checks[6]));
     std::fprintf(stderr, "[ppc-jit] native code stopped before:");
     for (size_t i = 0; i < ends.size() && i < 24; ++i)
         std::fprintf(stderr, " %s %llu", ends[i].first.c_str(), static_cast<unsigned long long>(ends[i].second));

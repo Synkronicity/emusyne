@@ -462,6 +462,8 @@ struct engine {
     // from, 0 none. The machine tells of each such page whose mapping goes or changes; read without the engine's lock.
     static constexpr u32 LINEAR_CODE_PAGES = 1u << 20;
     u32 mapping_of(u32 page) const { return run_into[page].load(std::memory_order_acquire); }
+    // Every thread's notes of calls forgotten: native code goes, or no longer stands for its address.
+    void forget_returns();
     void mapping_gone(u32 first, u32 count);
     void mappings_gone();
     // A change the machine found reaches a specialized cell's page (its own, finer test).
@@ -530,6 +532,7 @@ struct engine {
     jit::layout jit_layout{};
     std::map<uintptr_t, jit::native_block *> by_code;
     std::atomic<u64> natives_gone{1}; // moved before any native code is freed (unit_guard's cache)
+    std::array<std::atomic<core *>, 8> noting{}; // the threads whose notes of calls may name native code (core::notes)
     u64 next_serial{1};
     struct compile_job {
         u64 serial{}, store_key{}, ea{};

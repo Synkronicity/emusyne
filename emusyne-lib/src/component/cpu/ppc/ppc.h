@@ -433,6 +433,19 @@ struct core {
     // any thread may set (jit::ask_leave) to have this one leave its chain at its next block entry or back edge; the
     // loop clears it before it looks at what it was asked for.
     u64 leave_ask{};
+    // Native code's calls out of a trace, the newest at note_at (a byte offset, round and round), for the returns: where the caller
+    // goes on, as its place in the dispatch aperture then in effect (the address and the translation context in one), and the host
+    // code there. A return that finds its own place in the newest note jumps to it, two waits for memory fewer than by the
+    // aperture; any other goes by that and leaves the notes as they are. Forgotten whenever host code or what an address leads to
+    // may have gone (forget_notes, by any thread).
+    struct alignas(16) return_note { u64 place, host; };
+    static constexpr u32 NOTES = 16;
+    alignas(64) return_note notes[NOTES]{};
+    u64 notes_moved{}; // host_mmu::contexts_moved_step as the notes were made
+    u8 note_at{};
+    void forget_notes() {
+        for (return_note &n : notes) std::atomic_ref<u64>(n.place).store(0, std::memory_order_relaxed);
+    }
     // Where native code finds what each of this thread's 32 modes needs to be entered (jit::mode_entry): the host thread's that
     // runs it, set as a chain is entered.
     void *modes{};
