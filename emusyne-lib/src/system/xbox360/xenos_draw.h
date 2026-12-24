@@ -52,6 +52,7 @@ struct shader {
     char refused[240]{};
     // The texture slots its fetches sample (query 0, a result from the image): a bit each.
     u32 fetch_slots{};
+    u32 fetch_parts{}; // the parts of the fetch constants its fetches read (command_registers::take_fetch)
     u32 filter_slots{}; // those with a filter of the shader's own (UCODE::program::slot_filters)
     // Whether it may discard a pixel (a kill among its instructions).
     bool kills{};
@@ -133,7 +134,8 @@ constexpr u32 RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 
               PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208, PA_SU_VTX_CNTL = 0x2302, RB_COPY_CONTROL = 0x2318,
               RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231a, RB_COPY_DEST_INFO = 0x231b, RB_DEPTH_CLEAR = 0x231d,
               RB_COLOR_CLEAR = 0x231e, RB_COLOR_CLEAR_LO = 0x231f, VGT_MULTI_PRIM_IB_RESET_INDX = 0x2103, RB_ALPHA_REF = 0x210e, RB_COLOR1_INFO = 0x2003,
-              RB_BLENDCONTROL1 = 0x2209, SQ_CONTEXT_MISC = 0x2181;
+              RB_BLENDCONTROL1 = 0x2209, SQ_CONTEXT_MISC = 0x2181, PA_SC_SCREEN_SCISSOR_TL = 0x200e, RB_BLEND_RED = 0x2105,
+              VGT_OUTPUT_PATH_CNTL = 0x2284;
 // Render target i's RB_COLOR_INFO (RB_COLOR1_INFO-RB_COLOR3_INFO from 1) and RB_BLENDCONTROL (RB_BLENDCONTROL1-3 at 0x2209).
 constexpr u32 color_info(u32 i) { return i ? RB_COLOR1_INFO - 1 + i : RB_COLOR_INFO; }
 constexpr u32 blend_control(u32 i) { return i ? RB_BLENDCONTROL1 - 1 + i : RB_BLENDCONTROL0; }
@@ -213,24 +215,78 @@ struct command_slots {
     }
 };
 
+// The capture's parts timed for XBOX360_GUEST_PROFILE's report: a build of one's own (the counter read some twenty times a draw
+// was a thirtieth of the command processor's time).
+inline constexpr bool CAPTURE_TIMES = false;
+
+[[gnu::error("a register a command does not keep: command_registers::KEPT")]] void register_not_kept();
 // The registers at the command, written whole by each capture that has any.
 struct command_registers {
-    // The registers at the command: the context (0x2000-0x23FF), the float constants
-    // (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
+    // The registers at the command: of the context (0x2000-0x23FF) those anything reads of a command (KEPT: a draw's whole
+    // context, 2 KB copied and read back from as many places, was a twentieth of the command processor's time), the float
+    // constants (0x4000-0x47FF: the vertex shader's 0-255, the pixel shader's 256-511) and the fetch
     // constants (0x4800-0x48BF: 32 texture slots of six dwords, 96 vertex slots of two).
     static constexpr u32 CONTEXT_BASE = 0x2000, ALU_BASE = 0x4000, ALU_COUNT = 0x800,
                          FETCH_BASE = 0x4800, FETCH_COUNT = 0xc0;
-    // (Of each 128 registers of the context only the first 64 are the chip's: those kept.)
-    static constexpr u32 context_at(u32 index) { return ((index >> 7) & 7) << 6 | (index & 63); }
-    std::array<u32, 512> context{};
+    struct run {
+        u32 first, count;
+    };
+    static constexpr std::array<run, 11> KEPT{{
+        {CTX::RB_SURFACE_INFO, 6}, // to RB_COLOR3_INFO
+        {CTX::PA_SC_SCREEN_SCISSOR_TL, 2},
+        {CTX::PA_SC_WINDOW_OFFSET, 3},
+        {CTX::VGT_INDX_OFFSET, 7}, // VGT_MULTI_PRIM_IB_RESET_INDX, RB_COLOR_MASK, RB_BLEND_RED to RB_BLEND_ALPHA
+        {CTX::RB_STENCILREFMASK_BF, 9}, // RB_STENCILREFMASK, RB_ALPHA_REF, the viewport's six
+        {CTX::SQ_PROGRAM_CNTL, 2},
+        {CTX::RB_DEPTHCONTROL, 12}, // to RB_BLENDCONTROL3
+        {CTX::VGT_OUTPUT_PATH_CNTL, 1},
+        {CTX::PA_SU_VTX_CNTL, 1},
+        {CTX::RB_COPY_CONTROL, 8}, // to RB_COLOR_CLEAR_LO
+        {CTX::PA_SU_POLY_OFFSET_FRONT_SCALE, 4},
+    }};
+    static constexpr u32 KEPT_COUNT = [] {
+        u32 n = 0;
+        for (const run &r : KEPT) n += r.count;
+        return n;
+    }();
+    static constexpr u8 NOT_KEPT = 0xff;
+    // Where each register of the context is among those kept.
+    static constexpr std::array<u8, 0x400> KEPT_AT = [] {
+        std::array<u8, 0x400> at{};
+        at.fill(NOT_KEPT);
+        u8 n = 0;
+        for (const run &r : KEPT)
+            for (u32 i = 0; i < r.count; ++i) at[r.first + i - CONTEXT_BASE] = n++;
+        return at;
+    }();
+    static constexpr u32 context_at(u32 index) { return KEPT_AT[index - CONTEXT_BASE]; }
+    std::array<u32, KEPT_COUNT> context{};
     void take_context(const u32 *file) {
-        for (u32 b = 0; b < 8; ++b) std::copy_n(file + CONTEXT_BASE + 128 * b, 64, context.begin() + 64 * b);
+        u32 *to = context.data();
+        [&]<size_t... R>(std::index_sequence<R...>) {
+            ((__builtin_memcpy(to, file + KEPT[R].first, 4 * KEPT[R].count), to += KEPT[R].count), ...);
+        }(std::make_index_sequence<KEPT.size()>{});
     }
+    // Sixteen words a part, a bit each: a draw's are those its shaders' slots lie in (shader::fetch_parts), the rest as an
+    // earlier use of the place left them.
+    static constexpr u32 FETCH_PART = 16, ALL_FETCH_PARTS = (1u << FETCH_COUNT / FETCH_PART) - 1;
     std::array<u32, FETCH_COUNT> fetch{};
+    void take_fetch(const u32 *file, u32 parts) {
+        for (; parts; parts &= parts - 1) {
+            const u32 at = FETCH_PART * static_cast<u32>(std::countr_zero(parts));
+            __builtin_memcpy(fetch.data() + at, file + FETCH_BASE + at, 4 * FETCH_PART);
+        }
+    }
     // The loop constants (UCODE::LOOP_BASE), which both shaders' loops read.
     std::array<u32, 32> loops{};
-    [[nodiscard]] u32 reg(u32 index) const { return context[context_at(index)]; }
-    [[nodiscard]] u32 &reg_of(u32 index) { return context[context_at(index)]; }
+    [[nodiscard, gnu::always_inline]] u32 reg(u32 index) const {
+        if (__builtin_constant_p(context_at(index) == NOT_KEPT) && context_at(index) == NOT_KEPT) register_not_kept();
+        return context[context_at(index)];
+    }
+    [[nodiscard, gnu::always_inline]] u32 &reg_of(u32 index) {
+        if (__builtin_constant_p(context_at(index) == NOT_KEPT) && context_at(index) == NOT_KEPT) register_not_kept();
+        return context[context_at(index)];
+    }
 };
 
 // Words written once each, none cleared first, their memory kept for the next use.
@@ -272,6 +328,7 @@ struct command_fields {
     // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
     enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
     std::shared_ptr<const shader> vs, ps;
+    u32 fetch_taken{}; // the parts of the fetch constants it has (command_registers::take_fetch)
     // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
     // (All 8 KB copied for each draw, twice, had been a tenth of the command processor's time in Red Dead Redemption's town.)
     word_list alu;
@@ -380,7 +437,7 @@ struct command_fields {
     // Its capture's time (the counter's ticks) by part, for the profile: vertex buffers, textures, the index buffer, a
     // resolve's destination; the command's set-up (registers, fetch constants); the shaders' constants; a draw's
     // capture whole (its vertex buffers and textures within it); a resolve's capture whole.
-    std::array<u32, 8> capture_parts{};
+    std::array<u32, 8> capture_parts{}; // (CAPTURE_TIMES)
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
@@ -494,10 +551,9 @@ struct render_command : command_slots, command_registers, command_fields {
         ask(static_cast<const command_fields *>(this), sizeof(command_fields));
     }
     void ahead() const {
-        // The registers it reads: the first line of each part of the context (command_registers::context_at), a viewport's rest.
-        for (u32 b = 0; b < 8; ++b) __builtin_prefetch(&context[64 * b]);
-        __builtin_prefetch(&context[64 * 2 + 16]), __builtin_prefetch(&context[64 * 6 + 16]);
-        ask(&fetch, sizeof fetch + sizeof loops);
+        ask(&context, sizeof context);
+        for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
+        ask(&loops, sizeof loops);
         for (u32 w = 0; w < 3; ++w)
             if (vertex_slots[w])
                 for (const u32 n : {32 * w + static_cast<u32>(std::countr_zero(vertex_slots[w])), 32 * w + 31 - static_cast<u32>(std::countl_zero(vertex_slots[w]))})
@@ -515,7 +571,8 @@ struct render_command : command_slots, command_registers, command_fields {
     }
     // For the capture: what it writes of any draw.
     void ahead_to_write() const {
-        ask<1>(static_cast<const command_registers *>(this), sizeof(command_registers));
+        ask<1>(&context, sizeof context), ask<1>(&loops, sizeof loops);
+        for (const u32 n : {0u, 16u, 32u, 160u, 176u}) __builtin_prefetch(&fetch[n], 1); // (where most draws' are)
         ask<1>(static_cast<const command_fields *>(this), sizeof(command_fields));
         ask<1>(&vertex_slots, 64);
         for (const void *at : std::initializer_list<const void *>{&vertices[80], &vertex_skip[80], &vertex_keys[88], &vertex_bytes[80], &textures, &texture_mips, &texture_keys,
@@ -771,6 +828,11 @@ public:
     }
     [[nodiscard]] u64 unkept_from() const { return any_unkept() ? unkept_lo : ~0ull; }
     [[nodiscard]] u64 unkept_to() const { return any_unkept() ? unkept_hi : 0; }
+    // Whether any is a memory export's.
+    [[nodiscard]] bool any_exported() const {
+        if (stale) derive();
+        return exports;
+    }
     [[nodiscard]] u64 least_unkept_serial() const {
         if (stale) derive();
         return least_serial;
@@ -782,7 +844,7 @@ private:
     mutable std::vector<slim> slims_;
     mutable std::array<u64, 16384> covered{}; // a bit a 4 KB page of the 4 GB an address can name (RAM's: the first 2,048 words)
     mutable u64 first_word{1}, last_word{0};  // the words of `covered` with bits set (first > last: none)
-    mutable bool unkept{};
+    mutable bool unkept{}, exports{};
     mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
     mutable u32 version{}; // counted up as the list's derived things are made again: an answer is of one version
     mutable std::array<answer, 256> answers{};
@@ -794,8 +856,9 @@ private:
         for (u64 w = first_word; w <= last_word; ++w) covered[w] = 0;
         first_word = 1, last_word = 0;
         slims_.clear();
-        unkept = false, unkept_lo = ~0ull, unkept_hi = 0, least_serial = ~0ull;
+        unkept = false, unkept_lo = ~0ull, unkept_hi = 0, least_serial = ~0ull, exports = false;
         for (const auto &p : list) {
+            exports |= p.exported;
             slims_.push_back({p.begin, p.end, p.region, p.kept, p.gpu, p.exported, p.serial});
             if (!p.kept) {
                 unkept = true, unkept_lo = std::min<u64>(unkept_lo, p.begin), unkept_hi = std::max<u64>(unkept_hi, p.end);

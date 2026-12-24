@@ -5066,6 +5066,8 @@ void core::profile_end() {
         hz = emu_rdtsc_hz();
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_began).count();
         const u64 ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed) - profile_capture_ticks;
+        if (!XENOS::CAPTURE_TIMES)
+            std::fprintf(stderr, "[xbox360 profile] (the command processor's recording and its parts not timed: XENOS::CAPTURE_TIMES)\n");
         const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
         std::fprintf(stderr, "[xbox360 profile] %.1f s: the command processor's recording %.1f ms a second, copying %.1f MB a second\n",
                      secs, 1000.0 * ticks / hz / secs, bytes / 1e6 / secs);
