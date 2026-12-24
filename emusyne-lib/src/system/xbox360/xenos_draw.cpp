@@ -1067,7 +1067,11 @@ void flat_rectangle(render_command &out, const u8 *ram, u64 ram_size) {
         // Its depth: the third component alone need be the same.
         UCODE::vertex_fetch z = *f;
         z.offset += 2;
-        if (same_at_each(out, z, 1, ram, ram_size, v) && v[0] >= 0.0f && v[0] <= 1.0f) out.flat |= render_command::FLAT_DEPTH, out.flat_z = v[0];
+        // Outside 0 to 1 it is brought to the nearer where nothing is clipped (Rise of the Tomb Raider's clears of its colour through
+        // the depth: -3.7e-9).
+        const bool unclipped = (out.reg(CTX::PA_CL_CLIP_CNTL) >> 16) & 1;
+        if (same_at_each(out, z, 1, ram, ram_size, v) && ((v[0] >= 0.0f && v[0] <= 1.0f) || (unclipped && std::isfinite(v[0]))))
+            out.flat |= render_command::FLAT_DEPTH, out.flat_z = std::clamp(v[0], 0.0f, 1.0f);
     }
     // Its colour: the pixel shader one step, an interpolator to its first output.
     const UCODE::step *only = nullptr;
