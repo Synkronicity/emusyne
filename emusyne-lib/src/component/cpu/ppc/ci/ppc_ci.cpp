@@ -2143,6 +2143,7 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
         by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
         ++stats.native_blocks;
         stats.native_instructions_compiled += nb->n;
+        if (b->native) natives_gone.fetch_add(1, std::memory_order_acq_rel);
         b->native = std::move(nb);
         link_native(b);
     } else ++stats.native_refused;
@@ -2362,16 +2363,33 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
 }
 
 void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
-    const std::lock_guard held(lock);
-    const jit::native_block *nb = nullptr;
-    const auto holds = [&](const jit::native_block *b) {
-        return b && pc >= reinterpret_cast<uintptr_t>(b->code) && pc < reinterpret_cast<uintptr_t>(b->code) + b->code_bytes;
+    // Each thread's last guards by their pc, looked up without the engine's lock (a guest thread's first FP or VMX instruction
+    // after each switch: some thousand a second on each thread, at a few hundred places). A block's code goes only with its
+    // native_block, and natives_gone moves before any does; this thread is in the block it asks for, which cannot go meanwhile.
+    struct known {
+        u64 pc{}, gone{};
+        const engine *of{};
+        const jit::native_block *nb{};
+        const jit::site *at{};
     };
-    if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin() && holds(std::prev(found)->second))
-        nb = std::prev(found)->second;
-    for (size_t g = graveyard.size(); !nb && g-- > 0;)
-        if (holds(graveyard[g]->native.get())) nb = graveyard[g]->native.get();
-    const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
+    static thread_local std::array<known, 256> guards{};
+    const u64 gone = natives_gone.load(std::memory_order_acquire);
+    known &k = guards[(pc ^ pc >> 9) & (guards.size() - 1)];
+    const jit::native_block *nb = nullptr;
+    const jit::site *at = nullptr;
+    if (k.pc == pc && k.gone == gone && k.of == this) nb = k.nb, at = k.at;
+    else {
+        const std::lock_guard held(lock);
+        const auto holds = [&](const jit::native_block *b) {
+            return b && pc >= reinterpret_cast<uintptr_t>(b->code) && pc < reinterpret_cast<uintptr_t>(b->code) + b->code_bytes;
+        };
+        if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin() && holds(std::prev(found)->second))
+            nb = std::prev(found)->second;
+        for (size_t g = graveyard.size(); !nb && g-- > 0;)
+            if (holds(graveyard[g]->native.get())) nb = graveyard[g]->native.get();
+        at = nb ? jit::site_at(*nb, pc) : nullptr;
+        k = {pc, gone, this, nb, at};
+    }
     if (!at) {
         std::fprintf(stderr, "[ppc-jit] a unit's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
         std::abort();
@@ -2951,7 +2969,7 @@ u64 engine::run(core &c, u64 budget) {
             if (c.mem.external_check) c.mem.external_check(c.mem.ctx, c);
             if (c.stopped) break;
         }
-        if (!shared) graveyard.clear();
+        if (!shared) natives_gone.fetch_add(1, std::memory_order_acq_rel), graveyard.clear();
         if (any_done.load(std::memory_order_acquire)) adopt();
         if (specs_stale.load(std::memory_order_acquire)) [[unlikely]] {
             const std::lock_guard held(lock);
@@ -3398,6 +3416,7 @@ void engine::invalidate_all() {
 
 void engine::collect() {
     const std::lock_guard held(lock);
+    natives_gone.fetch_add(1, std::memory_order_acq_rel);
     graveyard.clear();
 }
 
@@ -3408,6 +3427,7 @@ size_t engine::dropped() {
 
 void engine::collect_first(size_t n) {
     const std::lock_guard held(lock);
+    natives_gone.fetch_add(1, std::memory_order_acq_rel);
     graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
 }
 
