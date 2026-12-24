@@ -1110,12 +1110,15 @@ private:
     // The whole tiles of a target in `area`, or false where it holds part of one.
     static bool whole_tiles(const target &t, const pixel_rect &area);
     void fill_tiles(const target &t, const pixel_rect &area, const edram_fill &f);
+    // The stencil of whole tiles of a depth target set to one value, their depth left: done in the targets that hold them,
+    // whatever their own sizes and samples, and nothing carried over. False, and nothing done, where one is not a depth's.
+    template <typename F> bool fill_stencil(VkCommandBuffer cb, const target &t, const pixel_rect &area, u32 value, F &&end_pass);
     VkFramebuffer own_framebuffer(const target &t, VkExtent2D &extent); // the target alone
     // What a target is cleared to for a tile so filled (false: no way known to hold it).
     bool fill_value(const target &t, const edram_fill &f, VkClearValue &value) const;
     bool colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const;
     bool clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills);
-    u64 flat_draws{}, fill_clears{}, fill_clears_whole{};
+    u64 flat_draws{}, fill_clears{}, fill_clears_whole{}, stencil_fills{};
     // Bumped where every tile's owner is forgotten (target::synced_at).
     u64 edram_generation = 1;
     // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one

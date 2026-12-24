@@ -1600,8 +1600,9 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] images: %llu made, %llu taken from the pool again\n", static_cast<unsigned long long>(images_made),
                      static_cast<unsigned long long>(images_reused));
     if (flat_draws)
-        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part\n",
-                     static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears));
+        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu\n",
+                     static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears),
+                     static_cast<unsigned long long>(stencil_fills));
     if (kept_made || kept_gathered)
         std::fprintf(stderr, "[xenos renderer] kept vertex buffers: %llu made, %zu held at the end; draws bound to one as it is %llu, "
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
@@ -2286,6 +2287,80 @@ void xenos_renderer::fill_tiles(const target &t, const pixel_rect &area, const e
             edram_owner[k] = FILLED;
             edram_fills[k] = f;
         }
+}
+
+template <typename F>
+bool xenos_renderer::fill_stencil(VkCommandBuffer cb, const target &t, const pixel_rect &area, u32 value, F &&end_pass) {
+    if (!whole_tiles(t, area)) return false;
+    const u32 tw = tile_width(t.msaa, false), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
+    const u32 x1 = std::min(static_cast<u32>(area.x1), t.width), y1 = std::min(static_cast<u32>(area.y1), t.height);
+    const auto each = [&](const auto &f) {
+        for (u32 ty = static_cast<u32>(area.y0) / th; ty * th < y1; ++ty)
+            for (u32 tx = static_cast<u32>(area.x0) / tw; tx * tw < x1 && tx < per_row; ++tx)
+                if (!f((t.base + ty * per_row + tx) % EDRAM_TILES)) return false;
+        return true;
+    };
+    u64 known = 0;
+    if (!each([&](u32 k) {
+            const u64 from = edram_owner[k];
+            if (from == FILLED) return edram_fills[k].depth;
+            if (from == known) return from != 0;
+            const auto it = targets.find(from);
+            if (it == targets.end() || !it->second.depth) return false;
+            known = from;
+            return true;
+        }))
+        return false;
+    std::map<u64, std::vector<VkRect2D>> rects;
+    each([&](u32 k) {
+        const u64 from = edram_owner[k];
+        if (from == FILLED) {
+            edram_fill &f = edram_fills[k];
+            f.stencil = value, f.raw[0] = f.raw[1] = (f.raw[0] & ~0xffu) | value;
+            return true;
+        }
+        const target &u = targets.find(from)->second;
+        const u32 utw = tile_width(u.msaa, false), uth = tile_height(u.msaa), u_row = (u.pitch + utw - 1) / utw, at = (k + EDRAM_TILES - u.base % EDRAM_TILES) % EDRAM_TILES;
+        const u32 ux = at % u_row * utw, uy = at / u_row * uth;
+        if (ux >= u.width || uy >= u.height) return true;
+        const VkRect2D r{{static_cast<i32>(ux), static_cast<i32>(uy)}, {std::min(utw, u.width - ux), std::min(uth, u.height - uy)}};
+        auto &list = rects[from];
+        if (!list.empty() && list.back().offset.y == r.offset.y && list.back().offset.x + static_cast<i32>(list.back().extent.width) == r.offset.x)
+            list.back().extent.width += r.extent.width;
+        else list.push_back(r);
+        return true;
+    });
+    for (auto &[key, list] : rects) {
+        target &u = targets.find(key)->second;
+        std::vector<VkClearRect> at; // (rows of one span joined)
+        for (const VkRect2D &r : list) {
+            const auto above = std::find_if(at.begin(), at.end(), [&](const VkClearRect &p) {
+                return p.rect.offset.x == r.offset.x && p.rect.extent.width == r.extent.width && p.rect.offset.y + static_cast<i32>(p.rect.extent.height) == r.offset.y;
+            });
+            if (above != at.end()) above->rect.extent.height += r.extent.height;
+            else at.push_back({r, 0, 1});
+        }
+        VkExtent2D extent{u.width, u.height};
+        const VkFramebuffer fb = own_framebuffer(u, extent);
+        if (!fb) {
+            report_unmodelled("xenos renderer", "a depth target's own framebuffer could not be made: its stencil not cleared");
+            continue;
+        }
+        end_pass();
+        phase(phase_note{PHASE_CLEAR, static_cast<u8>(u.samples), static_cast<u16>(u.width), static_cast<u16>(u.height), static_cast<u32>(at.size()), u.img.format});
+        VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rbi.renderPass = pass_for(formats{}, u.msaa);
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, extent};
+        vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        VkClearAttachment a{VK_IMAGE_ASPECT_STENCIL_BIT, 0, {}};
+        a.clearValue.depthStencil.stencil = value;
+        vkCmdClearAttachments(cb, 1, &a, static_cast<u32>(at.size()), at.data());
+        vkCmdEndRenderPass(cb);
+        phase(PHASE_OTHER);
+    }
+    ++stencil_fills;
+    return true;
 }
 
 bool xenos_renderer::colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const {
@@ -8247,6 +8322,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     continue;
                 }
                 drawn("part of a tile, or a target's state");
+            } else if (fills_on && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
+                       ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) &&
+                       fill_stencil(cb, *zt, covered, z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0, end_pass)) {
+                // The stencil alone cleared (between a scene's lights, through that same 4x view: the whole depth had been carried
+                // over sample by sample, and back into the scene's target after. Red Dead Redemption's town: 5 ms of a picture.)
+                continue;
             } else drawn("not a clear");
             // A draw that writes no colour to a target (a Z pass) leaves that target's tiles to
             // whoever wrote them last: it may share EDRAM with the depth.
