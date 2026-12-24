@@ -75,6 +75,7 @@ constexpr u32 BARRIER_CALL_BASE = 0x110000;
 // run time by the yield that precedes it (core::poll_find), each site's displaced word kept with it.
 constexpr u32 POLL_CALL_BASE = 0x100000;
 constexpr u32 POLL_SITES = 256;
+// (0x120000-0x12003f: the waiting loops' parks, WAIT_CALL_BASE in xbox360_wait_loop.h.)
 // The `or 2,2,2` the GPU wait's park displaces.
 constexpr u32 GPU_WAIT_PARK_DISPLACED = 0x7c421378;
 // The halt report's displaced first word: lis r11,-0x7ff9 (17559 0x8006A8B0).
