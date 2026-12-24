@@ -1384,7 +1384,14 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         c.fn = sf ? pick_bc_modes<true>(bo, kind, lk, keyed) : pick_bc_modes<false>(bo, kind, lk, false);
         return c.fn != nullptr;
     }
-    if (!engine::in_place()) return false;
+    const bool place = engine::in_place();
+    // XBOX360_EXEC_CELLS=1 (a test switch): the register-only instructions below get their cell where chains do not go on in
+    // place too; it continues the block (CI_NEXT2) unless the instruction changed the PC or a mode chains are entered by, and
+    // only then needs going on in place (without it, the chain leaves there). With going on in place off on macOS they are
+    // exits each (Mass Effect's icbi and tlbiel, Red Dead's FP and VMX). Off by default for now: it opens the same timing race
+    // as going on in place and faults at the site (Skyrim stood still 1 of 6, Tomb Raider 1 of 4 at frame 2,775, 2026-12-24).
+    static const bool exec_cells = test_env("XBOX360_EXEC_CELLS") && test_env("XBOX360_EXEC_CELLS")[0] == '1';
+    if (!place && !exec_cells) return false;
     const auto whole = [&](handler h) {
         c.fn = h;
         c.p.raw = reinterpret_cast<u64>(e->exec);
@@ -1400,6 +1407,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         out.charge_back = true;
         return true;
     }
+    if (!place) return false;
     // Those that change translations: the chain goes on from the next instruction as after a change of mode.
     if (id == op_id::tlbiel || id == op_id::tlbie || id == op_id::slbie || id == op_id::slbia || id == op_id::slbmte) {
         whole(&h_msr_leave);
@@ -3730,7 +3738,21 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         // XBOX360_FAULT_DIRECT_SPIN_US=n (a test switch): the site's delivery held n us, as long as the interpreter's run with its
         // throw took (a timing race told from a semantic one).
         static const u64 spin_us = std::getenv("XBOX360_FAULT_DIRECT_SPIN_US") ? std::strtoull(std::getenv("XBOX360_FAULT_DIRECT_SPIN_US"), nullptr, 10) : 0;
-        if (spin_us) {
+        // XBOX360_FAULT_DIRECT_SPIN_WHERE=title or kernel: held only for faults at the title's code (0x82000000-0x8fffffff) or the rest.
+        static const int spin_where = [] {
+            const char *w = std::getenv("XBOX360_FAULT_DIRECT_SPIN_WHERE");
+            return !w ? 0 : w[0] == 't' ? 1 : w[0] == 'k' ? 2 : 0;
+        }();
+        const bool title_pc = static_cast<u32>(c.regs.srr0) >= 0x82000000u && static_cast<u32>(c.regs.srr0) < 0x90000000u;
+        // XBOX360_FAULT_DIRECT_FENCE=1 (a test switch): a full barrier where the site takes the interrupt, in place of a hold
+        // (a store of this thread's, or one it saw, made visible to every core before its handler runs: a memory-order race told
+        // from a timing one).
+        static const bool fence = std::getenv("XBOX360_FAULT_DIRECT_FENCE") != nullptr;
+        if (fence) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            asm volatile("dsb ish" ::: "memory");
+        }
+        if (spin_us && (!spin_where || (spin_where == 1) == title_pc)) {
             u64 hz; asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
             const u64 until = host_ticks() + spin_us * hz / 1'000'000;
             while (host_ticks() < until) __builtin_arm_yield();

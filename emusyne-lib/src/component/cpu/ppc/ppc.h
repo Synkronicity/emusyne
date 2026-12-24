@@ -36,6 +36,9 @@ using exec_fn = void (*)(core &cpu, u32 op);
 // those as the hardware does. Either sends lwarx and stwcx. to the interpreter (the JIT's tiers end
 // before them). 0: off (the default).
 int reserve_check();
+// XBOX360_STRONG_ORDER=1 (a test switch): isync a full barrier and lwarx/ldarx followed by one, in the interpreter and native
+// code (AArch64 keeps neither order by itself where PPC's isync and reservation give it; a memory-order race told apart).
+bool strong_order();
 
 // The operand forms the disassembler prints.
 enum class form : u8 {

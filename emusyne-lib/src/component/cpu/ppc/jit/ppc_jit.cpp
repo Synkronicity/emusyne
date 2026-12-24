@@ -1446,6 +1446,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             a.str_off(T2, CPU, L.reserve_value, 8);
             a.movz(T3, 1, 0, false);
             a.str_off(T3, CPU, L.reserved, 1);
+            if (PPC::strong_order()) a.dmb_ish();
             return result::done;
         }
         const u32 v = R(rd);
@@ -1538,6 +1539,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // for the interpreter where one is staged; else nothing to do.
     if (id == op_id::isync) {
         if (L.hrmor_staged == ~0u) return result::end_before;
+        if (PPC::strong_order()) a.dmb_ish();
         load_far(T0, CPU, L.shared, 8);
         load_far(T0, T0, L.hrmor_staged, 1);
         const u32 none = a.cbz(T0);
