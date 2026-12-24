@@ -2023,9 +2023,8 @@ bool engine::keyed_native(u64 ea) {
 
 bool engine::in_place() {
     // Off by default on macOS for now (XBOX360_GO_ON=1 turns it on): with it, Skyrim stood still at its first load in about four
-    // runs of five (every thread in the kernel's idle loop) and a core thread's heap was corrupted by a write after free in
-    // about one in three (a 160-byte block; seen as an unmappable abort in build's vector growth, or in libdispatch). Bisected
-    // to 0b12edca5, which brought it; none of either in five runs with it off (2026-12-23). The cause is being looked for.
+    // runs of five (every thread in the kernel's idle loop), and about one in eight without. Bisected to 0b12edca5, which
+    // brought it (2026-12-23). The cause is being looked for.
 #if defined(__APPLE__)
     static const bool on = test_env("XBOX360_GO_ON") && test_env("XBOX360_GO_ON")[0] == '1';
 #else
@@ -2061,7 +2060,7 @@ bool engine::fill_in_place(core &c, run_state *rs) {
     engine_thread_state &t = tls;
     engine *const e = t.self;
     // XBOX360_FILL_IN_PLACE=0 (a test switch): an empty slot's block not built from inside the chain; the chain leaves for the
-    // run loop, the rest of going on in place kept (to tell where go_on's write after free comes from).
+    // run loop, the rest of going on in place kept.
     static const bool refused = test_env("XBOX360_FILL_IN_PLACE") && test_env("XBOX360_FILL_IN_PLACE")[0] == '0';
     if (refused) return false;
     if (!e || c.stopped || c.suspended || t.kicked || (jit::word_kicks && jit::leave_waits(c)) || e->rebuild_page != ~0u || rs->budget <= 0) return false;
