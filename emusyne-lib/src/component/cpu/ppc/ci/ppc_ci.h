@@ -111,6 +111,11 @@ struct machine {
     // ea's data page in RAM, for a read or a write the guest may make there without anything else
     // happening (a report, a device): its RAM offset.
     bool (*data_page)(void *opaque, core &c, u64 ea, bool write, u32 &physical){};
+    // Where ea's translation itself refuses the access (a storage or segment interrupt): that interrupt taken at the
+    // instruction at c.regs.pc, as the interpreter's run of it would raise it but without unwinding (a throw inside the VM
+    // costs ~12 exits to the host); true if it was. False for anything else (RAM, a device, a page the GPU keeps): the
+    // interpreter runs the instruction. Null: never.
+    bool (*data_fault)(void *opaque, core &c, u64 ea, bool write){};
     // Whether what fold_keys says holds from here on, whatever a chain runs (the kernel up: real mode's mapping is made): PCs
     // fold in chains with FP or VEC off too. During the boot they do not (it hung at POST 69).
     bool (*keys_settled)(void *opaque){};
@@ -215,7 +220,7 @@ struct hot_counters {
 struct counters : hot_counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses_found{}, misses_built{}, misses_unpublished{}, invalidated_blocks{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
-        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_queued{},
+        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_faults_taken{}, native_queued{},
         native_stale{}, native_published{};
     // Rule 4's test: native faults sent the slow way on purpose.
     u64 forced_slow{};

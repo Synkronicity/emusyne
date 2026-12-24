@@ -1423,15 +1423,31 @@ inline u32 load_be32(const u8 *p) {
     return std::byteswap(v);
 }
 
-// A compile's host time, added to engine::compile_ns when it ends.
+// A compile's host time, added to engine::compile_ns when it ends. On AArch64 by the counter register: the steady
+// clock reads Apple's own counter, which leaves the VM for the host on every read (two a build, ~5,700 a second in
+// Mirror's Edge, most of the VM's exits there besides throws' unwinding).
 struct compile_timer {
     std::atomic<u64> &into;
+#if defined(__aarch64__)
+    static u64 counter() {
+        u64 v;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+        return v;
+    }
+    const u64 from = counter();
+    ~compile_timer() {
+        u64 hz;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        into.fetch_add((counter() - from) * 1'000'000'000ull / (hz ? hz : 1), std::memory_order_relaxed);
+    }
+#else
     const std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
     ~compile_timer() {
         into.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                             std::chrono::steady_clock::now() - from).count()),
                        std::memory_order_relaxed);
     }
+#endif
 };
 
 } // namespace
@@ -3597,6 +3613,19 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     const jit::native_block::segment sg =
         at->segment < nb->segments.size() ? nb->segments[at->segment] : jit::native_block::segment{nb->ea, nb->physical, nb->n};
     c.regs.pc = nb->sf ? (nb->keyed ? key_of(&c) : 0) | (sg.ea + 4ull * instruction) : zext32(sg.ea + 4ull * instruction);
+    // The guest's own translation refuses it (a page the kernel has not mapped yet, or a store to one read-only): the
+    // storage interrupt taken here and the chain goes on at the handler, as after the interpreter's run of the
+    // instruction (which raises it by a throw: ~12 exits from the VM to the host each, for libunwind's lookups).
+    if (!forced_slow && !outside && m.data_fault && m.data_fault(m.opaque, c, linear, write)) {
+        if (!nb->free_layout) active->budget += static_cast<i64>(sg.n - instruction);
+        else if (nb->mir ? jit::block_count : jit::cycle_tally) active->count += static_cast<i64>(sg.n - instruction);
+        active->budget -= 1; // the instruction, as the interpreter's step would charge it
+        active->at = nullptr;
+        active->exit = exit_kind::mode; // the interrupt changed the MSR: the next chain's context from it
+        ++stats.native_faults_taken;
+        lock.unlock();
+        PPC_CI_LONGJMP(*static_cast<decltype(active->jump) *>(tls.jump));
+    }
     // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).
     if (const u32 at_physical = sg.physical + 4 * instruction;
         demote(c, at_physical, m.ram(m.opaque) ? load_be32(m.ram(m.opaque) + at_physical) : 0, linear, write, outside)) {
@@ -3823,11 +3852,12 @@ void engine::print_stats() const {
                      static_cast<unsigned long long>(pages[i].second));
     if (!jit) return;
     std::fprintf(stderr, "[ppc-jit] native blocks %llu (instructions %llu), refused %llu; queued %llu, stale %llu, "
-                         "published at hot exits %llu; faults: maps %llu, left %llu; side tails found %llu, compiled %llu\n",
+                         "published at hot exits %llu; faults: maps %llu, left %llu, taken at the site %llu; side tails found %llu, compiled %llu\n",
                  static_cast<unsigned long long>(s.native_blocks), static_cast<unsigned long long>(s.native_instructions_compiled),
                  static_cast<unsigned long long>(s.native_refused), static_cast<unsigned long long>(s.native_queued),
                  static_cast<unsigned long long>(s.native_stale), static_cast<unsigned long long>(s.native_published),
                  static_cast<unsigned long long>(s.native_window_maps), static_cast<unsigned long long>(s.native_slow),
+                 static_cast<unsigned long long>(s.native_faults_taken),
                  static_cast<unsigned long long>(s.side_tails), static_cast<unsigned long long>(jit::side_tails_compiled.load()));
     std::vector<std::pair<std::string, u64>> ends(s.native_ends.begin(), s.native_ends.end());
     std::sort(ends.begin(), ends.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
