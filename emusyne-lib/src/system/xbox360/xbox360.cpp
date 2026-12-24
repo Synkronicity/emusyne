@@ -424,13 +424,15 @@ void core::reset() {
         // store-conditionals carry the wake's call only with it).
         {
             const char *pp = test_env("XBOX360_POLL_PARK");
-            poll_park_allowed = real_time && !core_mode && !(pp && *pp == '0');
+            poll_park_allowed = real_time && !(pp && *pp == '0');
             poll_parked.store(0, std::memory_order_relaxed);
             apply_poll_park();
             free_hold.store(false, std::memory_order_relaxed);
             held_threads.store(0, std::memory_order_relaxed);
             for (auto &w : poll_watch) w.store(~0ull, std::memory_order_relaxed);
             poll_yield_at = poll_yield_sp = poll_parks = poll_park_ticks = poll_changed = poll_timeouts = {};
+            poll_physical = poll_initial = poll_limit = {};
+            poll_bytes = poll_site_of = {};
             poll_parks_seen = poll_park_ticks_seen = {};
             poll_store_wakes.store(0, std::memory_order_relaxed);
             poll_count.store(0, std::memory_order_relaxed);
@@ -1288,11 +1290,19 @@ bool core::free_turn(PPC::core &c) {
     // Three cores: a thread parked (park) is passed by until an event or its limit, unless its
     // decrementer or an interrupt is pending for it.
     if (park_until[t]) {
-        const u64 now = host_clock.counter();
+        u64 now = host_clock.counter();
         const bool event = park_events.load(std::memory_order_seq_cst) != park_seen[t];
         const bool pending = std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) ||
                              ((c.regs.msr & PPC::MSR_EE) && iic.version[t].load(std::memory_order_acquire) != iic_seen[t]);
-        if (!event && !pending && now < park_until[t]) {
+        // A poll park (poll_call): its word changed, or its next look is due before its limit (then it waits again, and the core's
+        // timer is set for that look).
+        const bool polling = (poll_parked.load(std::memory_order_seq_cst) >> t) & 1;
+        const bool changed = polling && poll_word(t) != poll_initial[t];
+        if (polling && !event && !pending && !changed && now >= park_until[t] && now < poll_limit[t]) {
+            park_until[t] = std::min(poll_limit[t], now + poll_check);
+            core_arm(t / 2, false);
+        }
+        if (!event && !pending && !changed && now < park_until[t]) {
             if (PPC::jit::cycle_tally && !tally_idle_since[t]) {
                 std::atomic_ref<u64>(tally_idle_since[t]).store(now, std::memory_order_release);
                 if (smt_running[t]) smt_mark(t, false, now);
@@ -1300,9 +1310,28 @@ bool core::free_turn(PPC::core &c) {
             return false;
         }
         this->parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
-        ++park_sleeps[t];
-        park_ticks[t] += now - park_began[t];
-        if (!event && !pending) ++park_timeouts[t];
+        if (polling) {
+            poll_parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+            poll_watch[t].store(~0ull, std::memory_order_relaxed);
+            ++poll_parks[t];
+            poll_park_ticks[t] += now - park_began[t];
+            poll_site &site = poll_sites[poll_site_of[t]];
+            site.parks.fetch_add(1, std::memory_order_relaxed);
+            site.ticks.fetch_add(now - park_began[t], std::memory_order_relaxed);
+            if (changed) {
+                ++poll_changed[t];
+                site.by_change.fetch_add(1, std::memory_order_relaxed);
+            } else if (event || pending) site.by_event.fetch_add(1, std::memory_order_relaxed);
+            else {
+                ++poll_timeouts[t];
+                site.by_limit.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (now - park_began[t] > site.longest.load(std::memory_order_relaxed)) site.longest.store(now - park_began[t], std::memory_order_relaxed);
+        } else {
+            ++park_sleeps[t];
+            park_ticks[t] += now - park_began[t];
+            if (!event && !pending) ++park_timeouts[t];
+        }
         park_until[t] = 0;
         park_seen[t] = park_events.load(std::memory_order_seq_cst);
     }
@@ -4359,6 +4388,13 @@ void core::scan_code_page(u32 page) {
     }
 }
 
+u64 core::poll_word(u32 t) const {
+    const u8 *p = ram + poll_physical[t];
+    u64 v = 0;
+    for (u32 k = 0; k < poll_bytes[t]; ++k) v = v << 8 | __atomic_load_n(p + k, __ATOMIC_ACQUIRE);
+    return v;
+}
+
 // A word another thread polls had a store-conditional: its parked threads wake (the address as the
 // reservation holds it; the word's doubleword).
 void core::poll_store_wake(u64 ea) {
@@ -4529,7 +4565,7 @@ bool core::poll_call(PPC::core &c, u32 n, u64 &cycles) {
     }
     PPC::decode(s.displaced)->exec(c, s.displaced);
     const u32 th = c.regs.pir;
-    if (!poll_park || core_mode || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || th >= THREADS || c.regs.pc != s.ea + 4)
+    if (!poll_park || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || th >= THREADS || c.regs.pc != s.ea + 4)
         return true;
     const u64 now = host_clock.counter();
     const u64 sp = c.regs.gpr[1];
@@ -4551,6 +4587,37 @@ bool core::poll_call(PPC::core &c, u32 n, u64 &cycles) {
     };
     const u64 seen = park_events.load(std::memory_order_seq_cst);
     const u32 bit = 1u << th;
+    if (core_mode) {
+        // Three cores: no sleep here (its core's other thread runs on this host thread). The thread's turns pass it by (free_turn)
+        // until the word changes (a store-conditional to it wakes it at once; anything else is seen at its next look, every
+        // poll_check), an event comes or poll_most passes; then the load runs again, so the loop reads the word as it is. Mirror's
+        // Edge's main thread, waiting on its workers' job counter through Sleep(0), had kept a host core busy (the park was six's
+        // only: it slept the host thread).
+        const u32 rt = (s.displaced >> 21) & 31;
+        const u64 loaded = bytes == 8 ? c.regs.gpr[rt] : c.regs.gpr[rt] & ((1ull << (8 * bytes)) - 1);
+        poll_physical[th] = t.physical;
+        poll_bytes[th] = bytes;
+        poll_site_of[th] = n;
+        poll_watch[th].store(ea & ~7ull, std::memory_order_seq_cst);
+        poll_parked.fetch_or(bit, std::memory_order_seq_cst);
+        // Taken after the watch is up (a store-conditional from now on wakes it), and the park only if it is still what the loop
+        // read: changed in between, the loop goes on.
+        poll_initial[th] = value();
+        if (poll_initial[th] != loaded) {
+            poll_parked.fetch_and(~bit, std::memory_order_seq_cst);
+            poll_watch[th].store(~0ull, std::memory_order_relaxed);
+            return true;
+        }
+        park_seen[th] = seen;
+        park_began[th] = now;
+        poll_limit[th] = now + poll_most;
+        park_until[th] = std::min(poll_limit[th], now + poll_check);
+        parked.fetch_or(bit, std::memory_order_seq_cst);
+        c.regs.pc = s.ea; // this call again at its next turn: the load, and no park (its yield has been looked at)
+        ci.leave_soon();
+        cycles = 0;
+        return true;
+    }
     poll_watch[th].store(ea & ~7ull, std::memory_order_seq_cst);
     if (PPC::jit::cycle_tally) smt_mark(th, false, now);
     parked.fetch_or(bit, std::memory_order_seq_cst);
@@ -4779,7 +4846,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         // KeDelayExecutionThread(mode, alertable, interval at r5): a zero interval (Sleep(0)) this thread
         // made within a millisecond of its last waits first, an interrupt (its bell) ending the wait.
         u64 yield_credit = 0;
-        if ((yield_ticks || poll_park) && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
+        if (((yield_ticks && !core_mode) || poll_park) && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
             const translation t = translate(c.regs.gpr[5], access::read);
             if (t.what == translation::kind::ram && !(t.physical & 7) && t.physical + 8 <= RAM_SIZE) {
                 u64 interval;
@@ -4793,7 +4860,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                         poll_yield_sp[th] = c.regs.gpr[1];
                         poll_find(c);
                     }
-                    const bool looping = yield_ticks && yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000;
+                    const bool looping = yield_ticks && !core_mode && yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000;
                     if (looping) {
                         free_wait(th, now + yield_ticks);
                         ++yield_sleeps[th];

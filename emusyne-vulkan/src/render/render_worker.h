@@ -67,7 +67,7 @@ template<typename Renderer>
 void render_worker<Renderer>::launch(const char *name) {
     stopping = false;
     if constexpr (requires { renderer.watch_oldest(); })
-        renderer.fences.passed = [this] {
+        renderer.fences->passed = [this] {
             {
                 const std::lock_guard held(lock);
                 poked = true;
@@ -97,6 +97,7 @@ void render_worker<Renderer>::stop() {
     wake.notify_all();
     thread.join();
     renderer.teardown();
+    if constexpr (requires { renderer.watch_oldest(); }) renderer.fences->end(); // it calls back into this worker
 }
 
 template<typename Renderer>
@@ -178,8 +179,12 @@ void render_worker<Renderer>::loop() {
         if (jobs.empty() && renderer.busy()) {
             if constexpr (requires { renderer.watch_oldest(); }) {
                 poked = false;
-                renderer.watch_oldest();
-                wake.wait(guard, [this] { return stopping || poked || !jobs.empty(); });
+                if (renderer.watch_oldest()) {
+                    const u64 from = now_ns();
+                    wake.wait(guard, [this] { return stopping || poked || !jobs.empty(); });
+                    // (The GPU waited for with nothing to record: what the render scale goes by.)
+                    if constexpr (requires { renderer.gpu_wait_ns.add(u64{}); }) renderer.gpu_wait_ns.add(now_ns() - from);
+                }
                 if (!jobs.empty()) continue;
             }
             const bool ending = stopping;

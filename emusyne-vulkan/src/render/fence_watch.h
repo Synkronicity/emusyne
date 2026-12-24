@@ -19,13 +19,17 @@ public:
     // Called on that thread each time a watched fence has passed; set before the first watch().
     std::function<void()> passed;
 
-    ~fence_watch() {
+    ~fence_watch() { end(); }
+    // The thread ended, its last call of `passed` over; the next watch() starts another.
+    void end() {
+        if (!thread.joinable()) return;
         {
             const std::lock_guard held(lock);
             stopping = true;
         }
         wake.notify_one();
-        if (thread.joinable()) thread.join();
+        thread.join();
+        stopping = false;
     }
     // `fence`, submitted, to be waited for; nothing where one is already.
     void watch(VkDevice of, VkFence fence) {

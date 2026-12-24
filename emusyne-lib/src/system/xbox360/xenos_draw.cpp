@@ -738,15 +738,24 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
     u32 lo = 0, hi = 0;
     if (s.by_index < 0 || s.by_index_met != met) s.by_index = fetches_by_vertex_index(s.program, met), s.by_index_met = met;
     const bool ranged = s.by_index && index_range(out, lo, hi);
+    // (A bit a slot; `first` and `end` those of the slots used alone: a draw has a few of the 96.)
     std::array<u64, 96> first, end;
-    first.fill(~0ull);
-    end.fill(0);
-    std::array<bool, 96> used{}, whole{};
+    std::array<u32, 3> used{}, whole{};
+    const auto use = [&](u32 slot) {
+        u32 &bits = used[slot / 32];
+        if (!(bits >> slot % 32 & 1)) bits |= 1u << slot % 32, first[slot] = ~0ull, end[slot] = 0;
+    };
+    const auto each = [&](const auto &f) {
+        for (u32 w = 0; w < used.size(); ++w)
+            for (u32 left = used[w]; left; left &= left - 1)
+                if (!f(32 * w + static_cast<u32>(std::countr_zero(left)))) return false;
+        return true;
+    };
     for (const auto &f : s.vertex_reads) {
         if (!shader::runs(f.guard, met)) continue;
         if (!vertex_format_known(f.format)) return fail(why, why_size, "a vertex fetch's format", f.format);
         if (f.exp_adjust) return fail(why, why_size, "a vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
-        used[f.slot] = true;
+        use(f.slot);
         first[f.slot] = std::min(first[f.slot], u64{lo} * f.stride + f.offset);
         end[f.slot] = std::max(end[f.slot], u64{hi} * f.stride + f.offset + 4);
     }
@@ -755,25 +764,24 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
             if (!shader::runs(f.guard, ps_met)) continue;
             if (!vertex_format_known(f.format)) return fail(why, why_size, "a pixel shader's vertex fetch's format", f.format);
             if (f.exp_adjust) return fail(why, why_size, "a pixel shader's vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
-            used[f.slot] = whole[f.slot] = true;
+            use(f.slot), whole[f.slot / 32] |= 1u << f.slot % 32;
             report_unmodelled("xenos draw", "a vertex fetch in a pixel shader: its buffer whole, from the draw's vertex memory, by slot", f.slot);
         }
     // Where a stream is a pending memory export's, the renderer gathers the draw's streams before its turn (export_reads):
     // every one's bytes here, none by the key of a kept buffer an earlier command may still bring.
     bool reads_exports = false;
     if (unsettled_unkept)
-        for (u32 slot = 0; slot < used.size() && !reads_exports; ++slot) {
-            if (!used[slot]) continue;
+        each([&](u32 slot) {
             const u64 at = out.fetch[2 * slot] & ~3u, to = at + (out.fetch[2 * slot + 1] & 0x3fffffcu);
-            if (!pending_covers(at, to)) continue;
-            for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
-        }
-    for (u32 slot = 0; slot < used.size(); ++slot) {
-        if (!used[slot]) continue;
+            if (pending_covers(at, to))
+                for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
+            return !reads_exports;
+        });
+    return each([&](u32 slot) {
         const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
         if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
         const u64 words = (d1 >> 2) & 0xffffff;
-        const bool part = ranged && !whole[slot];
+        const bool part = ranged && !(whole[slot / 32] >> slot % 32 & 1);
         const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
         const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
         out.vertex_slots[slot / 32] |= 1u << slot % 32;
@@ -783,17 +791,17 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
             if (out.what == render_command::kind::memory_export && gpu_memory_on() && in_one_copy(address, bytes)) {
                 out.vertex_bytes[slot] = bytes;
                 out.export_streams.emplace_back(slot, address);
-                continue;
+                return true;
             }
             if (note_export_reads(address, bytes, static_cast<i32>(slot), out)) {
                 out.vertex_bytes[slot] = bytes;
                 if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
-                continue;
+                return true;
             }
             out.needs_settle = true;
             out.needs_settle_why = "a vertex buffer in a pending resolve";
             out.needs_settle_begin = address, out.needs_settle_end = address + bytes;
-            return true;
+            return false;
         }
         out.vertex_bytes[slot] = bytes;
         // Kept by the renderer (texture_index's held_buffers): copied only where it lacks them.
@@ -806,19 +814,19 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
             if (auto *const have = idx->held_of(idx->held_buffers, key, region)) {
                 out.vertex_keys[slot] = key;
                 idx->touch_buffer(*have);
-                continue;
+                return true;
             }
             if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size)) return false;
             // First seen: copied, not kept (most never come back).
-            if (!seen_before(*idx, key)) continue;
+            if (!seen_before(*idx, key)) return true;
             out.vertex_keys[slot] = key;
             hold_buffer(*idx, key, bytes);
-            continue;
+            return true;
         }
         if (!copy_memory(ram, ram_size, address, bytes, out, out.vertices[slot], "a vertex buffer", why, why_size))
             return false;
-    }
-    return true;
+        return true;
+    }) || out.needs_settle; // (stopped there to be captured again)
 }
 
 // The screen positions of a draw with no viewport transform (PA_CL_VTE_CNTL: not divided by W), where its vertex shader

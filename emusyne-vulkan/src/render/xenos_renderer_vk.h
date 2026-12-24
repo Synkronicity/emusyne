@@ -72,9 +72,9 @@ struct xenos_renderer {
     void complete(bool wait);
     void complete_within(u64 timeout_ns);
     // The oldest batch not yet retired waited for on `fences`' thread, where it is with the GPU (else `fences.passed` is called
-    // once the submissions' thread has handed it over).
-    void watch_oldest();
-    fence_watch fences;
+    // once the submissions' thread has handed it over). False where none is out.
+    bool watch_oldest();
+    std::unique_ptr<fence_watch> fences = std::make_unique<fence_watch>();
     [[nodiscard]] u64 submissions_made() const { return submissions; }
     [[nodiscard]] u64 submissions_completed() const { return completed; }
     size_t queued_behind{};

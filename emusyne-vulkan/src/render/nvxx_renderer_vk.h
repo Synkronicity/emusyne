@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include "render/fence_watch.h"
 #include "nvxx_program_spirv.h"
 #include "spirv_trim.h"
 #include "helpers/render_census.h"
@@ -84,6 +85,9 @@ struct NVxx_renderer {
 
     void complete(bool wait);
     void complete_within(u64 timeout_ns);
+    // The oldest submission's fence waited for on `fences`' thread (render_worker's sleep); false where none is out.
+    bool watch_oldest();
+    std::unique_ptr<fence_watch> fences = std::make_unique<fence_watch>();
     // The GPU time of each render, timestamps around it, as NVXX_GPU_TIMING has; set before setup.
     bool gpu_timing{};
     // draw()'s own time in draw_cpu_ns.
