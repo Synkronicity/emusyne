@@ -4397,9 +4397,13 @@ void core::core_arm(u32 w, bool fired) {
     const auto [a, b] = turns_of(w);
     u64 at = std::min(dec_counter(threads[a]), dec_counter(threads[b]));
     if (core_slice_end[w]) at = std::min(at, core_slice_end[w]);
+    // The next look at whether a thread only waits (wait_look_at) is the running thread's alone: the other's is taken at its own
+    // turn, and one in the idle loop, stopped or suspended takes none. Counted for both, a look past due set the timer in the
+    // past again at every guard, and the running thread got nowhere (Call of Duty 2: 106 million of 109 million settings, no
+    // picture from frame 2,900 on).
     for (u32 t = a; t <= b; ++t) {
         if (park_until[t]) at = std::min(at, park_until[t]);
-        else if (wait_look_at[t]) at = std::min(at, wait_look_at[t]);
+        else if (wait_look_at[t] && tls_cpu == &threads[t]) at = std::min(at, wait_look_at[t]);
     }
     if (at == ~0ull || (at == core_timer_at[w] && !fired)) return;
     host_clock.arm(at);
