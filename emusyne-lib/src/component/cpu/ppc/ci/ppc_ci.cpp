@@ -2047,9 +2047,9 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     tls.rounding = rn;
     // (The x86-64 tier's VMX runs in an MXCSR of its own, which a fault or a loop's guard leaves from: put back here.)
     const bool keeps = rn || (jit && jit::x64_tier());
-    const u64 fpcr = keeps ? host_fpcr() : 0;
+    const u64 fpcr = host_fpcr();
     if (rn) set_host_fpcr(with_guest_rounding(fpcr, rn)), ++tls.hot.rn_entries;
-    tls.fpcr = !keeps ? host_fpcr() : rn ? with_guest_rounding(fpcr, rn) : fpcr;
+    tls.fpcr = rn ? with_guest_rounding(fpcr, rn) : fpcr;
     tls.in_chain = true;
     // A kick between the loop's look at the flag and here: it found no chain (nothing armed), so the
     // chain is not entered (free running's native code would not see it).
@@ -2068,7 +2068,8 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     }
     std::atomic_signal_fence(std::memory_order_seq_cst);
     tls.in_chain = false;
-    if (keeps) set_host_fpcr(fpcr);
+    // (A chain that changed FPSCR[RN] on its way changed the host's with it: the mode stub, go_on.)
+    if (keeps || tls.rounding) set_host_fpcr(fpcr);
     // The run states it was in besides the one it ended in (go_on): what native code counted there.
     const u32 thread_index = static_cast<u32>(c.regs.pir) & 7;
     const auto counted = [&](run_state *r) {
@@ -2241,7 +2242,19 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
         if (c.stopped) return {};
     }
     const u64 pc = c.regs.pc;
-    if ((pc & 3) || (e->jit && !rn_off() && (c.regs.fpscr & 3) != t.rounding)) return {};
+    if (pc & 3) return {};
+    if (e->jit && !rn_off() && (c.regs.fpscr & 3) != t.rounding) {
+#if defined(__aarch64__)
+        // FPSCR[RN] changed (mtfsf and its kin): the host's FPCR in the new mode here, as enter would set it for the next chain
+        // (Call of Duty 2 changes it ~22,500 times a second, each one the chain's end before).
+        t.rounding = c.regs.fpscr & 3;
+        t.fpcr = with_guest_rounding(t.fpcr, t.rounding);
+        set_host_fpcr(t.fpcr);
+        ++tls.hot.rn_entries;
+#else
+        return {};
+#endif
+    }
     if (const u64 key = e->m.key(e->m.opaque, c); key != t.key) {
         t.aperture = e->m.select(e->m.opaque, key);
         t.key = key;
@@ -3078,6 +3091,9 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
     L.th_kicked = offsetof(engine_thread_state, kicked);
     L.fp_off_bits = rn_off() ? 7 : 4;
+#if defined(__aarch64__)
+    if (!rn_off()) L.th_rounding = offsetof(engine_thread_state, rounding), L.th_fpcr = offsetof(engine_thread_state, fpcr);
+#endif
     L.irq_pending = at(&c.irq_pending), L.irq_priority = at(&c.irq_priority), L.irq_counts = at(&c.irq_counts), L.dec_pending = at(&c.dec_pending);
     L.contexts_moved = &host_mmu::contexts_moved_step(), L.context_clock = &host_mmu::context_use_clock();
     L.go_mode = engine::go_mode_p();
