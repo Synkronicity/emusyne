@@ -48,7 +48,8 @@ namespace X = XBOX360::XENOS;
 namespace {
 constexpr u64 RAM_BYTES = 512ull << 20;
 
-// The front buffer as the scan-out reads it: 32-bit pixels, tiled, blue in the first byte.
+// The front buffer as the scan-out reads it: 32-bit pixels, tiled, blue in the first byte. (The display's ARGB2101010
+// format, D1GRPH_CONTROL's, is not in a dump yet: such a front buffer, Halo 3's, comes out in wrong colours.)
 bool front_picture(const u8 *ram, u32 address, u32 pitch, u32 height, std::vector<u32> &rgba) {
     if (!pitch || !height || pitch > 8192 || height > 8192) return false;
     rgba.assign(size_t{pitch} * height, 0xff000000u);
@@ -297,11 +298,21 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     struct front_surface {
         u32 address{}, pitch{}, height{};
     } front, last_big;
+    // A game that flips between buffers resolves into the one NOT on display and shows it at its next flip: each
+    // surface the display has shown at some event of the dump, by its base, with the size its last resolve gave it;
+    // and the one on display at the event being replayed. (Far Cry 3: two buffers by turns; its last large 8:8:8:8
+    // resolve of a frame is a G-buffer, which is what its replays showed, in a normal map's colours.)
+    std::map<u32, front_surface> shown_surfaces;
+    for (const auto &e : dump.events)
+        if (e.front) shown_surfaces.try_emplace(e.front, front_surface{});
+    u32 displayed = 0;
     u64 frame = dump.events.empty() ? 0 : dump.events[0].frame;
     std::vector<u32> rgba;
     const auto frame_done = [&] {
         const front_surface named{o.picture_address, o.picture_pitch, o.picture_height};
-        const front_surface &shown = named.pitch ? named : front.pitch ? front : last_big;
+        const auto on_display = shown_surfaces.find(displayed);
+        const front_surface &flipped = on_display != shown_surfaces.end() ? on_display->second : front;
+        const front_surface &shown = named.pitch ? named : front.pitch ? front : flipped.pitch ? flipped : last_big;
         ++summary.frames;
         // (Under protected RAM, a picture over pages the replay was never given is not read: the tool's own
         // read is not the GPU's, and would open them.)
@@ -391,6 +402,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
             frame = e.frame;
             front = last_big = {};
         }
+        if (e.front) displayed = e.front;
         for (const auto &[index, value] : e.registers)
             if (index < cp->file.size()) cp->file[index] = value;
         cp->set_shaders(shader(e.vs, false), shader(e.ps, true));
@@ -558,6 +570,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                       height = (cp->file[X::CTX::RB_COPY_DEST_PITCH] >> 16) & 0x3fff;
             const u32 info = cp->file[X::CTX::RB_COPY_DEST_INFO];
             if (e.front && base == e.front) front = {base, pitch, height};
+            if (const auto s = shown_surfaces.find(base); s != shown_surfaces.end() && ((info >> 7) & 0x3f) == 6) s->second = {base, pitch, height};
             if (((info >> 7) & 0x3f) == 6 && pitch >= 640 && height >= 360) last_big = {base, pitch, height};
             if (o.resolve_done && ((info >> 7) & 0x3f) == 6 && front_picture(ram, base, pitch, height, rgba)) {
                 if ((info >> 24) & 1)
