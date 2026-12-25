@@ -172,13 +172,6 @@ private:
         // within it is its own still.
         u64 synced_at{};
         i32 synced_x0{}, synced_y0{}, synced_x1{}, synced_y1{};
-        // How many times edram_sync has readied it (before each draw, clear or resolve of it).
-        u64 readied{};
-        // A resolve through a view left this surface holding a rectangle of another target's tiles, which stayed that
-        // target's: the owner's key (0: none), its `readied` and edram_generation then. While all three stand the surface
-        // still holds what the owner does there, and a resolve of it again carries nothing over.
-        u64 mirror_of{}, mirror_at{}, mirror_generation{};
-        i32 mirror_x0{}, mirror_y0{}, mirror_x1{}, mirror_y1{};
     };
     // What a batch made for itself, released once it is done.
     struct batch_resources {
@@ -226,11 +219,6 @@ private:
     static constexpr u32 VERTEX_RECTANGLES = 8;
     static constexpr u32 CONSTANTS_BOUNDED = 16; // in a pixel shader's (recipe::depth_export)
     static constexpr u32 GUARDS_KNOWN = 32;      // in either's: made for the guards its recipe names
-    // In a pixel shader's: the depth and stencil tests run before it (the module's EarlyFragmentTests), for a draw in which
-    // nothing drops a pixel or moves its depth after them (recipe_of). The skeleton's alpha test is a `discard`, with which a
-    // host that writes depth or stencil tests after the shader, each pixel shaded whether or not it passes.
-    static constexpr u32 EARLY_TESTS = 64;
-    static void early_tests(std::vector<u32> &code); // a fragment module's words given that mode
     // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
     // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
     using fetch_codes = std::array<u16, 16>;
@@ -632,14 +620,6 @@ private:
     // Whether a batch's writes the host reads get a barrier to the host stage (setup: not where the driver's only work for
     // it is a walk of every resource that changes nothing), and how many were left out.
     bool host_barriers{true};
-    // A draw that writes no colour and drops no pixel (EARLY_TESTS, every attachment's write mask 0: a stencil mark, a depth
-    // pass) has no pixel shader in its pipeline. The chip runs none for it; with one, the skeleton's alpha test had the
-    // host run the draw's whole shader for each pixel. Not on MoltenVK until it is tried there. XBOX360_NO_PIXEL=0: off.
-    bool no_pixel_stage{};
-    // XBOX360_FILL_PASS=1: a fill of a whole target cleared inside a pass of its own, as two rectangles. AMD's Windows
-    // driver takes 0.6 ms for an image clear of 1280x720 depth and stencil (0.45-0.65 ms for 64-bit colour) and 0.2 ms
-    // for these; with one rectangle over the whole target what is then read from the image is at times its old contents.
-    bool fill_in_pass{};
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
@@ -659,11 +639,6 @@ private:
         bool swap{};
         // Written by a resolve yet (its layout shader-readable); a new one is undefined.
         bool written{};
-        // What a view's resolve last made its pixels from (view_pictures): the owner's key (0: none, or copied into since),
-        // the owner's `readied` then, the surface's key, the rectangle and resolve_push::source. All the same again: the
-        // picture holds those pixels already.
-        u64 filled_owner{}, filled_at{}, filled_surface{};
-        u32 filled_x{}, filled_y{}, filled_w{}, filled_h{}, filled_source{};
     };
     // A picture for `dest` of this size and format, made (or remade) where it has none such; false
     // where it could not be made. What it replaces goes with the batch (`made`).
@@ -675,9 +650,6 @@ private:
     VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
     u64 links_cropped{}, links_reversed{};
     std::unordered_map<u32, picture> pictures;
-    // Pictures a destination no longer has (another surface was resolved there) that an encode put off still reads: kept
-    // until it has run or been dropped.
-    std::vector<picture> parked_pictures;
     // The renderer's copies of GPU-kept resolve destinations' memory (render_command::gpu_memory),
     // by base: the captured bytes, each resolve's rectangle encoded into them as retire writes it
     // into RAM (xenos_resolve.comp), so a texture read from them before it is in RAM
@@ -692,13 +664,9 @@ private:
     // rectangle, by which a later resolve that writes every texel it wrote drops it unrun.
     struct deferred_encode {
         buffer pixels, stencil;
-        // Or its pixels the destination's picture's (pictures: the same pixels at the same place, until the next resolve
-        // into it): read by the direct pass, no buffer held.
-        VkImageView picture{};
         std::array<u8, 48> push{};
         u32 groups_x{}, groups_y{};
         u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
-        u32 extent{}; // the bytes it writes: [dest, dest + extent)
     };
     struct gpu_memory {
         buffer bytes;
@@ -716,22 +684,10 @@ private:
     };
     bool lazy_encodes = true;
     u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
-    // Of those put off, and of those run at once: from the destination's picture.
-    u64 encodes_pictured{}, encodes_pictured_now{};
     // A copy's put-off encodes recorded into `cb` (outside a render pass; descriptor sets from `pool`, their pixels freed
     // with `made`), its bytes then readable by compute, transfers and shaders. `timed`: inside XBOX360_RENDER_TIMES=5's
     // timed batch (marked as encodes).
-    // Given a range of addresses: those that write within it and every older one such a one writes over (they run oldest
-    // first); the rest stay put off.
-    bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo = 0, u64 hi = ~0ull);
-    // Every copy with a put-off encode reading this picture: its put-off encodes run (before the picture is remade, or
-    // written by a resolve whose bytes are not kept).
-    bool flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture);
-    // Whether an encode put off reads that picture's image.
-    [[nodiscard]] bool picture_read(VkImageView picture) const;
-    // XBOX360_PICTURE_ENCODES: 0 a pictured resolve's bytes made at once from the target (as before 2026-12-24); 2 (a
-    // test, for replays) made at once from the picture.
-    int picture_encodes = std::getenv("XBOX360_PICTURE_ENCODES") ? std::atoi(std::getenv("XBOX360_PICTURE_ENCODES")) : 1;
+    bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed);
     // A copy's put-off encodes dropped unrun (the copy itself let go, or its bytes replaced without being read).
     void drop_encodes(batch_resources &made, gpu_memory &m);
     std::map<u32, gpu_memory> memories;
@@ -816,23 +772,6 @@ private:
     VkPipelineLayout resolve_direct_layout{}, untile_direct_layout{};
     std::array<VkPipeline, 4> resolve_direct_pipelines{};
     VkPipeline untile_direct_pipeline{};
-    // A resolve through a view (a surface over another target's EDRAM: Rise of the Tomb Raider's 640x360 4x reads of its
-    // 1280x720 buffers, and its gamma and 7e3 buffers read as 8:8:8:8 and 2:10:10:10) whose destination keeps a picture:
-    // the picture's pixels made from the owner in one compute pass (xenos_resolve.comp's SOURCE 5 and 6: the surface's
-    // samples as the owner's EDRAM holds them, one or their average), and the copy's bytes from the picture. Before, the
-    // owner was drawn into the surface (0.4 ms for 0.9 megapixels on a Vega 6), the surface copied into the picture (0.1
-    // to 0.45 ms) and, where samples were averaged, the bytes made from the surface at once.
-    // XBOX360_VIEW_PICTURES=0: as before. Only with resolve_views.
-    VkDescriptorSetLayout view_picture_set_layout{};
-    // XBOX360_RESOLVE_VIEWS=1: a resolve of a surface that only views another target's EDRAM reads that target. Off
-    // otherwise: the owner then keeps the values it held, where carrying them into the surface and back rounded them to
-    // the surface's words (7e3 floats and 2 bits of alpha for 16-bit floats, 8-bit gamma codes for 16-bit linear), and
-    // a 1280x720 picture of Rise of the Tomb Raider differs by 1-4 of 255 in some 55,000 pixels.
-    bool resolve_views{};
-    VkPipelineLayout view_picture_layout{};
-    std::array<VkPipeline, 2> view_picture_pipelines{};
-    bool view_pictures{};
-    u64 view_pictures_made{}, view_pictures_same{};
     u32 unpack_family{VK_QUEUE_FAMILY_IGNORED}; // the queue family 2x depth is handed to before it is read (target_barrier)
     bool direct_resolves{}, direct_decodes{};
     // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.
@@ -1163,7 +1102,6 @@ private:
     // copied in from the targets that wrote them last (edram_sync), and become its.
     static constexpr u32 EDRAM_TILES = 2048;
     std::array<u64, EDRAM_TILES> edram_owner{};
-    std::vector<u32> view_tiles; // a resolve's rectangle's tiles where one other target owns them all (draw()'s scratch)
     struct pixel_rect {
         i32 x0, y0, x1, y1;
     };

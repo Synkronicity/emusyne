@@ -17,7 +17,6 @@
 #include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
 #include "xenos_draw.h"
-#include "xenos_export.h"
 #include "xenos_texture.h"
 #include "xenos_tiling.h"
 #include "component/gpu/coherence/source_check.h"
@@ -461,6 +460,16 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
     const auto flag_vector = [](u32 op) { return op == UCODE::V_SEQ || op == UCODE::V_SGT || op == UCODE::V_SGE || op == UCODE::V_SNE; };
     const auto flag_scalar = [](u32 op) { return op >= 7 && op <= 10; }; // seqs, sgts, sges, snes
     constexpr fetch_index FLAG{FETCH_BY_FLAG, 0, 0};
+    // A vector mul's component `c`: the vertex's own index times a constant's component, or not known.
+    const auto scaled = [&](const UCODE::alu &op, u32 c) -> fetch_index {
+        for (u32 k = 0; k < 2; ++k) {
+            const auto &r = op.src[k], &q = op.src[1 - k]; // the temporary and the constant
+            if (!r.temporary || q.temporary || r.negate || r.absolute || q.negate || q.absolute || q.relative || q.loop_relative) continue;
+            if (r.index >= held.size() || q.index > 0xff || held[r.index][r.swizzle[c] & 3].kind != FETCH_BY_VERTEX) continue;
+            return {FETCH_BY_SCALED, static_cast<u8>(q.swizzle[c] & 3), static_cast<u16>(q.index)};
+        }
+        return {};
+    };
     for (const auto &st : p.steps) {
         const bool runs = UCODE::runs(st, met);
         const bool sure = !st.predicated && !st.saved;
@@ -493,8 +502,14 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
                 break;
             case UCODE::step::kind::alu:
                 if (st.op.exporting) break;
-                for (u32 c = 0; c < 4; ++c)
-                    if ((st.op.vector_mask >> c) & 1) write(st.op.vector_dest, c, flag_vector(st.op.vector_op) ? FLAG : fetch_index{}, sure);
+                {
+                    // (Every component reads the registers as they were before the instruction.)
+                    std::array<fetch_index, 4> to{};
+                    for (u32 c = 0; c < 4; ++c)
+                        to[c] = flag_vector(st.op.vector_op) ? FLAG : st.op.vector_op == UCODE::V_MUL && !st.op.vector_clamp ? scaled(st.op, c) : fetch_index{};
+                    for (u32 c = 0; c < 4; ++c)
+                        if ((st.op.vector_mask >> c) & 1) write(st.op.vector_dest, c, to[c], sure);
+                }
                 for (u32 c = 0; c < 4; ++c)
                     if ((st.op.scalar_mask >> c) & 1) write(st.op.scalar_dest, c, flag_scalar(st.op.scalar_op) ? FLAG : fetch_index{}, sure);
                 break;
@@ -849,6 +864,61 @@ texture_index::entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
     return entry;
 }
 
+// fetched_extent's answer for a draw (stream `g` at `base`, `words` long), kept while the write log vouches for what was scanned
+// (texture_index::known_extent).
+static bool draw_extent(texture_index *idx, const u8 *ram, u64 ram_size, u32 base, u32 words, u32 endian, const shader::vertex_read &g, bool is_signed,
+                        u32 component, u32 lo, u32 hi, i64 &least, i64 &most) {
+    const auto scan = [&] { return fetched_extent(ram + base, ram_size - base, words, endian, g.stride, g.offset, g.format, is_signed, component, lo, hi, least, most); };
+    auto &log = jsm::g_ram_write_log;
+    if (!idx || recent_keys_off() || !log.active()) return scan();
+    if (!idx->session_open) {
+        log.begin_session();
+        idx->session_open = true;
+    }
+    // The words its elements lie in (those of the stream).
+    const u64 first = std::min<u64>(u64{lo} * g.stride + g.offset, words), end = std::min<u64>(u64{hi} * g.stride + g.offset + 4, words);
+    if (end <= first || !log.in_session()) return scan();
+    const u32 at = base + static_cast<u32>(4 * first), n = static_cast<u32>(4 * (end - first));
+    const u32 what[8] = {base, words, endian | (is_signed ? 4u : 0u) | component << 3, g.stride, g.offset, g.format, lo, hi};
+    const u64 where = XXH3_64bits(what, sizeof what) | 1; // (never 0: an empty place's)
+    if (idx->extents.empty()) idx->extents.resize(size_t{2} << texture_index::EXTENT_SETS_LOG2);
+    texture_index::known_extent *const set = &idx->extents[2 * (where >> (64 - texture_index::EXTENT_SETS_LOG2))];
+    const u64 changes = log.changes(); // (read before the question, as an answer kept with it needs)
+    for (auto *r = set; r < set + 2; ++r) {
+        if (r->where != where || r->forgotten != idx->forgotten) continue;
+        if (r->changes != changes && !(r->stamp && log.unwritten(ram + at, n, r->stamp))) break;
+        r->changes = changes;
+        ++idx->extents_kept;
+        least = r->least, most = r->most;
+        return r->known;
+    }
+    // Watched before it is read: a store while it is scanned makes the next draw scan again. (Scanned just now: its pages are
+    // asked about at the next draw.)
+    const u64 stamp = coherence::source_check::log_watch(ram, ram_size, at, n);
+    const bool known = scan();
+    ++idx->extents_scanned;
+    texture_index::known_extent *const r = set[1].where == where ? set + 1 : set;
+    if (r == set && set[0].where != where) set[1] = set[0];
+    *r = {where, ~u64{0}, stamp, least, most, idx->forgotten, known};
+    return known;
+}
+
+// A float constant of the vertex shader's as the draw has it (render_command::take_constants), where it was taken for `s`.
+static bool vertex_constant(const render_command &out, const shader &s, u32 index, u32 component, float &value) {
+    if (out.taken_vs != &s) return false;
+    u32 at = 0;
+    for (const auto &[first, count] : s.constant_runs) {
+        if (index >= first && index - first < count) {
+            const size_t word = 4 * size_t{at + index - first} + component;
+            if (word >= out.alu_vs) return false;
+            __builtin_memcpy(&value, out.alu.data() + word, 4);
+            return true;
+        }
+        at += count;
+    }
+    return false;
+}
+
 bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
                    size_t why_size) {
     u32 lo = 0, hi = 0;
@@ -896,6 +966,15 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         bool known = false;
         if (by.kind == FETCH_BY_VERTEX) known = ranged, from = lo, to = hi;
         else if (by.kind == FETCH_BY_FLAG) known = flags, to = 1;
+        else if (by.kind == FETCH_BY_SCALED && flags && ranged) {
+            // Between its ends' products, one more either way (the product's rounding, the fetch's floor or round).
+            float scale = 0;
+            if (vertex_constant(out, s, by.from, by.component, scale) && std::isfinite(scale) && std::fabs(scale) <= 65536.0f) {
+                const double a = static_cast<double>(lo) * scale, b = static_cast<double>(hi) * scale;
+                const double least = std::floor(std::min(a, b)) - 1, most = std::ceil(std::max(a, b)) + 1;
+                if (most >= 0 && most < 16777216.0) known = true, from = least > 0 ? static_cast<u64>(least) : 0, to = static_cast<u64>(most);
+            }
+        }
         else if (by.kind == FETCH_BY_FETCHED && flags && ranged && by.from < s.vertex_reads.size() && by.from < s.vertex_steps.size()) {
             const extent *e = nullptr;
             for (u32 k = 0; k < extent_count && !e; ++k)
@@ -907,8 +986,8 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 const u32 d0 = out.fetch[2 * g.slot], d1 = out.fetch[2 * g.slot + 1], base = d0 & ~3u, words = (d1 >> 2) & 0xffffff;
                 i64 least = 0, most = 0;
                 if ((d0 & 3) == 3 && u64{base} + 4ull * words <= ram_size && !overlaps_pending(base, 4 * words) &&
-                    fetched_extent(ram + base, ram_size - base, words, d1 & 3, g.stride, g.offset, g.format, s.program.steps[s.vertex_steps[by.from]].vfetch.is_signed,
-                                   by.component, lo, hi, least, most) &&
+                    draw_extent(held_textures, ram, ram_size, base, words, d1 & 3, g, s.program.steps[s.vertex_steps[by.from]].vfetch.is_signed, by.component, lo, hi,
+                                least, most) &&
                     least >= 0 && most < (i64{1} << 24))
                     found.known = true, found.least = static_cast<u64>(least), found.most = static_cast<u64>(most);
                 if (extent_count < extents.size()) extents[extent_count++] = found;
@@ -993,137 +1072,12 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
     }) || out.needs_settle; // (stopped there to be captured again)
 }
 
-// The draw being captured: the register file and its indices' base and size (capture's, for capture_draw).
-const u32 *capture_file = nullptr;
-u32 capture_dma_base = 0, capture_dma_size = 0;
-
-// A single rectangle in clip space whose vertex shader makes its position by arithmetic (from the vertex's index and
-// constants: a game's own full-screen passes without a vertex buffer): the shader run on the CPU for its three vertices
-// (xenos_export.h), where the position is made by operations a CPU and a GPU give the same result for (sums, products,
-// comparisons, picks, rounding to whole numbers; no division, root, power or dot product) from constants, fetched vertex
-// data and the index alone: nothing a texture fetch brings in, no predicate, loop or relative address. Only a rectangle
-// whose corners are the viewport's own (x and y each -1 or 1, W 1, z within 0 to 1): a last bit's difference in the GPU's
-// sums moves no edge across a sample.
-bool computed_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys) {
-    static const bool off = test_env("XBOX360_COVER_RUN") && test_env("XBOX360_COVER_RUN")[0] == '0';
-    const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL);
-    if (off || !capture_file || !s.parsed || s.program.pixel || (vte & 0x100) || (vte & 0xf) != 0xf || (out.initiator & 0x3f) != 8 || (out.initiator >> 16) != 3 ||
-        out.indices >= 0 || out.index_key)
-        return false;
-    const auto &steps = s.program.steps;
-    // What the position rests on, from the program's end back: each register's lanes, and the previous scalar result.
-    std::array<u8, 128> needed{};
-    bool ps_needed = false, exported = false;
-    const auto vector_exact = [](u32 op) { return op <= UCODE::V_CND_GT; };
-    const auto scalar_exact = [](u32 op) { return op == 0 || op == 2 || (op >= 5 && op <= 13) || op == 25 || (op >= 42 && op <= 47); };
-    const auto take = [&](const UCODE::alu::source &src, u8 lanes) {
-        if (!src.temporary) return !src.relative && !src.loop_relative;
-        if (src.index >= needed.size()) return false;
-        needed[src.index] |= lanes;
-        return true;
-    };
-    for (size_t i = steps.size(); i-- > 0;) {
-        const auto &st = steps[i];
-        if (!UCODE::runs(st, met)) continue;
-        if (st.predicated || st.saved) return false;
-        switch (st.what) {
-            case UCODE::step::kind::export_end: break;
-            case UCODE::step::kind::texture_fetch: {
-                u8 written = 0;
-                for (u32 l = 0; l < 4; ++l) written |= st.tfetch.dst_swizzle[l] != UCODE::KEEP ? 1u << l : 0u;
-                if (st.tfetch.dst_reg >= needed.size() || (needed[st.tfetch.dst_reg] & written)) return false;
-            } break;
-            case UCODE::step::kind::vertex_fetch: {
-                u8 written = 0;
-                for (u32 l = 0; l < 4; ++l) written |= st.vfetch.dst_swizzle[l] != UCODE::KEEP ? 1u << l : 0u;
-                if (st.vfetch.dst_reg >= needed.size() || st.vfetch.src_reg >= needed.size()) return false;
-                if (needed[st.vfetch.dst_reg] & written) {
-                    needed[st.vfetch.dst_reg] &= static_cast<u8>(~written);
-                    needed[st.vfetch.src_reg] |= static_cast<u8>(1u << (st.vfetch.src_component & 3));
-                }
-            } break;
-            case UCODE::step::kind::alu: {
-                const auto &a = st.op;
-                if (UCODE::sets_address(a.vector_op, a.scalar_op)) return false;
-                bool vector_used = false, scalar_used = false;
-                const u8 scalar_lanes = static_cast<u8>(a.scalar_mask & 0xf), vector_lanes = static_cast<u8>(a.vector_mask & 0xf & ~scalar_lanes);
-                if (a.exporting) {
-                    if (a.vector_dest == 63) return false; // a point size
-                    if (a.vector_dest == 62) vector_used = vector_lanes != 0, scalar_used = scalar_lanes != 0, exported = true;
-                } else {
-                    if (a.vector_dest >= needed.size() || a.scalar_dest >= needed.size()) return false;
-                    vector_used = (needed[a.vector_dest] & vector_lanes) != 0, scalar_used = (needed[a.scalar_dest] & scalar_lanes) != 0;
-                    needed[a.vector_dest] &= static_cast<u8>(~vector_lanes);
-                    needed[a.scalar_dest] &= static_cast<u8>(~scalar_lanes);
-                }
-                if (a.scalar_op == UCODE::S_RETAIN_PREV) {
-                    ps_needed = ps_needed || scalar_used; // the previous scalar result, as it is
-                } else if (scalar_used || ps_needed) {
-                    if (!scalar_exact(a.scalar_op)) return false;
-                    ps_needed = false;
-                    const int operands = UCODE::scalar_operands(a.scalar_op);
-                    if (operands < 0 || (operands >= 1 && !take(a.scalar_a, static_cast<u8>(1u << (a.scalar_a.component & 3)))) ||
-                        (operands >= 2 && !take(a.scalar_b, static_cast<u8>(1u << (a.scalar_b.component & 3)))))
-                        return false;
-                }
-                if (vector_used) {
-                    if (!vector_exact(a.vector_op)) return false;
-                    const u32 sources = UCODE::vector_sources(a.vector_op);
-                    if (!sources) return false;
-                    for (u32 k = 0; k < sources; ++k) {
-                        u8 lanes = 0;
-                        for (u32 l = 0; l < 4; ++l) lanes |= static_cast<u8>(1u << (a.src[k].swizzle[l] & 3));
-                        if (!take(a.src[k], lanes)) return false;
-                    }
-                }
-            } break;
-            default: return false; // loops, saved predicates
-        }
-    }
-    if (!exported || ps_needed) return false;
-    export_run er;
-    er.vs = &s.program;
-    er.met = met;
-    er.file = capture_file;
-    er.ram = const_cast<u8 *>(ram); // a probe writes nothing
-    er.ram_size = ram_size;
-    er.initiator = out.initiator;
-    er.dma_base = capture_dma_base;
-    er.dma_size = capture_dma_size;
-    std::vector<std::array<float, 4>> positions;
-    er.probe = &positions;
-    er.probe_most = 3;
-    er.no_textures = true;
-    std::vector<std::pair<u32, u32>> written;
-    u64 vertices = 0;
-    char failed[160] = {};
-    if (!run_memory_exports(er, written, vertices, failed, sizeof failed) || positions.size() != 3) return false;
-    const float x_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE)), x_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 1));
-    const float y_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 2)), y_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 3));
-    for (const auto &p : positions) {
-        if (!((p[0] == -1.0f || p[0] == 1.0f) && (p[1] == -1.0f || p[1] == 1.0f) && p[2] >= 0.0f && p[2] <= 1.0f && p[3] == 1.0f)) return false;
-        const float sx = p[0] * x_scale, sy = p[1] * y_scale;
-        const float x = sx + x_offset, y = sy + y_offset;
-        if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f) || x * 16.0f != std::floor(x * 16.0f) || y * 16.0f != std::floor(y * 16.0f)) return false;
-        xs.push_back(x);
-        ys.push_back(y);
-    }
-    return true;
-}
-
 // The screen positions of a draw with no viewport transform (PA_CL_VTE_CNTL: not divided by W), where its vertex shader
 // hands on x and y as it fetched them. False where it does not, or where they cannot be read.
-// `clip_space`: a single rectangle's whose positions are divided by W and go through the viewport's scale and offset
-// (a game's own full-screen passes), where the shader hands on a fetched x, y and z with a W of 1: their screen
-// positions by that transform. Only those the clip volume holds whole (x and y within -1 to 1, z within 0 to 1:
-// nothing clipped away under either convention for z) and that fall on the rasteriser's 1/16-pixel steps (none
-// rounded onto another pixel's side).
-bool fetched_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys,
-                       bool &clip_space) {
+bool screen_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys) {
     const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL);
+    if ((vte & 0x3f) || !(vte & 0x100)) return false;
     const u32 prim = out.initiator & 0x3f;
-    clip_space = !(vte & 0x100);
-    if (clip_space ? (vte & 0xf) != 0xf || prim != 8 || (out.initiator >> 16) != 3 : (vte & 0x3f) != 0) return false;
     if (prim == 1 || !s.parsed || !fetches_by_vertex_index(s.program, met)) return false;
     const auto &steps = s.program.steps;
     size_t at = steps.size();
@@ -1143,34 +1097,24 @@ bool fetched_positions(const shader &s, u64 met, const render_command &out, cons
         p.index != q.index || p.negate || q.negate || p.absolute || q.absolute || p.relative || q.relative || p.swizzle[0] != 0 ||
         p.swizzle[1] != 1 || q.swizzle[0] != 0 || q.swizzle[1] != 1)
         return false;
-    // (Clip space: z and W handed on too.)
-    if (clip_space && ((a.vector_mask & 0xc) != 0xc || (a.scalar_mask & 0xc) || p.swizzle[2] != 2 || p.swizzle[3] != 3 || q.swizzle[2] != 2 || q.swizzle[3] != 3)) return false;
     // The fetch that last set its x and y, and nothing else setting them before the export.
     const u32 reg = p.index;
-    const u32 lanes = clip_space ? 0xf : 3;
     const UCODE::vertex_fetch *f = nullptr;
     for (size_t i = 0; i < at; ++i) {
         const auto &st = steps[i];
         if (!UCODE::runs(st, met)) continue;
         if (st.what == UCODE::step::kind::vertex_fetch && st.vfetch.dst_reg == reg) {
             const auto &v = st.vfetch;
-            if (v.dst_swizzle[0] == UCODE::KEEP && v.dst_swizzle[1] == UCODE::KEEP) {
-                if (clip_space && (v.dst_swizzle[2] != UCODE::KEEP || v.dst_swizzle[3] != UCODE::KEEP)) return false;
-                continue;
-            }
+            if (v.dst_swizzle[0] == UCODE::KEEP && v.dst_swizzle[1] == UCODE::KEEP) continue;
             if (v.dst_swizzle[0] != 0 || v.dst_swizzle[1] != 1 || st.predicated || st.saved) return false;
-            // (Clip space: its z fetched with them, its W the constant 1.)
-            if (clip_space && (v.dst_swizzle[2] != 2 || v.dst_swizzle[3] != UCODE::ONE)) return false;
             f = &v;
         } else if (st.what == UCODE::step::kind::texture_fetch && st.tfetch.dst_reg == reg) {
             if (st.tfetch.dst_swizzle[0] != UCODE::KEEP || st.tfetch.dst_swizzle[1] != UCODE::KEEP) return false;
-            if (clip_space && (st.tfetch.dst_swizzle[2] != UCODE::KEEP || st.tfetch.dst_swizzle[3] != UCODE::KEEP)) return false;
         } else if (st.what == UCODE::step::kind::alu && !st.op.exporting) {
-            if ((st.op.vector_dest == reg && (st.op.vector_mask & lanes)) || (st.op.scalar_dest == reg && (st.op.scalar_mask & lanes))) return false;
+            if ((st.op.vector_dest == reg && (st.op.vector_mask & 3)) || (st.op.scalar_dest == reg && (st.op.scalar_mask & 3))) return false;
         }
     }
     if (!f || (f->format != VF_32_32_FLOAT && f->format != VF_32_32_32_FLOAT && f->format != VF_32_32_32_32_FLOAT)) return false;
-    if (clip_space && f->format == VF_32_32_FLOAT) return false;
     const i32 m = out.vertices[f->slot];
     u32 lo = 0, hi = 0;
     if ((m < 0 && !out.vertex_keys[f->slot]) || !index_range(out, lo, hi) || hi - lo > 65536) return false;
@@ -1188,37 +1132,18 @@ bool fetched_positions(const shader &s, u64 met, const render_command &out, cons
     const u32 endian = out.fetch[2 * f->slot + 1] & 3, skip = out.vertex_skip[f->slot];
     xs.reserve(hi - lo + 1);
     ys.reserve(hi - lo + 1);
-    const float x_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE)), x_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 1));
-    const float y_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 2)), y_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 3));
     for (u64 v = lo; v <= hi; ++v) {
         const u64 w = v * f->stride + f->offset;
-        if (w < skip || 4 * (w - skip) + (clip_space ? 12 : 8) > bytes.size()) return false;
+        if (w < skip || 4 * (w - skip) + 8 > bytes.size()) return false;
         u32 xw, yw;
         std::memcpy(&xw, bytes.data() + 4 * (w - skip), 4);
         std::memcpy(&yw, bytes.data() + 4 * (w - skip) + 4, 4);
-        float x = std::bit_cast<float>(swap(xw, endian)), y = std::bit_cast<float>(swap(yw, endian));
-        if (clip_space) {
-            u32 zw;
-            std::memcpy(&zw, bytes.data() + 4 * (w - skip) + 8, 4);
-            const float z = std::bit_cast<float>(swap(zw, endian));
-            if (!(x >= -1.0f && x <= 1.0f && y >= -1.0f && y <= 1.0f && z >= 0.0f && z <= 1.0f)) return false;
-            const float sx = x * x_scale, sy = y * y_scale;
-            x = sx + x_offset, y = sy + y_offset;
-            if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f) || x * 16.0f != std::floor(x * 16.0f) || y * 16.0f != std::floor(y * 16.0f)) return false;
-        }
+        const float x = std::bit_cast<float>(swap(xw, endian)), y = std::bit_cast<float>(swap(yw, endian));
         if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f)) return false;
         xs.push_back(x);
         ys.push_back(y);
     }
     return true;
-}
-
-// Either: the positions as fetched, else (a single rectangle in clip space) as the shader computes them.
-bool screen_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys,
-                      bool &clip_space) {
-    if (fetched_positions(s, met, out, ram, ram_size, xs, ys, clip_space)) return true;
-    xs.clear(), ys.clear();
-    return clip_space && computed_positions(s, met, out, ram, ram_size, xs, ys);
 }
 
 // Its vertices moved by the window offset, where PA_SU_SC_MODE_CNTL says so.
@@ -1671,24 +1596,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // What the list answers about this texture's range (pending_list::about: kept between draws). By value: a
             // later ask may take its place.
             const pending_list::answer here = unsettled_list->about(address, bytes);
-            // (With XBOX360_AS16_LINKS=1, 8:8:8:8 read at 16 bits a component too: the same values, each byte times 257 of
-            // 65535. Without it those are decoded from the bytes.)
-            static const bool as16_links = test_env("XBOX360_AS16_LINKS") && test_env("XBOX360_AS16_LINKS")[0] == '1';
-            // A 2:10:10:10 target's (resolved into 2:10:10:10 with no bias: keep_picture): a 2:10:10:10 texture, at 16 bits
-            // too, whose components are unsigned, not integers (the renderer's decode of the bytes gives those values as
-            // floats; the picture's own words filter to the same). Its exponent adjust is then the shader's, which scales
-            // every component: not where the swizzle makes one of them 1.
-            const auto pictured_as = [&](const pending_surface &p) {
-                if (p.is_float) return format == TF_32_FLOAT;
-                if (p.ten) {
-                    bool ones = false;
-                    for (u32 k = 0; k < 4; ++k) ones |= ((c[3] >> (1 + 3 * k)) & 7) == 5;
-                    return texture_packed_2_10_10_10(format) && !((c[0] >> 2) & 0xff) && !(c[3] & 1) && !(((c[3] >> 13) & 0x3f) && ones);
-                }
-                return format == TF_8_8_8_8 || (as16_links && format == TF_8_8_8_8_AS_16_16_16_16);
-            };
             const auto links = [&](const pending_surface &p) {
-                return p.picture && pictured_as(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                return p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
                        !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian;
             };
             if (!here.more) {
@@ -1719,8 +1628,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 // components reversed). Off: no game seen needing it, the reversal not checked against a decode.
                 static const bool reversed_links = test_env("XBOX360_REVERSED_LINKS") && test_env("XBOX360_REVERSED_LINKS")[0] == '1';
                 const bool order = q && (texture_endian == q->endian ||
-                                         (reversed_links && !q->is_float && !q->ten && ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
-                if (q && q->picture && q->rects_n && order && pictured_as(*q) && pitch == q->pitch &&
+                                         (reversed_links && !q->is_float && ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
+                if (q && q->picture && q->rects_n && order && format == (q->is_float ? TF_32_FLOAT : TF_8_8_8_8) && pitch == q->pitch &&
                     width <= q->pitch && height <= q->height) {
                     // The rectangles' union over [0, width) x [0, height): each cell between their edges covered.
                     std::array<u32, 18> xs{}, ys{};
@@ -1781,9 +1690,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                     if (u64{address} < p.end && u64{address} + bytes > p.begin) near = &p;
                 char key[320];
                 std::snprintf(key, sizeof key,
-                              "format %u signs %02x adjust %u%s dim %u%s %ux%u pitch %u%s endian %u offset %d; resolve %ux%u at (%u,%u) pitch %u endian %u picture %d float %d",
-                              format, (c[0] >> 2) & 0xff, (c[3] >> 13) & 0x3f, c[3] & 1 ? " integer" : "", dimension, stacked ? " stacked" : "", width, height, pitch,
-                              tiled ? " tiled" : "", (c[1] >> 6) & 3,
+                              "format %u dim %u%s %ux%u pitch %u%s endian %u offset %d; resolve %ux%u at (%u,%u) pitch %u endian %u picture %d float %d",
+                              format, dimension, stacked ? " stacked" : "", width, height, pitch, tiled ? " tiled" : "", (c[1] >> 6) & 3,
                               near ? static_cast<i32>(address - near->begin) : 0, near ? near->rect_w : 0, near ? near->rect_h : 0,
                               near ? near->rect_x : 0, near ? near->rect_y : 0, near ? near->pitch : 0, near ? near->endian : 0,
                               near ? int(near->picture) : -1, near ? int(near->is_float) : -1);
@@ -2090,19 +1998,12 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
         // (Read only for the draws that use them: an unbounded scissor's, and single rectangles.)
         const bool unbounded = ((out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff) >= 8192, single = prim == 8 && (out.initiator >> 16) == 3;
         std::vector<float> xs, ys;
-        bool clip_space = false;
-        // XBOX360_CLIP_COVER=0 (a test switch): no cover for rectangles in clip space, as before 2026-12-24.
-        static const bool clip_cover_off = test_env("XBOX360_CLIP_COVER") && test_env("XBOX360_CLIP_COVER")[0] == '0';
-        out.cover_transformed = false;
-        out.cover_exact = false;
-        if (!off && (unbounded || single) && screen_positions(*out.vs, out.vs_met, out, ram, ram_size, xs, ys, clip_space) && !(clip_space && clip_cover_off)) {
-            if (unbounded && !clip_space && screen_extent(out, xs, ys, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
+        if (!off && (unbounded || single) && screen_positions(*out.vs, out.vs_met, out, ram, ram_size, xs, ys)) {
+            if (unbounded && screen_extent(out, xs, ys, x1, y1)) out.extent_x1 = x1, out.extent_y1 = y1;
             bool exact = false;
             rectangle_cover(xs, ys, out, exact);
-            out.cover_exact = exact;
-            out.cover_transformed = clip_space;
             out.flat = 0;
-            if (exact && out.ps && !clip_space) flat_rectangle(out, ram, ram_size);
+            if (exact && out.ps) flat_rectangle(out, ram, ram_size);
         } else {
             out.flat = 0;
         }
@@ -2563,11 +2464,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // Nor a 64-bit target's (converted on the CPU).
         // The picture is the destination surface's whole size, each resolve's rectangle at its place (composed links):
         // only where the rectangle lies within it and the surface is no larger than 2560x2560.
-        // With XBOX360_TEN_PICTURES=1, a 2:10:10:10 target's into 2:10:10:10 with no exponent bias too (the renderer holds
-        // its words as they are).
-        static const bool ten_pictures = test_env("XBOX360_TEN_PICTURES") && test_env("XBOX360_TEN_PICTURES")[0] == '1';
-        const bool ten_picture = ten_pictures && source_format == 2 && dest_format == 7 && number == 0 && !((info >> 16) & 0x3f);
-        out.keep_picture = ((!depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest) || ten_picture) && height &&
+        out.keep_picture = !depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
                            out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }
     out.what = render_command::kind::resolve;
@@ -2719,7 +2616,6 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     const u64 setup_from = part_ticks();
     out.reset();
     unsettled_list = pending;
-    capture_file = file, capture_dma_base = dma_base, capture_dma_size = dma_size;
     unsettled = pending ? pending->all() : std::span<const pending_surface>{};
     note_unkept();
     held_textures = textures;
