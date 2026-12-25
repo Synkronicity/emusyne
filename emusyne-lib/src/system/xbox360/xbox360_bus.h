@@ -319,7 +319,8 @@ struct core final : jsm_system {
     std::array<std::atomic<u64>, THREADS> host_work_count{}, host_work_ticks{}, host_work_longest{};
     bool host_work_one(u32 worker);
     // Three cores: each core's host ticks in its threads' turns (core_loop: the checks before a run, the run, what follows it) and
-    // how many turns ran; less the threads' own running time (perf_run_ticks), what taking turns costs.
+    // how many turns ran; less the threads' own running time (perf_run_ticks), what taking turns costs. Counted only
+    // with the real-time report (XBOX360_RT_STATS), as the census below.
     std::array<std::atomic<u64>, CORES> core_turn_ticks{}, core_turns{};
     // A census (three cores): each thread's host ticks running guest code by the chip's priority hint in force as its
     // turn ended (PPC::core::smt_priority: [0] low, [1] medium, [2] high), and of those the ticks of turns whose sibling

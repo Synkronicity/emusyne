@@ -434,7 +434,8 @@ struct core {
     u8 spin_yield{};
     // The chip's thread priority by the last of its hints native code met: or 1,1,1 low, or 2,2,2 medium (as a thread
     // starts), or 3,3,3 high (6 medium low, 5 medium high, 7 very high: the register's number is kept). For the
-    // machine's census of how long threads run at each; nothing is scheduled by it.
+    // machine's census of how long threads run at each (noted only with its real-time report on); nothing is
+    // scheduled by it.
     u8 smt_priority{2};
     // What native code adds to its guard stores' address (free running, jit::word_kicks): 0, or jit::LEAVE_SHIFT, which
     // any thread may set (jit::ask_leave) to have this one leave its chain at its next block entry or back edge; the

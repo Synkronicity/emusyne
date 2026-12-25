@@ -4229,7 +4229,10 @@ void core::core_loop(u32 w, u64 end) {
         }
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
-        const u64 turns_from = host_clock.counter();
+        // (The turns' counts and times and the priority census: only with the real-time report, XBOX360_RT_STATS. A turn
+        // pays no clock read or count for them otherwise.)
+        const bool turn_stats = rt_stats_every != 0;
+        const u64 turns_from = turn_stats ? host_clock.counter() : 0;
         for (u32 t = a; t <= b; ++t) {
             const u32 o = t ^ 1;
             // This thread's bell taken before it looks at what rang it: one after that is for its next turn.
@@ -4255,11 +4258,11 @@ void core::core_loop(u32 w, u64 end) {
             // Its spin hint hands the core over where the other had work at its last turn and did not end that turn at
             // a spin hint itself (two spinning would trade the core at every round of their loops).
             std::atomic_ref<u8>(threads[t].spin_yield).store(a != b && core_runnable[o] && !core_spun[o] ? 1 : 0, std::memory_order_relaxed);
-            const u64 run_before = perf_run_ticks[t].load(std::memory_order_relaxed);
+            const u64 run_before = turn_stats ? perf_run_ticks[t].load(std::memory_order_relaxed) : 0;
             const bool sibling_waits = a != b && core_runnable[o];
             core_runnable[t] = free_turn(threads[t]);
             // The census of the chip's priority hints: this turn's running time under the hint in force at its end.
-            if (const u64 ran_ticks = perf_run_ticks[t].load(std::memory_order_relaxed) - run_before) {
+            if (const u64 ran_ticks = turn_stats ? perf_run_ticks[t].load(std::memory_order_relaxed) - run_before : 0) {
                 const u8 hint = std::atomic_ref<u8>(threads[t].smt_priority).load(std::memory_order_relaxed);
                 const u32 level = hint == 1 || hint == 6 ? 0 : hint == 3 || hint == 5 || hint == 7 ? 2 : 1;
                 smt_ticks[t][level].fetch_add(ran_ticks, std::memory_order_relaxed);
@@ -4269,10 +4272,10 @@ void core::core_loop(u32 w, u64 end) {
             free_where[t].store(core_runnable[t] && a != b ? WHERE_SIBLING : 3, std::memory_order_relaxed);
             core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
             ran = ran || core_runnable[t];
-            if (core_runnable[t] && w < CORES) core_turns[w].fetch_add(1, std::memory_order_relaxed);
+            if (turn_stats && core_runnable[t] && w < CORES) core_turns[w].fetch_add(1, std::memory_order_relaxed);
         }
         core_slice_end[w] = 0;
-        if (ran && w < CORES) core_turn_ticks[w].fetch_add(host_clock.counter() - turns_from, std::memory_order_relaxed);
+        if (turn_stats && ran && w < CORES) core_turn_ticks[w].fetch_add(host_clock.counter() - turns_from, std::memory_order_relaxed);
         if (ran) continue;
         free_where[a].store(6, std::memory_order_relaxed);
         if (host_work_one(w)) continue;
