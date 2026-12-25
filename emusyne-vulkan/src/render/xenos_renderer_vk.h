@@ -220,6 +220,14 @@ private:
     static constexpr u32 VERTEX_RECTANGLES = 8;
     static constexpr u32 CONSTANTS_BOUNDED = 16; // in a pixel shader's (recipe::depth_export)
     static constexpr u32 GUARDS_KNOWN = 32;      // in either's: made for the guards its recipe names
+    // In a pixel shader's: the depth and stencil tests run before it (the module's EarlyFragmentTests), for a draw in which
+    // nothing drops a pixel or moves its depth after them (recipe_of). The skeleton's alpha test is a `discard`, with which a
+    // host that writes depth or stencil tests after the shader, each pixel shaded whether or not it passes.
+    static constexpr u32 EARLY_TESTS = 64;
+    static void early_tests(std::vector<u32> &code); // a fragment module's words given that mode
+    // What of that a recipe says by itself: no depth of the shader's own, no kill that discards, no alpha to mask (its
+    // mode's bit 3). The alpha test (RB_COLORCONTROL bit 3) is the draw's to add.
+    static bool early_possible(u32 depth_export, u32 mode, bool kills) { return !(depth_export & 1) && (!kills || (depth_export & 2)) && !(mode & 8); }
     // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
     // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
     using fetch_codes = std::array<u16, 16>;
@@ -292,8 +300,8 @@ private:
     // `async` (a draw's own pipeline, async_pipelines): one not begun goes to the front of its
     // thread's queue, one being built is waited for `wait_ms` at most, and `not_ready` says the draw
     // is to go without it. `interp`: an interpreter's state (its own lane), one not begun waited for
-    // too.
-    VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2);
+    // too, as with `wait_pending`.
+    VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2, bool wait_pending = false);
     void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
@@ -320,6 +328,13 @@ private:
     }();
     bool pipeline_async{}, pipeline_not_ready{};
     u64 draws_left_out{}, left_out_lines{};
+    // A draw that would be left out (its own pipeline not built, and not the interpreter's to draw) first waits for a
+    // compile thread to build that pipeline: left_out_wait_ms at most over one batch's draws (XBOX360_LEFT_OUT_WAIT=ms;
+    // 0: left out at once), and past it is left out. A game takes a GPU that stands still for about 5 s for hung, and
+    // one pipeline has taken longer than that to build. pipeline_waited: that wait, `wait_ms` less what it took.
+    u32 left_out_wait_ms{};
+    u64 draws_waited_for{}, draws_waited_ns{};
+    VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
     // left out, its shaders run from their steps (interp_steps, each shader's written once), the
@@ -637,6 +652,15 @@ private:
     // Whether a batch's writes the host reads get a barrier to the host stage (setup: not where the driver's only work for
     // it is a walk of every resource that changes nothing), and how many were left out.
     bool host_barriers{true};
+    // EARLY_TESTS given to the draws that can have it (XBOX360_EARLY_TESTS=1 or 0), and with it no_pixel_stage
+    // (XBOX360_NO_PIXEL=1 or 0): a draw that writes no colour and drops no pixel (every attachment's write mask 0: a stencil
+    // mark, a depth pass) has no pixel shader in its pipeline. The chip runs none for it. Neither on MoltenVK by default.
+    bool tests_early{}, no_pixel_stage{};
+    // A fill of a whole target cleared by a rectangle inside a pass of its own, not by a clear of the image
+    // (XBOX360_FILL_PASS=1 or 0). AMD's Windows driver takes 0.45 to 0.65 ms for an image clear of a 1280x720 target
+    // (depth and stencil, or 64-bit colour) and 0.1 ms for the rectangle; only there by default. A GPU that clears an
+    // image by marking it, or a tiler (the pass would load and store the target), is better off with the image clear.
+    bool fill_in_pass{};
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
