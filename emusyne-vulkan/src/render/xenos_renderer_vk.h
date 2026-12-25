@@ -1081,6 +1081,7 @@ private:
     // each), printed each 600 batches.
     void census_pass(u32 kind, VkExtent2D extent, const target *const *attachments, u32 count);
     void submit_start();
+    bool await_submitted(const in_flight &slot, u64 timeout_ns);
     void submit_stop();
     void submit_drain();
     // A slot's command buffer begun for its batch, kept by the recorder where there is one; and one not to be submitted after all:

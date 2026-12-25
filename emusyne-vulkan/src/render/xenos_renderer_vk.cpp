@@ -1490,7 +1490,7 @@ void xenos_renderer::submit_start() {
             s.busy = false;
             if (r != VK_SUCCESS && s.error.empty())
                 s.error = "xenos renderer: a batch's submission failed (VkResult " + std::to_string(static_cast<int>(r)) + ")";
-            if (s.queue.empty()) s.idle.notify_all();
+            s.idle.notify_all(); // (await_submitted waits for this batch alone)
         }
     });
 }
@@ -1513,6 +1513,18 @@ void xenos_renderer::submit_drain() {
     if (!submits) return;
     std::unique_lock held(submits->lock);
     submits->idle.wait(held, [this] { return submits->queue.empty() && !submits->busy; });
+}
+
+// A slot's batch submitted, waited for up to that long; false: not yet. Before it is, its fence is vkQueueSubmit's alone, on the
+// submissions' thread (Vulkan has the fence given to a submission synchronised by the caller): neither asked nor waited on.
+bool xenos_renderer::await_submitted(const in_flight &slot, u64 timeout_ns) {
+    const auto there = [&] { return submitted.load() >= slot.handed; };
+    if (!submits || there()) return true;
+    if (!timeout_ns) return false;
+    std::unique_lock held(submits->lock);
+    if (timeout_ns != UINT64_MAX) return submits->idle.wait_for(held, std::chrono::nanoseconds(timeout_ns), there);
+    submits->idle.wait(held, there);
+    return true;
 }
 
 VkCommandBuffer xenos_renderer::begin_batch(in_flight &slot) {
@@ -4345,6 +4357,7 @@ void xenos_renderer::retire(in_flight &slot) {
     static const long memory_every = std::getenv("XBOX360_RENDER_MEMORY") ? std::max(1l, std::atol(std::getenv("XBOX360_RENDER_MEMORY"))) : 0;
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
+    await_submitted(slot, UINT64_MAX);
     vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
     fences->let_go(slot.fence);
     vkResetFences(device, 1, &slot.fence);
@@ -5284,7 +5297,7 @@ void xenos_renderer::complete(bool wait) {
     for (u32 i = 0; i < IN_FLIGHT; ++i) {
         in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
         if (!slot.used) continue;
-        if (!wait && vkGetFenceStatus(device, slot.fence) != VK_SUCCESS) break;
+        if (!wait && (!await_submitted(slot, 0) || vkGetFenceStatus(device, slot.fence) != VK_SUCCESS)) break;
         retire(slot);
     }
 }
@@ -5463,7 +5476,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
 bool xenos_renderer::watch_oldest() {
     for (u32 i = 0; i < IN_FLIGHT; ++i)
         if (const in_flight &slot = slots[(next_slot + i) % IN_FLIGHT]; slot.used) {
-            if (submitted.load() >= slot.handed) fences->watch(device, slot.fence);
+            if (await_submitted(slot, 0)) fences->watch(device, slot.fence);
             return true;
         }
     return false;
@@ -5474,7 +5487,10 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
         in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
         if (!slot.used) continue;
         const auto t0 = job_times::clock::now();
-        vkWaitForFences(device, 1, &slot.fence, VK_TRUE, timeout_ns);
+        if (await_submitted(slot, timeout_ns)) {
+            const u64 gone = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(job_times::clock::now() - t0).count());
+            vkWaitForFences(device, 1, &slot.fence, VK_TRUE, timeout_ns > gone ? timeout_ns - gone : 0);
+        }
         if (times.on) times.waited += job_times::ms(t0, job_times::clock::now());
         break;
     }
