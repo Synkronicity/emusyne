@@ -220,6 +220,23 @@ void core::describe_io() {
     }
 }
 
+// One host pause's time here in nanoseconds, for the spin hint's delay (0 where native code has none to make): the least
+// of a few short runs.
+static double host_pause_ns() {
+#if defined(__x86_64__)
+    double least = 1e9;
+    for (int round = 0; round < 6; ++round) {
+        constexpr int COUNT = 500;
+        const auto from = std::chrono::steady_clock::now();
+        for (int k = 0; k < COUNT; ++k) __builtin_ia32_pause();
+        least = std::min(least, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - from).count() / COUNT);
+    }
+    return least;
+#else
+    return 0;
+#endif
+}
+
 void core::reset() {
     free_stop();
     default_host_clock();
@@ -576,6 +593,25 @@ void core::reset() {
     ci.profile = test_env("XBOX360_GUEST_PROFILE") != nullptr;
     // XBOX360_JIT_NO_TRACES=1: native code a block at a time, as before traces (to bisect).
     ci.traces = test_env("XBOX360_JIT_NO_TRACES") == nullptr;
+    // The spin hint's delay. On the console or r31,r31,r31 gives the thread's core up for 16 cycles (5 ns), and the spin
+    // counts around it were chosen with that in every round; in native code it cost nothing, a round of
+    // RtlEnterCriticalSection's counted spin took ~3 ns where the console's takes ~8, and the lock was seldom won before
+    // the count ran out: then an event wait, the dispatcher's lock twice and an IPI for each miss (Rise of the Tomb
+    // Raider's ridge: 79-85% of pictures at two refreshes; with the delay 93-94%, half the IPIs, the dispatcher spinlock's
+    // waits a quarter). As many host pauses as come nearest SPIN_HINT_NS, one at least (one is 19 ns on Zen 2, ~43 on
+    // Intel since Skylake, ~3 before); 64 made the main thread spin a tenth of its time away. XBOX360_SPIN_PAUSE=n: that
+    // many (0: none, as before).
+    {
+        constexpr double SPIN_HINT_NS = 20;
+        const double one = host_pause_ns();
+        ci.spin_pause = one > 0 ? static_cast<u32>(std::clamp(std::lround(SPIN_HINT_NS / one), 1l, 64l)) : 0;
+        if (const char *n = test_env("XBOX360_SPIN_PAUSE")) ci.spin_pause = static_cast<u32>(std::min<unsigned long>(std::strtoul(n, nullptr, 10), 64));
+        static bool said = false;
+        if (!said && one > 0) {
+            said = true;
+            std::fprintf(stderr, "[xbox360] spin hints: %u host pause%s each (one takes %.1f ns here)\n", ci.spin_pause, ci.spin_pause == 1 ? "" : "s", one);
+        }
+    }
     // Compiled where each block is built, on the running thread (for checking), or queued for the
     // workers (the default). XBOX360_JIT_SYNC=hot: where the default compiles (hot entries, traces),
     // but at once on the running thread (the bench's mode).

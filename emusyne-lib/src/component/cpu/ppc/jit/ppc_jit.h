@@ -75,6 +75,8 @@ struct layout {
     u32 irq_hint{};
     // core::spin_yield: native or r31,r31,r31 leaves while it is set (0: never).
     u32 spin_yield{};
+    // The host pauses a native or r31,r31,r31 makes before that (0: none; 64 at most): the machine's (ci::engine::spin_pause).
+    u32 spin_pause{};
     // core::leave_ask (word_kicks): the guard stores' address's extra.
     u32 leave{};
     // core::notes and note_at, for the x86-64 tier's returns (0: every return by the aperture).

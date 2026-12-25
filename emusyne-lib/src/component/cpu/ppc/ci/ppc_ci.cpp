@@ -3156,6 +3156,7 @@ u64 engine::run(core &c, u64 budget) {
     g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
         jit_layout = make_layout(c, rs, guards_attached, census, profile);
+        jit_layout.spin_pause = std::min<u32>(spin_pause, 64);
         if (!jit_layout.ready) jit = false;
     }
     while (rs.budget > 0 && !c.stopped && !c.suspended) {

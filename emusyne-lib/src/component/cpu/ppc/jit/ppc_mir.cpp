@@ -968,6 +968,16 @@ void front::back_edge() {
     jmp(head);
 }
 
+// A spin hint's pauses (layout::spin_pause), for the hint met in a MIR block.
+static u64 spin_pauses(u64 count) {
+    for (; count; --count) {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    return 0;
+}
+
 // Where the machine says this thread's sibling on its host thread has work (core::spin_yield), out at `at` with the
 // chunk ended, 2 noted for the machine, so the sibling runs rather than this spinning out its slice. Else nothing.
 void front::hand_over(u64 at) {
@@ -1247,8 +1257,10 @@ front::result front::emit(u32 op, u32 index) {
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
     const bool rc = op & 1, oe = (op >> 10) & 1;
 
-    // or r31,r31,r31, the very-low-priority hint at the top of the kernel's spin loops (the direct tier's): the same.
+    // or r31,r31,r31, the very-low-priority hint at the top of the kernel's spin loops (the direct tier's): the same, its
+    // pauses by a call (MIR has no such instruction; the kernel's loops are the direct tier's, so this is seldom met).
     if (op == 0x7ffffb78u) {
+        if (L.spin_pause) (void)call(reinterpret_cast<const void *>(&spin_pauses), {KU(L.spin_pause)});
         if (free) hand_over(sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
         return result::done;
     }
