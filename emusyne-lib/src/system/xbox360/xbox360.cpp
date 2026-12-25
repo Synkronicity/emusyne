@@ -3866,8 +3866,15 @@ void core::wake_thread(u32 t, u32 reason) {
 // (The layouts as Xenia's kernel headers have them.)
 void core::print_guest_threads() {
     const auto word = [&](u32 ea) -> u32 {
-        const translation t = translate(ea, access::read);
-        if (t.what == translation::kind::fault) return 0;
+        translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) {
+            // Not in this thread's translations now (another thread's stack, where its wait blocks lie): the page walk.
+            PPC::core::segment seg;
+            PPC::core::tlb_hit hit;
+            if (!cpu().segment_lookup(ea, false, seg) || !cpu().tlb_translate(seg.vsid, ea, seg.shift, false, hit) || hit.physical + 4 > RAM_SIZE) return 0;
+            const u8 *p = ram + hit.physical;
+            return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        }
         const u8 *p = bytes_at(t, 4, false);
         return p ? (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3] : 0;
     };
@@ -3889,6 +3896,9 @@ void core::print_guest_threads() {
             seen.push_back(k);
             std::fprintf(stderr, "[xbox360 guest thread] %08x id %x state %u priority %u start %08x on %u, waits:", k, word(k + 0x14c), word(k + 0x6c) >> 24,
                          word(k + 0x70) >> 24, word(k + 0x150), word(k + 0x8c) >> 24);
+            // Its stack (where its wait blocks lie) as the hardware thread it last ran on translates it.
+            const u32 its = word(k + 0xbc);
+            if (its < THREADS) tls_cpu = &threads[its];
             for (u32 b = word(k + 0xa8), i = 0; b && i < 8; ++i) {
                 const u32 object = word(b + 0xc);
                 std::fprintf(stderr, " %08x (type %x signal %x)", object, word(object) >> 24, word(object + 4));
@@ -3900,6 +3910,7 @@ void core::print_guest_threads() {
             for (u32 o = 0; o < 0x180; o += 4) std::fprintf(stderr, " %x", word(k + o));
             std::fprintf(stderr, "\n");
             print_back_chain(word(k + 0x64));
+            tls_cpu = &threads[t];
         }
     }
     tls_cpu = was;
@@ -3911,8 +3922,16 @@ void core::print_guest_threads() {
 void core::print_back_chain(u64 frame) {
     auto word = [&](u64 ea, u32 &value) {
         const translation t = translate(ea, access::read);
-        if (t.what == translation::kind::fault) return false;
-        const u8 *p = bytes_at(t, 4, false);
+        const u8 *p = nullptr;
+        if (t.what == translation::kind::fault) {
+            // (Another thread's stack, not in this one's translations now: the page walk.)
+            PPC::core::segment seg;
+            PPC::core::tlb_hit hit;
+            if (!cpu().segment_lookup(ea, false, seg) || !cpu().tlb_translate(seg.vsid, ea, seg.shift, false, hit) || hit.physical + 4 > RAM_SIZE) return false;
+            p = ram + hit.physical;
+        } else {
+            p = bytes_at(t, 4, false);
+        }
         if (!p) return false;
         value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
         return true;
@@ -5144,7 +5163,9 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         static const u32 cond_value = cond && std::strchr(cond, '=') ? static_cast<u32>(std::strtoull(std::strchr(cond, '=') + 1, nullptr, 16)) : 0;
         const bool wanted = !cond || static_cast<u32>(c.regs.gpr[cond_reg]) == cond_value;
         if (wanted && trap_hit_frame == ~0ull) trap_hit_frame = frames;
-        if (wanted && s.hits++ < 64) {
+        // XBOX360_TRAP_HITS=n: each trap's hits reported (64).
+        static const u64 most_hits = test_env("XBOX360_TRAP_HITS") ? std::strtoull(test_env("XBOX360_TRAP_HITS"), nullptr, 0) : 64;
+        if (wanted && s.hits++ < most_hits) {
             const auto &r = c.regs;
             std::fprintf(stderr, "[xbox360] trap at %08llx: thread %u, lr %08llx, ctr %llx, r3 %llx r4 %llx r5 %llx r6 %llx r7 %llx r8 %llx r11 %llx (frame %llu)\n",
                          static_cast<unsigned long long>(s.ea), static_cast<unsigned>(r.pir), static_cast<unsigned long long>(r.lr),

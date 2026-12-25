@@ -2939,8 +2939,20 @@ bool engine::work_one() {
     std::unique_ptr<jit::native_block> nb;
     {
         const compile_timer timed{compile_ns};
+        // XBOX360_JIT_SLOW_MS=n (a test switch): each compile that took that long, told.
+        static const char *slow_env = std::getenv("XBOX360_JIT_SLOW_MS");
+        const auto slow_from = slow_env ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
                         : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
+        if (slow_env) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - slow_from).count();
+            size_t words = job.words.size();
+            for (const auto &seg : job.t.segments) words += seg.words.size();
+            if (ms >= std::atof(slow_env))
+                std::fprintf(stderr, "[ci-job] slow: %08llx (%s, %zu segments, %zu words in): %.1f ms, %s, %u instructions\n",
+                             static_cast<unsigned long long>(job.ea), job.traced ? "a trace" : "a block", job.t.segments.size(), words, ms,
+                             nb ? "native code" : "nothing", nb ? nb->n : 0u);
+        }
         if (job_watched(job.ea)) {
             std::fprintf(stderr, "[ci-job] %08llx compiled (%s, %zu segments): %s, %u instructions, ends before %08x\n",
                          static_cast<unsigned long long>(job.ea), job.traced ? "a trace" : "the block's words", job.t.segments.size(),
