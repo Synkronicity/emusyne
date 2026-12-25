@@ -6,8 +6,10 @@
 #endif
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
+#include "helpers/test_env.h"
 #include "render/vk_context.h"
 
 namespace X = XBOX360::XENOS;
@@ -27,6 +29,8 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         vk.reset();
         return false;
     }
+    if (const char *at = test_env("XBOX360_LOSE_DEVICE"); at) lose_at = std::strtoull(at, nullptr, 10);
+    blanks_asked = 0;
     worker = std::make_unique<xenos_render_worker>();
     if (!worker->start(vk.get(), core.shader_pack_folder, background)) {
         std::fprintf(stderr, "xenos renderer: the renderer could not be set up; draws are reported, not drawn\n");
@@ -51,6 +55,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.retired_serial = &retired_serial_hook;
     cp->renderer.finished = &finished_hook;
     cp->renderer.recorded = &recorded_hook;
+    cp->renderer.lost = &lost_hook;
     cp->renderer.snapshot = &snapshot_hook;
     cp->renderer.present = &present_hook;
     cp->renderer.take_picture = &take_picture_hook;
@@ -292,6 +297,9 @@ bool xenos_host_renderer::present_hook(void *context, const X::present_request &
                 s->displays[slot].composing = false;
                 s->displays[slot].ticket = 0;
                 std::erase_if(s->flips_wanted, [&](const flip &k) { return k.ticket == r.ticket; });
+                // (No picture comes for its number: who waits for it goes on with the last one.)
+                s->published_sequence = std::max(s->published_sequence, sequence);
+                s->display_published.notify_all();
             }
             s->presented.store(renderer.presents, std::memory_order_relaxed);
             s->presented_from_gpu.store(renderer.presents_from_gpu, std::memory_order_relaxed);
@@ -617,6 +625,21 @@ u64 xenos_host_renderer::retired_serial_hook(void *context) {
 bool xenos_host_renderer::finished_hook(void *context, u64 job) {
     const auto &self = *static_cast<xenos_host_renderer *>(context);
     return self.worker && self.worker->finished_jobs().load(std::memory_order_acquire) >= job;
+}
+
+bool xenos_host_renderer::lost_hook(void *context, char *why, size_t why_size) {
+    auto &self = *static_cast<xenos_host_renderer *>(context);
+    if (!self.vk) return false;
+    if (self.lose_at && ++self.blanks_asked == self.lose_at)
+        self.host(+[](void *p) {
+            static_cast<vk_context *>(p)->lost(VK_ERROR_DEVICE_LOST, "the test switch XBOX360_LOSE_DEVICE");
+            return 0;
+        }, self.vk.get());
+    if (!self.vk->device_lost.load(std::memory_order_acquire)) return false;
+    // (Written here, on the machine's thread: nothing allocated.)
+    std::snprintf(why, why_size, "the GPU was lost (%s answered VK_ERROR_DEVICE_LOST, VkResult -4): the driver or the system reset it, as they do when it "
+                                 "is not through with its work in time", self.vk->lost_by());
+    return true;
 }
 
 bool xenos_host_renderer::recorded_hook(void *context, u64 job) {

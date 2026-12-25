@@ -1038,6 +1038,7 @@ void xenos_renderer::free_slices(batch_resources &r) {
 bool xenos_renderer::setup(vk_context *context) {
     vk = context;
     device = vk->device;
+    fences->given_up = [this](VkFence fence) { return fence_lost(fence); };
     {
         // A barrier over all memory to the host stage. MoltenVK applies it to every buffer and image the device holds, under
         // the lock their creation and destruction take (MVKDevice::applyMemoryBarrier), to have Metal synchronise the
@@ -1378,6 +1379,10 @@ bool xenos_renderer::setup(vk_context *context) {
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkCreateFence(device, &fi, nullptr, &slot.fence) != VK_SUCCESS) return false;
     }
+    {
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(device, &fi, nullptr, &idle_fence) != VK_SUCCESS) return false;
+    }
 
     // The image every unused texture binding shows, and the buffer a draw with no vertex fetch binds.
     if (!make_image(1, 1, TARGET_FORMAT, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -1394,7 +1399,7 @@ bool xenos_renderer::setup(vk_context *context) {
     image_barrier(cb, dummy_texture.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                   SAMPLING_STAGES);
-    vk->end_oneshot(cb);
+    end_oneshot(cb);
     translator_stamp = xenos_shader_generator::build_stamp();
     for (const std::span<const u32> skeleton : {std::span<const u32>(xenos_vs_spv), std::span<const u32>(xenos_vs_rectangles_spv), std::span<const u32>(xenos_fs_spv),
                                                 std::span<const u32>(xenos_fs_depth_spv)})
@@ -1482,10 +1487,14 @@ void xenos_renderer::submit_start() {
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.commandBufferCount = 1;
             si.pCommandBuffers = &cb;
-            const VkResult r = vkQueueSubmit(queue, 1, &si, fence);
-            // Failed: the fence signalled by an empty submission where it can be (retire waits on
-            // it), the error reported at the next batch.
-            if (r != VK_SUCCESS) vkQueueSubmit(queue, 0, nullptr, fence);
+            VkResult r;
+            {
+                const std::lock_guard queue_held(queue_lock);
+                r = vkQueueSubmit(queue, 1, &si, fence);
+                // Failed: the fence signalled by an empty submission where it can be (retire waits on
+                // it), the error reported at the next batch. (Not on a lost device: wait_fence.)
+                if (r != VK_SUCCESS && !vk->lost(r, "vkQueueSubmit")) vkQueueSubmit(queue, 0, nullptr, fence);
+            }
             submitted.fetch_add(1);
             if (fences->passed) fences->passed();
             held.lock();
@@ -1508,6 +1517,38 @@ void xenos_renderer::submit_stop() {
     if (recorder) command_recording::remove(recorder.get());
     recorder.reset();
     submits.reset();
+}
+
+bool xenos_renderer::fence_lost(VkFence fence) {
+    if (vk->lost(vkGetFenceStatus(device, fence), "vkGetFenceStatus")) return true;
+    const std::lock_guard queue_held(queue_lock);
+    return vk->lost(vkQueueSubmit(vk->queue, 0, nullptr, VK_NULL_HANDLE), "vkQueueSubmit");
+}
+
+void xenos_renderer::end_oneshot(VkCommandBuffer cb) {
+    const std::lock_guard queue_held(queue_lock);
+    vk->end_oneshot(cb);
+}
+
+bool xenos_renderer::wait_fence(VkFence fence) {
+    for (;;) {
+        const VkResult r = vkWaitForFences(device, 1, &fence, VK_TRUE, 250'000'000);
+        if (r == VK_SUCCESS) return true;
+        if (vk->lost(r, "vkWaitForFences") || r != VK_TIMEOUT) return false;
+        if (fence_lost(fence)) return false;
+    }
+}
+
+void xenos_renderer::queue_idle() {
+    submit_drain();
+    {
+        const std::lock_guard queue_held(queue_lock);
+        if (const VkResult r = vkQueueSubmit(vk->queue, 0, nullptr, idle_fence); r != VK_SUCCESS) {
+            vk->lost(r, "vkQueueSubmit");
+            return;
+        }
+    }
+    if (wait_fence(idle_fence)) vkResetFences(device, 1, &idle_fence);
 }
 
 // Every batch handed over submitted: before anything else is submitted to the queue.
@@ -1602,8 +1643,13 @@ bool xenos_renderer::submit(VkCommandBuffer cb, VkFence fence, std::string &erro
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
-        if (vkQueueSubmit(vk->queue, 1, &si, fence) == VK_SUCCESS) return true;
-        error = "xenos renderer: a batch's submission failed";
+        VkResult r;
+        {
+            const std::lock_guard queue_held(queue_lock);
+            r = vkQueueSubmit(vk->queue, 1, &si, fence);
+        }
+        if (r == VK_SUCCESS) return true;
+        error = vk->lost(r, "vkQueueSubmit") ? "xenos renderer: " + vk->lost_message() : "xenos renderer: a batch's submission failed";
         return false;
     }
     command_recorder::chunk_list chunks;
@@ -1631,7 +1677,7 @@ void xenos_renderer::teardown() {
     if (!device) return;
     submit_stop();
     complete(true);
-    vkDeviceWaitIdle(device);
+    if (!vk->device_lost.load(std::memory_order_relaxed)) vkDeviceWaitIdle(device); // (lost: it need not return)
     print_phase_times(); // the last jobs' (a replay's few)
     if (kept_released)
         std::fprintf(stderr, "[xenos renderer] resolves kept on the GPU: %llu copies put into RAM when reached, %.1f MB\n",
@@ -1740,6 +1786,7 @@ void xenos_renderer::teardown() {
         finished_submission = 0;
     }
     drain_pools();
+    if (idle_fence) vkDestroyFence(device, idle_fence, nullptr), idle_fence = VK_NULL_HANDLE;
     for (auto &slot : slots) {
         if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
         if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
@@ -2006,7 +2053,7 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
     }
     target_barrier(cb, made, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
             VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
-    vk->end_oneshot(cb);
+    end_oneshot(cb);
     if (found != targets.end()) {
         // Its framebuffers, stencil view and image: freed now, or, where a batch is being recorded
         // (a target grown in the middle of one), with that batch, which may already use them (a
@@ -4164,7 +4211,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
                 }
             ++twinned;
         }
-        vk->end_oneshot(cb);
+        end_oneshot(cb);
         for (VkImageView v : slot.made.views) destroy_view(v);
         for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
         for (auto &b : slot.made.buffers) free_buffer(b);
@@ -4218,7 +4265,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         const VkDeviceSize count = VkDeviceSize{t.width} * s.rows;
         if (!make_buffer(count * s.bytes_per_pixel, VK_BUFFER_USAGE_TRANSFER_DST_BIT, reads[n].pixels) ||
             (t.depth && !make_buffer((count + 3) & ~VkDeviceSize{3}, VK_BUFFER_USAGE_TRANSFER_DST_BIT, reads[n].stencil))) {
-            vk->end_oneshot(cb);
+            end_oneshot(cb);
             free_reads();
             error = "xenos renderer: no memory to read EDRAM's targets back";
             return false;
@@ -4236,7 +4283,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_of(t), VK_ACCESS_TRANSFER_READ_BIT, access_of(t),
                 VK_PIPELINE_STAGE_TRANSFER_BIT, stage_of(t));
     }
-    vk->end_oneshot(cb);
+    end_oneshot(cb);
     size_t bytes = 0;
     for (size_t n = 0; n < keys.size(); ++n) {
         X::edram_seeds::target &s = seeds.targets[n];
@@ -4320,7 +4367,7 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
         }
         const VkBuffer pixels = upload(packed.empty() ? s.pixels : packed), stencil = s.depth ? upload(s.stencil) : VK_NULL_HANDLE;
         if (!pixels || (s.depth && !stencil)) {
-            vk->end_oneshot(cb);
+            end_oneshot(cb);
             free_staging();
             error = "xenos renderer: no memory to seed EDRAM's targets";
             return false;
@@ -4343,7 +4390,7 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
         target_barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept, VK_ACCESS_TRANSFER_WRITE_BIT, kept_access,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, kept_stage);
     }
-    vk->end_oneshot(cb);
+    end_oneshot(cb);
     free_staging();
     u32 held = 0;
     for (u32 k = 0; k < EDRAM_TILES; ++k) {
@@ -4365,7 +4412,7 @@ void xenos_renderer::retire(in_flight &slot) {
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
     await_submitted(slot, UINT64_MAX);
-    vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+    wait_fence(slot.fence);
     fences->let_go(slot.fence);
     vkResetFences(device, 1, &slot.fence);
     if (!slot.dumps.empty()) write_dumps(slot);
@@ -5095,9 +5142,11 @@ void xenos_renderer::settle_samples(in_flight &slot) {
     for (const auto &s : slot.zpd)
         if (!s.write) queries = std::max(queries, s.query + 1);
     std::vector<u64> samples(queries);
-    if (queries && vkGetQueryPoolResults(device, slot.samples, 0, queries, queries * sizeof(u64), samples.data(), sizeof(u64),
-                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
-        report_unmodelled("xenos renderer", "an occlusion query's results could not be read: its draws counted 1,000 samples each (visible)");
+    // (A lost device's queries never end: not waited for.)
+    const bool lost = vk->device_lost.load(std::memory_order_relaxed);
+    if (queries && (lost || vkGetQueryPoolResults(device, slot.samples, 0, queries, queries * sizeof(u64), samples.data(), sizeof(u64),
+                                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)) {
+        if (!lost) report_unmodelled("xenos renderer", "an occlusion query's results could not be read: its draws counted 1,000 samples each (visible)");
         std::fill(samples.begin(), samples.end(), 1000);
     }
     // The GPU's endian swap of a word for the block (the CP's gpu_swap).
@@ -5306,7 +5355,8 @@ void xenos_renderer::complete(bool wait) {
     for (u32 i = 0; i < IN_FLIGHT; ++i) {
         in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
         if (!slot.used) continue;
-        if (!wait && (!await_submitted(slot, 0) || vkGetFenceStatus(device, slot.fence) != VK_SUCCESS)) break;
+        // (A lost device's batches are retired as they are: their fences need never signal.)
+        if (!wait && (!await_submitted(slot, 0) || (vkGetFenceStatus(device, slot.fence) != VK_SUCCESS && !vk->device_lost.load(std::memory_order_relaxed)))) break;
         retire(slot);
     }
 }
@@ -5400,7 +5450,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         } else
             ++host_barriers_left;
-        vk->end_oneshot(cb);
+        end_oneshot(cb);
         for (auto &b : slot.made.buffers) free_buffer(b);
         free_slices(slot.made);
         slot.made.buffers.clear();
@@ -5509,6 +5559,11 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
 bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &stores, std::string &error) {
     render_jitter();
     stores.clear();
+    // The device lost: nothing more is drawn (the machine stops at its next vertical blank: renderer_port::lost).
+    if (vk->device_lost.load(std::memory_order_relaxed)) {
+        error = "xenos renderer: " + vk->lost_message();
+        return false;
+    }
     if (!deferred_error.empty()) {
         error = std::move(deferred_error);
         deferred_error.clear();
@@ -5634,7 +5689,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     const auto release = [&] {
         drop_batch();
         // (Its parts submitted draw from it: done first.)
-        if (parts) submit_drain(), vkQueueWaitIdle(vk->queue);
+        if (parts) queue_idle();
         helpers->finish(); // they write into what is freed here
         for (VkImageView v : made.views) destroy_view(v);
         made.views.clear();
@@ -8191,7 +8246,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                             return false;
                         }
                         // (Every further command buffer used: the GPU done with them, then the first again.)
-                        if (parts && parts % in_flight::MORE == 0) submit_drain(), vkQueueWaitIdle(vk->queue);
+                        if (parts && parts % in_flight::MORE == 0) queue_idle();
                         cb = begin_batch(slot, 1 + parts % in_flight::MORE);
                         ++parts;
                         phase_cb = stamp.cb = cb;
@@ -9055,8 +9110,13 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         const auto e0 = job_times::clock::now();
         VkSubmitInfo none{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit_drain();
-        vkQueueSubmit(vk->queue, 1, &none, slot.fence);
-        vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+        VkResult r;
+        {
+            const std::lock_guard queue_held(queue_lock);
+            r = vkQueueSubmit(vk->queue, 1, &none, slot.fence);
+        }
+        if (r == VK_SUCCESS) wait_fence(slot.fence);
+        else vk->lost(r, "vkQueueSubmit");
         fences->let_go(slot.fence);
         vkResetFences(device, 1, &slot.fence);
         times.empty_ms += job_times::ms(e0, job_times::clock::now());

@@ -4,6 +4,7 @@
 
 #ifdef JSM_VULKAN
 #include <array>
+#include <atomic>
 #include <vulkan/vulkan.h>
 #include <string>
 #include <vector>
@@ -150,7 +151,21 @@ struct vk_context {
     VkCommandBuffer begin_oneshot();
     void end_oneshot(VkCommandBuffer cb);
 
+    // The device lost: a submission or a wait answered VK_ERROR_DEVICE_LOST (the driver or the system reset the GPU: Windows
+    // where it is not through with one submission in 2 s, Linux's amdgpu after 10). Nothing submitted after it runs, and a
+    // fence given to a submission that failed never signals.
+    std::atomic<bool> device_lost{false};
+    // A driver call's result looked at, the loss noted with the call that said so. True where the device is lost.
+    bool lost(VkResult result, const char *call);
+    // For the user: that the GPU was lost, and the call that said so (lost_by: the call alone).
+    [[nodiscard]] std::string lost_message() const;
+    [[nodiscard]] const char *lost_by() const {
+        const char *call = lost_call.load(std::memory_order_acquire);
+        return call ? call : "a driver call";
+    }
+
 private:
+    std::atomic<const char *> lost_call{nullptr};
     bool pick_physical_device();
     bool create_logical_device();
     void destroy_swapchain();
