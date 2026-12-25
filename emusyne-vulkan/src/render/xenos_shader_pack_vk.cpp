@@ -60,7 +60,7 @@ u64 nanoseconds(clock_type::duration d) {
 // words, the words), then its recipes, all as the host stores them. A file that is anything else is
 // not used, and the next save replaces it. A change to what a recipe means takes a new magic.
 struct pack_header {
-    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '4'};
+    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '5'};
     u32 shaders{}, recipes{};
     u64 check{}; // FNV-1a over the bytes after the header
 };
@@ -238,6 +238,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
                                                        : *renderer.pixel_generator;
     std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
                                            depth_export & GUARDS_KNOWN ? &guards : nullptr);
+    if (s->pixel && (depth_export & xenos_renderer::EARLY_TESTS) && !code.empty()) xenos_renderer::early_tests(code);
     // XBOX360_SPIRV_LOAD=folder (a test's): a shader there by its hash in place of the translator's.
     if (static const char *from = test_env("XBOX360_SPIRV_LOAD"); from) {
         char path[512];
@@ -422,7 +423,9 @@ void xenos_renderer::open_pack() {
         // its shaders are kept, the recipes made again.
         const bool older = !std::memcmp(header.magic, "XENOSP01", sizeof header.magic) || !std::memcmp(header.magic, "XENOSP02", sizeof header.magic) ||
                            !std::memcmp(header.magic, "XENOSP03", sizeof header.magic);
-        bool good = (older || !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic)) &&
+        // One of 04 is one of 05 that names no EARLY_TESTS.
+        const bool current = !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic) || !std::memcmp(header.magic, "XENOSP04", sizeof header.magic);
+        bool good = (older || current) &&
                     header.check == fnv(0xcbf29ce484222325ull, file.data() + sizeof header, file.size() - sizeof header);
         size_t at = sizeof header;
         for (u32 i = 0; good && i < header.shaders; ++i) {
@@ -449,6 +452,26 @@ void xenos_renderer::open_pack() {
         } else if (good && (file.size() - at) == size_t{header.recipes} * sizeof(recipe)) {
             p.recipes.resize(header.recipes);
             std::memcpy(p.recipes.data(), file.data() + at, file.size() - at);
+            if (tests_early && std::none_of(p.recipes.begin(), p.recipes.end(), [](const recipe &r) { return r.depth_export & EARLY_TESTS; })) {
+                // A pack made where the tests were not early (one of 04; a host or a run without them) names no EARLY_TESTS:
+                // each recipe that could have it gets a twin with it and stays. Which of the two a draw takes is its alpha
+                // test's to say (recipe_of), and no recipe records that test. The twins go behind them all: the driver's
+                // cache holds the pipelines of the recipes as they are, so those are built in moments and draw for the
+                // twins (pipeline()) while the driver compiles these, new to it, for minutes.
+                std::unordered_map<u64, bool> kills;
+                std::vector<recipe> twins;
+                for (const recipe &r : p.recipes)
+                    if (const auto shader = p.shaders.find(r.ps); shader != p.shaders.end()) {
+                        const auto [known, first] = kills.try_emplace(r.ps, true);
+                        if (first)
+                            if (const auto parsed = X::parse_shader(true, shader->second.words); parsed->parsed) known->second = parsed->kills;
+                        if (early_possible(r.depth_export, r.mode, known->second)) {
+                            twins.push_back(r);
+                            twins.back().depth_export |= EARLY_TESTS;
+                        }
+                    }
+                if (!twins.empty()) p.recipes.insert(p.recipes.end(), twins.begin(), twins.end()), p.dirty = true, p.grew = clock_type::now();
+            }
             for (const recipe &r : p.recipes) p.known.insert(r.key());
         } else {
             if (file.size()) std::fprintf(stderr, "xenos renderer: the shader pack %s is not one this build reads; a new one replaces it\n", p.path.c_str());
@@ -491,8 +514,10 @@ void xenos_renderer::open_pack() {
         cache_good = !std::memcmp(ch.magic, cache_header{}.magic, sizeof ch.magic) && ch.stamp == translator_stamp &&
                      ch.caches <= MAX_CACHES && total == cached.size() - sizeof ch;
         // Kept across builds (build_stamp), entries no longer used add up as the translator changes,
-        // and MoltenVK reads them all at the start: past 128 MB, dropped and grown again.
-        if (cache_good && cached.size() > (size_t{128} << 20)) {
+        // and MoltenVK reads them all at the start: past 128 MB, dropped and grown again. Elsewhere a pack's own
+        // pipelines can need more than that (AMD's Windows driver keeps 17 KB for each, 123 MB for the 7,000 of Rise
+        // of the Tomb Raider's first hour, and a cache dropped for its size grows to that size again): 64 KB for each.
+        if (cache_good && cached.size() > (own_caches ? size_t{128} << 20 : std::max(size_t{128} << 20, p.recipes.size() * (size_t{64} << 10)))) {
             std::fprintf(stderr, "[xenos] the driver caches have grown to %.0f MB: dropped, grown again from this run\n", cached.size() / 1048576.0);
             cache_good = false;
         }
@@ -740,7 +765,7 @@ void xenos_renderer::hurry_pack(bool on) {
     pack->hurry = on;
 }
 
-VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool interp, u32 wait_ms) {
+VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool interp, u32 wait_ms, bool wait_pending) {
     not_ready = false;
     if (!pack) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
@@ -761,7 +786,8 @@ VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool 
             queue.push_front(j);
             p.changed.notify_all();
         }
-        if (!interp || !p.changed.wait_for(held, std::chrono::milliseconds(wait_ms), [&] { return !p.pending.count(key) && !p.building.count(key); })) {
+        if (!(interp || wait_pending) ||
+            !p.changed.wait_for(held, std::chrono::milliseconds(wait_ms), [&] { return !p.pending.count(key) && !p.building.count(key); })) {
             not_ready = true;
             return VK_NULL_HANDLE;
         }
@@ -904,10 +930,12 @@ void xenos_renderer::close_pack() {
         const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
         std::fprintf(stderr,
                      "[xenos] pipelines: %llu built at draws (%.1f ms, the longest %.1f ms); %llu built ahead by the pack's "
-                     "threads, %llu waited for (%.1f ms); the threads built %llu (%llu failed) in %.1f ms of work, the last "
+                     "threads, %llu waited for (%.1f ms), %llu of them not to leave their draw out (%.1f ms; %llu draws left out); "
+                     "the threads built %llu (%llu failed) in %.1f ms of work, the last "
                      "%.1f s after the start (%llu of them a batch's lookahead); the pack now %zu pipelines, %zu shaders\n",
                      static_cast<unsigned long long>(draw_builds), ms(draw_build_ns), ms(draw_build_max_ns),
                      static_cast<unsigned long long>(pack_hits), static_cast<unsigned long long>(pack_waits), ms(pack_wait_ns),
+                     static_cast<unsigned long long>(draws_waited_for), ms(draws_waited_ns), static_cast<unsigned long long>(draws_left_out),
                      static_cast<unsigned long long>(p.thread_builds), static_cast<unsigned long long>(p.thread_failures),
                      ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, static_cast<unsigned long long>(ahead_queued),
                      p.recipes.size(), p.shaders.size());

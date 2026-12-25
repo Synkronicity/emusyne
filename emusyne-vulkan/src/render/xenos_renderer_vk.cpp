@@ -1052,6 +1052,15 @@ bool xenos_renderer::setup(vk_context *context) {
         const char *keep = std::getenv("XBOX360_HOST_BARRIERS");
         host_barriers = (keep && keep[0] == '1') || driver.driverID != VK_DRIVER_ID_MOLTENVK ||
                         properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        const char *early = std::getenv("XBOX360_EARLY_TESTS");
+        tests_early = early ? early[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK;
+        const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
+        no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
+        const char *fill_pass = std::getenv("XBOX360_FILL_PASS");
+        fill_in_pass = fill_pass ? fill_pass[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+        // Metal's compiles of a draw's pipeline measured 6 to 130 ms; AMD's on Windows 250 to 780 ms.
+        const char *left_out_wait = std::getenv("XBOX360_LEFT_OUT_WAIT");
+        left_out_wait_ms = left_out_wait ? static_cast<u32>(std::strtoul(left_out_wait, nullptr, 0)) : driver.driverID == VK_DRIVER_ID_MOLTENVK ? 250 : 1000;
         // AMD's driver, and a queue family besides ours: 2x depth is unpacked before it is read (target_barrier).
         // XBOX360_UNPACK_DEPTH=0: not.
         const char *unpack = std::getenv("XBOX360_UNPACK_DEPTH");
@@ -2557,10 +2566,13 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
                                                     : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     VkClearValue value{};
-    // The whole image: a clear of it (a GPU with compressed targets marks it so and writes no pixel).
+    // The whole image: a clear of it (a GPU with compressed targets marks it so and writes no pixel), or the pass below
+    // (fill_in_pass).
+    bool whole = false;
     if (fills.size() == 1 && fills[0].second.size() == 1) {
         const VkRect2D &r = fills[0].second[0];
-        if (!r.offset.x && !r.offset.y && r.extent.width >= t.width && r.extent.height >= t.height) {
+        whole = !r.offset.x && !r.offset.y && r.extent.width >= t.width && r.extent.height >= t.height;
+        if (whole && !fill_in_pass) {
             if (!fill_value(t, fills[0].first, value)) return false;
             target_barrier(cb, t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
                     VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2581,6 +2593,8 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
             x0 = std::min(x0, r.offset.x), y0 = std::min(y0, r.offset.y);
             x1 = std::max(x1, r.offset.x + static_cast<i32>(r.extent.width)), y1 = std::max(y1, r.offset.y + static_cast<i32>(r.extent.height));
         }
+    // (A whole fill's rectangle may reach past the target.)
+    if (whole) x0 = y0 = 0, x1 = static_cast<i32>(t.width), y1 = static_cast<i32>(t.height);
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = t.depth ? pass_for(formats{}, t.msaa) : colour_pass(t.img.format, t.msaa);
     rbi.framebuffer = fb;
@@ -2595,10 +2609,11 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
         }
         std::vector<VkClearRect> at;
         for (const VkRect2D &r : rects) at.push_back({r, 0, 1});
+        if (whole) at = {{{{0, 0}, {t.width, t.height}}, 0, 1}};
         vkCmdClearAttachments(cb, 1, &a, static_cast<u32>(at.size()), at.data());
     }
     vkCmdEndRenderPass(cb);
-    ++fill_clears;
+    ++(whole ? fill_clears_whole : fill_clears);
     return all_held;
 }
 
@@ -3079,13 +3094,28 @@ std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_c
     return slots;
 }
 
+void xenos_renderer::early_tests(std::vector<u32> &code) {
+    // OpExecutionMode <the fragment entry point> EarlyFragmentTests, after the entry point's own modes.
+    u32 entry = 0;
+    size_t at = 0;
+    for (size_t i = 5; i < code.size() && (code[i] >> 16);) {
+        const u32 op = code[i] & 0xffff, words = code[i] >> 16;
+        if (op == 15 && words >= 3 && code[i + 1] == 4) entry = code[i + 2], at = i + words; // OpEntryPoint Fragment
+        else if (op == 16 && entry && words >= 3 && code[i + 1] == entry) at = i + words;  // OpExecutionMode
+        else if (op != 15 && op != 16 && entry) break;
+        i += words;
+    }
+    if (entry) code.insert(code.begin() + static_cast<std::ptrdiff_t>(at), {(3u << 16) | 16u, entry, 9u});
+}
+
 VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards,
                                              std::string &error) {
     const u64 key = module_key(s.hash, interpolators, param_gen, depth_export, fetches, guards);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
-    const std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
-                                                   depth_export & GUARDS_KNOWN ? &guards : nullptr);
+    std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
+                                             depth_export & GUARDS_KNOWN ? &guards : nullptr);
+    if (s.pixel && (depth_export & EARLY_TESTS) && !code.empty()) early_tests(code);
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
     if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
@@ -3191,6 +3221,9 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // test (alpha 0 against 0.5): run for its kills, every box counted none and what it stood for
     // went undrawn (the Normandy's cockpit, its crew).
     if ((c.reg(CTX::RB_MODECONTROL) & 7) == 5 && !r.depth_export) r.depth_export = 2;
+    // The tests before the shader (EARLY_TESTS) where the draw drops no pixel after them: early_possible, and the alpha
+    // test off (RB_COLORCONTROL bit 3).
+    if (tests_early && early_possible(r.depth_export, r.mode, c.ps->kills) && !(c.reg(CTX::RB_COLORCONTROL) & 8)) r.depth_export |= EARLY_TESTS;
     // The conversion each slot the pixel shader samples needs, for its module's fetches (xenos_fetch_result's `known`).
     // XBOX360_FETCH_CODES=0 (a test switch): none named, each fetch takes the draw's.
     static const bool named = !(std::getenv("XBOX360_FETCH_CODES") && std::getenv("XBOX360_FETCH_CODES")[0] == '0');
@@ -3239,6 +3272,28 @@ VkPipeline xenos_renderer::pipeline_there(const X::render_command &c) const {
     return found != pipelines.end() ? found->second : VK_NULL_HANDLE;
 }
 
+VkPipeline xenos_renderer::pipeline_waited(const X::render_command &c, u32 interpolators, u32 param_gen, const formats *in_pass, u32 &wait_ms) {
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
+    const u64 key = r.key();
+    const auto from = std::chrono::steady_clock::now();
+    bool not_ready = false;
+    const VkPipeline p = pack_take(key, true, not_ready, false, wait_ms, true);
+    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+    wait_ms -= std::min(wait_ms, static_cast<u32>(ns / 1'000'000));
+    if (stall_lines < 2000) {
+        ++stall_lines;
+        char stamp[16];
+        wall_stamp(stamp);
+        std::fprintf(stderr, "[xenos] %s a draw waited %.1f ms for its pipeline %016llx, not to be left out%s\n", stamp, ns / 1e6,
+                     static_cast<unsigned long long>(key), p ? "" : ": not built in the time its batch has for that");
+    }
+    if (!p) return VK_NULL_HANDLE;
+    ++draws_waited_for;
+    draws_waited_ns += ns;
+    pack_note(r, *c.vs, *c.ps);
+    return pipelines[key] = p;
+}
+
 VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
                                     const formats *in_pass) {
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
@@ -3249,7 +3304,17 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     // whose recipe the pack keeps now).
     const bool async = pipeline_async && async_pipelines && pack && !r.wire;
     bool not_ready = false;
-    if (const VkPipeline p = pack_take(key, async, not_ready)) {
+    // Its tests early: the pipeline without them draws the same pixels (the tests after the shader). Where that one is at
+    // hand (a pack of before the early tests holds it) it draws until its own is built, with no moment's wait for that.
+    VkPipeline plain_pipeline = VK_NULL_HANDLE;
+    u64 plain_key = 0;
+    if (r.depth_export & EARLY_TESTS) {
+        recipe plain = r;
+        plain.depth_export &= ~EARLY_TESTS;
+        plain_key = plain.key();
+        if (const auto found = pipelines.find(plain_key); found != pipelines.end()) plain_pipeline = found->second;
+    }
+    if (const VkPipeline p = pack_take(key, async, not_ready, false, plain_pipeline ? 0 : 2)) {
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         return pipelines[key] = p;
     }
@@ -3264,6 +3329,14 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         not_ready = queued;
     }
     if (not_ready) {
+        // The pack keeps its recipe from now, not from the draw that takes the pipeline: a state drawn for less time than
+        // its pipeline takes to build was never taken, and met again unbuilt at every start.
+        if (!r.wire) pack_note(r, *c.vs, *c.ps);
+        if (plain_pipeline) return plain_pipeline;
+        if (r.depth_export & EARLY_TESTS) {
+            bool plain_not_ready = false;
+            if (const VkPipeline p = pack_take(plain_key, true, plain_not_ready)) return pipelines[plain_key] = p;
+        }
         pipeline_not_ready = true;
         return VK_NULL_HANDLE;
     }
@@ -3657,7 +3730,10 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
         return v ? *v != '0' : INTERP_BUILT_AHEAD;
     }();
     if (plain && of_interpreter) gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
-    gi.stageCount = 2;
+    // (No pixel shader where the draw writes no colour and drops no pixel: no_pixel_stage.)
+    bool colour = false;
+    for (u32 i = 0; i < fixed.attachment_count; ++i) colour |= fixed.attachments[i].colorWriteMask != 0;
+    gi.stageCount = no_pixel_stage && !of_interpreter && !colour && (r.depth_export & EARLY_TESTS) ? 1 : 2;
     gi.pStages = stages;
     gi.pVertexInputState = &vertex_input;
     gi.pInputAssemblyState = &assembly;
@@ -5685,6 +5761,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // Its further parts submitted so far (INTERP_BOUND); its interpreted draws' cost, in the part being recorded and in all.
     u32 parts = 0;
     u64 interp_cost = 0, interp_cost_all = 0;
+    // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
+    u32 left_wait_ms = left_out_wait_ms;
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
         drop_batch();
@@ -8258,6 +8336,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
         }
         if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error);
+        if (!own_pipeline && pipeline_not_ready && left_wait_ms) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms);
         if (!own_pipeline && pipeline_not_ready) {
             ++draws_left_out;
             // Inside an occlusion query, the draw left out is counted visible (1,000 samples, as one
@@ -8749,6 +8828,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 p = pipeline(c, interpolators, param_gen, error, &current_formats);
                 pipeline_async = false;
                 waiting = pipeline_not_ready;
+                if (!p && waiting && left_wait_ms) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
             }
             if (!p && waiting) {
                 ++draws_left_out;

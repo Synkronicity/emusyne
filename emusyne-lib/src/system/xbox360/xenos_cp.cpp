@@ -1813,6 +1813,26 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         }
         return v;
     }();
+    // XBOX360_CP_STALL=every,ms[,offset] (a test aid): the command processor asleep `ms` milliseconds at its first draw of
+    // the frame `offset` into every `every` frames, with nothing else changed: a halt in the middle of a picture, as a
+    // draw waiting for its pipeline makes, to see what the pictures after it show.
+    static const std::array<u64, 3> stall_test = [] {
+        std::array<u64, 3> v{};
+        if (const char *e = test_env("XBOX360_CP_STALL")) {
+            char *end{};
+            v[0] = std::strtoull(e, &end, 10);
+            if (*end == ',') v[1] = std::strtoull(end + 1, &end, 10);
+            if (*end == ',') v[2] = std::strtoull(end + 1, &end, 10);
+        }
+        return v;
+    }();
+    static u64 stall_test_last = ~0ull;
+    if (stall_test[0] && stall_test[1] && now >= stall_test[0] && now % stall_test[0] == stall_test[2] % stall_test[0] && now != stall_test_last) {
+        stall_test_last = now;
+        std::this_thread::sleep_for(std::chrono::milliseconds(stall_test[1]));
+        std::fprintf(stderr, "[xenos CP] frame %llu: asleep %llu ms (XBOX360_CP_STALL)\n", static_cast<unsigned long long>(now),
+                     static_cast<unsigned long long>(stall_test[1]));
+    }
     static u64 capture_test_last = ~0ull;
     if (capture_test[0] && capture_test[1] && now >= capture_test[0] && now % capture_test[0] == capture_test[2] % capture_test[0] &&
         now != capture_test_last && !dumper) {
@@ -1893,12 +1913,21 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
             if (dump_ram) dumper->seed_ram(port.ram, port.ram_size);
             char failed[256] = {};
             const std::string seeds = dumper->path + ".seeds";
-            // XBOX360_DUMP_SEEDS=0 (a test aid): no snapshot taken (the dump's replay starts from an empty EDRAM).
+            // XBOX360_DUMP_SEEDS=0[,n] (a test aid): no snapshot taken (the dump's replay starts from an empty EDRAM), and
+            // with n the command processor asleep n ms in its place: the snapshot's halt without its copies.
             static const bool no_seeds = test_env("XBOX360_DUMP_SEEDS") && test_env("XBOX360_DUMP_SEEDS")[0] == '0';
-            if (no_seeds)
-                std::fprintf(stderr, "[xenos dump] no seeds taken for %s (XBOX360_DUMP_SEEDS=0)\n", dumper->path.c_str());
-            else if (renderer.snapshot(renderer.context, seeds.c_str(), failed, sizeof failed))
-                std::fprintf(stderr, "[xenos dump] EDRAM as the dump begins: %s\n", seeds.c_str());
+            static const long seeds_sleep_ms = [] {
+                const char *e = test_env("XBOX360_DUMP_SEEDS");
+                const char *c = e ? std::strchr(e, ',') : nullptr;
+                return c ? std::atol(c + 1) : 0l;
+            }();
+            const auto snapshot_from = std::chrono::steady_clock::now();
+            const auto snapshot_ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapshot_from).count(); };
+            if (no_seeds) {
+                if (seeds_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(seeds_sleep_ms));
+                std::fprintf(stderr, "[xenos dump] no seeds taken for %s (XBOX360_DUMP_SEEDS=0; %.1f ms asleep in their place)\n", dumper->path.c_str(), snapshot_ms());
+            } else if (renderer.snapshot(renderer.context, seeds.c_str(), failed, sizeof failed))
+                std::fprintf(stderr, "[xenos dump] EDRAM as the dump begins: %s (the snapshot took %.1f ms)\n", seeds.c_str(), snapshot_ms());
             else
                 std::fprintf(stderr, "[xenos dump] no seeds for %s: %s\n", dumper->path.c_str(), failed);
         } else {
