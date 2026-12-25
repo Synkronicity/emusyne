@@ -768,6 +768,7 @@ int core::worker_loop(unsigned index) {
         return rc;
     }
     if (index == HELPER && helper_thread) name_host_thread("360 helper (shared jobs)");
+    if (index == COMPILER && compile_thread) return compiler_loop();
     // The helper, or a host vCPU past what the machine asked for: returns at once.
     if (index >= HELPER) return index == HELPER && helper_thread ? helper_loop() : 0;
     u32 seen = 0;
@@ -826,7 +827,9 @@ int core::worker_loop(unsigned index) {
                     continue;
                 }
                 free_where[index].store(6, std::memory_order_relaxed);
-                if ((!helper_thread && work_one()) || ci.work_one()) continue;
+                // (The JIT's compiles are the compile thread's where there is one: this thread's guest thread is deaf for
+                // as long as one takes.)
+                if ((!helper_thread && work_one()) || (!compile_thread && ci.work_one())) continue;
                 free_where[index].store(3, std::memory_order_relaxed);
                 free_wait(index, held ? 0 : look_again_at(index));
             }
@@ -882,7 +885,11 @@ bool core::ensure_workers() {
         gpu_thread = device_timeline && helper_thread && !(gpu && gpu[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= GPUT);
         clock_runs_on = gpu_thread && real_time && !(stops && stops[0] == '1');
     }
-    const unsigned WORKERS = gpu_thread ? GPUT : helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
+    {
+        const char *compiles = test_env("XBOX360_COMPILE_THREAD");
+        compile_thread = gpu_thread && !(compiles && compiles[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= COMPILER);
+    }
+    const unsigned WORKERS = compile_thread ? COMPILER : gpu_thread ? GPUT : helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
     if (g_cpu_workers.start) {
         g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
         g_cpu_workers.stop_arg = this;
@@ -960,6 +967,21 @@ int core::helper_loop() {
     }
 }
 
+// The compile thread's loop: the JIT's queued compiles as they come, asleep between them, until the workers stop.
+int core::compiler_loop() {
+    name_host_thread("PowerPC JIT compiles");
+    const bool el1 = g_cpu_workers.start != nullptr;
+    for (;;) {
+        if (pool.quit) return 0;
+        if (ci.work_one()) continue;
+        const u32 k = pool.kick.load(std::memory_order_acquire);
+        if (pool.quit) return 0;
+        if (ci.work_waiting()) continue;
+        if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
+        else pool.kick.wait(k, std::memory_order_acquire);
+    }
+}
+
 void core::submit_shared(std::function<void()> &&job) {
     {
         const std::lock_guard held(work.lock);
@@ -990,10 +1012,16 @@ void core::wake_compiler() {
     if (!pool.started) return;
     pool.kick.fetch_add(1, std::memory_order_release);
     if (g_cpu_workers.start) {
+        // The compile thread where there is one; free running on six hosts, it alone (the guest threads' take none).
+        if (compile_thread) {
+            g_cpu_workers.wake(g_cpu_workers.host, COMPILER);
+            if (free_running.load(std::memory_order_acquire) && !core_mode) return;
+        }
         // One worker, in turn (a wake before its sleep ends that sleep at once).
         pool.next_wake = pool.next_wake % (THREADS - 1) + 1;
         g_cpu_workers.wake(g_cpu_workers.host, pool.next_wake);
-    } else pool.kick.notify_one();
+    } else if (compile_thread) pool.kick.notify_all(); // (one alone might be the helper's)
+    else pool.kick.notify_one();
 }
 
 void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
@@ -1669,7 +1697,8 @@ void core::free_wait(u32 t, u64 until) {
     const auto done = [&] {
         return b.rung.load(std::memory_order_seq_cst) || !free_running.load(std::memory_order_acquire) || pool.quit ||
                (until && host_clock.counter() >= until) ||
-               (t && t < THREADS && (ci.work_waiting() || (!helper_thread && work.waiting.load(std::memory_order_acquire))));
+               (t && t < THREADS &&
+                ((!compile_thread && ci.work_waiting()) || (!helper_thread && work.waiting.load(std::memory_order_acquire))));
     };
     static const bool watch = test_env("XBOX360_FREE_DEBUG") != nullptr;
     if (watch && !until && t && t < THREADS) until = host_clock.counter() + host_clock.counter_hz;
@@ -5692,7 +5721,7 @@ void core::profile_end() {
         u64 total = 0;
         for (u64 n : p.states) total += n;
         if (!total) continue;
-        if (t == HELPER) continue;
+        if (t == HELPER || t == COMPILER) continue;
         // Microsoft's numbering: hardware thread t of core t/2.
         if (t == DEVICE) std::fprintf(stderr, "[xbox360 profile] the device thread: %llu samples:", static_cast<unsigned long long>(total));
         else if (t == GPUT) std::fprintf(stderr, "[xbox360 profile] the command processor's thread: %llu samples:", static_cast<unsigned long long>(total));

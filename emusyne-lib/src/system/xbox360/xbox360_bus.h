@@ -168,7 +168,16 @@ struct core final : jsm_system {
     // first), never behind the GPU. On one thread, a ring that waited for the GPU (up to 77 ms at a time in Rise of the
     // Tomb Raider's climb, 83% of the time) held the clock's interrupts with it: the milliseconds came in bursts the
     // kernel took a part of, and the game ran in slow motion, its sound in pieces.
-    static constexpr u32 DEVICE = THREADS, HELPER = THREADS + 1, GPUT = THREADS + 2, HOST_THREADS = THREADS + 3;
+    // The compile thread (COMPILER, last), where the host has a vCPU for it and XBOX360_COMPILE_THREAD is not 0: the JIT's
+    // queued compiles, which free running's guest threads' hosts then leave alone (the helper too: its jobs are the picture
+    // and the sound's millisecond). An idle guest thread's host had taken them, and for as long as one took its thread took
+    // no interrupt and ran no thread made ready for it: most take microseconds, but a long straight run of the kernel's
+    // (0x80076580 on, 196 instructions) took MIR 150 to 280 ms, at every change of scene again. Fable II's main thread
+    // signals a helper thread each tick and takes a lock that helper needs before it waits for it: the helper 180 ms late,
+    // both waited for ever (2026-12-25).
+    static constexpr u32 DEVICE = THREADS, HELPER = THREADS + 1, GPUT = THREADS + 2, COMPILER = THREADS + 3, HOST_THREADS = THREADS + 4;
+    bool compile_thread{};
+    int compiler_loop();
     bool gpu_thread{};
     [[nodiscard]] u32 gpu_host() const { return gpu_thread ? GPUT : DEVICE; }
     int gpu_loop();
