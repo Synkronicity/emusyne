@@ -1373,6 +1373,8 @@ bool xenos_renderer::setup(vk_context *context) {
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
         if (vkAllocateCommandBuffers(device, &ai, &slot.cb) != VK_SUCCESS) return false;
+        ai.commandBufferCount = in_flight::MORE;
+        if (vkAllocateCommandBuffers(device, &ai, slot.more.data()) != VK_SUCCESS) return false;
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkCreateFence(device, &fi, nullptr, &slot.fence) != VK_SUCCESS) return false;
     }
@@ -1527,17 +1529,18 @@ bool xenos_renderer::await_submitted(const in_flight &slot, u64 timeout_ns) {
     return true;
 }
 
-VkCommandBuffer xenos_renderer::begin_batch(in_flight &slot) {
+VkCommandBuffer xenos_renderer::begin_batch(in_flight &slot, u32 part) {
     const auto begin = [](VkCommandBuffer to) {
         vkResetCommandBuffer(to, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(to, &bi);
     };
-    drop_batch(); // (one left by a failure)
-    if (recorder) recorder->begin(slot.cb), recorder->put(begin);
-    else begin(slot.cb);
-    return slot.cb;
+    const VkCommandBuffer cb = part ? slot.more[part - 1] : slot.cb;
+    if (!part) drop_batch(); // (one left by a failure)
+    if (recorder) recorder->begin(cb), recorder->put(begin);
+    else begin(cb);
+    return cb;
 }
 xenos_renderer::side_thread::~side_thread() {
     {
@@ -1740,6 +1743,7 @@ void xenos_renderer::teardown() {
     for (auto &slot : slots) {
         if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
         if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
+        if (slot.more[0]) vkFreeCommandBuffers(device, batch_pool, in_flight::MORE, slot.more.data());
         if (slot.pool) vkDestroyDescriptorPool(device, slot.pool, nullptr);
         if (slot.queries) vkDestroyQueryPool(device, slot.queries, nullptr);
         if (slot.samples) vkDestroyQueryPool(device, slot.samples, nullptr);
@@ -2055,7 +2059,7 @@ struct job_times {
     std::array<double, 8> phase_ms{};
     std::array<u64, 8> phase_n{};
     // Why draw passes ended: a resolve, a texture's decode, an EDRAM sync, other targets, the batch's end.
-    std::array<u64, 5> pass_ends{};
+    std::array<u64, 6> pass_ends{};
     // Decodes of textures read from a resolve's GPU copy (=5): how many, and how many repeat a key (the
     // copy, its write, the address, the layout) an earlier batch decoded: work a cache across batches
     // would save. The keys of the last 65,536 decodes.
@@ -2126,9 +2130,10 @@ struct job_times {
             static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "readbacks", "encodes", "decodes", "uploads"};
             std::fprintf(stderr, "[xenos phases] GPU by kind since the last:");
             for (u32 k = 0; k < 8; ++k) std::fprintf(stderr, " %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
-            std::fprintf(stderr, "; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu\n",
+            std::fprintf(stderr, "; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu, "
+                         "a part's end %llu\n",
                          (unsigned long long)pass_ends[0], (unsigned long long)pass_ends[1], (unsigned long long)pass_ends[2],
-                         (unsigned long long)pass_ends[3], (unsigned long long)pass_ends[4]);
+                         (unsigned long long)pass_ends[3], (unsigned long long)pass_ends[4], (unsigned long long)pass_ends[5]);
             pass_ends.fill(0);
             std::fprintf(stderr, "[xenos phases]   decodes from a resolve's GPU copy: %llu, %llu of them a key an earlier batch decoded\n",
                          (unsigned long long)decodes_n, (unsigned long long)decodes_repeat);
@@ -3318,12 +3323,14 @@ void xenos_renderer::interp_teardown() {
     if (interp_mode && (interp_draws || interp_refused || interp_left_out))
         std::fprintf(stderr, "[xenos] the shader interpreter drew %llu draws (%llu pipelines built here, %.1f ms; %llu states pre-built from the "
                      "pack, %llu more from the seed, %zu in use; %llu draws left out while their state's was built; %llu shaders it could not run; %u steps; "
-                     "%llu shaders encoded in %.2f ms, %.1f us each)\n",
+                     "%llu shaders encoded in %.2f ms, %.1f us each; %llu further parts submitted for its draws' cost, "
+                     "%llu draws too costly for it)\n",
                      static_cast<unsigned long long>(interp_draws), static_cast<unsigned long long>(interp_builds), interp_build_ns / 1e6,
                      static_cast<unsigned long long>(interp_prebuilt), static_cast<unsigned long long>(interp_seeded), interp_pipelines.size(),
                      static_cast<unsigned long long>(interp_left_out),
                      static_cast<unsigned long long>(interp_refused), interp_used, static_cast<unsigned long long>(interp_encodes),
-                     interp_encode_ns / 1e6, interp_encodes ? interp_encode_ns / 1e3 / static_cast<double>(interp_encodes) : 0.0);
+                     interp_encode_ns / 1e6, interp_encodes ? interp_encode_ns / 1e3 / static_cast<double>(interp_encodes) : 0.0,
+                     static_cast<unsigned long long>(interp_parts), static_cast<unsigned long long>(interp_costly));
     for (auto &[key, p] : interp_pipelines)
         if (p) vkDestroyPipeline(device, p, nullptr);
     interp_pipelines.clear();
@@ -4837,7 +4844,8 @@ void xenos_renderer::retire(in_flight &slot) {
         static FILE *log = [] { const char *p = std::getenv("XBOX360_BATCH_LOG"); return p ? std::fopen(p, "w") : nullptr; }();
         if (log) {
             const auto &m = slot.makeup;
-            std::fprintf(log, "%.4f %.4f %u %u %u %u %u %u %u %u\n", d(0, 1), d(0, k + 1), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+            std::fprintf(log, "%.4f %.4f %u %u %u %u %u %u %u %u %u %llu\n", d(0, 1), d(0, k + 1), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], slot.parts,
+                         static_cast<unsigned long long>(slot.interp_cost));
         }
     } else if (slot.queries && !slot.kinds.empty()) {
         std::vector<u64> ts(slot.kinds.size() + 2);
@@ -4851,7 +4859,8 @@ void xenos_renderer::retire(in_flight &slot) {
             static FILE *log = [] { const char *p = std::getenv("XBOX360_BATCH_LOG"); return p ? std::fopen(p, "w") : nullptr; }();
             if (log) {
                 const auto &k = slot.makeup;
-                std::fprintf(log, "%.4f %.4f %u %u %u %u %u %u %u %u\n", d(0, 1), d(0, slot.kinds.size() + 1), k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
+                std::fprintf(log, "%.4f %.4f %u %u %u %u %u %u %u %u %u %llu\n", d(0, 1), d(0, slot.kinds.size() + 1), k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7],
+                             slot.parts, static_cast<unsigned long long>(slot.interp_cost));
             }
         }
         // XBOX360_RENDER_TIMES=3: each traced batch's GPU time, its uploads and each command's.
@@ -5618,9 +5627,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // Textures this batch decoded into the cache: dropped again unless the batch completes.
     std::vector<u64> fresh_textures;
     bool batch_done = false;
+    // Its further parts submitted so far (INTERP_BOUND); its interpreted draws' cost, in the part being recorded and in all.
+    u32 parts = 0;
+    u64 interp_cost = 0, interp_cost_all = 0;
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
         drop_batch();
+        // (Its parts submitted draw from it: done first.)
+        if (parts) submit_drain(), vkQueueWaitIdle(vk->queue);
         helpers->finish(); // they write into what is freed here
         for (VkImageView v : made.views) destroy_view(v);
         made.views.clear();
@@ -8128,7 +8142,65 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, (interp_mode == 2 || !leave_out) ? nullptr : &interp_waiting);
             if (!own_pipeline && !interp_waiting) return fail(error.c_str());
             interpreted = own_pipeline != VK_NULL_HANDLE;
-            if (interpreted) ++interp_draws;
+            if (interpreted) {
+                // Its cost at most (INTERP_BOUND): the window scissor no wider than the surface, nor more than the
+                // EDRAM's 2,621,440 samples.
+                const u32 tl = c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), br = c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
+                const u64 across = std::min<u64>((br & 0x7fff) > (tl & 0x7fff) ? (br & 0x7fff) - (tl & 0x7fff) : 0, c.reg(CTX::RB_SURFACE_INFO) & 0x3fff);
+                const u64 down = ((br >> 16) & 0x7fff) > ((tl >> 16) & 0x7fff) ? ((br >> 16) & 0x7fff) - ((tl >> 16) & 0x7fff) : 0;
+                const u64 cost = std::min<u64>(across * down, 2621440) * interp_steps_of[3] + u64{c.initiator >> 16} * interp_steps_of[1];
+                static const u64 bound = [] {
+                    const char *e = std::getenv("XBOX360_INTERP_BOUND");
+                    return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
+                }();
+                if (bound && cost > 4 * bound) {
+                    // Alone four times the bound: not the interpreter's. Its own pipeline is built here, or waited for where a
+                    // compile thread has begun it.
+                    const auto from = std::chrono::steady_clock::now();
+                    interpreted = false;
+                    own_pipeline = pipeline(c, interpolators, param_gen, error);
+                    if (!own_pipeline) return fail(error.c_str());
+                    if (++interp_costly <= 20) {
+                        char stamp[16];
+                        wall_stamp(stamp);
+                        const u32 surface = c.reg(CTX::RB_SURFACE_INFO), colour = c.reg(CTX::color_info(0));
+                        std::fprintf(stderr, "[xenos] %s a draw too costly for the shader interpreter (%llu, the bound %llu) waited %.1f ms for its own pipeline "
+                                     "(pixel shader %016llx of %u steps over %llux%llu, %u vertices; surface pitch %u, MSAA %u, colour targets %x, the first's "
+                                     "format %u at tile %u, depth at %u)\n",
+                                     stamp, static_cast<unsigned long long>(cost), static_cast<unsigned long long>(bound),
+                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(),
+                                     static_cast<unsigned long long>(c.ps->hash), interp_steps_of[3], static_cast<unsigned long long>(across),
+                                     static_cast<unsigned long long>(down), c.initiator >> 16, surface & 0x3fff, (surface >> 16) & 3, c.color_targets(),
+                                     (colour >> 16) & 0xf, colour & 0xfff, c.reg(CTX::RB_DEPTH_INFO) & 0xfff);
+                    }
+                } else {
+                    ++interp_draws;
+                    // Over the bound with those before it: they are submitted, and this draw is the first of a further part.
+                    if (bound && interp_cost && interp_cost + cost > bound) {
+                        if (current) {
+                            vkCmdEndRenderPass(cb);
+                            current = VK_NULL_HANDLE;
+                            phase(PHASE_OTHER);
+                            ++times.pass_ends[5];
+                        }
+                        vkEndCommandBuffer(cb);
+                        helpers->finish(); // the textures' texels, all in their staging buffers
+                        if (!submit(cb, VK_NULL_HANDLE, error)) {
+                            release();
+                            for (auto &r : resolves) free_buffer(r.readback), free_buffer(r.stencil), free_buffer(r.encoded);
+                            return false;
+                        }
+                        // (Every further command buffer used: the GPU done with them, then the first again.)
+                        if (parts && parts % in_flight::MORE == 0) submit_drain(), vkQueueWaitIdle(vk->queue);
+                        cb = begin_batch(slot, 1 + parts % in_flight::MORE);
+                        ++parts;
+                        phase_cb = stamp.cb = cb;
+                        interp_cost = 0;
+                        ++interp_parts;
+                    }
+                    interp_cost += cost, interp_cost_all += cost;
+                }
+            }
         }
         if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error);
         if (!own_pipeline && pipeline_not_ready) {
@@ -9036,6 +9108,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     slot.kinds.clear();
     slot.traced = false;
     slot.makeup = recording_makeup;
+    slot.parts = parts, slot.interp_cost = interp_cost_all;
     slot.phases.clear();
     if (phase_pool) slot.phases.swap(phase_notes);
     for (const auto &c : commands) {
