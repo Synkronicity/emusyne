@@ -1324,6 +1324,10 @@ void core::hw_watch_report() {
 }
 
 void core::microsleep_arm(u32 t) {
+    if (spin_census && !core_mode) {
+        std::atomic_ref<u8>(threads[t].spin_yield).store(1, std::memory_order_relaxed);
+        return;
+    }
     if (!microsleep_ticks || core_mode) return;
     if (const u64 now = host_clock.counter(); now - microsleep_armed_at[t] >= host_clock.counter_hz / 1000) {
         microsleep_armed_at[t] = now;
@@ -1332,6 +1336,12 @@ void core::microsleep_arm(u32 t) {
 }
 
 void core::microsleep_after(u32 t) {
+    if (spin_census && !core_mode) {
+        if (std::atomic_ref<u8>(threads[t].spin_yield).load(std::memory_order_relaxed) != 2) return;
+        std::atomic_ref<u8>(threads[t].spin_yield).store(0, std::memory_order_relaxed);
+        if (frames >= profile_from && frames < profile_to) ++spin_hits[t][threads[t].regs.pc];
+        return;
+    }
     if (!microsleep_ticks || core_mode || std::atomic_ref<u8>(threads[t].spin_yield).load(std::memory_order_relaxed) != 2) return;
     std::atomic_ref<u8>(threads[t].spin_yield).store(0, std::memory_order_relaxed);
     ++microsleeps[t];
@@ -2291,6 +2301,7 @@ void core::run_free(u64 budget) {
                 microsleep_ticks = us ? host_clock.counter_hz * std::strtoull(us, nullptr, 10) / 1'000'000 : 0;
                 microsleep_armed_at.fill(0);
                 microsleeps.fill(0);
+                spin_census = test_env("XBOX360_SPIN_CENSUS") != nullptr;
             }
             kicks_off = test_env("XBOX360_NO_KICKS") != nullptr;
             if (const char *j = test_env("XBOX360_JITTER")) {
@@ -5328,6 +5339,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         return true;
     }
     if (call == native_call::yield_now) {
+        if (c.regs.pir < THREADS && static_cast<u32>(c.regs.lr) != YIELD_NOW_FROM_DELAY) ++yield_now_calls[c.regs.pir];
         // NtYieldExecution(): from the sixteenth this thread makes with less than a millisecond between them, each waits
         // first, an interrupt (its bell) ending the wait.
         // (Not the one a zero-length KeDelayExecutionThread makes itself: that delay has its own wait, delay_yield, and its
@@ -5363,6 +5375,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                 std::memcpy(&interval, ram + t.physical, 8);
                 if (!interval) {
                     const u32 th = c.regs.pir;
+                    ++delay_zero_calls[th];
                     const u64 now = host_clock.counter();
                     // The poll park: the loop this yield came from, its site found (or made) on the back chain.
                     if (poll_park) {
@@ -5531,6 +5544,7 @@ void core::profile_begin() {
     for (u32 t = 0; t < THREADS; ++t)
         for (u32 v = 0; v <= 32; ++v) irq_taken_printed[t][v] = irq_taken[t][v].load(std::memory_order_relaxed);
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
+    for (u32 t = 0; t < THREADS; ++t) profile_waits[t] = waits_of(t);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
     for (u32 k = 0; k < 8; ++k) profile_capture_parts[k] = xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed);
     {
@@ -5648,6 +5662,35 @@ void core::profile_end() {
         const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
         std::fprintf(stderr, "[xbox360 profile] %.1f s: the command processor's recording %.1f ms a second, copying %.1f MB a second\n",
                      secs, 1000.0 * ticks / hz / secs, bytes / 1e6 / secs);
+        // XBOX360_SPIN_CENSUS: the spin hints met, by address, each thread's a second.
+        if (spin_census) {
+            std::unordered_map<u64, std::array<u64, THREADS>> by_pc;
+            for (u32 t = 0; t < THREADS; ++t)
+                for (const auto &[pc, n] : spin_hits[t]) by_pc[pc][t] += n;
+            std::vector<std::pair<u64, std::array<u64, THREADS>>> rows(by_pc.begin(), by_pc.end());
+            const auto total = [](const std::array<u64, THREADS> &a) {
+                u64 sum = 0;
+                for (u64 n : a) sum += n;
+                return sum;
+            };
+            std::sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) { return total(a.second) > total(b.second); });
+            std::fprintf(stderr, "[xbox360 profile] spin hints met a second, by the address after them (threads 0-5), %zu addresses:\n", rows.size());
+            for (size_t k = 0; k < rows.size() && k < 24; ++k) {
+                std::fprintf(stderr, "[xbox360 profile]   %08llx:", static_cast<unsigned long long>(rows[k].first));
+                for (u64 n : rows[k].second) std::fprintf(stderr, " %.0f", static_cast<double>(n) / secs);
+                std::fprintf(stderr, "\n");
+            }
+        }
+        // Each guest thread's waits a second over the profile (read without locks: a diagnostic).
+        for (u32 t = 0; t < THREADS; ++t) {
+            const auto now_of = waits_of(t);
+            std::array<double, 11> d{};
+            for (u32 k = 0; k < 11; ++k) d[k] = static_cast<double>(now_of[k] - profile_waits[t][k]) / secs;
+            const double ms = 1000.0 / static_cast<double>(host_clock.counter_hz);
+            std::fprintf(stderr, "[xbox360 profile]   thread %u a second: %.0f yields (NtYieldExecution), %.0f zero-length delays, %.0f yield sleeps (%.0f ms); "
+                                 "%.0f GPU-wait parks (%.0f ms), %.0f poll parks (%.0f ms), %.0f waiting-loop parks (%.0f ms); %.0f ms with a spin hint\n",
+                         t, d[0], d[1], d[2], d[3] * ms, d[4], d[5] * ms, d[6], d[7] * ms, d[8], d[9] * ms, d[10]);
+        }
         std::array<double, 8> part{};
         for (u32 k = 0; k < 8; ++k)
             part[k] = 1000.0 * static_cast<double>(xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed) - profile_capture_parts[k]) / hz / secs;
