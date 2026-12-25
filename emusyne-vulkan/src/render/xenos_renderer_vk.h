@@ -1106,6 +1106,22 @@ private:
     void census_pass(u32 kind, VkExtent2D extent, const target *const *attachments, u32 count);
     void submit_start();
     bool await_submitted(const in_flight &slot, u64 timeout_ns);
+    // A fence waited for without limit, on the render thread; false where the device is lost (vk_context::device_lost).
+    // A lost device's fences need never signal, and on AMD's driver for Windows neither a wait for one nor its status
+    // says that it is lost (VK_TIMEOUT, VK_NOT_READY): only a submission does. So a fence that has not passed in a quarter
+    // of a second has the queue asked with an empty submission, each quarter of a second until it passes. fence_lost: that
+    // question, from any thread (the fence watch's too).
+    bool wait_fence(VkFence fence);
+    bool fence_lost(VkFence fence);
+    // The queue's: Vulkan has one thread at a time submit to it, and they are the submissions' thread, the render thread
+    // (after submit_drain) and whichever thread asks fence_lost. Held for each submission, not for a wait.
+    std::mutex queue_lock;
+    // A one-shot command buffer of the context's submitted and waited for (vk_context::end_oneshot), the queue held.
+    void end_oneshot(VkCommandBuffer cb);
+    // The queue's work so far waited for, on the render thread. (Not vkQueueWaitIdle, which need not return where the
+    // device is lost during it: a fence of an empty submission, which signals after everything submitted before it.)
+    void queue_idle();
+    VkFence idle_fence{};
     void submit_stop();
     void submit_drain();
     // A slot's command buffer begun for its batch, kept by the recorder where there is one; and one not to be submitted after all:

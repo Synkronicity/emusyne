@@ -18,6 +18,9 @@ class fence_watch {
 public:
     // Called on that thread each time a watched fence has passed; set before the first watch().
     std::function<void()> passed;
+    // Where set (before the first watch()): asked each quarter of a second a watched fence has not passed, whether to give it
+    // up as passed (the device lost: a fence given to a submission that failed never signals).
+    std::function<bool(VkFence)> given_up;
 
     ~fence_watch() { end(); }
     // The thread ended, its last call of `passed` over; the next watch() starts another.
@@ -61,7 +64,9 @@ private:
             if (!watched) return;
             const VkFence fence = watched;
             held.unlock();
-            vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+            if (!given_up) vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+            else
+                while (vkWaitForFences(device, 1, &fence, VK_TRUE, 250'000'000) == VK_TIMEOUT && !given_up(fence)) {}
             held.lock();
             watched = VK_NULL_HANDLE;
             ended.notify_all();
