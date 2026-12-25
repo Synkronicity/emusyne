@@ -2296,8 +2296,18 @@ void core::run_free(u64 budget) {
                                          "XBOX360_DEC_ARM_RUNNING on) and the device thread's timeline: six host threads as before\n");
             }
             core_split = core_mode && asked == 4 ? 1 : 0;
+            // The slice: 25 us on macOS (100 until 2026-12-25), 100 elsewhere. At 100, Skyrim's rendezvous of its threads at
+            // its first load was missed now and then and the game stood still (2 of 25 runs at 100, none of 18 and of three
+            // 29-disc sweeps at 25); the shorter turns cost 0.2-0.8% of one host core more there (X360_SWEEP.md, 2026-12-24
+            // night). Every number is the Mac's (HVF): a turn's end costs more under WHP and KVM, so the other hosts keep
+            // 100 until 25 has been measured on them.
+#if defined(__APPLE__)
+            constexpr u64 slice_us = 25;
+#else
+            constexpr u64 slice_us = 100;
+#endif
             const char *slice = test_env("XBOX360_CORE_SLICE_US");
-            core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : 100) / 1'000'000;
+            core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : slice_us) / 1'000'000;
             core_timer_at = core_slice_end = {};
             // Every thread taken as runnable until its first turn: a core's first turn ended only at its slice. Taken
             // as idle, that turn had no end but a kick or its timer, and where free running began inside a rendezvous
