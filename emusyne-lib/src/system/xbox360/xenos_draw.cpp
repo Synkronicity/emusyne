@@ -855,7 +855,9 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         fetch_indices(s.program, met, s.fetch_index);
         s.fetch_index_met = met, s.fetch_index_known = true;
     }
-    // XBOX360_FETCH_FLAGS=0 (a test switch): a comparison's index taken as not known, as before.
+    // XBOX360_FETCH_FLAGS=0 (a test switch): a fetch by a comparison's result or by a fetched integer takes its buffer whole.
+    // (Not quite as before the kinds: the draw's other slots are still ranged one by one, where one such fetch had made every
+    // buffer of the draw whole.)
     static const bool flags = !(test_env("XBOX360_FETCH_FLAGS") && test_env("XBOX360_FETCH_FLAGS")[0] == '0');
     const bool ranged = index_range(out, lo, hi);
     // (A bit a slot; `first` and `end` those of the slots used alone: a draw has a few of the 96.)
