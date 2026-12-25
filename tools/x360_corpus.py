@@ -2,8 +2,11 @@
 """Xbox 360 draw-dump corpus: Xenos dumps replayed headless and compared with their baselines.
 
   x360_corpus.py add NAME DUMP [--bin BIN]     copy DUMP in as NAME, replay it, keep that as its baseline
-  x360_corpus.py check [--bin BIN] [--only SUBSTR] [--pngs]
-                                                replay each dump; report what differs from its baseline
+  x360_corpus.py check [--bin BIN] [--only SUBSTR] [--pngs] [--env VAR=VALUE]... [--to DIR]
+                                                replay each dump; report what differs from its baseline.
+                                                --pngs: its pictures written and compared too (see below);
+                                                --env: a variable for the replay (a switch under test);
+                                                --to: the replays go to DIR/NAME, not CORPUS/NAME/check
   x360_corpus.py accept NAME [NAME...]          the last check's results become the baseline
   x360_corpus.py trim IN OUT --from FRAME [--to FRAME]
                                                 a dump cut to those frames: the first event kept
@@ -18,6 +21,12 @@ destination afterwards) and each frame's front buffer as a PNG. The same build r
 same every time, so any line that differs from the baseline is a change in what the capture or the
 renderer makes of the guest's draws: a regression, or an improvement to accept.
 
+The lines alone do not see every change: a resolve whose bytes are kept on the GPU and put off until read has a
+hash of 0, so a change in what was drawn can leave every line the same. The pictures see it. check --pngs compares
+each front-buffer PNG with the baseline's and counts the pixels that differ (2026-12-25: tests before the pixel
+shader changed 30 of 45 pictures of rotr-ridge-200 on an Apple GPU with not one line different). The same build
+replays a dump to the same pictures every time; a build whose two replays differ is itself the finding.
+
 The corpus: CORPUS/NAME.x3d (and NAME.x3d.seeds, EDRAM as the dump began, where it has them), its baseline CORPUS/NAME/results.txt and front-buffer PNGs, and the
 last check's under CORPUS/NAME/check/. CORPUS is X360_CORPUS or ~/Documents/emu/corpus/x360.
 """
@@ -28,12 +37,12 @@ CORPUS = Path(os.environ.get("X360_CORPUS", str(Path.home() / "Documents/emu/cor
 DEFAULT_BIN = Path.home() / "dev/emusyne-x360/cmake-build-xbox360/emusyne-headless/emusyne-headless"
 
 
-def replay(binary, dump, out, pngs=True):
+def replay(binary, dump, out, pngs=True, env=()):
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
     run = subprocess.run(["nice", "-n", "5", str(binary), "xenos-replay", str(dump), str(out), "all" if pngs else "none"],
-                         capture_output=True, text=True, timeout=1800)
+                         capture_output=True, text=True, timeout=1800, env={**os.environ, **dict(e.split("=", 1) for e in env)})
     (out / "replay.log").write_text(run.stdout + run.stderr)
     return run.returncode, out / "results.txt"
 
@@ -51,6 +60,36 @@ def compare(base, now):
         if b.get(key) != n.get(key):
             out.append((b.get(key, "(none)"), n.get(key, "(none)")))
     return out
+
+
+def pictures(base, now):
+    """The baseline's PNGs against a replay's: (how many, how many differ or are missing, pixels differing, the largest
+    step of 255); the pixel counts are 0 where PIL or numpy is not installed."""
+    names = sorted(f.name for f in base.glob("*.png"))
+    differ = pixels = largest = 0
+    for name in names:
+        a, b = base / name, now / name
+        if not b.exists():
+            differ += 1
+            continue
+        if a.read_bytes() == b.read_bytes():
+            continue
+        try:
+            import numpy as np
+            from PIL import Image
+            x, y = (np.asarray(Image.open(f).convert("RGB")).astype(int) for f in (a, b))
+            if x.shape != y.shape:
+                differ += 1
+                continue
+            d = abs(x - y).max(-1)
+            if not d.any():
+                continue  # the same picture written as other bytes
+            pixels += int((d > 0).sum())
+            largest = max(largest, int(d.max()))
+        except ImportError:
+            pass
+        differ += 1
+    return len(names), differ, pixels, largest
 
 
 def cmd_add(args):
@@ -74,16 +113,21 @@ def cmd_check(args):
         name = dump.stem
         if args.only and args.only not in name:
             continue
-        rc, results = replay(args.bin, dump, CORPUS / name / "check", args.pngs)
+        out = Path(args.to) / name if args.to else CORPUS / name / "check"
+        rc, results = replay(args.bin, dump, out, args.pngs, args.env)
         diffs = compare(lines(CORPUS / name / "results.txt"), lines(results))
-        if not diffs:
-            print(f"{name}: same ({len(lines(results))} events)")
+        count, differ, pixels, largest = pictures(CORPUS / name, out) if args.pngs else (0, 0, 0, 0)
+        if not diffs and not differ:
+            print(f"{name}: same ({len(lines(results))} events" + (f", {count} pictures)" if args.pngs else ")"))
             continue
         failed += 1
-        print(f"{name}: {len(diffs)} lines differ (exit {rc}); the first:")
-        for b, n in diffs[:8]:
-            print(f"  was: {b}\n  now: {n}")
-        print(f"  PNGs: baseline {CORPUS / name}, now {CORPUS / name / 'check'}")
+        if differ:
+            print(f"{name}: {differ} of {count} pictures differ ({pixels} pixels, the largest step {largest} of 255)")
+        if diffs:
+            print(f"{name}: {len(diffs)} lines differ (exit {rc}); the first:")
+            for b, n in diffs[:8]:
+                print(f"  was: {b}\n  now: {n}")
+        print(f"  PNGs: baseline {CORPUS / name}, now {out}")
     return 1 if failed else 0
 
 
@@ -171,6 +215,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add"); a.add_argument("name"); a.add_argument("dump"); a.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     c = sub.add_parser("check"); c.add_argument("--bin", type=Path, default=DEFAULT_BIN); c.add_argument("--only"); c.add_argument("--pngs", action="store_true")
+    c.add_argument("--env", action="append", default=[], metavar="VAR=VALUE"); c.add_argument("--to", metavar="DIR")
     r = sub.add_parser("accept"); r.add_argument("names", nargs="+")
     t = sub.add_parser("trim"); t.add_argument("input"); t.add_argument("output")
     t.add_argument("--from", dest="frm", type=int, required=True); t.add_argument("--to", type=int)

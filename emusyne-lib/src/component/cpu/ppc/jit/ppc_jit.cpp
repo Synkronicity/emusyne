@@ -364,6 +364,26 @@ void *a64_mode_stub(const layout &L) {
         far_load(a, 1, TH, L.th_native_modes, 8);
         a.add_imm(1, 1, 1);
         far_store(a, 1, TH, L.th_native_modes, 8);
+        // FPSCR[RN] other than the one the host's FPCR is in (mtfsf): the FPCR in it, FPCR.RMode (bits 22-23: nearest, up, down,
+        // zero) from RN (nearest, zero, up, down), and the thread's record of both (ci::engine::enter's, chain_fpcr_back's).
+        if (L.th_rounding) {
+            far_load(a, T2, CPU, L.fpscr, 4);
+            a.and_imm(T2, T2, 3, false);
+            far_load(a, 1, TH, L.th_rounding, 4);
+            a.cmp(T2, 1, false);
+            const u32 same_rn = a.b_cond(EQ);
+            far_store(a, T2, TH, L.th_rounding, 4);
+            a.movz(T3, 0x9c, 0, false); // RMode of RN 3, 2, 1, 0: 10 01 11 00
+            a.lsl_imm(T2, T2, 1, false);
+            a.lsrv(T3, T3, T2, false);
+            a.and_imm(T3, T3, 3, false);
+            far_load(a, 1, TH, L.th_fpcr, 8);
+            a.and_imm(1, 1, ~(3ull << 22));
+            a.orr(1, 1, T3, true, 0, 22);
+            far_store(a, 1, TH, L.th_fpcr, 8);
+            a.msr_fpcr(1);
+            a.bind(same_rn, a.pos());
+        }
         // The run state: w1 = FP off | VMX off << 1 (ci::fp_off and vec_off).
         a.lsr_imm(1, MSR, static_cast<u32>(std::countr_zero(MSR_FP)));
         a.mvn(1, 1, false);
@@ -2643,10 +2663,17 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
         const u32 same = a.b_cond(EQ);
         write_back();
         refund(index); // everything after it
-        store_pc(T0, sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull));
-        a.mov_imm(T0, L.exit_mode);
-        a.str_off(T0, RS, L.rs_exit, 1);
-        leave();
+        if (const u64 after = sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull); native_modes() && L.th_rounding && !(keyed && after >> 31)) {
+            // On through a64_mode_stub, which chooses the run state again (NI) and sets the host's FPCR (RN).
+            a.ldr_off(T0, CPU, L.msr, 8);
+            full_pc(T1, after);
+            enter_mode();
+        } else {
+            store_pc(T0, sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull));
+            a.mov_imm(T0, L.exit_mode);
+            a.str_off(T0, RS, L.rs_exit, 1);
+            leave();
+        }
         a.bind(same, a.pos());
         return result::done;
     }
