@@ -430,6 +430,104 @@ bool fetches_by_vertex_index(const UCODE::program &p, u64 met) {
     return true;
 }
 
+} // namespace
+
+// A format's components (0: not known here), and whether it holds whole numbers a fetch may read as integers.
+static constexpr u32 fetch_components(u32 format) {
+    switch (format) {
+        case 33: case 36: return 1;
+        case 25: case 31: case 34: case 37: return 2;
+        case 16: case 17: case 57: return 3;
+        case 6: case 7: case 26: case 32: case 35: case 38: return 4;
+        default: return 0;
+    }
+}
+static constexpr bool fetch_whole_numbers(u32 format) { return format == 6 || format == 25 || format == 26 || (format >= 33 && format <= 35); }
+
+void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds) {
+    kinds.clear();
+    // What each temporary's component holds, as far as a fetch's index goes.
+    std::array<std::array<fetch_index, 4>, 64> held{};
+    held[0][0] = {FETCH_BY_VERTEX, 0, 0};
+    u32 depth = 0;
+    // A write that may not happen (predicated, jumped over, or in a loop whose earlier turns a fetch may follow) leaves
+    // the component known only where it held the same before.
+    const auto write = [&](u32 r, u32 c, fetch_index to, bool sure) {
+        if (r >= held.size()) return;
+        fetch_index &h = held[r][c];
+        h = (sure && !depth) || h == to ? to : fetch_index{};
+    };
+    const auto flag_vector = [](u32 op) { return op == UCODE::V_SEQ || op == UCODE::V_SGT || op == UCODE::V_SGE || op == UCODE::V_SNE; };
+    const auto flag_scalar = [](u32 op) { return op >= 7 && op <= 10; }; // seqs, sgts, sges, snes
+    constexpr fetch_index FLAG{FETCH_BY_FLAG, 0, 0};
+    for (const auto &st : p.steps) {
+        const bool runs = UCODE::runs(st, met);
+        const bool sure = !st.predicated && !st.saved;
+        if (st.what == UCODE::step::kind::vertex_fetch) {
+            fetch_index mine{};
+            if (runs) {
+                const auto &f = st.vfetch;
+                if (!depth && f.src_reg < held.size()) mine = held[f.src_reg][f.src_component & 3];
+                const u32 count = fetch_components(f.format);
+                const bool whole = fetch_whole_numbers(f.format);
+                for (u32 c = 0; c < 4; ++c) {
+                    const u8 from = f.dst_swizzle[c];
+                    if (from == UCODE::KEEP) continue;
+                    fetch_index to{};
+                    if (from == UCODE::ZERO || from == UCODE::ONE || (from < 4 && count && from >= count)) to = FLAG;
+                    else if (from < 4 && whole && !f.integer && !f.is_signed) to = FLAG;
+                    else if (from < 4 && whole && f.integer && mine.kind == FETCH_BY_VERTEX && sure && !depth && kinds.size() < 0xffff)
+                        to = {FETCH_BY_FETCHED, from, static_cast<u16>(kinds.size())};
+                    write(f.dst_reg, c, to, sure);
+                }
+            }
+            kinds.push_back(mine);
+            continue;
+        }
+        if (!runs) continue;
+        switch (st.what) {
+            case UCODE::step::kind::texture_fetch:
+                for (u32 c = 0; c < 4; ++c)
+                    if (st.tfetch.dst_swizzle[c] != UCODE::KEEP) write(st.tfetch.dst_reg, c, {}, sure);
+                break;
+            case UCODE::step::kind::alu:
+                if (st.op.exporting) break;
+                for (u32 c = 0; c < 4; ++c)
+                    if ((st.op.vector_mask >> c) & 1) write(st.op.vector_dest, c, flag_vector(st.op.vector_op) ? FLAG : fetch_index{}, sure);
+                for (u32 c = 0; c < 4; ++c)
+                    if ((st.op.scalar_mask >> c) & 1) write(st.op.scalar_dest, c, flag_scalar(st.op.scalar_op) ? FLAG : fetch_index{}, sure);
+                break;
+            case UCODE::step::kind::loop_start: ++depth; break;
+            case UCODE::step::kind::loop_end: --depth; break;
+            default: break;
+        }
+    }
+}
+
+bool fetched_extent(const u8 *ram, u64 ram_bytes, u32 words, u32 endian, u32 stride, u32 offset, u32 format, bool is_signed, u32 component, u32 lo, u32 hi,
+                    i64 &least, i64 &most) {
+    if (!fetch_whole_numbers(format) || component >= fetch_components(format) || hi < lo || hi - lo > 65536) return false;
+    // Its word of the element, the field's low bit there and its width.
+    const u32 word = format == 26 ? component / 2 : format >= 33 ? component : 0;
+    const u32 bits = format == 6 ? 8 : format >= 33 ? 32 : 16, shift = format == 6 ? 8 * component : format >= 33 ? 0 : 16 * (component & 1);
+    least = INT64_MAX, most = INT64_MIN;
+    for (u64 v = lo; v <= hi; ++v) {
+        const u64 at = v * stride + offset + word;
+        u32 w = 0; // (past the stream's size the fetch reads 0)
+        if (at < words) {
+            if (4 * at + 4 > ram_bytes) return false;
+            std::memcpy(&w, ram + 4 * at, 4);
+            w = swap(w, endian);
+        }
+        const u32 field = bits == 32 ? w : (w >> shift) & ((1u << bits) - 1);
+        const i64 value = !is_signed ? i64{field} : bits == 32 ? i64{static_cast<i32>(field)} : i64{static_cast<i32>(field << (32 - bits)) >> (32 - bits)};
+        least = std::min(least, value), most = std::max(most, value);
+    }
+    return true;
+}
+
+namespace {
+
 // The vertex indices a draw reaches, VGT_INDX_OFFSET added (xenos.vert adds it to every index):
 // its indices' least and greatest, decoded as the renderer decodes them (24 bits, a reset index
 // left out where restart is on), or those it generates. False where it reaches none.
@@ -581,9 +679,10 @@ u64 kept_one_key(texture_index &idx, texture_index::seen_table &run, const u8 *r
             for (const auto &[place, times] : places) top.push_back({times * place.second, place});
             std::sort(top.rbegin(), top.rend());
             const auto ls = log.stats();
-            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled, %llu watched, %llu armings before a session's end",
+            std::fprintf(stderr, "\n[xenos hash]   the write log: %llu sessions, %llu pages folded, %llu cooled (%llu for armings that bought nothing), %llu watched, "
+                                 "%llu armings before a session's end",
                          static_cast<unsigned long long>(ls.sessions), static_cast<unsigned long long>(ls.folded),
-                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.watched_pages),
+                         static_cast<unsigned long long>(ls.cooled), static_cast<unsigned long long>(ls.cooled_idle), static_cast<unsigned long long>(ls.watched_pages),
                          static_cast<unsigned long long>(ls.armed_early));
             std::vector<std::pair<u64, u32>> sp;
             for (const auto &[page, times] : stored_pages) sp.push_back({times, page});
@@ -752,8 +851,13 @@ texture_index::entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
 bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
                    size_t why_size) {
     u32 lo = 0, hi = 0;
-    if (s.by_index < 0 || s.by_index_met != met) s.by_index = fetches_by_vertex_index(s.program, met), s.by_index_met = met;
-    const bool ranged = s.by_index && index_range(out, lo, hi);
+    if (!s.fetch_index_known || s.fetch_index_met != met) {
+        fetch_indices(s.program, met, s.fetch_index);
+        s.fetch_index_met = met, s.fetch_index_known = true;
+    }
+    // XBOX360_FETCH_FLAGS=0 (a test switch): a comparison's index taken as not known, as before.
+    static const bool flags = !(test_env("XBOX360_FETCH_FLAGS") && test_env("XBOX360_FETCH_FLAGS")[0] == '0');
+    const bool ranged = index_range(out, lo, hi);
     // (A bit a slot; `first` and `end` those of the slots used alone: a draw has a few of the 96.)
     std::array<u64, 96> first, end;
     std::array<u32, 3> used{}, whole{};
@@ -767,13 +871,54 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 if (!f(32 * w + static_cast<u32>(std::countr_zero(left)))) return false;
         return true;
     };
-    for (const auto &f : s.vertex_reads) {
+    // The extents found for this draw (fetched_extent): a shader's fetches by one component are several.
+    struct extent {
+        u16 from;
+        u8 component;
+        bool known;
+        u64 least, most;
+    };
+    std::array<extent, 4> extents;
+    u32 extent_count = 0;
+    for (size_t n = 0; n < s.vertex_reads.size(); ++n) {
+        const auto &f = s.vertex_reads[n];
         if (!shader::runs(f.guard, met)) continue;
         if (!vertex_format_known(f.format)) return fail(why, why_size, "a vertex fetch's format", f.format);
         if (f.exp_adjust) return fail(why, why_size, "a vertex fetch's exponent adjust", static_cast<u32>(f.exp_adjust));
         use(f.slot);
-        first[f.slot] = std::min(first[f.slot], u64{lo} * f.stride + f.offset);
-        end[f.slot] = std::max(end[f.slot], u64{hi} * f.stride + f.offset + 4);
+        // The elements this fetch can reach: the draw's own indices, 0 and 1, those an earlier fetch's component names, or
+        // any (the slot whole).
+        const fetch_index by = n < s.fetch_index.size() ? s.fetch_index[n] : fetch_index{};
+        u64 from = 0, to = 0;
+        bool known = false;
+        if (by.kind == FETCH_BY_VERTEX) known = ranged, from = lo, to = hi;
+        else if (by.kind == FETCH_BY_FLAG) known = flags, to = 1;
+        else if (by.kind == FETCH_BY_FETCHED && flags && ranged && by.from < s.vertex_reads.size() && by.from < s.vertex_steps.size()) {
+            const extent *e = nullptr;
+            for (u32 k = 0; k < extent_count && !e; ++k)
+                if (extents[k].from == by.from && extents[k].component == by.component) e = &extents[k];
+            extent found{by.from, by.component, false, 0, 0};
+            if (!e) {
+                // The earlier fetch's stream as RAM holds it (one a pending resolve or export still owes is not read here).
+                const auto &g = s.vertex_reads[by.from];
+                const u32 d0 = out.fetch[2 * g.slot], d1 = out.fetch[2 * g.slot + 1], base = d0 & ~3u, words = (d1 >> 2) & 0xffffff;
+                i64 least = 0, most = 0;
+                if ((d0 & 3) == 3 && u64{base} + 4ull * words <= ram_size && !overlaps_pending(base, 4 * words) &&
+                    fetched_extent(ram + base, ram_size - base, words, d1 & 3, g.stride, g.offset, g.format, s.program.steps[s.vertex_steps[by.from]].vfetch.is_signed,
+                                   by.component, lo, hi, least, most) &&
+                    least >= 0 && most < (i64{1} << 24))
+                    found.known = true, found.least = static_cast<u64>(least), found.most = static_cast<u64>(most);
+                if (extent_count < extents.size()) extents[extent_count++] = found;
+                e = &found;
+            }
+            known = e->known, from = e->least, to = e->most;
+        }
+        if (!known) {
+            whole[f.slot / 32] |= 1u << f.slot % 32;
+            continue;
+        }
+        first[f.slot] = std::min(first[f.slot], from * f.stride + f.offset);
+        end[f.slot] = std::max(end[f.slot], to * f.stride + f.offset + 4);
     }
     if (ps)
         for (const auto &f : ps->vertex_reads) {
@@ -797,7 +942,7 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
         if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
         const u64 words = (d1 >> 2) & 0xffffff;
-        const bool part = ranged && !(whole[slot / 32] >> slot % 32 & 1);
+        const bool part = !(whole[slot / 32] >> slot % 32 & 1);
         const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
         const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
         out.vertex_slots[slot / 32] |= 1u << slot % 32;

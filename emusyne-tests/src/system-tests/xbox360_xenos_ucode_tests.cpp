@@ -75,7 +75,154 @@ const std::vector<u32> NESTED_PS = {0x00000006, 0x20057000, 0x70000001, 0x000010
 
 } // namespace
 
+// How each vertex fetch's index is known (XENOS::fetch_indices): steps written here by hand.
+void fetch_index_kinds() {
+    using namespace XBOX360::XENOS;
+    const auto fetch = [](u32 by_reg, u32 by_component, u32 to_reg, std::array<u8, 4> swizzle = {0, 1, 2, 3}) {
+        U::step s;
+        s.what = U::step::kind::vertex_fetch;
+        s.vfetch.src_reg = by_reg, s.vfetch.src_component = by_component, s.vfetch.dst_reg = to_reg, s.vfetch.dst_swizzle = swizzle;
+        return s;
+    };
+    const auto vector = [](u32 op, u32 to_reg, u32 mask) {
+        U::step s;
+        s.what = U::step::kind::alu;
+        s.op.vector_op = op, s.op.vector_dest = to_reg, s.op.vector_mask = mask, s.op.scalar_op = U::S_RETAIN_PREV;
+        return s;
+    };
+    const auto scalar = [](u32 op, u32 to_reg, u32 mask) {
+        U::step s;
+        s.what = U::step::kind::alu;
+        s.op.vector_op = U::V_MAX, s.op.scalar_op = op, s.op.scalar_dest = to_reg, s.op.scalar_mask = mask;
+        return s;
+    };
+    const auto loop = [](bool start) {
+        U::step s;
+        s.what = start ? U::step::kind::loop_start : U::step::kind::loop_end;
+        return s;
+    };
+    const auto all = [](std::vector<U::step> steps, u64 met = 0) {
+        U::program p;
+        p.steps = std::move(steps);
+        std::vector<fetch_index> k;
+        fetch_indices(p, met, k);
+        return k;
+    };
+    const auto kinds = [&](std::vector<U::step> steps, u64 met = 0) {
+        std::vector<u8> k;
+        for (const fetch_index &f : all(std::move(steps), met)) k.push_back(f.kind);
+        return k;
+    };
+    using K = std::vector<u8>;
+    constexpr u8 V = FETCH_BY_VERTEX, F = FETCH_BY_FLAG, O = FETCH_BY_OTHER;
+    // The vertex's own index until r0.x is written; another register or component is not it.
+    check(kinds({fetch(0, 0, 1), fetch(0, 0, 2), fetch(1, 0, 3), fetch(0, 1, 3)}) == K{V, V, O, O}, "fetches by r0.x, by r1.x and by r0.y");
+    check(kinds({fetch(0, 0, 0, {1, 0, 3, 2}), fetch(0, 0, 1), fetch(0, 3, 1)}) == K{V, O, O}, "r0 written by a fetch: its components are data");
+    check(kinds({fetch(0, 0, 0, {U::KEEP, 0, 1, 2}), fetch(0, 0, 1)}) == K{V, V}, "a fetch that keeps r0.x");
+    // Far Cry 3's records: sgt into every component of r0 (the fetches then by r0.w, z, y and x), and sgts into r0.x.
+    check(kinds({fetch(0, 0, 2), vector(U::V_SGT, 0, 0xf), fetch(0, 3, 1), fetch(0, 2, 7), fetch(0, 1, 8), fetch(0, 0, 6)}) == K{V, F, F, F, F}, "sgt into r0, then fetches by its components");
+    check(kinds({fetch(0, 0, 3), scalar(8, 0, 1), fetch(0, 0, 8), fetch(0, 1, 8)}) == K{V, F, O}, "sgts into r0.x alone");
+    check(kinds({vector(U::V_SEQ, 5, 4), vector(U::V_SNE, 5, 2), scalar(9, 5, 1), fetch(5, 2, 1), fetch(5, 1, 1), fetch(5, 0, 1), fetch(5, 3, 1)}) == K{F, F, F, O}, "seq, sne and sges into r5");
+    // Arithmetic is not a flag; nor is a flag once more is done to it.
+    check(kinds({vector(U::V_MAD, 0, 1), fetch(0, 0, 1)}) == K{O}, "mad into r0.x");
+    check(kinds({vector(U::V_SGT, 0, 1), vector(U::V_ADD, 0, 1), fetch(0, 0, 1)}) == K{O}, "a flag added to");
+    check(kinds({scalar(13, 0, 1), fetch(0, 0, 1)}) == K{O}, "floors into r0.x");
+    // A write that may not happen: known only where both ways agree.
+    {
+        U::step maybe = vector(U::V_SGT, 0, 1);
+        maybe.predicated = true;
+        check(kinds({maybe, fetch(0, 0, 1)}) == K{O}, "a predicated flag over the vertex's index");
+        U::step first = vector(U::V_SGE, 0, 1);
+        check(kinds({first, maybe, fetch(0, 0, 1)}) == K{F}, "a predicated flag over a flag");
+        U::step jumped = vector(U::V_MUL, 0, 1);
+        jumped.saved = 1;
+        check(kinds({first, jumped, fetch(0, 0, 1)}) == K{O}, "arithmetic that may be jumped over");
+    }
+    // Loops: a fetch in one is not known, and a write in one is a write that may not have happened yet.
+    check(kinds({loop(true), fetch(0, 0, 1), loop(false), fetch(0, 0, 2)}) == K{O, V}, "a fetch in a loop");
+    check(kinds({loop(true), vector(U::V_SGT, 0, 1), loop(false), fetch(0, 0, 2)}) == K{O}, "a flag written in a loop");
+    // Steps that do not run are not looked at, and still have their place.
+    {
+        U::step off = vector(U::V_MUL, 0, 1);
+        off.guard = 3;
+        U::step off_fetch = fetch(0, 0, 0);
+        off_fetch.guard = 3;
+        check(kinds({off, off_fetch, fetch(0, 0, 1)}, 0) == K{O, V}, "steps whose guard is not met");
+        check(kinds({off, off_fetch, fetch(0, 0, 1)}, 1ull << 3) == K{O, O}, "the same steps with it met");
+    }
+    // A fetched component as the next fetch's index. Far Cry 3's: 16:16:16:16 integers by the vertex's index into r4 as
+    // y x w z, then the object's record by r4.w: the fetch's own third component (z).
+    {
+        U::step first = fetch(0, 0, 4, {1, 0, 3, 2});
+        first.vfetch.format = 26, first.vfetch.integer = true, first.vfetch.is_signed = true;
+        const auto k = all({first, fetch(4, 3, 2), fetch(4, 0, 2), fetch(0, 0, 5)});
+        check(k.size() == 4 && k[0].kind == V && k[1] == fetch_index{FETCH_BY_FETCHED, 2, 0} && k[2] == fetch_index{FETCH_BY_FETCHED, 1, 0} && k[3].kind == V,
+              "fetches by the components of a 16:16:16:16 integer fetch");
+        // Not from a fetch that was not by the vertex's index itself, a float format, or a predicated one.
+        U::step second = fetch(4, 3, 6);
+        second.vfetch.format = 26, second.vfetch.integer = true;
+        check(kinds({first, second, fetch(6, 0, 1)}) == K{V, FETCH_BY_FETCHED, O}, "a fetch by a value fetched by a fetched value");
+        U::step floats = fetch(0, 0, 4);
+        floats.vfetch.format = 38;
+        check(kinds({floats, fetch(4, 3, 2)}) == K{V, O}, "a fetch by a float component");
+        U::step maybe = first;
+        maybe.predicated = true;
+        check(kinds({maybe, fetch(4, 3, 2)}) == K{V, O}, "a fetch by a predicated fetch's component");
+        // Normalised and unsigned: 0 to 1. Signed and normalised: not known.
+        U::step unit = fetch(0, 0, 4);
+        unit.vfetch.format = 6;
+        check(kinds({unit, fetch(4, 2, 2)}) == K{V, F}, "a fetch by an unsigned normalised component");
+        unit.vfetch.is_signed = true;
+        check(kinds({unit, fetch(4, 2, 2)}) == K{V, O}, "a fetch by a signed normalised component");
+        // Components the format does not have (16:16 has two: z reads 0, w reads 1), and the swizzle's constants.
+        U::step two = fetch(0, 0, 4, {0, 1, 2, 3});
+        two.vfetch.format = 25, two.vfetch.integer = true;
+        check(kinds({two, fetch(4, 2, 2), fetch(4, 3, 2), fetch(4, 1, 2)}) == K{V, F, F, FETCH_BY_FETCHED}, "fetches by the components 16:16 lacks, and one it has");
+        check(kinds({fetch(0, 0, 4, {U::ZERO, U::ONE, 0, 1}), fetch(4, 0, 2), fetch(4, 1, 2)}) == K{V, F, F}, "fetches by a swizzle's 0 and 1");
+    }
+    // The least and greatest of a stream's component (fetched_extent), as the shader's fetch decodes it.
+    {
+        // Three elements of 2 words, big-endian in memory (endian mode 2): 16:16:16:16 at word 0.
+        const auto be = [](std::vector<u32> words) {
+            std::vector<u8> b;
+            for (u32 w : words)
+                for (int i = 3; i >= 0; --i) b.push_back(static_cast<u8>(w >> (8 * i)));
+            return b;
+        };
+        // (x low half of the first word, y its high half, z and w the second word's.)
+        const std::vector<u8> m = be({0x00050001, 0x00070003, 0x00060002, 0xfffe0009, 0x00040008, 0x00010000});
+        i64 lo = 0, hi = 0;
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, false, 0, 0, 2, lo, hi) && lo == 1 && hi == 8, "x of three 16:16:16:16 elements");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, false, 1, 0, 2, lo, hi) && lo == 4 && hi == 6, "y");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, false, 2, 0, 2, lo, hi) && lo == 0 && hi == 9, "z");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, true, 3, 0, 2, lo, hi) && lo == -2 && hi == 7, "w, signed");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, false, 3, 0, 2, lo, hi) && lo == 1 && hi == 0xfffe, "w, unsigned");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, false, 2, 1, 1, lo, hi) && lo == 9 && hi == 9, "the middle element alone");
+        // Past the stream's size the fetch reads 0: counted in.
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, false, 0, 1, 4, lo, hi) && lo == 0 && hi == 8, "elements past the stream's end read 0");
+        // 8:8:8:8 (x the low byte), 16:16 at an offset, and 32-bit words.
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 1, 6, false, 0, 0, 2, lo, hi) && lo == 0 && hi == 9, "8:8:8:8 x at word 1");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 1, 6, false, 2, 0, 2, lo, hi) && lo == 1 && hi == 0xfe, "8:8:8:8 z");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 1, 25, true, 1, 0, 2, lo, hi) && lo == -2 && hi == 7, "16:16 y at word 1, signed");
+        check(fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 34, false, 1, 0, 0, lo, hi) && lo == 0x00070003 && hi == 0x00070003, "32:32 y");
+        // Not a format it reads, a component it lacks, too many elements.
+        check(!fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 38, false, 0, 0, 2, lo, hi), "floats refused");
+        check(!fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 25, false, 2, 0, 2, lo, hi), "16:16's z refused");
+        check(!fetched_extent(m.data(), m.size(), 6, 2, 2, 0, 26, false, 0, 0, 70000, lo, hi), "70,000 elements refused");
+        // No swap (mode 0): the words as the host reads them.
+        const std::vector<u8> le = {0x01, 0x00, 0x05, 0x00, 0x03, 0x00, 0x07, 0x00};
+        check(fetched_extent(le.data(), le.size(), 2, 0, 2, 0, 26, false, 3, 0, 0, lo, hi) && lo == 7, "no swap");
+    }
+    // An export's write is to no temporary.
+    {
+        U::step e = vector(U::V_MUL, 0, 0xf);
+        e.op.exporting = true;
+        check(kinds({e, fetch(0, 0, 1)}) == K{V}, "a write to export register 0");
+    }
+}
+
 int main() {
+    fetch_index_kinds();
     U::program p;
     check(U::parse(VS, false, p, why, sizeof why), "the vertex shader parses");
     check(p.steps.size() == 5, "the vertex shader: two fetches and three ALU instructions");

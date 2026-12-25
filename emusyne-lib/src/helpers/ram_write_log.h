@@ -35,7 +35,7 @@ public:
     [[nodiscard]] uint64_t stamp() { return clock.fetch_add(1, std::memory_order_acq_rel) + 1; }
     [[nodiscard]] bool unwritten(const uint8_t *p, size_t bytes, uint64_t since) const;
     // Why unwritten() would say no (a census's): 0 it would say yes; 1 no session open or out of range; 2 a page
-    // cooling (dirty in too many sessions running: not watched for a while); 3 a page not watched (dirty as the
+    // cooling (dirty in too many sessions running, or armed again and again for nothing: not watched for a while); 3 a page not watched (dirty as the
     // session began, or never watched); 4 a page watched this session, not armed till its end; 5 a store caught
     // on a page since it was armed; 6 a page marked since `since` (folded in, or noted).
     [[nodiscard]] int untrusted_why(const uint8_t *p, size_t bytes, uint64_t since) const;
@@ -68,7 +68,7 @@ public:
         }
     }
     static constexpr uint64_t UNARMED = ~uint64_t{0} - 1, WRITTEN = ~uint64_t{0};
-    struct stats_t { uint64_t sessions, folded, cooled, watched_pages, armed_early; };
+    struct stats_t { uint64_t sessions, folded, cooled, watched_pages, armed_early, cooled_idle; };
     [[nodiscard]] stats_t stats() const;
 
 private:
@@ -86,11 +86,16 @@ private:
     std::vector<uint64_t> watched, fetched, to_rearm;
     std::vector<uint32_t> last_dirty, cool_until;
     std::vector<uint8_t> streak;
-    // How often a page not trusted was asked to be watched in the session `asked_in` (armed marks: watch).
-    std::vector<uint32_t> asked_in;
-    std::vector<uint8_t> asked;
+    // The bytes of a page not trusted that reads asked to be watched in the session `asked_in` (armed marks: watch): what
+    // was hashed of it for want of trust.
+    std::vector<uint32_t> asked_in, asked;
+    // Armed marks: whether a read has been vouched for on the page since it was armed (unwritten said yes: the caller's
+    // thread's alone), how many armings running a store ended with none (idle_arms), and how long its cooling for that
+    // has grown (cool_level: cool_sessions << it).
+    mutable std::vector<uint8_t> vouched;
+    std::vector<uint8_t> idle_arms, cool_level;
     void arm();
-    uint64_t sessions{}, folded{}, cooled{}, armed_early{};
+    uint64_t sessions{}, folded{}, cooled{}, armed_early{}, cooled_idle{};
 };
 extern ram_write_log &g_ram_write_log;
 }

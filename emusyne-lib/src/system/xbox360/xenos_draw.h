@@ -104,11 +104,42 @@ struct shader {
     mutable std::array<u32, UCODE::BOOL_COUNT> met_for{};
     mutable u64 last_met{};
     mutable bool met_known{};
-    // fetches_by_vertex_index's last answer, and the guards met it was for (the command processor's thread's alone).
-    mutable u64 by_index_met{};
-    mutable i8 by_index{-1};
+    // fetch_indices' last answer (a kind a vertex_reads entry), and the guards met it was for (the command processor's
+    // thread's alone).
+    mutable u64 fetch_index_met{};
+    mutable bool fetch_index_known{};
+    mutable std::vector<struct fetch_index> fetch_index;
     u64 hash{};
 };
+// How a vertex fetch's index is known, for the part of its buffer a draw can reach.
+//  - BY_VERTEX: the vertex's own (r0.x as the vertex shader starts, nothing written to it before the fetch): the draw's
+//    index range.
+//  - BY_FLAG: a comparison's result (seq, sgt, sge or sne, vector or scalar: 0.0 or 1.0), so elements 0 and 1. Far Cry 3
+//    reads each object's record so, by an index its compiler made as sgt(-|x|, 0), from wherever in a 128 KB buffer of
+//    such records the fetch constant points. Taken whole, every draw copied what was left of that buffer, and the
+//    records written since made each copy a new one: 650 MB a second, 276 of the 442 ms a second its recording took.
+//    A component a fetch does not have (0, 0, 0 and 1), a ZERO or ONE of its swizzle, and one of an unsigned normalised
+//    whole-number format (0 to 1) are flags as well.
+//  - BY_FETCHED: a component of an earlier fetch that was itself by the vertex's own index, of a whole-number format read
+//    as integers (8:8:8:8, 16:16, 16:16:16:16, 32 to 32:32:32:32): the least and greatest of that component over the
+//    draw's vertices (fetched_extent). Far Cry 3 draws several objects in one batch, each vertex carrying its object's
+//    number beside its position (the fourth 16-bit word), and reads that object's record by it.
+//  - BY_OTHER: not known (arithmetic, a float, a fetch in a loop): the buffer whole.
+enum : u8 { FETCH_BY_VERTEX, FETCH_BY_FLAG, FETCH_BY_FETCHED, FETCH_BY_OTHER };
+struct fetch_index {
+    u8 kind{FETCH_BY_OTHER};
+    u8 component{}; // BY_FETCHED: which of the earlier fetch's own components (0 x to 3 w)
+    u16 from{};     // BY_FETCHED: that fetch's number among the program's vertex fetches
+    bool operator==(const fetch_index &) const = default;
+};
+// Each vertex fetch step's index, in the program's order (one a step, those that do not run under `met` too: BY_OTHER).
+void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds);
+// The least and greatest of component `component` of a stream's elements lo to hi, as the vertex shader's fetch reads them
+// (xenos_vertex_fetch.glsl: integers, x from the first word's low end; past the stream's `words`, 0): the stream at `ram`,
+// its fetch constant's endian mode. False where the format is not one of BY_FETCHED's or the elements are too many.
+bool fetched_extent(const u8 *ram, u64 ram_bytes, u32 words, u32 endian, u32 stride, u32 offset, u32 format, bool is_signed, u32 component, u32 lo, u32 hi,
+                    i64 &least, i64 &most);
+
 // The machine's: parsed once, kept and shared (xenos_draw.cpp). parse_shader: a parse of one's own,
 // for a host thread (a shader pack's), whose blocks must not be freed in the VM.
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words);

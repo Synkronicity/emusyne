@@ -30,6 +30,7 @@
 #include "helpers/sys_interface.h"
 #include "xbox360_audio.h"
 #include "xbox360_disc_reader.h"
+#include "xbox360_wait_loop.h"
 #include "xbox360_xma.h"
 #include "xbox360_bar_registers.h"
 #include "xbox360_ethernet.h"
@@ -205,7 +206,6 @@ struct core final : jsm_system {
     // Which field each flip's picture is for and when it is seen, in real time (flip_catcher). XBOX360_FLIP_CATCHER=0: every
     // flip by its own time against its field's scanout alone. display_follows: the frontend's display has a variable refresh.
     flip_catcher catcher;
-    blank_wait blanks; // catcher_lock's too
     std::mutex catcher_lock;
     std::atomic<bool> display_follows{false};
     [[nodiscard]] u64 steady_at(u64 machine) const; // a machine time on the host's steady clock, ns
@@ -472,6 +472,93 @@ struct core final : jsm_system {
     // event or this host counter (0: not parked), from park_began, its core's host thread running the
     // other thread meanwhile.
     std::array<u64, THREADS> park_until{}, park_began{};
+    // Waiting loops (xbox360_wait_loop.h; free running, on unless XBOX360_WAIT_LOOPS=0): a thread in a loop it can only wait in
+    // parks (park_until, as a poll park in core_mode; in both modes here) until a byte the loop read or stored differs, an
+    // interrupt is there for it, or poll_most passes; it then runs on from where it stood. Looked for (wait_begin) where the
+    // thread's interrupts keep landing on the same few addresses (wait_round, once a millisecond, on the timeline's thread:
+    // nothing in native code, nothing for a thread at work), and soon after each such park, since most of those only had the
+    // kernel's clock interrupt to take: a few looks (wait_tries), each twice as long after the last (wait_delay), the first
+    // ones finding the thread still in the interrupt's handler. The bytes are read again every poll_check; the GPU's writes to
+    // memory wake it at once, and a store-conditional to one of its doublewords (wait_lines, then wait_keys) ends the park
+    // whatever the bytes hold then (wait_touched): a lock let go and taken again in between is one the loop would have seen.
+    bool wait_loops_on{};
+    std::array<wait_loop, THREADS> wait_loops{};
+    std::atomic<u32> wait_parked{0}; // a bit each: the threads parked in one
+    std::array<std::atomic<u64>, THREADS> wait_lines{};
+    std::array<std::atomic<u8>, THREADS> wait_ask{};
+    std::array<u64, THREADS> wait_look_at{}, wait_pc{}, wait_delay{};
+    std::array<u8, THREADS> wait_tries{};
+    std::array<bool, THREADS> wait_from_ask{};
+    std::atomic<u32> wait_touched{0};
+    std::array<std::array<std::atomic<u32>, wait_loop::MOST_WORDS>, THREADS> wait_keys{}; // each word's doubleword in RAM
+    std::array<std::atomic<u32>, THREADS> wait_key_count{};
+    // The loop's own park (WAIT_CALL_BASE + n over wait_loop::site, put there once a look has found the loop): from then on
+    // the loop itself asks, each round, whether its thread only waits (wait_call), so one woken for an interrupt parks again
+    // at its first round after the handler, with no timed looks. A look that finds none keeps that thread's calls quiet for
+    // 25 us, twice as long each time (1.6 ms at most). A call whose last 65,536 meetings parked its threads under 2 us each
+    // on average is taken out again and its address left alone: a loop that mostly works (the kernel's spin locks, met at
+    // every acquire: 12 million times a run of Rise of the Tomb Raider for 1.7 s parked), which the call would only cost.
+    struct wait_site {
+        u64 ea{};
+        u32 physical{}, displaced{};
+        std::atomic<u32> steps{0}; // the longest round found through it
+        std::atomic<u64> hits{0}, parks{0}, ticks{0}, ticks_then{0}; // (ticks: the host counter's, parked through it)
+        std::atomic<bool> retired{false};
+    };
+    std::array<wait_site, WAIT_SITES> wait_sites{};
+    std::atomic<u32> wait_site_count{0};
+    std::array<u64, THREADS> wait_quiet_until{};
+    std::array<u8, THREADS> wait_quiet_shift{};
+    std::array<u32, THREADS> wait_at_site{}; // its last park's loop has its own call (its number + 1): no timed looks after it
+    std::array<std::atomic<u64>, THREADS> wait_parked_at{};
+    // The look and, where the thread only waits, the park's fields (free_turn then passes it by).
+    bool wait_park(PPC::core &c, u64 now, u32 most);
+    u32 wait_site_install(const wait_loop &w); // (its number + 1; 0: none)
+    void wait_site_retire(u32 n);
+    bool wait_call(PPC::core &c, u32 n, u64 &cycles);
+    // The thread's looks from now: `tries` of them, the first after `us`.
+    void wait_look_soon(u32 t, u64 now, u32 tries, u32 us) {
+        wait_tries[t] = static_cast<u8>(tries);
+        wait_delay[t] = host_clock.counter_hz * us / 1'000'000;
+        wait_look_at[t] = now + wait_delay[t];
+    }
+    // Thread t's park, if it has one, dropped (the thread stopped or suspended meanwhile: it starts afresh).
+    void park_drop(u32 t);
+    // wait_round's: the last addresses interrupted at, the interrupts counted, and the addresses found to be no such loop's, left
+    // alone till a time that doubles.
+    struct wait_sample {
+        std::array<u64, 8> pcs{};
+        u32 next{};
+        u64 taken{};
+    };
+    std::array<wait_sample, THREADS> wait_samples{};
+    struct wait_not {
+        std::atomic<u64> pc{0}, until{0};
+        std::atomic<u32> shift{0};
+    };
+    std::array<std::array<wait_not, 32>, THREADS> wait_nots{};
+    std::array<std::atomic<u64>, THREADS> wait_asked_for{};
+    u64 wait_round_at{};
+    // By loop (its lowest address in the title, or in the kernel where it has none there): its parks, host ticks, the longest,
+    // and how they ended (a byte that differs, an interrupt, the limit, anything else). Under wait_lock.
+    struct wait_count {
+        u64 parks{}, ticks{}, longest{}, changed{}, interrupted{}, limit{}, other{};
+    };
+    std::mutex wait_lock;
+    std::map<u64, wait_count> wait_counts;
+    std::map<u32, u64> wait_refusals; // looks that found none, by the instruction's word (0: it did not come round)
+    std::array<u64, THREADS> wait_parks{}, wait_ticks{}, wait_looks{};
+    void wait_round();
+    bool wait_begin(PPC::core &c);
+    [[nodiscard]] bool wait_holds(u32 t) const;
+    void wait_gpu_wrote();
+    void wait_report() const;
+    // When a thread with nothing to run looks again by itself (0: only when rung): its park's next look, and the idle loop's.
+    [[nodiscard]] u64 look_again_at(u32 t) const {
+        if (threads[t].stopped || __atomic_load_n(&threads[t].suspended, __ATOMIC_ACQUIRE)) return 0;
+        const u64 idle = free_parked[t] && idle_poll_ticks ? host_clock.counter() + idle_poll_ticks : 0;
+        return idle && park_until[t] ? std::min(idle, park_until[t]) : std::max(idle, park_until[t]);
+    }
     // Host ticks a thread slept inside its current run (parks, yield sleeps): not counted as running
     // (perf_run_ticks), and credited as cycles at the wall clock's rate, as a turn's idle park is.
     std::array<u64, THREADS> slept_in_run{};

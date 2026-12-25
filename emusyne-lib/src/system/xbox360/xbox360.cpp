@@ -425,6 +425,30 @@ void core::reset() {
         {
             const char *pp = test_env("XBOX360_POLL_PARK");
             poll_park_allowed = real_time && !(pp && *pp == '0');
+            const char *wl = test_env("XBOX360_WAIT_LOOPS");
+            wait_loops_on = real_time && !(wl && *wl == '0');
+            wait_parked.store(0, std::memory_order_relaxed);
+            for (auto &l : wait_lines) l.store(0, std::memory_order_relaxed);
+            for (auto &k : wait_samples) k = {};
+            wait_look_at = wait_pc = wait_delay = wait_parks = wait_ticks = wait_looks = {};
+            wait_tries = {};
+            wait_from_ask = {};
+            wait_at_site = {};
+            wait_quiet_until = {};
+            wait_quiet_shift = {};
+            for (auto &at : wait_parked_at) at.store(0, std::memory_order_relaxed);
+            wait_touched.store(0, std::memory_order_relaxed);
+            wait_round_at = 0;
+            wait_counts.clear();
+            wait_refusals.clear();
+            // RAM is fresh: the loops' own calls went with it.
+            wait_site_count.store(0, std::memory_order_relaxed);
+            for (wait_site &k : wait_sites) {
+                k.ea = 0, k.physical = k.displaced = 0;
+                k.steps.store(0, std::memory_order_relaxed);
+                for (auto *n : {&k.hits, &k.parks, &k.ticks, &k.ticks_then}) n->store(0, std::memory_order_relaxed);
+                k.retired.store(false, std::memory_order_relaxed);
+            }
             poll_parked.store(0, std::memory_order_relaxed);
             apply_poll_park();
             free_hold.store(false, std::memory_order_relaxed);
@@ -451,7 +475,6 @@ void core::reset() {
         {
             const std::lock_guard catching(catcher_lock);
             catcher = {};
-            blanks = {};
         }
         for (auto *n : {&barriers_met, &barriers_alone, &barriers_waited, &barriers_late}) n->store(0, std::memory_order_relaxed);
         barrier_since.fill(0);
@@ -615,6 +638,7 @@ void core::reset() {
     xenos_gpu.memory_written = [](void *m) {
         static_cast<core *>(m)->park_event_sources[0].fetch_add(1, std::memory_order_relaxed);
         static_cast<core *>(m)->note_event();
+        static_cast<core *>(m)->wait_gpu_wrote();
     };
     boot_stand_in();
 }
@@ -804,7 +828,7 @@ int core::worker_loop(unsigned index) {
                 free_where[index].store(6, std::memory_order_relaxed);
                 if ((!helper_thread && work_one()) || ci.work_one()) continue;
                 free_where[index].store(3, std::memory_order_relaxed);
-                free_wait(index, !held && free_parked[index] && idle_poll_ticks ? host_clock.counter() + idle_poll_ticks : 0);
+                free_wait(index, held ? 0 : look_again_at(index));
             }
             tls_cpu = nullptr;
             if (el1 && timer_at[index]) {
@@ -1277,6 +1301,7 @@ bool core::free_turn(PPC::core &c) {
     if (g_jit_guards.count_turns) __atomic_add_fetch(&g_jit_guards.turns[c.regs.pir], 1, __ATOMIC_RELAXED);
     free_parked[c.regs.pir] = false;
     if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire)) {
+        if (park_until[c.regs.pir]) park_drop(c.regs.pir);
         if (PPC::jit::cycle_tally && !tally_idle_since[c.regs.pir]) {
             const u64 now = host_clock.counter();
             std::atomic_ref<u64>(tally_idle_since[c.regs.pir]).store(now, std::memory_order_release);
@@ -1292,18 +1317,22 @@ bool core::free_turn(PPC::core &c) {
     // decrementer or an interrupt is pending for it.
     if (park_until[t]) {
         u64 now = host_clock.counter();
-        const bool event = park_events.load(std::memory_order_seq_cst) != park_seen[t];
+        // A waiting loop's park (wait_begin): its own bytes say whether the loop goes on, not the machine's events.
+        const bool waiting = (wait_parked.load(std::memory_order_seq_cst) >> t) & 1;
+        const bool event = !waiting && park_events.load(std::memory_order_seq_cst) != park_seen[t];
         const bool pending = std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) ||
                              ((c.regs.msr & PPC::MSR_EE) && iic.version[t].load(std::memory_order_acquire) != iic_seen[t]);
         // A poll park (poll_call): its word changed, or its next look is due before its limit (then it waits again, and the core's
         // timer is set for that look).
-        const bool polling = (poll_parked.load(std::memory_order_seq_cst) >> t) & 1;
-        const bool changed = polling && poll_word(t) != poll_initial[t];
-        if (polling && !event && !pending && !changed && now >= park_until[t] && now < poll_limit[t]) {
+        const bool polling = !waiting && ((poll_parked.load(std::memory_order_seq_cst) >> t) & 1);
+        const bool touched = waiting && ((wait_touched.load(std::memory_order_seq_cst) >> t) & 1);
+        const bool changed = waiting ? touched || !wait_holds(t) : polling && poll_word(t) != poll_initial[t];
+        const bool moved = waiting && c.regs.pc != wait_pc[t]; // (the thread started again elsewhere while it slept)
+        if ((polling || waiting) && !event && !pending && !changed && !moved && now >= park_until[t] && now < poll_limit[t]) {
             park_until[t] = std::min(poll_limit[t], now + poll_check);
-            core_arm(t / 2, false);
+            if (core_mode) core_arm(worker_of(t), false);
         }
-        if (!event && !pending && !changed && now < park_until[t]) {
+        if (!event && !pending && !changed && !moved && now < park_until[t]) {
             if (PPC::jit::cycle_tally && !tally_idle_since[t]) {
                 std::atomic_ref<u64>(tally_idle_since[t]).store(now, std::memory_order_release);
                 if (smt_running[t]) smt_mark(t, false, now);
@@ -1311,7 +1340,29 @@ bool core::free_turn(PPC::core &c) {
             return false;
         }
         this->parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
-        if (polling) {
+        if (waiting) {
+            wait_parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+            poll_parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+            const u64 ticks = now - park_began[t];
+            ++wait_parks[t];
+            wait_ticks[t] += ticks;
+            if (wait_at_site[t]) wait_sites[wait_at_site[t] - 1].ticks.fetch_add(ticks, std::memory_order_relaxed);
+            // Looked at again soon. After an interrupt the same loop most likely goes on, once its handler is through (looks at
+            // 30, 90, 210, 450 and 930 us). After a change the thread has work, or spins for a lock it may now get: longer.
+            wait_from_ask[t] = false;
+            // A store-conditional to one of its words that left the bytes as they were (a lock taken again): the thread spins
+            // for real a while, as the console's would, before its loop's call parks it again.
+            if (touched) wait_quiet_until[t] = now + host_clock.counter_hz / 10'000;
+            if (wait_at_site[t]) wait_tries[t] = 0, wait_look_at[t] = 0; // (its loop's own call asks at its next round)
+            else if (changed) wait_look_soon(t, now, 4, 100);
+            else wait_look_soon(t, now, 5, pending ? 30 : 20);
+            const std::lock_guard held(wait_lock);
+            wait_count &n = wait_counts[wait_loops[t].at];
+            ++n.parks;
+            n.ticks += ticks;
+            n.longest = std::max(n.longest, ticks);
+            ++(changed ? n.changed : pending ? n.interrupted : moved ? n.other : n.limit);
+        } else if (polling) {
             poll_parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
             poll_watch[t].store(~0ull, std::memory_order_relaxed);
             ++poll_parks[t];
@@ -1368,6 +1419,11 @@ bool core::free_turn(PPC::core &c) {
         }
         return false;
     }
+    // Asked for (wait_round), or its time come: whether the loop it stands in is one it can only wait in.
+    if (wait_loops_on && (wait_ask[t].load(std::memory_order_relaxed) || (wait_look_at[t] && host_clock.counter() >= wait_look_at[t])) && wait_begin(c)) {
+        ++park_stats[t].parked;
+        return false;
+    }
     ++park_stats[t].ran;
     free_seq[t].fetch_add(1, std::memory_order_acq_rel);
     free_where[t].store(2, std::memory_order_relaxed);
@@ -1380,6 +1436,12 @@ bool core::free_turn(PPC::core &c) {
         // before the decrementer or the timeline counted it): chunks end only at timers and kicks.
         const u64 armed_at = core_mode ? core_timer_at[worker_of(t)] : timer_at[t];
         arm_dec(c, armed_at && host_clock.counter() >= armed_at);
+        // Its next look at whether it only waits, where that comes first (core_arm counts it in).
+        if (const u64 look = wait_look_at[t]; look && !core_mode && look != timer_at[t] && (!timer_at[t] || look < timer_at[t])) {
+            host_clock.arm(look);
+            timer_at[t] = look;
+            dec_armed[t] = ~0ull;
+        }
     }
     if (jitter_permille) jitter(t);
     const u64 run_from = host_clock.counter();
@@ -1789,10 +1851,6 @@ void core::free_stop() {
                      static_cast<unsigned long long>(catcher.late), static_cast<unsigned long long>(catcher.handler_late),
                      static_cast<unsigned long long>(catcher.next_field), static_cast<unsigned long long>(catcher.followed),
                      static_cast<double>(catcher.buffer) / flip_catcher::MILLISECOND, static_cast<unsigned long long>(catcher.resets));
-    if (blanks.waits)
-        std::fprintf(stderr, "[xbox360] vertical blanks that waited for the picture whose turn it was: %llu, %.2f ms on average, %llu of them met\n",
-                     static_cast<unsigned long long>(blanks.waits), static_cast<double>(blanks.cycles) / static_cast<double>(blanks.waits) / flip_catcher::MILLISECOND,
-                     static_cast<unsigned long long>(blanks.met));
     std::fprintf(stderr, "[xbox360] pictures held and shown at their flip %llu, composed at it %llu, changed without one (a fade: taken as a flip) %llu; "
                          "no flip in the field and the surface in RAM: %llu; changes left to the next field, theirs having its picture: %llu\n",
                  static_cast<unsigned long long>(shown_held.load()), static_cast<unsigned long long>(shown_composed.load()), static_cast<unsigned long long>(shown_changed.load()),
@@ -2146,6 +2204,7 @@ void core::free_stop() {
                          cycles / 1e9, cycles / wall / 1e9, wall);
         std::fprintf(stderr, "\n");
     }
+    wait_report();
     if (ci_enabled) ci.print_stats();
     print_host_calls();
 }
@@ -2294,6 +2353,9 @@ void core::run_free(u64 budget) {
             core_runnable.fill(true);
             core_spun = {};
             park_until = park_began = {};
+            wait_look_at = {};
+            for (auto &ask : wait_ask) ask.store(0, std::memory_order_relaxed);
+            if (const u32 were = wait_parked.exchange(0, std::memory_order_seq_cst)) poll_parked.fetch_and(~were, std::memory_order_seq_cst);
         }
         for (u32 t = 0; t < THREADS; ++t) free_cycles_from[t] = threads[t].cycles;
         free_counter_from = host_clock.counter();
@@ -2339,7 +2401,7 @@ void core::run_free(u64 budget) {
                 continue;
             }
             const u64 now = host_clock.counter();
-            free_wait(0, free_parked[0] && idle_poll_ticks ? now + idle_poll_ticks : 0);
+            free_wait(0, look_again_at(0));
             ++rt_waits;
             rt_wait_ticks += host_clock.counter() - now;
         }
@@ -2355,7 +2417,7 @@ void core::run_free(u64 budget) {
             }
             const u64 now = host_clock.counter();
             u64 until = rt_counter_at(event);
-            if (free_parked[0] && idle_poll_ticks) until = std::min(until, now + idle_poll_ticks);
+            if (const u64 look = look_again_at(0)) until = std::min(until, look);
             if (until > now) {
                 free_wait(0, until);
                 ++rt_waits;
@@ -3409,10 +3471,9 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
     }();
     if (frames >= log[0] && frames <= log[1]) {
         const u64 now = rt_machine_at(host_clock.counter()), blank = xenos_gpu.vblank_at;
-        std::fprintf(stderr, "[flip] frame %llu: %s %08x%s by %s%d, %.2f ms after the vertical blank %llu was due\n", static_cast<unsigned long long>(frames),
+        std::fprintf(stderr, "[flip] frame %llu: %s %08x%s by %s%d, %.2f ms after the vertical blank\n", static_cast<unsigned long long>(frames),
                      resolve ? "a resolve into the surface shown" : "surface", address, changed || resolve ? "" : " (the same)", tls_cpu ? "thread " : "the GPU ",
-                     tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 0, (static_cast<double>(now) - static_cast<double>(blank)) / 3.2e6,
-                     static_cast<unsigned long long>(xenos_gpu.vblanks));
+                     tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 0, (static_cast<double>(now) - static_cast<double>(blank)) / 3.2e6);
     }
     // XBOX360_FLIP_TIMES=1: each picture's flip by the host's counter (the vCPU sampler's clock, mach_absolute_time on macOS).
     static const bool flip_times = test_env("XBOX360_FLIP_TIMES") != nullptr;
@@ -3422,10 +3483,6 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
     xenos_gpu.cp.front_address.store(address & 0x1ffff000u, std::memory_order_relaxed);
     XENOS::present_request r{};
     flipped(r);
-    {
-        const std::lock_guard held(catcher_lock);
-        blanks.flip(xenos_gpu.vblanks);
-    }
     if (!pictures_at_flip()) return;
     GPU::core::surface s{};
     if (!xenos_gpu.scanout(s) || !picture_request(s, r)) return;
@@ -3457,38 +3514,24 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
 // The display's events due at the timeline's time (gpu_thread: on the clock's thread, as each comes, none behind the GPU).
 bool core::clock_display() {
     const u64 before = xenos_gpu.vblanks, unseen = xenos_gpu.vblanks_unseen;
-    // The field a blank leads into: when its picture is to be seen, the grid the window paces to.
-    const auto pace = [this](u64 blank) {
-        auto *grid = xenos_gpu.cp.renderer.field_due;
-        if (!grid) return;
-        flip_catcher::field f{};
-        u64 due = 0;
-        if (pictures_at_flip() && xenos_gpu.field_at(blank, f)) {
-            const std::lock_guard held(catcher_lock);
-            due = steady_at(catcher.soft(f));
-        }
-        grid->store(due, std::memory_order_relaxed);
-    };
-    // XBOX360_BLANK_WAIT=1: a blank waits for the picture whose turn it is (blank_wait).
-    static const bool waits = test_env("XBOX360_BLANK_WAIT") && test_env("XBOX360_BLANK_WAIT")[0] == '1';
-    u64 again = 0, blank = 0;
-    bool waited = false;
-    if (flip_catcher::field f{}; waits && pictures_at_flip() && xenos_gpu.blank_due(machine_cycles, blank) && xenos_gpu.field_at(blank, f)) {
-        constexpr u64 LOOK = flip_catcher::MILLISECOND / 5;
-        const u64 now = std::max(machine_cycles, rt_machine_at(host_clock.counter())), limit = f.half - flip_catcher::MILLISECOND / 2;
-        const std::lock_guard held(catcher_lock);
-        waited = blanks.waiting_for != 0;
-        if (catcher.from_handler() && blanks.wait(before + 1, blank, now, limit)) again = std::max(std::min(now + LOOK, limit), machine_cycles + 1);
-    }
-    if (again && !waited) pace(blank);
     char why[200];
-    if (!xenos_gpu.display_events(machine_cycles, why, sizeof why, again)) {
+    if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
         cpu().stop("%s", why);
         return false;
     }
     if (xenos_gpu.vblanks != before) {
         const u64 real = rt_machine_at(host_clock.counter());
-        if (!waited) pace(xenos_gpu.vblank_at), late_blank.note(real > xenos_gpu.vblank_at ? real - xenos_gpu.vblank_at : 0, frames);
+        // The field this blank leads into: when its picture is to be seen, the grid the window paces to.
+        if (auto *grid = xenos_gpu.cp.renderer.field_due) {
+            flip_catcher::field f{};
+            u64 due = 0;
+            if (pictures_at_flip() && xenos_gpu.field_at(xenos_gpu.vblank_at, f)) {
+                const std::lock_guard held(catcher_lock);
+                due = steady_at(catcher.soft(f));
+            }
+            grid->store(due, std::memory_order_relaxed);
+        }
+        late_blank.note(real > xenos_gpu.vblank_at ? real - xenos_gpu.vblank_at : 0, frames);
         // XBOX360_VBLANK_LOG=1: when each was due and went out, in ms of the machine's and the host's clock.
         static const bool log = test_env("XBOX360_VBLANK_LOG") != nullptr;
         // One raised with the last not acknowledged: where the thread that takes them (2) stands.
@@ -3551,6 +3594,7 @@ bool core::device_timeline_step(u64 &until) {
     if (!ok || (reached >= frame_end && (began < frame_end || !clock_runs_on))) free_wake(0);
     if (!ok) return false;
     late_interrupts();
+    wait_round();
     until = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end ? 0 : std::max<u64>(rt_counter_at(event), 1);
     free_where[DEVICE].store(11, std::memory_order_relaxed);
     if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
@@ -4272,6 +4316,7 @@ bool core::asked_in_place(PPC::core &c) {
     (void)PPC::jit::leave_asked(c);
     const u64 now = host_clock.counter();
     const auto turn = [&] {
+        if (wait_ask[t].load(std::memory_order_relaxed) || (wait_look_at[t] && now >= wait_look_at[t])) return true;
         if (c.stopped || std::atomic_ref<bool>(c.suspended).load(std::memory_order_acquire) || pool.quit || !free_running.load(std::memory_order_acquire) ||
             free_hold.load(std::memory_order_acquire))
             return true;
@@ -4352,8 +4397,14 @@ void core::core_arm(u32 w, bool fired) {
     const auto [a, b] = turns_of(w);
     u64 at = std::min(dec_counter(threads[a]), dec_counter(threads[b]));
     if (core_slice_end[w]) at = std::min(at, core_slice_end[w]);
-    for (u32 t = a; t <= b; ++t)
+    // The next look at whether a thread only waits (wait_look_at) is the running thread's alone: the other's is taken at its own
+    // turn, and one in the idle loop, stopped or suspended takes none. Counted for both, a look past due set the timer in the
+    // past again at every guard, and the running thread got nowhere (Call of Duty 2: 106 million of 109 million settings, no
+    // picture from frame 2,900 on).
+    for (u32 t = a; t <= b; ++t) {
         if (park_until[t]) at = std::min(at, park_until[t]);
+        else if (wait_look_at[t] && tls_cpu == &threads[t]) at = std::min(at, wait_look_at[t]);
+    }
     if (at == ~0ull || (at == core_timer_at[w] && !fired)) return;
     host_clock.arm(at);
     core_timer_at[w] = at;
@@ -4453,13 +4504,303 @@ u64 core::poll_word(u32 t) const {
 // reservation holds it; the word's doubleword).
 void core::poll_store_wake(u64 ea) {
     const u64 key = ea & ~7ull;
+    u32 at = ~0u; // the doubleword in RAM, found where a waiting loop's filter passes it
     for (u32 m = poll_parked.load(std::memory_order_acquire); m; m &= m - 1) {
         const u32 t = static_cast<u32>(std::countr_zero(m));
+        if (t < THREADS && ((wait_parked.load(std::memory_order_acquire) >> t) & 1)) {
+            // A waiting loop's (wait_begin). Its words by their places in their pages first (the reservation's address is not
+            // the physical one), then, for the few that pass, by where they are in RAM.
+            if (!(wait_lines[t].load(std::memory_order_acquire) & wait_loop::line_bit(ea))) continue;
+            if (at == ~0u) {
+                const translation tr = tls_cpu ? translate(ea, access::read) : translation{translation::kind::fault};
+                at = tr.what == translation::kind::ram ? static_cast<u32>(tr.physical >> 3) : ~0u - 1;
+            }
+            const u32 count = std::min<u32>(wait_key_count[t].load(std::memory_order_relaxed), wait_loop::MOST_WORDS);
+            for (u32 n = 0; n < count; ++n)
+                if (wait_keys[t][n].load(std::memory_order_relaxed) == at) {
+                    wait_touched.fetch_or(1u << t, std::memory_order_seq_cst);
+                    free_wake(t);
+                    break;
+                }
+            continue;
+        }
         if (t < THREADS && poll_watch[t].load(std::memory_order_acquire) == key) {
             poll_store_wakes.fetch_add(1, std::memory_order_relaxed);
             free_wake(t);
         }
     }
+}
+
+bool core::wait_holds(u32 t) const {
+    const wait_loop &w = wait_loops[t];
+    if (!w.holds(ram)) return false;
+    // A page a resolve is kept for on the GPU since: RAM is behind it, and the loop's own load brings it in.
+    if (kept_count.load(std::memory_order_acquire))
+        for (u32 n = 0; n < w.count; ++n)
+            if (kept_page(w.words[n].physical)) return false;
+    return true;
+}
+
+void core::park_drop(u32 t) {
+    const u32 bit = 1u << t;
+    parked.fetch_and(~bit, std::memory_order_seq_cst);
+    if (wait_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_parked.fetch_and(~bit, std::memory_order_seq_cst);
+    else if (poll_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_watch[t].store(~0ull, std::memory_order_relaxed);
+    park_until[t] = 0;
+    park_seen[t] = park_events.load(std::memory_order_seq_cst);
+}
+
+// Thread c, between its chunks or in its loop's own call: looked at, and parked where it can only wait (false: it runs on).
+bool core::wait_park(PPC::core &c, u64 now, u32 most) {
+    const u32 t = c.regs.pir;
+    // The kernel's idle loop is idle_parked's: parked there until an interrupt, with no looks at its byte, and known by its
+    // words, which a call over one would spoil.
+    if (idle_parking && idle_top_of(c.regs.pc)) return false;
+    wait_loop &w = wait_loops[t];
+    ++wait_looks[t];
+    const wait_loop::memory where{this, ram,
+                                  [](void *self, u64 ea, bool write, bool fetch, u32 &physical) {
+                                      auto &m = *static_cast<core *>(self);
+                                      const translation at = m.translate(ea, write ? access::write : fetch ? access::fetch : access::read);
+                                      if (at.what != translation::kind::ram || at.page_bytes < 0x1000 || (at.physical & 0xfff) || at.physical + 0x1000 > RAM_SIZE)
+                                          return false;
+                                      if (write && !at.writable) return false;
+                                      physical = static_cast<u32>(at.physical);
+                                      return !m.kept_page(physical); // (its bytes still the GPU's)
+                                  },
+                                  [](void *self, u32 word, u32 &number) -> u32 {
+                                      auto &m = *static_cast<core *>(self);
+                                      const u32 n = (word & 0x03ffffffu) - WAIT_CALL_BASE;
+                                      if (n >= m.wait_site_count.load(std::memory_order_acquire) || m.wait_sites[n].retired.load(std::memory_order_relaxed)) return 0;
+                                      number = n;
+                                      return m.wait_sites[n].displaced;
+                                  }};
+    if (!w.look(c, where, most)) {
+        const std::lock_guard held(wait_lock);
+        if (wait_refusals.size() < 256 || wait_refusals.contains(w.refused_op)) ++wait_refusals[w.refused_op];
+        return false;
+    }
+    // The watch up first, then the bytes looked at once more: a store from here on rings the thread or is seen.
+    const u32 bit = 1u << t;
+    for (u32 n = 0; n < w.count; ++n) wait_keys[t][n].store(w.words[n].physical >> 3, std::memory_order_relaxed);
+    wait_key_count[t].store(w.count, std::memory_order_relaxed);
+    wait_lines[t].store(w.lines, std::memory_order_seq_cst);
+    wait_touched.fetch_and(~bit, std::memory_order_seq_cst);
+    wait_parked.fetch_or(bit, std::memory_order_seq_cst);
+    poll_parked.fetch_or(bit, std::memory_order_seq_cst); // (native code's store-conditionals look at this one)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!wait_holds(t)) {
+        poll_parked.fetch_and(~bit, std::memory_order_seq_cst);
+        wait_parked.fetch_and(~bit, std::memory_order_seq_cst);
+        return false;
+    }
+    if (w.sited) {
+        wait_site &s = wait_sites[w.sited - 1];
+        if (w.steps > s.steps.load(std::memory_order_relaxed)) s.steps.store(w.steps, std::memory_order_relaxed);
+    }
+    wait_at_site[t] = w.sited ? w.sited : w.site.found ? wait_site_install(w) : 0;
+    wait_pc[t] = c.regs.pc;
+    wait_tries[t] = 0;
+    wait_look_at[t] = 0;
+    wait_parked_at[t].store(now, std::memory_order_relaxed);
+    park_began[t] = now;
+    poll_limit[t] = now + poll_most;
+    park_until[t] = std::min(poll_limit[t], now + poll_check);
+    if (PPC::jit::cycle_tally && !tally_idle_since[t]) {
+        std::atomic_ref<u64>(tally_idle_since[t]).store(now, std::memory_order_release);
+        if (smt_running[t]) smt_mark(t, false, now);
+    }
+    return true;
+}
+
+// The park's host call put over the place a look found on its loop (wait_loop::site). False where it cannot be: every number
+// used, the place taken out before, or its word no longer the one the look read.
+u32 core::wait_site_install(const wait_loop &w) {
+    const std::lock_guard held(wait_lock);
+    u32 n = 0;
+    const u32 count = wait_site_count.load(std::memory_order_relaxed);
+    while (n < count && wait_sites[n].ea != w.site.ea) ++n;
+    if (n == WAIT_SITES || (n < count && wait_sites[n].retired.load(std::memory_order_relaxed)) || idle_top_of(w.site.ea)) return 0;
+    u8 *p = ram + w.site.physical;
+    if ((u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3]) != w.site.op) return 0;
+    wait_site &s = wait_sites[n];
+    s.ea = w.site.ea;
+    s.physical = w.site.physical;
+    s.displaced = w.site.op;
+    s.steps.store(w.steps, std::memory_order_relaxed);
+    // Known before any thread can meet the word.
+    if (n == count) wait_site_count.store(count + 1, std::memory_order_release);
+    __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(PPC::HOST_CALL | (WAIT_CALL_BASE + n)), __ATOMIC_RELEASE);
+    ci.invalidate_page(w.site.physical >> 12);
+    if (ram_in_layer) PPC::host_mmu::invalidate_code(w.site.physical >> 12);
+    char text[64];
+    PPC::disassemble(s.displaced, s.ea, text, sizeof text);
+    if (n < 24)
+        std::fprintf(stderr, "[xbox360] waiting loop %u: the loop through %08llx (a round of %u instructions) parks its thread at %08llx (%s) while it only waits\n",
+                     n, static_cast<unsigned long long>(w.at), w.steps, static_cast<unsigned long long>(s.ea), text);
+    report_unmodelled("xbox360 waiting loop", "a loop that leaves its registers and memory as they were parks its thread until a byte it read or stored "
+                                              "differs or an interrupt comes (found by running a round aside; a host call over one instruction: XBOX360_WAIT_LOOPS)");
+    return n + 1;
+}
+
+void core::wait_site_retire(u32 n) {
+    const std::lock_guard held(wait_lock);
+    wait_site &s = wait_sites[n];
+    if (s.retired.exchange(true, std::memory_order_acq_rel)) return;
+    u8 *p = ram + s.physical;
+    if ((u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3]) == (PPC::HOST_CALL | (WAIT_CALL_BASE + n))) {
+        __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(s.displaced), __ATOMIC_RELEASE);
+        ci.invalidate_page(s.physical >> 12);
+        if (ram_in_layer) PPC::host_mmu::invalidate_code(s.physical >> 12);
+    }
+    std::fprintf(stderr, "[xbox360] waiting loop %u at %08llx taken out: met %llu times, parked %llu times, %.0f ms\n", n, static_cast<unsigned long long>(s.ea),
+                 static_cast<unsigned long long>(s.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(s.parks.load(std::memory_order_relaxed)),
+                 static_cast<double>(s.ticks.load(std::memory_order_relaxed)) * 1e3 / static_cast<double>(host_clock.counter_hz));
+}
+
+// A waiting loop's own call: the instruction it displaced, then the look; a thread that only waits stops here, at the call
+// (met again as it goes on: the instruction once more, to the same effect, and the next look).
+bool core::wait_call(PPC::core &c, u32 n, u64 &cycles) {
+    cycles = 0;
+    if (n >= wait_site_count.load(std::memory_order_acquire)) return false;
+    wait_site &s = wait_sites[n];
+    PPC::decode(s.displaced)->exec(c, s.displaced);
+    const u32 t = c.regs.pir;
+    if (!wait_loops_on || s.retired.load(std::memory_order_relaxed) || !free_running.load(std::memory_order_relaxed) || &cpu() != &c || t >= THREADS ||
+        c.regs.pc != c.next_address(s.ea + 4))
+        return true;
+    // Parked already, and here again before its chain left (the interpreter's): no second look.
+    if ((wait_parked.load(std::memory_order_relaxed) >> t) & 1) {
+        c.regs.pc = s.ea;
+        ci.leave_soon();
+        return true;
+    }
+    if (const u64 hits = s.hits.fetch_add(1, std::memory_order_relaxed) + 1; !(hits & 0xffff)) {
+        // Under 2 us parked a meeting (131 ms over the 65,536): the call costs about what it saves.
+        const u64 ticks = s.ticks.load(std::memory_order_relaxed);
+        if (ticks - s.ticks_then.exchange(ticks, std::memory_order_relaxed) < host_clock.counter_hz * 0x10000 / 500'000) {
+            wait_site_retire(n);
+            return true;
+        }
+    }
+    const u64 now = host_clock.counter();
+    if (now < wait_quiet_until[t]) return true;
+    if (!wait_park(c, now, 4 * s.steps.load(std::memory_order_relaxed) + 64)) {
+        wait_quiet_until[t] = now + ((host_clock.counter_hz / 40'000) << wait_quiet_shift[t]);
+        wait_quiet_shift[t] = static_cast<u8>(std::min<u32>(wait_quiet_shift[t] + 1u, 6u));
+        return true;
+    }
+    wait_quiet_shift[t] = 0;
+    s.parks.fetch_add(1, std::memory_order_relaxed);
+    wait_at_site[t] = n + 1;
+    wait_pc[t] = c.regs.pc = s.ea;
+    ci.leave_soon();
+    return true;
+}
+
+// Thread c, at its turn with no interrupt to take: parked if where it stands is a loop it can only wait in.
+bool core::wait_begin(PPC::core &c) {
+    const u32 t = c.regs.pir;
+    const u64 now = host_clock.counter();
+    // Asked (wait_round): its interrupts land in one place. The one that brought the question is most likely being handled
+    // now, so the looks begin a little later (40, 120, 280, 600 and 1240 us).
+    if (wait_ask[t].exchange(0, std::memory_order_relaxed) && !wait_look_at[t]) {
+        wait_from_ask[t] = true;
+        wait_look_soon(t, now, 5, 40);
+    }
+    if (!wait_look_at[t] || now < wait_look_at[t]) return false;
+    wait_look_at[t] = 0;
+    if (wait_park(c, now, wait_loop::MOST_STEPS)) {
+        if (wait_from_ask[t]) wait_nots[t][(wait_asked_for[t].load(std::memory_order_relaxed) >> 2) & 31].shift.store(0, std::memory_order_relaxed);
+        return true;
+    }
+    if (wait_tries[t] > 1) {
+        --wait_tries[t];
+        wait_delay[t] *= 2;
+        wait_look_at[t] = now + wait_delay[t];
+        return false;
+    }
+    wait_tries[t] = 0;
+    if (!wait_from_ask[t]) return false;
+    // Asked, and never found in such a loop: its address left alone 4 ms, then twice as long each time, a quarter of a second
+    // at most.
+    const u64 pc = wait_asked_for[t].load(std::memory_order_relaxed);
+    wait_not &no = wait_nots[t][(pc >> 2) & 31];
+    const u32 shift = no.pc.load(std::memory_order_relaxed) == pc ? std::min(no.shift.load(std::memory_order_relaxed) + 1, 6u) : 0;
+    no.pc.store(pc, std::memory_order_relaxed);
+    no.shift.store(shift, std::memory_order_relaxed);
+    no.until.store(now + ((host_clock.counter_hz / 250) << shift), std::memory_order_release);
+    return false;
+}
+
+// The threads whose interrupts keep landing on the same few addresses, asked to look whether they only wait (the timeline's
+// thread, once a millisecond: the kernel's clock interrupts every thread about that often).
+void core::wait_round() {
+    if (!wait_loops_on || !free_running.load(std::memory_order_acquire)) return;
+    const u64 now = host_clock.counter();
+    if (now < wait_round_at) return;
+    wait_round_at = now + host_clock.counter_hz / 1000;
+    for (u32 t = 0; t < THREADS; ++t) {
+        wait_sample &s = wait_samples[t];
+        u64 taken = 0;
+        for (const auto &n : irq_taken[t]) taken += n.load(std::memory_order_relaxed);
+        if (taken == s.taken) continue;
+        s.taken = taken;
+        if ((wait_parked.load(std::memory_order_relaxed) >> t) & 1) continue;
+        // Parked in the last 4 ms: its loop's own call or its timed looks have it in hand.
+        if (const u64 at = wait_parked_at[t].load(std::memory_order_relaxed); at && now - at < host_clock.counter_hz / 250) continue;
+        const u64 pc = std::atomic_ref<u64>(threads[t].regs.srr0).load(std::memory_order_relaxed);
+        if (idle_parking && idle_top_of(pc)) continue;
+        const bool again = std::find(s.pcs.begin(), s.pcs.end(), pc) != s.pcs.end();
+        s.pcs[s.next++ % s.pcs.size()] = pc;
+        if (!again) continue;
+        const wait_not &no = wait_nots[t][(pc >> 2) & 31];
+        if (no.pc.load(std::memory_order_relaxed) == pc && now < no.until.load(std::memory_order_acquire)) continue;
+        wait_asked_for[t].store(pc, std::memory_order_relaxed);
+        wait_ask[t].store(1, std::memory_order_relaxed);
+        free_wake(t);
+    }
+}
+
+// The GPU wrote memory the CPU can see (a fence, its read pointer): the threads waiting in a loop look at their bytes.
+void core::wait_gpu_wrote() {
+    for (u32 m = wait_parked.load(std::memory_order_seq_cst); m; m &= m - 1) free_wake(static_cast<u32>(std::countr_zero(m)));
+}
+
+void core::wait_report() const {
+    u64 parks = 0, looks = 0;
+    for (u32 t = 0; t < THREADS; ++t) parks += wait_parks[t], looks += wait_looks[t];
+    if (!looks) return;
+    const double hz = static_cast<double>(host_clock.counter_hz);
+    std::fprintf(stderr, "[xbox360] waiting loops: %llu looks, %llu parks; by thread", static_cast<unsigned long long>(looks), static_cast<unsigned long long>(parks));
+    for (u32 t = 0; t < THREADS; ++t)
+        std::fprintf(stderr, " t%u %.1f s (%llu parks, %llu looks)", t, static_cast<double>(wait_ticks[t]) / hz, static_cast<unsigned long long>(wait_parks[t]),
+                     static_cast<unsigned long long>(wait_looks[t]));
+    std::fprintf(stderr, "\n");
+    std::vector<std::pair<u64, wait_count>> loops(wait_counts.begin(), wait_counts.end());
+    std::sort(loops.begin(), loops.end(), [](const auto &a, const auto &b) { return a.second.ticks > b.second.ticks; });
+    for (size_t n = 0; n < std::min<size_t>(loops.size(), 12); ++n) {
+        const auto &[at, k] = loops[n];
+        std::fprintf(stderr, "[xbox360]   loop %08llx: %llu parks, %.1f s, longest %.0f us; ended by a change %llu, an interrupt %llu, the limit %llu, else %llu\n",
+                     static_cast<unsigned long long>(at), static_cast<unsigned long long>(k.parks), static_cast<double>(k.ticks) / hz, static_cast<double>(k.longest) * 1e6 / hz,
+                     static_cast<unsigned long long>(k.changed), static_cast<unsigned long long>(k.interrupted), static_cast<unsigned long long>(k.limit),
+                     static_cast<unsigned long long>(k.other));
+    }
+    for (u32 n = 0; n < wait_site_count.load(std::memory_order_relaxed); ++n) {
+        const wait_site &k = wait_sites[n];
+        std::fprintf(stderr, "[xbox360]   its own call %u at %08llx: met %llu times, parked %llu times, %.1f s%s\n", n, static_cast<unsigned long long>(k.ea),
+                     static_cast<unsigned long long>(k.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(k.parks.load(std::memory_order_relaxed)),
+                     static_cast<double>(k.ticks.load(std::memory_order_relaxed)) / hz, k.retired.load(std::memory_order_relaxed) ? ", taken out" : "");
+    }
+    std::vector<std::pair<u32, u64>> refused(wait_refusals.begin(), wait_refusals.end());
+    std::sort(refused.begin(), refused.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[xbox360]   looks that found none, by the instruction that says so:");
+    for (size_t n = 0; n < std::min<size_t>(refused.size(), 10); ++n) {
+        char text[64] = "did not come round";
+        if (refused[n].first) PPC::disassemble(refused[n].first, 0, text, sizeof text);
+        std::fprintf(stderr, " %s%s %llu", n ? "; " : "", text, static_cast<unsigned long long>(refused[n].second));
+    }
+    std::fprintf(stderr, "\n");
 }
 
 namespace {
@@ -4793,6 +5134,7 @@ void core::arm_traps() {
 
 bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     if (n >= POLL_CALL_BASE && n < POLL_CALL_BASE + POLL_SITES) return poll_call(c, n - POLL_CALL_BASE, cycles);
+    if (n >= WAIT_CALL_BASE && n < WAIT_CALL_BASE + WAIT_SITES) return wait_call(c, n - WAIT_CALL_BASE, cycles);
     if (n >= TRAP_CALL_BASE && n < TRAP_CALL_BASE + TRAPS) {
         trap_site &s = trap_sites[n - TRAP_CALL_BASE];
         cycles = 0;
@@ -5052,16 +5394,6 @@ bool core::gpu_interrupt(u32 cpu_mask, char *why, size_t why_size) {
             return false;
         }
         interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
-    }
-    // Direct3D's swap callback, its argument (SCRATCH_REG5) the finished picture's surface.
-    if (const u32 surface = xenos_gpu.cp.file[XENOS::REG::SCRATCH_REG0 + 5] & 0x1ffff000u; surface && pictures_at_flip()) {
-        const std::lock_guard held(swaps_lock);
-        for (const auto &s : swaps)
-            if (s.bytes && (s.address & 0x1ffff000u) == surface) {
-                const std::lock_guard caught(catcher_lock);
-                blanks.finished(rt_machine_at(host_clock.counter()));
-                break;
-            }
     }
     report_unmodelled("xbox360 Xenos", "the command processor's INTERRUPT: each named thread's XPS routing (+0x1040058 + 4n) raised");
     return true;
