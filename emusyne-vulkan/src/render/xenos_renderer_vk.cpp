@@ -8154,9 +8154,25 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
                 }();
                 if (bound && cost > 4 * bound) {
-                    // Alone four times the bound: not the interpreter's.
-                    own_pipeline = VK_NULL_HANDLE, interpreted = false;
-                    ++interp_costly;
+                    // Alone four times the bound: not the interpreter's. Its own pipeline is built here, or waited for where a
+                    // compile thread has begun it.
+                    const auto from = std::chrono::steady_clock::now();
+                    interpreted = false;
+                    own_pipeline = pipeline(c, interpolators, param_gen, error);
+                    if (!own_pipeline) return fail(error.c_str());
+                    if (++interp_costly <= 20) {
+                        char stamp[16];
+                        wall_stamp(stamp);
+                        const u32 surface = c.reg(CTX::RB_SURFACE_INFO), colour = c.reg(CTX::color_info(0));
+                        std::fprintf(stderr, "[xenos] %s a draw too costly for the shader interpreter (%llu, the bound %llu) waited %.1f ms for its own pipeline "
+                                     "(pixel shader %016llx of %u steps over %llux%llu, %u vertices; surface pitch %u, MSAA %u, colour targets %x, the first's "
+                                     "format %u at tile %u, depth at %u)\n",
+                                     stamp, static_cast<unsigned long long>(cost), static_cast<unsigned long long>(bound),
+                                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(),
+                                     static_cast<unsigned long long>(c.ps->hash), interp_steps_of[3], static_cast<unsigned long long>(across),
+                                     static_cast<unsigned long long>(down), c.initiator >> 16, surface & 0x3fff, (surface >> 16) & 3, c.color_targets(),
+                                     (colour >> 16) & 0xf, colour & 0xfff, c.reg(CTX::RB_DEPTH_INFO) & 0xfff);
+                    }
                 } else {
                     ++interp_draws;
                     // Over the bound with those before it: they are submitted, and this draw is the first of a further part.

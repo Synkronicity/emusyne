@@ -347,14 +347,17 @@ private:
     // The most the interpreter's draws of one submission may cost, a draw's cost being its pixel
     // shader's steps for each pixel of its window scissor and its vertex shader's for each vertex
     // (XBOX360_INTERP_BOUND: another; 0: none). Windows resets a GPU that is not through with what
-    // one submission hands it in 2 s, and the device is lost; an interpreted draw takes the GPU some
+    // one submission hands it in 2 s (Linux's amdgpu after 10 s, the desktop's own work waiting
+    // behind it), and the device is lost; an interpreted draw takes the GPU some
     // 25 times its own pipeline's time. Far Cry 3's cage, loading with its pack cold, handed over
     // ~500 such draws a batch (the batches grow while the renderer is behind): 1.8 s for one on a
     // Radeon Vega 6, and the next lost the device. Over the bound, the batch's commands so far are
     // submitted and the rest recorded as a further part (in_flight::more), every draw drawn. A draw
-    // that alone costs four times the bound is not the interpreter's: left out while its own
-    // pipeline is built. (That GPU at ~1.3 GHz: 0.5-2 ns a unit of cost over a batch, so a part of
-    // 0.05-0.2 s.)
+    // that alone costs four times the bound is not the interpreter's: it waits for its own pipeline
+    // (half a second for a pixel shader of 355 steps there, where the interpreter would hold the GPU
+    // a second). (That GPU at ~1.3 GHz: up to 2.4 ns a unit of cost where the draws fill their
+    // scissors, so a part of up to a quarter of a second; a hundredth of that where they are small
+    // in them.)
     static constexpr u64 INTERP_BOUND = 100'000'000;
     u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
