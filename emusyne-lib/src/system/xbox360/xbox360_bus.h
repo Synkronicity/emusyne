@@ -310,7 +310,7 @@ struct core final : jsm_system {
     // machine's thread: 0 and 1; worker 1: 2 and 3; worker 2: 4 and 5; workers 3-5 only compile), in
     // place of a host thread each (6, the default). A core's host thread gives each of its threads a
     // turn in turn; the one runnable alone runs until something ends its chunk (a kick, its timer, a
-    // park), both runnable each chunk ends at the slice (XBOX360_CORE_SLICE_US); a park, the kernel's
+    // park), both runnable each chunk ends at the slice (XBOX360_CORE_SLICE_US; 25 us on macOS, else 100); a park, the kernel's
     // idle or a stop hands the core to the other at once; neither runnable, it sleeps until either's
     // bell, decrementer or park's end. One vCPU timer for the core: the earliest of its threads'
     // decrementers, a slice's end and a park's limit (core_arm). Real time at EL1, with the device
@@ -322,6 +322,15 @@ struct core final : jsm_system {
     // alone on the core's. Rise of the Tomb Raider's picture hangs on thread 0 (28 ms of it), thread 1's work (13 ms) beside it.
     u32 core_split{};
     std::array<u64, THREADS> core_timer_at{}, core_slice_end{};
+    // Queued work (the machine's shared jobs, the JIT's compiles) taken by a host thread that runs guest threads, where they had
+    // nothing to run: it is deaf to their bells for as long. Per worker: how many, their host ticks, the longest since the last
+    // report (the Steam Deck's Fable II stood 150-283 ms in one compile on a hardware thread's own host, 2026-12-25).
+    std::array<std::atomic<u64>, THREADS> host_work_count{}, host_work_ticks{}, host_work_longest{};
+    // `compiles`: the JIT's too (not free running on six hosts with a compile thread, which takes them all).
+    bool host_work_one(u32 worker, bool compiles = true);
+    // Three cores: each core's host ticks in its threads' turns (core_loop: the checks before a run, the run, what follows it) and
+    // how many turns ran; less the threads' own running time (perf_run_ticks), what taking turns costs.
+    std::array<std::atomic<u64>, CORES> core_turn_ticks{}, core_turns{};
     [[nodiscard]] bool shares_core(u32 t) const { return core_mode && t < THREADS && !(core_split >> (t / 2) & 1); }
     // Whether worker w runs guest threads, and which: from `a` to `b`, one or two.
     [[nodiscard]] bool runs_core(u32 w) const { return w < CORES || (w < THREADS && (core_split >> (w - CORES) & 1)); }

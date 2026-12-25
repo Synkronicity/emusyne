@@ -830,7 +830,7 @@ int core::worker_loop(unsigned index) {
                 free_where[index].store(6, std::memory_order_relaxed);
                 // (The JIT's compiles are the compile thread's where there is one: this thread's guest thread is deaf for
                 // as long as one takes.)
-                if ((!helper_thread && work_one()) || (!compile_thread && ci.work_one())) continue;
+                if (host_work_one(index, !compile_thread)) continue;
                 free_where[index].store(3, std::memory_order_relaxed);
                 free_wait(index, held ? 0 : look_again_at(index));
             }
@@ -903,6 +903,19 @@ bool core::ensure_workers() {
         for (unsigned k = 1; k <= WORKERS; ++k) pool.workers.emplace_back([this, k] { worker_loop(k); });
     }
     pool.started = true;
+    return true;
+}
+
+bool core::host_work_one(u32 worker, bool compiles) {
+    const u64 from = host_clock.counter();
+    const bool job = !helper_thread && work_one();
+    if (!job && !(compiles && ci.work_one())) return false;
+    // The ticks with the kind in the low bit (a shared job 1, a compile 0), so the longest says which it was.
+    const u64 took = (host_clock.counter() - from) << 1 | (job ? 1 : 0);
+    host_work_count[worker].fetch_add(1, std::memory_order_relaxed);
+    host_work_ticks[worker].fetch_add(took >> 1, std::memory_order_relaxed);
+    for (u64 was = host_work_longest[worker].load(std::memory_order_relaxed);
+         took > was && !host_work_longest[worker].compare_exchange_weak(was, took, std::memory_order_relaxed);) {}
     return true;
 }
 
@@ -2372,8 +2385,18 @@ void core::run_free(u64 budget) {
                                          "XBOX360_DEC_ARM_RUNNING on) and the device thread's timeline: six host threads as before\n");
             }
             core_split = core_mode && asked == 4 ? 1 : 0;
+            // The slice: 25 us on macOS (100 until 2026-12-25), 100 elsewhere. At 100, Skyrim's rendezvous of its threads at
+            // its first load was missed now and then and the game stood still (2 of 25 runs at 100, none of 18 and of three
+            // 29-disc sweeps at 25); the shorter turns cost 0.2-0.8% of one host core more there (X360_SWEEP.md, 2026-12-24
+            // night). Every number is the Mac's (HVF): a turn's end costs more under WHP and KVM, so the other hosts keep
+            // 100 until 25 has been measured on them.
+#if defined(__APPLE__)
+            constexpr u64 slice_us = 25;
+#else
+            constexpr u64 slice_us = 100;
+#endif
             const char *slice = test_env("XBOX360_CORE_SLICE_US");
-            core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : 100) / 1'000'000;
+            core_slice_ticks = host_clock.counter_hz * (slice ? std::strtoull(slice, nullptr, 10) : slice_us) / 1'000'000;
             core_timer_at = core_slice_end = {};
             // Every thread taken as runnable until its first turn: a core's first turn ended only at its slice. Taken
             // as idle, that turn had no end but a kick or its timer, and where free running began inside a rendezvous
@@ -4305,6 +4328,7 @@ void core::core_loop(u32 w, u64 end) {
         }
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
+        const u64 turns_from = host_clock.counter();
         for (u32 t = a; t <= b; ++t) {
             const u32 o = t ^ 1;
             // This thread's bell taken before it looks at what rang it: one after that is for its next turn.
@@ -4335,11 +4359,13 @@ void core::core_loop(u32 w, u64 end) {
             free_where[t].store(core_runnable[t] && a != b ? WHERE_SIBLING : 3, std::memory_order_relaxed);
             core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
             ran = ran || core_runnable[t];
+            if (core_runnable[t] && w < CORES) core_turns[w].fetch_add(1, std::memory_order_relaxed);
         }
         core_slice_end[w] = 0;
+        if (ran && w < CORES) core_turn_ticks[w].fetch_add(host_clock.counter() - turns_from, std::memory_order_relaxed);
         if (ran) continue;
         free_where[a].store(6, std::memory_order_relaxed);
-        if ((!helper_thread && work_one()) || ci.work_one()) continue;
+        if (host_work_one(w)) continue;
         free_where[a].store(3, std::memory_order_relaxed);
         free_where[b].store(3, std::memory_order_relaxed);
         const u64 now = host_clock.counter();
@@ -6233,6 +6259,56 @@ u32 core::finish_frame() {
                     const auto ms = [&](u32 k) { return 1e3 * static_cast<double>(ticks_now[k] - ticks_was[k]) / static_cast<double>(emu_rdtsc_hz()) / std::max(wall, 1e-9); };
                     std::fprintf(stderr, "[xbox360 real time]   that took, ms a second over the threads: going on in place %.1f, the loop between chains %.1f\n", ms(0), ms(1));
                     std::copy(std::begin(ticks_now), std::end(ticks_now), std::begin(ticks_was));
+                }
+            }
+            // Queued work taken on the hosts that run guest threads (host_work_one): how much, and the longest one piece kept its
+            // threads waiting.
+            {
+                static u64 count_was[THREADS]{}, ticks_was[THREADS]{};
+                static double longest_ever = 0;
+                static bool longest_ever_job = false;
+                static u64 longest_ever_frame = 0;
+                char text[400]{};
+                size_t used = 0;
+                for (u32 w = 0; w < THREADS; ++w) {
+                    const u64 count = host_work_count[w].load(std::memory_order_relaxed), ticks = host_work_ticks[w].load(std::memory_order_relaxed);
+                    const u64 most = host_work_longest[w].exchange(0, std::memory_order_relaxed);
+                    const double longest = 1e3 * static_cast<double>(most >> 1) / static_cast<double>(host_clock.counter_hz);
+                    if (count != count_was[w] && used < sizeof text)
+                        used += static_cast<size_t>(std::snprintf(text + used, sizeof text - used, " %s %u: %llu, %.2f ms in all, the longest %.2f ms (a %s);", core_mode ? "core" : "thread", w,
+                                                                  static_cast<unsigned long long>(count - count_was[w]),
+                                                                  1e3 * static_cast<double>(ticks - ticks_was[w]) / static_cast<double>(host_clock.counter_hz), longest,
+                                                                  most & 1 ? "shared job" : "compile"));
+                    if (longest > longest_ever) longest_ever = longest, longest_ever_job = most & 1, longest_ever_frame = frames;
+                    count_was[w] = count;
+                    ticks_was[w] = ticks;
+                }
+                if (used)
+                    std::fprintf(stderr, "[xbox360 real time]   queued work on the guest threads' hosts:%s the run's longest %.2f ms (a %s, by frame %llu)\n", text, longest_ever,
+                                 longest_ever_job ? "shared job" : "compile", static_cast<unsigned long long>(longest_ever_frame));
+                // What the three cores' turn-taking costs: each core's time in its turns less its threads' time in their runs.
+                if (core_mode) {
+                    static u64 turn_was[CORES]{}, turns_was[CORES]{}, run_was[THREADS]{};
+                    char cost[300]{};
+                    size_t at = 0;
+                    for (u32 w = 0; w < CORES; ++w) {
+                        const u64 turn = core_turn_ticks[w].load(std::memory_order_relaxed), turns = core_turns[w].load(std::memory_order_relaxed);
+                        u64 run = 0;
+                        for (u32 t = 2 * w; t < 2 * w + 2; ++t) {
+                            const u64 now = perf_run_ticks[t].load(std::memory_order_relaxed);
+                            run += now - run_was[t];
+                            run_was[t] = now;
+                        }
+                        const double in_turns = static_cast<double>(turn - turn_was[w]), outside = std::max(0.0, in_turns - static_cast<double>(run));
+                        const double n = static_cast<double>(turns - turns_was[w]);
+                        if (at < sizeof cost)
+                            at += static_cast<size_t>(std::snprintf(cost + at, sizeof cost - at, " core %u %.0f turns a second, %.2f ms a second outside their runs (%.0f ns a turn);", w,
+                                                                    n / std::max(wall, 1e-9), 1e3 * outside / static_cast<double>(host_clock.counter_hz) / std::max(wall, 1e-9),
+                                                                    n ? 1e9 * outside / static_cast<double>(host_clock.counter_hz) / n : 0.0));
+                        turn_was[w] = turn;
+                        turns_was[w] = turns;
+                    }
+                    std::fprintf(stderr, "[xbox360 real time]   the cores' turns:%s\n", cost);
                 }
             }
             // XBOX360_BLOCK_COUNT=1: the instructions each thread got through, the share counted outside native code (what a device
