@@ -413,6 +413,7 @@ struct core final : jsm_system {
     // The yield sleep (native_call::delay_yield, XBOX360_YIELD_US): the host ticks a repeated zero-length
     // delay waits (0: off, the patch not applied), each thread's last zero-length delay, and what slept.
     u64 yield_ticks{};
+    u64 yield_now_ticks{}; // (native_call::yield_now, XBOX360_YIELD_NOW_US)
     // The poll park (XBOX360_POLL_PARK, on unless 0; real time, six host threads): a loop that yields (a
     // zero-length KeDelayExecutionThread), then loads a word, compares it and branches back (Mirror's
     // Edge's main thread waiting on its workers' job count) is found by its yield, the back chain's return
@@ -458,6 +459,7 @@ struct core final : jsm_system {
     bool poll_call(PPC::core &c, u32 site, u64 &cycles);
     bool halt_report{}; // the halt report patch (native_call::halt_all): real time only
     std::array<u64, THREADS> yield_last{}, yield_sleeps{}, yield_sleep_ticks{};
+    std::array<u32, THREADS> yield_run{}; // NtYieldExecution's, one after another with less than a millisecond between (yield_now)
     // Parked threads (native_call::gpu_wait_park): a thread waiting on an event parks until any event
     // (note_event) or park_most host ticks (XBOX360_PARK_US; 0: no parks, the waits not patched).
     // park_events counts the events; parked, the threads parked now (a bit each); park_seen, the
