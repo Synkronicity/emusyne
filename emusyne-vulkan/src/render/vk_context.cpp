@@ -419,17 +419,22 @@ bool vk_context::create_logical_device() {
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    // NVXX_DYNAMIC_STATE3=0 (a test switch): as on a driver without the third.
+    const char *without_third = test_env("NVXX_DYNAMIC_STATE3");
+    const bool third = device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) &&
+                       !(without_third && !std::atoi(without_third));
     if (device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
-        device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) &&
-        device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) && (third || props.vendorID != 0x5143)) { // Qualcomm: all or none
         eds.pNext = &eds2;
-        eds2.pNext = &eds3;
+        if (third) eds2.pNext = &eds3;
         VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &eds;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
-        dynamic_raster = eds.extendedDynamicState && eds2.extendedDynamicState2 &&
-                         eds3.extendedDynamicState3PolygonMode && (!depth_clamp || eds3.extendedDynamicState3DepthClampEnable);
+        dynamic_raster = eds.extendedDynamicState && eds2.extendedDynamicState2;
+        dynamic_polygon = dynamic_raster && eds3.extendedDynamicState3PolygonMode &&
+                          (!depth_clamp || eds3.extendedDynamicState3DepthClampEnable);
+        if (props.vendorID == 0x5143) dynamic_raster = dynamic_polygon;
         const char *keep_baked = test_env("NVXX_DYNAMIC_BLEND");
-        dynamic_blend = dynamic_raster && !(keep_baked && !std::atoi(keep_baked)) &&
+        dynamic_blend = dynamic_polygon && !(keep_baked && !std::atoi(keep_baked)) &&
                         eds3.extendedDynamicState3ColorBlendEnable && eds3.extendedDynamicState3ColorBlendEquation &&
                         eds3.extendedDynamicState3ColorWriteMask;
     }
@@ -444,7 +449,7 @@ bool vk_context::create_logical_device() {
     if (dynamic_raster) {
         exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
         exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
-        exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+        if (dynamic_polygon) exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     }
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
@@ -456,7 +461,7 @@ bool vk_context::create_logical_device() {
     eds3_en.extendedDynamicState3ColorBlendEnable = eds3_en.extendedDynamicState3ColorBlendEquation =
         eds3_en.extendedDynamicState3ColorWriteMask = dynamic_blend ? VK_TRUE : VK_FALSE;
     eds_en.pNext = &eds2_en;
-    eds2_en.pNext = &eds3_en;
+    if (dynamic_polygon) eds2_en.pNext = &eds3_en;
 
     VkPhysicalDeviceFeatures feats = {};
     feats.fragmentStoresAndAtomics = frag_stores_atomics ? VK_TRUE : VK_FALSE;
@@ -505,7 +510,7 @@ bool vk_context::create_logical_device() {
     }
 
     if (dynamic_raster) {
-        eds3_en.pNext = dr.pNext;
+        (dynamic_polygon ? eds3_en.pNext : eds2_en.pNext) = dr.pNext;
         dr.pNext = &eds_en;
     }
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_en{
@@ -559,19 +564,19 @@ bool vk_context::create_logical_device() {
                          load(CmdSetDepthCompareOp, "vkCmdSetDepthCompareOpEXT") &&
                          load(CmdSetStencilTestEnable, "vkCmdSetStencilTestEnableEXT") &&
                          load(CmdSetStencilOp, "vkCmdSetStencilOpEXT") &&
-                         load(CmdSetDepthBiasEnable, "vkCmdSetDepthBiasEnableEXT") &&
-                         load(CmdSetPolygonMode, "vkCmdSetPolygonModeEXT") &&
-                         (!depth_clamp || load(CmdSetDepthClampEnable, "vkCmdSetDepthClampEnableEXT"));
-        dynamic_blend = dynamic_raster && dynamic_blend &&
+                         load(CmdSetDepthBiasEnable, "vkCmdSetDepthBiasEnableEXT");
+        dynamic_polygon = dynamic_raster && dynamic_polygon && load(CmdSetPolygonMode, "vkCmdSetPolygonModeEXT") &&
+                          (!depth_clamp || load(CmdSetDepthClampEnable, "vkCmdSetDepthClampEnableEXT"));
+        dynamic_blend = dynamic_polygon && dynamic_blend &&
                         load(CmdSetColorBlendEnable, "vkCmdSetColorBlendEnableEXT") &&
                         load(CmdSetColorBlendEquation, "vkCmdSetColorBlendEquationEXT") &&
                         load(CmdSetColorWriteMask, "vkCmdSetColorWriteMaskEXT");
         dynamic_topology = dynamic_blend && load(CmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopologyEXT") &&
                            load(CmdSetPrimitiveRestartEnable, "vkCmdSetPrimitiveRestartEnableEXT");
-    } else dynamic_blend = false;
+    } else dynamic_polygon = dynamic_blend = false;
     if (console_diagnostics && announcing == this) {
-        printf("vk: dynamic rasteriser state = %s, dynamic blend = %s\n", dynamic_raster ? "yes" : "no",
-               dynamic_blend ? "yes" : "no");
+        printf("vk: dynamic rasteriser state = %s, dynamic blend = %s\n",
+               !dynamic_raster ? "no" : dynamic_polygon ? "yes" : "yes but the polygon mode", dynamic_blend ? "yes" : "no");
         printf("vk: dynamic rendering local read = %s\n", local_read ? "yes" : "no");
         printf("vk: depth clamp = %s\n", depth_clamp ? "yes" : "no");
         printf("vk: Xenos 2x sample positions = %s\n", sample_locations_2x ? "yes" : "no");

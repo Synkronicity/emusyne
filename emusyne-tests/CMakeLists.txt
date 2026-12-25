@@ -11,7 +11,7 @@ if(EMUSYNE_PC_MEMORY_TIMING)
 endif()
 
 add_executable(x86-region-tests src/system-tests/x86_region_tests.cpp)
-target_include_directories(x86-region-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+target_include_directories(x86-region-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})
 target_compile_definitions(x86-region-tests PRIVATE PC_LOCKSTEP_DIAG=1)
 set_property(TARGET x86-region-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
 if(BUILD_TESTING)

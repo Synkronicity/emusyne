@@ -1535,6 +1535,30 @@ bool core::data_fault(PPC::core &c, u64 ea, bool store) {
     const translation t = translate(ea, store ? access::write : access::read);
     if (t.what != translation::kind::fault) return false;
     c.cia = c.regs.pc;
+    // XBOX360_FAULT_COLLIDE_US=n (a debugging aid): two threads' storage interrupts taken at the site on one page within n us,
+    // printed (the second thread's, with the first's): a collided page fault, which the interpreter's slower path seldom made.
+    static const u64 collide_us = test_env("XBOX360_FAULT_COLLIDE_US") ? std::strtoull(test_env("XBOX360_FAULT_COLLIDE_US"), nullptr, 10) : 0;
+    if (collide_us) {
+        struct last { std::atomic<u64> page_and_thread{}, at{}, pc{}; };
+        static last ring[256];
+        const u64 page = (ea & 0xffffffffull) >> 12, now = host_clock.counter();
+        last &l = ring[page & 255];
+        const u64 was = l.page_and_thread.load(std::memory_order_relaxed), was_at = l.at.load(std::memory_order_relaxed);
+        if ((was >> 8) == page && (was & 0xff) != c.regs.pir && now - was_at < collide_us * host_clock.counter_hz / 1'000'000) {
+            static std::atomic<u64> n{};
+            const u64 k = n.fetch_add(1, std::memory_order_relaxed);
+            if (k < 200 || (k & (k - 1)) == 0)
+                std::fprintf(stderr, "[xbox360 collide] %llu: page %05llx: thread %u at pc %08llx (ea %08llx, %s) %.1f us after thread %llu at pc %08llx; frame %llu\n",
+                             static_cast<unsigned long long>(k + 1), static_cast<unsigned long long>(page), c.regs.pir,
+                             static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(ea), store ? "write" : "read",
+                             1e6 * static_cast<double>(now - was_at) / static_cast<double>(host_clock.counter_hz),
+                             static_cast<unsigned long long>(was & 0xff), static_cast<unsigned long long>(l.pc.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(frames));
+        }
+        l.page_and_thread.store(page << 8 | c.regs.pir, std::memory_order_relaxed);
+        l.at.store(now, std::memory_order_relaxed);
+        l.pc.store(c.regs.pc, std::memory_order_relaxed);
+    }
     if (mmu_trace)
         std::fprintf(stderr, "[xbox360 mmu] thread %u: %s at %016llx (pc %016llx, native code's): %s\n", c.regs.pir,
                      store ? "write" : "read", static_cast<unsigned long long>(ea), static_cast<unsigned long long>(c.cia), t.why);

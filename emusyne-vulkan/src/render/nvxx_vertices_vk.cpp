@@ -100,6 +100,27 @@ bool NVxx_renderer::screen_shape_draw(const NVxx::graphics::draw_capture_t &draw
     return found;
 }
 
+bool NVxx_renderer::flat_pass(const NVxx::graphics::draw_capture_t &draw, std::array<f32, 4> &box) {
+    if (draw.records < 3 || draw.records > 6 || !draw.parts.empty() || !draw.constants || !draw.fixed_function ||
+        (draw.execution_mode != 0 && !draw.program))
+        return false;
+    f32 w = 0.f;
+    for (u32 record = 0; record < draw.records; ++record) {
+        vertex_attributes attributes;
+        if (!batch_attributes(draw, record, attributes)) return false;
+        const auto at = transform_vertex(draw, attributes).position;
+        const f32 x = std::floor(at[0] * 16.f) / 16.f, y = std::floor(at[1] * 16.f) / 16.f; // the card's steps
+        if (!record) {
+            w = at[3];
+            box = {x, y, x, y};
+        } else if (at[3] != w) {
+            return false;
+        }
+        box = {std::min(box[0], x), std::min(box[1], y), std::max(box[2], x), std::max(box[3], y)};
+    }
+    return w > 0.f;
+}
+
 void NVxx_renderer::vertex_batch::clear() {
     inputs.clear(); states.clear(); programs.clear(); constants.clear(); fixed.clear(); chunks.clear();
     raw.portions.clear(); raw.vertex_of.clear(); raw_copies.clear(); raw_bytes = 0;

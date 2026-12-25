@@ -91,6 +91,11 @@ public:
     }
 
     std::atomic<u64> at_once{}, late{};
+    // (A stall report's: the reads asked for and over, by number.)
+    void counts(u32 &asked_now, u32 &done_now) {
+        const std::lock_guard held(lock);
+        asked_now = asked, done_now = done;
+    }
 
 private:
     [[nodiscard]] u32 seconds() const {

@@ -19,6 +19,11 @@ i32 disc_drive_timing(u32 title_id) {
     switch (title_id) {
     case 0x535107FA: // Deus Ex: Human Revolution - Director's Cut: its loader's DRM check reads past a one-byte chunk
         return 2;    // when its 1 MB stream buffer fills to the brim between drains (reads at once)
+    case 0x53510802: // Tomb Raider (2013): its streamer's decompression feed (8246a490) copies each piece of a compressed
+        return 2;    // blob to the start of its buffer, not after the last, so a blob that comes in two pieces loses its size
+                     // word to the second's first bytes and waits for gigabytes that never come: every thread idle at frame
+                     // ~2,775 (its stream in state 5, 0x230 bytes in, none wanted). Reads at once split blobs (3 of 4 runs
+                     // with storage interrupts taken at the site); at the drive's own pace, none in 4.
     default:
         return -1;
     }

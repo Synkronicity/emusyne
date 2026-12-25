@@ -223,6 +223,25 @@ foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1" "reads_depth_plane
             COMMENT "glslc nvxx.frag (${_name}) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
+# The generic pipelines' fragment shaders, built as the machine starts (NVxx_renderer::prebuild_generic): each variant taking from
+# the draw's state what its own pipelines have as constants, and those that blend by a blender with one setting (nvxx.frag
+# blend_dual), for a GPU that sets no blend while drawing.
+foreach(_variant "uber_plain;" "uber_depth;-DNVXX_WRITES_DEPTH=1" "uber_depth_plane;-DNVXX_WRITES_DEPTH=1;-DNVXX_W_PLANE=1"
+                 "uber_blend;-DNVXX_TARGET_BLEND=1" "uber_blend_depth;-DNVXX_TARGET_BLEND=1;-DNVXX_WRITES_DEPTH=1"
+                 "uber_blend_depth_plane;-DNVXX_TARGET_BLEND=1;-DNVXX_WRITES_DEPTH=1;-DNVXX_W_PLANE=1"
+                 "dual_plain;-DNVXX_DUAL=1" "dual_depth;-DNVXX_DUAL=1;-DNVXX_WRITES_DEPTH=1")
+    list(GET _variant 0 _name)
+    list(SUBLIST _variant 1 -1 _defines)
+    set(_out "${DC_SHADER_GEN_DIR}/nvxx_${_name}.frag.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_UBER=1
+                    ${_defines} "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
+            COMMENT "glslc nvxx.frag (${_name}) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
 # The NVxx transform pass again for the fixed function's back faces and rarer specular states.
 set(_out "${DC_SHADER_GEN_DIR}/nvxx_transform_general.comp.spv.inc")
 add_custom_command(OUTPUT "${_out}"

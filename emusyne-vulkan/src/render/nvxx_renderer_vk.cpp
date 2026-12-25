@@ -83,6 +83,30 @@ const u32 nvxx_blend_depth_fragment_spv[] = {
 const u32 nvxx_blend_depth_plane_fragment_spv[] = {
 #include "nvxx_blend_depth_plane.frag.spv.inc"
 };
+const u32 nvxx_uber_plain_fragment_spv[] = {
+#include "nvxx_uber_plain.frag.spv.inc"
+};
+const u32 nvxx_uber_depth_fragment_spv[] = {
+#include "nvxx_uber_depth.frag.spv.inc"
+};
+const u32 nvxx_uber_depth_plane_fragment_spv[] = {
+#include "nvxx_uber_depth_plane.frag.spv.inc"
+};
+const u32 nvxx_uber_blend_fragment_spv[] = {
+#include "nvxx_uber_blend.frag.spv.inc"
+};
+const u32 nvxx_uber_blend_depth_fragment_spv[] = {
+#include "nvxx_uber_blend_depth.frag.spv.inc"
+};
+const u32 nvxx_uber_blend_depth_plane_fragment_spv[] = {
+#include "nvxx_uber_blend_depth_plane.frag.spv.inc"
+};
+const u32 nvxx_dual_plain_fragment_spv[] = {
+#include "nvxx_dual_plain.frag.spv.inc"
+};
+const u32 nvxx_dual_depth_fragment_spv[] = {
+#include "nvxx_dual_depth.frag.spv.inc"
+};
 const u32 nvxx_reads_fragment_spv[] = {
 #include "nvxx_reads.frag.spv.inc"
 };
@@ -207,8 +231,12 @@ u32 effective_blend_factor(u32 value) {
     }
 }
 
+// A factor of a generic pipeline's blend (uber_state): the fragment shader's second output (nvxx.frag blend_dual).
+constexpr u32 by_shader = 0x5343;
+
 VkBlendFactor blend_factor(u32 value) {
     switch (effective_blend_factor(value)) {
+        case by_shader: return VK_BLEND_FACTOR_SRC1_COLOR;
         case 0x0000: return VK_BLEND_FACTOR_ZERO;
         case 0x0001: return VK_BLEND_FACTOR_ONE;
         case 0x0300: return VK_BLEND_FACTOR_SRC_COLOR;
@@ -278,16 +306,16 @@ VkBlendOp blend_op(u32 value) {
 
 using colour_write = NVxx_renderer::colour_write;
 
-u64 hash_render_state(const NVxx::graphics::render_state_t &state, bool dynamic, bool shader_blends,
+u64 hash_render_state(const NVxx::graphics::render_state_t &state, bool dynamic, bool dynamic_polygon, bool shader_blends,
                       colour_write writing) {
     const bool blend = state.blend_enable != 0 && !shader_blends;
     std::array<u32, 20> key{blend, blend ? state.blend_sfactor : 0, blend ? state.blend_dfactor : 0,
                             blend ? state.blend_equation : 0,
                             shader_blends ? 0x100u | static_cast<u32>(writing) : state.color_mask,
                             writes_depth(state)};
+    const u32 face_mode = state.cull_enable && state.cull_face == 0x0404 ? state.back_polygon_mode : state.front_polygon_mode;
+    if (dynamic && !dynamic_polygon) key[7] = face_mode, key[8] = state.depth_clamp;
     if (!dynamic) {
-        const u32 face_mode = state.cull_enable && state.cull_face == 0x0404 ? state.back_polygon_mode
-                                                                             : state.front_polygon_mode;
         const bool stencil = state.stencil_test_enable != 0;
         const u32 more[] = {face_mode, state.cull_enable ? state.cull_face : 0, state.front_face,
                             state.depth_test_enable, state.depth_test_enable ? state.depth_func : 0, state.depth_mask,
@@ -329,6 +357,36 @@ VkPipelineColorBlendAttachmentState blend_attachment(const NVxx::graphics::rende
     if (state.color_mask & 0x01000000u) attachment.colorWriteMask |= VK_COLOR_COMPONENT_A_BIT;
     return attachment;
 }
+
+// The state of the generic pipeline that draws a draw's, where the blender's setting is built in: the shader makes the source
+// and the target's factor (nvxx.frag blend_dual), so one setting serves every blend whose factors read no target, no blend and
+// any channel mask, and a few more the rest. The rasteriser's is set while drawing but for the polygon mode and depth clamp.
+constexpr u32 every_channel = 0x01010101u;
+NVxx::graphics::render_state_t uber_state(const NVxx::graphics::render_state_t &state, NVxx::target_blend target, bool line_quads) {
+    NVxx::graphics::render_state_t uber = state;
+    const auto of_target = [](u32 factor) { return factor >= 0x0304 && factor <= 0x0308; };
+    const auto blend = [&uber](u32 equation, u32 source, u32 factor, u32 mask = every_channel) {
+        uber.blend_enable = 1;
+        uber.blend_equation = equation, uber.blend_sfactor = source, uber.blend_dfactor = factor, uber.color_mask = mask;
+    };
+    const u32 equation = state.blend_equation & ~signed_equation;
+    const u32 source = effective_blend_factor(state.blend_sfactor), factor = effective_blend_factor(state.blend_dfactor);
+    if (target != NVxx::target_blend::none || !state.blend_enable) blend(0x8006, 1, by_shader);
+    else if (equation == 0x8007 || equation == 0x8008) blend(equation, 1, 1);
+    else if (equation == 0x8006 && source == 0x0306 && !factor) blend(0x8006, 1, by_shader); // the target times the source
+    else {
+        const u32 op = equation == 0x800a || equation == 0x800b ? equation : 0x8006;
+        const bool own_mask = op == 0x800a || of_target(factor); // a channel left out has no way to keep the target's
+        blend(op, of_target(source) ? source : 1, of_target(factor) ? factor : by_shader, own_mask ? state.color_mask : every_channel);
+    }
+    uber.w_buffer = writes_depth(state);
+    uber.depth_replace = 0;
+    uber.depth_clamp = 2;
+    uber.front_polygon_mode = uber.back_polygon_mode =
+        line_quads ? 0x1b02 : state.cull_enable && state.cull_face == 0x0404 ? state.back_polygon_mode : state.front_polygon_mode;
+    uber.color_space_convert = 0;
+    return uber;
+}
 } // namespace
 
 VkCommandBuffer NVxx_renderer::begin_command() {
@@ -344,11 +402,12 @@ VkCommandBuffer NVxx_renderer::begin_command() {
     return command;
 }
 
-void NVxx_renderer::submit_and_wait(VkCommandBuffer command) {
+void NVxx_renderer::submit_and_wait(VkCommandBuffer command, std::vector<VkCommandBuffer> before) {
     vkEndCommandBuffer(command);
+    before.push_back(command);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &command;
+    submit.commandBufferCount = static_cast<u32>(before.size());
+    submit.pCommandBuffers = before.data();
     VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence{};
     vkCreateFence(ctx->device, &fence_info, nullptr, &fence);
@@ -358,7 +417,7 @@ void NVxx_renderer::submit_and_wait(VkCommandBuffer command) {
         check(vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     }
     vkDestroyFence(ctx->device, fence, nullptr);
-    vkFreeCommandBuffers(ctx->device, command_pool, 1, &command);
+    vkFreeCommandBuffers(ctx->device, command_pool, static_cast<u32>(before.size()), before.data());
 }
 
 // IEEE arithmetic: the SignedZeroInfNanPreserve capability and its execution mode for 32-bit
@@ -945,6 +1004,23 @@ bool NVxx_renderer::setup(vk_context *context) {
             reads_depth_plane_fragment_shader =
                 load_draw_shader(nvxx_reads_depth_plane_fragment_spv, sizeof nvxx_reads_depth_plane_fragment_spv);
     }
+    // The generic pipelines' (prebuild_generic): Apple's are the reading ones, above.
+    if (!shader_blends() && ctx->props.vendorID != 0x5143) {
+        const auto uber = [this](u32 variant, const auto &code) { uber_shaders[variant] = load_draw_shader(code, sizeof code); };
+        uber(0, nvxx_uber_plain_fragment_spv);
+        uber(1, nvxx_uber_depth_fragment_spv);
+        if (w_plane) uber(5, nvxx_uber_depth_plane_fragment_spv);
+        if (blend_fragment_shader) {
+            uber(2, nvxx_uber_blend_fragment_spv);
+            uber(3, nvxx_uber_blend_depth_fragment_spv);
+            if (w_plane) uber(7, nvxx_uber_blend_depth_plane_fragment_spv);
+        }
+        if (ctx->dual_source_blend && ctx->dynamic_raster && !ctx->dynamic_blend && !w_plane) {
+            dual_shaders[0] = load_draw_shader(nvxx_dual_plain_fragment_spv, sizeof nvxx_dual_plain_fragment_spv);
+            dual_shaders[1] = load_draw_shader(nvxx_dual_depth_fragment_spv, sizeof nvxx_dual_depth_fragment_spv);
+            range_by_pixel = true; // the depth clamp is built in there: on for all, and each draw's range the shader's
+        }
+    }
     if (!vertex_shader || !fragment_shader) return false;
     clear_vertex = load_shader(nvxx_clear_vertex_spv, sizeof nvxx_clear_vertex_spv);
     blit_fragment = load_shader(nvxx_blit_spv, sizeof nvxx_blit_spv);
@@ -1139,8 +1215,9 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (vertex_check) std::fprintf(stderr, "\nNVxx_renderer: vertex check mode on");
     // Before any draw asks for a pipeline, and the pack queued once the generic pipelines are built.
     open_shader_pack();
-    if (!(shader_blends() && ctx->dynamic_raster)) specialized_transform({0});
-    if (shader_blends() && ctx->dynamic_raster) start_fixed();
+    const bool all_dynamic = shader_blends() && ctx->dynamic_raster && ctx->dynamic_polygon;
+    if (!all_dynamic) specialized_transform({0});
+    if (all_dynamic) start_fixed();
     prebuild_generic();
 
     std::vector<u8> white{255, 255, 255, 255};
@@ -1316,7 +1393,8 @@ namespace {
 // alone, whether a triangle draw's texture coordinates wrap around a cylinder (nvxx.vert NVXX_CYLINDER_WRAP).
 constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u << 11, snap_bit = 1u << 12,
               wrap_bit = 1u << 13, screen_bit = 1u << 14, // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
-              border_bit = 1u << 15; // a stage reads a cube map with a border of its own (stage_border)
+              border_bit = 1u << 15, // a stage reads a cube map with a border of its own (stage_border)
+              step_bit = 1u << 16;   // while shrinking, a screen-shaped draw into a small target, which may be a console_step
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1353,7 +1431,7 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
                            ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
                            ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
     state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
-    // In the target's pixels: a tiny one may be at the console's size (surface_sixths).
+    // In the target's pixels: a small one's copy is at the console's size (gpu_surface twin).
     const gpu_surface *clipped = state.window[0] ? get_surface(draw.surface_state) : nullptr;
     const u32 target_sixths = clipped ? clipped->sixths : render_sixths;
     const u32 across = NVxx::samples_across(draw.surface_state.format) * target_sixths;
@@ -1385,8 +1463,14 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // pipelines of its own so no other draw carries the work; only where a stage could use it, a texture without
         // mipmap reads.
         if (!prepared.screen_shape && render_sixths != scale_one &&
-            !(((tex.filter >> 16) & 0x3f) >= 3 && ((tex.format >> 16) & 0xf) > 1) && screen_shape_draw(draw))
-            prepared.screen_shape = true;
+            !(((tex.filter >> 16) & 0x3f) >= 3 && ((tex.format >> 16) & 0xf) > 1)) {
+            std::array<f32, 4> spans;
+            const auto &into = draw.surface_state;
+            if (screen_shape_draw(draw) ||
+                (shrinking() && tiny_size(NVxx::surface_width(into), NVxx::surface_height(into), into.zeta_offset) &&
+                 flat_pass(draw, spans)))
+                prepared.screen_shape = true;
+        }
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
         // CLAMP_TO_BORDER (address mode 4) to BORDER_COLOR (BORDER_SOURCE, format bit 3, set).
@@ -1417,7 +1501,12 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
         }
     }
-    if (prepared.screen_shape) state.params[15] |= screen_bit;
+    if (prepared.screen_shape) {
+        state.params[15] |= screen_bit;
+        const auto &into = draw.surface_state;
+        if (shrinking() && tiny_size(NVxx::surface_width(into), NVxx::surface_height(into), into.zeta_offset)) [[unlikely]]
+            state.params[15] |= step_bit;
+    }
     return state;
 }
 
@@ -1566,7 +1655,7 @@ u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topo
         return 0x6e767800000000ull | static_cast<u64>(fragment_variant(state, blend)) << 8 |
                static_cast<u64>(assembly == topology::line_quads ? topology::triangles : assembly);
     const bool shader_blending = blends_in_shader(blend, blender);
-    return hash_render_state(state, ctx->dynamic_raster, shader_blending, writing_of(state, blend, blender)) ^
+    return hash_render_state(state, ctx->dynamic_raster, ctx->dynamic_polygon, shader_blending, writing_of(state, blend, blender)) ^
            (static_cast<u64>(assembly) * 0x9e3779b97f4a7c15ull) ^ (shader_blending ? 0 : static_cast<u64>(blend) * 0xc2b2ae3d27d4eb4full) ^
            (plane_depth(state) ? 0x5851f42d4c957f2dull : 0);
 }
@@ -1594,6 +1683,7 @@ struct NVxx_renderer::generic_prebuild {
         joined = true;
     }
 
+    void add_dual();
     ~generic_prebuild() { join(); }
 };
 
@@ -1601,11 +1691,54 @@ NVxx_renderer::NVxx_renderer() = default;
 NVxx_renderer::~NVxx_renderer() = default;
 NVxx_renderer &NVxx_renderer::operator=(NVxx_renderer &&) noexcept = default;
 
+// Every generic pipeline of a GPU that sets no blend while drawing: uber_state's kinds, each without and with its own depth.
+void NVxx_renderer::generic_prebuild::add_dual() {
+    struct kind { u32 equation, source, factor, mask = every_channel; };
+    static constexpr kind kinds[] = {
+        {0x8006, 1, by_shader}, // most draws'
+        {0x800b, 1, by_shader}, {0x800a, 1, by_shader}, {0x8007, 1, 1}, {0x8008, 1, 1},
+        {0x8006, 0x0304, by_shader}, {0x8006, 0x0305, by_shader}, {0x8006, 0x0306, by_shader}, {0x8006, 0x0307, by_shader},
+        {0x8006, 0x0308, by_shader},
+        {0x8006, 1, 0x0304}, {0x8006, 1, 0x0305}, {0x8006, 1, 0x0306}, {0x8006, 1, 0x0307},
+        {0x800b, 1, 0x0304}, {0x800b, 1, 0x0305},
+        {0x8006, 0x0304, 0x0305}, {0x8006, 0x0305, 0x0304}, {0x8006, 0x0304, 0x0305, 0x00010101u}, {0x8006, 0x0305, 0x0304, 0x00010101u},
+    };
+    const auto add = [&](const kind &blend, topology assembly, u32 depth, u32 features = 0, u32 polygon = 0x1b02,
+                         NVxx::target_blend target = NVxx::target_blend::none) {
+        NVxx::graphics::render_state_t state{};
+        state.blend_enable = 1;
+        state.blend_equation = blend.equation, state.blend_sfactor = blend.source, state.blend_dfactor = blend.factor;
+        state.color_mask = blend.mask;
+        state.w_buffer = depth;
+        state.front_polygon_mode = state.back_polygon_mode = polygon;
+        // (as get_generic_pipeline asks for it)
+        jobs.push_back({uber_state(state, target, false), assembly, target, {}, features});
+    };
+    for (u32 depth : {0u, 1u}) {
+        for (const kind &blend : kinds) add(blend, topology::triangles, depth);
+        for (const kind &blend : {kinds[0], kind{0x8006, 0x0306, by_shader}}) add(blend, topology::triangles, depth, wrap_bit);
+        for (topology assembly : {topology::points, topology::lines}) add(kinds[0], assembly, depth);
+        for (u32 polygon : {0x1b00u, 0x1b01u}) add(kinds[0], topology::triangles, depth, 0, polygon);
+        if (self->uber_shaders[2])
+            for (NVxx::target_blend target : {NVxx::target_blend::one, NVxx::target_blend::dst_alpha})
+                add(kinds[0], topology::triangles, depth, 0, 0x1b02, target);
+    }
+}
+
 void NVxx_renderer::prebuild_generic() {
     if (fixed) return;
+    const bool ubers = uber_shaders[0];
+    // Without the dynamic state a generic pipeline draws with the one blend, depth and cull state it was built with, and these
+    // with none a game's draws have: they build their own (get_pipeline).
+    if (specializing && ubers && !dual_shaders[0] && !ctx->dynamic_blend) {
+        queue_shader_pack();
+        return;
+    }
     prebuild = std::make_unique<generic_prebuild>();
     auto &work = *prebuild;
     work.self = this;
+    if (dual_shaders[0]) work.add_dual();
+    else
     for (topology assembly : {topology::triangles, topology::points, topology::lines})
         for (u32 variant = 0; variant < 4; ++variant) {
             const bool blending = variant >= 2;
@@ -1617,6 +1750,7 @@ void NVxx_renderer::prebuild_generic() {
             // So do the draws with a stage whose nearest texel the shader picks (nearest_reads).
             for (u32 features : {0u, wrap_bit, snap_bit}) {
                 if (features == wrap_bit && assembly != topology::triangles) continue;
+                if (features == snap_bit && ubers) continue; // the uber shaders' own
                 work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}, features});
                 // With the plane a w-buffer's pipelines are their own, apart from the other draws writing their depth.
                 if (w_plane && (variant & 1)) {
@@ -1671,7 +1805,7 @@ void NVxx_renderer::adopt_prebuild() {
     u32 built = 0;
     for (const auto &j : prebuild->jobs)
         if (j.pipeline) {
-            pipelines.emplace(generic_key(j.state, j.assembly, j.blend) ^ static_cast<u64>(j.features) << 16, j.pipeline);
+            pipelines.emplace(generic_place(j.state, j.assembly, j.blend, j.features), j.pipeline);
             ++built;
         }
     prebuild->adopted = true;
@@ -1684,16 +1818,36 @@ void NVxx_renderer::adopt_prebuild() {
 VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                                        const fragment_words *fragment, NVxx::target_blend blend, bool *reads,
                                        bool blender) {
+    const u32 features = fragment ? fragment->words[41] & (biased_bit | snap_bit | wrap_bit) : 0;
     if (fragment && specializing) {
         const specialized_key wanted{generic_key(state, assembly, blend, blender), *fragment};
         auto found = specialized.find(wanted);
         if (found == specialized.end()) {
-            std::lock_guard guard(compiler->lock);
-            for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
-            compiler->built.clear();
-            found = specialized.find(wanted);
-            if (found == specialized.end() && compiler->asked.insert(wanted).second)
-                enqueue_compile({wanted, state, assembly, {}, blend, blender});
+            // Its own, built here, where the generic one it would draw with meanwhile is not built either: without the dynamic
+            // state (Intel's older GPUs) each new blend, depth or cull state has a generic one of its own, 3 s there with the
+            // draw waiting, 17 of them in Nickelodeon Party Blast's first minute. A draw's own is cut to what it uses.
+            bool here = !fixed && ctx->props.vendorID != 0x5143 && !generic_built(state, assembly, blend, features);
+            std::vector<pipeline_compiler::job> jobs;
+            {
+                std::lock_guard guard(compiler->lock);
+                for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
+                compiler->built.clear();
+                found = specialized.find(wanted);
+                if (found == specialized.end() && compiler->asked.insert(wanted).second) {
+                    pipeline_compiler::job own{wanted, state, assembly, {}, blend, blender};
+                    if (!here) enqueue_compile(std::move(own));
+                    else {
+                        jobs.push_back(std::move(own));
+                        look_ahead(jobs);
+                        if (!shader_pack_path.empty())
+                            for (const auto &job : jobs) note_in_pack(job, pipeline_compiler::draws);
+                    }
+                } else here = false;
+            }
+            if (here) {
+                build_own(jobs);
+                found = specialized.find(wanted);
+            }
         }
         if (found != specialized.end() && found->second) {
             if (reads) *reads = blends_in_shader(blend, blender);
@@ -1701,24 +1855,112 @@ VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &sta
         }
     }
     if (reads) *reads = blends_in_shader(blend);
-    return get_generic_pipeline(state, assembly, blend, fragment ? fragment->words[41] & (biased_bit | snap_bit | wrap_bit) : 0);
+    return get_generic_pipeline(state, assembly, blend, features);
+}
+
+// The draws to come in the batch being recorded that lack both pipelines too, for build_own to build with the one waited for: a
+// new scene brings a dozen at once (Halo 2's menu, 12 of 0.3 s each on an Intel UHD). What a draw's own passes would change of
+// its state is left to it (record_draw). The caller holds compiler->lock.
+void NVxx_renderer::look_ahead(std::vector<pipeline_compiler::job> &jobs) {
+    if (!recording.draws || shader_blends()) return;
+    constexpr size_t most = 64;
+    for (size_t n = *recording.next; n < recording.draws->size() && jobs.size() < most; ++n) {
+        const prepared_draw &draw = (*recording.draws)[n];
+        if (!draw.command || draw.back_records) continue;
+        NVxx::graphics::render_state_t state = draw.command->rs;
+        if ((state.blend_equation & signed_equation) || (shows_both_faces(state) && state.front_polygon_mode != state.back_polygon_mode))
+            continue;
+        if (!state.depth_clamp && ((range_by_pixel && draw.assembly != topology::line_quads) || clip_past_buffer(*draw.command)))
+            state.depth_clamp = 2;
+        const fragment_words fragment = fragment_words_of((*recording.states)[draw.state_index]);
+        const specialized_key key{generic_key(state, draw.assembly, NVxx::target_blend::none, true), fragment};
+        if (specialized.contains(key) || compiler->asked.contains(key) ||
+            generic_built(state, draw.assembly, NVxx::target_blend::none, fragment.words[41] & (biased_bit | snap_bit | wrap_bit)))
+            continue;
+        compiler->asked.insert(key);
+        jobs.push_back({key, state, draw.assembly, {}, NVxx::target_blend::none, true});
+    }
+}
+
+// Draws' own pipelines, built side by side while the draw waits.
+void NVxx_renderer::build_own(const std::vector<pipeline_compiler::job> &jobs) {
+    const timed_ns building{own_pipeline_ns};
+    own_pipeline_count.add(jobs.size());
+    struct shared_work {
+        NVxx_renderer *self;
+        const std::vector<pipeline_compiler::job> &jobs;
+        std::vector<VkPipeline> made;
+        std::atomic<size_t> next{0};
+        void run() {
+            for (size_t n; (n = next.fetch_add(1)) < jobs.size();)
+                made[n] = self->build_pipeline(jobs[n].state, jobs[n].assembly, &jobs[n].key.fragment, jobs[n].blend, jobs[n].blender, 0);
+        }
+    } work{this, jobs, std::vector<VkPipeline>(jobs.size())};
+    std::vector<pthread_t> threads;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, static_cast<size_t>(16) << 20); // the drivers' compilers want deep stacks
+    const size_t helpers = std::min<size_t>(jobs.size(), static_cast<size_t>(std::max(WorkPool::physical_cores(), 1))) - 1;
+    for (size_t n = 0; n < helpers; ++n) {
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, [](void *of) -> void * { static_cast<shared_work *>(of)->run(); return nullptr; }, &work) == 0)
+            threads.push_back(thread);
+    }
+    pthread_attr_destroy(&attributes);
+    work.run();
+    for (pthread_t thread : threads) pthread_join(thread, nullptr);
+    for (size_t n = 0; n < jobs.size(); ++n) specialized.emplace(jobs[n].key, work.made[n]);
+}
+
+// What the generic pipeline that serves a draw is built from: the uber shaders take the draw's features from its state, all but
+// the vertex stage's (wrap_bit).
+NVxx_renderer::generic_form NVxx_renderer::generic_form_of(const NVxx::graphics::render_state_t &state, topology assembly,
+                                                           NVxx::target_blend blend, u32 features) const {
+    generic_form form{state, assembly, features};
+    if (shader_blends() || !uber_shaders[0]) return form;
+    form.features &= wrap_bit;
+    form.state.color_space_convert = 0;
+    if (dual_shaders[0]) {
+        form.state = uber_state(state, blend, assembly == topology::line_quads);
+        if (assembly == topology::line_quads) form.assembly = topology::triangles;
+    } else if (ctx->dynamic_blend) form.state.blend_equation &= ~signed_equation;
+    return form;
+}
+
+u64 NVxx_renderer::generic_place(const NVxx::graphics::render_state_t &drawn, topology drawn_as, NVxx::target_blend blend,
+                                 u32 drawn_features) const {
+    const auto [state, assembly, features] = generic_form_of(drawn, drawn_as, blend, drawn_features);
+    return generic_key(state, assembly, blend) ^
+           static_cast<u64>((state.blend_equation & signed_equation) | features |
+                            (state.color_space_convert ? color_space_bit : 0)) << 16;
+}
+
+bool NVxx_renderer::generic_built(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
+                                  u32 features) {
+    adopt_prebuild();
+    return pipelines.contains(generic_place(state, assembly, blend, features));
 }
 
 VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                                                NVxx::target_blend blend, u32 features) {
     const bool biased = features & biased_bit;
     adopt_prebuild();
-    // The fixed set has no color space conversion: a draw with it (a movie) builds its generic pipeline.
-    if (fixed && !state.color_space_convert)
+    if (fixed)
         return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased, features & wrap_bit,
                                           features & snap_bit));
-    const u64 key = generic_key(state, assembly, blend) ^
-                    static_cast<u64>((state.blend_equation & signed_equation) | features |
-                                     (state.color_space_convert ? color_space_bit : 0)) << 16;
+    const u64 key = generic_place(state, assembly, blend, features);
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     const timed_ns building{generic_pipeline_ns};
     generic_pipeline_count.add(1);
-    const VkPipeline generic = build_pipeline(state, assembly, nullptr, blend, false, features);
+    const generic_form form = generic_form_of(state, assembly, blend, features);
+    // None is to be built during play: a kind the startup set lacks says so, once each.
+    if (console_diagnostics && prebuild)
+        std::fprintf(stderr, "[nvxx] not among the pipelines built at the start: topology %u target %u features %x blend %u %x %x %x mask %08x "
+                             "depth %u clamp %u polygon %x signed %u movie %u\n",
+                     static_cast<u32>(form.assembly), static_cast<u32>(blend), form.features, form.state.blend_enable, form.state.blend_sfactor,
+                     form.state.blend_dfactor, form.state.blend_equation, form.state.color_mask, writes_depth(form.state), form.state.depth_clamp,
+                     form.state.front_polygon_mode, (state.blend_equation & signed_equation) != 0, state.color_space_convert);
+    const VkPipeline generic = build_pipeline(form.state, form.assembly, nullptr, blend, false, form.features);
     if (generic) pipelines.emplace(key, generic);
     return generic;
 }
@@ -2037,6 +2279,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     const bool shader_blending = blends_in_shader(target, fragment && blender);
     const colour_write writing = writing_of(state, target, fragment && blender);
     VkShaderModule trimmed{};
+    const bool uber = !fragment && !shader_blending && uber_shaders[0];
+    if (uber) shaders[1].module = dual_shaders[0] && variant < 2 ? dual_shaders[variant] : uber_shaders[variant];
     if (shader_blending)
         shaders[1].module = plane_depth(state)    ? reads_depth_plane_fragment_shader
                             : writes_depth(state) ? reads_depth_fragment_shader : reads_fragment_shader;
@@ -2067,8 +2311,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
                     shaders[1].module = trimmed;
                     shaders[1].pSpecializationInfo = nullptr;
                 }
-    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (extra & ~wrap_bit) |
-                                    (state.color_space_convert ? color_space_bit : 0)) {
+    } else if (const u32 features = uber ? 0 : (state.blend_equation & signed_equation ? signed_bit : 0) | (extra & ~wrap_bit) |
+                                               (state.color_space_convert ? color_space_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
         constants[1] = exact_edges;
@@ -2143,10 +2387,10 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         for (VkDynamicState state_kind : {VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_FRONT_FACE_EXT,
                                           VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT,
                                           VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT,
-                                          VK_DYNAMIC_STATE_STENCIL_OP_EXT, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT,
-                                          VK_DYNAMIC_STATE_POLYGON_MODE_EXT})
+                                          VK_DYNAMIC_STATE_STENCIL_OP_EXT, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT})
             dynamics.push_back(state_kind);
-        if (ctx->depth_clamp) dynamics.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+        if (ctx->dynamic_polygon) dynamics.push_back(VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
+        if (ctx->dynamic_polygon && ctx->depth_clamp) dynamics.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
         if (ctx->dynamic_blend)
             for (VkDynamicState state_kind : {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
                                               VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
@@ -2255,9 +2499,9 @@ void NVxx_renderer::set_raster_state(VkCommandBuffer command, const NVxx::graphi
     }
     if (changed(&raster_values::cull)) ctx->CmdSetCullMode(command, v.cull);
     if (changed(&raster_values::front)) ctx->CmdSetFrontFace(command, static_cast<VkFrontFace>(v.front));
-    if (changed(&raster_values::polygon)) ctx->CmdSetPolygonMode(command, static_cast<VkPolygonMode>(v.polygon));
+    if (ctx->dynamic_polygon && changed(&raster_values::polygon)) ctx->CmdSetPolygonMode(command, static_cast<VkPolygonMode>(v.polygon));
     if (changed(&raster_values::bias_enable)) ctx->CmdSetDepthBiasEnable(command, v.bias_enable);
-    if (ctx->depth_clamp && changed(&raster_values::clamp)) ctx->CmdSetDepthClampEnable(command, v.clamp);
+    if (ctx->dynamic_polygon && ctx->depth_clamp && changed(&raster_values::clamp)) ctx->CmdSetDepthClampEnable(command, v.clamp);
     if (changed(&raster_values::depth_test)) ctx->CmdSetDepthTestEnable(command, v.depth_test);
     if (changed(&raster_values::depth_write)) ctx->CmdSetDepthWriteEnable(command, v.depth_write);
     if (changed(&raster_values::depth_op)) ctx->CmdSetDepthCompareOp(command, static_cast<VkCompareOp>(v.depth_op));
@@ -3084,8 +3328,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     for (const auto &command : commands)
         if (!std::holds_alternative<NVxx::graphics::report_capture_t>(command))
             get_surface(NVxx::command_surface(command));
-    const bool noting = detecting();
-    if (noting) [[unlikely]] look_ahead_tiny(commands, work.sampled_targets);
 
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> &draws = prepared_draws;
@@ -3122,8 +3364,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     if (scale_bias) add_scale_lod_biases(work, states, draws, scale_bias);
     find_fog_writer();
     // Draw both: each draw's state again for its mirror pass into a console-size copy, at twin_state_base on.
-    const bool mirror_on = mirroring();
-    const bool console_sources = mirror_on || detecting(); // small targets may be read at the console's size
+    const bool mirror_on = mirroring(), shrink_on = shrinking();
     const size_t twin_state_base = states.size();
     if (mirror_on) [[unlikely]] {
         states.reserve(twin_state_base * 2);
@@ -3184,6 +3425,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                             0, nullptr);
     vkCmdBindIndexBuffer(command_buffer, index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
     size_t next_draw = 0;
+    recording = {&draws, &states, &next_draw};
+    const struct recording_over {
+        NVxx_renderer &self;
+        ~recording_over() { self.recording = {}; }
+    } recording_ends{*this};
     display_candidate = nullptr;
     // On the Metal path every pass loads and stores its whole attachments. A barrier, a texture read
     // from a surface drawn to earlier, cannot sit inside a pass.
@@ -3489,6 +3735,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     begin_pass(target);
                     vkCmdClearAttachments(command_buffer, count, clear.data(), 1, &rect);
                     written_since_read |= channels == 0xf;
+                    if (channels == 0xf && !rect.rect.offset.x && !rect.rect.offset.y &&
+                        rect.rect.extent.width >= scaled(target->width, target->sixths) &&
+                        rect.rect.extent.height >= scaled(target->height, target->sixths))
+                        target->console_made = false, target->console_pure = true;
                     in_pass.known = false;
                 }
                 if (channels && channels != 0xf)
@@ -3544,6 +3794,12 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                            ? twin_read::composite
                            : twin_read::none;
         twin_reader_area = static_cast<u64>(target->width) * target->height;
+        // Shrinking: a pass in the screen's own pixels, or into a small target any flat shape.
+        std::array<f32, 4> spans{};
+        const bool small_target = shrink_on && twin_candidate(*target), flat = small_target && flat_pass(command, spans);
+        const bool shrunk_pass = flat || (shrink_on && !small_target && command.records >= 3 && command.records <= 6 &&
+                                          command.parts.empty() && screen_shape_draw(command));
+        u32 shrunk_stages = 0; // read at the console's size (reads_shrunk)
 
         for (u32 stage = 0; stage < 4; ++stage) {
             if (!((sampled >> stage) & 1) || !(command.stages[stage].control0 & (1u << 30))) continue;
@@ -3673,6 +3929,15 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         } else if (reads_wide(*source, *target, read)) {
                             if (wide_stale(*source)) end_pass();
                             if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) views[stage] = view;
+                        } else if (shrink_on && layout.levels < 2 && layout.width == source->width && layout.height == source->height &&
+                                   ((source->console_made && source->sixths != scale_one && smooth_read(read)) ||
+                                    (shrunk_pass && reads_shrunk(*source, *target, read)))) [[unlikely]] {
+                            if (wide_stale(*source)) end_pass();
+                            if (const VkImageView view = wide_view(command_buffer, *source, layout.color)) {
+                                views[stage] = view;
+                                shrunk_stages |= 1u << stage;
+                                set_drawn_scale(states[draw.state_index].tex_info[stage], scale_one);
+                            }
                         } else if (layout.linear && layout.width <= source->width && layout.height <= source->height &&
                                    (layout.width < source->width || layout.height < source->height)) [[unlikely]] {
                             // A linear texture smaller than the target it was drawn in ends at its own edge, where its
@@ -3728,21 +3993,6 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     image_barrier(command_buffer, source->color, VK_IMAGE_ASPECT_COLOR_BIT,
                                   source->color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
-                if (noting) [[unlikely]] {
-                    note_read(*source, *target, command);
-                    // A mipmapped texture's smaller levels are targets of their own (chain_levels): read with it. They
-                    // keep the scale of the level above, never tiny: a texture's levels at two scales pick the wrong
-                    // level (Karaoke Revolution draws its stage screen's mip levels 02F69000 and 02F71000 from 02F49000).
-                    if (NVxx::layout_of(command.stages[stage]).levels > 1) {
-                        std::array<gpu_surface *, 13> levels{};
-                        const u32 count = chain_levels(command.stages[stage], (command.stages[stage].format >> 8) & 0xff, levels);
-                        for (u32 level = 1; level < count; ++level)
-                            if (levels[level]) {
-                                note_read(*levels[level], *target, command);
-                                levels[level]->used.scene_read = true;
-                            }
-                    }
-                }
                 // A mipmapped read of a target at another scale than the draw's: its texels a pixel are the console's
                 // times the scales' ratio, so its level of detail is offset by the ratio's log2 to take the console's
                 // level (Yager's normal map, drawn at the console's size from its height map at the render scale).
@@ -3755,11 +4005,35 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 }
             }
         }
+        // A step of a glow's or a blur's chain, from pictures shrunk to the console's size into a small target (reads_shrunk):
+        // each of the card's pixels is what the card makes it, all its finer pixels reading where the card reads (flag bit
+        // 25, nvxx_stage.glsl). Read between the shrunk texels instead, each step of a blur softened the picture again
+        // (Crash Tag Team Racing's).
+        bool console_step = shrunk_pass && shrunk_stages && draw.screen_shape && small_target;
+        for (u32 stage = 0; console_step && stage < 4; ++stage)
+            if (((sampled & ~shrunk_stages) >> stage & 1) && (command.stages[stage].control0 & (1u << 30)) &&
+                sampled_surface(command.stages[stage]))
+                console_step = false; // it reads one at the render scale too
+        if (small_target && command.rs.color_mask) [[unlikely]] {
+            const auto &rs = command.rs;
+            const bool whole = flat && command.records == 4 && rs.color_mask == 0x01010101 && !rs.alpha_test_enable &&
+                               !rs.depth_test_enable && !rs.stencil_test_enable &&
+                               (!rs.blend_enable || (rs.blend_sfactor == 1 && rs.blend_dfactor == 0 &&
+                                                     (rs.blend_equation & 0xffff) == 0x8006)) &&
+                               spans[0] <= 0.5f && spans[1] <= 0.5f && spans[2] >= static_cast<f32>(target->width) - 0.5f &&
+                               spans[3] >= static_cast<f32>(target->height) - 0.5f; // nothing drawn before shows through
+            if (console_step) {
+                target->console_made = true;
+                target->console_pure = target->console_pure || whole;
+            } else {
+                target->console_made = target->console_made && !whole;
+                target->console_pure = false;
+            }
+        }
         // Above 1x, FILTER's LOD bias with the render scale's (add_scale_lod_biases).
         if (draw.scaled_stages && ctx->sampler_lod_bias && !mirror_pass) [[unlikely]]
             for (u32 stage = 0; stage < 4; ++stage)
                 if ((draw.scaled_stages >> stage) & 1) samplers[stage] = get_sampler(command.stages[stage], scale_bias);
-        if (noting) [[unlikely]] note_write(*target, command);
         // A target of the console's size reads its textures as at 1x: the nearest filter takes the texel of the console's
         // its coordinate lies in, at that texel's centre, where a finer one's edge lay half a texel off (Need for Speed:
         // Most Wanted's depths packed in colors). So through a filter that takes one texel of a mipmapped texture's first
@@ -3893,8 +4167,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         // nvxx.vert: an untextured fill's edges on pixel centres cover those pixels whole.
                         bool textured = false;
                         for (u32 stage = 0; stage < 4; ++stage) textured = textured || (command.stages[stage].control0 & (1u << 30)) != 0;
+                        if (console_step) [[unlikely]] push.flags |= 0x2000000u;
                         // A picture drawn from another, one shape of three to six vertices: nvxx.vert pass_coordinates.
-                        if (!joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
+                        if (!console_step && !joins && !odd && draw.assembly == topology::triangles && command.parts.empty() &&
                             command.records >= 3 && command.records <= 6 && draw.vertex_base < 1u << 24) {
                             // In a small target, an effect the title builds from its own last one (Knight's Apprentice's
                             // ripples), every such rectangle is a picture.
@@ -3909,10 +4184,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                                              ((info[2] & stage_mipmapped) ? 1u << 14 : 0u);
                                     // A picture kept at the console's size has the console's steps in it: Splinter Cell:
                                     // Double Agent lays 64x64 and 32x32 glows over its scene half a texel in.
-                                    if (console_sources) [[unlikely]]
+                                    if (mirror_on) [[unlikely]]
                                         if (const gpu_surface *source = sampled_surface(command.stages[stage]);
                                             source && source->sixths == scale_one)
                                             push.pass_sizes[stage] = 0;
+                                    if ((shrunk_stages >> stage) & 1) [[unlikely]] push.pass_sizes[stage] = 0;
                                 }
                             // One rectangle of a texture's own texels: a sprite, smoothed inside as before (bit 24), not
                             // read by the card's pixels as a draw of many is (nvxx_stage.glsl).
@@ -4196,6 +4472,9 @@ void NVxx_renderer::teardown() {
     if (fragment_shader) vkDestroyShaderModule(ctx->device, fragment_shader, nullptr);
     if (depth_fragment_shader) vkDestroyShaderModule(ctx->device, depth_fragment_shader, nullptr);
     if (blend_fragment_shader) vkDestroyShaderModule(ctx->device, blend_fragment_shader, nullptr);
+    for (auto *modules : {uber_shaders.data(), dual_shaders.data()})
+        for (u32 n = 0; n < (modules == uber_shaders.data() ? uber_shaders.size() : dual_shaders.size()); ++n)
+            if (modules[n]) vkDestroyShaderModule(ctx->device, std::exchange(modules[n], VkShaderModule{}), nullptr);
     if (blend_depth_fragment_shader) vkDestroyShaderModule(ctx->device, blend_depth_fragment_shader, nullptr);
     for (VkShaderModule module : {reads_fragment_shader, reads_depth_fragment_shader})
         if (module) vkDestroyShaderModule(ctx->device, module, nullptr);
