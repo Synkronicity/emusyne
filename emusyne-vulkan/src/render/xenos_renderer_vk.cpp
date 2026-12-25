@@ -3304,7 +3304,17 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     // whose recipe the pack keeps now).
     const bool async = pipeline_async && async_pipelines && pack && !r.wire;
     bool not_ready = false;
-    if (const VkPipeline p = pack_take(key, async, not_ready)) {
+    // Its tests early: the pipeline without them draws the same pixels (the tests after the shader). Where that one is at
+    // hand (a pack of before the early tests holds it) it draws until its own is built, with no moment's wait for that.
+    VkPipeline plain_pipeline = VK_NULL_HANDLE;
+    u64 plain_key = 0;
+    if (r.depth_export & EARLY_TESTS) {
+        recipe plain = r;
+        plain.depth_export &= ~EARLY_TESTS;
+        plain_key = plain.key();
+        if (const auto found = pipelines.find(plain_key); found != pipelines.end()) plain_pipeline = found->second;
+    }
+    if (const VkPipeline p = pack_take(key, async, not_ready, false, plain_pipeline ? 0 : 2)) {
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         return pipelines[key] = p;
     }
@@ -3319,6 +3329,11 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         not_ready = queued;
     }
     if (not_ready) {
+        if (plain_pipeline) return plain_pipeline;
+        if (r.depth_export & EARLY_TESTS) {
+            bool plain_not_ready = false;
+            if (const VkPipeline p = pack_take(plain_key, true, plain_not_ready)) return pipelines[plain_key] = p;
+        }
         pipeline_not_ready = true;
         return VK_NULL_HANDLE;
     }
