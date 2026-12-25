@@ -4212,7 +4212,9 @@ void core::apply_guest_patches() {
         if (!yield_ticks && !poll_park &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
             continue;
-        if (!yield_now_ticks &&
+        // (Three host threads: its call would wait for nothing, and every yield would leave native code for it. Which it is
+        // to be is known once free running has begun; the kernel's image is in RAM before that.)
+        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire) || core_mode) &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::yield_now); }))
             continue;
         // The halt report in real time only (the fixed clock's code and state hashes unchanged).
@@ -5296,8 +5298,11 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
     if (call == native_call::yield_now) {
         // NtYieldExecution(): from the sixteenth this thread makes with less than a millisecond between them, each waits
         // first, an interrupt (its bell) ending the wait.
+        // (Not the one a zero-length KeDelayExecutionThread makes itself: that delay has its own wait, delay_yield, and its
+        // loop's park.)
         u64 yield_credit = 0;
-        if (yield_now_ticks && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
+        if (yield_now_ticks && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS &&
+            static_cast<u32>(c.regs.lr) != YIELD_NOW_FROM_DELAY) {
             const u32 th = c.regs.pir;
             const u64 now = host_clock.counter();
             // From the sixteenth in a row: a few yields while another thread holds a lock are left as they are.
