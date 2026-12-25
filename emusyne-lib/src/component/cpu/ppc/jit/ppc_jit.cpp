@@ -1464,6 +1464,15 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         return result::done;
     }
+    // or rN,rN,rN for N of 1-3 and 5-7: the chip's thread priority hints (1 low, 2 medium, 3 high; 6, 5 and 7 between
+    // and above). No-ops; the number is noted for the machine's census of how long threads run at each.
+    if ((op & 0xfc0007ffu) == 0x7c000378u && rd == ra && ra == rb && rd >= 1 && rd <= 7 && rd != 4) {
+        if (L.smt_priority) {
+            a.movz(T1, rd, 0, false);
+            a.str_off(T1, CPU, L.smt_priority, 1);
+        }
+        return result::done;
+    }
     if (id == op_id::addi || id == op_id::addis) {
         if (!room({rd, ra})) return result::end_before;
         const i64 imm = id == op_id::addi ? f_simm(op) : static_cast<i64>(f_simm(op)) * 65536;

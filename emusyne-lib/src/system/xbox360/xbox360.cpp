@@ -4334,7 +4334,10 @@ void core::core_loop(u32 w, u64 end) {
         }
         if (end) free_steps.fetch_add(1, std::memory_order_relaxed);
         bool ran = false;
-        const u64 turns_from = host_clock.counter();
+        // (The turns' counts and times and the priority census: only with the real-time report, XBOX360_RT_STATS. A turn
+        // pays no clock read or count for them otherwise.)
+        const bool turn_stats = rt_stats_every != 0;
+        const u64 turns_from = turn_stats ? host_clock.counter() : 0;
         for (u32 t = a; t <= b; ++t) {
             const u32 o = t ^ 1;
             // This thread's bell taken before it looks at what rang it: one after that is for its next turn.
@@ -4360,15 +4363,24 @@ void core::core_loop(u32 w, u64 end) {
             // Its spin hint hands the core over where the other had work at its last turn and did not end that turn at
             // a spin hint itself (two spinning would trade the core at every round of their loops).
             std::atomic_ref<u8>(threads[t].spin_yield).store(a != b && core_runnable[o] && !core_spun[o] ? 1 : 0, std::memory_order_relaxed);
+            const u64 run_before = turn_stats ? perf_run_ticks[t].load(std::memory_order_relaxed) : 0;
+            const bool sibling_waits = a != b && core_runnable[o];
             core_runnable[t] = free_turn(threads[t]);
+            // The census of the chip's priority hints: this turn's running time under the hint in force at its end.
+            if (const u64 ran_ticks = turn_stats ? perf_run_ticks[t].load(std::memory_order_relaxed) - run_before : 0) {
+                const u8 hint = std::atomic_ref<u8>(threads[t].smt_priority).load(std::memory_order_relaxed);
+                const u32 level = hint == 1 || hint == 6 ? 0 : hint == 3 || hint == 5 || hint == 7 ? 2 : 1;
+                smt_ticks[t][level].fetch_add(ran_ticks, std::memory_order_relaxed);
+                if (sibling_waits) smt_wait_ticks[t][level].fetch_add(ran_ticks, std::memory_order_relaxed);
+            }
             // Its time to its next turn (the guest profile's): the other thread's turn where it has work, else parked.
             free_where[t].store(core_runnable[t] && a != b ? WHERE_SIBLING : 3, std::memory_order_relaxed);
             core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
             ran = ran || core_runnable[t];
-            if (core_runnable[t] && w < CORES) core_turns[w].fetch_add(1, std::memory_order_relaxed);
+            if (turn_stats && core_runnable[t] && w < CORES) core_turns[w].fetch_add(1, std::memory_order_relaxed);
         }
         core_slice_end[w] = 0;
-        if (ran && w < CORES) core_turn_ticks[w].fetch_add(host_clock.counter() - turns_from, std::memory_order_relaxed);
+        if (turn_stats && ran && w < CORES) core_turn_ticks[w].fetch_add(host_clock.counter() - turns_from, std::memory_order_relaxed);
         if (ran) continue;
         free_where[a].store(6, std::memory_order_relaxed);
         if (host_work_one(w)) continue;
@@ -6106,6 +6118,38 @@ u32 core::finish_frame() {
             running = was;
         }
     }
+    // XBOX360_POKE=frame,address:byte[,address:byte...] (a debugging aid, the write beside XBOX360_PEEK): at that frame's
+    // end each byte is written to guest virtual memory, translated as thread 0 sees it: an experiment's "what if this
+    // flag were set". Straight into RAM, past the write log: for a title's own data, not for what the GPU reads, and
+    // not for code that has run (what the JIT compiled from the old bytes runs on: a loop patched at frame 3,000 that
+    // had been running since 2,500 went on as it was).
+    if (static const char *poke = test_env("XBOX360_POKE"); poke && ram) {
+        static bool done = false;
+        static const u64 at = std::strtoull(poke, nullptr, 0);
+        if (!done && frames >= at) {
+            done = true;
+            PPC::core *was = running;
+            if (!tls_cpu) running = &threads[0];
+            for (const char *p = std::strchr(poke, ','); p; p = std::strchr(p + 1, ',')) {
+                char *end{};
+                const u64 ea = std::strtoull(p + 1, &end, 16);
+                const u8 value = end && *end == ':' ? static_cast<u8>(std::strtoull(end + 1, nullptr, 0)) : u8{1};
+                translation tr = translate(ea, access::read);
+                if (tr.what == translation::kind::fault) {
+                    PPC::core::segment seg;
+                    PPC::core::tlb_hit hit;
+                    if (cpu().segment_lookup(ea, false, seg) && cpu().tlb_translate(seg.vsid, ea, seg.shift, false, hit))
+                        tr.what = translation::kind::ram, tr.physical = hit.physical;
+                }
+                const bool mapped = tr.what == translation::kind::ram && tr.physical < RAM_SIZE;
+                const u8 before = mapped ? ram[tr.physical] : u8{0};
+                if (mapped) ram[tr.physical] = value;
+                std::fprintf(stderr, "[xbox360] frame %llu: poked %08llx: %02x -> %02x%s\n", static_cast<unsigned long long>(frames),
+                             static_cast<unsigned long long>(ea), before, value, mapped ? "" : " (not mapped: nothing written)");
+            }
+            running = was;
+        }
+    }
     if (!profile_trigger.empty() && profile_from == ~0ull - 1)
         if (FILE *f = std::fopen(profile_trigger.c_str(), "rb")) {
             std::fclose(f);
@@ -6363,6 +6407,26 @@ u32 core::finish_frame() {
                     std::fprintf(stderr, " t%u %.0f%%", t, share);
                 }
                 std::fprintf(stderr, "\n");
+                // The chip's priority hints (three cores): of each thread's running time, the share at low and at high
+                // priority, and its ms a second at low priority in turns whose sibling had work.
+                if (core_mode) {
+                    std::fprintf(stderr, "[xbox360 real time]   by the chip's priority hints:");
+                    for (u32 t = 0; t < THREADS; ++t) {
+                        u64 d[3], dw[3], all = 0;
+                        for (u32 k = 0; k < 3; ++k) {
+                            const u64 v = smt_ticks[t][k].load(std::memory_order_relaxed), vw = smt_wait_ticks[t][k].load(std::memory_order_relaxed);
+                            d[k] = v - rt_stats_smt[t][k], dw[k] = vw - rt_stats_smt_wait[t][k];
+                            rt_stats_smt[t][k] = v, rt_stats_smt_wait[t][k] = vw;
+                            all += d[k];
+                        }
+                        std::fprintf(stderr, " t%u low %.0f%% high %.0f%% of %.0f ms a second, low with its sibling waiting %.1f ms;", t,
+                                     all ? 100.0 * static_cast<double>(d[0]) / static_cast<double>(all) : 0.0,
+                                     all ? 100.0 * static_cast<double>(d[2]) / static_cast<double>(all) : 0.0,
+                                     1000.0 * static_cast<double>(all) / hz / std::max(wall, 1e-9),
+                                     1000.0 * static_cast<double>(dw[0]) / hz / std::max(wall, 1e-9));
+                    }
+                    std::fprintf(stderr, "\n");
+                }
                 // The yield sleep: each thread's share of wall time in it, and its sleeps.
                 if (yield_ticks) {
                     auto &ticks_seen = yield_ticks_seen, &sleeps_seen = yield_sleeps_seen;
