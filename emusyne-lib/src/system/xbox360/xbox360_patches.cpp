@@ -264,6 +264,15 @@ std::vector<guest_patch> make() {
                     {{0x72b58, native_call_word(native_call::delay_yield)}},
                     true});
 
+    // The same for a yield proper (native_call::yield_now): the 17559 kernel's NtYieldExecution at 0x80075EA8; applied in
+    // real time with XBOX360_YIELD_NOW_US set (none by default: it changes when a thread that waits so sees the time).
+    list.push_back({"yield sleep, NtYieldExecution (17559)", "xbox360 kernel",
+                    "the kernel's NtYieldExecution (17559: 0x80075EA8): from the sixteenth yield in a row (less than a millisecond between them) each first "
+                    "waits on the host (XBOX360_YIELD_NOW_US), an interrupt ending the wait; the kernel's own code then runs",
+                    run(0x75ea8, std::array<u32, 6>{HOST_CALL_DISPLACED, 0x48096d21, 0x9421ff90, 0x83ed0100, 0x4bfff209, 0x7dab6b78}),
+                    {{0x75ea8, native_call_word(native_call::yield_now)}},
+                    true});
+
     // The owner's decision, 2026-12-23 (XBOX360_NO_DOLBY=0: the encoder runs as on the console): the 17559 kernel compresses every sound frame into Dolby Digital for
     // the digital output, on hardware thread 4, whether or not the settings use it (with audio flags of 1, no Dolby, the engine
     // is never started and the frames still made). Nothing here hears that output (core::audio_frame). In Rise of the Tomb Raider

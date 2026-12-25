@@ -61,6 +61,13 @@ enum class native_call : u32 {
     // ever, HalHaltSystem-like): the thread that asks and why reported (its registers and back chain),
     // then the displaced lis. Real time only. Seen ending Deus Ex runs, at boot and at a level load.
     halt_all,
+    // The kernel's NtYieldExecution (SwitchToThread): in real time, from the sixteenth this thread makes with less than a
+    // millisecond between them, each first waits XBOX360_YIELD_NOW_US on the host (an interrupt ends it); then the
+    // kernel's own code runs, the displaced mflr first. (The first fifteen as they are: a yield or two while another
+    // thread holds a lock must not cost the wait.) A loop that waits for a time by reading the time base and yielding (Fable II's main thread
+    // between its ticks: three fifths of that thread) has no word to park on, and what it stores each round is read by
+    // others (its share of the tick gone by), so it is slowed, not stopped.
+    yield_now,
 };
 // Spin barriers: hostcall BARRIER_CALL_BASE + n over the `std` with which the thread that finds every byte of a doubleword
 // set clears it for the others, each spinning until it reads 0 (statically linked into titles and the system's own code,
@@ -91,6 +98,9 @@ bool d3d_gpu_wait_at(const u8 *ram, u64 at, u64 bytes);
 // `loop`: how far before it the loop begins (bytes).
 bool spin_barrier_clear_at(const u8 *ram, u64 at, u64 bytes, u32 &loop);
 constexpr u32 HOST_CALL_DISPLACED = 0x7d8802a6; // mflr r12
+// Where the 17559 kernel's KeDelayExecutionThread, for a zero interval, returns to from its own call of NtYieldExecution
+// (bl 0x80075EA8 at 0x80072D10): native_call::yield_now leaves that one be.
+constexpr u32 YIELD_NOW_FROM_DELAY = 0x80072d14;
 constexpr u32 native_call_word(native_call n) { return PPC::HOST_CALL | static_cast<u32>(n); }
 
 // XeCryptSha's state as the hypervisors keep it, big-endian words: the bytes hashed so far (their

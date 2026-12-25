@@ -465,6 +465,7 @@ void core::reset() {
         }
         halt_report = real_time;
         yield_last = yield_sleeps = yield_sleep_ticks = {};
+        yield_run = {};
         // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks (set_wait_ticks). Real time only:
         // the fixed clock's code is left as it is, so its state hashes are unchanged.
         park_events.store(0, std::memory_order_relaxed);
@@ -2876,6 +2877,7 @@ void core::set_wait_ticks() {
     // no parks); XBOX360_POLL_CHECK_US (100) how often a poll-parked thread looks at its word,
     // XBOX360_POLL_MOST_US (2000) its longest park; a yield's return to its loop within 200 us.
     yield_ticks = real_time && test_env("XBOX360_YIELD_US") ? hz * us("XBOX360_YIELD_US", 0) / 1'000'000 : 0;
+    yield_now_ticks = real_time && test_env("XBOX360_YIELD_NOW_US") ? hz * us("XBOX360_YIELD_NOW_US", 0) / 1'000'000 : 0;
     park_most = real_time ? hz * us("XBOX360_PARK_US", 1000) / 1'000'000 : 0;
     poll_check = hz * std::max<u64>(1, us("XBOX360_POLL_CHECK_US", 100)) / 1'000'000;
     poll_most = hz * std::max<u64>(1, us("XBOX360_POLL_MOST_US", 2000)) / 1'000'000;
@@ -4210,6 +4212,11 @@ void core::apply_guest_patches() {
         if (!yield_ticks && !poll_park &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
             continue;
+        // (Three host threads: its call would wait for nothing, and every yield would leave native code for it. Which it is
+        // to be is known once free running has begun; the kernel's image is in RAM before that.)
+        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire) || core_mode) &&
+            std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::yield_now); }))
+            continue;
         // The halt report in real time only (the fixed clock's code and state hashes unchanged).
         if (!halt_report && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::halt_all); }))
             continue;
@@ -5286,6 +5293,31 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         print_back_chain(c.regs.gpr[1]);
         print_stack_code_words(c.regs.gpr[1]);
         PPC::decode(HALT_ALL_DISPLACED)->exec(c, HALT_ALL_DISPLACED);
+        return true;
+    }
+    if (call == native_call::yield_now) {
+        // NtYieldExecution(): from the sixteenth this thread makes with less than a millisecond between them, each waits
+        // first, an interrupt (its bell) ending the wait.
+        // (Not the one a zero-length KeDelayExecutionThread makes itself: that delay has its own wait, delay_yield, and its
+        // loop's park.)
+        u64 yield_credit = 0;
+        if (yield_now_ticks && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS &&
+            static_cast<u32>(c.regs.lr) != YIELD_NOW_FROM_DELAY) {
+            const u32 th = c.regs.pir;
+            const u64 now = host_clock.counter();
+            // From the sixteenth in a row: a few yields while another thread holds a lock are left as they are.
+            yield_run[th] = yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000 ? yield_run[th] + 1 : 0;
+            if (yield_run[th] >= 15) {
+                free_wait(th, now + yield_now_ticks);
+                ++yield_sleeps[th];
+                const u64 took = host_clock.counter() - now;
+                yield_sleep_ticks[th] += took;
+                yield_credit = slept(th, took);
+            }
+            yield_last[th] = host_clock.counter();
+        }
+        PPC::decode(HOST_CALL_DISPLACED)->exec(c, HOST_CALL_DISPLACED);
+        cycles = yield_credit;
         return true;
     }
     if (call == native_call::delay_yield) {
