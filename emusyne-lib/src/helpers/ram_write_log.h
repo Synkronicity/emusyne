@@ -86,13 +86,13 @@ private:
     std::vector<uint64_t> watched, fetched, to_rearm;
     std::vector<uint32_t> last_dirty, cool_until;
     std::vector<uint8_t> streak;
-    // The bytes of a page not trusted that reads asked to be watched in the session `asked_in` (armed marks: watch): what
-    // was hashed of it for want of trust.
-    std::vector<uint32_t> asked_in, asked;
-    // Armed marks: whether a read has been vouched for on the page since it was armed (unwritten said yes: the caller's
-    // thread's alone), how many armings running a store ended with none (idle_arms), and how long its cooling for that
-    // has grown (cool_level: cool_sessions << it).
-    mutable std::vector<uint8_t> vouched;
+    // The bytes of a page not trusted that reads have asked to be watched since it cooled or was last armed (armed marks:
+    // watch): what was hashed of it for want of trust.
+    std::vector<uint32_t> asked;
+    // Armed marks: the bytes of the page that reads were vouched for since it was armed (unwritten said yes: the caller's
+    // thread's alone), how many armings running a store ended before they had paid (idle_arms), and how far its cooling
+    // for that has grown (cool_level).
+    mutable std::vector<uint32_t> vouched;
     std::vector<uint8_t> idle_arms, cool_level;
     void arm();
     uint64_t sessions{}, folded{}, cooled{}, armed_early{}, cooled_idle{};

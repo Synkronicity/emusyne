@@ -21,22 +21,30 @@ constexpr uint32_t near_sessions = 2, cool_sessions = 512;
 // (Civilization Revolution's textures, at load) are trusted again.
 constexpr uint8_t cool_streak_armed = 2;
 constexpr uint32_t near_sessions_armed = 64;
-// But a page read so much in one session that it is not trusted in (cooling, or not armed till the session's end) is watched and
-// armed there and then, once a session at most: each of those reads hashed its whole region again. Tomb Raider's ridge, some 48
-// sessions a second: 512 of cooling are ten seconds, a 24 KB texture was hashed some 300 times a picture and 3.9 GB of every 4 the
-// command processor hashed was so, 28% of its time; an arming and the store it catches are microseconds.
-// By the bytes read of the page, not the reads: eight times the page. An arming and its caught store cost what hashing some
-// hundreds of KB does (the tables edited, every other CPU interrupted to flush, the store's fault), and a read of a few dozen
-// bytes costs nothing to hash. Counted by reads, Far Cry 3's pages of per-object records, each read by the next draw as the game
-// writes the one after, were armed and caught 5,000 times a second: 8% of the command processor's thread in the arming alone.
-constexpr uint32_t asked_enough = 8 * 4096;
-// Armed marks: an arming a store ends before any read was vouched for bought nothing, and cost its edit of the tables, the
-// other CPUs' flushes and the store's fault. Two such running and the page cools, twice as long each time it is armed again
-// for nothing after that (512 sessions, 1,024 ... 16,384), and its early arming (asked_enough) takes as many times the bytes.
-// A read vouched for starts it afresh. Far Cry 3 fills a pool of 128 KB vertex buffers in turn, each drawn from once and filled
-// again a second or so later: too far apart for the streak, every page of every one was armed and caught each time round,
-// 4,850 times a second (Steam Deck, its cage scene).
-constexpr uint8_t idle_arms_enough = 2, cool_level_most = 5;
+// But a page read so much while it is not trusted (cooling, or not armed till the session's end) is watched and armed there and
+// then: each of those reads hashed its whole region again. Tomb Raider's ridge, some 48 sessions a second: 512 of cooling are ten
+// seconds, a 24 KB texture was hashed some 300 times a picture and 3.9 GB of every 4 the command processor hashed was so, 28% of
+// its time; an arming and the store it catches are microseconds.
+// By what the reads cost, not their number: a read not trusted costs its bytes hashed and about a page's worth more (the
+// lookup, the bytes brought into the cache), and one page of it not trusted has all of it hashed, so each read counts all its
+// bytes and 4,096 against every such page. Eight reads of one whole page arm it; two of a 45 KB texture do. Counted since the
+// page cooled or was last armed, over as many sessions as that takes: within one session alone, a page cooled for 16,384
+// sessions that had turned static (a level's memory given to another) was hashed for all of them, some five minutes, unless
+// enough was read of it in one.
+constexpr uint32_t read_cost = 4096, read_most = 1u << 20, asked_enough = 8 * (4096 + read_cost);
+// Armed marks: an arming costs its edit of the tables, the other CPUs' flushes and, when a store ends it, that store's fault.
+// It has paid once the reads vouched for on its word would have cost as much (paid_enough, by the same count: 32 reads of one
+// whole page, six of a 45 KB texture, 64 of a few dozen bytes); one that a store ends before then bought less than it cost. Two such running and the
+// page cools, twice as long each time it is armed again without paying (512 sessions, 1,024 ... 16,384), and its early arming
+// (asked_enough) takes twice as much each time (64 KB ... 64 MB): in the end an arming that does not pay is rare beside what
+// is hashed between. One that pays starts the page afresh.
+// Far Cry 3 fills a pool of 128 KB vertex buffers in turn, each drawn from once and filled again a second or so later: too
+// far apart for the streak, every page of every one was armed and caught each time round, 4,850 times a second (Steam Deck,
+// its cage scene). Rise of the Tomb Raider's ridge rewrites part of a 45 KB texture a few times a picture and reads it 300
+// times: there an arming pays, by the whole read each one saves (counted by the page's own bytes of each read, it never did,
+// and the texture was hashed 32,000 times a second).
+constexpr uint32_t paid_enough = 32 * (4096 + read_cost);
+constexpr uint8_t idle_arms_enough = 2, cool_level_most = 10, cool_shift_most = 5;
 }
 
 void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
@@ -55,7 +63,6 @@ void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
     last_dirty.assign(pages, 0);
     cool_until.assign(pages, 0);
     streak.assign(pages, 0);
-    asked_in.assign(pages, 0);
     asked.assign(pages, 0);
     vouched.assign(pages, 0);
     idle_arms.assign(pages, 0);
@@ -122,24 +129,26 @@ void ram_write_log::begin_session() {
             const uint8_t needed = host.armed_marks ? cool_streak_armed : cool_streak;
             streak[page] = (!host.armed_marks || last_dirty[page]) && session_index - last_dirty[page] <= near ? static_cast<uint8_t>(streak[page] + 1) : static_cast<uint8_t>(1);
             last_dirty[page] = session_index;
-            // Armed marks: the arming this store ended, vouched for or not.
+            // Armed marks: the arming this store ended, paid for or not.
             bool idle = false;
             if (host.armed_marks) {
-                if (vouched[page]) idle_arms[page] = 0, cool_level[page] = 0;
+                if (vouched[page] >= paid_enough) idle_arms[page] = 0, cool_level[page] = 0;
                 else if (idle_arms[page] < idle_arms_enough) ++idle_arms[page];
                 vouched[page] = 0;
                 idle = idle_arms[page] >= idle_arms_enough;
             }
             if (idle) {
                 // (One more for nothing after this cooling cools it again, for twice as long.)
-                cool_until[page] = session_index + (cool_sessions << cool_level[page]);
+                cool_until[page] = session_index + (cool_sessions << std::min(cool_level[page], cool_shift_most));
                 if (cool_level[page] < cool_level_most) ++cool_level[page];
                 idle_arms[page] = idle_arms_enough - 1;
                 streak[page] = 0;
+                asked[page] = 0;
                 ++cooled, ++cooled_idle;
             } else if (streak[page] >= needed) {
                 cool_until[page] = session_index + cool_sessions;
                 streak[page] = 0;
+                asked[page] = 0;
                 ++cooled;
             }
         }
@@ -172,6 +181,7 @@ void ram_write_log::arm() {
                 marks[page].compare_exchange_strong(was, now, std::memory_order_acq_rel);
                 last_armed[page].store(now, std::memory_order_relaxed);
                 vouched[page] = 0;
+                asked[page] = 0;
             }
     }
     std::fill(to_rearm.begin(), to_rearm.end(), 0);
@@ -182,15 +192,13 @@ void ram_write_log::watch(const uint8_t *p, size_t bytes) {
     if (!open || !range(p, bytes, first, last)) return;
     uint64_t now = 0;
     bool at_once = false;
+    const uint32_t worth = static_cast<uint32_t>(std::min<size_t>(bytes, read_most)) + read_cost; // (what this read costs, hashed)
     for (size_t page = first; page <= last; ++page) {
         const uint64_t bit = uint64_t{1} << (page & 63);
         const bool cooling = !(watched[page >> 6] & bit) && static_cast<int32_t>(session_index - cool_until[page]) < 0;
         if (host.armed_marks && (cooling || (to_rearm[page >> 6] & bit))) {
-            if (asked_in[page] != session_index) asked_in[page] = session_index, asked[page] = 0;
-            // The read's bytes on this page.
-            const size_t from = std::max(page << 12, static_cast<size_t>(p - base)), to = std::min((page + 1) << 12, static_cast<size_t>(p - base) + bytes);
             const uint32_t enough = asked_enough << cool_level[page];
-            if (asked[page] < enough && (asked[page] += static_cast<uint32_t>(to - from)) >= enough) at_once = true, cool_until[page] = session_index;
+            if (asked[page] < enough && (asked[page] += worth) >= enough) at_once = true, cool_until[page] = session_index;
         }
         if (watched[page >> 6] & bit) continue;
         if (static_cast<int32_t>(session_index - cool_until[page]) < 0) continue;
@@ -216,8 +224,14 @@ bool ram_write_log::unwritten(const uint8_t *p, size_t bytes, uint64_t since) co
         if (!((watched[page >> 6] >> (page & 63)) & 1)) return false;
         if (marks[page].load(std::memory_order_acquire) > since) return false;
     }
-    if (host.armed_marks)
-        for (size_t page = first; page <= last; ++page) vouched[page] = 1;
+    if (host.armed_marks) {
+        // What the read would have cost, to each of its pages' counts (held at the top): any one of them not trusted had it hashed.
+        const uint32_t worth = static_cast<uint32_t>(std::min<size_t>(bytes, read_most)) + read_cost;
+        for (size_t page = first; page <= last; ++page) {
+            uint32_t &v = vouched[page];
+            v = v > UINT32_MAX - worth ? UINT32_MAX : v + worth;
+        }
+    }
     return true;
 }
 
