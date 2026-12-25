@@ -832,6 +832,20 @@ bool core::sata_paced(SATA::port &port) {
     const u64 dvd_mbps = forced_mbps ? std::strtoull(forced_mbps, nullptr, 0) : drive_timing_mode == 2 ? 12 : 0;
     const bool dvd_fast = !forced_mbps && drive_timing_mode == 1 && &port == &sata_dvd;
     const bool dvd_paced = (dvd_mbps && &port == &sata_dvd) || dvd_fast;
+    // The drive's shortest turn: no disc read ends sooner than this after the driver starts its transfer, whatever the
+    // mode (machine time, counted from now and not from the timeline's last step, which is up to a millisecond old).
+    // A real drive takes a few hundred microseconds over its fastest command; one that answers in none reaches
+    // orderings no console has. BioShock 2, at its sign-in: the main thread (priority 13, processor 0) raises a loader
+    // thread's priority to 14, sets its processor to 1 (KeSetAffinityThread, 17559: 0x80070378) and lowers it again,
+    // while the loader waits for a disc read on processor 0. Where that read ended in between, the loader stood as
+    // processor 0's next thread, about to take it from the main thread; the kernel's move of such a thread (0x8007792C)
+    // looks for another ready thread to stand in, finds none and names the idle thread; the main thread, lowering its
+    // level, gives way to it and goes to processor 0's ready queue, which the idle loop (0x8007588C) reads only when
+    // told to. Every processor idle and no picture, in 5 of 24 runs with reads ending at once and 0 of 17 with this
+    // hold; it costs the load nothing (10,900 reads in its heaviest 5 s against 10,500; 7,700 at 500 us). The kernel's
+    // own flaw, there on a console too, where the read cannot end inside those few microseconds.
+    // XBOX360_DVD_MIN_US=n (a test switch; 0: none).
+    static const u64 dvd_floor = (test_env("XBOX360_DVD_MIN_US") ? std::strtoull(test_env("XBOX360_DVD_MIN_US"), nullptr, 0) : 250) * 3200;
     if (delay || dvd_paced) {
         sata_delay &d = sata_delays[&port == &sata_dvd ? 0 : 1];
         if (!(port.dma.command & 1)) {
@@ -845,8 +859,21 @@ bool core::sata_paced(SATA::port &port) {
                     const u64 staged = drive.dma_data.size() > drive.dma_position ? drive.dma_data.size() - drive.dma_position : 0;
                     hold += staged * 3200 / dvd_mbps;
                 }
-                d.due = machine_cycles + std::max<u64>(hold, 1);
+                const bool free = device_thread && free_running.load(std::memory_order_acquire);
+                u64 from = machine_cycles;
+                if (&port == &sata_dvd && dvd_paced) {
+                    hold = std::max(hold, dvd_floor);
+                    if (free && dvd_floor) from = std::max(from, rt_machine_at(host_clock.counter()));
+                }
+                d.due = from + std::max<u64>(hold, 1);
                 d.released = false;
+                // Free running, the machine's thread sleeps to the next event it knew of, up to a millisecond away (the
+                // clock's tick), and this hold ended only there: a transfer the driver started after its data was ready
+                // waited that long whatever its hold, and small reads came at ~500 a second (BioShock 2's menu load: 2,500
+                // reads of 6 KB in 5 s, two thirds of it idle, no picture for 6.5 s). Rung, it steps the timeline now and
+                // sleeps to this hold's end. XBOX360_SATA_WAKE=0 (a test switch): as before.
+                static const bool wakes = !(test_env("XBOX360_SATA_WAKE") && test_env("XBOX360_SATA_WAKE")[0] == '0');
+                if (wakes && free) free_wake(DEVICE);
             }
             if (!d.released) return true;
         }
