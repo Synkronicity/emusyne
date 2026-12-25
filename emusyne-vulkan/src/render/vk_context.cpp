@@ -623,7 +623,7 @@ bool vk_context::recreate_swapchain() {
     window_pixels_w = w;
     window_pixels_h = h;
 
-    vkDeviceWaitIdle(device);
+    if (!device_lost.load(std::memory_order_relaxed)) vkDeviceWaitIdle(device);
 
     VkSurfaceCapabilitiesKHR caps{};
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps);
@@ -703,7 +703,7 @@ bool vk_context::follow_window_size() {
 bool vk_context::recreate_surface() {
     if (!window) return false;
     jsm::waiting waiting("making the window's surface");
-    vkDeviceWaitIdle(device);
+    if (!device_lost.load(std::memory_order_relaxed)) vkDeviceWaitIdle(device);
     destroy_swapchain();
     if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
     if (surface) { vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
@@ -737,14 +737,39 @@ void vk_context::end_oneshot(VkCommandBuffer cb) {
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence{}; vkCreateFence(device, &fi, nullptr, &fence);
-    vkQueueSubmit(queue, 1, &si, fence);
-    vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    // (A fence given to a submission that failed never signals: not waited for.)
+    const VkResult submitted = vkQueueSubmit(queue, 1, &si, fence);
+    if (submitted != VK_SUCCESS) lost(submitted, "vkQueueSubmit");
+    else {
+        // (Not one wait without limit: where the device is lost during it, the fence need never signal, and on AMD's
+        // driver for Windows neither the wait nor the fence's status says so, only a submission. Each quarter of a second
+        // the fence and the queue are asked.)
+        VkResult waited;
+        while ((waited = vkWaitForFences(device, 1, &fence, VK_TRUE, 250'000'000)) == VK_TIMEOUT)
+            if (lost(vkGetFenceStatus(device, fence), "vkGetFenceStatus") || lost(vkQueueSubmit(queue, 0, nullptr, VK_NULL_HANDLE), "vkQueueSubmit")) break;
+        if (waited != VK_SUCCESS) lost(waited, "vkWaitForFences");
+    }
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, cmd_pool, 1, &cb);
 }
 
+bool vk_context::lost(VkResult result, const char *call) {
+    if (result != VK_ERROR_DEVICE_LOST) return device_lost.load(std::memory_order_relaxed);
+    const char *none = nullptr;
+    if (lost_call.compare_exchange_strong(none, call)) {
+        std::fprintf(stderr, "[vulkan] the GPU was lost: %s answered VK_ERROR_DEVICE_LOST (VkResult -4)\n", call);
+        device_lost.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
+std::string vk_context::lost_message() const {
+    return std::string("the GPU was lost (") + lost_by() +
+           " answered VK_ERROR_DEVICE_LOST, VkResult -4): the driver or the system reset it, as they do when it is not through with its work in time";
+}
+
 void vk_context::destroy() {
-    if (device) vkDeviceWaitIdle(device);
+    if (device && !device_lost.load(std::memory_order_relaxed)) vkDeviceWaitIdle(device); // (lost: it need not return)
     destroy_swapchain();
     if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
     if (sampler_nearest) { vkDestroySampler(device, sampler_nearest, nullptr); sampler_nearest = VK_NULL_HANDLE; }

@@ -85,6 +85,7 @@ private:
     static u64 retired_serial_hook(void *context);
     static bool finished_hook(void *context, u64 job);
     static bool recorded_hook(void *context, u64 job);
+    static bool lost_hook(void *context, char *why, size_t why_size);
     static bool snapshot_hook(void *context, const char *path, char *why, size_t why_size);
     static bool present_hook(void *context, const XBOX360::XENOS::present_request &r);
     static bool show_hook(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame);
@@ -155,6 +156,9 @@ private:
     XBOX360::XENOS::core *cp{};
     void (*call_host)(int (*fn)(void *), void *context){};
     std::unique_ptr<vk_context> vk;
+    // XBOX360_LOSE_DEVICE=n (a test's): the device taken as lost at the nth vertical blank the machine asks at (lost_hook),
+    // as a reset by the driver or the system would have it; 0: none.
+    u64 lose_at{}, blanks_asked{};
     // The lists of commands the renderer is done with, cleared for their next use by a thread of its own: that was ~8% of the
     // render worker's, the one Red Dead Redemption's town waits for.
     class recycler {

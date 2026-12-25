@@ -147,7 +147,7 @@ bool core::crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const {
 bool core::display_events(u64 now, char *why, size_t why_size) {
     clock = now;
     // The events under the display's lock; their interrupts raised after it is let go.
-    bool vblank_raise = false, vline_raise = false;
+    bool vblank_raise = false, vline_raise = false, blank = false;
     {
         const display_hold hold(*this);
         u64 lines = 0, first = 0, blank_start = 0;
@@ -161,6 +161,7 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         if (crossed(frame_time(vblank_checked), at, vblank_offset, frame_num)) {
             vblanks_unseen += vblank_occurred && (mask & 1);
             vblank_occurred = true;
+            blank = true;
             vblank_raise = mask & 1;
             const u64 n = (at + frame_num - vblank_offset) / frame_num, was = (frame_time(vblank_checked) + frame_num - vblank_offset) / frame_num;
             ++vblanks, vblanks_merged += n - was - 1;
@@ -186,6 +187,8 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         }
         return graphics_interrupt(machine, why, why_size);
     };
+    // The host GPU's device lost: the machine stops, at a vertical blank, with the renderer's word for it.
+    if (blank && cp.renderer.lost && cp.renderer.lost(cp.renderer.context, why, why_size)) return false;
     if (vblank_raise && !raise("vertical blank")) return false;
     if (vline_raise && !raise("line compare")) return false;
     return true;

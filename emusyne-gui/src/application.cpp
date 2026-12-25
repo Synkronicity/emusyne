@@ -5388,6 +5388,23 @@ void imgui_emusyne_app::el1_start_failed(std::string reason)
 // window, and Emusyne stays up.
 bool imgui_emusyne_app::el1_stop_ends_app()
 {
+#if EMUSYNE_HAS_CORE(xbox360)
+    // An Xbox 360's own stop (a thread's: something unmodelled, a lost GPU), said as the resident run's is.
+    if (!machine_stopped_reported && which == jsm::systems::XBOX360 && fsys && fsys->sys)
+        if (const char *why = static_cast<XBOX360::core *>(fsys->sys)->stopped_why()) {
+            if (el1_preflight || benchmark_mode) {
+                std::fprintf(stderr, "[emusyne] exiting: the machine stopped: %s\n", why);
+                el1_failed.store(true, std::memory_order_relaxed);
+                done = true;
+                return true;
+            }
+            machine_stopped_reported = true;
+            fsys->run_state = FSS_pause;
+            machine_stopped_message = std::string("The machine stopped: ") + why + ".";
+            std::fprintf(stderr, "[gui] the machine stopped: %s\n", why);
+            show_machine_stopped = true;
+        }
+#endif
     if (!el1_stopped.load(std::memory_order_acquire)) return false;
     const bool failed = el1_failed.load(std::memory_order_relaxed);
     const std::string reason = !el1_failure_reason.empty() ? el1_failure_reason
@@ -22332,6 +22349,10 @@ static int vulkan_main(imgui_emusyne_app &app) {
             make_render_done();
         }
 #endif
+        // A test's: the window's device taken as lost from the window's Nth frame on.
+        static const i64 lose_at = [] { const char *v = test_env("EMUSYNE_LOSE_WINDOW"); return v ? std::atoll(v) : 0ll; }();
+        static i64 frames_taken = 0;
+        if (lose_at && ++frames_taken >= lose_at) { have_image = false; acq = VK_ERROR_DEVICE_LOST; return; }
         const u64 began = SDL_GetTicksNS();
         {
             jsm::waiting w("the window's last frame on this slot (vkWaitForFences)");
@@ -22718,6 +22739,12 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 reported = true;
                 std::fprintf(stderr, "[gui] the window cannot draw any more (vkAcquireNextImageKHR: VkResult %d%s)\n",
                              int(acq), acq == VK_ERROR_DEVICE_LOST ? ", its GPU device was lost" : "");
+            }
+            // A stopped machine's reason, which the Machine stopped window cannot show now: in a message box of the system's.
+            static bool boxed = false;
+            if (!boxed && app.show_machine_stopped) {
+                boxed = true;
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, EMUSYNE_PRODUCT_NAME, app.machine_stopped_message.c_str(), window);
             }
             SDL_Delay(16);
             continue;
