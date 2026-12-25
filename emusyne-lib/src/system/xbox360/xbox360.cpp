@@ -5648,10 +5648,12 @@ void core::profile_end() {
         }
         const auto &ti = xenos_gpu.cp.texture_counts();
         std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed; "
-                             "vertex buffers %llu hashed, %llu kept by the log, %zu held by the renderer (%.1f MB)\n",
+                             "vertex buffers %llu hashed, %llu kept by the log, %zu held by the renderer (%.1f MB); draws' fetched index ranges %llu scanned, "
+                             "%llu kept by the log\n",
                      static_cast<unsigned long long>(ti.hashed), static_cast<unsigned long long>(ti.log_kept),
                      static_cast<unsigned long long>(ti.log_missed), static_cast<unsigned long long>(ti.buffers_hashed),
-                     static_cast<unsigned long long>(ti.buffers_kept), ti.held_buffers.size(), ti.held_buffer_bytes / 1048576.0);
+                     static_cast<unsigned long long>(ti.buffers_kept), ti.held_buffers.size(), ti.held_buffer_bytes / 1048576.0,
+                     static_cast<unsigned long long>(ti.extents_scanned), static_cast<unsigned long long>(ti.extents_kept));
     }
     // free_where's values: thread 0's timeline is 4 (advancing the machine's events), 10 (the GPU's
     // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).

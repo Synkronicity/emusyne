@@ -1183,6 +1183,19 @@ struct texture_index {
     }
     u32 forgotten{};
     u64 key_recent{};
+    // A scan's answer (fetched_extent: the least and greatest of a stream's component over a draw's vertices), good while the
+    // write log vouches for the bytes scanned, as a region's key is (recent_key): by the stream, the component and the draw's
+    // index range, two in a set. A mesh is drawn picture after picture with the same vertices, and each draw had scanned
+    // them: 14% of the command processor's time on Rise of the Tomb Raider's ridge.
+    struct known_extent {
+        u64 where{}, changes{~u64{}}, stamp{};
+        i64 least{}, most{};
+        u32 forgotten{};
+        bool known{};
+    };
+    static constexpr u32 EXTENT_SETS_LOG2 = 12;
+    std::vector<known_extent> extents;
+    u64 extents_scanned{}, extents_kept{};
     // What a fetch constant's texture comes to where its bytes are RAM's: their extent (its mips' too), its layout's hash and
     // what is held under the key it last had. A picture's thousands of draws name the same few hundred constants again and
     // again, and each had been worked out from its fields: a sixth of the command processor's time in Red Dead Redemption's

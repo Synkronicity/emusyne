@@ -848,6 +848,45 @@ texture_index::entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
     return entry;
 }
 
+// fetched_extent's answer for a draw (stream `g` at `base`, `words` long), kept while the write log vouches for what was scanned
+// (texture_index::known_extent).
+static bool draw_extent(texture_index *idx, const u8 *ram, u64 ram_size, u32 base, u32 words, u32 endian, const shader::vertex_read &g, bool is_signed,
+                        u32 component, u32 lo, u32 hi, i64 &least, i64 &most) {
+    const auto scan = [&] { return fetched_extent(ram + base, ram_size - base, words, endian, g.stride, g.offset, g.format, is_signed, component, lo, hi, least, most); };
+    auto &log = jsm::g_ram_write_log;
+    if (!idx || recent_keys_off() || !log.active()) return scan();
+    if (!idx->session_open) {
+        log.begin_session();
+        idx->session_open = true;
+    }
+    // The words its elements lie in (those of the stream).
+    const u64 first = std::min<u64>(u64{lo} * g.stride + g.offset, words), end = std::min<u64>(u64{hi} * g.stride + g.offset + 4, words);
+    if (end <= first || !log.in_session()) return scan();
+    const u32 at = base + static_cast<u32>(4 * first), n = static_cast<u32>(4 * (end - first));
+    const u32 what[8] = {base, words, endian | (is_signed ? 4u : 0u) | component << 3, g.stride, g.offset, g.format, lo, hi};
+    const u64 where = XXH3_64bits(what, sizeof what) | 1; // (never 0: an empty place's)
+    if (idx->extents.empty()) idx->extents.resize(size_t{2} << texture_index::EXTENT_SETS_LOG2);
+    texture_index::known_extent *const set = &idx->extents[2 * (where >> (64 - texture_index::EXTENT_SETS_LOG2))];
+    const u64 changes = log.changes(); // (read before the question, as an answer kept with it needs)
+    for (auto *r = set; r < set + 2; ++r) {
+        if (r->where != where || r->forgotten != idx->forgotten) continue;
+        if (r->changes != changes && !(r->stamp && log.unwritten(ram + at, n, r->stamp))) break;
+        r->changes = changes;
+        ++idx->extents_kept;
+        least = r->least, most = r->most;
+        return r->known;
+    }
+    // Watched before it is read: a store while it is scanned makes the next draw scan again. (Scanned just now: its pages are
+    // asked about at the next draw.)
+    const u64 stamp = coherence::source_check::log_watch(ram, ram_size, at, n);
+    const bool known = scan();
+    ++idx->extents_scanned;
+    texture_index::known_extent *const r = set[1].where == where ? set + 1 : set;
+    if (r == set && set[0].where != where) set[1] = set[0];
+    *r = {where, ~u64{0}, stamp, least, most, idx->forgotten, known};
+    return known;
+}
+
 bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
                    size_t why_size) {
     u32 lo = 0, hi = 0;
@@ -906,8 +945,8 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 const u32 d0 = out.fetch[2 * g.slot], d1 = out.fetch[2 * g.slot + 1], base = d0 & ~3u, words = (d1 >> 2) & 0xffffff;
                 i64 least = 0, most = 0;
                 if ((d0 & 3) == 3 && u64{base} + 4ull * words <= ram_size && !overlaps_pending(base, 4 * words) &&
-                    fetched_extent(ram + base, ram_size - base, words, d1 & 3, g.stride, g.offset, g.format, s.program.steps[s.vertex_steps[by.from]].vfetch.is_signed,
-                                   by.component, lo, hi, least, most) &&
+                    draw_extent(held_textures, ram, ram_size, base, words, d1 & 3, g, s.program.steps[s.vertex_steps[by.from]].vfetch.is_signed, by.component, lo, hi,
+                                least, most) &&
                     least >= 0 && most < (i64{1} << 24))
                     found.known = true, found.least = static_cast<u64>(least), found.most = static_cast<u64>(most);
                 if (extent_count < extents.size()) extents[extent_count++] = found;
