@@ -253,13 +253,11 @@ void xi_run(const uint first, const uint count, const bool kills) {
             xi_aL = loop_outer[top];
             depth = top;
         } else if (kind == 0u) {
-#ifdef XENOS_VERTEX
             const uint w2 = xi_word(s, 2u), w3 = xi_word(s, 3u);
             const float index = xi_r[w2 & 63u][(w2 >> 6) & 3u];
             const vec4 v = xenos_vertex_fetch(index, w3 & 127u, xi_word(s, 4u), xi_word(s, 5u), (w3 >> 8) & 63u, (w2 >> 26) & 7u);
             const uint dst = (w2 >> 8) & 63u;
             if (runs_here) xi_r[dst] = xi_fetched(xi_r[dst], v, (w2 >> 14) & 0xfffu);
-#endif
         } else if (kind == 1u) {
             const uint w2 = xi_word(s, 2u), w3 = xi_word(s, 3u), w4 = xi_word(s, 4u);
             const vec4 src = xi_r[w2 & 63u];

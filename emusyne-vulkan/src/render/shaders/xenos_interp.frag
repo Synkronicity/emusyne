@@ -4,6 +4,9 @@
 // built. Otherwise as xenos.frag, whose declarations and main it shares; built twice the same way
 // (XENOS_DEPTH: with the depth export).
 
+// The draw's vertex memory, as xenos.frag's: a pixel shader's vertex fetches read it.
+layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint words[]; } xenos_vertex_memory;
+
 #include "xenos_ops.glsl"
 
 layout(push_constant) uniform xenos_draw_block {
@@ -16,6 +19,8 @@ layout(push_constant) uniform xenos_draw_block {
 } xenos_draw;
 
 #include "xenos_pixel_head.glsl"
+
+#include "xenos_vertex_fetch.glsl"
 
 // The exports: 0-3 the colours, 4 the depth (61).
 #define XI_OUTPUTS 5

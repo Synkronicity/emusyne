@@ -86,10 +86,6 @@ bool encode(const UCODE::program &program, std::vector<u32> &out, std::string &w
             case UCODE::step::kind::loop_start: w[2] = loop_end[n]; break;
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
-                if (pixel) {
-                    why = "a vertex fetch in a pixel shader";
-                    return false;
-                }
                 if (f.src_reg >= 64 || f.dst_reg >= 64 || f.slot >= 96 || f.format >= 64) {
                     why = "a vertex fetch's register, slot or format out of range";
                     return false;
