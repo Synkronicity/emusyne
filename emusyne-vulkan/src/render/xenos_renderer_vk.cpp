@@ -8596,6 +8596,13 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     ++times.pass_ends[2];
                 }
             };
+            // The pixels a single rectangle reaches, where it reaches none outside its cover (render_command::cover_exact): only
+            // their tiles are readied for it, not all the scissor's (a strip 8 rows tall drawn into a 640x368 target had every
+            // tile of the target carried over from the one that wrote them last). XBOX360_COVER_BOUND=0: the scissor's.
+            static const bool bound_off = std::getenv("XBOX360_COVER_BOUND") && std::getenv("XBOX360_COVER_BOUND")[0] == '0';
+            const bool bounded = !bound_off && c.cover_exact && c.cover_x1 > c.cover_x0 && c.cover_y1 > c.cover_y0;
+            const i32 rx0 = bounded ? std::max(sx0, c.cover_x0) : sx0, ry0 = bounded ? std::max(sy0, c.cover_y0) : sy0;
+            const i32 rx1 = bounded ? std::min(sx1, c.cover_x1) : sx1, ry1 = bounded ? std::min(sy1, c.cover_y1) : sy1;
             // What it writes over whole: a screen-space rectangle (render_command::cover_x0: Direct3D's clears) whose every
             // pixel passes, and no colour blended or masked; its tiles' old bytes are brought from no other target.
             // XBOX360_COVERED=0: brought, as before 2026-12-16.
@@ -8674,7 +8681,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     continue;
                 }
                 drawn("part of a tile, or a target's state");
-            } else if (fills_on && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
+            } else if (fills_on && every_pixel && !c.cover_transformed && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
                        ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) &&
                        fill_stencil(cb, *zt, covered, z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0, end_pass)) {
                 // The stencil alone cleared (between a scene's lights, through that same 4x view: the whole depth had been carried
@@ -8687,7 +8694,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (ts[i] && ((c.reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf)) {
                     sync_cause = 5;
                     const bool whole = mode == 4 && ((c.reg(CTX::RB_COLOR_MASK) >> (4 * i)) & 0xf) == 0xf && (c.reg(CTX::blend_control(i)) & 0x1fff1fff) == 0x00010001;
-                    edram_sync(cb, *ts[i], sx0, sy0, sx1, sy1, end_pass, whole ? covered : pixel_rect{});
+                    edram_sync(cb, *ts[i], rx0, ry0, rx1, ry1, end_pass, whole ? covered : pixel_rect{});
                 }
             // So with one that neither tests depth nor stencil (it neither reads nor writes them).
             sync_cause = 6;
@@ -8695,7 +8702,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // (Depth and stencil share their tiles' words: both written, the stencil zeroed or replaced under a whole mask.)
             const u32 zpass = (dc >> 14) & 7;
             const bool depth_whole = (dc & 7) == 7 && (zpass == 1 || zpass == 2) && ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff;
-            if (dc & 3) edram_sync(cb, *zt, sx0, sy0, sx1, sy1, end_pass, depth_whole ? covered : pixel_rect{});
+            if (dc & 3) edram_sync(cb, *zt, rx0, ry0, rx1, ry1, end_pass, depth_whole ? covered : pixel_rect{});
             sync_command = nullptr;
             if (c.dump) {
                 // XBOX360_TARGET_DUMP_MRT=k: its k-th colour target instead of the first (a G-buffer's others).
