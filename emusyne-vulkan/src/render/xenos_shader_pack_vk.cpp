@@ -454,24 +454,23 @@ void xenos_renderer::open_pack() {
             std::memcpy(p.recipes.data(), file.data() + at, file.size() - at);
             if (tests_early && std::none_of(p.recipes.begin(), p.recipes.end(), [](const recipe &r) { return r.depth_export & EARLY_TESTS; })) {
                 // A pack made where the tests were not early (one of 04; a host or a run without them) names no EARLY_TESTS:
-                // each recipe that could have it gets a twin with it, in front of it, and stays. Which of the two a draw
-                // takes is its alpha test's to say (recipe_of), and no recipe records that test.
+                // each recipe that could have it gets a twin with it and stays. Which of the two a draw takes is its alpha
+                // test's to say (recipe_of), and no recipe records that test. The twins go behind them all: the driver's
+                // cache holds the pipelines of the recipes as they are, so those are built in moments and draw for the
+                // twins (pipeline()) while the driver compiles these, new to it, for minutes.
                 std::unordered_map<u64, bool> kills;
-                std::vector<recipe> with;
-                with.reserve(p.recipes.size() * 2);
-                for (const recipe &r : p.recipes) {
+                std::vector<recipe> twins;
+                for (const recipe &r : p.recipes)
                     if (const auto shader = p.shaders.find(r.ps); shader != p.shaders.end()) {
                         const auto [known, first] = kills.try_emplace(r.ps, true);
                         if (first)
                             if (const auto parsed = X::parse_shader(true, shader->second.words); parsed->parsed) known->second = parsed->kills;
                         if (early_possible(r.depth_export, r.mode, known->second)) {
-                            with.push_back(r);
-                            with.back().depth_export |= EARLY_TESTS;
+                            twins.push_back(r);
+                            twins.back().depth_export |= EARLY_TESTS;
                         }
                     }
-                    with.push_back(r);
-                }
-                if (with.size() != p.recipes.size()) p.recipes = std::move(with), p.dirty = true, p.grew = clock_type::now();
+                if (!twins.empty()) p.recipes.insert(p.recipes.end(), twins.begin(), twins.end()), p.dirty = true, p.grew = clock_type::now();
             }
             for (const recipe &r : p.recipes) p.known.insert(r.key());
         } else {
