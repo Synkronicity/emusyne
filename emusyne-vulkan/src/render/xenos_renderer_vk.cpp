@@ -3329,6 +3329,9 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         not_ready = queued;
     }
     if (not_ready) {
+        // The pack keeps its recipe from now, not from the draw that takes the pipeline: a state drawn for less time than
+        // its pipeline takes to build was never taken, and met again unbuilt at every start.
+        if (!r.wire) pack_note(r, *c.vs, *c.ps);
         if (plain_pipeline) return plain_pipeline;
         if (r.depth_export & EARLY_TESTS) {
             bool plain_not_ready = false;
