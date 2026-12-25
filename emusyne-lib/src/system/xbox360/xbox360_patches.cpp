@@ -268,7 +268,7 @@ std::vector<guest_patch> make() {
     // real time with XBOX360_YIELD_NOW_US set (none by default: it changes when a thread that waits so sees the time).
     list.push_back({"yield sleep, NtYieldExecution (17559)", "xbox360 kernel",
                     "the kernel's NtYieldExecution (17559: 0x80075EA8): from the sixteenth yield in a row (less than a millisecond between them) each first "
-                    "waits on the host (XBOX360_YIELD_NOW_US), an interrupt ending the wait; the kernel's own code then runs",
+                    "waits on the host (XBOX360_YIELD_NOW_US; three host threads: its turns pass it by), an interrupt ending the wait; the kernel's own code then runs",
                     run(0x75ea8, std::array<u32, 6>{HOST_CALL_DISPLACED, 0x48096d21, 0x9421ff90, 0x83ed0100, 0x4bfff209, 0x7dab6b78}),
                     {{0x75ea8, native_call_word(native_call::yield_now)}},
                     true});

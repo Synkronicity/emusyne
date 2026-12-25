@@ -434,6 +434,9 @@ struct engine {
     // Traces (jit::trace): a hot block compiled along the branches it follows; off with
     // XBOX360_JIT_NO_TRACES (to bisect).
     bool traces{true};
+    // The host pauses native code makes at a spin hint, or r31,r31,r31 (jit::layout::spin_pause): the machine's to set,
+    // from what one takes on this host. 0: none.
+    u32 spin_pause{};
     static constexpr u32 HOT = 8;
     // One queued compile, on the calling thread: false where the queue is empty.
     bool work_one();
