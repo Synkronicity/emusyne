@@ -412,6 +412,11 @@ struct command_fields {
     // A draw of one upright rectangle in screen space: the pixels it covers whole, every sample, [x0, x1) by [y0, y1) (empty
     // where it is no such draw, or could not be read). Direct3D's clears: what they write over need not be carried over.
     i32 cover_x0{}, cover_y0{}, cover_x1{}, cover_y1{};
+    // That rectangle found through the viewport transform (a game's own full-screen pass, not one of Direct3D's clears):
+    // what it writes over need not be carried over, and it is drawn as any draw (never held as a fill).
+    bool cover_transformed{};
+    // The rectangle reaches no pixel outside its cover (its edges on pixel edges, or between every sample of a pixel).
+    bool cover_exact{};
     // That rectangle no pixel partly in, and one depth over it (FLAT_DEPTH, flat_z), one colour that its pixel shader hands on
     // (FLAT_COLOR, flat_color): Direct3D's clears.
     static constexpr u32 FLAT_DEPTH = 1, FLAT_COLOR = 2;
@@ -726,6 +731,8 @@ struct pending_surface {
     u32 begin{}, end{};
     u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
     bool picture{}, is_float{};
+    // Its picture a 2:10:10:10 target's (the host's 10:10:10:2 words), resolved into 2:10:10:10 as it is.
+    bool ten{};
     // Its picture's red and blue swap (RB_COPY_DEST_INFO bit 24), and the rectangles of the resolves into this
     // destination the picture holds while it stands for their bytes (the same surface, byte order, format and swap,
     // nothing else written over them since: a resolve over the range that is not one of them empties the list). A

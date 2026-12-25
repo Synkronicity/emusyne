@@ -17,6 +17,17 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #ifndef SOURCE
 #define SOURCE 0
 #endif
+// SOURCE 5 and 6: as 1 and 2, the pixel written into the destination's picture (an image) in place of the copy: the
+// value its word holds, so the word made from the picture later is the one made here.
+#if SOURCE == 5
+#undef SOURCE
+#define SOURCE 1
+#define PICTURE 1
+#elif SOURCE == 6
+#undef SOURCE
+#define SOURCE 2
+#define PICTURE 1
+#endif
 #if SOURCE == 0
 layout(set = 0, binding = 0) readonly buffer Pixels { uint pixels[]; };
 // A depth resolve's stencil bytes, four to a word.
@@ -31,8 +42,12 @@ layout(set = 0, binding = 1) uniform usampler2D target_stencil;
 #elif SOURCE == 4
 layout(set = 0, binding = 1) uniform usampler2DMS target_stencil;
 #endif
+#ifdef PICTURE
+layout(set = 0, binding = 1) uniform writeonly image2D picture;
+#else
 // The copy holding the destination (from dest_offset).
 layout(set = 0, binding = 2) buffer Memory { uint memory[]; };
+#endif
 
 layout(push_constant) uniform Push {
     uint rect_x, rect_y, rect_w, rect_h;
@@ -56,8 +71,82 @@ layout(push_constant) uniform Push {
     uint dest_offset; // the destination's first byte in the copy (a region joining several)
     // SOURCE 1-4: bits 0-3 how a colour target's pixel is laid in words (its host format: 0 8:8:8:8, 1 10:10:10:2, 2 four
     // halves, 3 four 32-bit floats, 4 one, 5 two); 4-7 how many samples are averaged (0: one is taken), 8-11 which one.
+    // SOURCE 1-2, bit 24: `target` is not the surface resolved but the colour target that wrote its EDRAM last, of another
+    // MSAA mode or format over the same tiles; the surface's samples are read from it where EDRAM holds them. Bits 12-13 the
+    // surface's samples a pixel across and down, less one, 14-15 the target's; 16-19 the target's kind of word and 20-23 the
+    // surface's (xenos_edram_copy.frag's kinds; 0: the same format, the value as it is).
     uint source;
 } p;
+
+#if SOURCE == 1 || SOURCE == 2
+// A sample's place in EDRAM and a colour's word there: xenos_edram_copy.frag's, the same arithmetic (a surface read from the
+// target that owns its tiles holds what that copy would have carried into it).
+ivec2 place(int s, ivec2 scale) {
+    if (scale.x == 2) return ivec2(s & 1, s >> 1);
+    if (scale.y == 2) return ivec2(0, 1 - s);
+    return ivec2(0);
+}
+int index_of(ivec2 at, ivec2 scale) {
+    if (scale.x == 2) return at.y * 2 + at.x;
+    if (scale.y == 2) return 1 - at.y;
+    return 0;
+}
+uint to_7e3(float f) {
+    f = clamp(f, 0.0, 31.875);
+    const uint bits = floatBitsToUint(f);
+    const int e = int(bits >> 23) - 127;
+    if (e < -2) return uint(roundEven(f * 512.0));
+    const uint m = bits & 0x7fffffu;
+    return min((uint(e + 3) << 7) + ((m + 0x7fffu + ((m >> 16) & 1u)) >> 16), 0x3ffu);
+}
+float from_7e3(uint v) {
+    const uint e = (v >> 7) & 7u, m = v & 0x7fu;
+    return e != 0u ? ldexp(1.0 + float(m) / 128.0, int(e) - 3) : float(m) / 512.0;
+}
+uint unorm10(float c) { return uint(roundEven(clamp(c, 0.0, 1.0) * 1023.0)); }
+uint gamma_code(float l) {
+    const float x = clamp(l, 0.0, 1.0);
+    const float g = x < 0.0625 ? x * 1024.0 : x < 0.125 ? x * 512.0 + 32.0 : x < 0.5 ? x * 256.0 + 64.0 : x * 128.0 + 128.0;
+    return uint(roundEven(min(g, 255.0)));
+}
+float gamma_linear(uint code) {
+    const float g = float(code & 0xffu);
+    return g < 64.0 ? g / 1024.0 : g < 96.0 ? (g - 32.0) / 512.0 : g < 192.0 ? (g - 64.0) / 256.0 : (g - 128.0) / 128.0;
+}
+uint word_of(vec4 c, int kind) {
+    const uint alpha = uint(roundEven(clamp(c.a, 0.0, 1.0) * 3.0)) << 30;
+    if (kind == 1) return unorm10(c.r) | unorm10(c.g) << 10 | unorm10(c.b) << 20 | alpha;
+    if (kind == 2) return to_7e3(c.r) | to_7e3(c.g) << 10 | to_7e3(c.b) << 20 | alpha;
+    if (kind == 4) return packHalf2x16(c.rg);
+    if (kind == 5) return floatBitsToUint(c.r);
+    if (kind == 6) return gamma_code(c.r) | gamma_code(c.g) << 8 | gamma_code(c.b) << 16 | uint(roundEven(clamp(c.a, 0.0, 1.0) * 255.0)) << 24;
+    return packUnorm4x8(c);
+}
+vec4 colour_of(uint w, int kind) {
+    if (kind == 1) return vec4(vec3(uvec3(w, w >> 10, w >> 20) & 0x3ffu) / 1023.0, float(w >> 30) / 3.0);
+    if (kind == 2) return vec4(from_7e3(w & 0x3ffu), from_7e3((w >> 10) & 0x3ffu), from_7e3((w >> 20) & 0x3ffu), float(w >> 30) / 3.0);
+    if (kind == 4) return vec4(unpackHalf2x16(w), 0.0, 1.0);
+    if (kind == 5) return vec4(uintBitsToFloat(w), 0.0, 0.0, 1.0);
+    if (kind == 6) return vec4(gamma_linear(w), gamma_linear(w >> 8), gamma_linear(w >> 16), float(w >> 24) / 255.0);
+    return unpackUnorm4x8(w);
+}
+// Sample s of the surface's pixel `at`, from the target that owns its tiles.
+vec4 through(ivec2 at, int s) {
+    const ivec2 view_scale = ivec2(1 + int((p.source >> 12) & 1u), 1 + int((p.source >> 13) & 1u));
+    const ivec2 owner_scale = ivec2(1 + int((p.source >> 14) & 1u), 1 + int((p.source >> 15) & 1u));
+    const ivec2 here = at * view_scale + place(s, view_scale);
+#if SOURCE == 1
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target, 0) - 1);
+    vec4 v = texelFetch(target, pixel, 0);
+#else
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target) - 1);
+    vec4 v = texelFetch(target, pixel, index_of(here - pixel * owner_scale, owner_scale));
+#endif
+    const int from = int((p.source >> 16) & 15u);
+    if (from != 0) v = colour_of(word_of(v, from), int((p.source >> 20) & 15u));
+    return v;
+}
+#endif
 
 // The pixel being resolved, as the words a copy of the target into a buffer holds.
 #if SOURCE == 0
@@ -77,18 +166,27 @@ void load_pixel(uint x, uint y) {
 #elif SOURCE == 4
     pixel_words = uvec4(floatBitsToUint(texelFetch(target, at, one).r), texelFetch(target_stencil, at, one).r & 0xffu, 0u, 0u);
 #else
-#if SOURCE == 1
-    const vec4 c = texelFetch(target, at, 0);
-#else
     vec4 c;
     const int average = int((p.source >> 4) & 15u);
-    if (average == 0) c = texelFetch(target, at, one);
-    else {
-        c = vec4(0.0);
-        for (int s = 0; s < average; ++s) c += texelFetch(target, at, s);
-        c /= float(average);
-    }
+    if ((p.source & 0x1000000u) != 0u) {
+        if (average == 0) c = through(at, one);
+        else {
+            c = vec4(0.0);
+            for (int s = 0; s < average; ++s) c += through(at, s);
+            c /= float(average);
+        }
+    } else {
+#if SOURCE == 1
+        c = texelFetch(target, at, 0);
+#else
+        if (average == 0) c = texelFetch(target, at, one);
+        else {
+            c = vec4(0.0);
+            for (int s = 0; s < average; ++s) c += texelFetch(target, at, s);
+            c /= float(average);
+        }
 #endif
+    }
     const uint format = p.source & 15u;
     if (format == 0u) pixel_words = uvec4(packUnorm4x8(c), 0u, 0u, 0u);
     else if (format == 1u) {
@@ -186,6 +284,101 @@ uint component16(float v) {
 
 uint unorm(float v, float steps) { return uint(roundEven(clamp(is_nan(v) ? 0.0 : v, 0.0, 1.0) * steps)); }
 
+#ifdef PICTURE
+// Sample s of the surface's pixel `at` as the word EDRAM holds for it: the owner's sample there in the owner's format
+// (the surface reads the same bits), or the owner's value in the surface's format where they are one format.
+uint sample_word(ivec2 at, int s) {
+    const ivec2 view_scale = ivec2(1 + int((p.source >> 12) & 1u), 1 + int((p.source >> 13) & 1u));
+    const ivec2 owner_scale = ivec2(1 + int((p.source >> 14) & 1u), 1 + int((p.source >> 15) & 1u));
+    const ivec2 here = at * view_scale + place(s, view_scale);
+#if SOURCE == 1
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target, 0) - 1);
+    const vec4 v = texelFetch(target, pixel, 0);
+#else
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target) - 1);
+    const vec4 v = texelFetch(target, pixel, index_of(here - pixel * owner_scale, owner_scale));
+#endif
+    const int from = int((p.source >> 16) & 15u);
+    if (from != 0) return word_of(v, from);
+    if ((p.source & 15u) == 0u) return packUnorm4x8(v);
+    const uvec4 u = uvec4(roundEven(clamp(v, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0)));
+    return u.x | u.y << 10 | u.z << 20 | u.w << 30;
+}
+// The word's components as the surface's format lays them: 8:8:8:8 or 10:10:10:2.
+uvec4 fields(uint w) { return (p.source & 15u) == 0u ? uvec4(w, w >> 8, w >> 16, w >> 24) & 0xffu : uvec4(uvec3(w, w >> 10, w >> 20) & 0x3ffu, w >> 30); }
+
+// An 8-bit component as a sampler gives it: the float nearest its code / 255 (a shader's own division or
+// unpackUnorm4x8 may multiply by 1/255, a bit off for some codes).
+const uint unorm8_bits[256] = uint[256](
+    0x00000000u, 0x3b808081u, 0x3c008081u, 0x3c40c0c1u, 0x3c808081u, 0x3ca0a0a1u, 0x3cc0c0c1u, 0x3ce0e0e1u,
+    0x3d008081u, 0x3d109091u, 0x3d20a0a1u, 0x3d30b0b1u, 0x3d40c0c1u, 0x3d50d0d1u, 0x3d60e0e1u, 0x3d70f0f1u,
+    0x3d808081u, 0x3d888889u, 0x3d909091u, 0x3d989899u, 0x3da0a0a1u, 0x3da8a8a9u, 0x3db0b0b1u, 0x3db8b8b9u,
+    0x3dc0c0c1u, 0x3dc8c8c9u, 0x3dd0d0d1u, 0x3dd8d8d9u, 0x3de0e0e1u, 0x3de8e8e9u, 0x3df0f0f1u, 0x3df8f8f9u,
+    0x3e008081u, 0x3e048485u, 0x3e088889u, 0x3e0c8c8du, 0x3e109091u, 0x3e149495u, 0x3e189899u, 0x3e1c9c9du,
+    0x3e20a0a1u, 0x3e24a4a5u, 0x3e28a8a9u, 0x3e2cacadu, 0x3e30b0b1u, 0x3e34b4b5u, 0x3e38b8b9u, 0x3e3cbcbdu,
+    0x3e40c0c1u, 0x3e44c4c5u, 0x3e48c8c9u, 0x3e4ccccdu, 0x3e50d0d1u, 0x3e54d4d5u, 0x3e58d8d9u, 0x3e5cdcddu,
+    0x3e60e0e1u, 0x3e64e4e5u, 0x3e68e8e9u, 0x3e6cecedu, 0x3e70f0f1u, 0x3e74f4f5u, 0x3e78f8f9u, 0x3e7cfcfdu,
+    0x3e808081u, 0x3e828283u, 0x3e848485u, 0x3e868687u, 0x3e888889u, 0x3e8a8a8bu, 0x3e8c8c8du, 0x3e8e8e8fu,
+    0x3e909091u, 0x3e929293u, 0x3e949495u, 0x3e969697u, 0x3e989899u, 0x3e9a9a9bu, 0x3e9c9c9du, 0x3e9e9e9fu,
+    0x3ea0a0a1u, 0x3ea2a2a3u, 0x3ea4a4a5u, 0x3ea6a6a7u, 0x3ea8a8a9u, 0x3eaaaaabu, 0x3eacacadu, 0x3eaeaeafu,
+    0x3eb0b0b1u, 0x3eb2b2b3u, 0x3eb4b4b5u, 0x3eb6b6b7u, 0x3eb8b8b9u, 0x3ebababbu, 0x3ebcbcbdu, 0x3ebebebfu,
+    0x3ec0c0c1u, 0x3ec2c2c3u, 0x3ec4c4c5u, 0x3ec6c6c7u, 0x3ec8c8c9u, 0x3ecacacbu, 0x3ecccccdu, 0x3ecececfu,
+    0x3ed0d0d1u, 0x3ed2d2d3u, 0x3ed4d4d5u, 0x3ed6d6d7u, 0x3ed8d8d9u, 0x3edadadbu, 0x3edcdcddu, 0x3edededfu,
+    0x3ee0e0e1u, 0x3ee2e2e3u, 0x3ee4e4e5u, 0x3ee6e6e7u, 0x3ee8e8e9u, 0x3eeaeaebu, 0x3eececedu, 0x3eeeeeefu,
+    0x3ef0f0f1u, 0x3ef2f2f3u, 0x3ef4f4f5u, 0x3ef6f6f7u, 0x3ef8f8f9u, 0x3efafafbu, 0x3efcfcfdu, 0x3efefeffu,
+    0x3f008081u, 0x3f018182u, 0x3f028283u, 0x3f038384u, 0x3f048485u, 0x3f058586u, 0x3f068687u, 0x3f078788u,
+    0x3f088889u, 0x3f09898au, 0x3f0a8a8bu, 0x3f0b8b8cu, 0x3f0c8c8du, 0x3f0d8d8eu, 0x3f0e8e8fu, 0x3f0f8f90u,
+    0x3f109091u, 0x3f119192u, 0x3f129293u, 0x3f139394u, 0x3f149495u, 0x3f159596u, 0x3f169697u, 0x3f179798u,
+    0x3f189899u, 0x3f19999au, 0x3f1a9a9bu, 0x3f1b9b9cu, 0x3f1c9c9du, 0x3f1d9d9eu, 0x3f1e9e9fu, 0x3f1f9fa0u,
+    0x3f20a0a1u, 0x3f21a1a2u, 0x3f22a2a3u, 0x3f23a3a4u, 0x3f24a4a5u, 0x3f25a5a6u, 0x3f26a6a7u, 0x3f27a7a8u,
+    0x3f28a8a9u, 0x3f29a9aau, 0x3f2aaaabu, 0x3f2babacu, 0x3f2cacadu, 0x3f2dadaeu, 0x3f2eaeafu, 0x3f2fafb0u,
+    0x3f30b0b1u, 0x3f31b1b2u, 0x3f32b2b3u, 0x3f33b3b4u, 0x3f34b4b5u, 0x3f35b5b6u, 0x3f36b6b7u, 0x3f37b7b8u,
+    0x3f38b8b9u, 0x3f39b9bau, 0x3f3ababbu, 0x3f3bbbbcu, 0x3f3cbcbdu, 0x3f3dbdbeu, 0x3f3ebebfu, 0x3f3fbfc0u,
+    0x3f40c0c1u, 0x3f41c1c2u, 0x3f42c2c3u, 0x3f43c3c4u, 0x3f44c4c5u, 0x3f45c5c6u, 0x3f46c6c7u, 0x3f47c7c8u,
+    0x3f48c8c9u, 0x3f49c9cau, 0x3f4acacbu, 0x3f4bcbccu, 0x3f4ccccdu, 0x3f4dcdceu, 0x3f4ececfu, 0x3f4fcfd0u,
+    0x3f50d0d1u, 0x3f51d1d2u, 0x3f52d2d3u, 0x3f53d3d4u, 0x3f54d4d5u, 0x3f55d5d6u, 0x3f56d6d7u, 0x3f57d7d8u,
+    0x3f58d8d9u, 0x3f59d9dau, 0x3f5adadbu, 0x3f5bdbdcu, 0x3f5cdcddu, 0x3f5ddddeu, 0x3f5ededfu, 0x3f5fdfe0u,
+    0x3f60e0e1u, 0x3f61e1e2u, 0x3f62e2e3u, 0x3f63e3e4u, 0x3f64e4e5u, 0x3f65e5e6u, 0x3f66e6e7u, 0x3f67e7e8u,
+    0x3f68e8e9u, 0x3f69e9eau, 0x3f6aeaebu, 0x3f6bebecu, 0x3f6cecedu, 0x3f6dedeeu, 0x3f6eeeefu, 0x3f6feff0u,
+    0x3f70f0f1u, 0x3f71f1f2u, 0x3f72f2f3u, 0x3f73f3f4u, 0x3f74f4f5u, 0x3f75f5f6u, 0x3f76f6f7u, 0x3f77f7f8u,
+    0x3f78f8f9u, 0x3f79f9fau, 0x3f7afafbu, 0x3f7bfbfcu, 0x3f7cfcfdu, 0x3f7dfdfeu, 0x3f7efeffu, 0x3f800000u);
+vec4 sampled8(uvec4 f) {
+    return vec4(uintBitsToFloat(unorm8_bits[f.x]), uintBitsToFloat(unorm8_bits[f.y]), uintBitsToFloat(unorm8_bits[f.z]), uintBitsToFloat(unorm8_bits[f.w]));
+}
+// A float in [0, 1] into 8 bits as a target takes a pixel: the whole number nearest its exact product with 255 (the
+// product as a float first, as packUnorm4x8 makes it, rounds a fifth of the averages of four samples the other way).
+uint unorm8_of(float c) {
+    const uint b = floatBitsToUint(c);
+    const int e = int((b >> 23) & 0xffu) - 127;
+    if (e > 0) return 255u;
+    const int shift = 23 - e;
+    if (shift >= 33 || (b & 0x80000000u) != 0u) return 0u;
+    const uint product = ((b & 0x7fffffu) | 0x800000u) * 255u; // c * 255 * 2^shift, below 2^32
+    if (shift == 32) return product >> 31;
+    return min((product >> uint(shift)) + ((product >> uint(shift - 1)) & 1u), 255u);
+}
+
+void main() {
+    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.rect_w || y >= p.rect_h) return;
+    const ivec2 at = ivec2(p.rect_x + x, p.rect_y + y);
+    uvec4 f;
+    if (((p.source >> 4) & 15u) == 0u) {
+        f = fields(sample_word(at, int((p.source >> 8) & 15u)));
+    } else {
+        // Four 8:8:8:8 samples averaged as the host's own resolve of a multisampled target averages them (AMD's, found
+        // by its results: all of 230,400 pixels the same): the samples as floats added in their order, a quarter of that
+        // into 8 bits.
+        precise vec4 c = sampled8(fields(sample_word(at, 0)));
+        c += sampled8(fields(sample_word(at, 1)));
+        c += sampled8(fields(sample_word(at, 2)));
+        c += sampled8(fields(sample_word(at, 3)));
+        c *= 0.25;
+        f = uvec4(unorm8_of(c.x), unorm8_of(c.y), unorm8_of(c.z), unorm8_of(c.w));
+    }
+    imageStore(picture, at, (p.source & 15u) == 0u ? vec4(f) / 255.0 : vec4(f) / vec4(1023.0, 1023.0, 1023.0, 3.0));
+}
+#else
 void main() {
     const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
     if (x >= p.rect_w || y >= p.rect_h) return;
@@ -319,3 +512,4 @@ void main() {
     memory[w] = swap_word(component16(v.x) | component16(v.y) << 16, p.mode);
     memory[w + 1u] = swap_word(component16(v.z) | component16(v.w) << 16, p.mode);
 }
+#endif

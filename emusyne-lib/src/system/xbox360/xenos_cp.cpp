@@ -2819,6 +2819,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
             p.picture = c.keep_picture;
             p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
+            p.ten = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 2;
             p.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
             // (A count of entries, not of releases: one colour table's 32 slices pass it at once.)
             static const bool early = !(test_env("XBOX360_EARLY_ENCODE") && test_env("XBOX360_EARLY_ENCODE")[0] == '0');
@@ -2891,7 +2892,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             {
                 const auto one_picture = [&](const pending_surface &q) {
                     return p.picture && q.picture && q.begin == p.begin && q.pitch == p.pitch && q.height == p.height && q.endian == p.endian &&
-                           q.is_float == p.is_float && q.swap == p.swap;
+                           q.is_float == p.is_float && q.ten == p.ten && q.swap == p.swap;
                 };
                 const pending_surface *prior = nullptr;
                 pending.change([&](std::vector<pending_surface> &list) {
