@@ -466,6 +466,7 @@ void core::reset() {
         halt_report = real_time;
         yield_last = yield_sleeps = yield_sleep_ticks = {};
         yield_run = {};
+        yield_parked.store(0, std::memory_order_relaxed);
         // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks (set_wait_ticks). Real time only:
         // the fixed clock's code is left as it is, so its state hashes are unchanged.
         park_events.store(0, std::memory_order_relaxed);
@@ -1361,7 +1362,10 @@ bool core::free_turn(PPC::core &c) {
         u64 now = host_clock.counter();
         // A waiting loop's park (wait_begin): its own bytes say whether the loop goes on, not the machine's events.
         const bool waiting = (wait_parked.load(std::memory_order_seq_cst) >> t) & 1;
-        const bool event = !waiting && park_events.load(std::memory_order_seq_cst) != park_seen[t];
+        // A yield's park (native_call::yield_now with three host threads): its limit, the decrementer or an interrupt end
+        // it, not the machine's events.
+        const bool timed = (yield_parked.load(std::memory_order_seq_cst) >> t) & 1;
+        const bool event = !waiting && !timed && park_events.load(std::memory_order_seq_cst) != park_seen[t];
         const bool pending = std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) ||
                              ((c.regs.msr & PPC::MSR_EE) && iic.version[t].load(std::memory_order_acquire) != iic_seen[t]);
         // A poll park (poll_call): its word changed, or its next look is due before its limit (then it waits again, and the core's
@@ -1421,6 +1425,9 @@ bool core::free_turn(PPC::core &c) {
                 site.by_limit.fetch_add(1, std::memory_order_relaxed);
             }
             if (now - park_began[t] > site.longest.load(std::memory_order_relaxed)) site.longest.store(now - park_began[t], std::memory_order_relaxed);
+        } else if (timed) {
+            yield_parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+            yield_sleep_ticks[t] += now - park_began[t];
         } else {
             ++park_sleeps[t];
             park_ticks[t] += now - park_began[t];
@@ -4241,9 +4248,9 @@ void core::apply_guest_patches() {
         if (!yield_ticks && !poll_park &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
             continue;
-        // (Three host threads: its call would wait for nothing, and every yield would leave native code for it. Which it is
-        // to be is known once free running has begun; the kernel's image is in RAM before that.)
-        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire) || core_mode) &&
+        // (Written once free running has begun, the kernel's image in RAM before that. With three host threads the thread's
+        // turns pass it by for the wait: free_turn's yield park.)
+        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire)) &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::yield_now); }))
             continue;
         // The halt report in real time only (the fixed clock's code and state hashes unchanged).
@@ -4645,6 +4652,7 @@ void core::park_drop(u32 t) {
     parked.fetch_and(~bit, std::memory_order_seq_cst);
     if (wait_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_parked.fetch_and(~bit, std::memory_order_seq_cst);
     else if (poll_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_watch[t].store(~0ull, std::memory_order_relaxed);
+    yield_parked.fetch_and(~bit, std::memory_order_seq_cst);
     park_until[t] = 0;
     park_seen[t] = park_events.load(std::memory_order_seq_cst);
 }
@@ -5345,13 +5353,28 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         // (Not the one a zero-length KeDelayExecutionThread makes itself: that delay has its own wait, delay_yield, and its
         // loop's park.)
         u64 yield_credit = 0;
-        if (yield_now_ticks && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS &&
+        if (yield_now_ticks && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS &&
             static_cast<u32>(c.regs.lr) != YIELD_NOW_FROM_DELAY) {
             const u32 th = c.regs.pir;
             const u64 now = host_clock.counter();
             // From the sixteenth in a row: a few yields while another thread holds a lock are left as they are.
-            yield_run[th] = yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000 ? yield_run[th] + 1 : 0;
-            if (yield_run[th] >= 15) {
+            // (A park's own length does not break the row: twice the wait where that is over a millisecond.)
+            const u64 row = std::max<u64>(host_clock.counter_hz / 1000, 2 * yield_now_ticks);
+            yield_run[th] = yield_last[th] && now - yield_last[th] < row ? yield_run[th] + 1 : 0;
+            if (yield_run[th] >= 15 && core_mode) {
+                // Three host threads: the chain leaves at its next block entry (the kernel's routine has taken no lock
+                // yet) and the thread's turns pass it by (free_turn) until the wait's end, its decrementer or an
+                // interrupt for it, its core's host thread running its sibling or asleep meanwhile. Not a park the
+                // machine's events end (its bit is not in `parked`): they come by the ten thousand a second, and the
+                // loop waits for a time, not for one of them. The time is credited as idle, as a park's is.
+                if (!park_until[th]) {
+                    park_began[th] = now;
+                    park_until[th] = now + yield_now_ticks;
+                    yield_parked.fetch_or(1u << th, std::memory_order_seq_cst);
+                    ci.leave_soon();
+                    ++yield_sleeps[th];
+                }
+            } else if (yield_run[th] >= 15) {
                 free_wait(th, now + yield_now_ticks);
                 ++yield_sleeps[th];
                 const u64 took = host_clock.counter() - now;
@@ -6428,7 +6451,7 @@ u32 core::finish_frame() {
                     std::fprintf(stderr, "\n");
                 }
                 // The yield sleep: each thread's share of wall time in it, and its sleeps.
-                if (yield_ticks) {
+                if (yield_ticks || yield_now_ticks) {
                     auto &ticks_seen = yield_ticks_seen, &sleeps_seen = yield_sleeps_seen;
                     std::fprintf(stderr, "[xbox360 real time]   yield sleeps:");
                     for (u32 t = 0; t < THREADS; ++t) {
