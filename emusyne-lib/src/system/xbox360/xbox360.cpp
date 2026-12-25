@@ -769,6 +769,7 @@ int core::worker_loop(unsigned index) {
         return rc;
     }
     if (index == HELPER && helper_thread) name_host_thread("360 helper (shared jobs)");
+    if (index == COMPILER && compile_thread) return compiler_loop();
     // The helper, or a host vCPU past what the machine asked for: returns at once.
     if (index >= HELPER) return index == HELPER && helper_thread ? helper_loop() : 0;
     u32 seen = 0;
@@ -827,7 +828,9 @@ int core::worker_loop(unsigned index) {
                     continue;
                 }
                 free_where[index].store(6, std::memory_order_relaxed);
-                if ((!helper_thread && work_one()) || ci.work_one()) continue;
+                // (The JIT's compiles are the compile thread's where there is one: this thread's guest thread is deaf for
+                // as long as one takes.)
+                if ((!helper_thread && work_one()) || (!compile_thread && ci.work_one())) continue;
                 free_where[index].store(3, std::memory_order_relaxed);
                 free_wait(index, held ? 0 : look_again_at(index));
             }
@@ -883,7 +886,11 @@ bool core::ensure_workers() {
         gpu_thread = device_timeline && helper_thread && !(gpu && gpu[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= GPUT);
         clock_runs_on = gpu_thread && real_time && !(stops && stops[0] == '1');
     }
-    const unsigned WORKERS = gpu_thread ? GPUT : helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
+    {
+        const char *compiles = test_env("XBOX360_COMPILE_THREAD");
+        compile_thread = gpu_thread && !(compiles && compiles[0] == '0') && (!g_cpu_workers.start || g_cpu_workers.available >= COMPILER);
+    }
+    const unsigned WORKERS = compile_thread ? COMPILER : gpu_thread ? GPUT : helper_thread ? HELPER : device_thread ? THREADS : THREADS - 1;
     if (g_cpu_workers.start) {
         g_cpu_workers.stop = [](void *arg) { static_cast<core *>(arg)->stop_workers(); };
         g_cpu_workers.stop_arg = this;
@@ -961,6 +968,21 @@ int core::helper_loop() {
     }
 }
 
+// The compile thread's loop: the JIT's queued compiles as they come, asleep between them, until the workers stop.
+int core::compiler_loop() {
+    name_host_thread("PowerPC JIT compiles");
+    const bool el1 = g_cpu_workers.start != nullptr;
+    for (;;) {
+        if (pool.quit) return 0;
+        if (ci.work_one()) continue;
+        const u32 k = pool.kick.load(std::memory_order_acquire);
+        if (pool.quit) return 0;
+        if (ci.work_waiting()) continue;
+        if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
+        else pool.kick.wait(k, std::memory_order_acquire);
+    }
+}
+
 void core::submit_shared(std::function<void()> &&job) {
     {
         const std::lock_guard held(work.lock);
@@ -991,10 +1013,16 @@ void core::wake_compiler() {
     if (!pool.started) return;
     pool.kick.fetch_add(1, std::memory_order_release);
     if (g_cpu_workers.start) {
+        // The compile thread where there is one; free running on six hosts, it alone (the guest threads' take none).
+        if (compile_thread) {
+            g_cpu_workers.wake(g_cpu_workers.host, COMPILER);
+            if (free_running.load(std::memory_order_acquire) && !core_mode) return;
+        }
         // One worker, in turn (a wake before its sleep ends that sleep at once).
         pool.next_wake = pool.next_wake % (THREADS - 1) + 1;
         g_cpu_workers.wake(g_cpu_workers.host, pool.next_wake);
-    } else pool.kick.notify_one();
+    } else if (compile_thread) pool.kick.notify_all(); // (one alone might be the helper's)
+    else pool.kick.notify_one();
 }
 
 void core::run_parallel(u64 slice, const std::array<bool, 6> &runs) {
@@ -1670,7 +1698,8 @@ void core::free_wait(u32 t, u64 until) {
     const auto done = [&] {
         return b.rung.load(std::memory_order_seq_cst) || !free_running.load(std::memory_order_acquire) || pool.quit ||
                (until && host_clock.counter() >= until) ||
-               (t && t < THREADS && (ci.work_waiting() || (!helper_thread && work.waiting.load(std::memory_order_acquire))));
+               (t && t < THREADS &&
+                ((!compile_thread && ci.work_waiting()) || (!helper_thread && work.waiting.load(std::memory_order_acquire))));
     };
     static const bool watch = test_env("XBOX360_FREE_DEBUG") != nullptr;
     if (watch && !until && t && t < THREADS) until = host_clock.counter() + host_clock.counter_hz;
@@ -3868,8 +3897,15 @@ void core::wake_thread(u32 t, u32 reason) {
 // (The layouts as Xenia's kernel headers have them.)
 void core::print_guest_threads() {
     const auto word = [&](u32 ea) -> u32 {
-        const translation t = translate(ea, access::read);
-        if (t.what == translation::kind::fault) return 0;
+        translation t = translate(ea, access::read);
+        if (t.what == translation::kind::fault) {
+            // Not in this thread's translations now (another thread's stack, where its wait blocks lie): the page walk.
+            PPC::core::segment seg;
+            PPC::core::tlb_hit hit;
+            if (!cpu().segment_lookup(ea, false, seg) || !cpu().tlb_translate(seg.vsid, ea, seg.shift, false, hit) || hit.physical + 4 > RAM_SIZE) return 0;
+            const u8 *p = ram + hit.physical;
+            return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        }
         const u8 *p = bytes_at(t, 4, false);
         return p ? (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3] : 0;
     };
@@ -3891,6 +3927,9 @@ void core::print_guest_threads() {
             seen.push_back(k);
             std::fprintf(stderr, "[xbox360 guest thread] %08x id %x state %u priority %u start %08x on %u, waits:", k, word(k + 0x14c), word(k + 0x6c) >> 24,
                          word(k + 0x70) >> 24, word(k + 0x150), word(k + 0x8c) >> 24);
+            // Its stack (where its wait blocks lie) as the hardware thread it last ran on translates it.
+            const u32 its = word(k + 0xbc);
+            if (its < THREADS) tls_cpu = &threads[its];
             for (u32 b = word(k + 0xa8), i = 0; b && i < 8; ++i) {
                 const u32 object = word(b + 0xc);
                 std::fprintf(stderr, " %08x (type %x signal %x)", object, word(object) >> 24, word(object + 4));
@@ -3902,6 +3941,7 @@ void core::print_guest_threads() {
             for (u32 o = 0; o < 0x180; o += 4) std::fprintf(stderr, " %x", word(k + o));
             std::fprintf(stderr, "\n");
             print_back_chain(word(k + 0x64));
+            tls_cpu = &threads[t];
         }
     }
     tls_cpu = was;
@@ -3913,8 +3953,16 @@ void core::print_guest_threads() {
 void core::print_back_chain(u64 frame) {
     auto word = [&](u64 ea, u32 &value) {
         const translation t = translate(ea, access::read);
-        if (t.what == translation::kind::fault) return false;
-        const u8 *p = bytes_at(t, 4, false);
+        const u8 *p = nullptr;
+        if (t.what == translation::kind::fault) {
+            // (Another thread's stack, not in this one's translations now: the page walk.)
+            PPC::core::segment seg;
+            PPC::core::tlb_hit hit;
+            if (!cpu().segment_lookup(ea, false, seg) || !cpu().tlb_translate(seg.vsid, ea, seg.shift, false, hit) || hit.physical + 4 > RAM_SIZE) return false;
+            p = ram + hit.physical;
+        } else {
+            p = bytes_at(t, 4, false);
+        }
         if (!p) return false;
         value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
         return true;
@@ -5149,7 +5197,9 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         static const u32 cond_value = cond && std::strchr(cond, '=') ? static_cast<u32>(std::strtoull(std::strchr(cond, '=') + 1, nullptr, 16)) : 0;
         const bool wanted = !cond || static_cast<u32>(c.regs.gpr[cond_reg]) == cond_value;
         if (wanted && trap_hit_frame == ~0ull) trap_hit_frame = frames;
-        if (wanted && s.hits++ < 64) {
+        // XBOX360_TRAP_HITS=n: each trap's hits reported (64).
+        static const u64 most_hits = test_env("XBOX360_TRAP_HITS") ? std::strtoull(test_env("XBOX360_TRAP_HITS"), nullptr, 0) : 64;
+        if (wanted && s.hits++ < most_hits) {
             const auto &r = c.regs;
             std::fprintf(stderr, "[xbox360] trap at %08llx: thread %u, lr %08llx, ctr %llx, r3 %llx r4 %llx r5 %llx r6 %llx r7 %llx r8 %llx r11 %llx (frame %llu)\n",
                          static_cast<unsigned long long>(s.ea), static_cast<unsigned>(r.pir), static_cast<unsigned long long>(r.lr),
@@ -5675,10 +5725,12 @@ void core::profile_end() {
         }
         const auto &ti = xenos_gpu.cp.texture_counts();
         std::fprintf(stderr, "[xbox360 profile] textures since the start: %llu hashed, %llu kept by the RAM write log, %llu it missed; "
-                             "vertex buffers %llu hashed, %llu kept by the log, %zu held by the renderer (%.1f MB)\n",
+                             "vertex buffers %llu hashed, %llu kept by the log, %zu held by the renderer (%.1f MB); draws' fetched index ranges %llu scanned, "
+                             "%llu kept by the log\n",
                      static_cast<unsigned long long>(ti.hashed), static_cast<unsigned long long>(ti.log_kept),
                      static_cast<unsigned long long>(ti.log_missed), static_cast<unsigned long long>(ti.buffers_hashed),
-                     static_cast<unsigned long long>(ti.buffers_kept), ti.held_buffers.size(), ti.held_buffer_bytes / 1048576.0);
+                     static_cast<unsigned long long>(ti.buffers_kept), ti.held_buffers.size(), ti.held_buffer_bytes / 1048576.0,
+                     static_cast<unsigned long long>(ti.extents_scanned), static_cast<unsigned long long>(ti.extents_kept));
     }
     // free_where's values: thread 0's timeline is 4 (advancing the machine's events), 10 (the GPU's
     // owed steps), 11 (audio) and 5 (collecting, then waiting for the next event).
@@ -5698,7 +5750,7 @@ void core::profile_end() {
         u64 total = 0;
         for (u64 n : p.states) total += n;
         if (!total) continue;
-        if (t == HELPER) continue;
+        if (t == HELPER || t == COMPILER) continue;
         // Microsoft's numbering: hardware thread t of core t/2.
         if (t == DEVICE) std::fprintf(stderr, "[xbox360 profile] the device thread: %llu samples:", static_cast<unsigned long long>(total));
         else if (t == GPUT) std::fprintf(stderr, "[xbox360 profile] the command processor's thread: %llu samples:", static_cast<unsigned long long>(total));

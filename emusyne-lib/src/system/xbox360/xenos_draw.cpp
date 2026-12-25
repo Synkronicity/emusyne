@@ -460,6 +460,16 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
     const auto flag_vector = [](u32 op) { return op == UCODE::V_SEQ || op == UCODE::V_SGT || op == UCODE::V_SGE || op == UCODE::V_SNE; };
     const auto flag_scalar = [](u32 op) { return op >= 7 && op <= 10; }; // seqs, sgts, sges, snes
     constexpr fetch_index FLAG{FETCH_BY_FLAG, 0, 0};
+    // A vector mul's component `c`: the vertex's own index times a constant's component, or not known.
+    const auto scaled = [&](const UCODE::alu &op, u32 c) -> fetch_index {
+        for (u32 k = 0; k < 2; ++k) {
+            const auto &r = op.src[k], &q = op.src[1 - k]; // the temporary and the constant
+            if (!r.temporary || q.temporary || r.negate || r.absolute || q.negate || q.absolute || q.relative || q.loop_relative) continue;
+            if (r.index >= held.size() || q.index > 0xff || held[r.index][r.swizzle[c] & 3].kind != FETCH_BY_VERTEX) continue;
+            return {FETCH_BY_SCALED, static_cast<u8>(q.swizzle[c] & 3), static_cast<u16>(q.index)};
+        }
+        return {};
+    };
     for (const auto &st : p.steps) {
         const bool runs = UCODE::runs(st, met);
         const bool sure = !st.predicated && !st.saved;
@@ -492,8 +502,14 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
                 break;
             case UCODE::step::kind::alu:
                 if (st.op.exporting) break;
-                for (u32 c = 0; c < 4; ++c)
-                    if ((st.op.vector_mask >> c) & 1) write(st.op.vector_dest, c, flag_vector(st.op.vector_op) ? FLAG : fetch_index{}, sure);
+                {
+                    // (Every component reads the registers as they were before the instruction.)
+                    std::array<fetch_index, 4> to{};
+                    for (u32 c = 0; c < 4; ++c)
+                        to[c] = flag_vector(st.op.vector_op) ? FLAG : st.op.vector_op == UCODE::V_MUL && !st.op.vector_clamp ? scaled(st.op, c) : fetch_index{};
+                    for (u32 c = 0; c < 4; ++c)
+                        if ((st.op.vector_mask >> c) & 1) write(st.op.vector_dest, c, to[c], sure);
+                }
                 for (u32 c = 0; c < 4; ++c)
                     if ((st.op.scalar_mask >> c) & 1) write(st.op.scalar_dest, c, flag_scalar(st.op.scalar_op) ? FLAG : fetch_index{}, sure);
                 break;
@@ -848,6 +864,61 @@ texture_index::entry &hold_buffer(texture_index &idx, u64 key, u64 bytes) {
     return entry;
 }
 
+// fetched_extent's answer for a draw (stream `g` at `base`, `words` long), kept while the write log vouches for what was scanned
+// (texture_index::known_extent).
+static bool draw_extent(texture_index *idx, const u8 *ram, u64 ram_size, u32 base, u32 words, u32 endian, const shader::vertex_read &g, bool is_signed,
+                        u32 component, u32 lo, u32 hi, i64 &least, i64 &most) {
+    const auto scan = [&] { return fetched_extent(ram + base, ram_size - base, words, endian, g.stride, g.offset, g.format, is_signed, component, lo, hi, least, most); };
+    auto &log = jsm::g_ram_write_log;
+    if (!idx || recent_keys_off() || !log.active()) return scan();
+    if (!idx->session_open) {
+        log.begin_session();
+        idx->session_open = true;
+    }
+    // The words its elements lie in (those of the stream).
+    const u64 first = std::min<u64>(u64{lo} * g.stride + g.offset, words), end = std::min<u64>(u64{hi} * g.stride + g.offset + 4, words);
+    if (end <= first || !log.in_session()) return scan();
+    const u32 at = base + static_cast<u32>(4 * first), n = static_cast<u32>(4 * (end - first));
+    const u32 what[8] = {base, words, endian | (is_signed ? 4u : 0u) | component << 3, g.stride, g.offset, g.format, lo, hi};
+    const u64 where = XXH3_64bits(what, sizeof what) | 1; // (never 0: an empty place's)
+    if (idx->extents.empty()) idx->extents.resize(size_t{2} << texture_index::EXTENT_SETS_LOG2);
+    texture_index::known_extent *const set = &idx->extents[2 * (where >> (64 - texture_index::EXTENT_SETS_LOG2))];
+    const u64 changes = log.changes(); // (read before the question, as an answer kept with it needs)
+    for (auto *r = set; r < set + 2; ++r) {
+        if (r->where != where || r->forgotten != idx->forgotten) continue;
+        if (r->changes != changes && !(r->stamp && log.unwritten(ram + at, n, r->stamp))) break;
+        r->changes = changes;
+        ++idx->extents_kept;
+        least = r->least, most = r->most;
+        return r->known;
+    }
+    // Watched before it is read: a store while it is scanned makes the next draw scan again. (Scanned just now: its pages are
+    // asked about at the next draw.)
+    const u64 stamp = coherence::source_check::log_watch(ram, ram_size, at, n);
+    const bool known = scan();
+    ++idx->extents_scanned;
+    texture_index::known_extent *const r = set[1].where == where ? set + 1 : set;
+    if (r == set && set[0].where != where) set[1] = set[0];
+    *r = {where, ~u64{0}, stamp, least, most, idx->forgotten, known};
+    return known;
+}
+
+// A float constant of the vertex shader's as the draw has it (render_command::take_constants), where it was taken for `s`.
+static bool vertex_constant(const render_command &out, const shader &s, u32 index, u32 component, float &value) {
+    if (out.taken_vs != &s) return false;
+    u32 at = 0;
+    for (const auto &[first, count] : s.constant_runs) {
+        if (index >= first && index - first < count) {
+            const size_t word = 4 * size_t{at + index - first} + component;
+            if (word >= out.alu_vs) return false;
+            __builtin_memcpy(&value, out.alu.data() + word, 4);
+            return true;
+        }
+        at += count;
+    }
+    return false;
+}
+
 bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const u8 *ram, u64 ram_size, render_command &out, char *why,
                    size_t why_size) {
     u32 lo = 0, hi = 0;
@@ -895,6 +966,15 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         bool known = false;
         if (by.kind == FETCH_BY_VERTEX) known = ranged, from = lo, to = hi;
         else if (by.kind == FETCH_BY_FLAG) known = flags, to = 1;
+        else if (by.kind == FETCH_BY_SCALED && flags && ranged) {
+            // Between its ends' products, one more either way (the product's rounding, the fetch's floor or round).
+            float scale = 0;
+            if (vertex_constant(out, s, by.from, by.component, scale) && std::isfinite(scale) && std::fabs(scale) <= 65536.0f) {
+                const double a = static_cast<double>(lo) * scale, b = static_cast<double>(hi) * scale;
+                const double least = std::floor(std::min(a, b)) - 1, most = std::ceil(std::max(a, b)) + 1;
+                if (most >= 0 && most < 16777216.0) known = true, from = least > 0 ? static_cast<u64>(least) : 0, to = static_cast<u64>(most);
+            }
+        }
         else if (by.kind == FETCH_BY_FETCHED && flags && ranged && by.from < s.vertex_reads.size() && by.from < s.vertex_steps.size()) {
             const extent *e = nullptr;
             for (u32 k = 0; k < extent_count && !e; ++k)
@@ -906,8 +986,8 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 const u32 d0 = out.fetch[2 * g.slot], d1 = out.fetch[2 * g.slot + 1], base = d0 & ~3u, words = (d1 >> 2) & 0xffffff;
                 i64 least = 0, most = 0;
                 if ((d0 & 3) == 3 && u64{base} + 4ull * words <= ram_size && !overlaps_pending(base, 4 * words) &&
-                    fetched_extent(ram + base, ram_size - base, words, d1 & 3, g.stride, g.offset, g.format, s.program.steps[s.vertex_steps[by.from]].vfetch.is_signed,
-                                   by.component, lo, hi, least, most) &&
+                    draw_extent(held_textures, ram, ram_size, base, words, d1 & 3, g, s.program.steps[s.vertex_steps[by.from]].vfetch.is_signed, by.component, lo, hi,
+                                least, most) &&
                     least >= 0 && most < (i64{1} << 24))
                     found.known = true, found.least = static_cast<u64>(least), found.most = static_cast<u64>(most);
                 if (extent_count < extents.size()) extents[extent_count++] = found;

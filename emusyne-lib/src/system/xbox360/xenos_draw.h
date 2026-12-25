@@ -124,12 +124,19 @@ struct shader {
 //    as integers (8:8:8:8, 16:16, 16:16:16:16, 32 to 32:32:32:32): the least and greatest of that component over the
 //    draw's vertices (fetched_extent). Far Cry 3 draws several objects in one batch, each vertex carrying its object's
 //    number beside its position (the fourth 16-bit word), and reads that object's record by it.
-//  - BY_OTHER: not known (arithmetic, a float, a fetch in a loop): the buffer whole.
-enum : u8 { FETCH_BY_VERTEX, FETCH_BY_FLAG, FETCH_BY_FETCHED, FETCH_BY_OTHER };
+//  - BY_SCALED: the vertex's own index times a float constant of the shader's (a vector mul of r0.x, still the index, and a
+//    constant's component, neither negated nor absolute, the constant not addressed by a0 or aL): between the products of
+//    the draw's least and greatest index with the constant's value as the draw has it, one element more either way for
+//    the product's and the fetch's rounding. Fable II draws its particles as quads, four corners to a record
+//    (mul r0.yz, r0.xxxx, c255.xxyy, then three fetches by r0.y), each draw's fetch constant pointing at its records in
+//    a 512 KB buffer with what is left of the buffer as its size: 40 records wanted, up to 512 KB copied, 80 times a
+//    picture (623 MB a second in its first scene).
+//  - BY_OTHER: not known (other arithmetic, a float, a fetch in a loop): the buffer whole.
+enum : u8 { FETCH_BY_VERTEX, FETCH_BY_FLAG, FETCH_BY_FETCHED, FETCH_BY_OTHER, FETCH_BY_SCALED };
 struct fetch_index {
     u8 kind{FETCH_BY_OTHER};
-    u8 component{}; // BY_FETCHED: which of the earlier fetch's own components (0 x to 3 w)
-    u16 from{};     // BY_FETCHED: that fetch's number among the program's vertex fetches
+    u8 component{}; // BY_FETCHED: which of the earlier fetch's own components (0 x to 3 w); BY_SCALED: which of the constant's
+    u16 from{};     // BY_FETCHED: that fetch's number among the program's vertex fetches; BY_SCALED: the constant's number
     bool operator==(const fetch_index &) const = default;
 };
 // Each vertex fetch step's index, in the program's order (one a step, those that do not run under `met` too: BY_OTHER).
@@ -1183,6 +1190,19 @@ struct texture_index {
     }
     u32 forgotten{};
     u64 key_recent{};
+    // A scan's answer (fetched_extent: the least and greatest of a stream's component over a draw's vertices), good while the
+    // write log vouches for the bytes scanned, as a region's key is (recent_key): by the stream, the component and the draw's
+    // index range, two in a set. A mesh is drawn picture after picture with the same vertices, and each draw had scanned
+    // them: 14% of the command processor's time on Rise of the Tomb Raider's ridge.
+    struct known_extent {
+        u64 where{}, changes{~u64{}}, stamp{};
+        i64 least{}, most{};
+        u32 forgotten{};
+        bool known{};
+    };
+    static constexpr u32 EXTENT_SETS_LOG2 = 12;
+    std::vector<known_extent> extents;
+    u64 extents_scanned{}, extents_kept{};
     // What a fetch constant's texture comes to where its bytes are RAM's: their extent (its mips' too), its layout's hash and
     // what is held under the key it last had. A picture's thousands of draws name the same few hundred constants again and
     // again, and each had been worked out from its fields: a sixth of the command processor's time in Red Dead Redemption's

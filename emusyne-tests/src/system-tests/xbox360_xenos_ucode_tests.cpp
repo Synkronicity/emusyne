@@ -127,6 +127,42 @@ void fetch_index_kinds() {
     check(kinds({vector(U::V_MAD, 0, 1), fetch(0, 0, 1)}) == K{O}, "mad into r0.x");
     check(kinds({vector(U::V_SGT, 0, 1), vector(U::V_ADD, 0, 1), fetch(0, 0, 1)}) == K{O}, "a flag added to");
     check(kinds({scalar(13, 0, 1), fetch(0, 0, 1)}) == K{O}, "floors into r0.x");
+    // The vertex's index times a constant (Fable II's quads: mul r0.yz, r0.xxxx, c255.xxyy, then fetches by r0.y).
+    {
+        const auto mul = [&](u32 to_reg, u32 mask, u32 temp, std::array<u8, 4> temp_swizzle, u32 constant, std::array<u8, 4> constant_swizzle) {
+            U::step s = vector(U::V_MUL, to_reg, mask);
+            s.op.src[0].temporary = true, s.op.src[0].index = temp, s.op.src[0].swizzle = temp_swizzle;
+            s.op.src[1].index = constant, s.op.src[1].swizzle = constant_swizzle;
+            return s;
+        };
+        const fetch_index X{FETCH_BY_SCALED, 0, 255}, Y{FETCH_BY_SCALED, 1, 255};
+        const U::step quads = mul(0, 6, 0, {0, 0, 0, 0}, 255, {0, 0, 1, 1});
+        check(all({quads, fetch(0, 1, 5), fetch(0, 2, 1), fetch(0, 0, 3), fetch(0, 3, 3)}) == std::vector<fetch_index>{X, Y, {FETCH_BY_VERTEX, 0, 0}, {}},
+              "r0.yz = r0.x times c255.x and c255.y: fetches by r0.y, r0.z, r0.x and r0.w");
+        U::step swapped = quads;
+        std::swap(swapped.op.src[0], swapped.op.src[1]);
+        check(all({swapped, fetch(0, 1, 5)}) == std::vector<fetch_index>{X}, "the constant first");
+        // Every component reads r0.x as it was before the instruction, also where the instruction writes it.
+        check(all({mul(0, 3, 0, {0, 0, 0, 0}, 255, {1, 0, 0, 0}), fetch(0, 0, 5), fetch(0, 1, 5)}) == std::vector<fetch_index>{Y, X}, "r0.xy = r0.x times c255.yx");
+        // Not it: another component of r0, a product of a product, a negated or absolute operand, a constant by a0, a
+        // clamped result, a product of two temporaries or two constants, one that may not happen.
+        check(kinds({mul(0, 2, 0, {1, 1, 1, 1}, 255, {0, 0, 0, 0}), fetch(0, 1, 5)}) == K{O}, "r0.y times a constant");
+        check(kinds({quads, mul(0, 2, 0, {1, 1, 1, 1}, 255, {0, 0, 0, 0}), fetch(0, 1, 5)}) == K{O}, "the product times a constant again");
+        for (u32 which = 0; which < 6; ++which) {
+            U::step s = quads;
+            (which == 0 ? s.op.src[0].negate : which == 1 ? s.op.src[0].absolute : which == 2 ? s.op.src[1].negate : which == 3 ? s.op.src[1].absolute
+             : which == 4 ? s.op.src[1].relative : s.op.vector_clamp) = true;
+            check(kinds({s, fetch(0, 1, 5)}) == K{O}, "a negated, absolute, a0-relative or clamped product");
+        }
+        U::step temps = quads;
+        temps.op.src[1].temporary = true, temps.op.src[1].index = 4;
+        check(kinds({temps, fetch(0, 1, 5)}) == K{O}, "r0.x times a temporary");
+        check(kinds({vector(U::V_MUL, 0, 2), fetch(0, 1, 5)}) == K{O}, "a constant times a constant");
+        U::step maybe = quads;
+        maybe.predicated = true;
+        check(kinds({maybe, fetch(0, 1, 5)}) == K{O}, "a predicated product");
+        check(all({quads, maybe, fetch(0, 1, 5)}) == std::vector<fetch_index>{X}, "a predicated product over the same product");
+    }
     // A write that may not happen: known only where both ways agree.
     {
         U::step maybe = vector(U::V_SGT, 0, 1);
