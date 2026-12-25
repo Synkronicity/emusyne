@@ -60,7 +60,7 @@ u64 nanoseconds(clock_type::duration d) {
 // words, the words), then its recipes, all as the host stores them. A file that is anything else is
 // not used, and the next save replaces it. A change to what a recipe means takes a new magic.
 struct pack_header {
-    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '4'};
+    char magic[8]{'X', 'E', 'N', 'O', 'S', 'P', '0', '5'};
     u32 shaders{}, recipes{};
     u64 check{}; // FNV-1a over the bytes after the header
 };
@@ -238,6 +238,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
                                                        : *renderer.pixel_generator;
     std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
                                            depth_export & GUARDS_KNOWN ? &guards : nullptr);
+    if (s->pixel && (depth_export & xenos_renderer::EARLY_TESTS) && !code.empty()) xenos_renderer::early_tests(code);
     // XBOX360_SPIRV_LOAD=folder (a test's): a shader there by its hash in place of the translator's.
     if (static const char *from = test_env("XBOX360_SPIRV_LOAD"); from) {
         char path[512];
@@ -422,7 +423,9 @@ void xenos_renderer::open_pack() {
         // its shaders are kept, the recipes made again.
         const bool older = !std::memcmp(header.magic, "XENOSP01", sizeof header.magic) || !std::memcmp(header.magic, "XENOSP02", sizeof header.magic) ||
                            !std::memcmp(header.magic, "XENOSP03", sizeof header.magic);
-        bool good = (older || !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic)) &&
+        // One of 04 is one of 05 that names no EARLY_TESTS.
+        const bool current = !std::memcmp(header.magic, pack_header{}.magic, sizeof header.magic) || !std::memcmp(header.magic, "XENOSP04", sizeof header.magic);
+        bool good = (older || current) &&
                     header.check == fnv(0xcbf29ce484222325ull, file.data() + sizeof header, file.size() - sizeof header);
         size_t at = sizeof header;
         for (u32 i = 0; good && i < header.shaders; ++i) {
@@ -449,6 +452,22 @@ void xenos_renderer::open_pack() {
         } else if (good && (file.size() - at) == size_t{header.recipes} * sizeof(recipe)) {
             p.recipes.resize(header.recipes);
             std::memcpy(p.recipes.data(), file.data() + at, file.size() - at);
+            if (tests_early && std::none_of(p.recipes.begin(), p.recipes.end(), [](const recipe &r) { return r.depth_export & EARLY_TESTS; })) {
+                // A pack made where the tests were not early (one of 04; a host or a run without them) names no EARLY_TESTS:
+                // each recipe that could have had it takes it, its draw's alpha test taken as off (as most are; a draw with it
+                // on finds no pipeline of its own here and has one made as a new draw does).
+                std::unordered_map<u64, bool> kills;
+                bool any = false;
+                for (recipe &r : p.recipes) {
+                    const auto shader = p.shaders.find(r.ps);
+                    if (shader == p.shaders.end()) continue;
+                    const auto [known, first] = kills.try_emplace(r.ps, true);
+                    if (first)
+                        if (const auto parsed = X::parse_shader(true, shader->second.words); parsed->parsed) known->second = parsed->kills;
+                    if (early_possible(r.depth_export, r.mode, known->second)) r.depth_export |= EARLY_TESTS, any = true;
+                }
+                if (any) p.dirty = true, p.grew = clock_type::now();
+            }
             for (const recipe &r : p.recipes) p.known.insert(r.key());
         } else {
             if (file.size()) std::fprintf(stderr, "xenos renderer: the shader pack %s is not one this build reads; a new one replaces it\n", p.path.c_str());

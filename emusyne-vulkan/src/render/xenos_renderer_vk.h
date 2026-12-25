@@ -220,6 +220,14 @@ private:
     static constexpr u32 VERTEX_RECTANGLES = 8;
     static constexpr u32 CONSTANTS_BOUNDED = 16; // in a pixel shader's (recipe::depth_export)
     static constexpr u32 GUARDS_KNOWN = 32;      // in either's: made for the guards its recipe names
+    // In a pixel shader's: the depth and stencil tests run before it (the module's EarlyFragmentTests), for a draw in which
+    // nothing drops a pixel or moves its depth after them (recipe_of). The skeleton's alpha test is a `discard`, with which a
+    // host that writes depth or stencil tests after the shader, each pixel shaded whether or not it passes.
+    static constexpr u32 EARLY_TESTS = 64;
+    static void early_tests(std::vector<u32> &code); // a fragment module's words given that mode
+    // What of that a recipe says by itself: no depth of the shader's own, no kill that discards, no alpha to mask (its
+    // mode's bit 3). The alpha test (RB_COLORCONTROL bit 3) is the draw's to add.
+    static bool early_possible(u32 depth_export, u32 mode, bool kills) { return !(depth_export & 1) && (!kills || (depth_export & 2)) && !(mode & 8); }
     // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
     // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
     using fetch_codes = std::array<u16, 16>;
@@ -637,6 +645,10 @@ private:
     // Whether a batch's writes the host reads get a barrier to the host stage (setup: not where the driver's only work for
     // it is a walk of every resource that changes nothing), and how many were left out.
     bool host_barriers{true};
+    // EARLY_TESTS given to the draws that can have it (XBOX360_EARLY_TESTS=1 or 0), and with it no_pixel_stage
+    // (XBOX360_NO_PIXEL=1 or 0): a draw that writes no colour and drops no pixel (every attachment's write mask 0: a stencil
+    // mark, a depth pass) has no pixel shader in its pipeline. The chip runs none for it. Neither on MoltenVK by default.
+    bool tests_early{}, no_pixel_stage{};
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
