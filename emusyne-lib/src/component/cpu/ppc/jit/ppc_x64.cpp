@@ -2098,6 +2098,9 @@ struct tier {
         const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
         const bool rc = op & 1, oe = (op >> 10) & 1;
         if (op == 0x7ffffb78u) { // or r31,r31,r31: the lowest thread priority, at the top of the kernel's spin loops
+            // The console's thread gives its core up for 16 cycles here, and the spin counts around it were chosen with that
+            // in every round. So many PAUSEs as the machine asks for (layout::spin_pause), then the hand-over as it was.
+            for (u32 k = 0; k < L.spin_pause; ++k) a.put8(0xF3), a.put8(0x90);
             if (free) hand_over(next_address());
             return result::done;
         }

@@ -220,6 +220,23 @@ void core::describe_io() {
     }
 }
 
+// One host pause's time here in nanoseconds, for the spin hint's delay (0 where native code has none to make): the least
+// of a few short runs.
+static double host_pause_ns() {
+#if defined(__x86_64__)
+    double least = 1e9;
+    for (int round = 0; round < 6; ++round) {
+        constexpr int COUNT = 500;
+        const auto from = std::chrono::steady_clock::now();
+        for (int k = 0; k < COUNT; ++k) __builtin_ia32_pause();
+        least = std::min(least, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - from).count() / COUNT);
+    }
+    return least;
+#else
+    return 0;
+#endif
+}
+
 void core::reset() {
     free_stop();
     default_host_clock();
@@ -466,6 +483,7 @@ void core::reset() {
         halt_report = real_time;
         yield_last = yield_sleeps = yield_sleep_ticks = {};
         yield_run = {};
+        yield_parked.store(0, std::memory_order_relaxed);
         // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks (set_wait_ticks). Real time only:
         // the fixed clock's code is left as it is, so its state hashes are unchanged.
         park_events.store(0, std::memory_order_relaxed);
@@ -576,6 +594,25 @@ void core::reset() {
     ci.profile = test_env("XBOX360_GUEST_PROFILE") != nullptr;
     // XBOX360_JIT_NO_TRACES=1: native code a block at a time, as before traces (to bisect).
     ci.traces = test_env("XBOX360_JIT_NO_TRACES") == nullptr;
+    // The spin hint's delay. On the console or r31,r31,r31 gives the thread's core up for 16 cycles (5 ns), and the spin
+    // counts around it were chosen with that in every round; in native code it cost nothing, a round of
+    // RtlEnterCriticalSection's counted spin took ~3 ns where the console's takes ~8, and the lock was seldom won before
+    // the count ran out: then an event wait, the dispatcher's lock twice and an IPI for each miss (Rise of the Tomb
+    // Raider's ridge: 79-85% of pictures at two refreshes; with the delay 93-94%, half the IPIs, the dispatcher spinlock's
+    // waits a quarter). As many host pauses as come nearest SPIN_HINT_NS, one at least (one is 19 ns on Zen 2, ~43 on
+    // Intel since Skylake, ~3 before); 64 made the main thread spin a tenth of its time away. XBOX360_SPIN_PAUSE=n: that
+    // many (0: none, as before).
+    {
+        constexpr double SPIN_HINT_NS = 20;
+        const double one = host_pause_ns();
+        ci.spin_pause = one > 0 ? static_cast<u32>(std::clamp(std::lround(SPIN_HINT_NS / one), 1l, 64l)) : 0;
+        if (const char *n = test_env("XBOX360_SPIN_PAUSE")) ci.spin_pause = static_cast<u32>(std::min<unsigned long>(std::strtoul(n, nullptr, 10), 64));
+        static bool said = false;
+        if (!said && one > 0) {
+            said = true;
+            std::fprintf(stderr, "[xbox360] spin hints: %u host pause%s each (one takes %.1f ns here)\n", ci.spin_pause, ci.spin_pause == 1 ? "" : "s", one);
+        }
+    }
     // Compiled where each block is built, on the running thread (for checking), or queued for the
     // workers (the default). XBOX360_JIT_SYNC=hot: where the default compiles (hot entries, traces),
     // but at once on the running thread (the bench's mode).
@@ -1324,6 +1361,10 @@ void core::hw_watch_report() {
 }
 
 void core::microsleep_arm(u32 t) {
+    if (spin_census && !core_mode) {
+        std::atomic_ref<u8>(threads[t].spin_yield).store(1, std::memory_order_relaxed);
+        return;
+    }
     if (!microsleep_ticks || core_mode) return;
     if (const u64 now = host_clock.counter(); now - microsleep_armed_at[t] >= host_clock.counter_hz / 1000) {
         microsleep_armed_at[t] = now;
@@ -1332,6 +1373,12 @@ void core::microsleep_arm(u32 t) {
 }
 
 void core::microsleep_after(u32 t) {
+    if (spin_census && !core_mode) {
+        if (std::atomic_ref<u8>(threads[t].spin_yield).load(std::memory_order_relaxed) != 2) return;
+        std::atomic_ref<u8>(threads[t].spin_yield).store(0, std::memory_order_relaxed);
+        if (frames >= profile_from && frames < profile_to) ++spin_hits[t][threads[t].regs.pc];
+        return;
+    }
     if (!microsleep_ticks || core_mode || std::atomic_ref<u8>(threads[t].spin_yield).load(std::memory_order_relaxed) != 2) return;
     std::atomic_ref<u8>(threads[t].spin_yield).store(0, std::memory_order_relaxed);
     ++microsleeps[t];
@@ -1361,7 +1408,10 @@ bool core::free_turn(PPC::core &c) {
         u64 now = host_clock.counter();
         // A waiting loop's park (wait_begin): its own bytes say whether the loop goes on, not the machine's events.
         const bool waiting = (wait_parked.load(std::memory_order_seq_cst) >> t) & 1;
-        const bool event = !waiting && park_events.load(std::memory_order_seq_cst) != park_seen[t];
+        // A yield's park (native_call::yield_now with three host threads): its limit, the decrementer or an interrupt end
+        // it, not the machine's events.
+        const bool timed = (yield_parked.load(std::memory_order_seq_cst) >> t) & 1;
+        const bool event = !waiting && !timed && park_events.load(std::memory_order_seq_cst) != park_seen[t];
         const bool pending = std::atomic_ref<bool>(c.dec_pending).load(std::memory_order_acquire) ||
                              ((c.regs.msr & PPC::MSR_EE) && iic.version[t].load(std::memory_order_acquire) != iic_seen[t]);
         // A poll park (poll_call): its word changed, or its next look is due before its limit (then it waits again, and the core's
@@ -1421,6 +1471,9 @@ bool core::free_turn(PPC::core &c) {
                 site.by_limit.fetch_add(1, std::memory_order_relaxed);
             }
             if (now - park_began[t] > site.longest.load(std::memory_order_relaxed)) site.longest.store(now - park_began[t], std::memory_order_relaxed);
+        } else if (timed) {
+            yield_parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
+            yield_sleep_ticks[t] += now - park_began[t];
         } else {
             ++park_sleeps[t];
             park_ticks[t] += now - park_began[t];
@@ -2291,6 +2344,7 @@ void core::run_free(u64 budget) {
                 microsleep_ticks = us ? host_clock.counter_hz * std::strtoull(us, nullptr, 10) / 1'000'000 : 0;
                 microsleep_armed_at.fill(0);
                 microsleeps.fill(0);
+                spin_census = test_env("XBOX360_SPIN_CENSUS") != nullptr;
             }
             kicks_off = test_env("XBOX360_NO_KICKS") != nullptr;
             if (const char *j = test_env("XBOX360_JITTER")) {
@@ -4241,9 +4295,9 @@ void core::apply_guest_patches() {
         if (!yield_ticks && !poll_park &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
             continue;
-        // (Three host threads: its call would wait for nothing, and every yield would leave native code for it. Which it is
-        // to be is known once free running has begun; the kernel's image is in RAM before that.)
-        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire) || core_mode) &&
+        // (Written once free running has begun, the kernel's image in RAM before that. With three host threads the thread's
+        // turns pass it by for the wait: free_turn's yield park.)
+        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire)) &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::yield_now); }))
             continue;
         // The halt report in real time only (the fixed clock's code and state hashes unchanged).
@@ -4645,6 +4699,7 @@ void core::park_drop(u32 t) {
     parked.fetch_and(~bit, std::memory_order_seq_cst);
     if (wait_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_parked.fetch_and(~bit, std::memory_order_seq_cst);
     else if (poll_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_watch[t].store(~0ull, std::memory_order_relaxed);
+    yield_parked.fetch_and(~bit, std::memory_order_seq_cst);
     park_until[t] = 0;
     park_seen[t] = park_events.load(std::memory_order_seq_cst);
 }
@@ -5340,18 +5395,34 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         return true;
     }
     if (call == native_call::yield_now) {
+        if (c.regs.pir < THREADS && static_cast<u32>(c.regs.lr) != YIELD_NOW_FROM_DELAY) ++yield_now_calls[c.regs.pir];
         // NtYieldExecution(): from the sixteenth this thread makes with less than a millisecond between them, each waits
         // first, an interrupt (its bell) ending the wait.
         // (Not the one a zero-length KeDelayExecutionThread makes itself: that delay has its own wait, delay_yield, and its
         // loop's park.)
         u64 yield_credit = 0;
-        if (yield_now_ticks && !core_mode && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS &&
+        if (yield_now_ticks && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS &&
             static_cast<u32>(c.regs.lr) != YIELD_NOW_FROM_DELAY) {
             const u32 th = c.regs.pir;
             const u64 now = host_clock.counter();
             // From the sixteenth in a row: a few yields while another thread holds a lock are left as they are.
-            yield_run[th] = yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000 ? yield_run[th] + 1 : 0;
-            if (yield_run[th] >= 15) {
+            // (A park's own length does not break the row: twice the wait where that is over a millisecond.)
+            const u64 row = std::max<u64>(host_clock.counter_hz / 1000, 2 * yield_now_ticks);
+            yield_run[th] = yield_last[th] && now - yield_last[th] < row ? yield_run[th] + 1 : 0;
+            if (yield_run[th] >= 15 && core_mode) {
+                // Three host threads: the chain leaves at its next block entry (the kernel's routine has taken no lock
+                // yet) and the thread's turns pass it by (free_turn) until the wait's end, its decrementer or an
+                // interrupt for it, its core's host thread running its sibling or asleep meanwhile. Not a park the
+                // machine's events end (its bit is not in `parked`): they come by the ten thousand a second, and the
+                // loop waits for a time, not for one of them. The time is credited as idle, as a park's is.
+                if (!park_until[th]) {
+                    park_began[th] = now;
+                    park_until[th] = now + yield_now_ticks;
+                    yield_parked.fetch_or(1u << th, std::memory_order_seq_cst);
+                    ci.leave_soon();
+                    ++yield_sleeps[th];
+                }
+            } else if (yield_run[th] >= 15) {
                 free_wait(th, now + yield_now_ticks);
                 ++yield_sleeps[th];
                 const u64 took = host_clock.counter() - now;
@@ -5375,6 +5446,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                 std::memcpy(&interval, ram + t.physical, 8);
                 if (!interval) {
                     const u32 th = c.regs.pir;
+                    ++delay_zero_calls[th];
                     const u64 now = host_clock.counter();
                     // The poll park: the loop this yield came from, its site found (or made) on the back chain.
                     if (poll_park) {
@@ -5543,6 +5615,7 @@ void core::profile_begin() {
     for (u32 t = 0; t < THREADS; ++t)
         for (u32 v = 0; v <= 32; ++v) irq_taken_printed[t][v] = irq_taken[t][v].load(std::memory_order_relaxed);
     profile_capture_ticks = xenos_gpu.cp.capture_ticks.load(std::memory_order_relaxed);
+    for (u32 t = 0; t < THREADS; ++t) profile_waits[t] = waits_of(t);
     profile_capture_bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed);
     for (u32 k = 0; k < 8; ++k) profile_capture_parts[k] = xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed);
     {
@@ -5660,6 +5733,35 @@ void core::profile_end() {
         const u64 bytes = xenos_gpu.cp.capture_bytes.load(std::memory_order_relaxed) - profile_capture_bytes;
         std::fprintf(stderr, "[xbox360 profile] %.1f s: the command processor's recording %.1f ms a second, copying %.1f MB a second\n",
                      secs, 1000.0 * ticks / hz / secs, bytes / 1e6 / secs);
+        // XBOX360_SPIN_CENSUS: the spin hints met, by address, each thread's a second.
+        if (spin_census) {
+            std::unordered_map<u64, std::array<u64, THREADS>> by_pc;
+            for (u32 t = 0; t < THREADS; ++t)
+                for (const auto &[pc, n] : spin_hits[t]) by_pc[pc][t] += n;
+            std::vector<std::pair<u64, std::array<u64, THREADS>>> rows(by_pc.begin(), by_pc.end());
+            const auto total = [](const std::array<u64, THREADS> &a) {
+                u64 sum = 0;
+                for (u64 n : a) sum += n;
+                return sum;
+            };
+            std::sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) { return total(a.second) > total(b.second); });
+            std::fprintf(stderr, "[xbox360 profile] spin hints met a second, by the address after them (threads 0-5), %zu addresses:\n", rows.size());
+            for (size_t k = 0; k < rows.size() && k < 24; ++k) {
+                std::fprintf(stderr, "[xbox360 profile]   %08llx:", static_cast<unsigned long long>(rows[k].first));
+                for (u64 n : rows[k].second) std::fprintf(stderr, " %.0f", static_cast<double>(n) / secs);
+                std::fprintf(stderr, "\n");
+            }
+        }
+        // Each guest thread's waits a second over the profile (read without locks: a diagnostic).
+        for (u32 t = 0; t < THREADS; ++t) {
+            const auto now_of = waits_of(t);
+            std::array<double, 11> d{};
+            for (u32 k = 0; k < 11; ++k) d[k] = static_cast<double>(now_of[k] - profile_waits[t][k]) / secs;
+            const double ms = 1000.0 / static_cast<double>(host_clock.counter_hz);
+            std::fprintf(stderr, "[xbox360 profile]   thread %u a second: %.0f yields (NtYieldExecution), %.0f zero-length delays, %.0f yield sleeps (%.0f ms); "
+                                 "%.0f GPU-wait parks (%.0f ms), %.0f poll parks (%.0f ms), %.0f waiting-loop parks (%.0f ms); %.0f ms with a spin hint\n",
+                         t, d[0], d[1], d[2], d[3] * ms, d[4], d[5] * ms, d[6], d[7] * ms, d[8], d[9] * ms, d[10]);
+        }
         std::array<double, 8> part{};
         for (u32 k = 0; k < 8; ++k)
             part[k] = 1000.0 * static_cast<double>(xenos_gpu.cp.capture_part_ticks[k].load(std::memory_order_relaxed) - profile_capture_parts[k]) / hz / secs;
@@ -6428,7 +6530,7 @@ u32 core::finish_frame() {
                     std::fprintf(stderr, "\n");
                 }
                 // The yield sleep: each thread's share of wall time in it, and its sleeps.
-                if (yield_ticks) {
+                if (yield_ticks || yield_now_ticks) {
                     auto &ticks_seen = yield_ticks_seen, &sleeps_seen = yield_sleeps_seen;
                     std::fprintf(stderr, "[xbox360 real time]   yield sleeps:");
                     for (u32 t = 0; t < THREADS; ++t) {

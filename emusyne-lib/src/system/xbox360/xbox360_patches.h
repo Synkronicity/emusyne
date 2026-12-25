@@ -66,7 +66,8 @@ enum class native_call : u32 {
     // kernel's own code runs, the displaced mflr first. (The first fifteen as they are: a yield or two while another
     // thread holds a lock must not cost the wait.) A loop that waits for a time by reading the time base and yielding (Fable II's main thread
     // between its ticks: three fifths of that thread) has no word to park on, and what it stores each round is read by
-    // others (its share of the tick gone by), so it is slowed, not stopped.
+    // others (its share of the tick gone by), so it is slowed, not stopped. With three host threads the wait is a park:
+    // the thread's turns pass it by, its core's host thread running its sibling or asleep (core::free_turn).
     yield_now,
 };
 // Spin barriers: hostcall BARRIER_CALL_BASE + n over the `std` with which the thread that finds every byte of a doubleword

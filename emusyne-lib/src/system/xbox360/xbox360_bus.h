@@ -487,6 +487,21 @@ struct core final : jsm_system {
     bool halt_report{}; // the halt report patch (native_call::halt_all): real time only
     std::array<u64, THREADS> yield_last{}, yield_sleeps{}, yield_sleep_ticks{};
     std::array<u32, THREADS> yield_run{}; // NtYieldExecution's, one after another with less than a millisecond between (yield_now)
+    // A bit each: the threads a yield parked for XBOX360_YIELD_NOW_US with three host threads (park_until its end; passed
+    // by in free_turn until then, its decrementer or an interrupt for it; no event ends it).
+    std::atomic<u32> yield_parked{0};
+    // For the profile's report (XBOX360_GUEST_PROFILE): each guest thread's yields, zero-length delays, sleeps and parks as the
+    // profile began.
+    std::array<u64, THREADS> yield_now_calls{}, delay_zero_calls{};
+    std::array<std::array<u64, 11>, THREADS> profile_waits{};
+    std::array<u64, 11> waits_of(u32 t) const {
+        return {yield_now_calls[t], delay_zero_calls[t], yield_sleeps[t], yield_sleep_ticks[t], park_sleeps[t], park_ticks[t],
+                poll_parks[t], poll_park_ticks[t], wait_parks[t], wait_ticks[t], microsleeps[t]};
+    }
+    // XBOX360_SPIN_CENSUS=1 (a diagnostic, six host threads): every spin hint met in native code ends the chunk and is counted
+    // by its address over the profile's frames, with no sleep. It slows what spins: for finding the loops, not for timing.
+    bool spin_census{};
+    std::array<std::unordered_map<u64, u64>, THREADS> spin_hits;
     // Parked threads (native_call::gpu_wait_park): a thread waiting on an event parks until any event
     // (note_event) or park_most host ticks (XBOX360_PARK_US; 0: no parks, the waits not patched).
     // park_events counts the events; parked, the threads parked now (a bit each); park_seen, the
