@@ -1056,6 +1056,8 @@ bool xenos_renderer::setup(vk_context *context) {
         tests_early = early ? early[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK;
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
+        const char *fill_pass = std::getenv("XBOX360_FILL_PASS");
+        fill_in_pass = fill_pass ? fill_pass[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
         // Metal's compiles of a draw's pipeline measured 6 to 130 ms; AMD's on Windows 250 to 780 ms.
         const char *left_out_wait = std::getenv("XBOX360_LEFT_OUT_WAIT");
         left_out_wait_ms = left_out_wait ? static_cast<u32>(std::strtoul(left_out_wait, nullptr, 0)) : driver.driverID == VK_DRIVER_ID_MOLTENVK ? 250 : 1000;
@@ -2564,10 +2566,13 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
                                                     : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     VkClearValue value{};
-    // The whole image: a clear of it (a GPU with compressed targets marks it so and writes no pixel).
+    // The whole image: a clear of it (a GPU with compressed targets marks it so and writes no pixel), or the pass below
+    // (fill_in_pass).
+    bool whole = false;
     if (fills.size() == 1 && fills[0].second.size() == 1) {
         const VkRect2D &r = fills[0].second[0];
-        if (!r.offset.x && !r.offset.y && r.extent.width >= t.width && r.extent.height >= t.height) {
+        whole = !r.offset.x && !r.offset.y && r.extent.width >= t.width && r.extent.height >= t.height;
+        if (whole && !fill_in_pass) {
             if (!fill_value(t, fills[0].first, value)) return false;
             target_barrier(cb, t, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_WRITE_BIT, kept_stage,
                     VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2588,6 +2593,8 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
             x0 = std::min(x0, r.offset.x), y0 = std::min(y0, r.offset.y);
             x1 = std::max(x1, r.offset.x + static_cast<i32>(r.extent.width)), y1 = std::max(y1, r.offset.y + static_cast<i32>(r.extent.height));
         }
+    // (A whole fill's rectangle may reach past the target.)
+    if (whole) x0 = y0 = 0, x1 = static_cast<i32>(t.width), y1 = static_cast<i32>(t.height);
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = t.depth ? pass_for(formats{}, t.msaa) : colour_pass(t.img.format, t.msaa);
     rbi.framebuffer = fb;
@@ -2602,10 +2609,11 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
         }
         std::vector<VkClearRect> at;
         for (const VkRect2D &r : rects) at.push_back({r, 0, 1});
+        if (whole) at = {{{{0, 0}, {t.width, t.height}}, 0, 1}};
         vkCmdClearAttachments(cb, 1, &a, static_cast<u32>(at.size()), at.data());
     }
     vkCmdEndRenderPass(cb);
-    ++fill_clears;
+    ++(whole ? fill_clears_whole : fill_clears);
     return all_held;
 }
 

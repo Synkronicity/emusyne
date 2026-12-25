@@ -656,6 +656,11 @@ private:
     // (XBOX360_NO_PIXEL=1 or 0): a draw that writes no colour and drops no pixel (every attachment's write mask 0: a stencil
     // mark, a depth pass) has no pixel shader in its pipeline. The chip runs none for it. Neither on MoltenVK by default.
     bool tests_early{}, no_pixel_stage{};
+    // A fill of a whole target cleared by a rectangle inside a pass of its own, not by a clear of the image
+    // (XBOX360_FILL_PASS=1 or 0). AMD's Windows driver takes 0.45 to 0.65 ms for an image clear of a 1280x720 target
+    // (depth and stencil, or 64-bit colour) and 0.1 ms for the rectangle; only there by default. A GPU that clears an
+    // image by marking it, or a tiler (the pass would load and store the target), is better off with the image clear.
+    bool fill_in_pass{};
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
