@@ -1317,6 +1317,16 @@ i32 run_game(const run_config &input_config)
         auto ft_t0 = std::chrono::steady_clock::now();
         sys->finish_frame();
         el1::note_progress();
+#if EMUSYNE_HAS_CORE(xbox360)
+        // A stopped Xbox 360 runs nothing more (its own lines say what stopped it): its picture as it stopped, and the
+        // run ends as failed.
+        if (cfg.kind == jsm::XBOX360 && static_cast<XBOX360::core *>(sys)->stopped_why()) {
+            std::fprintf(stderr, "[headless] the machine stopped in frame %llu of %llu: the run ends here\n",
+                         static_cast<unsigned long long>(f), static_cast<unsigned long long>(cfg.frames));
+            if (!cfg.out_prefix.empty()) save_shot(sys, disps, cfg, f, rgba.data(), w, h);
+            return 1;
+        }
+#endif
         static const u64 trace_every = [] {
             const char *v = getenv("EL1_TRACE_CYCLE");
             return v ? strtoull(v, nullptr, 10) : 0ull;

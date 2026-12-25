@@ -410,6 +410,9 @@ struct core final : jsm_system {
     // A memory dump's: a page the TLB does not hold, through the hypervisor's own miss handler.
     bool probe_page(const PPC::core &with, u64 ea, u64 &real, u32 &shift);
     std::atomic<u64> perf_flips{0}, perf_late_cycles{0};
+    // Why the machine stopped (a thread's stop, once the frame it stopped in has reported it), or null while it runs. The
+    // front end's, from any of its threads.
+    const char *stopped_why();
     u32 perf_scan_address{};
     // The frame-time ring perf_report carries (scan_out writes it, get_perf reads it from the
     // frontend's thread): each new picture's machine time since the last, as float bits; the frame

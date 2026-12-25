@@ -2722,6 +2722,12 @@ PPC::core *core::stopped_thread() {
     return nullptr;
 }
 
+const char *core::stopped_why() {
+    if (!std::atomic_ref<bool>(stop_reported).load(std::memory_order_acquire)) return nullptr;
+    const PPC::core *c = stopped_thread();
+    return c ? c->stop_reason : nullptr;
+}
+
 // The threads take turns, SLICE instructions each, in a fixed order, so every run is the same. The
 // hardware runs them side by side, so a round of slices is SLICE cycles of machine time for all of
 // them: the time base and decrementers advance once per round.
@@ -4038,7 +4044,7 @@ void core::print_generation_causes(const std::array<u64, GEN_CAUSES> *from, doub
 }
 
 void core::report_stop() {
-    stop_reported = true;
+    std::atomic_ref<bool>(stop_reported).store(true, std::memory_order_release);
     if (!census.empty()) print_census();
     if (ci_enabled) ci.print_stats();
     print_host_calls();
