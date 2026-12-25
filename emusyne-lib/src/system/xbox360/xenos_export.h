@@ -41,9 +41,6 @@ struct export_run {
     u32 probe_most{};
     // The vertices run one at a time, not together (a test's).
     bool one_at_a_time{};
-    // A probe whose caller has shown that nothing a texture fetch brings in reaches the position: each texture fetch gives
-    // zeros, nothing read for it.
-    bool no_textures{};
     // A trial for the GPU's path (xenos_cp.cpp gpu_export): the shader run for the draw's first and
     // last vertex only, nothing touched or written; each element it would export appended here as
     // its stream's descriptor (eA.x, eA.z, eA.w) and element size in bytes, and the draw's vertex

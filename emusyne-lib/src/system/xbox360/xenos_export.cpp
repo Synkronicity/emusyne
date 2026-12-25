@@ -729,8 +729,8 @@ struct machine {
                     }
                 } break;
                 case U::step::kind::texture_fetch: {
-                    vec fetched{};
-                    if (!r.no_textures && !texture_fetch(st.tfetch, reg[st.tfetch.src_reg], fetched)) return false;
+                    vec fetched;
+                    if (!texture_fetch(st.tfetch, reg[st.tfetch.src_reg], fetched)) return false;
                     vec &d = reg[st.tfetch.dst_reg];
                     const vec old = d;
                     for (u32 i = 0; i < 4; ++i) {
