@@ -2140,14 +2140,12 @@ bool engine::keyed_native(u64 ea) {
 }
 
 bool engine::in_place() {
-    // Off by default on macOS for now (XBOX360_GO_ON=1 turns it on): with it, Skyrim stood still at its first load in about four
-    // runs of five (every thread in the kernel's idle loop), and about one in eight without. Bisected to 0b12edca5, which
-    // brought it (2026-12-23). The cause is being looked for.
-#if defined(__APPLE__)
-    static const bool on = test_env("XBOX360_GO_ON") && test_env("XBOX360_GO_ON")[0] == '1';
-#else
+    // On everywhere (XBOX360_GO_ON=0: chains leave for the run loop). On macOS it was off from 2026-12-23 to 12-25: with it
+    // Skyrim stood still at its first load in about four runs of five, and about one in eight without. The cause was not
+    // this but the three cores' 100 us slice, at which the game's threads miss their rendezvous now and then either way
+    // (2 of 25 runs with chains leaving); with the slice at 25 us (xbox360.cpp) it has stood still in none of 18 runs and
+    // of three 29-disc sweeps with this on. The owner's yes, 2026-12-25, both together.
     static const bool on = !(test_env("XBOX360_GO_ON") && test_env("XBOX360_GO_ON")[0] == '0');
-#endif
     return on;
 }
 
