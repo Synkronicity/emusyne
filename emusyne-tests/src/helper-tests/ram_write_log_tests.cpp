@@ -61,8 +61,8 @@ unsigned session(size_t at, size_t bytes, unsigned reads, uint64_t *stamp = null
     log.end_session();
     return during;
 }
-// A page cooled by its streak: read, vouched for and stored to in two sessions near each other, then the session that
-// folds the second store in.
+// A page cooled by its streak: read, vouched for half a megabyte (its arming paid) and stored to, in two sessions near
+// each other; then the session that folds the second store in.
 void cool_by_streak(size_t at, size_t bytes, std::initializer_list<size_t> pages) {
     for (int n = 0; n < 2; ++n) {
         session(at, bytes, 1);
@@ -70,6 +70,8 @@ void cool_by_streak(size_t at, size_t bytes, std::initializer_list<size_t> pages
         log.watch(ram.data() + at, bytes);
         const uint64_t stamp = log.stamp();
         check(log.unwritten(ram.data() + at, bytes, stamp), "(setting up: the read after the arming is vouched for)");
+        for (size_t page : pages)
+            for (int k = 0; k < 128; ++k) (void)log.unwritten(ram.data() + (page << 12), 4096, stamp);
         log.end_session();
         for (size_t page : pages) store(page);
     }
@@ -95,21 +97,32 @@ int main() {
     attach();
     cool_by_streak(7 << 12, 4096, {7});
     const unsigned armed = h.rearms;
-    check(session(7 << 12, 4096, 7) == 0 && h.rearms == armed, "seven whole reads of a cooling page: left alone");
-    check(session(7 << 12, 4096, 8) == 1, "the eighth whole read in a session arms it there and then");
+    // (The session that folded the second store in read it once after it cooled: seven more whole reads to go.)
+    check(session(7 << 12, 4096, 6) == 0 && h.rearms == armed, "six more whole reads of a cooling page: left alone");
+    check(session(7 << 12, 4096, 1) == 1, "the eighth whole read since it cooled, in a later session, arms it there and then");
 
     // Small reads of a cooling page: by their bytes, eight times the page in all.
     attach();
     cool_by_streak(9 << 12, 64, {9});
-    check(session((9 << 12) + 128, 64, 200) == 0, "200 reads of 64 bytes of a cooling page: left alone (12.8 KB)");
-    check(session((9 << 12) + 128, 64, 511) == 0, "511 of them (32,704 bytes): left alone");
-    check(session((9 << 12) + 128, 64, 512) == 1, "512 of them (32,768 bytes): armed");
+    // Small reads: each counts its 64 bytes and a page's worth for the read, 4,160; sixteen reach the eight whole reads'
+    // 65,536. (One read since it cooled already, in the session that folded the second store in.)
+    check(session((9 << 12) + 128, 64, 7) == 0, "seven more reads of 64 bytes of a cooling page: left alone");
+    check(session((9 << 12) + 128, 64, 7) == 0, "seven more in another session (fifteen in all): left alone");
+    check(session((9 << 12) + 128, 64, 1) == 1, "the sixteenth since it cooled: armed");
+    // Armed, the count begins again. Stored to before any read was vouched for, twice running (the early arming, then the
+    // arming at the end of the session that folds that store in): it cools for that, and takes twice the bytes.
+    store(9);
+    session((9 << 12) + 128, 64, 1);
+    store(9);
+    session((9 << 12) + 128, 64, 1); // (cooled as this session begins; one read since)
+    check(session((9 << 12) + 128, 64, 30) == 0 && session((9 << 12) + 128, 64, 1) == 1, "armed for nothing twice, it takes twice as much the next time: 32 such reads");
     // A read over several pages counts on each only what lies on it.
     attach();
     cool_by_streak((20 << 12) + 4000, 200, {20, 21});
-    // 96 bytes on page 20, 104 on page 21: page 21 reaches 32,768 at its 316th read, page 20 at its 342nd.
-    check(session((20 << 12) + 4000, 200, 315) == 0, "a read across two pages, 315 times: neither armed");
-    check(session((20 << 12) + 4000, 200, 316) == 1, "316 times: the page with more of it armed");
+    // A read over two pages counts whole against each (200 bytes and the read's own cost, 4,296): sixteen reads for either.
+    // (One read since they cooled already.)
+    check(session((20 << 12) + 4000, 200, 14) == 0, "a read across two pages, fifteen times: neither armed");
+    check(session((20 << 12) + 4000, 200, 1) == 1 && h.armed_pages >= 2, "sixteen times: both armed, in one arming");
     // A page filled, read once and filled again, sessions apart (a pool of buffers used in turn): too far apart for the
     // streak, but an arming a store ends with no read vouched for bought nothing; two running cool the page.
     attach();
@@ -132,26 +145,48 @@ int main() {
     while (left_alone < 40 && !filled_and_read(30)) ++left_alone;
     check(left_alone == 10, "armed for nothing again, it cools twice as long");
     // And once more for nothing (the round that ended the loop): its early arming takes eight times the bytes by now, 64 whole
-    // reads in a session.
-    check(session(30 << 12, 4096, 63) == 0 && session(30 << 12, 4096, 64) == 1, "its early arming takes eight times the bytes after three coolings for nothing");
-    // A page read and vouched for between its stores is not such a page: armed every time.
+    // reads since it cooled.
+    check(session(30 << 12, 4096, 63) == 0 && session(30 << 12, 4096, 1) == 1, "its early arming takes eight times the bytes after three coolings for nothing");
+    // A page whose armings pay (32 whole reads vouched for between its stores) is not such a page: armed every time.
+    // One whose armings vouch for a read or two is: it cools like the pool's.
     attach();
-    const auto read_twice_then_stored = [&](size_t page) {
+    const auto read_then_stored = [&](size_t page, int vouched_reads) {
         const unsigned before = h.armed_pages;
         uint64_t at = 0;
         session(page << 12, 4096, 1);
+        const bool was_armed = h.armed_pages != before;
         log.begin_session();
         log.watch(ram.data() + (page << 12), 4096), at = log.stamp(); // (hashed again, after the arming)
-        const bool trusted = log.unwritten(ram.data() + (page << 12), 4096, at);
+        bool trusted = true;
+        for (int k = 0; k < vouched_reads && was_armed; ++k) trusted = trusted && log.unwritten(ram.data() + (page << 12), 4096, at);
         log.end_session();
-        const bool was_armed = h.armed_pages != before;
         if (was_armed) store(page);
         for (int n = 0; n < 100; ++n) session(200 << 12, 4096, 1);
         return was_armed && trusted;
     };
     bool always = true;
-    for (int n = 0; n < 8; ++n) always = always && read_twice_then_stored(40);
-    check(always, "a page vouched for between its stores is armed every time");
+    for (int n = 0; n < 8; ++n) always = always && read_then_stored(40, 32);
+    check(always, "a page whose armings pay is armed every time");
+    check(read_then_stored(42, 31) && read_then_stored(42, 31) && !read_then_stored(42, 31), "31 whole reads vouched for do not pay: it cools at the third");
+    // A read of twelve pages counts whole for each of them: five vouched for pay for a page's arming (5 x 53,248), four do not.
+    const auto wide_then_stored = [&](size_t page, int vouched_reads) {
+        const unsigned before = h.armed_pages;
+        uint64_t at = 0;
+        session(page << 12, 12 * 4096, 1);
+        const bool was_armed = h.armed_pages != before;
+        log.begin_session();
+        log.watch(ram.data() + (page << 12), 12 * 4096), at = log.stamp();
+        for (int k = 0; k < vouched_reads && was_armed; ++k) (void)log.unwritten(ram.data() + (page << 12), 12 * 4096, at);
+        log.end_session();
+        if (was_armed) store(page + 3); // (one of its pages rewritten)
+        for (int n = 0; n < 100; ++n) session(200 << 12, 4096, 1);
+        return was_armed;
+    };
+    always = true;
+    for (int n = 0; n < 6; ++n) always = always && wide_then_stored(60, 5);
+    check(always, "a 48 KB read vouched for five times between stores to one of its pages: that page armed every time");
+    check(wide_then_stored(80, 4) && wide_then_stored(80, 4) && !wide_then_stored(80, 4), "vouched for four times: the page stored to cools at the third");
+    check(read_then_stored(41, 2) && read_then_stored(41, 2) && !read_then_stored(41, 2), "a page whose armings vouch for two reads cools at the third");
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;
