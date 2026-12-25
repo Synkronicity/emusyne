@@ -1800,6 +1800,27 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         capture_running.store(false, std::memory_order_relaxed);
         capture_finished.fetch_add(1, std::memory_order_release);
     };
+    // XBOX360_CAPTURE_EVERY=every,frames[,offset] (a test aid): a frontend's capture of `frames` frames asked for at
+    // `offset` into every `every` frames, as the headless runner asks for its last pictures' (kc_<frame>.x3d in the
+    // working folder): what a capture does to the pictures round it, many times in one run.
+    static const std::array<u64, 3> capture_test = [] {
+        std::array<u64, 3> v{};
+        if (const char *e = test_env("XBOX360_CAPTURE_EVERY")) {
+            char *end{};
+            v[0] = std::strtoull(e, &end, 10);
+            if (*end == ',') v[1] = std::strtoull(end + 1, &end, 10);
+            if (*end == ',') v[2] = std::strtoull(end + 1, &end, 10);
+        }
+        return v;
+    }();
+    static u64 capture_test_last = ~0ull;
+    if (capture_test[0] && capture_test[1] && now >= capture_test[0] && now % capture_test[0] == capture_test[2] % capture_test[0] &&
+        now != capture_test_last && !dumper) {
+        capture_test_last = now;
+        char path[64];
+        std::snprintf(path, sizeof path, "kc_%llu.x3d", static_cast<unsigned long long>(now));
+        request_capture(path, static_cast<u32>(capture_test[1]));
+    }
     // A frontend's capture asked for: a dump from the next frame (any dump running ends first).
     if (capture_asked.exchange(false, std::memory_order_acquire)) {
         dumper.reset();
@@ -1829,10 +1850,25 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         if (dumper->frontend) finished(false, dumper->path.c_str());
         dumper.reset();
     }
+    // XBOX360_KEEP_PAUSE=every,frames[,offset] (a test aid): keeping paused for `frames` frames of every `every`, from
+    // `offset` into each, as a dump's start pauses it (every kept resolve put into RAM, the resolves after it read back)
+    // but with no dump: to see what a capture's beginning does to the pictures after it, many times in one run.
+    static const std::array<u64, 3> pause_test = [] {
+        std::array<u64, 3> v{};
+        if (const char *e = test_env("XBOX360_KEEP_PAUSE")) {
+            char *end{};
+            v[0] = std::strtoull(e, &end, 10);
+            if (*end == ',') v[1] = std::strtoull(end + 1, &end, 10);
+            if (*end == ',') v[2] = std::strtoull(end + 1, &end, 10);
+        }
+        return v;
+    }();
+    const bool test_pause = pause_test[0] && now >= pause_test[0] && (now + pause_test[0] - pause_test[2] % pause_test[0]) % pause_test[0] < pause_test[1];
     // A dump running: nothing kept on the GPU (its replay reads RAM as the dump has it), the kept
     // resolves put into RAM as it begins.
-    if (keep_resolves && !!dumper != keep_paused) {
-        keep_paused = !!dumper;
+    if (const bool paused = !!dumper || test_pause; keep_resolves && paused != keep_paused) {
+        keep_paused = paused;
+        if (test_pause && keep_paused) std::fprintf(stderr, "[xenos CP] frame %llu: keeping paused (XBOX360_KEEP_PAUSE)\n", static_cast<unsigned long long>(now));
         if (keep_paused && !release_kept(0, ~0u, why, why_size, 1)) return false;
     }
     if (!dumper || !dumper->wanted(now)) return draw_packet(initiator, dma_base, dma_size, why, why_size);
@@ -1857,7 +1893,11 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
             if (dump_ram) dumper->seed_ram(port.ram, port.ram_size);
             char failed[256] = {};
             const std::string seeds = dumper->path + ".seeds";
-            if (renderer.snapshot(renderer.context, seeds.c_str(), failed, sizeof failed))
+            // XBOX360_DUMP_SEEDS=0 (a test aid): no snapshot taken (the dump's replay starts from an empty EDRAM).
+            static const bool no_seeds = test_env("XBOX360_DUMP_SEEDS") && test_env("XBOX360_DUMP_SEEDS")[0] == '0';
+            if (no_seeds)
+                std::fprintf(stderr, "[xenos dump] no seeds taken for %s (XBOX360_DUMP_SEEDS=0)\n", dumper->path.c_str());
+            else if (renderer.snapshot(renderer.context, seeds.c_str(), failed, sizeof failed))
                 std::fprintf(stderr, "[xenos dump] EDRAM as the dump begins: %s\n", seeds.c_str());
             else
                 std::fprintf(stderr, "[xenos dump] no seeds for %s: %s\n", dumper->path.c_str(), failed);
