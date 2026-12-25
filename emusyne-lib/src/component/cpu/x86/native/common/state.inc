@@ -882,9 +882,11 @@
         u64 gameplay_new_physical{}, gameplay_new_content{}, gameplay_new_shape{};
 #endif
         bool gameplay_compile_base_valid{};
+#if defined(PC_CI_RUNTIME_PROFILES) || (defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG)
+        bool profile_map{};
+#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         bool compile_time_report{};
-        bool profile_map{};
         bool profile_map_code{true};
         std::string profile_map_path;
         std::mutex profile_map_m;
