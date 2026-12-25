@@ -321,6 +321,11 @@ struct core final : jsm_system {
     // Three cores: each core's host ticks in its threads' turns (core_loop: the checks before a run, the run, what follows it) and
     // how many turns ran; less the threads' own running time (perf_run_ticks), what taking turns costs.
     std::array<std::atomic<u64>, CORES> core_turn_ticks{}, core_turns{};
+    // A census (three cores): each thread's host ticks running guest code by the chip's priority hint in force as its
+    // turn ended (PPC::core::smt_priority: [0] low, [1] medium, [2] high), and of those the ticks of turns whose sibling
+    // had work: what turns weighted by priority would have to share out. In the real-time report.
+    std::array<std::array<std::atomic<u64>, 3>, THREADS> smt_ticks{}, smt_wait_ticks{};
+    std::array<std::array<u64, 3>, THREADS> rt_stats_smt{}, rt_stats_smt_wait{};
     [[nodiscard]] bool shares_core(u32 t) const { return core_mode && t < THREADS && !(core_split >> (t / 2) & 1); }
     // Whether worker w runs guest threads, and which: from `a` to `b`, one or two.
     [[nodiscard]] bool runs_core(u32 w) const { return w < CORES || (w < THREADS && (core_split >> (w - CORES) & 1)); }

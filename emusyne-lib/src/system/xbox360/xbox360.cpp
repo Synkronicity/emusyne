@@ -4255,7 +4255,16 @@ void core::core_loop(u32 w, u64 end) {
             // Its spin hint hands the core over where the other had work at its last turn and did not end that turn at
             // a spin hint itself (two spinning would trade the core at every round of their loops).
             std::atomic_ref<u8>(threads[t].spin_yield).store(a != b && core_runnable[o] && !core_spun[o] ? 1 : 0, std::memory_order_relaxed);
+            const u64 run_before = perf_run_ticks[t].load(std::memory_order_relaxed);
+            const bool sibling_waits = a != b && core_runnable[o];
             core_runnable[t] = free_turn(threads[t]);
+            // The census of the chip's priority hints: this turn's running time under the hint in force at its end.
+            if (const u64 ran_ticks = perf_run_ticks[t].load(std::memory_order_relaxed) - run_before) {
+                const u8 hint = std::atomic_ref<u8>(threads[t].smt_priority).load(std::memory_order_relaxed);
+                const u32 level = hint == 1 || hint == 6 ? 0 : hint == 3 || hint == 5 || hint == 7 ? 2 : 1;
+                smt_ticks[t][level].fetch_add(ran_ticks, std::memory_order_relaxed);
+                if (sibling_waits) smt_wait_ticks[t][level].fetch_add(ran_ticks, std::memory_order_relaxed);
+            }
             // Its time to its next turn (the guest profile's): the other thread's turn where it has work, else parked.
             free_where[t].store(core_runnable[t] && a != b ? WHERE_SIBLING : 3, std::memory_order_relaxed);
             core_spun[t] = std::atomic_ref<u8>(threads[t].spin_yield).exchange(0, std::memory_order_relaxed) == 2;
@@ -5973,6 +5982,26 @@ u32 core::finish_frame() {
                     std::fprintf(stderr, " t%u %.0f%%", t, share);
                 }
                 std::fprintf(stderr, "\n");
+                // The chip's priority hints (three cores): of each thread's running time, the share at low and at high
+                // priority, and its ms a second at low priority in turns whose sibling had work.
+                if (core_mode) {
+                    std::fprintf(stderr, "[xbox360 real time]   by the chip's priority hints:");
+                    for (u32 t = 0; t < THREADS; ++t) {
+                        u64 d[3], dw[3], all = 0;
+                        for (u32 k = 0; k < 3; ++k) {
+                            const u64 v = smt_ticks[t][k].load(std::memory_order_relaxed), vw = smt_wait_ticks[t][k].load(std::memory_order_relaxed);
+                            d[k] = v - rt_stats_smt[t][k], dw[k] = vw - rt_stats_smt_wait[t][k];
+                            rt_stats_smt[t][k] = v, rt_stats_smt_wait[t][k] = vw;
+                            all += d[k];
+                        }
+                        std::fprintf(stderr, " t%u low %.0f%% high %.0f%% of %.0f ms a second, low with its sibling waiting %.1f ms;", t,
+                                     all ? 100.0 * static_cast<double>(d[0]) / static_cast<double>(all) : 0.0,
+                                     all ? 100.0 * static_cast<double>(d[2]) / static_cast<double>(all) : 0.0,
+                                     1000.0 * static_cast<double>(all) / hz / std::max(wall, 1e-9),
+                                     1000.0 * static_cast<double>(dw[0]) / hz / std::max(wall, 1e-9));
+                    }
+                    std::fprintf(stderr, "\n");
+                }
                 // The yield sleep: each thread's share of wall time in it, and its sleeps.
                 if (yield_ticks) {
                     auto &ticks_seen = yield_ticks_seen, &sleeps_seen = yield_sleeps_seen;

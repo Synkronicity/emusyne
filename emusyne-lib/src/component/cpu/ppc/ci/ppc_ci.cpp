@@ -3070,6 +3070,8 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     // XBOX360_NO_SPIN_YIELD=1: native code never leaves at the spin hint.
     L.spin_yield = at(&c.spin_yield);
     if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
+    L.smt_priority = at(&c.smt_priority);
+    if (L.smt_priority >= 4096) L.smt_priority = 0;
     L.leave = at(&c.leave_ask);
     // XBOX360_RETURN_NOTES=1: a return jumps to the code its call noted; =2: checked against the aperture too. Otherwise by the
     // aperture: the notes' code, ~50 bytes a call, cost a host of 4 MB L3 3% more cycles a picture in Tomb Raider than they saved.
