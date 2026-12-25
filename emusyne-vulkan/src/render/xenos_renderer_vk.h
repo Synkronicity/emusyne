@@ -46,7 +46,8 @@ struct xenos_shader_progress {
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
 // draws into the EDRAM's render targets and resolves them into guest memory's layout. A render
 // target is a Vulkan image per (EDRAM base, pitch), kept between batches as the EDRAM keeps its
-// contents. Each batch is one submission, not waited for: up to IN_FLIGHT run at once, and each
+// contents. Each batch is one submission (several where the shader interpreter's draws would hold
+// the GPU too long: INTERP_BOUND), not waited for: up to IN_FLIGHT run at once, and each
 // retires once its fence passes, its resolves' bytes written into RAM then (`memory`). The worker
 // counts a job finished only when its batch has retired, so a wait for a job is a wait for its
 // bytes in RAM.
@@ -343,6 +344,19 @@ private:
     std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
     std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
     u64 interp_draws{}, interp_builds{}, interp_build_ns{}, interp_refused{}, interp_lines{};
+    // The most the interpreter's draws of one submission may cost, a draw's cost being its pixel
+    // shader's steps for each pixel of its window scissor and its vertex shader's for each vertex
+    // (XBOX360_INTERP_BOUND: another; 0: none). Windows resets a GPU that is not through with what
+    // one submission hands it in 2 s, and the device is lost; an interpreted draw takes the GPU some
+    // 25 times its own pipeline's time. Far Cry 3's cage, loading with its pack cold, handed over
+    // ~500 such draws a batch (the batches grow while the renderer is behind): 1.8 s for one on a
+    // Radeon Vega 6, and the next lost the device. Over the bound, the batch's commands so far are
+    // submitted and the rest recorded as a further part (in_flight::more), every draw drawn. A draw
+    // that alone costs four times the bound is not the interpreter's: left out while its own
+    // pipeline is built. (That GPU at ~1.3 GHz: 0.5-2 ns a unit of cost over a batch, so a part of
+    // 0.05-0.2 s.)
+    static constexpr u64 INTERP_BOUND = 100'000'000;
+    u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();
     void interp_teardown();
@@ -850,6 +864,10 @@ private:
     };
     struct in_flight {
         VkCommandBuffer cb{};
+        // Its further parts' (INTERP_BOUND), used again in turn once the GPU is done with them all: the last
+        // part's submission has the fence.
+        static constexpr u32 MORE = 15;
+        std::array<VkCommandBuffer, MORE> more{};
         VkFence fence{};
         VkDescriptorPool pool{};
         VkQueryPool queries{};
@@ -876,8 +894,11 @@ private:
         std::vector<draw_key> draw_keys;
         bool traced{};
         // XBOX360_BATCH_LOG: what the batch's command buffer holds (draws, resolves, render passes
-        // begun, EDRAM copy regions and copies, texture decodes, resolve encodes, texture uploads).
+        // begun, EDRAM copy regions and copies, texture decodes, resolve encodes, texture uploads),
+        // the further parts it was submitted in and its interpreted draws' cost (INTERP_BOUND).
         std::array<u32, 8> makeup{};
+        u32 parts{};
+        u64 interp_cost{};
         // XBOX360_RENDER_TIMES=5: the intervals between the batch's timestamps, each's kind and note.
         std::vector<phase_note> phases;
         // Run once it is done, at its retirement (a composed picture's publication).
@@ -1086,7 +1107,7 @@ private:
     void submit_drain();
     // A slot's command buffer begun for its batch, kept by the recorder where there is one; and one not to be submitted after all:
     // what it was made of can go.
-    VkCommandBuffer begin_batch(in_flight &slot);
+    VkCommandBuffer begin_batch(in_flight &slot, u32 part = 0);
     void drop_batch();
     bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
