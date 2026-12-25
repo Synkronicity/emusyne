@@ -1056,6 +1056,9 @@ bool xenos_renderer::setup(vk_context *context) {
         tests_early = early ? early[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK;
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
+        // Metal's compiles of a draw's pipeline measured 6 to 130 ms; AMD's on Windows 250 to 780 ms.
+        const char *left_out_wait = std::getenv("XBOX360_LEFT_OUT_WAIT");
+        left_out_wait_ms = left_out_wait ? static_cast<u32>(std::strtoul(left_out_wait, nullptr, 0)) : driver.driverID == VK_DRIVER_ID_MOLTENVK ? 250 : 1000;
         // AMD's driver, and a queue family besides ours: 2x depth is unpacked before it is read (target_barrier).
         // XBOX360_UNPACK_DEPTH=0: not.
         const char *unpack = std::getenv("XBOX360_UNPACK_DEPTH");
@@ -3259,6 +3262,28 @@ VkPipeline xenos_renderer::pipeline_there(const X::render_command &c) const {
     if (r.wire) return VK_NULL_HANDLE;
     const auto found = pipelines.find(r.key());
     return found != pipelines.end() ? found->second : VK_NULL_HANDLE;
+}
+
+VkPipeline xenos_renderer::pipeline_waited(const X::render_command &c, u32 interpolators, u32 param_gen, const formats *in_pass, u32 &wait_ms) {
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
+    const u64 key = r.key();
+    const auto from = std::chrono::steady_clock::now();
+    bool not_ready = false;
+    const VkPipeline p = pack_take(key, true, not_ready, false, wait_ms, true);
+    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+    wait_ms -= std::min(wait_ms, static_cast<u32>(ns / 1'000'000));
+    if (stall_lines < 2000) {
+        ++stall_lines;
+        char stamp[16];
+        wall_stamp(stamp);
+        std::fprintf(stderr, "[xenos] %s a draw waited %.1f ms for its pipeline %016llx, not to be left out%s\n", stamp, ns / 1e6,
+                     static_cast<unsigned long long>(key), p ? "" : ": not built in the time its batch has for that");
+    }
+    if (!p) return VK_NULL_HANDLE;
+    ++draws_waited_for;
+    draws_waited_ns += ns;
+    pack_note(r, *c.vs, *c.ps);
+    return pipelines[key] = p;
 }
 
 VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
@@ -5710,6 +5735,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // Its further parts submitted so far (INTERP_BOUND); its interpreted draws' cost, in the part being recorded and in all.
     u32 parts = 0;
     u64 interp_cost = 0, interp_cost_all = 0;
+    // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
+    u32 left_wait_ms = left_out_wait_ms;
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
         drop_batch();
@@ -8283,6 +8310,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
         }
         if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error);
+        if (!own_pipeline && pipeline_not_ready && left_wait_ms) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms);
         if (!own_pipeline && pipeline_not_ready) {
             ++draws_left_out;
             // Inside an occlusion query, the draw left out is counted visible (1,000 samples, as one
@@ -8774,6 +8802,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 p = pipeline(c, interpolators, param_gen, error, &current_formats);
                 pipeline_async = false;
                 waiting = pipeline_not_ready;
+                if (!p && waiting && left_wait_ms) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
             }
             if (!p && waiting) {
                 ++draws_left_out;

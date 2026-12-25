@@ -759,7 +759,7 @@ void xenos_renderer::hurry_pack(bool on) {
     pack->hurry = on;
 }
 
-VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool interp, u32 wait_ms) {
+VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool interp, u32 wait_ms, bool wait_pending) {
     not_ready = false;
     if (!pack) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
@@ -780,7 +780,8 @@ VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool 
             queue.push_front(j);
             p.changed.notify_all();
         }
-        if (!interp || !p.changed.wait_for(held, std::chrono::milliseconds(wait_ms), [&] { return !p.pending.count(key) && !p.building.count(key); })) {
+        if (!(interp || wait_pending) ||
+            !p.changed.wait_for(held, std::chrono::milliseconds(wait_ms), [&] { return !p.pending.count(key) && !p.building.count(key); })) {
             not_ready = true;
             return VK_NULL_HANDLE;
         }
@@ -923,10 +924,12 @@ void xenos_renderer::close_pack() {
         const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
         std::fprintf(stderr,
                      "[xenos] pipelines: %llu built at draws (%.1f ms, the longest %.1f ms); %llu built ahead by the pack's "
-                     "threads, %llu waited for (%.1f ms); the threads built %llu (%llu failed) in %.1f ms of work, the last "
+                     "threads, %llu waited for (%.1f ms), %llu of them not to leave their draw out (%.1f ms; %llu draws left out); "
+                     "the threads built %llu (%llu failed) in %.1f ms of work, the last "
                      "%.1f s after the start (%llu of them a batch's lookahead); the pack now %zu pipelines, %zu shaders\n",
                      static_cast<unsigned long long>(draw_builds), ms(draw_build_ns), ms(draw_build_max_ns),
                      static_cast<unsigned long long>(pack_hits), static_cast<unsigned long long>(pack_waits), ms(pack_wait_ns),
+                     static_cast<unsigned long long>(draws_waited_for), ms(draws_waited_ns), static_cast<unsigned long long>(draws_left_out),
                      static_cast<unsigned long long>(p.thread_builds), static_cast<unsigned long long>(p.thread_failures),
                      ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, static_cast<unsigned long long>(ahead_queued),
                      p.recipes.size(), p.shaders.size());

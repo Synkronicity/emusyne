@@ -300,8 +300,8 @@ private:
     // `async` (a draw's own pipeline, async_pipelines): one not begun goes to the front of its
     // thread's queue, one being built is waited for `wait_ms` at most, and `not_ready` says the draw
     // is to go without it. `interp`: an interpreter's state (its own lane), one not begun waited for
-    // too.
-    VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2);
+    // too, as with `wait_pending`.
+    VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2, bool wait_pending = false);
     void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
@@ -328,6 +328,13 @@ private:
     }();
     bool pipeline_async{}, pipeline_not_ready{};
     u64 draws_left_out{}, left_out_lines{};
+    // A draw that would be left out (its own pipeline not built, and not the interpreter's to draw) first waits for a
+    // compile thread to build that pipeline: left_out_wait_ms at most over one batch's draws (XBOX360_LEFT_OUT_WAIT=ms;
+    // 0: left out at once), and past it is left out. A game takes a GPU that stands still for about 5 s for hung, and
+    // one pipeline has taken longer than that to build. pipeline_waited: that wait, `wait_ms` less what it took.
+    u32 left_out_wait_ms{};
+    u64 draws_waited_for{}, draws_waited_ns{};
+    VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
     // left out, its shaders run from their steps (interp_steps, each shader's written once), the
