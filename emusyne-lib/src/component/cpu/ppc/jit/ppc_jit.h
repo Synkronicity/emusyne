@@ -99,6 +99,10 @@ struct layout {
     // engine_thread_state::kicked (a byte): the AArch64 tier's mode changes look at it once the run state is chosen, its kicks
     // moving x22 or arming the active state's pages (ci::engine::kick_budget) where x86-64's set a word of the core's.
     u32 th_kicked{};
+    // engine_thread_state::rounding and fpcr: the AArch64 tier's mode changes set the host's FPCR in a changed FPSCR[RN] and
+    // record both, as ci::engine::enter does at a chain's start (mtfsf goes on through them). 0: not followed (rn_off, or a
+    // tier whose mode changes do not).
+    u32 th_rounding{}, th_fpcr{};
     u32 fp_off_bits{};
     u32 irq_pending{}, irq_priority{}, irq_counts{}, dec_pending{}; // core's
     const void *contexts_moved{};
