@@ -5684,6 +5684,38 @@ u32 core::finish_frame() {
             running = was;
         }
     }
+    // XBOX360_POKE=frame,address:byte[,address:byte...] (a debugging aid, the write beside XBOX360_PEEK): at that frame's
+    // end each byte is written to guest virtual memory, translated as thread 0 sees it: an experiment's "what if this
+    // flag were set". Straight into RAM, past the write log: for a title's own data, not for what the GPU reads, and
+    // not for code that has run (what the JIT compiled from the old bytes runs on: a loop patched at frame 3,000 that
+    // had been running since 2,500 went on as it was).
+    if (static const char *poke = test_env("XBOX360_POKE"); poke && ram) {
+        static bool done = false;
+        static const u64 at = std::strtoull(poke, nullptr, 0);
+        if (!done && frames >= at) {
+            done = true;
+            PPC::core *was = running;
+            if (!tls_cpu) running = &threads[0];
+            for (const char *p = std::strchr(poke, ','); p; p = std::strchr(p + 1, ',')) {
+                char *end{};
+                const u64 ea = std::strtoull(p + 1, &end, 16);
+                const u8 value = end && *end == ':' ? static_cast<u8>(std::strtoull(end + 1, nullptr, 0)) : u8{1};
+                translation tr = translate(ea, access::read);
+                if (tr.what == translation::kind::fault) {
+                    PPC::core::segment seg;
+                    PPC::core::tlb_hit hit;
+                    if (cpu().segment_lookup(ea, false, seg) && cpu().tlb_translate(seg.vsid, ea, seg.shift, false, hit))
+                        tr.what = translation::kind::ram, tr.physical = hit.physical;
+                }
+                const bool mapped = tr.what == translation::kind::ram && tr.physical < RAM_SIZE;
+                const u8 before = mapped ? ram[tr.physical] : u8{0};
+                if (mapped) ram[tr.physical] = value;
+                std::fprintf(stderr, "[xbox360] frame %llu: poked %08llx: %02x -> %02x%s\n", static_cast<unsigned long long>(frames),
+                             static_cast<unsigned long long>(ea), before, value, mapped ? "" : " (not mapped: nothing written)");
+            }
+            running = was;
+        }
+    }
     if (!profile_trigger.empty() && profile_from == ~0ull - 1)
         if (FILE *f = std::fopen(profile_trigger.c_str(), "rb")) {
             std::fclose(f);
