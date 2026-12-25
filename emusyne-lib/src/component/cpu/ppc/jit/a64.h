@@ -181,6 +181,7 @@ struct buffer {
     void mul(u32 rd, u32 rn, u32 rm, bool x = true) { put((x ? 0x9B000000u : 0x1B000000u) | rm << 16 | ZR << 10 | rn << 5 | rd); }
     void smull(u32 rd, u32 rn, u32 rm) { put(0x9B200000u | rm << 16 | ZR << 10 | rn << 5 | rd); }
     void umulh(u32 rd, u32 rn, u32 rm) { put(0x9BC07C00u | rm << 16 | rn << 5 | rd); }
+    void smulh(u32 rd, u32 rn, u32 rm) { put(0x9B407C00u | rm << 16 | rn << 5 | rd); }
 
     // ---- Conditional selects ----
     void csinc(u32 rd, u32 rn, u32 rm, cond c, bool x = true) { put((x ? 0x9A800400u : 0x1A800400u) | rm << 16 | c << 12 | rn << 5 | rd); }

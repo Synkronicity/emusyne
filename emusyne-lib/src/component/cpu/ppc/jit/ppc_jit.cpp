@@ -199,6 +199,228 @@ bool describe_access(u32 op, access_desc &d) {
 }
 
 namespace {
+// A load or store at any offset, x17 the scratch where the scaled form does not reach.
+void far_load(buffer &a, u32 rt, u32 rn, u32 off, u32 size) {
+    if (buffer::fits(size, off)) return a.ldr_off(rt, rn, off, size);
+    a.mov_imm(D1, off);
+    a.ldr_reg(rt, rn, D1, size);
+}
+void far_store(buffer &a, u32 rt, u32 rn, u32 off, u32 size) {
+    if (buffer::fits(size, off)) return a.str_off(rt, rn, off, size);
+    a.mov_imm(D1, off);
+    a.str_reg(rt, rn, D1, size);
+}
+constexpr u64 SRR1_FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
+// The MSR an interrupt is taken with (core::deliver), in place in `msr`: hypervisor state where the LPCR's `lpes` is 0
+// (0: always), else as it was. Spends x1 and x17.
+void interrupt_msr(buffer &a, const layout &L, u32 msr, u64 lpes) {
+    constexpr u64 CLEARED = MSR_IR | MSR_DR | MSR_EE | MSR_RI | MSR_PR | MSR_FP | MSR_VEC | MSR_FE0 | MSR_FE1 | MSR_BE | MSR_SE | MSR_PMM;
+    a.mov_imm(1, ~CLEARED);
+    a.and_(msr, msr, 1);
+    a.orr_imm(msr, msr, MSR_SF);
+    if (lpes) {
+        far_load(a, 1, CPU, L.shared, 8);
+        far_load(a, 1, 1, L.sh_lpcr_now, 4);
+        const u32 as_it_was = a.tbnz(1, static_cast<u32>(std::countr_zero(lpes)));
+        a.orr_imm(msr, msr, MSR_HV);
+        a.bind(as_it_was, a.pos());
+    } else a.orr_imm(msr, msr, MSR_HV);
+    const u32 supervisor = a.tbz(msr, static_cast<u32>(std::countr_zero(MSR_HV)));
+    a.and_imm(msr, msr, ~MSR_LE);
+    a.bind(supervisor, a.pos());
+}
+} // namespace
+
+// A mode change (sc, rfid, hrfid, mtmsr, mtmsrd, an interrupt let through), what ci::engine::go_on does for one without
+// leaving native code, as ppc_x64.cpp's mode_stub: the new MSR in x9 and PC in x10, every guest register in memory, the
+// budget or count back in the run state. With MSR[EE] set and an interrupt perhaps pending (irq_hint), this thread's
+// vectors are looked at as the machine does (external_check): the highest above its priority is taken here, the mode then
+// the interrupt's. The mode's entry (mode_entry) gives its translation context, made this thread's as
+// host_mmu::select_context makes it, its aperture and window, and the run state its FP and VMX bits want; then on by the
+// dispatch. The decrementer's, and an entry not good (any more), go to C with the MSR and PC stored (h_go_ee, h_go_mode).
+// A kick (AArch64's move x22 to the exit context, or arm the active run state's pages: ci::engine::kick_budget) may come
+// anywhere in here: the run state gone on in is made this thread's active one and x22 before the kick flag is looked at,
+// and a kick seen there ends the chain; one after it finds x22 the active state, and the next block's guard leaves.
+void *a64_mode_stub(const layout &L) {
+    static void *const stub = [&L]() -> void * {
+        buffer a;
+        // x9 the MSR, x10 the PC; x8 the mode's entry, x0 the contexts' step, x3 this thread's record, x4 the context,
+        // x5 the one it had, x6 the host thread's state, x7 the window, x2 the run state gone on in.
+        constexpr u32 MSR = T0, PC = T1, E = 8, STEP = 0, REC = 3, CTX = 4, WAS = 5, TH = 6, WINDOW = 7, TO = 2;
+        std::vector<u32> slow, slow_ee, closed, moved_since, kicked;
+        const auto at = [](size_t offset) { return static_cast<u32>(offset); };
+        const auto through = [&](void *p) {
+            a.mov_imm(D1, reinterpret_cast<u64>(p));
+            a.ldp(WIN, D0, D1, -16);
+            a.br(D0);
+        };
+        const u32 top = a.pos();
+        far_store(a, MSR, CPU, L.msr, 8);
+        far_store(a, PC, CPU, L.pc, 8);
+        closed.push_back(a.tbz(MSR, static_cast<u32>(std::countr_zero(MSR_EE))));
+        if (L.irq_hint) {
+            far_load(a, T2, CPU, L.irq_hint, 1);
+            closed.push_back(a.cbz(T2));
+            far_load(a, 0, CPU, L.irq_pending, 8);
+            slow_ee.push_back(a.cbz(0, 0, true));
+            // The hint cleared first (a full barrier), then what it stands for looked at: whatever comes after sets it again.
+            far_store(a, ZR, CPU, L.irq_hint, 1);
+            a.dmb_ish();
+            far_load(a, T2, CPU, L.dec_pending, 1);
+            slow_ee.push_back(a.cbnz(T2)); // (which sets it)
+            a.ldr_off(T2, 0, 0, 8); // the vectors pending, low; those held back, high
+            a.lsr_imm(T3, T2, 32);
+            a.bic(T2, T2, T3, false);
+            a.and_imm(T2, T2, 0xfffffffeu, false);
+            closed.push_back(a.cbz(T2));
+            a.clz(T3, T2, false);
+            a.movz(T4, 31, 0, false);
+            a.sub(T3, T4, T3, false); // the highest vector's number
+            a.cmp_imm(T3, 31, false);
+            closed.push_back(a.b_cond(EQ));
+            a.lsl_imm(T4, T3, 2, false);
+            far_load(a, 0, CPU, L.irq_priority, 8);
+            a.ldr_off(1, 0, 0, 1);
+            a.cmp(T4, 1, false);
+            closed.push_back(a.b_cond(LS));
+            // Taken (core::take_external_interrupt).
+            a.movz(1, 1, 0, false);
+            far_store(a, 1, CPU, L.irq_hint, 1);
+            far_load(a, 0, CPU, L.irq_counts, 8);
+            a.add(0, 0, T3, true, 3);
+            a.ldr_off(1, 0, 0, 8);
+            a.add_imm(1, 1, 1);
+            a.str_off(1, 0, 0, 8);
+            far_store(a, PC, CPU, L.srr0, 8);
+            a.mov_imm(1, SRR1_FROM_MSR);
+            a.and_(1, 1, MSR);
+            far_store(a, 1, CPU, L.srr1, 8);
+            interrupt_msr(a, L, MSR, LPCR_LPES0);
+            far_load(a, 1, CPU, L.interrupts_taken, 8);
+            a.add_imm(1, 1, 1);
+            far_store(a, 1, CPU, L.interrupts_taken, 8);
+            a.movz(PC, 0x500, 0);
+            a.bind(a.b(), top); // (EE clear now)
+        } else slow_ee.push_back(a.b());
+        for (const u32 from : closed) a.bind(from, a.pos());
+        // The mode's entry in x8: SF 63, HV 60, PR 14, IR 5, DR 4.
+        a.lsr_imm(T2, MSR, 59), a.and_imm(T2, T2, 16);
+        a.lsr_imm(T3, MSR, 57), a.and_imm(T3, T3, 8), a.orr(T2, T2, T3);
+        a.lsr_imm(T3, MSR, 12), a.and_imm(T3, T3, 4), a.orr(T2, T2, T3);
+        a.lsr_imm(T3, MSR, 4), a.and_imm(T3, T3, 3), a.orr(T2, T2, T3);
+        far_load(a, E, CPU, L.modes, 8);
+        slow.push_back(a.cbz(E, 0, true)); // (none: a test harness's core)
+        a.add(E, E, T2, true, MODE_ENTRY_SHIFT);
+        // Good still?
+        a.mov_imm(STEP, reinterpret_cast<u64>(L.contexts_moved));
+        a.ldr_off(1, STEP, 0, 8);
+        a.ldr_off(T2, E, at(offsetof(mode_entry, moved)), 8);
+        a.cmp(1, T2);
+        slow.push_back(a.b_cond(NE));
+        a.ldr_off(1, E, at(offsetof(mode_entry, changes_at)), 8);
+        a.ldr_off(1, 1, 0, 8);
+        a.ldr_off(T2, E, at(offsetof(mode_entry, changes)), 8);
+        a.cmp(1, T2);
+        slow.push_back(a.b_cond(NE));
+        a.ldr_off(1, E, at(offsetof(mode_entry, stale_at)), 8);
+        a.ldr_off(1, 1, 0, 1);
+        slow.push_back(a.cbnz(1));
+        // A PC above 4 GB: a key, where this mode folds one.
+        a.lsr_imm(1, PC, 32);
+        const u32 plain = a.cbz(1, 0, true);
+        a.ldr_off(1, E, at(offsetof(mode_entry, fold_here)), 1);
+        slow.push_back(a.cbz(1));
+        a.mov_imm(1, ~0xff'7fff'ffffull);
+        a.tst(PC, 1);
+        slow.push_back(a.b_cond(NE));
+        a.bind(plain, a.pos());
+        // The context.
+        a.ldr_off(REC, E, at(offsetof(mode_entry, record)), 8);
+        a.ldr_off(CTX, E, at(offsetof(mode_entry, context)), 8);
+        a.ldr_off(WAS, REC, 0, 8);
+        a.cmp(WAS, CTX);
+        const u32 same = a.b_cond(EQ);
+        a.str_off(CTX, REC, 0, 8);
+        a.dmb_ish(); // (this thread's the context's now: then whether one was given another key meanwhile)
+        a.ldr_off(1, STEP, 0, 8);
+        a.ldr_off(T2, E, at(offsetof(mode_entry, moved)), 8);
+        a.cmp(1, T2);
+        moved_since.push_back(a.b_cond(NE));
+        for (u32 k = 0; k < sizeof(mode_entry::mirrors); k += 16)
+            a.ldp(1, T2, E, static_cast<i32>(offsetof(mode_entry, mirrors) + k)), a.stp(1, T2, REC, static_cast<i32>(8 + k));
+        a.mov_imm(1, reinterpret_cast<u64>(L.context_clock));
+        a.ldr_off(1, 1, 0, 8);
+        a.ldr_off(T2, E, at(offsetof(mode_entry, last_use)), 8);
+        a.str_off(1, T2, 0, 8);
+        a.bind(same, a.pos());
+        // The host thread's state.
+        a.ldr_off(TH, E, at(offsetof(mode_entry, thread)), 8);
+        a.ldr_off(1, E, at(offsetof(mode_entry, key)), 8);
+        far_store(a, 1, TH, L.th_key, 8);
+        a.ldr_off(AP, E, at(offsetof(mode_entry, aperture)), 8);
+        far_store(a, AP, TH, L.th_aperture, 8);
+        a.ldr_off(WINDOW, E, at(offsetof(mode_entry, window)), 8);
+        far_store(a, WINDOW, TH, L.th_window, 8);
+        far_load(a, 1, TH, L.th_native_modes, 8);
+        a.add_imm(1, 1, 1);
+        far_store(a, 1, TH, L.th_native_modes, 8);
+        // The run state: w1 = FP off | VMX off << 1 (ci::fp_off and vec_off).
+        a.lsr_imm(1, MSR, static_cast<u32>(std::countr_zero(MSR_FP)));
+        a.mvn(1, 1, false);
+        a.and_imm(1, 1, 1, false);
+        far_load(a, T2, CPU, L.fpscr, 4);
+        a.tst_imm(T2, L.fp_off_bits, false);
+        a.cset(T2, NE);
+        a.orr(1, 1, T2, false);
+        a.lsr_imm(T2, MSR, 9, false); // MSR[VEC] at VSCR[NJ]'s bit
+        far_load(a, T3, CPU, L.vscr, 4);
+        a.and_(T2, T2, T3, false);
+        a.mvn(T2, T2, false);
+        a.lsr_imm(T2, T2, 16, false);
+        a.and_imm(T2, T2, 1, false);
+        a.orr(1, 1, T2, false, 0, 1);
+        a.add(TO, E, 1, true, 3);
+        a.ldr_off(TO, TO, at(offsetof(mode_entry, states)), 8);
+        // Its place in the new mode, before it is the chain's (a kick copies the active one whole).
+        far_store(a, ZR, TO, L.rs_at, 8);
+        far_store(a, AP, TO, L.rs_aperture, 8);
+        far_store(a, WINDOW, TO, L.rs_window, 8);
+        a.ldr_off(1, E, at(offsetof(mode_entry, fold)), 2);
+        far_store(a, 1, TO, L.rs_fold, 2);
+        a.cmp(TO, RS);
+        const u32 keep = a.b_cond(EQ);
+        for (const u32 field : {L.rs_budget, L.rs_ram, L.rs_m, RS_ENTRY_SP, RS_ENTRY_LR}) far_load(a, 1, RS, field, 8), far_store(a, 1, TO, field, 8);
+        far_store(a, ZR, TO, L.rs_exit, 1);
+        far_store(a, ZR, TO, L.rs_left_op, 4);
+        far_store(a, TO, TH, L.th_active, 8);
+        far_store(a, TO, TH, L.th_last, 8);
+        a.mov(RS, TO);
+        a.bind(keep, a.pos());
+        // A kick since the chain was entered, or in here: out to the run loop, in the new mode.
+        far_load(a, 1, TH, L.th_kicked, 1);
+        kicked.push_back(a.cbnz(1));
+        // The dispatch.
+        a.add_uxtw(D1, AP, PC, 1);
+        a.ldr_off(D1, D1, 0, 8);
+        a.ldp(WIN, D0, D1, -16);
+        a.br(D0);
+
+        for (const u32 from : kicked) a.bind(from, a.pos());
+        a.movz(1, L.exit_mode, 0, false);
+        far_store(a, 1, RS, L.rs_exit, 1);
+        a.ret();
+        for (const u32 from : moved_since) a.bind(from, a.pos());
+        a.str_off(WAS, REC, 0, 8);
+        for (const u32 from : slow) a.bind(from, a.pos());
+        through(L.go_mode);
+        for (const u32 from : slow_ee) a.bind(from, a.pos());
+        through(L.go_ee);
+        return pool_keep(a.w.data(), a.w.size() * 4);
+    }();
+    return stub;
+}
+
+namespace {
 // A VMX op the interpreter's handler may run from native code: computation only (not a load or a
 // store, not mtvscr, which changes the context; not the D3D packs, whose unknown types stop).
 bool pure_vmx(std::string_view n) {
@@ -507,10 +729,62 @@ struct compiler {
         a.cmp_imm(v, 0, sf);
         cr_from_flags(0, LT, GT);
     }
+    // The hypervisor's real mode (trace::keyed): its addresses without the key, which stays in the PC's upper word. One
+    // trace serves every key: a PC written is its low word alone, a link's address takes the PC's key, a data address
+    // with a key is folded where the chain folds them (effective), as the cached interpreter's keyed blocks do.
+    bool keyed{};
+    // The PC as an exit leaves it: `pc`, in keyed code its low word (the key above it stays).
+    void store_pc(u32 scratch, u64 pc) {
+        a.mov_imm(scratch, keyed ? pc & 0xffffffffull : pc);
+        a.str_off(scratch, CPU, L.pc, keyed ? 4 : 8);
+    }
+    // `pc` as the PC holds it, into `to`: with its key in keyed code (`pc` below 2 GB there).
+    void full_pc(u32 to, u64 pc) {
+        if (!keyed) return a.mov_imm(to, pc);
+        a.ldr_off(to, CPU, L.pc + 4, 4);
+        a.lsl_imm(to, to, 32);
+        orr_const(to, to, pc & 0xffffffffull);
+    }
+    // To a record of the CI's by its P (h_go_pc64), everything written back.
+    void go_through(void *p) {
+        budget_out();
+        a.mov_imm(D1, reinterpret_cast<u64>(p));
+        a.ldp(WIN, D0, D1, -16);
+        a.br(D0);
+        d1_vbase = false;
+    }
     // Out of native code to the run loop: the budget back to the run state first.
     void leave() {
         budget_out();
         a.ret();
+    }
+    // ---- Mode changes (a64_mode_stub) ----
+    // Whether sc, rfid, hrfid, mtmsr, mtmsrd and an interrupt let through go on in native code (the engine's chains go on
+    // in place and the machine gives each mode's facts: layout::modes). XBOX360_JIT_MODES=0: the cached interpreter's.
+    bool native_modes() const { return L.modes && a64_mode_stub(L); }
+    // On in the mode of the MSR in T0 at the PC in T1, everything written back.
+    void enter_mode() {
+        budget_out();
+        a.mov_imm(D0, reinterpret_cast<u64>(a64_mode_stub(L)));
+        a.br(D0);
+        d1_vbase = false;
+    }
+    // An interrupt let through, perhaps, with the next instruction at `next` (the registers written back): taken where it
+    // is, natively where the machine lets native code ask for it (free running), else out for the loop to ask.
+    void leave_ee(u64 next) {
+        if (free && native_modes()) {
+            if (L.irq_hint) {
+                a.movz(T0, 1, 0, false);
+                a.str_off(T0, CPU, L.irq_hint, 1);
+            }
+            a.ldr_off(T0, CPU, L.msr, 8);
+            full_pc(T1, next);
+            return enter_mode();
+        }
+        store_pc(T0, next);
+        a.mov_imm(T0, L.exit_ee);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        leave();
     }
     // x15 out, before leaving native code or a call (which clobbers it). The exact layout's budget,
     // stored. Free running's count of what ran (run_state::count: native code's instructions and
@@ -554,10 +828,23 @@ struct compiler {
         if (check64) {
             a.lsr_imm(T0, D0, 32);
             const u32 ok = a.cbz(T0, 0, true);
-            a.mov_imm(T0, L.exit_pc64);
-            a.str_off(T0, RS, L.rs_exit, 1);
-            leave();
+            u32 folded = ~0u;
+            if (keyed) { // a key: dropped, where the chain folds PCs (ci::folds)
+                a.ldr_off(T0, RS, L.rs_fold_pc, 1);
+                const u32 no_fold = a.cbz(T0);
+                a.mov_imm(T0, ~0xff'7fff'ffffull);
+                a.tst(D0, T0);
+                folded = a.b_cond(EQ);
+                a.bind(no_fold, a.pos());
+            }
+            if (keyed && L.go_pc64) go_through(L.go_pc64);
+            else {
+                a.mov_imm(T0, L.exit_pc64);
+                a.str_off(T0, RS, L.rs_exit, 1);
+                leave();
+            }
             a.bind(ok, a.pos());
+            if (folded != ~0u) a.bind(folded, a.pos());
         }
         dispatch_tail();
     }
@@ -585,7 +872,8 @@ struct compiler {
     // segment: the target is then the same code in every context, and goes with this block when
     // the page is invalidated), a link slot first (rule 6): a `b` to the dispatch right after it
     // until the engine links it to the target's native entry, which takes its own guard and charge.
-    void dispatch(u64 target, bool may_tail = false) {
+    // `absolute`: an absolute branch's target, which has no key: the PC's goes (keyed code).
+    void dispatch(u64 target, bool may_tail = false, bool absolute = false) {
         // A branch's static exit to a side tail: on into its copy (compiled after the trace).
         if (may_tail && tails)
             for (u32 k = 0; k < tails->size(); ++k)
@@ -594,15 +882,17 @@ struct compiler {
                     return;
                 }
         a.mov_imm(D0, target);
-        if (link_ok && (target >> 12) == seg_page) {
-            a.str_off(D0, CPU, L.pc, 8);
+        const u32 pc_bytes = keyed && !absolute ? 4 : 8;
+        if (link_ok && (target >> 12) == seg_page && !(keyed && absolute)) {
+            a.str_off(D0, CPU, L.pc, pc_bytes);
             const u32 slot = a.b();
             a.bind(slot, a.pos());
             links.push_back({slot, target, (seg_physical_page << 12) | static_cast<u32>(target & 0xfff)});
             dispatch_tail();
             return;
         }
-        dispatch_reg(false);
+        a.str_off(D0, CPU, L.pc, pc_bytes);
+        dispatch_tail();
     }
 
     // The effective address of an access into T0 (the whole 64 bits), its window offset into T1.
@@ -619,7 +909,36 @@ struct compiler {
             else add_const(T0, R(ra), d);
         }
         if (!sf) a.uxtw(T1, T0);
-        else {
+        else if (keyed) {
+            // Keyed code's: below 4 GB as it is; above, its low word where the cached interpreter folds it (ci::folds has the
+            // three forms and why: the chain folds, data relocation off, and a key alone, RAM's plain view, or its hashed or
+            // encrypted one), else outside the window (as below).
+            a.mov(T1, T0);
+            a.lsr_imm(T2, T0, 32);
+            const u32 low = a.cbz(T2, 0, true);
+            std::vector<u32> outside, folds;
+            a.ldr_off(T2, RS, L.rs_fold, 1);
+            outside.push_back(a.cbz(T2));
+            a.ldr_off(T2, CPU, L.msr, 8);
+            outside.push_back(a.tbnz(T2, static_cast<u32>(std::countr_zero(MSR_DR))));
+            a.mov_imm(T2, ~0xff'7fff'ffffull);
+            a.tst(T0, T2);
+            folds.push_back(a.b_cond(EQ));
+            outside.push_back(a.tbz(T0, 63));
+            a.tst_imm(T0, 0x7fff'ffff'e000'0000ull); // RAM's plain view
+            folds.push_back(a.b_cond(EQ));
+            a.mov_imm(T2, 0x7fff'fc00'8000'0000ull); // its hashed or encrypted view: bit 40 set
+            a.tst(T0, T2);
+            outside.push_back(a.b_cond(NE));
+            folds.push_back(a.tbnz(T0, 40));
+            for (const u32 from : outside) a.bind(from, a.pos());
+            a.movz(T1, 1, 32);
+            const u32 done = a.b();
+            for (const u32 from : folds) a.bind(from, a.pos());
+            a.uxtw(T1, T0);
+            a.bind(done, a.pos());
+            a.bind(low, a.pos());
+        } else {
             // The address below 4 GB; above it, the window's never-mapped upper half (its start:
             // the access faults there as one above 4 GB). Three instructions, no branch.
             a.tst_imm(T0, 0xFFFFFFFF00000000ull);
@@ -715,8 +1034,7 @@ struct compiler {
         back_refunds.push_back(a.pos()); // spent: the charge given back, out at the loop's start
         a.add_imm(BUD, BUD, 0);
         if (keep) write_back();
-        a.mov_imm(T0, trace_start);
-        a.str_off(T0, CPU, L.pc, 8);
+        store_pc(T0, trace_start);
         a.mov_imm(T0, L.exit_budget);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
@@ -872,8 +1190,9 @@ struct compiler {
                 device_count();
                 spec_done = a.b();
                 // An interrupt let through: the write, the thread's version incremented (so the loop
-                // looks at the controller again), and out after the instruction for the loop to take
-                // it (exit ee, as mtmsrd's), the registers already in memory.
+                // looks at the controller again), and on after the instruction for it to be taken
+                // (leave_ee, as mtmsrd's: natively free running, else by the loop), the registers
+                // already in memory.
                 a.bind(through, a.pos());
                 device_count();
                 a.stlr(T3, T2);
@@ -882,11 +1201,7 @@ struct compiler {
                 if (spec.count > 1) a.add(D0, D0, T1, true, 2);
                 a.movz(T4, 1, 0, false);
                 a.stadd_w(T4, D0);
-                a.mov_imm(T0, sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
-                a.str_off(T0, CPU, L.pc, 8);
-                a.mov_imm(T0, L.exit_ee);
-                a.str_off(T0, RS, L.rs_exit, 1);
-                leave();
+                leave_ee(sf ? cia + 4 : ((cia + 4) & 0xffffffffull));
                 a.bind(other, a.pos());
                 if (other2 != ~0u) a.bind(other2, a.pos());
                 if (to_machine != ~0u) a.bind(to_machine, a.pos());
@@ -918,8 +1233,7 @@ struct compiler {
         a.add_imm(SP, SP, 16);
         const u32 completed = a.cbnz(0);
         refund(index - 1); // this instruction and everything after it
-        a.mov_imm(T0, cia);
-        a.str_off(T0, CPU, L.pc, 8);
+        store_pc(T0, cia);
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
@@ -1122,8 +1436,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             refund(index);
             a.movz(T1, 2, 0, false);
             a.str_off(T1, CPU, L.spin_yield, 1);
-            a.mov_imm(T0, next_address(cia + 4));
-            a.str_off(T0, CPU, L.pc, 8);
+            store_pc(T0, next_address(cia + 4));
             a.mov_imm(T0, L.exit_event);
             a.str_off(T0, RS, L.rs_exit, 1);
             leave();
@@ -1440,8 +1753,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 fine = a.cbz(T0);
         write_back();
         refund(index - 1); // the trap and everything after it: refund n - index
-        a.mov_imm(T0, cia);
-        a.str_off(T0, CPU, L.pc, 8);
+        store_pc(T0, cia);
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
@@ -1456,7 +1768,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // (stdcx. was the interpreter's until 2026-12-05: its width was taken from the name's second
     // letter, a 't', so it swapped a word; the 1888 boot diverged at 0x80053AE8.)
     if (id == op_id::lwarx || id == op_id::ldarx || id == op_id::stwcx_rc || id == op_id::stdcx_rc) {
-        if (PPC::reserve_check() || !room({rd, ra, rb})) return result::end_before; // (the check: the interpreter's)
+        if (PPC::reserve_check() || keyed || !room({rd, ra, rb})) return result::end_before; // (the check, and keyed code's: the interpreter's)
         const bool dword = id == op_id::ldarx || id == op_id::stdcx_rc;
         const u32 size = dword ? 8 : 4;
         access k{};
@@ -1573,8 +1885,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 none = a.cbz(T0);
         write_back();
         refund(index - 1); // this instruction and everything after it
-        a.mov_imm(T0, cia);
-        a.str_off(T0, CPU, L.pc, 8);
+        store_pc(T0, cia);
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
@@ -1666,13 +1977,112 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         }
         write_back();
         refund(index);
-        a.mov_imm(T0, next_address(cia + 4));
-        a.str_off(T0, CPU, L.pc, 8);
-        a.mov_imm(T0, L.exit_ee);
-        a.str_off(T0, RS, L.rs_exit, 1);
-        leave();
+        leave_ee(next_address(cia + 4));
         a.bind(stay, a.pos());
         if (quiet != ~0u) a.bind(quiet, a.pos());
+        return result::done;
+    }
+    // mtmsr and mtmsrd L=0: on in this trace where only EE and RI change (an interrupt let through as mtmsrd L=1's), else
+    // on in the new mode (a64_mode_stub).
+    if (id == op_id::mtmsr || id == op_id::mtmsrd) {
+        if (!native_modes() || (keyed && next_address(cia + 4) >> 31) || !room({rd})) return result::end_before;
+        const u32 v = R(rd);
+        constexpr u64 EE_RI = MSR_EE | MSR_RI;
+        a.ldr_off(T0, CPU, L.msr, 8);
+        if (id == op_id::mtmsrd) a.mov(T1, v);
+        else { // the low word alone
+            and_const(T1, T0, 0xffffffff00000000ull);
+            a.uxtw(T2, v);
+            a.orr(T1, T1, T2);
+        }
+        a.str_off(T1, CPU, L.msr, 8);
+        a.eor(T2, T0, T1);
+        and_const(T2, T2, ~EE_RI);
+        const u32 same_mode = a.cbz(T2, 0, true);
+        write_back();
+        refund(index);
+        a.ldr_off(T0, CPU, L.msr, 8);
+        full_pc(T1, next_address(cia + 4));
+        enter_mode();
+        a.bind(same_mode, a.pos());
+        a.tst_imm(T1, MSR_EE);
+        const u32 stay = a.b_cond(EQ);
+        u32 quiet = ~0u;
+        if (L.irq_hint) {
+            a.ldr_off(T2, CPU, L.irq_hint, 1);
+            quiet = a.cbz(T2);
+        }
+        write_back();
+        refund(index);
+        leave_ee(next_address(cia + 4));
+        a.bind(stay, a.pos());
+        if (quiet != ~0u) a.bind(quiet, a.pos());
+        return result::done;
+    }
+    // rfid and hrfid: the MSR and PC from the save and restore registers, on in that mode. A staged HRMOR (which they apply,
+    // as isync does) is the interpreter's.
+    if (id == op_id::rfid || id == op_id::hrfid) {
+        if (!native_modes() || L.hrmor_staged == ~0u) return result::end_before;
+        load_far(T0, CPU, L.shared, 8);
+        load_far(T0, T0, L.hrmor_staged, 1);
+        const u32 none_staged = a.cbz(T0);
+        write_back();
+        refund(index - 1); // this instruction too
+        store_pc(T0, cia);
+        a.mov_imm(T0, L.exit_interp);
+        a.str_off(T0, RS, L.rs_exit, 1);
+        leave();
+        a.bind(none_staged, a.pos());
+        write_back();
+        load_far(T0, CPU, id == op_id::rfid ? L.srr1 : L.hsrr1, 8);
+        load_far(T1, CPU, id == op_id::rfid ? L.srr0 : L.hsrr0, 8);
+        and_const(T1, T1, ~3ull);
+        const u32 wide = a.tbnz(T0, 63);
+        a.uxtw(T1, T1);
+        a.bind(wide, a.pos());
+        enter_mode();
+        return result::end_after;
+    }
+    // sc: the System Call interrupt (core::deliver; ppc_ops.cpp op_sc), on in its mode at 0xC00.
+    if (id == op_id::sc) {
+        const u32 lev = (op >> 5) & 0x7f;
+        if (!native_modes() || lev > 1 || (keyed && next_address(cia + 4) >> 31)) return result::end_before;
+        write_back();
+        full_pc(T1, next_address(cia + 4));
+        far_store(a, T1, CPU, L.srr0, 8);
+        a.ldr_off(T0, CPU, L.msr, 8);
+        a.mov_imm(T2, SRR1_FROM_MSR);
+        a.and_(T2, T2, T0);
+        far_store(a, T2, CPU, L.srr1, 8);
+        interrupt_msr(a, L, T0, lev ? 0 : LPCR_LPES1);
+        far_load(a, T2, CPU, L.interrupts_taken, 8);
+        a.add_imm(T2, T2, 1);
+        far_store(a, T2, CPU, L.interrupts_taken, 8);
+        a.movz(T1, 0xc00, 0);
+        enter_mode();
+        return result::end_after;
+    }
+    // The condition register's logical operations (ppc_ops.cpp): bit b of the CR is bit 3 - b % 4 of field b / 4's byte.
+    if (id == op_id::crand || id == op_id::crandc || id == op_id::cror || id == op_id::crorc || id == op_id::crxor ||
+        id == op_id::crnand || id == op_id::crnor || id == op_id::creqv) {
+        const u32 bt = (op >> 21) & 31, ba = (op >> 16) & 31, bb = (op >> 11) & 31;
+        a.ldr_off(T0, CPU, L.crf + (ba >> 2), 1);
+        a.lsr_imm(T0, T0, 3 - (ba & 3), false);
+        a.ldr_off(T1, CPU, L.crf + (bb >> 2), 1);
+        a.lsr_imm(T1, T1, 3 - (bb & 3), false);
+        switch (id) {
+            case op_id::crand: a.and_(T0, T0, T1, false); break;
+            case op_id::crandc: a.bic(T0, T0, T1, false); break;
+            case op_id::cror: a.orr(T0, T0, T1, false); break;
+            case op_id::crorc: a.orn(T0, T0, T1, false); break;
+            case op_id::crxor: a.eor(T0, T0, T1, false); break;
+            case op_id::crnand: a.and_(T0, T0, T1, false), a.mvn(T0, T0, false); break;
+            case op_id::crnor: a.orr(T0, T0, T1, false), a.mvn(T0, T0, false); break;
+            default: a.eon(T0, T0, T1, false); break; // creqv
+        }
+        a.ldr_off(T2, CPU, L.crf + (bt >> 2), 1);
+        a.bfi(T2, T0, 3 - (bt & 3), 1, false);
+        a.str_off(T2, CPU, L.crf + (bt >> 2), 1);
         return result::done;
     }
     if (id == op_id::mfmsr) {
@@ -1685,6 +2095,14 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 x = R(ra), y = R(rb);
         const u32 d = W(rd);
         a.umulh(d, x, y);
+        if (rc) record(d);
+        return result::done;
+    }
+    if (id == op_id::mulhd) {
+        if (!room({rd, ra, rb})) return result::end_before;
+        const u32 x = R(ra), y = R(rb);
+        const u32 d = W(rd);
+        a.smulh(d, x, y);
         if (rc) record(d);
         return result::done;
     }
@@ -2005,11 +2423,16 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         const u32 bo = (op >> 21) & 31, bi = (op >> 16) & 31;
         const u32 kind = id == op_id::b ? 3 : id == op_id::bc ? 0 : id == op_id::bclr ? 1 : 2;
         if (kind == 2 && !(bo & 4)) return result::end_before;
+        // Keyed code (as ppc_x64.cpp's): left to the cached interpreter where an address written would need more than the
+        // PC's key over a low word (one from 2 GB up), an absolute branch inside a trace, a conditional one to an absolute
+        // address (which has no key), and a conditional or counted one that links.
+        if (keyed && ((aa && (has_follow || target >> 31)) || next >> 31)) return result::end_before;
+        if (keyed && ((kind == 0 && aa) || (lk && kind != 3 && (!(bo & 0x10) || (kind != 2 && !(bo & 4)))))) return result::end_before;
         // In a trace: the branch to the next segment (taken or not), or the loop's back edge. The
         // trace was built to match; where it does not, native code ends before the branch.
         // The loop's close: a branch to the start, or an unconditional return expected there.
-        const bool back = loop_back && !has_follow && !lk &&
-                          (((kind == 0 || kind == 3) && target == trace_start) || (kind == 1 && (bo & 0x14) == 0x14));
+        const bool back = loop_back && !has_follow && !lk && !(keyed && aa) &&
+                          (((kind == 0 || kind == 3) && target == trace_start) || (kind == 1 && (bo & 0x14) == 0x14 && !keyed));
         if (has_follow) {
             const bool ok = kind == 3 ? follow_ea == target
                             : kind == 0 ? !lk && (follow_ea == target || follow_ea == next)
@@ -2030,13 +2453,13 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             if (!dirty_exits) vclean();
         }
         if (kind == 3) {
-            if (lk) a.mov_imm(T0, next), a.str_off(T0, CPU, L.lr, 8);
+            if (lk) full_pc(T0, next), a.str_off(T0, CPU, L.lr, 8);
             if (back) {
                 back_edge();
                 return result::end_after;
             }
             if (has_follow) return result::follow;
-            dispatch(target, true);
+            dispatch(target, true, aa);
             return result::end_after;
         }
         const bool use_ctr = kind != 2 && !(bo & 4);
@@ -2100,7 +2523,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             if (!cond_set) a.eor_imm(T1, T1, 1, false);
             a.and_(T0, T0, T1, false);
         }
-        if (lk) a.mov_imm(T1, next), a.str_off(T1, CPU, L.lr, 8);
+        if (lk) full_pc(T1, next), a.str_off(T1, CPU, L.lr, 8);
         if (back && kind == 1) {
             // Round again where LR is the start, else out to LR.
             a.mov_imm(T1, trace_start);
@@ -2208,8 +2631,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
         const u32 plain = a.b_cond(EQ);
         write_back();
         refund(index - 1); // this instruction and everything after it
-        a.mov_imm(T0, sf ? cia_now : (cia_now & 0xffffffffull));
-        a.str_off(T0, CPU, L.pc, 8);
+        store_pc(T0, sf ? cia_now : (cia_now & 0xffffffffull));
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
@@ -2221,8 +2643,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
         const u32 same = a.b_cond(EQ);
         write_back();
         refund(index); // everything after it
-        a.mov_imm(T0, sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull));
-        a.str_off(T0, CPU, L.pc, 8);
+        store_pc(T0, sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull));
         a.mov_imm(T0, L.exit_mode);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
@@ -2623,6 +3044,37 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             }
             return result::done;
         }
+    }
+    // mfvscr (ppc_vmx.cpp): the VSCR in vD's last word, the rest 0.
+    if (id == op_id::mfvscr && L.vscr) {
+        uses_vec = true;
+        vbase();
+        a.eor_16b(0, 0, 0);
+        a.ldr_off(T0, CPU, L.vscr, 4);
+        a.ins_s3(0, T0);
+        vst(0, d);
+        return result::done;
+    }
+    // mtvscr: NJ and SAT from vB's last word. Another NJ is another mode (ci::vec_off): on through a64_mode_stub, which
+    // chooses the run state again.
+    if (const u64 after = sf ? cia_now + 4 : ((cia_now + 4) & 0xffffffffull); id == op_id::mtvscr && L.vscr && native_modes() && !(keyed && after >> 31)) {
+        uses_vec = true;
+        vbase();
+        vld(0, vb);
+        a.umov_s3(T0, 0);
+        a.mov_imm(T1, 1u << 16 | 1);
+        a.and_(T0, T0, T1, false);
+        a.ldr_off(T1, CPU, L.vscr, 4);
+        a.str_off(T0, CPU, L.vscr, 4);
+        a.eor(T1, T1, T0, false);
+        const u32 same_nj = a.tbz(T1, 16);
+        write_back();
+        refund(index);
+        a.ldr_off(T0, CPU, L.msr, 8);
+        full_pc(T1, after);
+        enter_mode();
+        a.bind(same_nj, a.pos());
+        return result::done;
     }
     if (bid == op_id::vand || bid == op_id::vandc || bid == op_id::vor || bid == op_id::vnor || bid == op_id::vxor) {
         uses_vec = true;
@@ -4068,7 +4520,7 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     // one (time to exit). Layouts never mix. A MIR block's prologue is this layout too, less the
     // cycle tally's count (none links there).
     if (b.free_layout != to.free_layout) return false;
-    if (b.x64 && b.keyed != to.keyed) return false; // (an exit without a key leaves the PC to the block it enters: dispatch)
+    if (b.keyed != to.keyed) return false; // (an exit without a key leaves the PC to the block it enters: dispatch)
     if (cycle_tally && (b.mir || to.mir)) return false;
     if (b.x64 && (offset & native_block::link::NOTE)) { // (entered as by the aperture: from its start)
         u8 *const at = b.code + (offset & ~native_block::link::NOTE);
@@ -4232,7 +4684,17 @@ std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace 
 // only where MIR declines the trace outright.
 std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     const int mir = mir_tier_mode();
-    if (t.keyed) return x64_tier() ? compile_trace_x64(L, t, sf, ends_at_op, free_layout) : nullptr; // (the only one that carries keys)
+    // Keyed traces: the x86-64 tier's, or this file's direct one (AArch64); MIR's carries no keys.
+    if (t.keyed) {
+        if (x64_tier()) return compile_trace_x64(L, t, sf, ends_at_op, free_layout);
+#if defined(__aarch64__)
+        // (The PC's halves, the run state's fold flags and the MSR within their accesses' reach.)
+        const bool reach = buffer::fits(4, L.pc) && buffer::fits(4, L.pc + 4) && L.rs_fold < 4096 && L.rs_fold_pc < 4096 && buffer::fits(8, L.msr);
+        return sf && reach ? compile_trace_direct(L, t, sf, ends_at_op, free_layout) : nullptr;
+#else
+        return nullptr;
+#endif
+    }
     // x86-64: its own emitter first; where that stops before an instruction it has no form for, MIR's block if MIR goes further.
     if (mir == 2 && x64_tier()) {
         u32 x64_end = 0;
@@ -4332,6 +4794,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
                                            loop_plan *dry, bool guarded, bool free_layout) {
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     compiler c(L, sf);
+    c.keyed = t.keyed;
     c.guarded = guarded;
     c.free = free_layout;
     static const bool entry_units = std::getenv("XBOX360_JIT_UNIT_GUARDS") && std::getenv("XBOX360_JIT_UNIT_GUARDS")[0] == '0';
@@ -4450,8 +4913,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             seg_charges.push_back({a.pos(), s}); // spent: the charge given back
             a.add_imm(BUD, BUD, 0);
             c.write_back();
-            a.mov_imm(T0, ts.ea);
-            a.str_off(T0, CPU, L.pc, 8);
+            c.store_pc(T0, ts.ea);
             a.mov_imm(T0, L.exit_budget);
             a.str_off(T0, RS, L.rs_exit, 1);
             c.leave();
@@ -4537,8 +4999,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
                     const u32 ok = a.b_cond(PL);
                     seg_charges.push_back({a.pos(), s}); // spent: the charge given back
                     a.add_imm(BUD, BUD, 0);
-                    a.mov_imm(T0, tl.ea);
-                    a.str_off(T0, CPU, L.pc, 8);
+                    c.store_pc(T0, tl.ea);
                     a.mov_imm(T0, L.exit_budget);
                     a.str_off(T0, RS, L.rs_exit, 1);
                     c.leave();
@@ -4623,6 +5084,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->ea = t.segments[0].ea;
     b->physical = t.segments[0].physical;
     b->sf = sf;
+    b->keyed = t.keyed;
     b->n = n;
     b->segments = std::move(segs);
     // Its units' guards inline where each unit it uses has one (a unit its emitters use that no store names, the entry's guard

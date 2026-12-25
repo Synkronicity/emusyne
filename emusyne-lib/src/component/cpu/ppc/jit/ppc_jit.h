@@ -96,6 +96,9 @@ struct layout {
     u32 modes{}, interrupts_taken{}, sh_lpcr_now{};
     u32 rs_ram{}, rs_m{}, rs_at{}, rs_left_op{};
     u32 th_key{}, th_aperture{}, th_window{}, th_active{}, th_last{}, th_native_modes{};
+    // engine_thread_state::kicked (a byte): the AArch64 tier's mode changes look at it once the run state is chosen, its kicks
+    // moving x22 or arming the active state's pages (ci::engine::kick_budget) where x86-64's set a word of the core's.
+    u32 th_kicked{};
     u32 fp_off_bits{};
     u32 irq_pending{}, irq_priority{}, irq_counts{}, dec_pending{}; // core's
     const void *contexts_moved{};
@@ -133,6 +136,8 @@ struct alignas(64) mode_entry {
 };
 constexpr u32 MODE_ENTRY_SHIFT = 8;
 static_assert(sizeof(mode_entry) == 1u << MODE_ENTRY_SHIFT);
+// (a64_mode_stub's loads: scaled offsets, and pairs within ldp's reach.)
+static_assert(offsetof(mode_entry, fold) % 2 == 0 && offsetof(mode_entry, mirrors) % 8 == 0 && offsetof(mode_entry, mirrors) + sizeof(mode_entry::mirrors) <= 512);
 
 // An integer load or store's shape, by its mnemonic (the JIT's table): false for anything else.
 struct access_desc {
@@ -464,6 +469,10 @@ bool link(native_block &b, u32 offset, const native_block &target);
 void unlink(native_block &b, u32 offset);
 // The x86-64 tier's: on by the aperture's record for the pc in rax (null where that tier is not).
 const void *by_table_stub();
+// The AArch64 tier's mode change without leaving native code (ppc_jit.cpp; what ppc_x64.cpp's mode_stub is to the x86-64
+// tier): entered by a branch with the new MSR in x9 and the PC in x10, every guest register in memory and the budget or
+// count back in the run state. Null where the pool gave no memory.
+void *a64_mode_stub(const layout &L);
 extern u64 note_checks[7]; // (XBOX360_RETURN_NOTES=2's counts)
 // The native block whose code holds host address pc, from a header search (the caller keeps the
 // blocks; this only reads the header in front of a code start it knows).

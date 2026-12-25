@@ -862,6 +862,7 @@ template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_off(core *cpu, const cell *
     cpu->regs.pc = cpu->next_address(here + 4);
     cpu->interrupt(VECTOR, here, 0);
     --rs->budget;
+    engine::note_unit_trap();
     if (const auto on = engine::go_on(*cpu, rs, exit_kind::none); on.p) CI_GO_ON(on);
     rs->exit = exit_kind::mode;
 }
@@ -1879,6 +1880,17 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
         }
         if (!t.free) rs->budget = static_cast<i64>(context.gpr[HOST_BUDGET_REG]);
         t.self->unit_guard(context.gpr.data(), context.simd_low.data(), context.pc);
+        // Where chains go on in place: the unit's unavailable interrupt by the CI's handler on the chain's own stack
+        // (h_unit_off, as x86-64's: sp and x30 the chain's, as the unwind stub puts them back), which goes on at the
+        // interrupt's vector. With the unit on (FPSCR[NI], VSCR[NJ]) or the budget spent it leaves, and the loop's guard
+        // case runs the instruction.
+        if (rs->exit == exit_kind::guard && engine::in_place()) {
+            rs->exit = exit_kind::none;
+            context.sp = rs->entry_sp, context.gpr[30] = rs->entry_lr;
+            context.pc = g == jit::G_FP ? reinterpret_cast<u64>(&h_unit_off<MSR_FP, VEC_FP_UNAVAILABLE>)
+                                        : reinterpret_cast<u64>(&h_unit_off<MSR_VEC, VEC_VMX_UNAVAILABLE>);
+            return true;
+        }
         if (rs->exit == exit_kind::guard) t_unit_fired = g == jit::G_FP ? 1 : 2;
         context.pc = reinterpret_cast<u64>(jit::unwind_stub());
         return true;
@@ -2112,7 +2124,12 @@ void engine::merge_hot() {
 
 bool engine::keyed_native(u64 ea) {
     static const char *const v = test_env("XBOX360_JIT_KEYED");
+#if defined(__aarch64__)
+    // AArch64: the direct tier's (ppc_jit.cpp), where chains go on in place (its mode changes are a64_mode_stub's).
+    static const bool on = in_place() && !(v && !std::strcmp(v, "0"));
+#else
     static const bool on = jit::x64_tier() && in_place() && jit::mir_tier_mode() == 2 && !(v && !std::strcmp(v, "0"));
+#endif
     static const std::pair<u64, u64> range = [] {
         char *end = nullptr;
         const u64 lo = v ? std::strtoull(v, &end, 16) : 0;
@@ -2155,6 +2172,7 @@ void engine::step_in_place(core &c, run_state *rs) {
 }
 
 void engine::note_guarded() { ++tls.hot.went_on[static_cast<u8>(exit_kind::guard)]; }
+void engine::note_unit_trap() { ++tls.hot.unit_traps; }
 
 bool engine::fill_in_place(core &c, run_state *rs) {
     engine_thread_state &t = tls;
@@ -3058,6 +3076,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.th_key = offsetof(engine_thread_state, key), L.th_aperture = offsetof(engine_thread_state, aperture);
     L.th_window = offsetof(engine_thread_state, window), L.th_active = offsetof(engine_thread_state, active);
     L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
+    L.th_kicked = offsetof(engine_thread_state, kicked);
     L.fp_off_bits = rn_off() ? 7 : 4;
     L.irq_pending = at(&c.irq_pending), L.irq_priority = at(&c.irq_priority), L.irq_counts = at(&c.irq_counts), L.dec_pending = at(&c.dec_pending);
     L.contexts_moved = &host_mmu::contexts_moved_step(), L.context_clock = &host_mmu::context_use_clock();

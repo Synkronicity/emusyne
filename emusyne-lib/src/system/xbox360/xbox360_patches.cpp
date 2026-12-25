@@ -169,6 +169,49 @@ std::vector<guest_patch> make() {
                     {{0x15da9c, 0x48000000u | (0x15dad8 - 0x15da9c)}},
                     true});
 
+    // The 17559 kernel's move of a thread that stands as its processor's next (the owner's decision, 2026-12-24;
+    // XBOX360_MOVE_NEXT_FIX=0, a test switch: the kernel as it is). KeSetAffinityThread (0x80070378) on a thread in
+    // that state (3: made ready over the running thread, the switch still to come) goes to 0x8007792C, which picks
+    // another thread to stand in: the best ready one, and with none ready the idle thread, its marker set
+    // (0x80077940). The running thread, which could simply have gone on, then gives way at its level's lowering
+    // (0x80075130): it queues itself as ready and the idle thread runs, whose loop (0x8007588C) reads the queues only
+    // when told to. Nothing tells it, so the thread waits until something else is made ready on that processor, and
+    // where nothing ever is, for ever. BioShock 2 gets there at its sign-in: its main thread (priority 13, processor
+    // 0) raises a loader thread's priority to 14 and moves it to processor 1 while the loader waits for a disc read on
+    // processor 0; the read ending in between leaves the main thread in processor 0's ready queue and every processor
+    // idle (5 of 24 runs while disc reads ended at once; the disc's minimum hold, core::sata_paced, keeps the read out
+    // of that window, and this closes it whatever the timing).
+    // Here, with no ready thread to stand in: if the running thread is not the idle thread, the processor's next
+    // thread is cleared and the running thread goes on; if it is the idle thread, as before (marker, the idle thread
+    // named). Nine words, in those the hard drive security patch above jumps over (0x8015DAA0 on, dead once
+    // 0x8015DA9C branches past them, which is expected here):
+    //   0x80077940  b 0x8015DAA0
+    //   0x8015DAA0  lwz r10,0(r30)      the running thread
+    //   0x8015DAA4  lwz r11,8(r30)      the idle thread
+    //   0x8015DAA8  cmplw cr6,r10,r11
+    //   0x8015DAAC  beq cr6,0x8015DABC
+    //   0x8015DAB0  li r11,0
+    //   0x8015DAB4  stw r11,4(r30)      no next thread
+    //   0x8015DAB8  b 0x800779D0        the move itself, as before
+    //   0x8015DABC  stw r11,88(r30)     the idle marker (the word displaced)
+    //   0x8015DAC0  b 0x80077948        the idle thread named, as before
+    if (const char *fix = test_env("XBOX360_MOVE_NEXT_FIX"); !(fix && fix[0] == '0')) {
+        auto expect = run(0x77938, std::array<u32, 8>{0x7c6b1b79, 0x4082000c, 0x817e0008, 0x917e0058, 0x39400003, 0x994b006c, 0x917e0004,
+                                                      0x4800007c});
+        for (const auto &e : run(0x15da9c, std::array<u32, 10>{0x48000000u | (0x15dad8 - 0x15da9c), 0x39210060, 0x39000000, 0x38e00000,
+                                                               0x38c00000, 0x38a00000, 0x3880005c, 0x38610080, 0x4bfb72bd, 0x38a100dc}))
+            expect.push_back(e);
+        const auto branch = [](u32 from, u32 to) { return 0x48000000u | ((to - from) & 0x03fffffc); };
+        auto write = run(0x15daa0, std::array<u32, 9>{0x815e0000, 0x817e0008, 0x7f0a5840, 0x419a0010, 0x39600000, 0x917e0004,
+                                                      branch(0x15dab8, 0x779d0), 0x917e0058, branch(0x15dac0, 0x77948)});
+        write.emplace_back(0x77940, branch(0x77940, 0x15daa0));
+        list.push_back({"move of a next thread (17559)", "xbox360 kernel",
+                        "the kernel's move of a thread that stands as its processor's next (17559: 0x80077940): with no ready "
+                        "thread to stand in, the running thread goes on, where the kernel named the idle thread and left the "
+                        "running one in a queue the idle loop does not read (the owner's decision)",
+                        expect, write, true});
+    }
+
     // The disc media check of XGD2-only titles in the 17559 hypervisor: 0x24D58 compares an
     // authenticated disc's media ID with the image's; its failure (C0050002) at 0x2CC8C. The branch
     // at 0x2CC88 made to take the passing path, as 1888's 0x3250.
