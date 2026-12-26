@@ -1989,9 +1989,9 @@ void core::free_stop() {
             const AUDIO::engine &a = audio.engines[e];
             std::fprintf(stderr,
                          "[xbox360] audio engine %u: ring %08x control %08x index %u last valid %u remaining %u of %u%s, at %llu; "
-                         "held %u times for an unanswered interrupt\n",
+                         "held %u times for an unanswered interrupt; played its last valid descriptor out %u times\n",
                          e, a.list, a.control, a.index, a.last_valid, a.remaining, a.length, a.waiting ? " waiting" : "",
-                         static_cast<unsigned long long>(a.at), a.holds);
+                         static_cast<unsigned long long>(a.at), a.holds, a.dry);
         }
         // The XMA decoder's running contexts and their first ten words (xbox360_xma.h), and its counts:
         // a hang waiting on decoded audio shows its context here.
@@ -2995,6 +2995,8 @@ void core::set_wait_ticks() {
     {
         const char *l = test_env("XBOX360_YIELD_LAX");
         yield_lax = !(l && l[0] == '0');
+        const char *p = test_env("XBOX360_PARK_LAX");
+        park_lax = !(p && p[0] == '0');
     }
     // XBOX360_YIELD_SPIN_US: how long a row of zero-length delays spins before its first park with three host threads (50).
     delay_spin = hz * us("XBOX360_YIELD_SPIN_US", 50) / 1'000'000;
@@ -4591,10 +4593,14 @@ void core::core_wait(u32 w, u64 until) {
     // late: the host's sleep then takes the whole wait on its timer. A precise sleep on HVF ends its timer 60 us early
     // and spins the rest out, a quarter of a 200 us park and more; the park's end is no deadline of the game's.
     // XBOX360_YIELD_LAX=0: precise, as before.
+    // So does one that ends with any other park's look or limit (the poll park's and the waiting loop's look at their
+    // bytes every 100 us, the GPU wait's limit): none is a deadline of the game's either, and a look every 100 us with
+    // 60 us of each spun left such a park mostly spinning (Ridge Racer 6 1.36 -> 0.75 cores, Call of Duty 2 1.42 ->
+    // 1.01, Mirror's Edge 1.20 -> 0.97, the same rates). XBOX360_PARK_LAX=0: those precise, as before.
     bool lax = false;
-    if (until && yield_lax && g_cpu_workers.lax_sleep) {
+    if (until && (yield_lax || park_lax) && g_cpu_workers.lax_sleep) {
         const u32 timed = yield_parked.load(std::memory_order_relaxed);
-        for (u32 t = a; t <= b; ++t) lax = lax || (park_until[t] == until && ((timed >> t) & 1));
+        for (u32 t = a; t <= b; ++t) lax = lax || (park_until[t] == until && ((timed >> t) & 1 ? yield_lax : park_lax));
         for (u32 t = a; t <= b; ++t) lax = lax && dec_counter(threads[t]) > until;
     }
     ba.sleeping.store(1, std::memory_order_seq_cst);
@@ -5813,6 +5819,8 @@ void core::profile_begin() {
     });
     std::fprintf(stderr, "[xbox360 profile] sampling every %llu us from frame %llu\n", static_cast<unsigned long long>(profile_us),
                  static_cast<unsigned long long>(frames));
+    std::fprintf(stderr, "[xbox360 profile] (a thread's blocks below are where its last stored pc stood at each sample, not the code running then: "
+                         "time in code that stores none counts for the block before it; EL1_VCPU_SAMPLE=hz,dir with XBOX360_JIT_MAP samples the code itself)\n");
 }
 
 void core::profile_stop() {

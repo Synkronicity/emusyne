@@ -57,6 +57,7 @@ struct engine {
     bool waiting{}; // at the last valid descriptor, its bytes played
     u32 unanswered{}; // descriptors finished since "finished" (bit 3) was set and not written back
     u32 holds{};      // times it held for an unanswered interrupt
+    u32 dry{};        // times it played its last valid descriptor out: the game had queued no more (the sound's underrun)
     u64 at{};       // machine time played up to
     u64 fraction{}; // bytes owed, in units of 1/50000
 };
