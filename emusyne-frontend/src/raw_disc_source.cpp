@@ -583,6 +583,7 @@ struct qcow2_disk {
     }
     f64 write_seconds{queue_first_write_seconds}; // how long a write into the image takes, of late
     bool stuck{};   // the oldest failed: it is tried again
+    bool trying{};  // the image is at the oldest now: whether it is still stuck is not known
     bool refused{}; // since the last flush said so
     bool closing{};
     std::thread pusher;
@@ -719,10 +720,12 @@ struct qcow2_disk {
             if (queue.empty()) return;
             const queued_write oldest = queue.front();
             const bool last_try = closing;
+            trying = true;
             hold.unlock();
             f64 took = 0;
             const bool written = write_image(*oldest, took);
             hold.lock();
+            trying = false;
             if (written) write_seconds += (took - write_seconds) / 8;
             stuck = !written;
             refused |= !written;
@@ -749,7 +752,7 @@ struct qcow2_disk {
     bool drain(bool flushing, bool *said = nullptr) {
         std::unique_lock<std::mutex> hold(front);
         const u64 last = queued_ever;
-        queue_moved.wait(hold, [&] { return pushed_ever >= last || stuck; });
+        queue_moved.wait(hold, [&] { return pushed_ever >= last || (stuck && !trying); });
         const bool ok = pushed_ever >= last && !(flushing && refused);
         if (flushing && said) *said = refused;
         if (flushing) refused = false;
