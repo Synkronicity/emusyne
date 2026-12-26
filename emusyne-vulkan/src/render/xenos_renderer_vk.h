@@ -691,6 +691,9 @@ private:
     VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
     u64 links_cropped{}, links_reversed{};
     std::unordered_map<u32, picture> pictures;
+    // Pictures a destination no longer has (another surface was resolved there) that an encode put off still reads: kept
+    // until it has run or been dropped.
+    std::vector<picture> parked_pictures;
     // The renderer's copies of GPU-kept resolve destinations' memory (render_command::gpu_memory),
     // by base: the captured bytes, each resolve's rectangle encoded into them as retire writes it
     // into RAM (xenos_resolve.comp), so a texture read from them before it is in RAM
@@ -705,9 +708,13 @@ private:
     // rectangle, by which a later resolve that writes every texel it wrote drops it unrun.
     struct deferred_encode {
         buffer pixels, stencil;
+        // Or its pixels the destination's picture's (pictures: the same pixels at the same place, until the next resolve
+        // into it): read by the direct pass, no buffer held.
+        VkImageView picture{};
         std::array<u8, 48> push{};
         u32 groups_x{}, groups_y{};
         u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
+        u32 extent{}; // the bytes it writes: [dest, dest + extent)
     };
     struct gpu_memory {
         buffer bytes;
@@ -725,10 +732,22 @@ private:
     };
     bool lazy_encodes = true;
     u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
+    // Of those put off, and of those run at once: from the destination's picture.
+    u64 encodes_pictured{}, encodes_pictured_now{};
     // A copy's put-off encodes recorded into `cb` (outside a render pass; descriptor sets from `pool`, their pixels freed
     // with `made`), its bytes then readable by compute, transfers and shaders. `timed`: inside XBOX360_RENDER_TIMES=5's
     // timed batch (marked as encodes).
-    bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed);
+    // Given a range of addresses: those that write within it and every older one such a one writes over (they run oldest
+    // first); the rest stay put off.
+    bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo = 0, u64 hi = ~0ull);
+    // Every copy with a put-off encode reading this picture: its put-off encodes run (before the picture is remade, or
+    // written by a resolve whose bytes are not kept).
+    bool flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture);
+    // Whether an encode put off reads that picture's image.
+    [[nodiscard]] bool picture_read(VkImageView picture) const;
+    // XBOX360_PICTURE_ENCODES (test switches): 0 a pictured resolve's bytes made at once from the target; 2 made at once
+    // from the picture (for replays, which keep nothing on the GPU).
+    int picture_encodes = std::getenv("XBOX360_PICTURE_ENCODES") ? std::atoi(std::getenv("XBOX360_PICTURE_ENCODES")) : 1;
     // A copy's put-off encodes dropped unrun (the copy itself let go, or its bytes replaced without being read).
     void drop_encodes(batch_resources &made, gpu_memory &m);
     std::map<u32, gpu_memory> memories;
