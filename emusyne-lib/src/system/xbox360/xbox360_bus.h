@@ -499,6 +499,7 @@ struct core final : jsm_system {
     // by in free_turn until then, its decrementer or an interrupt for it; no event ends it).
     std::atomic<u32> yield_parked{0};
     bool yield_lax{}; // a core's wait that ends with such a park may end late (core_wait; XBOX360_YIELD_LAX=0: precise)
+    bool park_lax{};  // and one that ends with any other park's look or limit (XBOX360_PARK_LAX=0: precise)
     // For the profile's report (XBOX360_GUEST_PROFILE): each guest thread's yields, zero-length delays, sleeps and parks as the
     // profile began.
     std::array<u64, THREADS> yield_now_calls{}, delay_zero_calls{};

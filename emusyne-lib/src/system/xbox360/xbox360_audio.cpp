@@ -70,6 +70,7 @@ void core::play(engine &e, u64 now, const memory &m) {
         if (e.index == e.last_valid) {
             e.control |= WAITING;
             e.waiting = true;
+            ++e.dry;
             break;
         }
         e.index = (e.index + 1) & 31;
