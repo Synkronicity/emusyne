@@ -1623,7 +1623,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // Clamp modes (Xenia's ClampMode): 0-2 and 6 (clamp to border, its colour dword 5 bits 0-1) the
         // host's own; 3 and 5 (mirror clamp to edge, to half way) as mirrored repeat, 4 (clamp to half
         // way) as clamp to edge, 7 (mirror clamp to border) as clamp to border (reported).
-        for (u32 clamp : {(c[0] >> 10) & 7, (c[0] >> 13) & 7})
+        for (u32 clamp : {(c[0] >> 10) & 7, (c[0] >> 13) & 7, dimension == 2 ? (c[0] >> 16) & 7 : 0})
             if (clamp == 3 || clamp == 4 || clamp == 5 || clamp == 7)
                 report_unmodelled("xenos draw", "a texture's clamp mode the host lacks (mirror clamp, half way): the nearest host mode", clamp);
         if (((c[3] >> 19) & 3) > 1 || ((c[3] >> 21) & 3) > 1) return fail(why, why_size, "a texture's filters other than point and linear", c[3]);

@@ -412,28 +412,41 @@ vec4 xenos_texture_cube(const uint slot, const vec4 coord, const uint denormaliz
     return xenos_fetch_result(slot, sampled, known);
 }
 
+// A coordinate mirrored about the extent's ends (clamp modes 1, 3 and 5, the last two as the sampler's: mirrored on and on).
+float xenos_mirrored(const float x) { return 1.0 - abs(fract(x * 0.5) * 2.0 - 1.0); }
+
 // A 3D or stacked texture's fetch: the renderer stacks its slices as the cube's faces (slice n in
 // rows n h to (n + 1) h - 1; the depth from the constant's dword 2, bits 22-31, or a stacked
 // texture's (dword 1 bit 10) bits 26-31); filtered across slices by blending the two nearest
-// (clamped at the ends) where the volume filters (dword 4 bits 0-1, the minifying one) are linear,
-// else the nearest; v kept within each slice's own rows.
+// where the volume filters (dword 4 bits 0-1, the minifying one) are linear, else the nearest.
+// The image being one of slices, the sampler's clamp modes hold across it alone: down a slice (dword 0 bits 13-15) and
+// across them (bits 16-18; a stacked texture's layers clamp) they are worked out here. Repeated, the last slice blends into
+// the first, and a slice's last row into its first; else v is kept within the slice's own rows. (Far Cry 3's ambient light is
+// three volumes that repeat, moved along with the player: clamped, the light of a whole view was one row's once the player
+// had climbed past a multiple of 2 m.)
 vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 lod, const vec4 reg, const uint known) {
     const uint b = xenos_constants.texture_binding[slot];
-    const uint d2 = xenos_constants.fetch[6u * slot + 2u];
+    const uint d0 = xenos_constants.fetch[6u * slot], d2 = xenos_constants.fetch[6u * slot + 2u];
     const bool stacked = ((xenos_constants.fetch[6u * slot + 1u] >> 10) & 1u) != 0u && ((xenos_constants.fetch[6u * slot + 5u] >> 9) & 3u) == 1u;
     const float depth = float(stacked ? ((d2 >> 26) & 0x3fu) + 1u : ((d2 >> 22) & 0x3ffu) + 1u);
     const bool between = ((xenos_constants.fetch[6u * slot + 4u] >> 1) & 1u) != 0u;
+    const uint down = (d0 >> 13) & 7u, across = stacked ? 2u : (d0 >> 16) & 7u;
     const vec2 size = vec2(textureSize(xenos_textures[b], 0));
     const float rows = size.y / depth;
     vec3 c = coord.xyz;
     if (denormalized != 0u) c /= vec3(size.x, rows, depth);
     c += offset.xyz / vec3(size.x, rows, depth);
-    const float w = clamp(c.z * depth - 0.5, 0.0, depth - 1.0), s0 = between ? floor(w) : floor(w + 0.5), s1 = min(s0 + 1.0, depth - 1.0);
+    float w = ((across & 1u) != 0u && across != 7u ? xenos_mirrored(c.z) : c.z) * depth - 0.5;
+    if (across != 0u) w = clamp(w, 0.0, depth - 1.0);
+    const float first = between ? floor(w) : floor(w + 0.5), blend = between ? w - first : 0.0;
+    const float s0 = across == 0u ? mod(first, depth) : first;
+    const float s1 = across == 0u ? mod(first + 1.0, depth) : min(first + 1.0, depth - 1.0);
     // A stacked texture's levels are stacked the same way: v half a texel of the coarser level
     // sampled from its slice's edges (the level the image's own gradients give; within a slice
     // they are the slice's).
     float level = 0.0;
-    if (textureQueryLevels(xenos_textures[b]) > 1) {
+    const bool levels = textureQueryLevels(xenos_textures[b]) > 1;
+    if (levels) {
 #ifdef XENOS_VERTEX
         level = xenos_lod(slot, lod, reg);
 #else
@@ -442,9 +455,27 @@ vec4 xenos_texture_3d(const uint slot, const vec4 coord, const uint denormalized
         level = clamp(level, 0.0, float(textureQueryLevels(xenos_textures[b]) - 1));
     }
     const float margin = min(0.5 * exp2(ceil(level)) / rows, 0.5);
-    const float v = clamp(c.y, margin, 1.0 - margin);
+    const float y = down == 0u ? fract(c.y) : (down & 1u) != 0u && down != 7u ? xenos_mirrored(c.y) : c.y;
+    const float v = clamp(y, margin, 1.0 - margin);
     const vec2 uv0 = vec2(c.x, (s0 + v) / depth), uv1 = vec2(c.x, (s1 + v) / depth);
-    return xenos_fetch_result(slot, mix(xenos_sample(b, slot, uv0, lod, reg), xenos_sample(b, slot, uv1, lod, reg), between ? w - s0 : 0.0), known);
+    vec4 sampled;
+#ifndef XENOS_VERTEX
+    if (levels && down == 0u && lod.y == 0.0) {
+        // Its levels by the gradients from before the repeat: they jump where it starts again.
+        const float l = exp2(xenos_lod(slot, lod, reg));
+        const vec2 dx = vec2(dFdx(c.x), dFdx(c.y) / depth) * l, dy = vec2(dFdy(c.x), dFdy(c.y) / depth) * l;
+        sampled = mix(textureGrad(xenos_textures[b], uv0, dx, dy), textureGrad(xenos_textures[b], uv1, dx, dy), blend);
+    } else
+#endif
+        sampled = mix(xenos_sample(b, slot, uv0, lod, reg), xenos_sample(b, slot, uv1, lod, reg), blend);
+    // Within half a texel of a repeated slice's end, filtered: the row at its other end, half of it at the end itself.
+    const float over = down == 0u && ((xenos_constants.fetch[6u * slot + 3u] >> 19) & 0xfu) != 0u ? 0.5 - 0.5 * min(y, 1.0 - y) / margin : 0.0;
+    if (over > 0.0) {
+        const float o = y < 0.5 ? 1.0 - margin : margin;
+        sampled = mix(sampled, mix(textureLod(xenos_textures[b], vec2(c.x, (s0 + o) / depth), level),
+                                   textureLod(xenos_textures[b], vec2(c.x, (s1 + o) / depth), level), blend), over);
+    }
+    return xenos_fetch_result(slot, sampled, known);
 }
 
 // A 3D or cube fetch with the gradients setGradientH and setGradientV set (Just Cause's 3D): the level from them, over
