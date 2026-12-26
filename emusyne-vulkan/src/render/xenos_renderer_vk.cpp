@@ -1812,10 +1812,11 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(encodes_flushed), static_cast<unsigned long long>(encodes_dropped),
                      static_cast<unsigned long long>(encodes_pictured_now));
     if (links_bound)
-        std::fprintf(stderr, "[xenos renderer] draws' textures bound to resolves' pictures: %llu (%llu to a 32-bit float one, %llu to a depth resolve's); "
-                             "depth resolves whose conversion wrote their picture too: %llu\n",
+        std::fprintf(stderr, "[xenos renderer] draws' textures bound to resolves' pictures: %llu (%llu to a 32-bit float one, %llu to a depth resolve's, "
+                             "%llu read at 16 bits a component); depth resolves whose conversion wrote their picture too: %llu\n",
                      static_cast<unsigned long long>(links_bound), static_cast<unsigned long long>(links_bound_float),
-                     static_cast<unsigned long long>(links_bound_depth), static_cast<unsigned long long>(depth_pictures_written));
+                     static_cast<unsigned long long>(links_bound_depth), static_cast<unsigned long long>(links_bound_as16),
+                     static_cast<unsigned long long>(depth_pictures_written));
     for (auto &[base, m] : memories) {
         for (auto &e : m.pending) free_buffer(e.pixels), free_buffer(e.stencil);
         free_buffer(m.bytes);
@@ -6427,6 +6428,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 ++links_bound;
                 if (pic.storage) ++links_bound_depth;
                 else if (float_picture) ++links_bound_float;
+                if ((c.fetch[6 * slot + 1] & 0x3f) == X::TF_8_8_8_8_AS_16_16_16_16) ++links_bound_as16;
                 // The texels it reads: the picture whole, or cut from its origin where the texture is smaller (copied after
                 // the batch's last resolve into it before this draw); its components reversed where it reads the bytes in
                 // the other order of 32.

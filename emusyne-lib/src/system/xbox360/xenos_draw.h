@@ -738,6 +738,10 @@ struct pending_surface {
     u32 begin{}, end{};
     u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
     bool picture{}, is_float{};
+    // Its bytes are not its picture's: samples averaged and the bytes made of them at once, where the picture is the
+    // host's own resolve of them, a step of 255 apart in some ties (an encode put off converts the picture instead).
+    // Or an earlier resolve's in the same picture were so.
+    bool unlike{};
     // A depth resolve's (its picture one float a texel, as a 24:8 texture of its bytes decodes them): 1 its depth
     // 24-bit unsigned normalised, 2 20e4 (D24FS8); 0 a colour resolve's.
     u8 depth{};

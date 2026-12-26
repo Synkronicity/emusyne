@@ -2895,6 +2895,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             if (early && c.keep && p.end > p.begin && p.end - p.begin <= 0x40000)
                 for (u32 g = p.begin >> 16; g <= (p.end - 1) >> 16 && g < taken_back.size(); ++g) c.encode_now |= taken_back[g] >= 8;
             encoded_early += c.encode_now;
+            {
+                // (XBOX360_AVERAGED_FROM_PICTURE=1, the renderer's test: those bytes from the picture too.)
+                static const bool from_picture = test_env("XBOX360_AVERAGED_FROM_PICTURE") && test_env("XBOX360_AVERAGED_FROM_PICTURE")[0] == '1';
+                const u32 msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
+                p.unlike = p.picture && !c.depth_resolve() && msaa && (select == 6 || (msaa == 1 && select == 4)) && !(c.keep && !c.encode_now) && !from_picture;
+            }
             if (c.recorded_tick && !c.keep && u64{p.end} <= port.ram_size) c.ram_then.assign(port.ram + p.begin, port.ram + p.end);
         }
         // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
@@ -2971,7 +2977,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     }
                 });
                 p.rects_n = 0;
-                if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n;
+                if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.unlike |= prior->unlike;
                 if (p.picture) {
                     if (p.rects_n == p.rects.size()) {
                         std::copy(p.rects.begin() + 1, p.rects.end(), p.rects.begin());

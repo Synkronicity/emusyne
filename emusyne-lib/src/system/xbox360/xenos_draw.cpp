@@ -1748,8 +1748,14 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // once the resolves are in RAM.
             // A depth resolve's picture stands for a 24:8 texture of its bytes: 24:8 where the depth target is 24-bit
             // unsigned normalised, 24:8 float where it is 20e4 (the picture holds each texel as that format decodes it).
-            const auto picture_format = [](const pending_surface &p) {
-                return p.depth == 2 ? TF_24_8_FLOAT : p.depth == 1 ? TF_24_8 : p.is_float ? TF_32_FLOAT : TF_8_8_8_8;
+            // An 8:8:8:8 one is read at 16 bits a component too: the same values, each byte times 257 of 65535
+            // (XBOX360_AS16_LINKS=0: those are decoded from the bytes). Not one whose bytes are not its picture's
+            // (pending_surface::unlike): such a texture stays the bytes'.
+            static const bool as16_links = !(test_env("XBOX360_AS16_LINKS") && test_env("XBOX360_AS16_LINKS")[0] == '0');
+            const auto pictured_as = [&](const pending_surface &p) {
+                if (p.depth) return format == (p.depth == 2 ? TF_24_8_FLOAT : TF_24_8);
+                if (p.is_float) return format == TF_32_FLOAT;
+                return format == TF_8_8_8_8 || (as16_links && !p.unlike && format == TF_8_8_8_8_AS_16_16_16_16);
             };
             const pending_surface *link = nullptr;
             const auto &pending = slims(); // (the same order and indices as unsettled's)
@@ -1757,7 +1763,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // later ask may take its place.
             const pending_list::answer here = unsettled_list->about(address, bytes);
             const auto links = [&](const pending_surface &p) {
-                return p.picture && format == picture_format(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                return p.picture && pictured_as(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
                        !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian;
             };
             if (!here.more) {
@@ -1790,7 +1796,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 const bool order = q && (texture_endian == q->endian ||
                                          (reversed_links && !q->is_float && !q->depth &&
                                           ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
-                if (q && q->picture && q->rects_n && order && format == picture_format(*q) && pitch == q->pitch &&
+                if (q && q->picture && q->rects_n && order && pictured_as(*q) && pitch == q->pitch &&
                     width <= q->pitch && height <= q->height) {
                     // The rectangles' union over [0, width) x [0, height): each cell between their edges covered.
                     std::array<u32, 18> xs{}, ys{};

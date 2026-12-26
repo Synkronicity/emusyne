@@ -739,8 +739,9 @@ private:
     u64 encodes_pictured{}, encodes_pictured_now{};
     // Depth resolves whose conversion wrote their picture too.
     u64 depth_pictures_written{};
-    // Draws' textures bound to a resolve's picture: all, those of a 32-bit float picture, those of a depth resolve's.
-    u64 links_bound{}, links_bound_float{}, links_bound_depth{};
+    // Draws' textures bound to a resolve's picture: all, those of a 32-bit float picture, those of a depth resolve's,
+    // those read at 16 bits a component.
+    u64 links_bound{}, links_bound_float{}, links_bound_depth{}, links_bound_as16{};
     // A copy's put-off encodes recorded into `cb` (outside a render pass; descriptor sets from `pool`, their pixels freed
     // with `made`), its bytes then readable by compute, transfers and shaders. `timed`: inside XBOX360_RENDER_TIMES=5's
     // timed batch (marked as encodes).
