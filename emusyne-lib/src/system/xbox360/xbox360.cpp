@@ -6927,6 +6927,7 @@ void core::scan_out() {
                 const float ms = static_cast<float>(static_cast<double>(frames - shown_at_frame) * cycles / 3.2e6);
                 shown_ms[seq % perf_report::FRAME_RING].store(std::bit_cast<u32>(ms), std::memory_order_relaxed);
                 shown_seq.store(seq + 1, std::memory_order_release);
+                xenos_gpu.cp.pictures_shown.store(seq + 1, std::memory_order_relaxed);
             }
             shown_started = true;
             shown_at_frame = frames;

@@ -1783,10 +1783,11 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
     }
 }
 
-bool core::request_capture(const char *path, u32 frames) {
+bool core::request_capture(const char *path, u32 frames, bool pictures) {
     if (capture_asked.load(std::memory_order_acquire) || capture_running.load(std::memory_order_acquire) || !frames) return false;
     std::snprintf(capture_path, sizeof capture_path, "%s", path);
     capture_frames = frames;
+    capture_pictures = pictures;
     capture_running.store(true, std::memory_order_relaxed);
     capture_asked.store(true, std::memory_order_release);
     return true;
@@ -1846,9 +1847,14 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         dumper.reset();
         auto d = std::make_unique<dump_writer>();
         std::string error;
-        if (d->open(std::string(capture_path), now + 1, capture_frames, std::string{}, REG::REGISTER_COUNT, error)) {
-            std::fprintf(stderr, "[xenos dump] capturing frames %llu-%llu to %s\n", static_cast<unsigned long long>(now + 1),
-                         static_cast<unsigned long long>(now + capture_frames), capture_path);
+        d->pictures = capture_pictures ? capture_frames : 0;
+        if (d->open(std::string(capture_path), now + 1, capture_pictures ? 0 : capture_frames, std::string{}, REG::REGISTER_COUNT, error)) {
+            if (capture_pictures)
+                std::fprintf(stderr, "[xenos dump] capturing %u of the game's pictures from frame %llu to %s\n", capture_frames,
+                             static_cast<unsigned long long>(now + 1), capture_path);
+            else
+                std::fprintf(stderr, "[xenos dump] capturing frames %llu-%llu to %s\n", static_cast<unsigned long long>(now + 1),
+                             static_cast<unsigned long long>(now + capture_frames), capture_path);
             dumper = std::move(d);
             dumper->frontend = true;
         } else {
@@ -1862,7 +1868,8 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         dumper.reset();
         finished(true, "the capture grew past 4 GB and was stopped");
     }
-    if (dumper && dumper->over(now)) {
+    const u64 shown = pictures_shown.load(std::memory_order_relaxed);
+    if (dumper && (dumper->over(now) || dumper->pictures_over(now, shown))) {
         // Its frames dumped: closed (a frontend's capture told it is done).
         std::fprintf(stderr, "[xenos dump] %s: %llu events; %llu of %llu reads changed between the capture's read and the packet's end (dumped as read)\n",
                      dumper->path.c_str(), static_cast<unsigned long long>(dumper->events), static_cast<unsigned long long>(dumper->reads_changed),
@@ -1896,6 +1903,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         // EDRAM as the dump begins, for its replay (edram_seeds): all before it drawn and its
         // resolves in RAM, then the renderer's targets written beside the dump.
         dumper->seeded = true;
+        dumper->shown_from = shown, dumper->frame_from = now;
         dump_written.clear();
         // XBOX360_TARGET_DUMP_AT_DUMP=1: the target dumps' draws counted from the dump's first, as its replay counts
         // them: the live run's targets and the replay's at the same draws, to compare.

@@ -514,6 +514,7 @@ struct imgui_emusyne_app {
     struct xbox_inspector_state *xbox_inspector{};
     // The Render Inspector hotkeys (1 frame, 3 frames): the host renderer keeps the next frames it draws and saves that
     // many, each as the Render Inspector's Save frame does, with no window (console_ui::update_capture shows how it went).
+    // An Xbox 360 game's go to its command processor (render_x360_inspector), all frames in one file.
     struct xbox_capture_state {
         u32 wanted{};
         double asked_at{};

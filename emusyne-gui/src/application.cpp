@@ -10552,8 +10552,8 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
          "Turns the performance overlay on or off. What it shows is Settings > General's Performance numbers and "
          "Frame-time graph."},
         {"Render Inspector: 1 Frame", hotkey::inspector_capture_1,
-         "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
-         "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
+         "An Xbox or Xbox 360 game: saves the next frame it draws for the Render Inspector, with no window open "
+         "(in the inspector folder: a .nvxf and .txt, or the 360's .x3d and .seeds). For reports of what looks wrong."},
         {"Render Inspector: 3 Frames", hotkey::inspector_capture_3, "The same, for the next 3 frames."},
         {"Microphone On/Off", hotkey::mic_toggle,
          "Every microphone (a voice device's, such as the Xbox Communicator's) on or off, as Settings > Audio's "
@@ -20349,9 +20349,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 snprintf(fsys->status_msg, sizeof(fsys->status_msg), "Microphone %s", on ? "on" : "off");
                 fsys->status_msg_time = ImGui::GetTime();
             }
-            // An Xbox game: the next frames its renderer draws, saved for the Render Inspector (take_xbox_capture).
+            // An Xbox or Xbox 360 game: the next frames it draws, saved for the Render Inspector (take_xbox_capture,
+            // render_x360_inspector).
             for (const auto &[action, frames] : {std::pair{hotkey::inspector_capture_1, 1u}, std::pair{hotkey::inspector_capture_3, 3u}})
-                if (hotkey_state.pressed(action) && which == jsm::systems::XBOX && !xbox_capture.wanted) {
+                if (hotkey_state.pressed(action) && (which == jsm::systems::XBOX || which == jsm::systems::XBOX360) && !xbox_capture.wanted) {
                     xbox_capture.wanted = frames;
                     xbox_capture.asked_at = ImGui::GetTime();
                 }

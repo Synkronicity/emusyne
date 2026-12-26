@@ -346,7 +346,7 @@ constexpr hotkey_action hotkey_actions[] = {
     {hotkey::perf_overlay, "Performance overlay",
      "Turns the performance overlay on or off. What it shows is the menu's Performance numbers and Frame-time graph."},
     {hotkey::inspector_capture_1, "Render Inspector: 1 frame",
-     "An Xbox game: saves the next frame it draws for the Render Inspector, in the inspector folder. For reports of "
+     "An Xbox or Xbox 360 game: saves the next frame it draws for the Render Inspector, in the inspector folder. For reports of "
      "what looks wrong."},
     {hotkey::inspector_capture_3, "Render Inspector: 3 frames", "The same, for the next 3 frames."},
     {hotkey::mic_toggle, "Microphone on/off",
