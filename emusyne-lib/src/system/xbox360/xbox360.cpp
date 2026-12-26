@@ -482,7 +482,9 @@ void core::reset() {
         }
         halt_report = real_time;
         yield_last = yield_sleeps = yield_sleep_ticks = {};
-        yield_run = {};
+        yield_run = delay_run = {};
+        delay_polls = delay_began = {};
+        delay_parked = {};
         yield_parked.store(0, std::memory_order_relaxed);
         // XBOX360_PARK_US=n: a park's limit (default 1000 us); 0, no parks (set_wait_ticks). Real time only:
         // the fixed clock's code is left as it is, so its state hashes are unchanged.
@@ -2990,6 +2992,8 @@ void core::set_wait_ticks() {
     // no parks); XBOX360_POLL_CHECK_US (100) how often a poll-parked thread looks at its word,
     // XBOX360_POLL_MOST_US (2000) its longest park; a yield's return to its loop within 200 us.
     yield_ticks = real_time && test_env("XBOX360_YIELD_US") ? hz * us("XBOX360_YIELD_US", 0) / 1'000'000 : 0;
+    // XBOX360_YIELD_SPIN_US: how long a row of zero-length delays spins before its first park with three host threads (50).
+    delay_spin = hz * us("XBOX360_YIELD_SPIN_US", 50) / 1'000'000;
     // The yield sleep's wait (native_call::yield_now). On macOS 200 us by default, with three host threads only
     // (yield_now_by_default: the patch is written where core_mode holds); elsewhere none unless XBOX360_YIELD_NOW_US is
     // set; XBOX360_YIELD_NOW_US=0 turns it off anywhere. The owner's condition for the Mac's default, 2026-12-25: that
@@ -5066,6 +5070,28 @@ u32 poll_load_bytes(u32 load) {
 }
 } // namespace
 
+// Whether the 17559 kernel has another thread to run on this hardware thread's processor now: one standing as its next,
+// or one ready at the running thread's priority, which NtYieldExecution or a zero-length delay switches to. The
+// processor's block is r13; its queues' block at +0x100: +0 the running thread, +4 the next, +0x60 the priorities with
+// ready threads; a thread's priority its byte at +0x70. Anything unreadable counts as a taker (no park).
+bool core::yield_has_taker(const PPC::core &c) {
+    if (!ram) return true;
+    const auto word = [&](u64 ea, u32 &value) {
+        const translation t = translate(ea & ~3ull, access::read);
+        if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE) return false;
+        const u8 *p = ram + t.physical;
+        value = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+        return true;
+    };
+    const u64 queues = static_cast<u32>(c.regs.gpr[13]) + 0x100;
+    u32 running = 0, next = 0, ready = 0, at_priority = 0;
+    if (!word(queues, running) || !word(queues + 4, next) || !word(queues + 0x60, ready) || !running) return true;
+    if (next) return true;
+    if (!word(running + 0x70, at_priority)) return true;
+    const u32 priority = (at_priority >> (8 * (3 - ((running + 0x70) & 3)))) & 0xff;
+    return priority >= 32 || ((ready >> priority) & 1);
+}
+
 // At a zero-length yield (KeDelayExecutionThread's host call): the return addresses on the back chain
 // (the yield's caller, and five frames above), each in the title's image looked at once; one that is a
 // polling loop's (poll_loop_words) gets the poll park's host call over its load.
@@ -5458,7 +5484,8 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                 // interrupt for it, its core's host thread running its sibling or asleep meanwhile. Not a park the
                 // machine's events end (its bit is not in `parked`): they come by the ten thousand a second, and the
                 // loop waits for a time, not for one of them. The time is credited as idle, as a park's is.
-                if (!park_until[th]) {
+                // (Not while the kernel has another thread for this processor: the yield is about to hand it the core.)
+                if (!park_until[th] && !yield_has_taker(c)) {
                     park_began[th] = now;
                     park_until[th] = now + yield_now_ticks;
                     yield_parked.fetch_or(1u << th, std::memory_order_seq_cst);
@@ -5482,7 +5509,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
         // KeDelayExecutionThread(mode, alertable, interval at r5): a zero interval (Sleep(0)) this thread
         // made within a millisecond of its last waits first, an interrupt (its bell) ending the wait.
         u64 yield_credit = 0;
-        if (((yield_ticks && !core_mode) || poll_park) && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
+        if ((yield_ticks || poll_park) && free_running.load(std::memory_order_relaxed) && &cpu() == &c && c.regs.pir < THREADS) {
             const translation t = translate(c.regs.gpr[5], access::read);
             if (t.what == translation::kind::ram && !(t.physical & 7) && t.physical + 8 <= RAM_SIZE) {
                 u64 interval;
@@ -5504,6 +5531,34 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                         const u64 took = host_clock.counter() - now;
                         yield_sleep_ticks[th] += took;
                         yield_credit = slept(th, took);
+                    }
+                    // Three host threads: a Sleep(0) loop the poll park has no site for (its test is a call, or under a
+                    // lock: BioShock 2's worker, three million zero-length delays a second) parks as a yield's
+                    // loop does (yield_now), from the sixteenth in a row: the chain leaves at its next block entry
+                    // (KeDelayExecutionThread has taken no lock yet) and the thread's turns pass it by until the
+                    // wait's end, its decrementer or an interrupt for it. A loop the poll park took since this
+                    // thread's last zero-length delay is the poll park's: its row starts again. And not while the
+                    // kernel has another thread for this processor (yield_has_taker): Sleep(0) is about to run it.
+                    // Only a loop that has spun for a while: a park and its wake cost about 40 us of host time here, so
+                    // a wait that ends sooner is cheaper spun out (Metal Gear Solid V's workers between jobs: parked
+                    // from the sixteenth alone, 2,000 more parks a second and 5% more CPU for nothing). The row is of
+                    // delays less than delay_spin apart (after a park: the park's length), and it parks once it has
+                    // lasted that long; from then on every round parks.
+                    if (yield_ticks && core_mode) {
+                        const u64 apart = delay_parked[th] ? std::max<u64>(host_clock.counter_hz / 1000, 2 * yield_ticks) : delay_spin;
+                        const bool polled = poll_parks[th] != delay_polls[th];
+                        delay_polls[th] = poll_parks[th];
+                        if (!polled && yield_last[th] && now - yield_last[th] < apart) ++delay_run[th];
+                        else delay_run[th] = 0, delay_began[th] = now;
+                        delay_parked[th] = false;
+                        if (delay_run[th] >= 15 && now - delay_began[th] >= delay_spin && !park_until[th] && !yield_has_taker(c)) {
+                            park_began[th] = now;
+                            park_until[th] = now + yield_ticks;
+                            yield_parked.fetch_or(1u << th, std::memory_order_seq_cst);
+                            ci.leave_soon();
+                            ++yield_sleeps[th];
+                            delay_parked[th] = true;
+                        }
                     }
                     yield_last[th] = host_clock.counter();
                 }
