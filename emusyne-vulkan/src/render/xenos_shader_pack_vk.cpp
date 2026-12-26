@@ -854,9 +854,13 @@ VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool 
     } else if (p.building.count(key)) {
         const auto start = clock_type::now();
         // Async: a moment's wait (one nearly done), then the draw goes without it.
-        if (async && !p.changed.wait_for(held, std::chrono::milliseconds(wait_ms), [&] { return !p.building.count(key); })) {
-            not_ready = true;
-            return VK_NULL_HANDLE;
+        if (async) {
+            const bool came = !wait_ms ? false : p.changed.wait_for(held, std::chrono::milliseconds(wait_ms), [&] { return !p.building.count(key); });
+            if (wait_ms && !interp) ++job_now.moments, job_now.moments_without += !came, job_now.moment_ns += nanoseconds(clock_type::now() - start);
+            if (!came) {
+                not_ready = true;
+                return VK_NULL_HANDLE;
+            }
         }
         // Said every 5 s the draw waits (a compile thread stuck would stop the machine: once, a GUI run's
         // first after a build stood still ~11 minutes at a level load, not seen again).
@@ -866,6 +870,7 @@ VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool 
         ++pack_waits;
         const u64 waited = nanoseconds(clock_type::now() - start);
         pack_wait_ns += waited;
+        if (!async) ++job_now.waited, job_now.waited_ns += waited;
         if (waited >= 5'000'000 && stall_lines < 2000) {
             ++stall_lines;
             char stamp[16];
