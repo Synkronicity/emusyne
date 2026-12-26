@@ -70,7 +70,8 @@ struct x360_live_pictures {
         if (shown.sequence != sequence) {
             sequence = shown.sequence;
             x360_picture p;
-            if (renderer.read_display(shown.slot, p.rgba, p.width, p.height)) {
+            // (One is composed at each scan-out, the game's picture new or not.)
+            if (renderer.read_display(shown.slot, p.rgba, p.width, p.height) && (pictures.empty() || p.rgba != pictures.back().rgba)) {
                 if (pictures.size() >= MOST) pictures.erase(pictures.begin());
                 pictures.push_back(std::move(p));
             }
