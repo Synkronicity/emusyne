@@ -7184,6 +7184,10 @@ void core::option_changed(const char *key, i32 value) {
         apply_drive_timing();
         return;
     }
+    if (!std::strcmp(key, "xbox360_unready_draws")) {
+        if (value >= 0 && value <= 1) xenos_gpu.cp.leave_out_unready.store(value == 1, std::memory_order_relaxed);
+        return;
+    }
     if (!std::strcmp(key, "xbox360_poll_park")) {
         if (value >= 0 && value <= 1) poll_park_option = value;
         apply_poll_park();

@@ -595,6 +595,7 @@ u64 xenos_host_renderer::flush_hook(void *context, X::command_list &commands) {
             renderer.retired_out = &s->retired_serial;
             if (!renderer.let_go) renderer.let_go = [s](std::shared_ptr<void> &&done) { s->done_with.give(std::move(done)); };
             renderer.batch_owner = batch;
+            renderer.leave_out_unready = core->leave_out_unready.load(std::memory_order_relaxed);
             result.ok = renderer.draw(*batch, result.stores, result.error);
             renderer.batch_owner.reset();
             s->done_with.give(std::move(batch));

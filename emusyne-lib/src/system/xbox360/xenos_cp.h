@@ -77,6 +77,8 @@ struct core {
     // The game's shader pack folder, which a host renderer takes as it attaches (the GUI's under its
     // settings folder, as the inspector's captures are; empty: none).
     std::string shader_pack_folder;
+    // Draws whose pipelines are not built yet are left out until they are, nothing waiting ("xbox360_unready_draws").
+    std::atomic<bool> leave_out_unready{false};
     // For a frontend's metrics, read from its own thread: draws and resolves recorded, and the
     // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
     // machine at each frame's scan-out): the guest's frames, as its Present lands there.
