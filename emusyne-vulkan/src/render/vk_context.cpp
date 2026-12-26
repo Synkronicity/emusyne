@@ -521,6 +521,22 @@ bool vk_context::create_logical_device() {
         dr.pNext = &local_en;
     }
 
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    if (device_ext_available(phys, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && device_ext_available(phys, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT links{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &links};
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &library_en};
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        fast_link = library_en.graphicsPipelineLibrary && links.graphicsPipelineLibraryFastLinking;
+        if (fast_link) {
+            exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+            exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+            library_en.pNext = dr.pNext;
+            dr.pNext = &library_en;
+        }
+    }
+
     VkPhysicalDeviceMultiviewFeatures multiview_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
     multiview_en.multiview = VK_TRUE;
     if (want_multiview) {

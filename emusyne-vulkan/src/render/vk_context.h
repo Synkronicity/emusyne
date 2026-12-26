@@ -59,6 +59,9 @@ struct vk_context {
     // VK_KHR_dynamic_rendering_local_read: a fragment reads the colour attachment's pixel it draws;
     // framebuffer fetch on Metal.
     bool local_read{};
+    // VK_EXT_graphics_pipeline_library where the driver links fast (graphicsPipelineLibraryFastLinking): the parts of a pipeline built
+    // apart and joined in microseconds (xenos_renderer's halves).
+    bool fast_link{};
     // VK_EXT_metal_objects: images shared with another device through their Metal textures.
     bool metal_objects{};
     // VK_KHR_multiview, core in 1.1: a pass draws two views into an image's two layers at once.

@@ -295,6 +295,27 @@ private:
     static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
     // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
+    // A pipeline in parts, where the driver links them fast (vk_context::fast_link): its vertex half (the vertex shader and the
+    // rasterizer) and its pixel half (the pixel shader and the depth state) are built by the pack's threads, each once for all the
+    // pipelines that hold it; the vertex input and the outputs hold no shader. A draw whose whole pipeline is not built links the four
+    // (0.01 ms on RADV, where the whole takes 40 at the median) and goes on with that until the whole one is in. XBOX360_FAST_LINK=0:
+    // none of this; =only: the linked ones for good, no whole one built (what the missing optimization across them costs).
+    enum part : u8 { WHOLE, VERTEX_INPUT, VERTEX_HALF, PIXEL_HALF, OUTPUTS };
+    u8 fast_linking{}; // 0 off, 1 on, 2 only
+    [[nodiscard]] static u64 part_key(const recipe &r, part which);
+    [[nodiscard]] bool draws_pixels(const recipe &r, u32 unblended) const; // false: no pixel shader in its pipeline (no_pixel_stage)
+    VkPipeline make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const;
+    // The recipe's pipeline linked from its halves, or nothing where one is not built (`ask`: queued then, in front of everything).
+    VkPipeline linked_pipeline(const recipe &r, u64 key, bool ask);
+    VkPipeline link_halves(const recipe &r, VkRenderPass pass, u32 unblended, VkPipeline vertex, VkPipeline pixel);
+    struct linked_one {
+        VkPipeline p{};
+        u64 seen{};   // batch_builds when its whole pipeline was last looked for
+    };
+    std::unordered_map<u64, linked_one> linked;
+    std::unordered_map<u64, VkPipeline> small_parts;
+    u64 batch_builds{}; // pack_builds() as the batch began: a whole pipeline takes a linked one's place at a batch's first draw with it, not later
+    u64 links_made{}, link_ns{}, link_draws{}, link_plain_draws{}, links_without{};
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
                              VkPipelineCache cache, VkPipelineLayout with = VK_NULL_HANDLE) const;
     // The targets of a recipe the device cannot blend into while it asks to blend (reported).
@@ -317,6 +338,11 @@ private:
     // too, as with `wait_pending`.
     VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2, bool wait_pending = false);
     void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
+    // A pipeline the pack's threads have built, taken; nothing else asked (no job moved, no wait).
+    VkPipeline pack_built(u64 key);
+    [[nodiscard]] u64 pack_builds() const; // how many those threads have built (no lock)
+    // A half from the pack's threads, or nothing; `ask`: queued in front where it is not known.
+    VkPipeline pack_half(const recipe &r, part which, VkRenderPass pass, u32 unblended, bool ask);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are

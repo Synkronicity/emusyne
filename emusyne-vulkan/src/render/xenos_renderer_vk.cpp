@@ -1069,6 +1069,10 @@ bool xenos_renderer::setup(vk_context *context) {
                         properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         const char *early = std::getenv("XBOX360_EARLY_TESTS");
         tests_early = early ? early[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK;
+        // Mesa's RADV alone by itself: another driver may link as fast (NVIDIA's says so), but what a linked pipeline costs its GPU, and
+        // that its pictures are the same, has been seen on RADV only. XBOX360_FAST_LINK=1: wherever the driver has it.
+        const char *link = std::getenv("XBOX360_FAST_LINK");
+        fast_linking = !vk->fast_link || (link ? link[0] == '0' : driver.driverID != VK_DRIVER_ID_MESA_RADV) ? 0 : link && link[0] == 'o' ? 2 : 1;
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
         // A view's picture of four 8:8:8:8 samples averaged is written as the host's own resolve averages them (xenos_resolve.comp):
@@ -1849,6 +1853,10 @@ void xenos_renderer::teardown() {
     view_dests.clear();
     ++edram_generation;
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
+    for (auto &[key, one] : linked) vkDestroyPipeline(device, one.p, nullptr);
+    for (auto &[key, p] : small_parts) vkDestroyPipeline(device, p, nullptr);
+    linked.clear();
+    small_parts.clear();
     pipelines.clear();
     for (auto &[key, m] : modules) vkDestroyShaderModule(device, m, nullptr);
     modules.clear();
@@ -3508,6 +3516,37 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     // whose recipe the pack keeps now).
     const bool async = pipeline_async && async_pipelines && pack && !r.wire;
     bool not_ready = false;
+    if (fast_linking && async) {
+        const auto at = linked.find(key);
+        if (fast_linking == 1 && (at == linked.end() || at->second.seen != batch_builds)) {
+            if (const VkPipeline p = pack_built(key)) {
+                pack_note(r, *c.vs, *c.ps);
+                return pipelines[key] = p;
+            }
+            if (at != linked.end()) at->second.seen = batch_builds;
+        }
+        if (at != linked.end()) {
+            ++link_draws;
+            return at->second.p;
+        }
+        pack_ahead(c, in_pass); // the whole one queued where the pack does not know it, its halves in front of everything
+        pack_note(r, *c.vs, *c.ps);
+        if (const VkPipeline p = linked_pipeline(r, key, true)) {
+            ++link_draws;
+            return p;
+        }
+        // The one without early tests draws the same pixels: whole, where it is at hand.
+        if (r.depth_export & EARLY_TESTS) {
+            recipe plain = r;
+            plain.depth_export &= ~EARLY_TESTS;
+            const u64 plain_key = plain.key();
+            if (const auto found = pipelines.find(plain_key); found != pipelines.end()) return found->second;
+            if (const VkPipeline p = pack_built(plain_key)) return pipelines[plain_key] = p;
+        }
+        ++links_without;
+        pipeline_not_ready = true;
+        return VK_NULL_HANDLE;
+    }
     // Its tests early: the pipeline without them draws the same pixels (the tests after the shader). Where that one is at
     // hand (a pack of before the early tests holds it) it draws until its own is built, with no moment's wait for that.
     VkPipeline plain_pipeline = VK_NULL_HANDLE;
@@ -3560,7 +3599,15 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         error = "xenos renderer: a render pass could not be made";
         return VK_NULL_HANDLE;
     }
-    const VkPipeline p = make_pipeline(r, vs, ps, pass, unblended_of(r), pipeline_cache);
+    VkPipeline p{};
+    if (fast_linking == 2 && !r.wire) {
+        // XBOX360_FAST_LINK=only where the draws build their own (a replay): the same halves, made and linked here.
+        const u32 unblended = unblended_of(r);
+        VkPipeline halves[2] = {make_part(r, VERTEX_HALF, vs, pass, unblended, pipeline_cache),
+                                make_part(r, PIXEL_HALF, draws_pixels(r, unblended) ? ps : VK_NULL_HANDLE, pass, unblended, pipeline_cache)};
+        if (halves[0] && halves[1]) p = link_halves(r, pass, unblended, halves[0], halves[1]);
+        for (const VkPipeline half : halves) vkDestroyPipeline(device, half, nullptr);
+    } else p = make_pipeline(r, vs, ps, pass, unblended_of(r), pipeline_cache);
     if (!p) {
         error = "xenos renderer: a draw's pipeline could not be made";
         return VK_NULL_HANDLE;
@@ -3980,6 +4027,133 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
                 std::fclose(f);
             }
         }
+    return p;
+}
+
+u64 xenos_renderer::part_key(const recipe &r, part which) {
+    u64 h = 0xcbf29ce484222325ull ^ which;
+    const auto add = [&](std::initializer_list<u64> values) {
+        for (const u64 v : values) h = (h ^ v) * 0x100000001b3ull, h ^= h >> 31;
+    };
+    if (which == VERTEX_INPUT) {
+        add({r.prim, r.restart});
+        return h;
+    }
+    add({r.mode, r.msaa, r.color[0], r.color[1], r.color[2], r.color[3]});
+    if (which == VERTEX_HALF) add({r.vs, r.prim == 8, r.depth_export & GUARDS_KNOWN, r.vs_guards, r.depth, r.prim, r.wire});
+    if (which == PIXEL_HALF) {
+        add({r.ps, r.interpolators, r.param_gen, r.depth_export, r.ps_guards, r.depth, r.mask});
+        for (const u16 f : r.fetches) add({f});
+    }
+    if (which == OUTPUTS) add({r.blend[0], r.blend[1], r.blend[2], r.blend[3], r.mask, r.depth_export});
+    return h;
+}
+
+bool xenos_renderer::draws_pixels(const recipe &r, u32 unblended) const {
+    if (!no_pixel_stage || !(r.depth_export & EARLY_TESTS)) return true;
+    const fixed_state fixed = fixed_state_of(r, unblended);
+    for (u32 i = 0; i < fixed.attachment_count; ++i)
+        if (fixed.attachments[i].colorWriteMask) return true;
+    return false;
+}
+
+VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const {
+    const fixed_state fixed = fixed_state_of(r, unblended);
+    VkGraphicsPipelineLibraryCreateInfoEXT library{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, module, "main", nullptr};
+    VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = fixed.topology;
+    assembly.primitiveRestartEnable = fixed.restart;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = samples_of(r.msaa);
+    multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
+    xenos_2x_sample_positions positions;
+    positions.apply(vk, multisample);
+    VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blending.attachmentCount = fixed.attachment_count;
+    blending.pAttachments = fixed.attachments.data();
+    // (make_pipeline's.)
+    static constexpr VkDynamicState STATES[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                                VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                                VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = static_cast<u32>(std::size(STATES));
+    dynamic.pDynamicStates = STATES;
+    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &library};
+    gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    gi.pDynamicState = &dynamic;
+    switch (which) {
+        case VERTEX_INPUT:
+            library.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT;
+            gi.pVertexInputState = &vertex_input;
+            gi.pInputAssemblyState = &assembly;
+            break;
+        case VERTEX_HALF:
+            library.flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+            stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+            gi.pViewportState = &viewport;
+            gi.pRasterizationState = &fixed.raster;
+            break;
+        case PIXEL_HALF:
+            library.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+            gi.pDepthStencilState = &fixed.depth_stencil;
+            gi.pMultisampleState = &multisample;
+            break;
+        case OUTPUTS:
+            library.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+            gi.pColorBlendState = &blending;
+            gi.pMultisampleState = &multisample;
+            break;
+        case WHOLE: return VK_NULL_HANDLE;
+    }
+    if (module) gi.stageCount = 1, gi.pStages = &stage;
+    if (which != VERTEX_INPUT) gi.layout = layout, gi.renderPass = pass;
+    VkPipeline p{};
+    return vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
+}
+
+VkPipeline xenos_renderer::linked_pipeline(const recipe &r, u64 key, bool ask) {
+    if (const auto found = linked.find(key); found != linked.end()) return found->second.p;
+    formats color{};
+    for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+    const VkRenderPass pass = pass_for(color, r.msaa);
+    if (!pass) return VK_NULL_HANDLE;
+    const u32 unblended = unblended_of(r);
+    // (Both asked for, whichever is missing.)
+    const VkPipeline vertex = pack_half(r, VERTEX_HALF, pass, unblended, ask), pixel = pack_half(r, PIXEL_HALF, pass, unblended, ask);
+    if (!vertex || !pixel) {
+        // Without the early tests the draw's pixels are the same: those halves will do where they are built.
+        if (!vertex || !(r.depth_export & EARLY_TESTS)) return VK_NULL_HANDLE;
+        recipe plain = r;
+        plain.depth_export &= ~EARLY_TESTS;
+        const VkPipeline p = linked_pipeline(plain, plain.key(), false);
+        link_plain_draws += p != VK_NULL_HANDLE;
+        return p;
+    }
+    const VkPipeline p = link_halves(r, pass, unblended, vertex, pixel);
+    if (p) linked[key] = {p, batch_builds};
+    return p;
+}
+
+VkPipeline xenos_renderer::link_halves(const recipe &r, VkRenderPass pass, u32 unblended, VkPipeline vertex, VkPipeline pixel) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto small = [&](part which) {
+        auto [at, fresh] = small_parts.try_emplace(part_key(r, which));
+        if (fresh) at->second = make_part(r, which, VK_NULL_HANDLE, pass, unblended, VK_NULL_HANDLE);
+        return at->second;
+    };
+    const VkPipeline parts[4] = {small(VERTEX_INPUT), vertex, pixel, small(OUTPUTS)};
+    if (!parts[0] || !parts[3]) return VK_NULL_HANDLE;
+    VkPipelineLibraryCreateInfoKHR from{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, nullptr, 4, parts};
+    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &from};
+    gi.layout = layout;
+    VkPipeline p{};
+    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    ++links_made;
+    link_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     return p;
 }
 
@@ -8206,6 +8380,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
     } last_drops{drop_kept, commands};
     beside.wait();
+    batch_builds = pack_builds();
     if (pack)
         for (size_t n = commands.size(); n-- > 0;)
             if (!ahead[n] && commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
