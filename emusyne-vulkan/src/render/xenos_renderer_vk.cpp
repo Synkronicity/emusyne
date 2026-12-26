@@ -3485,7 +3485,11 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         plain_key = plain.key();
         if (const auto found = pipelines.find(plain_key); found != pipelines.end()) plain_pipeline = found->second;
     }
-    if (const VkPipeline p = pack_take(key, async, not_ready, false, plain_pipeline ? 0 : 2)) {
+    // One a compile thread is building is waited for a moment only where the draw would be left out. With the interpreter
+    // it is drawn meanwhile: a pipeline takes tens to hundreds of ms to build, so the moment ended without it for nearly
+    // every draw, and each draw of a state being built waited one (2 ms asked last 13-16 ms on Windows: five draws of
+    // such states a batch held Far Cry 3's first scene at ten pictures a second while its pipelines were built).
+    if (const VkPipeline p = pack_take(key, async, not_ready, false, plain_pipeline || interp_mode ? 0 : 2)) {
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         return pipelines[key] = p;
     }
