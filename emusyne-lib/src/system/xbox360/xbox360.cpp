@@ -2988,10 +2988,22 @@ void core::set_wait_ticks() {
         const char *v = test_env(name);
         return v ? std::strtoull(v, nullptr, 10) : fallback;
     };
-    // XBOX360_YIELD_US: the yield sleep (0, none); XBOX360_PARK_US: the GPU wait's park's limit (1000; 0,
-    // no parks); XBOX360_POLL_CHECK_US (100) how often a poll-parked thread looks at its word,
-    // XBOX360_POLL_MOST_US (2000) its longest park; a yield's return to its loop within 200 us.
-    yield_ticks = real_time && test_env("XBOX360_YIELD_US") ? hz * us("XBOX360_YIELD_US", 0) / 1'000'000 : 0;
+    // XBOX360_PARK_US: the GPU wait's park's limit (1000; 0, no parks); XBOX360_POLL_CHECK_US (100) how often a
+    // poll-parked thread looks at its word, XBOX360_POLL_MOST_US (2000) its longest park; a yield's return to its loop
+    // within 200 us.
+    // XBOX360_YIELD_US: a zero-length delay's wait (native_call::delay_yield). On macOS 200 us by default, with three
+    // host threads only (yield_by_default: six host threads there are as they were); elsewhere none unless it is set;
+    // XBOX360_YIELD_US=0 turns it off anywhere. The owner's condition as for the yield's below: no game slower. On an M4
+    // over the 29 discs (X360_SWEEP.md, s16): BioShock 2 1.41 -> 1.15 cores, Dishonored 1.03 -> 0.87, Mass Effect 2
+    // 1.36 -> 1.15, BioShock Infinite 1.31 -> 1.20, Mass Effect and Ridge Racer 6 4% less, no game that parks more
+    // than 3% up, no 5 s step lower in any.
+#if defined(__APPLE__)
+    constexpr u64 yield_default_us = 200;
+#else
+    constexpr u64 yield_default_us = 0;
+#endif
+    yield_by_default = !test_env("XBOX360_YIELD_US") && yield_default_us != 0;
+    yield_ticks = real_time ? hz * us("XBOX360_YIELD_US", yield_default_us) / 1'000'000 : 0;
     {
         const char *l = test_env("XBOX360_YIELD_LAX");
         yield_lax = !(l && l[0] == '0');
@@ -4345,7 +4357,7 @@ void core::apply_guest_patches() {
         if (host_calls_off && std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return (w.second >> 26) == (PPC::HOST_CALL >> 26); }))
             continue;
         // The yield's patch only where it can act: real time, XBOX360_YIELD_US set or the poll park on.
-        if (!yield_ticks && !poll_park &&
+        if ((!yield_ticks || (yield_by_default && !core_mode)) && !poll_park &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::delay_yield); }))
             continue;
         // (Written once free running has begun, the kernel's image in RAM before that. With three host threads the thread's
@@ -5546,7 +5558,7 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                         poll_yield_sp[th] = c.regs.gpr[1];
                         poll_find(c);
                     }
-                    const bool looping = yield_ticks && !core_mode && yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000;
+                    const bool looping = yield_ticks && !yield_by_default && !core_mode && yield_last[th] && now - yield_last[th] < host_clock.counter_hz / 1000;
                     if (looping) {
                         free_wait(th, now + yield_ticks);
                         ++yield_sleeps[th];
