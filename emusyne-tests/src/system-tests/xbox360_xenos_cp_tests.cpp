@@ -2,6 +2,7 @@
 // ring, the read pointer written back with swap mode 2, the micro-engine released) and fed PM4
 // packets as Direct3D writes them: register writes, an indirect buffer, MEM_WRITE, scratch
 // writeback, a coherency request, and a WAIT_REG_MEM that holds the ring until memory changes.
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -43,9 +44,67 @@ u32 mmio_read(XBOX360::XENOS::core &cp, u32 index) {
 u32 type0(u32 reg, u32 count) { return ((count - 1) << 16) | reg; }
 u32 type3(u32 op, u32 count) { return 0xc0000000u | ((count - 1) << 16) | (op << 8); }
 
+// The pictures of surfaces resolved in EDRAM strips, each strip to its own first tile's address.
+void strip_tests() {
+    using namespace XBOX360::XENOS;
+    constexpr u32 AT = 0x13884000, BAND = 11 * 40 * 4096; // 352 rows of a surface 1280 wide
+    const auto resolve = [](std::vector<pending_surface> &list, u32 at, u32 pitch, u32 height, u32 w, u32 h, bool band = false) {
+        pending_surface p;
+        const u32 across = pitch / 32;
+        p.begin = at, p.end = at + (((h + 31) / 32 - 1) * across + (band ? across : (w + 31) / 32)) * 4096;
+        p.pitch = pitch, p.height = height, p.rect_w = w, p.rect_h = h, p.endian = 2, p.picture = p.kept = p.gpu = true;
+        const strip_place strip = place_strip(list, p);
+        note_rects(list, p, strip);
+        std::erase_if(list, [&](const pending_surface &q) { return q.begin == at; });
+        list.push_back(p);
+        return strip;
+    };
+    const auto linked = [](const std::vector<pending_surface> &list, u32 at, u32 w, u32 h) {
+        const auto q = std::find_if(list.rbegin(), list.rend(), [&](const pending_surface &p) { return p.begin == at; });
+        return q != list.rend() && q->rects_n && rects_cover(*q, w, h);
+    };
+    {
+        std::vector<pending_surface> list;
+        resolve(list, AT, 1280, 704, 1280, 352);
+        check(!linked(list, AT, 1280, 704), "strips: the first alone is not the surface");
+        const strip_place second = resolve(list, AT + BAND, 1280, 704, 1280, 352);
+        check(second.of == AT + 1 && !second.x && second.y == 352, "strips: one under the other");
+        check(linked(list, AT, 1280, 704), "strips: both are the surface");
+        auto over = list;
+        resolve(over, AT + BAND + 0x40000, 640, 64, 640, 64);
+        check(!linked(over, AT, 1280, 704), "strips: another resolve over the second alone");
+        over = list;
+        written_over(over, AT + BAND + 0x40000, AT + BAND + 0x41000);
+        check(!linked(over, AT, 1280, 704), "strips: a write over the second alone");
+        over = list;
+        resolve(over, AT, 1280, 704, 1280, 352);
+        check(linked(over, AT, 1280, 704), "strips: the first again, the second still there");
+        resolve(over, AT + BAND + 0x40000, 640, 64, 640, 64);
+        check(!linked(over, AT, 1280, 704), "strips: the first again, then another resolve over the second alone");
+        over = list;
+        resolve(over, AT + 2 * BAND, 640, 64, 640, 64);
+        check(linked(over, AT, 1280, 704), "strips: another resolve behind the surface");
+    }
+    {
+        // Side by side, three surfaces one behind the other (Far Cry 3's).
+        std::vector<pending_surface> list;
+        for (u32 n = 0; n < 3; ++n) resolve(list, AT + n * 2 * BAND, 1280, 704, 864, 704);
+        for (u32 n = 0; n < 3; ++n) {
+            const strip_place second = resolve(list, AT + n * 2 * BAND + 27 * 4096, 1280, 704, 416, 704, n == 2);
+            check(second.of == AT + n * 2 * BAND + 1 && second.x == 864 && !second.y, "strips: side by side");
+        }
+        for (u32 n = 0; n < 3; ++n) check(linked(list, AT + n * 2 * BAND, 1280, 704), "strips: each surface behind the other");
+        resolve(list, AT + 6 * BAND, 640, 352, 640, 352);
+        check(linked(list, AT + 4 * BAND, 1280, 704), "strips: another resolve in the rest of the last one's band");
+        check(!resolve(list, AT + 27 * 4096, 1312, 704, 416, 704).of, "strips: another pitch");
+        check(!linked(list, AT, 1280, 704), "strips: another pitch over the second alone");
+    }
+}
+
 } // namespace
 
 int main() {
+    strip_tests();
     XBOX360::XENOS::core cp;
     cp.reset();
     cp.port.ram = ram.data();

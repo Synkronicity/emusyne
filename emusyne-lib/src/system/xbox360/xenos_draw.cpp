@@ -1798,32 +1798,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                                           ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
                 if (q && q->picture && q->rects_n && order && pictured_as(*q) && pitch == q->pitch &&
                     width <= q->pitch && height <= q->height) {
-                    // The rectangles' union over [0, width) x [0, height): each cell between their edges covered.
-                    std::array<u32, 18> xs{}, ys{};
-                    u32 nx = 0, ny = 0;
-                    xs[nx++] = 0, xs[nx++] = width, ys[ny++] = 0, ys[ny++] = height;
-                    for (u32 i = 0; i < q->rects_n; ++i) {
-                        const auto &r = q->rects[i];
-                        xs[nx++] = std::min<u32>(r[0], width), xs[nx++] = std::min<u32>(r[0] + r[2], width);
-                        ys[ny++] = std::min<u32>(r[1], height), ys[ny++] = std::min<u32>(r[1] + r[3], height);
-                    }
-                    std::sort(xs.begin(), xs.begin() + nx);
-                    std::sort(ys.begin(), ys.begin() + ny);
-                    bool covered = true;
-                    for (u32 i = 0; i + 1 < nx && covered; ++i) {
-                        if (xs[i] == xs[i + 1]) continue;
-                        for (u32 j = 0; j + 1 < ny && covered; ++j) {
-                            if (ys[j] == ys[j + 1]) continue;
-                            const u32 cx = xs[i], cy = ys[j];
-                            bool in = false;
-                            for (u32 k = 0; k < q->rects_n && !in; ++k) {
-                                const auto &r = q->rects[k];
-                                in = cx >= r[0] && cx < u32{r[0]} + r[2] && cy >= r[1] && cy < u32{r[1]} + r[3];
-                            }
-                            covered = in;
-                        }
-                    }
-                    if (covered) {
+                    if (rects_cover(*q, width, height)) {
                         link = q;
                         reversed = texture_endian != q->endian;
                     }
@@ -2558,6 +2533,16 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
                                             "macro tiles on from its rows' (inferred)");
             const u32 last = ((out.rect_y + out.rect_h - 1) >> 5) * (aligned_pitch >> 5) + ((out.rect_x + out.rect_w - 1) >> 5);
             dest_bytes = std::max(dest_bytes, (last + 1) << (10 + dest_log2));
+        } else if (dest_log2 >= 2 && !past_height) {
+            // A strip's last band ends with its own last tile (from 4 bytes a texel on, each 32x32 tile's bytes lie together): the
+            // whole band from a strip's base runs on past its surface. Far Cry 3's surfaces lie one behind the other: each one's
+            // second strip counted as written over the next one's first tiles, and dropped what was pending there.
+            const u32 last = ((out.rect_y + out.rect_h - 1) >> 5) * (aligned_pitch >> 5) + ((out.rect_x + out.rect_w - 1) >> 5);
+            const u32 written = (last + 1) << (10 + dest_log2), dest = out.reg(CTX::RB_COPY_DEST_BASE);
+            static const bool strips = !(test_env("XBOX360_STRIP_PICTURES") && test_env("XBOX360_STRIP_PICTURES")[0] == '0');
+            if (strips && written < dest_bytes &&
+                std::ranges::any_of(unsettled, [&](const auto &p) { return u64{dest} + written < p.end && u64{dest} + dest_bytes > p.begin; }))
+                dest_bytes = written;
         }
         // Into the renderer's GPU copy of its destination too (every kind allowed above): a texture
         // read from it before it is in RAM is decoded there (texture_pending). Over pending
@@ -2642,6 +2627,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // only where the rectangle lies within it and the surface is no larger than 2560x2560.
         static const bool depth_pictures = !(test_env("XBOX360_DEPTH_PICTURES") && test_env("XBOX360_DEPTH_PICTURES")[0] == '0');
         const bool depth_picture = depth_source && depth_pictures && out.gpu_memory && !(out.reg(CTX::RB_COPY_DEST_INFO) & 8);
+        out.strip_of = 0;
         out.keep_picture = (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
                            out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }
@@ -2733,6 +2719,88 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
             if ((named[first + i / 4] >> (i & 3)) & 1) s->constant_words.push_back(static_cast<u16>(at));
     return s;
 }
+strip_place place_strip(std::span<const pending_surface> pending, const pending_surface &p) {
+    // A tiled surface of 4-byte texels lies in memory by whole 32x32 tiles of 4 KB, row by row, and a texel's place in its tile
+    // hangs on its x and y within the tile alone: an address whole tiles past a surface's is its texel (32 * tx, 32 * ty).
+    strip_place at;
+    if (!p.picture || !p.pitch) return at;
+    const u32 across = (p.pitch + 31) / 32;
+    for (const auto &q : pending) {
+        if (!q.picture || q.hollow || q.begin >= p.begin || q.pitch != p.pitch || q.endian != p.endian || q.is_float != p.is_float || q.depth != p.depth ||
+            q.swap != p.swap || q.source != p.source || ((p.begin - q.begin) & 4095) || (at.of && q.begin >= at.of - 1))
+            continue;
+        const u32 tiles = (p.begin - q.begin) >> 12, x = tiles % across * 32, y = tiles / across * 32;
+        if (x + p.rect_x + p.rect_w <= q.pitch && y + p.rect_y + p.rect_h <= q.height) at = {q.begin + 1, x, y};
+    }
+    return at;
+}
+
+static void add_rect(pending_surface &to, u32 x, u32 y, u32 w, u32 h, u32 end) {
+    if (to.rects_n == to.rects.size()) {
+        std::copy(to.rects.begin() + 1, to.rects.end(), to.rects.begin());
+        --to.rects_n;
+    }
+    to.rects[to.rects_n++] = {static_cast<u16>(x), static_cast<u16>(y), static_cast<u16>(w), static_cast<u16>(h)};
+    to.rects_end = std::max(to.rects_end, end);
+}
+
+static void drop_rects(pending_surface &q, u32 begin, u32 end) {
+    if (q.begin < end && q.rects_end > begin) q.rects_n = 0, q.rects_end = 0;
+}
+
+void note_rects(std::vector<pending_surface> &pending, pending_surface &p, const strip_place &strip) {
+    // The end of the rectangle's last tile, of 4 KB: `end` may be its whole last band's.
+    const u32 written = p.begin + ((((p.rect_y + p.rect_h - 1) >> 5) * ((p.pitch + 31) / 32) + ((p.rect_x + p.rect_w - 1) >> 5) + 1) << 12);
+    const auto one_picture = [&](const pending_surface &q) {
+        return p.picture && q.picture && q.begin == p.begin && q.pitch == p.pitch && q.height == p.height && q.endian == p.endian &&
+               q.is_float == p.is_float && q.depth == p.depth && q.swap == p.swap;
+    };
+    pending_surface *prior = nullptr, *whole = nullptr;
+    for (auto &q : pending) {
+        if (q.begin == p.begin) prior = &q;
+        if (strip.of && q.begin == strip.of - 1) whole = q.picture && !q.hollow ? &q : nullptr;
+    }
+    for (auto &q : pending)
+        if (&q != whole && !one_picture(q)) drop_rects(q, p.begin, p.end);
+    if (whole) {
+        add_rect(*whole, strip.x + p.rect_x, strip.y + p.rect_y, p.rect_w, p.rect_h, written);
+        whole->unlike |= p.unlike;
+    }
+    p.rects_n = 0, p.rects_end = 0;
+    if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.rects_end = prior->rects_end, p.unlike |= prior->unlike;
+    if (p.picture) add_rect(p, p.rect_x, p.rect_y, p.rect_w, p.rect_h, written);
+}
+
+void written_over(std::vector<pending_surface> &pending, u32 begin, u32 end) {
+    for (auto &q : pending) drop_rects(q, begin, end);
+}
+
+bool rects_cover(const pending_surface &q, u32 width, u32 height) {
+    // Their union over [0, width) x [0, height): each cell between their edges covered.
+    std::array<u32, 18> xs{}, ys{};
+    u32 nx = 0, ny = 0;
+    xs[nx++] = 0, xs[nx++] = width, ys[ny++] = 0, ys[ny++] = height;
+    for (u32 i = 0; i < q.rects_n; ++i) {
+        const auto &r = q.rects[i];
+        xs[nx++] = std::min<u32>(r[0], width), xs[nx++] = std::min<u32>(r[0] + r[2], width);
+        ys[ny++] = std::min<u32>(r[1], height), ys[ny++] = std::min<u32>(r[1] + r[3], height);
+    }
+    std::sort(xs.begin(), xs.begin() + nx);
+    std::sort(ys.begin(), ys.begin() + ny);
+    for (u32 i = 0; i + 1 < nx; ++i) {
+        if (xs[i] == xs[i + 1]) continue;
+        for (u32 j = 0; j + 1 < ny; ++j) {
+            if (ys[j] == ys[j + 1]) continue;
+            const u32 cx = xs[i], cy = ys[j];
+            if (std::none_of(q.rects.begin(), q.rects.begin() + q.rects_n, [&](const auto &r) {
+                    return cx >= r[0] && cx < u32{r[0]} + r[2] && cy >= r[1] && cy < u32{r[1]} + r[3];
+                }))
+                return false;
+        }
+    }
+    return true;
+}
+
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
     const u64 h = shader_hash(pixel, words);
     static std::mutex lock;
