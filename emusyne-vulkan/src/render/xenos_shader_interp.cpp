@@ -1,5 +1,6 @@
 #include "xenos_shader_interp.h"
 
+#include <algorithm>
 #include <array>
 
 namespace UCODE = XBOX360::XENOS::UCODE;
@@ -35,6 +36,19 @@ u32 selectors(const std::array<u8, 4> &select) {
 }
 
 } // namespace
+
+u32 weight(const UCODE::program &program) {
+    u64 total = 0, times = 1;
+    std::vector<u64> outer;
+    for (const auto &st : program.steps) {
+        total += times;
+        if (st.what == UCODE::step::kind::loop_start) {
+            outer.push_back(times);
+            if (st.loop == UCODE::DO_WHILE) times = std::min<u64>(times * DO_WHILE_TURNS, 256);
+        } else if (st.what == UCODE::step::kind::loop_end && !outer.empty()) times = outer.back(), outer.pop_back();
+    }
+    return static_cast<u32>(std::min<u64>(total, ~0u));
+}
 
 bool encode(const UCODE::program &program, std::vector<u32> &out, std::string &why) {
     const bool pixel = program.pixel;
@@ -77,11 +91,8 @@ bool encode(const UCODE::program &program, std::vector<u32> &out, std::string &w
         w[0] = static_cast<u32>(st.what) | (st.predicated ? 1u : 0u) << 3 | (st.condition ? 1u : 0u) << 4 | (st.never ? 1u : 0u) << 5 |
                (st.neutral ? 1u : 0u) << 6 | (st.repeat ? 1u : 0u) << 7 | (st.loop_break ? 1u : 0u) << 8 | (st.save & 15u) << 9 |
                (st.loop & 31u) << 13 | guard << 18;
+        if (st.what == UCODE::step::kind::loop_start && st.loop == UCODE::DO_WHILE) w[0] |= 1u << 26;
         w[1] = st.saved | static_cast<u32>(st.saved_want) << 16;
-        if ((st.what == UCODE::step::kind::loop_start || st.what == UCODE::step::kind::loop_end) && st.loop == UCODE::DO_WHILE) {
-            why = "a do-while (a jump back on the predicate)";
-            return false;
-        }
         switch (st.what) {
             case UCODE::step::kind::loop_start: w[2] = loop_end[n]; break;
             case UCODE::step::kind::vertex_fetch: {
