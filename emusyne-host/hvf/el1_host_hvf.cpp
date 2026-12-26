@@ -313,6 +313,8 @@ struct vcpu_signals {
     int queue{-1};
     // Its timed sleeps may end late (set_lax_sleep): the whole wait on the timer, no spin before the deadline.
     std::atomic<bool> lax{};
+    // How early its precise sleeps set their timer (host ticks; 0: not yet set, the most): its own thread's alone.
+    uint64_t margin{};
 };
 static vcpu_signals signals[max_vcpus];
 
@@ -385,14 +387,28 @@ static int make_wake_queue() {
 // for good, and the caller's QoS must stay. A critical kqueue timer still ends ~20-30 us late (a
 // plain timed wait: half its length late), so the sleep ends a margin early and the vCPU spins the
 // rest, a wake ending that too.
-static uint64_t spin_margin_ticks() {
-    static const uint64_t ticks = [] {
-        mach_timebase_info_data_t timebase{};
-        mach_timebase_info(&timebase);
-        return 60'000ull * timebase.denom / timebase.numer;
+static uint64_t ticks_of_ns(uint64_t ns) {
+    static const mach_timebase_info_data_t timebase = [] {
+        mach_timebase_info_data_t t{};
+        mach_timebase_info(&t);
+        return t;
     }();
-    return ticks;
+    return ns * timebase.denom / timebase.numer;
 }
+// The margin: 60 us at most, and each vCPU's own follows how late its timer has been ending (vcpu_signals::margin):
+// the lateness of each timed wake and 8 us, held and let down a thirty-second a sleep, 12 us at least. A timer that
+// ends 11 us late was given 60, and 49 us of every precise sleep were spun: on a 360, 1,200 such sleeps a second
+// (the clock's thread a thousand of them), 0.06 of a host core; 14 us and 0.017 with the margin following.
+// EL1_SPIN_MARGIN_US=n: n fixed (60: as before).
+static const int64_t fixed_spin_margin_us = [] {
+    const char *e = getenv("EL1_SPIN_MARGIN_US");
+    return e ? static_cast<int64_t>(strtol(e, nullptr, 10)) : -1;
+}();
+static uint64_t spin_margin_most() { return ticks_of_ns(60'000); }
+// What the precise sleeps did, for the VM's last line: those their timer ended, how late it was, how long they spun
+// after, and the ones that came out over 5 us past their deadline.
+static std::atomic<uint64_t> precise_timed{}, precise_late_ticks{}, precise_late_most{}, precise_spin_ticks{}, precise_missed{};
+static std::atomic<uint64_t> precise_late_by_8us[12]{};
 
 static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
     struct kevent64_s event{};
@@ -402,7 +418,11 @@ static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
     }
     if (deadline && deadline <= mach_absolute_time()) return;
     ++timer_sleeps;
-    const uint64_t wake_at = deadline ? deadline - (s.lax.load(std::memory_order_relaxed) ? 0 : spin_margin_ticks()) : 0;
+    const bool lax = s.lax.load(std::memory_order_relaxed);
+    if (!s.margin) s.margin = spin_margin_most();
+    const uint64_t margin = lax ? 0 : fixed_spin_margin_us >= 0 ? ticks_of_ns(static_cast<uint64_t>(fixed_spin_margin_us) * 1000) : s.margin;
+    const uint64_t wake_at = deadline ? deadline - margin : 0;
+    bool timed = false;
     if (!deadline || wake_at > mach_absolute_time()) {
         struct kevent64_s timer{};
         if (deadline)
@@ -420,6 +440,20 @@ static void sleep_until_wake(vcpu_signals &s, uint64_t deadline) {
             s.woken.exchange(false);
             return;
         }
+        timed = deadline != 0;
+    }
+    const uint64_t woke = mach_absolute_time();
+    if (timed && !lax) {
+        // Its timer ended this sleep: how late, for the next one's margin.
+        const uint64_t late = woke > wake_at ? woke - wake_at : 0;
+        const uint64_t want = late + ticks_of_ns(8'000);
+        s.margin = std::clamp(std::max(want, s.margin - s.margin / 32), ticks_of_ns(12'000), spin_margin_most());
+        precise_timed.fetch_add(1, std::memory_order_relaxed);
+        precise_late_ticks.fetch_add(late, std::memory_order_relaxed);
+        if (late > precise_late_most.load(std::memory_order_relaxed)) precise_late_most.store(late, std::memory_order_relaxed);
+        precise_late_by_8us[std::min<uint64_t>(late / ticks_of_ns(8'000), 11)].fetch_add(1, std::memory_order_relaxed);
+        if (woke > deadline + ticks_of_ns(5'000)) precise_missed.fetch_add(1, std::memory_order_relaxed);
+        else if (woke < deadline) precise_spin_ticks.fetch_add(deadline - woke, std::memory_order_relaxed);
     }
     while (mach_absolute_time() < deadline && !s.woken.load(std::memory_order_relaxed)) __builtin_arm_yield();
     // A wake that ended the spin rang the queue too: take that ring now, not at the next sleep.
@@ -1700,6 +1734,16 @@ bool shutdown() {
     if (timer_exits || timer_sleeps)
         std::fprintf(stderr, "[el1] service timer: exits=%llu sleeps=%llu\n",
                      static_cast<unsigned long long>(timer_exits), static_cast<unsigned long long>(timer_sleeps));
+    if (const uint64_t n = precise_timed.load()) {
+        const double us = 1e-3 * 1e9 / static_cast<double>(ticks_of_ns(1'000'000'000));
+        std::fprintf(stderr, "[el1] precise sleeps their timer ended: %llu; the timer %.1f us late on average (the most %.0f), %.1f us spun after "
+                             "it on average, %llu out over 5 us past their deadline; late by 8 us steps:",
+                     static_cast<unsigned long long>(n), us * static_cast<double>(precise_late_ticks.load()) / static_cast<double>(n),
+                     us * static_cast<double>(precise_late_most.load()), us * static_cast<double>(precise_spin_ticks.load()) / static_cast<double>(n),
+                     static_cast<unsigned long long>(precise_missed.load()));
+        for (const auto &b : precise_late_by_8us) std::fprintf(stderr, " %llu", static_cast<unsigned long long>(b.load()));
+        std::fprintf(stderr, "\n");
+    }
     std::vector<std::pair<uint64_t, uint64_t>> top(sysreg_sites.begin(), sysreg_sites.end());
     std::sort(top.begin(), top.end(), [](auto a, auto b) { return a.second > b.second; });
     for (size_t n = 0; n < top.size() && n < 8; ++n) {
