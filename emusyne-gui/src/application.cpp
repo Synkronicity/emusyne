@@ -2318,6 +2318,9 @@ struct perf_log_game {
 #if EMUSYNE_HAS_CORE(xbox)
     xbox_perf_counts counts{};
 #endif
+    // Another core's counters at the last sample (perf_report), where it keeps them.
+    perf_report report{};
+    double report_at{};
 };
 perf_log_game g_perf_game;
 
@@ -2576,8 +2579,23 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
         }
         game.counts = counts;
         if (xbox_host_renderer) second.scale = g_xbox_render_scale_shown / 6.0;
-    }
+    } else
 #endif
+    if (perf_report report; f->sys && f->sys->get_perf(report) && report.frame_seq) {
+        // The pictures the player saw, the longest any stayed, and what each part of the core had to do meanwhile.
+        const double wall = now - game.report_at;
+        if (game.report_at && wall < 5.0 && report.frame_seq >= game.report.frame_seq && report.host_parts == game.report.host_parts) {
+            const u64 fresh = report.frame_seq - game.report.frame_seq;
+            second.game_fps = static_cast<double>(fresh) / wall;
+            for (u64 i = 0; i < std::min<u64>(fresh, perf_report::FRAME_RING); ++i)
+                second.longest_ms = std::max<f64>(second.longest_ms, report.frame_ms[(report.frame_seq - 1 - i) % perf_report::FRAME_RING]);
+            for (u32 i = 0; i < report.host_parts; ++i)
+                if (report.host_part[i].busy_ns >= game.report.host_part[i].busy_ns)
+                    second.parts.emplace_back(report.host_part[i].name, static_cast<double>(report.host_part[i].busy_ns - game.report.host_part[i].busy_ns) / wall / 1e7);
+        }
+        game.report = report;
+        game.report_at = now;
+    }
     const std::string why_not = f->run_state != FSS_play ? "paused" : console.in_menu() ? "menu open" : minimized ? "minimized" : "";
     if (why_not != game.why_not_counted) {
         g_perf_log.note(why_not.empty() ? std::string("playing") : why_not);

@@ -177,6 +177,14 @@ void perf_log::add_second(const perf_log_second &second) {
             ++ten.known[c];
         }
     if (second.game_fps >= 0 && (ten.low_game_fps < 0 || second.game_fps < ten.low_game_fps)) ten.low_game_fps = second.game_fps;
+    ten.longest_ms = std::max(ten.longest_ms, second.longest_ms);
+    if (!second.parts.empty()) {
+        if (ten.parts.size() != second.parts.size()) ten.parts = second.parts, ten.parts_known = 1;
+        else {
+            for (std::size_t i = 0; i < ten.parts.size(); ++i) ten.parts[i].second += second.parts[i].second;
+            ++ten.parts_known;
+        }
+    }
     if (ten.seconds >= window_seconds) flush_window();
 }
 
@@ -184,10 +192,14 @@ void perf_log::flush_window() {
     if (!ten.seconds) return;
     const auto at = [&](i32 c, i32 decimals, const char *suffix = "") { return cell(ten.sum[c], ten.known[c], decimals, suffix); };
     const std::string lowest = ten.low_game_fps >= 0 ? cell(ten.low_game_fps, 1, 1) : "-";
-    line("   %-8s  %8s %6s %6s %7s %7s %5s %7s %7s %6s %5s %5s %8s %7s", clock_now().c_str(), at(game_fps, 1).c_str(),
+    std::string tail;
+    char text[48];
+    if (ten.longest_ms >= 0) std::snprintf(text, sizeof text, "  longest %.0f ms;", ten.longest_ms), tail += text;
+    for (const auto &[name, sum] : ten.parts) std::snprintf(text, sizeof text, " %s %.0f%%", name, sum / ten.parts_known), tail += text;
+    line("   %-8s  %8s %6s %6s %7s %7s %5s %7s %7s %6s %5s %5s %8s %7s%s", clock_now().c_str(), at(game_fps, 1).c_str(),
          lowest.c_str(), at(speed, 0, "%").c_str(), at(emu_fps, 1).c_str(), at(guest_mhz, 0).c_str(), at(idle, 0, "%").c_str(),
          at(cpu_ms, 1).c_str(), at(gpu_ms, 1).c_str(), at(wait_ms, 1).c_str(), at(gpu_load, 0, "%").c_str(),
-         at(scale, 2, "x").c_str(), at(host_mhz, 0).c_str(), at(present_fps, 1).c_str());
+         at(scale, 2, "x").c_str(), at(host_mhz, 0).c_str(), at(present_fps, 1).c_str(), tail.c_str());
     ten = {};
 }
 
