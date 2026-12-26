@@ -6274,14 +6274,33 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const bool depth = c.depth_resolve();
             const u32 sf = depth ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
             const bool swap = !depth && ((c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1);
-            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, depth ? VK_FORMAT_R32_SFLOAT : color_format(sf == 1 ? 0 : sf), swap, made, depth,
-                             !depth && view_dests.contains(dest))) {
+            // One made again for its usage alone (view_dests) keeps its pixels: this resolve may write a part of them, and the
+            // command processor counts on the parts resolved before (pending_surface::rects).
+            const bool by_view = !depth && view_dests.contains(dest);
+            const auto before = pictures.find(dest);
+            const image old = by_view && before != pictures.end() && before->second.written && !before->second.by_view && !before->second.storage && before->second.swap == swap
+                                  ? before->second.img : image{};
+            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, depth ? VK_FORMAT_R32_SFLOAT : color_format(sf == 1 ? 0 : sf), swap, made, depth, by_view)) {
                 error = "xenos renderer: a resolve's picture could not be made";
                 release();
                 vkEndCommandBuffer(cb);
                 return false;
             }
             picture &kept = pictures[dest];
+            if (old.handle && kept.img.handle != old.handle && kept.img.width == old.width && kept.img.height == old.height && kept.img.format == old.format) {
+                image_barrier(cb, old.handle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_TRANSFER_READ_BIT, SAMPLING_STAGES | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                image_barrier(cb, kept.img.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                const VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {old.width, old.height, 1}};
+                vkCmdCopyImage(cb, old.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                // (The old one may be read yet: by this batch's draws before the resolve, by an encode put off.)
+                image_barrier(cb, old.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, SAMPLING_STAGES);
+                image_barrier(cb, kept.img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, SAMPLING_STAGES);
+                kept.written = true;
+            }
             picture_at[dest] = n;
             resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view, kept.img.format};
             kept.written = true;
