@@ -254,7 +254,8 @@ std::vector<guest_patch> make() {
 
     // A yield repeated in a loop sleeps the host thread a little first (native_call::delay_yield; the
     // owner, 2026-12-12: look for idle loops to eliminate, the host is a fanless MacBook Air). The 17559
-    // kernel's KeDelayExecutionThread at 0x80072B58; applied in real time with XBOX360_YIELD_US set or the poll park on
+    // kernel's KeDelayExecutionThread at 0x80072B58; applied in real time with XBOX360_YIELD_US set (by default on macOS
+    // with three host threads, 200 us) or the poll park on
     // (core::apply_guest_patches), never on the fixed clock, so its state hashes are unchanged. With three host threads
     // the wait is from the sixteenth in a row, the thread's turns passing it by, as the yield's below.
     list.push_back({"yield sleep (17559)", "xbox360 kernel",
