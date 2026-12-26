@@ -4157,6 +4157,19 @@ VkPipeline xenos_renderer::link_halves(const recipe &r, VkRenderPass pass, u32 u
     return p;
 }
 
+void xenos_renderer::say_links() {
+    const auto now = std::chrono::steady_clock::now();
+    if (link_said == std::chrono::steady_clock::time_point{}) link_said = now;
+    if (now - link_said < std::chrono::minutes(1)) return;
+    if (link_draws != link_said_draws) {
+        char stamp[16];
+        wall_stamp(stamp);
+        std::fprintf(stderr, "[xenos] %s the last minute's draws on linked pipelines: %llu, of %llu commands\n", stamp,
+                     static_cast<unsigned long long>(link_draws - link_said_draws), static_cast<unsigned long long>(link_commands - link_said_commands));
+    }
+    link_said = now, link_said_draws = link_draws, link_said_commands = link_commands;
+}
+
 bool xenos_renderer::filterable(VkFormat format) {
     if (format == TARGET_FORMAT) return true;
     if (const auto found = filterable_formats.find(format); found != filterable_formats.end()) return found->second;
@@ -8381,6 +8394,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     } last_drops{drop_kept, commands};
     beside.wait();
     batch_builds = pack_builds();
+    if (fast_linking) link_commands += commands.size(), say_links();
     if (pack)
         for (size_t n = commands.size(); n-- > 0;)
             if (!ahead[n] && commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
