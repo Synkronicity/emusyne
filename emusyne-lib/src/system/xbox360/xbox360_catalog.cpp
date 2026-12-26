@@ -147,8 +147,8 @@ CT_OPTIONS(options,
         CT_OPTION_CATEGORY("Graphics"),
         CT_OPTION_HELP("The first time a game shows something new, its shader has to be built. Drawn another way: a slower "
                        "general shader draws it meanwhile, or the game waits for its own; complete pictures, some stutter. "
-                       "Left out until it is: the game does not wait, and things can be missing for a moment the first "
-                       "time. Switches at once.")),
+                       "Left out until it is: less stutter, but things can be missing the first time, or the light on parts "
+                       "of the picture (black blocks), for a second or two. Switches at once.")),
     CT_CORE_OPTION_CHOICE("xbox360_timing", "Timing", 1, timing_choices,
         CT_OPTION_CATEGORY("Timing"),
         CT_OPTION_HELP("Real time: the console's time is this computer's clock, so a game runs at its real "
