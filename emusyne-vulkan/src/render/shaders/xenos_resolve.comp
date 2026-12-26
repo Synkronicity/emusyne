@@ -14,8 +14,32 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // 8 (a half-float target's four halves).
 // SOURCE (the build's): 0 those buffers; else the target itself, no copy of it made first: 1 a colour target, 2 a
 // multisampled one (one sample, or their average), 3 a depth target and its stencil, 4 a multisampled one (one sample).
+// 5, 6 and 7: as 0, 3 and 4, a depth resolve's picture written too (DEPTH_PICTURE).
+// 8 and 9: as 1 and 2, the pixel written into the destination's picture (an image) in place of the copy: the value its
+// word holds, so the word made from the picture later is the one made here.
 #ifndef SOURCE
 #define SOURCE 0
+#endif
+#if SOURCE == 5
+#undef SOURCE
+#define SOURCE 0
+#define DEPTH_PICTURE 1
+#elif SOURCE == 6
+#undef SOURCE
+#define SOURCE 3
+#define DEPTH_PICTURE 1
+#elif SOURCE == 7
+#undef SOURCE
+#define SOURCE 4
+#define DEPTH_PICTURE 1
+#elif SOURCE == 8
+#undef SOURCE
+#define SOURCE 1
+#define PICTURE 1
+#elif SOURCE == 9
+#undef SOURCE
+#define SOURCE 2
+#define PICTURE 1
 #endif
 #if SOURCE == 0
 layout(set = 0, binding = 0) readonly buffer Pixels { uint pixels[]; };
@@ -31,8 +55,17 @@ layout(set = 0, binding = 1) uniform usampler2D target_stencil;
 #elif SOURCE == 4
 layout(set = 0, binding = 1) uniform usampler2DMS target_stencil;
 #endif
+#ifdef PICTURE
+layout(set = 0, binding = 1) uniform writeonly image2D picture;
+#else
 // The copy holding the destination (from dest_offset).
 layout(set = 0, binding = 2) buffer Memory { uint memory[]; };
+#endif
+#ifdef DEPTH_PICTURE
+// A depth resolve's picture (xenos_renderer's pictures), the destination surface's size: each texel as a 24:8 texture
+// of the bytes written here decodes it (xenos_untile.comp's kinds 1 and 2).
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D depth_picture;
+#endif
 
 layout(push_constant) uniform Push {
     uint rect_x, rect_y, rect_w, rect_h;
@@ -56,8 +89,82 @@ layout(push_constant) uniform Push {
     uint dest_offset; // the destination's first byte in the copy (a region joining several)
     // SOURCE 1-4: bits 0-3 how a colour target's pixel is laid in words (its host format: 0 8:8:8:8, 1 10:10:10:2, 2 four
     // halves, 3 four 32-bit floats, 4 one, 5 two); 4-7 how many samples are averaged (0: one is taken), 8-11 which one.
+    // SOURCE 1-2, bit 24: `target` is not the surface resolved but the colour target that wrote its EDRAM last, of another
+    // MSAA mode or format over the same tiles; the surface's samples are read from it where EDRAM holds them. Bits 12-13 the
+    // surface's samples a pixel across and down, less one, 14-15 the target's; 16-19 the target's kind of word and 20-23 the
+    // surface's (xenos_edram_copy.frag's kinds; 0: the same format, the value as it is).
     uint source;
 } p;
+
+#if SOURCE == 1 || SOURCE == 2
+// A sample's place in EDRAM and a colour's word there: xenos_edram_copy.frag's, the same arithmetic (a surface read from the
+// target that owns its tiles holds what that copy would have carried into it).
+ivec2 place(int s, ivec2 scale) {
+    if (scale.x == 2) return ivec2(s & 1, s >> 1);
+    if (scale.y == 2) return ivec2(0, 1 - s);
+    return ivec2(0);
+}
+int index_of(ivec2 at, ivec2 scale) {
+    if (scale.x == 2) return at.y * 2 + at.x;
+    if (scale.y == 2) return 1 - at.y;
+    return 0;
+}
+uint to_7e3(float f) {
+    f = clamp(f, 0.0, 31.875);
+    const uint bits = floatBitsToUint(f);
+    const int e = int(bits >> 23) - 127;
+    if (e < -2) return uint(roundEven(f * 512.0));
+    const uint m = bits & 0x7fffffu;
+    return min((uint(e + 3) << 7) + ((m + 0x7fffu + ((m >> 16) & 1u)) >> 16), 0x3ffu);
+}
+float from_7e3(uint v) {
+    const uint e = (v >> 7) & 7u, m = v & 0x7fu;
+    return e != 0u ? ldexp(1.0 + float(m) / 128.0, int(e) - 3) : float(m) / 512.0;
+}
+uint unorm10(float c) { return uint(roundEven(clamp(c, 0.0, 1.0) * 1023.0)); }
+uint gamma_code(float l) {
+    const float x = clamp(l, 0.0, 1.0);
+    const float g = x < 0.0625 ? x * 1024.0 : x < 0.125 ? x * 512.0 + 32.0 : x < 0.5 ? x * 256.0 + 64.0 : x * 128.0 + 128.0;
+    return uint(roundEven(min(g, 255.0)));
+}
+float gamma_linear(uint code) {
+    const float g = float(code & 0xffu);
+    return g < 64.0 ? g / 1024.0 : g < 96.0 ? (g - 32.0) / 512.0 : g < 192.0 ? (g - 64.0) / 256.0 : (g - 128.0) / 128.0;
+}
+uint word_of(vec4 c, int kind) {
+    const uint alpha = uint(roundEven(clamp(c.a, 0.0, 1.0) * 3.0)) << 30;
+    if (kind == 1) return unorm10(c.r) | unorm10(c.g) << 10 | unorm10(c.b) << 20 | alpha;
+    if (kind == 2) return to_7e3(c.r) | to_7e3(c.g) << 10 | to_7e3(c.b) << 20 | alpha;
+    if (kind == 4) return packHalf2x16(c.rg);
+    if (kind == 5) return floatBitsToUint(c.r);
+    if (kind == 6) return gamma_code(c.r) | gamma_code(c.g) << 8 | gamma_code(c.b) << 16 | uint(roundEven(clamp(c.a, 0.0, 1.0) * 255.0)) << 24;
+    return packUnorm4x8(c);
+}
+vec4 colour_of(uint w, int kind) {
+    if (kind == 1) return vec4(vec3(uvec3(w, w >> 10, w >> 20) & 0x3ffu) / 1023.0, float(w >> 30) / 3.0);
+    if (kind == 2) return vec4(from_7e3(w & 0x3ffu), from_7e3((w >> 10) & 0x3ffu), from_7e3((w >> 20) & 0x3ffu), float(w >> 30) / 3.0);
+    if (kind == 4) return vec4(unpackHalf2x16(w), 0.0, 1.0);
+    if (kind == 5) return vec4(uintBitsToFloat(w), 0.0, 0.0, 1.0);
+    if (kind == 6) return vec4(gamma_linear(w), gamma_linear(w >> 8), gamma_linear(w >> 16), float(w >> 24) / 255.0);
+    return unpackUnorm4x8(w);
+}
+// Sample s of the surface's pixel `at`, from the target that owns its tiles.
+vec4 through(ivec2 at, int s) {
+    const ivec2 view_scale = ivec2(1 + int((p.source >> 12) & 1u), 1 + int((p.source >> 13) & 1u));
+    const ivec2 owner_scale = ivec2(1 + int((p.source >> 14) & 1u), 1 + int((p.source >> 15) & 1u));
+    const ivec2 here = at * view_scale + place(s, view_scale);
+#if SOURCE == 1
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target, 0) - 1);
+    vec4 v = texelFetch(target, pixel, 0);
+#else
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target) - 1);
+    vec4 v = texelFetch(target, pixel, index_of(here - pixel * owner_scale, owner_scale));
+#endif
+    const int from = int((p.source >> 16) & 15u);
+    if (from != 0) v = colour_of(word_of(v, from), int((p.source >> 20) & 15u));
+    return v;
+}
+#endif
 
 // The pixel being resolved, as the words a copy of the target into a buffer holds.
 #if SOURCE == 0
@@ -77,18 +184,27 @@ void load_pixel(uint x, uint y) {
 #elif SOURCE == 4
     pixel_words = uvec4(floatBitsToUint(texelFetch(target, at, one).r), texelFetch(target_stencil, at, one).r & 0xffu, 0u, 0u);
 #else
-#if SOURCE == 1
-    const vec4 c = texelFetch(target, at, 0);
-#else
     vec4 c;
     const int average = int((p.source >> 4) & 15u);
-    if (average == 0) c = texelFetch(target, at, one);
-    else {
-        c = vec4(0.0);
-        for (int s = 0; s < average; ++s) c += texelFetch(target, at, s);
-        c /= float(average);
-    }
+    if ((p.source & 0x1000000u) != 0u) {
+        if (average == 0) c = through(at, one);
+        else {
+            c = vec4(0.0);
+            for (int s = 0; s < average; ++s) c += through(at, s);
+            c /= float(average);
+        }
+    } else {
+#if SOURCE == 1
+        c = texelFetch(target, at, 0);
+#else
+        if (average == 0) c = texelFetch(target, at, one);
+        else {
+            c = vec4(0.0);
+            for (int s = 0; s < average; ++s) c += texelFetch(target, at, s);
+            c /= float(average);
+        }
 #endif
+    }
     const uint format = p.source & 15u;
     if (format == 0u) pixel_words = uvec4(packUnorm4x8(c), 0u, 0u, 0u);
     else if (format == 1u) {
@@ -173,6 +289,14 @@ uint float_to_20e4(float f) {
 
 float half_value(uint word, uint which) { return (which == 0u ? unpackHalf2x16(word).x : unpackHalf2x16(word).y) * p.scale; }
 
+#ifdef DEPTH_PICTURE
+// As xenos_untile.comp reads a 20e4 depth.
+float from_20e4(uint v) {
+    const uint e = (v >> 20) & 15u, m = v & 0xfffffu;
+    return e != 0u ? ldexp(1.0 + float(m) / 1048576.0, int(e) - 15) : ldexp(float(m), -34);
+}
+#endif
+
 // One half-float component into 16:16:16:16 (unsigned or signed normalised, float, or as an
 // unsigned (10) or signed (11) integer, rounded and clamped).
 uint component16(float v) {
@@ -186,6 +310,74 @@ uint component16(float v) {
 
 uint unorm(float v, float steps) { return uint(roundEven(clamp(is_nan(v) ? 0.0 : v, 0.0, 1.0) * steps)); }
 
+#ifdef PICTURE
+// Sample s of the surface's pixel `at` as the word EDRAM holds for it: the owner's sample there in the owner's format
+// (the surface reads the same bits), or the owner's value in the surface's format where they are one format.
+uint sample_word(ivec2 at, int s) {
+    const ivec2 view_scale = ivec2(1 + int((p.source >> 12) & 1u), 1 + int((p.source >> 13) & 1u));
+    const ivec2 owner_scale = ivec2(1 + int((p.source >> 14) & 1u), 1 + int((p.source >> 15) & 1u));
+    const ivec2 here = at * view_scale + place(s, view_scale);
+#if SOURCE == 1
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target, 0) - 1);
+    const vec4 v = texelFetch(target, pixel, 0);
+#else
+    const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target) - 1);
+    const vec4 v = texelFetch(target, pixel, index_of(here - pixel * owner_scale, owner_scale));
+#endif
+    const int from = int((p.source >> 16) & 15u);
+    if (from != 0) return word_of(v, from);
+    if ((p.source & 15u) == 0u) return packUnorm4x8(v);
+    const uvec4 u = uvec4(roundEven(clamp(v, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0)));
+    return u.x | u.y << 10 | u.z << 20 | u.w << 30;
+}
+// The word's components as the surface's format lays them: 8:8:8:8 or 10:10:10:2.
+uvec4 fields(uint w) { return (p.source & 15u) == 0u ? uvec4(w, w >> 8, w >> 16, w >> 24) & 0xffu : uvec4(uvec3(w, w >> 10, w >> 20) & 0x3ffu, w >> 30); }
+
+// An 8-bit component as a sampler gives it: the float nearest its code / 255 (a shader's own division or
+// unpackUnorm4x8 may multiply by 1/255, a bit off for some codes). code / 255 is the code's byte repeated without end
+// after the binary point: four of them, rounded to 24 bits. (No table of the 256: a constant array may be copied to
+// each invocation's stack, as spirv-cross's Metal has it, 16 KB of writes a pixel here.)
+float sampled_code(uint code) {
+    if (code == 0u) return 0.0;
+    const uint repeated = code * 0x01010101u;
+    const int shift = findMSB(repeated) - 23;
+    return uintBitsToFloat((uint(shift + 118) << 23) + (repeated >> uint(shift)) - 0x800000u + ((repeated >> uint(shift - 1)) & 1u));
+}
+vec4 sampled8(uvec4 f) { return vec4(sampled_code(f.x), sampled_code(f.y), sampled_code(f.z), sampled_code(f.w)); }
+// A float in [0, 1] into 8 bits as a target takes a pixel: the whole number nearest its exact product with 255 (the
+// product as a float first, as packUnorm4x8 makes it, rounds a fifth of the averages of four samples the other way).
+uint unorm8_of(float c) {
+    const uint b = floatBitsToUint(c);
+    const int e = int((b >> 23) & 0xffu) - 127;
+    if (e > 0) return 255u;
+    const int shift = 23 - e;
+    if (shift >= 33 || (b & 0x80000000u) != 0u) return 0u;
+    const uint product = ((b & 0x7fffffu) | 0x800000u) * 255u; // c * 255 * 2^shift, below 2^32
+    if (shift == 32) return product >> 31;
+    return min((product >> uint(shift)) + ((product >> uint(shift - 1)) & 1u), 255u);
+}
+
+void main() {
+    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.rect_w || y >= p.rect_h) return;
+    const ivec2 at = ivec2(p.rect_x + x, p.rect_y + y);
+    uvec4 f;
+    if (((p.source >> 4) & 15u) == 0u) {
+        f = fields(sample_word(at, int((p.source >> 8) & 15u)));
+    } else {
+        // Four 8:8:8:8 samples averaged as the host's own resolve of a multisampled target averages them (AMD's, found
+        // by its results: all of 230,400 pixels the same): the samples as floats added in their order, a quarter of that
+        // into 8 bits.
+        precise vec4 c = sampled8(fields(sample_word(at, 0)));
+        c += sampled8(fields(sample_word(at, 1)));
+        c += sampled8(fields(sample_word(at, 2)));
+        c += sampled8(fields(sample_word(at, 3)));
+        c *= 0.25;
+        f = uvec4(unorm8_of(c.x), unorm8_of(c.y), unorm8_of(c.z), unorm8_of(c.w));
+    }
+    imageStore(picture, at, (p.source & 15u) == 0u ? vec4(f) / 255.0 : vec4(f) / vec4(1023.0, 1023.0, 1023.0, 3.0));
+}
+#else
 void main() {
     const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
     if (x >= p.rect_w || y >= p.rect_h) return;
@@ -262,6 +454,11 @@ void main() {
             v = d24 << 8 | pixel_stencil();
         }
         if ((p.flags & 1u) != 0u) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+#ifdef DEPTH_PICTURE
+        // The word as a 24:8 texture reads it: 20e4 where the guest's depth is, else 24-bit unsigned normalised.
+        if (p.kind == 5u)
+            imageStore(depth_picture, ivec2(gx, gy), vec4((p.flags & 4u) != 0u ? from_20e4(v >> 8) : float(v >> 8) / 16777215.0, 0.0, 0.0, 1.0));
+#endif
         // Into a 3D texture's slice (flags bit 16, the slice in its group in bits 14-15): the 3D layout.
         const uint z3 = ((p.flags >> 14) & 3u) | ((p.flags >> 15) & 4u); // the slice in its eight (bit 17 its group's parity)
         const uint at = 4u * ((p.flags & 0x10000u) != 0u ? tiled_offset_3d_32(gx, gy, z3) - (z3 >> 2) * 4096u : tiled_offset_2d(gx, gy, p.pitch, 2u));
@@ -319,3 +516,4 @@ void main() {
     memory[w] = swap_word(component16(v.x) | component16(v.y) << 16, p.mode);
     memory[w + 1u] = swap_word(component16(v.z) | component16(v.w) << 16, p.mode);
 }
+#endif
