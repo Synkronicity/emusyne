@@ -747,6 +747,7 @@ private:
     // (depth and stencil, or 64-bit colour) and 0.1 ms for the rectangle; only there by default. A GPU that clears an
     // image by marking it, or a tiler (the pass would load and store the target), is better off with the image clear.
     bool fill_in_pass{};
+    bool fetch_pieces{}, helper_copies{}; // the translator's, by driver (setup)
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};

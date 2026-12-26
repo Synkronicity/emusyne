@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "helpers/int.h"
@@ -16,7 +18,8 @@ public:
     // `exporter`: a vertex shader's memory exports, as a compute shader (shaders/xenos_export.comp):
     // eA and eM0-eM4 kept as values, each export's end a call to xenos_export_end; no outputs. Its
     // module() refuses a program with loops or texture fetches (the CPU's path does too).
-    xenos_shader_generator(std::span<const u32> skeleton, bool pixel, bool exporter = false);
+    // `copies`: helpers of one block copied in place of their calls. Fetches are written in pieces where the skeleton has them.
+    xenos_shader_generator(std::span<const u32> skeleton, bool pixel, bool exporter = false, bool copies = false);
     [[nodiscard]] bool usable() const { return good; }
     [[nodiscard]] bool depth_output() const { return exports_depth; }
     // interpolators: the pixel shader's registers loaded from them (r0 up); param_gen: the register
@@ -47,6 +50,7 @@ private:
         pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
         loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, texture_3d_grad, texture_cube_grad,
         zero_by, zero_by_scalar, plain_mul, plain_mad, plain_dp4, plain_dp3, plain_dp2add, plain_muls, keep_within, keep_within_scalar,
+        coord_texels, coord_offset, sample_2d, sample_2d_level, sample_2d_reg, sample_2d_level_reg, result_plain, result_gamma, result_general,
         vertex_fetch_first, // by format (0-63), 0 where it has none of its own
         vector_first = vertex_fetch_first + 64,
         scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
@@ -55,7 +59,7 @@ private:
         scalar_predicate_first = vector_predicate_first + XBOX360::XENOS::UCODE::V_COUNT,
         functions = scalar_predicate_first + XBOX360::XENOS::UCODE::S_COUNT
     };
-    bool pixel{}, exporter{};
+    bool pixel{}, exporter{}, copy_helpers{}, pieces{};
     std::span<const u32> skeleton;
     std::vector<u32> declarations;
     size_t names_at{}; // where the skeleton's names were (dropped), in `declarations`
@@ -65,8 +69,18 @@ private:
     std::array<u32, outputs> output_ids{};
     // A pixel skeleton with the depth export (x_depth, gl_FragDepth).
     bool exports_depth{};
-    u32 parameter{}, type_float{}, type_vec4{}, type_uint{}, type_bool{}, declarations_end{}, body{}, body_end{};
+    u32 parameter{}, type_float{}, type_vec4{}, type_vec2{}, type_uint{}, type_bool{}, declarations_end{}, body{}, body_end{};
     // The label of xenos_generated()'s first block, where the translated code starts.
     u32 entry_label{};
+    // A helper of one block: its instructions in the skeleton, from after its label to its return, its parameters and the
+    // value it returns.
+    struct straight {
+        u32 from{}, to{}, returned{};
+        std::vector<u32> parameters;
+    };
+    std::unordered_map<u32, straight> straights; // by the helper's id
+    std::unordered_map<u32, u32> index_values;   // the skeleton's 32-bit integer constants, by id: a chain's indices
+    [[nodiscard]] bool copies(const straight &s, const std::unordered_set<u32> &decorated) const;
+    u32 copy_in(std::vector<u32> &code, u32 &bound, const straight &s, std::span<const u32> arguments, u32 depth = 0) const;
     bool good{};
 };

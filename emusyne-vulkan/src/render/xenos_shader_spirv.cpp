@@ -14,6 +14,9 @@ namespace UCODE = XBOX360::XENOS::UCODE;
 
 namespace {
 enum : u32 {
+    OpExtInst = 12, OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpVectorExtractDynamic = 77,
+    OpCompositeInsert = 82, OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpImageFetch = 95,
+    OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106, OpReturnValue = 254,
     OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
     OpFunctionCall = 57, OpLoad = 61, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
@@ -27,6 +30,8 @@ constexpr std::string_view base_names[] = {
     "xenos_export_end", "xenos_texture_3d_grad", "xenos_texture_cube_grad",
     "xenos_zero_by", "xenos_zero_by_scalar", "xenos_p_mul", "xenos_p_mad", "xenos_p_dp4", "xenos_p_dp3", "xenos_p_dp2add", "xenos_p_muls",
     "xenos_within", "xenos_within_scalar",
+    "xenos_coord_texels", "xenos_coord_offset", "xenos_sample_2d", "xenos_sample_2d_level", "xenos_sample_2d_reg", "xenos_sample_2d_level_reg",
+    "xenos_result_plain", "xenos_result_gamma", "xenos_fetch_result",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -64,15 +69,52 @@ constexpr std::string_view vertex_outputs[] = {
 // The colours, and the depth (export 61) where the skeleton has it.
 constexpr std::string_view pixel_outputs[] = {"x_c0", "x_c1", "x_c2", "x_c3", "x_depth"};
 constexpr u32 PIXEL_DEPTH_OUTPUT = 4;
+// SPIR-V's operand layouts: the words of an instruction that are ids are those before `literal_from` and those from `then` on
+// ({0, 0}: an instruction not listed here). All of these but OpStore have their type at word 1 and their result at word 2.
+struct id_words {
+    u32 literal_from, then;
+};
+constexpr id_words ids_of(u32 op, u32 count) {
+    // Conversions and OpBitcast; arithmetic; OpAny to the comparisons and OpSelect; shifts and bit operations; derivatives.
+    if ((op >= 109 && op <= 116) || op == 124 || (op >= 126 && op <= 152) || (op >= 154 && op <= 191) || (op >= 194 && op <= 205) ||
+        (op >= 207 && op <= 215))
+        return {count, count};
+    switch (op) {
+        case OpFunctionCall:
+        case OpCompositeConstruct:
+        case OpAccessChain:
+        case OpInBoundsAccessChain:
+        case OpVectorExtractDynamic:
+        case OpSampledImage:
+        case OpImage:
+        case OpImageQuerySizeLod:
+        case OpImageQuerySize:
+        case OpImageQueryLevels: return {count, count};
+        case OpStore: return {3, count};
+        case OpLoad:
+        case OpCompositeExtract: return {4, count};
+        case OpCompositeInsert:
+        case OpVectorShuffle: return {5, count};
+        case OpExtInst: return {4, 5};
+        // The image operands' mask at word 5, their ids after it.
+        case OpImageSampleImplicitLod:
+        case OpImageSampleExplicitLod:
+        case OpImageFetch: return {5, 6};
+        default: return {0, 0};
+    }
+}
 } // namespace
 
-xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool is_pixel, bool is_exporter)
-    : pixel(is_pixel), exporter(is_exporter && !is_pixel), skeleton(code) {
+xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool is_pixel, bool is_exporter, bool copies_in)
+    : pixel(is_pixel), exporter(is_exporter && !is_pixel), copy_helpers(copies_in), skeleton(code) {
     if (code.size() < 5 || code[0] != 0x07230203) return;
     const std::span<const std::string_view> output_names = pixel      ? std::span<const std::string_view>(pixel_outputs)
                                                            : exporter ? std::span<const std::string_view>()
                                                                       : std::span<const std::string_view>(vertex_outputs);
-    u32 in_function = 0, parameters = 0;
+    u32 in_function = 0, parameters = 0, blocks = 0;
+    std::vector<u32> int_types;
+    std::unordered_set<u32> decorated;
+    straight read;
     declarations.assign(code.begin(), code.begin() + 5);
     for (size_t at = 5; at < code.size();) {
         const u32 op = code[at] & 0xffff, count = code[at] >> 16;
@@ -102,26 +144,47 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                 }
             } break;
             case OpTypeBool: type_bool = w[1]; break;
-            case OpTypeInt: if (w[2] == 32 && !w[3]) type_uint = w[1]; break;
+            case OpTypeInt:
+                if (w[2] == 32 && !w[3]) type_uint = w[1];
+                if (w[2] == 32) int_types.push_back(w[1]);
+                break;
+            case OpConstant:
+                if (count == 4 && std::ranges::find(int_types, w[1]) != int_types.end()) index_values[w[2]] = w[3];
+                break;
+            case OpDecorate: decorated.insert(w[1]); break;
             case OpTypeFloat: if (w[2] == 32) type_float = w[1]; break;
-            case OpTypeVector: if (w[2] == type_float && w[3] == 4) type_vec4 = w[1]; break;
+            case OpTypeVector:
+                if (w[2] == type_float && w[3] == 4) type_vec4 = w[1];
+                if (w[2] == type_float && w[3] == 2) type_vec2 = w[1];
+                break;
             case OpFunction:
                 if (!declarations_end) declarations_end = static_cast<u32>(at);
                 in_function = w[2];
+                read = {};
+                blocks = 0;
                 break;
             case OpFunctionParameter:
                 if (in_function == ids[generated]) {
                     parameter = w[2];
                     ++parameters;
                 }
+                read.parameters.push_back(w[2]);
                 break;
             case OpLabel:
                 if (in_function == ids[generated] && !body) {
                     body = static_cast<u32>(at) + count;
                     entry_label = w[1];
                 }
+                if (!blocks++) read.from = static_cast<u32>(at) + count;
                 break;
-            case OpFunctionEnd: if (in_function == ids[generated] && !body_end) body_end = static_cast<u32>(at); break;
+            case OpReturnValue:
+                read.to = static_cast<u32>(at);
+                read.returned = w[1];
+                break;
+            case OpFunctionEnd:
+                if (in_function == ids[generated] && !body_end) body_end = static_cast<u32>(at);
+                else if (blocks == 1 && read.returned && copies(read, decorated)) straights.emplace(in_function, std::move(read));
+                break;
             default: break;
         }
         // SPIR-V may not name an id that is not there, as the replaced body's are not.
@@ -143,6 +206,8 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                            ids[splat] && ids[saturate_scalar] && ids[pick] && ids[pick_scalar] && ids[guard] && ids[constant_relative] && ids[a0_round] && ids[a0_floor] && ids[loop_runs] && ids[loop_address] && ids[loop_next] && ids[texture_lod] && ids[texture_weights] && ids[gradients] && ids[texture_2d_grad] && ids[texture_3d_grad] && ids[texture_cube_grad] && (pixel ? ids[interpolator] != 0 && ids[param_gen_fn] != 0 : true) && ids[vertex_fetch] != 0 &&
                            (!exporter || ids[export_end_fn] != 0);
     for (u32 n = zero_by; n <= keep_within_scalar; ++n) functions_found &= ids[n] != 0;
+    pieces = pixel && type_vec2;
+    for (u32 n = coord_texels; n <= result_general; ++n) pieces &= ids[n] != 0;
     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
         if (!vector_names[n].empty() && !ids[vector_first + n]) functions_found = false;
     for (u32 n = 0; n < UCODE::S_COUNT; ++n)
@@ -280,6 +345,135 @@ scalar_range scalar_result(u32 op, scalar_range a, scalar_range b, scalar_range 
 }
 } // namespace
 
+// glslang's unoptimised code keeps each local of a helper in a variable, stored whole and loaded whole or through a chain of
+// constant indices: a helper whose locals are used in no other way, of one block and of instructions ids_of() lists.
+bool xenos_shader_generator::copies(const straight &s, const std::unordered_set<u32> &decorated) const {
+    std::unordered_map<u32, bool> locals; // whether stored to yet
+    std::unordered_map<u32, u32> chains;  // a chain into a local: which
+    for (u32 at = s.from; at < s.to;) {
+        const u32 op = skeleton[at] & 0xffff, count = skeleton[at] >> 16;
+        const u32 *w = &skeleton[at];
+        at += count;
+        if (op == OpVariable) {
+            if (count < 4 || decorated.contains(w[2])) return false;
+            locals[w[2]] = count > 4;
+            continue;
+        }
+        const id_words ids = ids_of(op, count);
+        if (!ids.literal_from || (op != OpStore && (count < 3 || decorated.contains(w[2])))) return false;
+        u32 first = 1;
+        switch (op) {
+            case OpStore:
+                if (const auto l = locals.find(w[1]); l != locals.end()) {
+                    l->second = true;
+                    first = 2;
+                }
+                break;
+            case OpLoad:
+                if (const auto l = locals.find(w[3]); l != locals.end()) {
+                    if (!l->second) return false;
+                    continue;
+                }
+                if (const auto c = chains.find(w[3]); c != chains.end()) {
+                    if (!locals[c->second]) return false;
+                    continue;
+                }
+                break;
+            case OpAccessChain:
+            case OpInBoundsAccessChain:
+                if (locals.contains(w[3])) {
+                    for (u32 i = 4; i < count; ++i)
+                        if (!index_values.contains(w[i])) return false;
+                    chains[w[2]] = w[3];
+                    continue;
+                }
+                break;
+            default: break;
+        }
+        for (u32 i = first; i < count; ++i)
+            if ((i < ids.literal_from || i >= ids.then) && (locals.contains(w[i]) || chains.contains(w[i]))) return false;
+    }
+    return !locals.contains(s.returned) && !chains.contains(s.returned);
+}
+
+// A local is the value last stored to it (a load through a chain an OpCompositeExtract of that), so that no variable, load or
+// store of one is left for the driver.
+u32 xenos_shader_generator::copy_in(std::vector<u32> &code, u32 &bound, const straight &s, std::span<const u32> arguments, u32 depth) const {
+    std::vector<std::pair<u32, u32>> now, held;
+    struct chain {
+        u32 id, local, first, count;
+    };
+    std::vector<chain> chains;
+    std::vector<u32> indices;
+    const auto find = [](std::vector<std::pair<u32, u32>> &in, u32 id) -> u32 * {
+        for (auto &[from, to] : in)
+            if (from == id) return &to;
+        return nullptr;
+    };
+    const auto mapped = [&](u32 id) {
+        const u32 *to = find(now, id);
+        return to ? *to : id;
+    };
+    for (size_t n = 0; n < s.parameters.size() && n < arguments.size(); ++n) now.emplace_back(s.parameters[n], arguments[n]);
+    for (u32 at = s.from; at < s.to;) {
+        const u32 op = skeleton[at] & 0xffff, count = skeleton[at] >> 16;
+        const u32 *w = &skeleton[at];
+        at += count;
+        switch (op) {
+            case OpVariable: held.emplace_back(w[2], count > 4 ? mapped(w[4]) : 0u); continue;
+            case OpStore:
+                if (u32 *value = find(held, w[1])) {
+                    *value = mapped(w[2]);
+                    continue;
+                }
+                break;
+            case OpAccessChain:
+            case OpInBoundsAccessChain:
+                if (find(held, w[3])) {
+                    chains.push_back({w[2], w[3], static_cast<u32>(indices.size()), count - 4});
+                    for (u32 i = 4; i < count; ++i) indices.push_back(index_values.at(w[i]));
+                    continue;
+                }
+                break;
+            case OpLoad: {
+                if (const u32 *value = find(held, w[3])) {
+                    now.emplace_back(w[2], *value);
+                    continue;
+                }
+                const auto c = std::ranges::find(chains, w[3], &chain::id);
+                if (c != chains.end()) {
+                    const u32 id = bound++;
+                    code.push_back((4 + c->count) << 16 | OpCompositeExtract);
+                    code.insert(code.end(), {w[1], id, *find(held, c->local)});
+                    code.insert(code.end(), indices.begin() + c->first, indices.begin() + c->first + c->count);
+                    now.emplace_back(w[2], id);
+                    continue;
+                }
+            } break;
+            case OpFunctionCall:
+                if (const auto inner = straights.find(w[3]); inner != straights.end() && depth < 8 && count - 4 <= 16) {
+                    std::array<u32, 16> passed{};
+                    for (u32 i = 4; i < count; ++i) passed[i - 4] = mapped(w[i]);
+                    const u32 value = copy_in(code, bound, inner->second, std::span<const u32>(passed.data(), count - 4), depth + 1);
+                    now.emplace_back(w[2], value);
+                    continue;
+                }
+                break;
+            default: break;
+        }
+        const id_words ids = ids_of(op, count);
+        const size_t start = code.size();
+        code.insert(code.end(), w, w + count);
+        for (u32 i = 1; i < count; ++i)
+            if (i < ids.literal_from || i >= ids.then) code[start + i] = mapped(w[i]);
+        if (op != OpStore) {
+            code[start + 2] = bound;
+            now.emplace_back(w[2], bound++);
+        }
+    }
+    return mapped(s.returned);
+}
+
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
                                                 const u16 *fetch_codes, bool bounded_constants, const u64 *guards) const {
     if (exporter && UCODE::exports_in_loop(program)) return {};
@@ -337,7 +531,14 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     put(constants, OpConstantComposite, {type_vec4, zero_one, zero_float, one_float, zero_float, zero_float});
     put(constants, OpConstantComposite, {type_vec4, position_initial, zero_float, zero_float, zero_float, one_float});
     put(constants, OpConstantComposite, {type_vec4, ones, one_float, one_float, one_float, one_float});
+    const auto copied = [&](u32 callee, std::initializer_list<u32> arguments, u32 &id) {
+        const auto s = copy_helpers ? straights.find(ids[callee]) : straights.end();
+        if (s == straights.end()) return false;
+        id = copy_in(code, bound, s->second, std::span<const u32>(arguments.begin(), arguments.size()));
+        return true;
+    };
     const auto call_typed = [&](u32 type, u32 callee, std::initializer_list<u32> arguments) {
+        if (u32 value; copied(callee, arguments, value)) return value;
         const u32 id = bound++;
         code.push_back(static_cast<u32>(arguments.size() + 4) << 16 | OpFunctionCall);
         code.insert(code.end(), {type, id, ids[callee]});
@@ -345,6 +546,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         return id;
     };
     const auto call = [&](u32 callee, std::initializer_list<u32> arguments) {
+        if (u32 value; copied(callee, arguments, value)) return value;
         const u32 id = bound++;
         code.push_back(static_cast<u32>(arguments.size() + 4) << 16 | OpFunctionCall);
         code.insert(code.end(), {type_vec4, id, ids[callee]});
@@ -827,8 +1029,22 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     put(constants, OpConstantComposite, {type_vec4, offset, float_constant(f.offset[0] * 0.5f), float_constant(f.offset[1] * 0.5f),
                                                          float_constant(f.offset[2] * 0.5f), zero_float});
                 }
-                const u32 known = uint_constant(fetch_codes && f.slot < 32 ? fetch_codes[f.slot] : 0u);
-                u32 v = f.register_gradients
+                const u32 named = fetch_codes && f.slot < 32 ? fetch_codes[f.slot] : 0u;
+                const u32 known = uint_constant(named);
+                u32 v;
+                if (pieces && f.dimension <= 1 && !f.query && !f.register_gradients && (named & 0x8000u)) {
+                    const u32 slot = uint_constant(f.slot), own = float_constant(f.lod_bias / 16.0f);
+                    u32 at = bound++;
+                    put(code, OpVectorShuffle, {type_vec2, at, coord, coord, 0, 1});
+                    if (f.denormalized) at = call_typed(type_vec2, coord_texels, {slot, at});
+                    if (f.offset[0] || f.offset[1]) at = call_typed(type_vec2, coord_offset, {slot, at, offset});
+                    const u32 sampled = f.register_lod ? call(f.explicit_lod ? sample_2d_level_reg : sample_2d_reg, {slot, at, own, tex_lod})
+                                                       : call(f.explicit_lod ? sample_2d_level : sample_2d, {slot, at, own});
+                    const u32 conversion = named & 0x1fffu;
+                    v = conversion == 0 ? call(result_plain, {slot, sampled})
+                        : conversion == 0x3f ? call(result_gamma, {slot, sampled}) : call(result_general, {slot, sampled, known});
+                } else
+                    v = f.register_gradients
                                   ? call(f.dimension == 3 ? texture_cube_grad : f.dimension == 2 ? texture_3d_grad : texture_2d_grad,
                                          {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, grad_h, grad_v, known})
                                   : f.query ? call(f.query == 1 ? texture_lod : f.query == 2 ? texture_weights : gradients,

@@ -45,6 +45,13 @@ const u32 xenos_fs_spv[] = {
 const u32 xenos_fs_depth_spv[] = {
 #include "xenos_depth.frag.spv.inc"
 };
+// The same two with a fetch's pieces (xenos_ops.glsl, XENOS_PIECES).
+const u32 xenos_fs_pieces_spv[] = {
+#include "xenos_pieces.frag.spv.inc"
+};
+const u32 xenos_fs_depth_pieces_spv[] = {
+#include "xenos_depth_pieces.frag.spv.inc"
+};
 // The shader interpreter's skeletons (xenos_interp.vert, .frag; the depth-exporting one).
 const u32 xenos_interp_vs_spv[] = {
 #include "xenos_interp_vert.spv.inc"
@@ -1093,12 +1100,20 @@ bool xenos_renderer::setup(vk_context *context) {
         if (vk->sample_locations_2x && families > 1 && !(unpack && unpack[0] == '0') &&
             (driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE))
             unpack_family = vk->queue_family ? 0 : 1;
+        // AMD's compiler on Windows takes most of a pipeline's build to inline and fold the helpers: 223 s of its time for Far
+        // Cry 3's 793 pipelines, 152 s with these two. MoltenVK gains nothing, and Metal's pictures change in a few last bits.
+        // XBOX360_FETCH_PIECES, XBOX360_HELPER_COPIES=1 or 0: each on any driver.
+        const char *in_pieces = std::getenv("XBOX360_FETCH_PIECES"), *copied = std::getenv("XBOX360_HELPER_COPIES");
+        fetch_pieces = in_pieces ? in_pieces[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+        helper_copies = copied ? copied[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
     }
-    vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false);
-    rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false);
-    pixel_generator.emplace(std::span<const u32>(xenos_fs_spv), true);
-    depth_pixel_generator.emplace(std::span<const u32>(xenos_fs_depth_spv), true);
-    export_generator.emplace(std::span<const u32>(xenos_export_spv), false, true);
+    const std::span<const u32> pixel_skeleton = fetch_pieces ? std::span<const u32>(xenos_fs_pieces_spv) : std::span<const u32>(xenos_fs_spv),
+                               depth_skeleton = fetch_pieces ? std::span<const u32>(xenos_fs_depth_pieces_spv) : std::span<const u32>(xenos_fs_depth_spv);
+    vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false, false, helper_copies);
+    rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false, false, helper_copies);
+    pixel_generator.emplace(pixel_skeleton, true, false, helper_copies);
+    depth_pixel_generator.emplace(depth_skeleton, true, false, helper_copies);
+    export_generator.emplace(std::span<const u32>(xenos_export_spv), false, true, helper_copies);
     if (!export_generator->usable()) {
         std::fprintf(stderr, "xenos renderer: the memory export skeleton is not usable\n");
         return false;
@@ -1453,8 +1468,7 @@ bool xenos_renderer::setup(vk_context *context) {
                   SAMPLING_STAGES);
     end_oneshot(cb);
     translator_stamp = xenos_shader_generator::build_stamp();
-    for (const std::span<const u32> skeleton : {std::span<const u32>(xenos_vs_spv), std::span<const u32>(xenos_vs_rectangles_spv), std::span<const u32>(xenos_fs_spv),
-                                                std::span<const u32>(xenos_fs_depth_spv)})
+    for (const std::span<const u32> skeleton : {std::span<const u32>(xenos_vs_spv), std::span<const u32>(xenos_vs_rectangles_spv), pixel_skeleton, depth_skeleton})
         for (const u32 w : skeleton) translator_stamp = mix(translator_stamp, w);
     open_pack();
     submit_start();
