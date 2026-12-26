@@ -433,6 +433,7 @@ std::atomic<u64> spare{};
 // The queue of writes and the copy in memory, against a model: what the machine reads is always the newest, while
 // the image takes the writes slowly, the copy loads, runs out of room or goes back, and after a close the file has all.
 std::atomic<u32> slow_us{}, load_us{}, loaded_us{}, write_back_us{};
+std::atomic<u32> taken_us{}; // from where a write is let through (image_writes has it) to where the image writes it
 std::atomic<bool> load_now{};
 // Writes into the image let through, one each; below zero, all.
 std::atomic<i64> allowed{-1};
@@ -453,6 +454,7 @@ bool before_disk(qcow2_disk_steps step) {
     if (const u32 us = slow_us.load()) std::this_thread::sleep_for(std::chrono::microseconds(us));
     if (refuse.load()) return false;
     image_writes.fetch_add(1);
+    if (const u32 us = taken_us.load()) std::this_thread::sleep_for(std::chrono::microseconds(us));
     return true;
 }
 
@@ -783,7 +785,9 @@ void queued(const std::string &work, bool long_run) {
         check(disk_matches(disk, model), "refused: both read back");
         // The image takes them on a retry, before any flush: the flush still says it refused, once. (A flush while
         // it still refuses fails too: the late flush's test.)
+        // The flush comes while the image is still at the write it refused before: it waits for how that ends.
         const u64 before = image_writes.load();
+        taken_us = 50000;
         refuse = false;
         for (const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
              image_writes.load() == before && std::chrono::steady_clock::now() < end;)
@@ -791,6 +795,7 @@ void queued(const std::string &work, bool long_run) {
         check(image_writes.load() > before, "refused: once it can, the image takes them");
         check(!disk.flush(), "refused, then taken: the flush says it was refused");
         check(disk.flush(), "refused, then taken: once");
+        taken_us = 0;
         disk.close();
         opened_image reopened = open_path(path, host_options());
         check(reopened.img && reads_match(*reopened.img, model, ~0u, "refused: the file"), "refused: the file has both");
