@@ -166,6 +166,8 @@ void dump_writer::begin(u64 frame, const u32 *registers, std::span<const u32> vs
             shadow[i] = registers[i];
         }
     reads.ranges.clear();
+    reads.by_key.clear();
+    reads.keyed_copies.clear();
     g_reads = &reads;
 }
 
@@ -174,6 +176,29 @@ void dump_writer::finish(const u8 *ram, u64 ram_size, bool ran, const char *why,
     pending.ran = ran;
     if (!ran && why) pending.why = why;
     const auto owned_joined = joined(std::vector<std::pair<u32, u32>>(owned));
+    // Those with a key: each a read of its own, its bytes written once. One that meets a pending resolve's destination goes
+    // with the rest below (its parts outside it alone), its bytes as RAM holds them now where they were not copied.
+    const auto is_owned = [&](u32 at, u32 bytes) {
+        return std::any_of(owned_joined.begin(), owned_joined.end(),
+                           [&](const auto &o) { return u64{o.first} < u64{at} + bytes && u64{at} < u64{o.first} + o.second; });
+    };
+    size_t copied = 0;
+    for (const auto &k : reads.by_key) {
+        const u8 *const copy = k.blob ? nullptr : reads.keyed_copies.data() + copied;
+        if (copy) copied += k.bytes;
+        if (is_owned(k.address, k.bytes)) {
+            reads.ranges.emplace_back(k.address, k.bytes);
+            const u8 *const from = copy ? copy : ram + k.address;
+            reads.copies.insert(reads.copies.end(), from, from + k.bytes);
+            continue;
+        }
+        const u64 hash = copy ? blob(copy, k.bytes) : k.blob;
+        if (copy) reads.known.insert_or_assign({u64{k.address} << 32 | k.bytes, k.key}, hash);
+        pending.reads.push_back({k.address, k.bytes, hash});
+        ++reads_total;
+    }
+    reads.by_key.clear();
+    reads.keyed_copies.clear();
     // The bytes as the capture read them: each range's first read wins (later reads, after a guest write, saw
     // newer bytes; the first is what the packet's first use of them drew with). Laid over RAM's bytes now.
     std::vector<std::pair<u32, u32>> noted = reads.ranges;

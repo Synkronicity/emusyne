@@ -43,6 +43,18 @@ struct read_log {
     const u8 *ram{};
     u64 ram_size{};
     std::vector<u8> copies;
+    // Ranges the capture has a key of its bytes for (note_read_keyed): one read before with the same key is that blob again,
+    // neither copied nor hashed (Far Cry 3's 2,000 draws a picture read 4 GB, one in a hundred bytes of it new).
+    struct keyed {
+        u32 address{}, bytes{};
+        u64 key{}, blob{}; // blob 0: new, its bytes next in keyed_copies
+    };
+    struct keyed_hash {
+        size_t operator()(const std::array<u64, 2> &k) const { return static_cast<size_t>((k[0] * 0x9E3779B97F4A7C15ull) ^ k[1]); }
+    };
+    std::vector<keyed> by_key;
+    std::vector<u8> keyed_copies;
+    std::unordered_map<std::array<u64, 2>, u64, keyed_hash> known; // address and bytes, and the key: the blob
 };
 extern thread_local read_log *g_reads;
 inline void note_read(u32 address, u64 bytes) {
@@ -50,6 +62,18 @@ inline void note_read(u32 address, u64 bytes) {
     g_reads->ranges.emplace_back(address, static_cast<u32>(bytes));
     if (g_reads->ram && u64{address} + bytes <= g_reads->ram_size)
         g_reads->copies.insert(g_reads->copies.end(), g_reads->ram + address, g_reads->ram + address + bytes);
+}
+
+// A read whose bytes `key` stands for (a hash of all of them).
+inline void note_read_keyed(u32 address, u32 bytes, u64 key) {
+    if (!g_reads || !bytes) return;
+    if (!g_reads->ram || u64{address} + bytes > g_reads->ram_size) return note_read(address, bytes);
+    for (const auto &k : g_reads->by_key)
+        if (k.address == address && k.bytes == bytes && k.key == key) return;
+    const auto known = g_reads->known.find({u64{address} << 32 | bytes, key});
+    g_reads->by_key.push_back({address, bytes, key, known == g_reads->known.end() ? 0 : known->second});
+    if (known == g_reads->known.end())
+        g_reads->keyed_copies.insert(g_reads->keyed_copies.end(), g_reads->ram + address, g_reads->ram + address + bytes);
 }
 
 constexpr u32 DUMP_VERSION = 1, DUMP_BLOB = 1, DUMP_EVENT = 2, DUMP_RAM = 3, DUMP_RAM_PAGE = 65536;
