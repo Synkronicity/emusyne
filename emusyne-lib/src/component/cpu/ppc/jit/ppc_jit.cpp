@@ -1449,6 +1449,10 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     // out after it with the chunk ended (an event exit), 2 noted for the machine, so the sibling runs rather than this
     // spinning out its slice. Else nothing: the hint is a no-op.
     if (op == 0x7ffffb78u) {
+        // The console's thread gives its core up for 16 cycles (5 ns) here, and the spin counts round it were chosen with
+        // that in every round: as many host pauses first as the machine asks for (layout::spin_pause). An isb: the one
+        // instruction that takes time on Apple's cores (7.75 ns on an M4; yield and nop take none).
+        for (u32 k = 0; k < L.spin_pause; ++k) a.put(0xd5033fdfu);
         if (L.spin_yield) {
             a.ldr_off(T1, CPU, L.spin_yield, 1);
             const u32 stay = a.cbz(T1);
