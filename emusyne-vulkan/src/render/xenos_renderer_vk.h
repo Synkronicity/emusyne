@@ -316,6 +316,10 @@ private:
     std::unordered_map<u64, VkPipeline> small_parts;
     u64 batch_builds{}; // pack_builds() as the batch began: a whole pipeline takes a linked one's place at a batch's first draw with it, not later
     u64 links_made{}, link_ns{}, link_draws{}, link_plain_draws{}, links_without{};
+    // A line a minute while draws use linked pipelines: how many did, of how many looked up.
+    u64 link_lookups{}, link_said_draws{}, link_said_lookups{};
+    std::chrono::steady_clock::time_point link_said{};
+    void say_links();
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
                              VkPipelineCache cache, VkPipelineLayout with = VK_NULL_HANDLE) const;
     // The targets of a recipe the device cannot blend into while it asks to blend (reported).
