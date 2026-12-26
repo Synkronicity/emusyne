@@ -4600,7 +4600,7 @@ void core::core_wait(u32 w, u64 until) {
     bool lax = false;
     if (until && (yield_lax || park_lax) && g_cpu_workers.lax_sleep) {
         const u32 timed = yield_parked.load(std::memory_order_relaxed);
-        for (u32 t = a; t <= b; ++t) lax = lax || (park_until[t] == until && (park_lax || ((timed >> t) & 1)));
+        for (u32 t = a; t <= b; ++t) lax = lax || (park_until[t] == until && ((timed >> t) & 1 ? yield_lax : park_lax));
         for (u32 t = a; t <= b; ++t) lax = lax && dec_counter(threads[t]) > until;
     }
     ba.sleeping.store(1, std::memory_order_seq_cst);
