@@ -102,6 +102,7 @@ CT_OPTION_CHOICES(start_up_choices,
 CT_OPTION_CHOICES(timing_choices, CT_CHOICE("fixed", "Fixed", 0), CT_CHOICE("real_time", "Real time", 1));
 CT_OPTION_CHOICES(drive_timing_choices,
     CT_CHOICE("instant", "Instant", 0), CT_CHOICE("fast", "Fast", 1), CT_CHOICE("realistic", "Realistic", 2));
+CT_OPTION_CHOICES(unready_choices, CT_CHOICE("drawn", "Drawn another way", 0), CT_CHOICE("left_out", "Left out until it is", 1));
 CT_OPTION_CHOICES(poll_park_choices, CT_CHOICE("off", "Off", 0), CT_CHOICE("on", "On", 1));
 CT_OPTION_CHOICES(refresh_choices,
     CT_CHOICE("mode", "The video mode's (59.94 Hz; 50 Hz PAL)", 0), CT_CHOICE("59.94", "59.94 Hz", 1),
@@ -142,6 +143,12 @@ CT_OPTIONS(options,
                        "without one. The dashboard: always there first. The console's: its own setting. Applies at the next "
                        "restart."),
         CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox360_unready_draws", "Objects whose shader isn't ready", 0, unready_choices,
+        CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("The first time a game shows something new, its shader has to be built. Drawn another way: a slower "
+                       "general shader draws it meanwhile, or the game waits for its own; complete pictures, some stutter. "
+                       "Left out until it is: less stutter, but things can be missing the first time, or the light on parts "
+                       "of the picture (black blocks), for a second or two. Switches at once.")),
     CT_CORE_OPTION_CHOICE("xbox360_timing", "Timing", 1, timing_choices,
         CT_OPTION_CATEGORY("Timing"),
         CT_OPTION_HELP("Real time: the console's time is this computer's clock, so a game runs at its real "

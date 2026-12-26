@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 #include "helpers/int.h"
 
@@ -18,6 +19,9 @@ struct perf_log_second {
     f64 scale{-1};
     f64 host_mhz{-1};
     f64 present_fps{-1};
+    // The longest a picture stayed, in ms, and how busy each part of the core was, in percent (perf_report::host_part).
+    f64 longest_ms{-1};
+    std::vector<std::pair<const char *, f64>> parts;
 };
 
 class perf_log {
@@ -39,7 +43,9 @@ private:
         i32 seconds{};
         f64 sum[12]{};
         i32 known[12]{};
-        f64 low_game_fps{-1};
+        f64 low_game_fps{-1}, longest_ms{-1};
+        std::vector<std::pair<const char *, f64>> parts;
+        i32 parts_known{};
     };
     void line(const char *format, ...);
     void flush_window();

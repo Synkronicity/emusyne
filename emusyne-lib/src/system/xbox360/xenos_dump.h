@@ -122,6 +122,15 @@ struct dump_writer {
     // EDRAM as the dump began has been written beside it (edram_seeds), or tried; a frontend's
     // capture (core::request_capture), told when it closes.
     bool seeded{}, frontend{};
+    // A capture of whole pictures of the game's (core::request_capture): how many (0: `count` scan-outs), and at its first draw
+    // the pictures shown and the scan-out. Over once two more than asked for have been shown since: the first draw is somewhere
+    // in a picture, and the machine may be drawing the one after it before that is shown. Or, where the game shows none, after
+    // as many scan-outs as they take at 7.5 a second. Counted from the first draw, so it always holds some.
+    u32 pictures{};
+    u64 shown_from{}, frame_from{};
+    [[nodiscard]] bool pictures_over(u64 frame, u64 shown) const {
+        return file && pictures && seeded && (shown >= shown_from + pictures + 2 || frame >= frame_from + 8ull * (pictures + 2));
+    }
 
 private:
     u64 blob(const void *data, size_t size);

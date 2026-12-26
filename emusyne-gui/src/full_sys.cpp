@@ -2531,7 +2531,9 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
             i32 saved = settings.get_core_option(core_key, opt.key,
                                                  implied_option_default(settings, core_key, sys->kind, opt.key, opt.value));
             opt.value = saved;
-            if (opt.consumer == COC_core && !opt.construct_only) {
+            // A power-on option too: the machine has not run yet, or keeps it for its next power-on. (Nothing else brings the
+            // core one: the Xbox 360's console settings had stayed at the core's own start values.)
+            if (opt.consumer == COC_core && (!opt.construct_only || opt.apply_phase == CAP_power_on)) {
                 i32 core_value = opt.value;
                 if (sys->kind == jsm::systems::XBOX && !std::strcmp(opt.key, "xbox_dsp_emulation")) {
                     last_xbox_dsp_opt = settings.get_core_option(core_key, opt.key, -2);

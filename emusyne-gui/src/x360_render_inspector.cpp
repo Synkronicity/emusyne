@@ -71,6 +71,8 @@ struct x360_inspector_state {
     // The machine's captures counted when this one was asked (XENOS::core::capture_finished).
     bool capturing{};
     u64 capture_seen{};
+    bool by_hotkey{};      // the capture running is a hotkey's: how it went is the console menu's note too
+    const void *machine{}; // the one all this is of: another game's starts afresh
     std::string message;
     // The captures in the game's inspector folder, newest first; the one chosen.
     fs::path folder;
@@ -165,12 +167,32 @@ void imgui_emusyne_app::destroy_x360_inspector() {
 void imgui_emusyne_app::render_x360_inspector() {
     if (!device || !fsys || !fsys->sys || which != jsm::systems::XBOX360) return;
     managed_window *window = register_managed_window(0x5a10, mwk_debug_image, "Render Inspector", 0);
-    if (!window->enabled && !(x360_inspector && x360_inspector->capturing)) return;
+    if (!window->enabled && !xbox_capture.wanted && !(x360_inspector && x360_inspector->capturing)) return;
+    if (x360_inspector && x360_inspector->machine != fsys->sys) destroy_x360_inspector();
     if (!x360_inspector) x360_inspector = new x360_inspector_state();
     auto &s = *x360_inspector;
+    s.machine = fsys->sys;
     auto &cp = static_cast<XBOX360::core *>(fsys->sys)->xenos_gpu.cp;
     const fs::path root = fs::path(settings.ini_folder_path()) / "inspector";
     if (s.folder.empty()) s.folder = fsys->game_folder(root.string());
+
+    const auto capture = [&](u32 frames) {
+        const std::string base = fsys->numbered_dump_base(root.string(), {".x3d"});
+        s.capture_seen = cp.capture_finished.load(std::memory_order_acquire);
+        return s.capturing = cp.request_capture((base + ".x3d").c_str(), frames, true);
+    };
+    // The capture hotkeys (xbox_capture): the note goes up as they are pressed, and says how it went.
+    const auto note = [&](std::string message) {
+        std::fprintf(stderr, "[x360-capture] %s\n", message.c_str());
+        xbox_capture.message = std::move(message);
+        ++xbox_capture.finished_count;
+        xbox_capture.wanted = 0;
+    };
+    if (xbox_capture.wanted && !s.by_hotkey) {
+        if (s.capturing) note("A capture is running already");
+        else if (capture(xbox_capture.wanted)) s.by_hotkey = true;
+        else note("A capture is running already");
+    }
 
     // A capture asked for: done once the machine counts it.
     if (s.capturing && cp.capture_finished.load(std::memory_order_acquire) != s.capture_seen) {
@@ -183,6 +205,11 @@ void imgui_emusyne_app::render_x360_inspector() {
             s.chosen = result;
         }
         s.listed_at = -100.0;
+        if (s.by_hotkey) note(s.message);
+        s.by_hotkey = false;
+    } else if (s.by_hotkey && xbox_capture.wanted && ImGui::GetTime() - xbox_capture.asked_at > 10) {
+        // It stays asked for: the first frame drawn is captured, and the note comes then.
+        note("Capture: no frame drawn in 10 seconds; the next one will be captured");
     }
     if (ImGui::GetTime() - s.listed_at > 2.0) {
         list_captures(s);
@@ -230,10 +257,7 @@ void imgui_emusyne_app::render_x360_inspector() {
         ImGui::SameLine();
         ImGui::BeginDisabled(s.capturing);
         if (ImGui::Button(s.capturing ? "Capturing..." : "Capture")) {
-            const std::string base = fsys->numbered_dump_base(root.string(), {".x3d"});
-            s.capture_seen = cp.capture_finished.load(std::memory_order_acquire);
-            if (cp.request_capture((base + ".x3d").c_str(), static_cast<u32>(s.frames))) {
-                s.capturing = true;
+            if (capture(static_cast<u32>(s.frames))) {
                 s.message = "Capturing the next " + std::to_string(s.frames) + (s.frames == 1 ? " frame" : " frames") +
                             " (the machine must be running)";
             } else {

@@ -1245,6 +1245,19 @@ bool core::get_perf(perf_report &out) {
     out.pictures[1] = xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
     out.frame_seq = shown_seq.load(std::memory_order_acquire);
     for (u32 i = 0; i < perf_report::FRAME_RING; ++i) out.frame_ms[i] = std::bit_cast<float>(shown_ms[i].load(std::memory_order_relaxed));
+    if (host_clock.counter_hz) {
+        const auto part = [&](const char *name, u64 ns) { out.host_part[out.host_parts++] = {name, ns}; };
+        const auto ns_of = [&](u64 ticks) { return static_cast<u64>(static_cast<double>(ticks) / static_cast<double>(host_clock.counter_hz) * 1e9); };
+        static constexpr const char *THREAD[THREADS] = {"t0", "t1", "t2", "t3", "t4", "t5"};
+        for (u32 t = 0; t < THREADS; ++t) part(THREAD[t], ns_of(perf_run_ticks[t].load(std::memory_order_relaxed)));
+        const u64 ring = xenos_gpu.cp.run_ticks.load(std::memory_order_relaxed), waits = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
+        part("commands", ns_of(ring - std::min(ring, waits)));
+        const auto &port = xenos_gpu.cp.renderer;
+        u64 busy = 0, jobs = 0, queue = 0;
+        if (port.times) port.times(port.context, busy, jobs, queue), part("render", busy);
+        // (Counted only where asked for, XBOX360_RENDER_TIMES: else 0, which would read as an idle GPU.)
+        if (const u64 gpu = port.gpu_busy ? port.gpu_busy(port.context) : 0) part("GPU", gpu);
+    }
     if (!PPC::jit::cycle_tally || !free_running.load(std::memory_order_acquire) || !host_clock.counter_hz) return true;
     const u64 now = host_clock.counter(), hz = host_clock.counter_hz;
     const auto cycles_in = [&](u64 ticks, u64 rate) {
@@ -6927,6 +6940,7 @@ void core::scan_out() {
                 const float ms = static_cast<float>(static_cast<double>(frames - shown_at_frame) * cycles / 3.2e6);
                 shown_ms[seq % perf_report::FRAME_RING].store(std::bit_cast<u32>(ms), std::memory_order_relaxed);
                 shown_seq.store(seq + 1, std::memory_order_release);
+                xenos_gpu.cp.pictures_shown.store(seq + 1, std::memory_order_relaxed);
             }
             shown_started = true;
             shown_at_frame = frames;
@@ -7181,6 +7195,10 @@ void core::option_changed(const char *key, i32 value) {
     if (!std::strcmp(key, "xbox360_drive_timing")) {
         if (value >= 0 && value <= 2) drive_timing_option = value;
         apply_drive_timing();
+        return;
+    }
+    if (!std::strcmp(key, "xbox360_unready_draws")) {
+        if (value >= 0 && value <= 1) xenos_gpu.cp.leave_out_unready.store(value == 1, std::memory_order_relaxed);
         return;
     }
     if (!std::strcmp(key, "xbox360_poll_park")) {

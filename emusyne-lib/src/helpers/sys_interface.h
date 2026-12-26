@@ -102,6 +102,14 @@ struct perf_report {
     static constexpr u32 FRAME_RING = 128;
     u64 frame_seq{};
     float frame_ms[FRAME_RING]{};
+    // The core's own parts on the host and how long each has worked since power-on: which one a slow stretch waits for (the
+    // performance log). 0: none counted.
+    static constexpr u32 MAX_HOST_PARTS = 12;
+    u32 host_parts{};
+    struct host_part {
+        const char *name{};
+        u64 busy_ns{};
+    } host_part[MAX_HOST_PARTS]{};
 };
 
 struct deserialize_ret {

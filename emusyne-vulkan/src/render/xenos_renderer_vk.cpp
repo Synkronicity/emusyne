@@ -1587,7 +1587,14 @@ bool xenos_renderer::wait_fence(VkFence fence) {
     }
 }
 
+void xenos_renderer::helpers_finish() {
+    const auto from = std::chrono::steady_clock::now();
+    helpers->finish();
+    job_now.helpers_ns += ns_since(from);
+}
+
 void xenos_renderer::queue_idle() {
+    const auto from = std::chrono::steady_clock::now();
     submit_drain();
     {
         const std::lock_guard queue_held(queue_lock);
@@ -1597,6 +1604,31 @@ void xenos_renderer::queue_idle() {
         }
     }
     if (wait_fence(idle_fence)) vkResetFences(device, 1, &idle_fence);
+    job_now.parts_ns += ns_since(from);
+}
+
+void xenos_renderer::job_ended(u64 ns) {
+    static const u64 limit = [] {
+        const char *e = std::getenv("XBOX360_JOB_MS");
+        return (e ? std::strtoull(e, nullptr, 0) : 100) * 1'000'000ull;
+    }();
+    if (!limit || ns < limit || job_lines >= 2000) return;
+    ++job_lines;
+    char stamp[16];
+    wall_stamp(stamp);
+    const job_account &j = job_now;
+    const u64 known = j.fence_ns + j.parts_ns + j.results_ns + j.built_ns + j.waited_ns + j.moment_ns + j.state_ns + j.helpers_ns;
+    const auto ms = [](u64 t) { return static_cast<double>(t) / 1e6; };
+    std::fprintf(stderr,
+                 "[xenos] %s a render job took %.0f ms: %.0f ms for the GPU to end %u earlier batches (interpreted draws in them at cost %llu, in %u "
+                 "further parts), %.0f ms for its own earlier parts, %.0f ms taking results into RAM; %.0f ms building %u pipelines here, %.0f ms "
+                 "waiting for %u, %.0f ms in %u moments for pipelines a compile thread had (%u ended without), %.0f ms for %u of the interpreter's "
+                 "states; %.0f ms for the textures' helpers; the rest %.0f ms. %u commands, %u draws by the interpreter at cost %llu in %u further parts, %u "
+                 "too costly for it, %u left out\n",
+                 stamp, ms(ns), ms(j.fence_ns), j.fences, static_cast<unsigned long long>(j.fence_cost), j.fence_parts, ms(j.parts_ns), ms(j.results_ns),
+                 ms(j.built_ns), j.built, ms(j.waited_ns), j.waited, ms(j.moment_ns), j.moments, j.moments_without, ms(j.state_ns), j.states,
+                 ms(j.helpers_ns), ms(ns > known ? ns - known : 0), j.commands, j.interpreted, static_cast<unsigned long long>(j.cost), j.parts, j.costly,
+                 j.left_out);
 }
 
 // Every batch handed over submitted: before anything else is submitted to the queue.
@@ -3449,8 +3481,9 @@ VkPipeline xenos_renderer::pipeline_waited(const X::render_command &c, u32 inter
     const auto from = std::chrono::steady_clock::now();
     bool not_ready = false;
     const VkPipeline p = pack_take(key, true, not_ready, false, wait_ms, true);
-    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+    const u64 ns = ns_since(from);
     wait_ms -= std::min(wait_ms, static_cast<u32>(ns / 1'000'000));
+    ++job_now.waited, job_now.waited_ns += ns;
     if (stall_lines < 2000) {
         ++stall_lines;
         char stamp[16];
@@ -3485,7 +3518,11 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         plain_key = plain.key();
         if (const auto found = pipelines.find(plain_key); found != pipelines.end()) plain_pipeline = found->second;
     }
-    if (const VkPipeline p = pack_take(key, async, not_ready, false, plain_pipeline ? 0 : 2)) {
+    // One a compile thread is building is waited for a moment only where the draw would be left out. With the interpreter
+    // it is drawn meanwhile: a pipeline takes tens to hundreds of ms to build, so the moment ended without it for nearly
+    // every draw, and each draw of a state being built waited one (2 ms asked last 13-16 ms on Windows: five draws of
+    // such states a batch held Far Cry 3's first scene at ten pictures a second while its pipelines were built).
+    if (const VkPipeline p = pack_take(key, async, not_ready, false, plain_pipeline || interp_mode ? 0 : 2)) {
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         return pipelines[key] = p;
     }
@@ -3531,6 +3568,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     ++draw_builds;
     draw_build_ns += ns;
+    ++job_now.built, job_now.built_ns += ns;
     draw_build_max_ns = std::max(draw_build_max_ns, ns);
     // Each long one, stamped to set beside a hitch (the core's [xbox360 hitch] lines, a recording).
     if (ns >= 5'000'000 && stall_lines < 2000) {
@@ -3687,11 +3725,13 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
         // A few ms waited where Metal has compiled the state before (~1 ms); a first compile (~110 ms)
         // not. Built ahead: one missed is waited for a second, once. Waited for till it was built, one took 9.3 s (four
         // 32:32 float targets, the machine running), and Red Dead Redemption took its GPU for hung and stopped.
-        const u32 wait_ms = !INTERP_BUILT_AHEAD ? 4 : interp_waited.insert(key).second ? 1000 : 0;
+        const u32 wait_ms = leaving_out ? 0 : !INTERP_BUILT_AHEAD ? 4 : interp_waited.insert(key).second ? 1000 : 0;
         bool waiting = false;
-        if (const VkPipeline made = pack_take(key, true, waiting, true, wait_ms)) return interp_pipelines[key] = made;
-        if (!waiting && interp_queue(r, true))
-            if (const VkPipeline made = pack_take(key, true, waiting, true, wait_ms)) return interp_pipelines[key] = made;
+        const auto from = std::chrono::steady_clock::now();
+        VkPipeline made = pack_take(key, true, waiting, true, wait_ms);
+        if (!made && !waiting && interp_queue(r, true)) made = pack_take(key, true, waiting, true, wait_ms);
+        if (wait_ms) ++job_now.states, job_now.state_ns += ns_since(from);
+        if (made) return interp_pipelines[key] = made;
         *not_ready = true;
         ++interp_left_out;
         return VK_NULL_HANDLE;
@@ -3713,6 +3753,7 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
     const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     ++interp_builds;
     interp_build_ns += ns;
+    ++job_now.states, job_now.state_ns += ns;
     if (interp_lines < 200) {
         ++interp_lines;
         char stamp[16];
@@ -4670,6 +4711,10 @@ void xenos_renderer::retire(in_flight &slot) {
     if (!slot.dumps.empty()) write_dumps(slot);
     if (!slot.zpd.empty()) settle_samples(slot);
     const auto t1 = job_times::clock::now();
+    if (const u64 waited = ns_between(t0, t1); waited >= 1'000'000) {
+        ++job_now.fences, job_now.fence_ns += waited;
+        if (slot.interp_cost) job_now.fence_cost += slot.interp_cost, job_now.fence_parts += slot.parts;
+    }
     for (auto &r : slot.readbacks) {
         // Where the GPU encoded the destination (encode_resolve), the rectangle's bytes are copied
         // into RAM from that; XBOX360_VERIFY_ENCODE=1 also converts the pixels here as before, into
@@ -5210,8 +5255,9 @@ void xenos_renderer::retire(in_flight &slot) {
         ++done;
     }
     later_writes.erase(later_writes.begin(), later_writes.begin() + static_cast<std::ptrdiff_t>(done));
+    const auto t2 = job_times::clock::now();
+    job_now.results_ns += ns_between(t1, t2);
     if (times.on) {
-        const auto t2 = job_times::clock::now();
         times.waited += job_times::ms(t0, t1);
         times.readback += job_times::ms(t1, t2);
     }
@@ -5871,6 +5917,52 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
     complete(false);
 }
 
+void xenos_renderer::unready_plan(const X::command_list &commands, std::vector<u8> &may_leave) {
+    ++batches_drawn;
+    if (!leave_out_unready) {
+        // Off, it costs nothing; turned on, it knows a surface again after REMADE_TIMES resolves.
+        if (!resolved_to.empty()) resolved_to.clear(), target_remade.clear();
+        return;
+    }
+    // Bounded: a game that streams its surfaces' addresses would grow it (those of old batches are no use).
+    if (resolved_to.size() > 4096) std::erase_if(resolved_to, [&](const auto &r) { return batches_drawn - r.second.batch > REMADE_WITHIN; });
+    const auto target_of = [](const X::render_command &c) {
+        return c.depth_resolve() ? (c.reg(CTX::RB_DEPTH_INFO) & 0xfff) | 0x10000 : c.reg(CTX::color_info(c.resolve_source() & 3)) & 0xfff;
+    };
+    std::vector<u8> goes_to(commands.size(), 0);
+    for (size_t n = 0; n < commands.size(); ++n) {
+        const auto &c = commands[n];
+        if (c.what != X::render_command::kind::resolve || !c.copy) continue;
+        remade &r = resolved_to[c.reg(CTX::RB_COPY_DEST_BASE)];
+        const bool often = r.times >= REMADE_TIMES && batches_drawn - r.batch <= REMADE_WITHIN;
+        r.times = batches_drawn - r.batch <= REMADE_WITHIN ? r.times + 1 : 1;
+        r.batch = batches_drawn;
+        goes_to[n] = often;
+        target_remade[target_of(c)] = often;
+    }
+    if (batches_drawn <= LEAVE_OUT_AFTER) return;
+    may_leave.assign(commands.size(), 0);
+    // From the end: each target's next resolve after a draw.
+    std::unordered_map<u32, bool> next;
+    const auto remade_target = [&](u32 target, bool unknown) {
+        if (const auto f = next.find(target); f != next.end()) return f->second;
+        const auto last = target_remade.find(target);
+        return last == target_remade.end() ? unknown : last->second;
+    };
+    for (size_t n = commands.size(); n-- > 0;) {
+        const auto &c = commands[n];
+        if (c.what == X::render_command::kind::resolve) {
+            if (c.copy) next[target_of(c)] = goes_to[n];
+        } else if (c.what == X::render_command::kind::draw) {
+            // (A depth target never resolved is this picture's own; a colour target never seen resolved is not known.)
+            bool may = remade_target((c.reg(CTX::RB_DEPTH_INFO) & 0xfff) | 0x10000, true);
+            for (u32 i = 0; i < 4 && may; ++i)
+                if (c.color_targets() >> i & 1) may = remade_target(c.reg(CTX::color_info(i)) & 0xfff, false);
+            may_leave[n] = may;
+        }
+    }
+}
+
 bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &stores, std::string &error) {
     render_jitter();
     stores.clear();
@@ -6002,6 +6094,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     u64 interp_cost = 0, interp_cost_all = 0;
     // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
     u32 left_wait_ms = left_out_wait_ms;
+    std::vector<u8> may_leave;
+    unready_plan(commands, may_leave);
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
         drop_batch();
@@ -8835,6 +8929,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         draw_inputs(c, interpolators, param_gen);
         pipeline_async = true;
         pipeline_not_ready = false;
+        leaving_out = !may_leave.empty() && may_leave[n];
         VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] ? ahead[n] : pipeline(c, interpolators, param_gen, error);
         pipeline_async = false;
         // Not built yet (or XBOX360_SHADER_INTERP=all): drawn by the shader interpreter where it can
@@ -8867,13 +8962,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const char *e = std::getenv("XBOX360_INTERP_BOUND");
                     return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
                 }();
-                if (bound && cost > 4 * bound) {
+                if (leaving_out && interp_cost + cost > INTERP_BOUND_UNREADY) {
+                    // (Its own pipeline is queued already: pipeline() above.)
+                    interpreted = false;
+                    own_pipeline = VK_NULL_HANDLE;
+                    pipeline_not_ready = true;
+                } else if (bound && cost > 4 * bound) {
                     // Alone four times the bound: not the interpreter's. Its own pipeline is built here, or waited for where a
                     // compile thread has begun it.
                     const auto from = std::chrono::steady_clock::now();
                     interpreted = false;
                     own_pipeline = pipeline(c, interpolators, param_gen, error);
                     if (!own_pipeline) return fail(error.c_str());
+                    ++job_now.costly;
                     if (++interp_costly <= 20) {
                         char stamp[16];
                         wall_stamp(stamp);
@@ -8889,6 +8990,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     }
                 } else {
                     ++interp_draws;
+                    ++job_now.interpreted, job_now.cost += cost;
                     // Over the bound with those before it: they are submitted, and this draw is the first of a further part.
                     if (bound && interp_cost && interp_cost + cost > bound) {
                         if (current) {
@@ -8898,7 +9000,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                             ++times.pass_ends[5];
                         }
                         vkEndCommandBuffer(cb);
-                        helpers->finish(); // the textures' texels, all in their staging buffers
+                        helpers_finish(); // the textures' texels, all in their staging buffers
                         if (!submit(cb, VK_NULL_HANDLE, error)) {
                             release();
                             for (auto &r : resolves) free_buffer(r.readback), free_buffer(r.stencil), free_buffer(r.encoded);
@@ -8911,15 +9013,17 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         phase_cb = stamp.cb = cb;
                         interp_cost = 0;
                         ++interp_parts;
+                        ++job_now.parts;
                     }
                     interp_cost += cost, interp_cost_all += cost;
                 }
             }
         }
         if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error);
-        if (!own_pipeline && pipeline_not_ready && left_wait_ms) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms);
+        if (!own_pipeline && pipeline_not_ready && left_wait_ms && !leaving_out) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms);
         if (!own_pipeline && pipeline_not_ready) {
             ++draws_left_out;
+            ++job_now.left_out;
             // Inside an occlusion query, the draw left out is counted visible (1,000 samples, as one
             // past the pool's queries): it had added none, so the game read its object hidden and
             // left it undrawn (Unreal Engine 3's culling: Mass Effect's Normandy walk drawn as space
@@ -9416,10 +9520,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 p = pipeline(c, interpolators, param_gen, error, &current_formats);
                 pipeline_async = false;
                 waiting = pipeline_not_ready;
-                if (!p && waiting && left_wait_ms) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
+                if (!p && waiting && left_wait_ms && !leaving_out) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
             }
             if (!p && waiting) {
                 ++draws_left_out;
+                ++job_now.left_out;
                 if (c.count && slot.samples) slot.zpd.push_back({true, ~0u, 0, 0, 1000});
                 if (left_out_lines < 200) {
                     ++left_out_lines;
@@ -9789,7 +9894,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         vkResetFences(device, 1, &slot.fence);
         times.empty_ms += job_times::ms(e0, job_times::clock::now());
     }
-    helpers->finish(); // the textures' texels, all in their staging buffers
+    helpers_finish(); // the textures' texels, all in their staging buffers
     const auto t2 = job_times::clock::now();
     if (!submit(cb, slot.fence, error)) {
         release();
@@ -9837,6 +9942,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     slot.traced = false;
     slot.makeup = recording_makeup;
     slot.parts = parts, slot.interp_cost = interp_cost_all;
+    job_now.commands += static_cast<u32>(commands.size());
     slot.phases.clear();
     if (phase_pool) slot.phases.swap(phase_notes);
     for (const auto &c : commands) {

@@ -564,5 +564,23 @@ void benchmark_clock_begin() {}
 void benchmark_clock_sample() {}
 void benchmark_clock_finalize(benchmark_stats &) {}
 u32 host_clock_base_mhz() { return 0; }
+#if defined(__linux__)
+// The cores' clocks as the kernel gives them, their mean (a handheld's drop when its power profile changes).
+f64 host_clock_mhz() {
+    f64 sum = 0.0;
+    i32 known = 0;
+    for (i32 cpu = 0; cpu < 64; ++cpu) {
+        char path[80];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+        std::FILE *file = std::fopen(path, "r");
+        if (!file) break;
+        long khz = 0;
+        if (std::fscanf(file, "%ld", &khz) == 1 && khz > 0) sum += static_cast<f64>(khz) / 1000.0, ++known;
+        std::fclose(file);
+    }
+    return known ? sum / known : 0.0;
+}
+#else
 f64 host_clock_mhz() { return 0.0; }
+#endif
 #endif

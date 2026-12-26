@@ -2318,6 +2318,9 @@ struct perf_log_game {
 #if EMUSYNE_HAS_CORE(xbox)
     xbox_perf_counts counts{};
 #endif
+    // Another core's counters at the last sample (perf_report), where it keeps them.
+    perf_report report{};
+    double report_at{};
 };
 perf_log_game g_perf_game;
 
@@ -2576,8 +2579,23 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
         }
         game.counts = counts;
         if (xbox_host_renderer) second.scale = g_xbox_render_scale_shown / 6.0;
-    }
+    } else
 #endif
+    if (perf_report report; f->sys && f->sys->get_perf(report) && report.frame_seq) {
+        // The pictures the player saw, the longest any stayed, and what each part of the core had to do meanwhile.
+        const double wall = now - game.report_at;
+        if (game.report_at && wall < 5.0 && report.frame_seq >= game.report.frame_seq && report.host_parts == game.report.host_parts) {
+            const u64 fresh = report.frame_seq - game.report.frame_seq;
+            second.game_fps = static_cast<double>(fresh) / wall;
+            for (u64 i = 0; i < std::min<u64>(fresh, perf_report::FRAME_RING); ++i)
+                second.longest_ms = std::max<f64>(second.longest_ms, report.frame_ms[(report.frame_seq - 1 - i) % perf_report::FRAME_RING]);
+            for (u32 i = 0; i < report.host_parts; ++i)
+                if (report.host_part[i].busy_ns >= game.report.host_part[i].busy_ns)
+                    second.parts.emplace_back(report.host_part[i].name, static_cast<double>(report.host_part[i].busy_ns - game.report.host_part[i].busy_ns) / wall / 1e7);
+        }
+        game.report = report;
+        game.report_at = now;
+    }
     const std::string why_not = f->run_state != FSS_play ? "paused" : console.in_menu() ? "menu open" : minimized ? "minimized" : "";
     if (why_not != game.why_not_counted) {
         g_perf_log.note(why_not.empty() ? std::string("playing") : why_not);
@@ -10552,8 +10570,8 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
          "Turns the performance overlay on or off. What it shows is Settings > General's Performance numbers and "
          "Frame-time graph."},
         {"Render Inspector: 1 Frame", hotkey::inspector_capture_1,
-         "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
-         "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
+         "An Xbox or Xbox 360 game: saves the next frame it draws for the Render Inspector, with no window open "
+         "(in the inspector folder: a .nvxf and .txt, or the 360's .x3d and .seeds). For reports of what looks wrong."},
         {"Render Inspector: 3 Frames", hotkey::inspector_capture_3, "The same, for the next 3 frames."},
         {"Microphone On/Off", hotkey::mic_toggle,
          "Every microphone (a voice device's, such as the Xbox Communicator's) on or off, as Settings > Audio's "
@@ -20349,9 +20367,10 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 snprintf(fsys->status_msg, sizeof(fsys->status_msg), "Microphone %s", on ? "on" : "off");
                 fsys->status_msg_time = ImGui::GetTime();
             }
-            // An Xbox game: the next frames its renderer draws, saved for the Render Inspector (take_xbox_capture).
+            // An Xbox or Xbox 360 game: the next frames it draws, saved for the Render Inspector (take_xbox_capture,
+            // render_x360_inspector).
             for (const auto &[action, frames] : {std::pair{hotkey::inspector_capture_1, 1u}, std::pair{hotkey::inspector_capture_3, 3u}})
-                if (hotkey_state.pressed(action) && which == jsm::systems::XBOX && !xbox_capture.wanted) {
+                if (hotkey_state.pressed(action) && (which == jsm::systems::XBOX || which == jsm::systems::XBOX360) && !xbox_capture.wanted) {
                     xbox_capture.wanted = frames;
                     xbox_capture.asked_at = ImGui::GetTime();
                 }

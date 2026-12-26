@@ -4,6 +4,7 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -73,6 +74,10 @@ struct xenos_renderer {
     [[nodiscard]] bool busy() const { return completed < submissions; }
     void complete(bool wait);
     void complete_within(u64 timeout_ns);
+    // The worker's, round each of its jobs: one of 100 ms and more says what it waited in (XBOX360_JOB_MS=n: of n ms and
+    // more; 0: none does).
+    void job_begins() { job_now = {}; }
+    void job_ended(u64 ns);
     // The oldest batch not yet retired waited for on `fences`' thread, where it is with the GPU (else `fences.passed` is called
     // once the submissions' thread has handed it over). False where none is out.
     bool watch_oldest();
@@ -327,6 +332,26 @@ private:
     // built, and the waits for them (XBOX360_PIPELINE_REPORT=1 prints them at teardown).
     u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};
     u64 stall_lines{}; // draws' pipeline stalls logged, stamped (the first 2000)
+    void helpers_finish(); // helpers->finish(), its time the job's
+    // What the worker's job has waited in so far, and what it drew by the interpreter.
+    struct job_account {
+        // Earlier batches' fences (and, of those, the batches that hold interpreted draws: their cost and parts), this
+        // batch's own parts' fence, the retired batches' results taken into RAM.
+        u64 fence_ns{}, fence_cost{}, parts_ns{}, results_ns{};
+        // Pipelines built on this thread, waited for whole, waited for a moment while a compile thread built them
+        // (and how many of those moments ended without it), the interpreter's states built or waited for.
+        u64 built_ns{}, waited_ns{}, moment_ns{}, state_ns{};
+        // The textures' helpers finishing.
+        u64 helpers_ns{};
+        u32 fences{}, fence_parts{}, built{}, waited{}, moments{}, moments_without{}, states{};
+        u32 commands{}, interpreted{}, parts{}, costly{}, left_out{};
+        u64 cost{};
+    } job_now;
+    u64 job_lines{};
+    static u64 ns_between(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+    }
+    static u64 ns_since(std::chrono::steady_clock::time_point from) { return ns_between(from, std::chrono::steady_clock::now()); }
     // Draws never wait for their pipeline (XBOX360_ASYNC_PIPELINES=0: they do): one not built yet
     // is queued for the pack's compile threads and the draw left out until it is (a moment's missing
     // effect, where waiting had stood the game still: Deus Ex's walks, 0.8-1.3 s a pipeline on the
@@ -343,6 +368,28 @@ private:
     // one pipeline has taken longer than that to build. pipeline_waited: that wait, `wait_ms` less what it took.
     u32 left_out_wait_ms{};
     u64 draws_waited_for{}, draws_waited_ns{};
+    // The player's choice ("xbox360_unready_draws"; the host renderer sets it before a batch): a draw whose pipeline is not
+    // built yet holds nothing up. No draw waits for a pipeline, its own or the interpreter's, and the interpreter draws only
+    // what INTERP_BOUND_UNREADY allows in a submission (about 20 ms of a Radeon Vega 6); the rest are left out until theirs
+    // are built. Not for the first batches: with the boot animation's first draws left out the console took its GPU for
+    // hung, one boot in 8 to 16. And only draws into what is made again all the time (unready_plan): what is missing from
+    // a map made once would be missing for good. `leaving_out`: so for this draw.
+    bool leaving_out{};
+    u64 batches_drawn{};
+    static constexpr u64 LEAVE_OUT_AFTER = 300, INTERP_BOUND_UNREADY = 8'000'000;
+    // The surfaces resolved to: how often, and in which batch last. One is made again all the time once it was written
+    // REMADE_TIMES, the last time within REMADE_WITHIN batches. And whether the last resolve of an EDRAM target (its base;
+    // depth's | 0x10000) went into such a one: for draws whose resolve comes in a later batch.
+    struct remade {
+        u32 times{};
+        u64 batch{};
+    };
+    std::unordered_map<u32, remade> resolved_to;
+    std::unordered_map<u32, bool> target_remade;
+    static constexpr u32 REMADE_TIMES = 8;
+    static constexpr u64 REMADE_WITHIN = 200;
+    // Which of a batch's draws may be left out.
+    void unready_plan(const XBOX360::XENOS::command_list &commands, std::vector<u8> &may_leave);
     VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
@@ -1177,6 +1224,8 @@ private:
     // anything else in `kept`; whoever takes what is let go does so on a thread of its own (let_go; none: here).
 public:
     std::shared_ptr<void> batch_owner;
+    // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
+    bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;
 
 private:

@@ -56,10 +56,11 @@ void save_disks_within(unsigned ms, const char *why) {
 void start() {}
 #else
 namespace {
-// The window's loop may stand still for good reasons (a core opening): the disks are saved again meanwhile, and the process is
-// ended here only once nothing says it will leave. (Leaving Steam's Game Mode altogether kills what is left after 5 s.)
+// A window that has not left its loop by then stands still: a core opening, or a display gone under it (Gamescope's Vulkan layer
+// never came back from a present). What the app keeps is written as it changes, the disks saved again here, and leaving Steam's
+// Game Mode altogether kills what is left after 5 s: so it ends before that.
 constexpr auto save_again = std::chrono::seconds(2);
-constexpr u32 rounds_to_leave = 8;
+constexpr u32 rounds_to_leave = 2;
 int wake[2]{-1, -1};
 
 // Only what a handler may do: a byte to the thread below.
@@ -90,7 +91,7 @@ void watch() {
             if (!leaving_in_order.load(std::memory_order_acquire)) save_disks("the window has not ended yet");
         }
         if (leaving_in_order.load(std::memory_order_acquire)) continue;
-        std::fprintf(stderr, "[gui] the window did not end in 16 s: leaving at once\n");
+        std::fprintf(stderr, "[gui] the window did not end in 4 s: leaving at once\n");
         std::fflush(stdout);
         std::fflush(stderr);
         ::_exit(1);
