@@ -155,6 +155,7 @@ struct core {
     // The command processor's resolves kept on the GPU (XENOS::cp_port::kept_pages), to the machine.
     void (*kept_pages)(void *machine, u32 begin, u32 end, bool on){};
     bool (*kept_page)(void *machine, u32 physical){};
+    void (*page_story)(void *machine, u32 physical, char *out, size_t size){};
     void (*keep_pages)(void *machine, u32 begin, u32 end, u64 serial, std::vector<u32> *taken){};
     bool (*take_back)(void *machine, u32 begin, u32 end){};
     // A write the CPU can see is in RAM (XENOS::cp_port::memory_written), to the machine. Any thread.

@@ -660,6 +660,7 @@ void core::reset() {
         }, reinterpret_cast<u64>(&k), begin, end);
     };
     xenos_gpu.kept_page = [](void *m, u32 physical) { return static_cast<core *>(m)->kept_page(physical); };
+    xenos_gpu.page_story = [](void *m, u32 physical, char *out, size_t size) { static_cast<core *>(m)->page_story(physical, out, size); };
     xenos_gpu.keep_pages = [](void *m, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) {
         auto &k = *static_cast<core *>(m);
         if (!k.gpu_errands_now()) return k.mark_kept(begin, end, true, serial, taken);

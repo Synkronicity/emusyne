@@ -1073,6 +1073,18 @@ struct core final : jsm_system {
     std::array<std::atomic<u64>, RAM_SIZE / 4096 / 64> kept_bits{};
     std::atomic<u32> kept_count{0};
     std::atomic<u64> kept_traps{0};
+    // The latest resolves kept, and the latest ranges released or taken back (under kept_lock): one entry each, for page_story().
+    struct kept_event {
+        u32 begin{}, end{};
+        u64 frame{}, serial{};
+        bool taken{};
+    };
+    struct kept_events {
+        std::array<kept_event, 4096> ring;
+        u64 made{};
+        void add(const kept_event &e) { ring[made++ % ring.size()] = e; }
+    } keeps, leaves;
+    void page_story(u32 physical, char *out, size_t size);
     [[nodiscard]] bool kept_page(u32 physical) const {
         return kept_count.load(std::memory_order_acquire) && physical < RAM_SIZE &&
                ((kept_bits[physical >> 18].load(std::memory_order_acquire) >> ((physical >> 12) & 63)) & 1);
