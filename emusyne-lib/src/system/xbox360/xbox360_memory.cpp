@@ -418,6 +418,7 @@ void core::mark_kept(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *
         for (u32 page = begin >> 12; page < origins.size() && u64{page} << 12 < end; ++page) origins[page] = {begin, end, frames};
     if (end <= begin || begin >= RAM_SIZE) return;
     const std::lock_guard held_pages(kept_lock);
+    (on ? keeps : leaves).add({begin, end, frames, serial, false});
     const u32 first = begin >> 12, last = static_cast<u32>(std::min<u64>(u64{end} - 1, RAM_SIZE - 1) >> 12);
     u32 run = ~0u;
     bool marked = false;
@@ -547,6 +548,41 @@ void core::give_way() {
     throw PPC::interrupt_taken{};
 }
 
+void core::page_story(u32 physical, char *out, size_t size) {
+    if (!size) return;
+    out[0] = 0;
+    if (physical >= RAM_SIZE) return;
+    size_t at = 0;
+    const auto say = [&](const char *format, auto... values) {
+        if (at < size) at += static_cast<size_t>(std::max(0, std::snprintf(out + at, size - at, format, values...)));
+    };
+    const u32 page = physical & ~0xfffu;
+    say("page %08x at frame %llu: %s", page, static_cast<unsigned long long>(frames), kept_page(page) ? "kept on the GPU" : "RAM's own");
+    {
+        const std::lock_guard held(kept_lock);
+        const auto latest = [&](const kept_events &of, const char *none, const char *what) {
+            for (u64 n = 0; n < std::min<u64>(of.made, of.ring.size()); ++n) {
+                const kept_event &e = of.ring[(of.made - 1 - n) % of.ring.size()];
+                if (e.begin >= page + 4096 || e.end <= page) continue;
+                say("; %s %08x-%08x in frame %llu (resolve %llu)", what ? what : e.taken ? "last taken back" : "last released", e.begin, e.end,
+                    static_cast<unsigned long long>(e.frame), static_cast<unsigned long long>(e.serial));
+                return;
+            }
+            say("; %s of the last %llu", none, static_cast<unsigned long long>(std::min<u64>(of.made, of.ring.size())));
+        };
+        latest(keeps, "no resolve kept over it", "last resolve kept over it");
+        latest(leaves, "in no range released or taken back", nullptr);
+    }
+    char audit[256]{};
+    if (ram_in_layer) PPC::host_mmu::write_log_audit(page, audit, sizeof audit);
+    if (jsm::g_ram_write_log.active()) {
+        const auto h = jsm::g_ram_write_log.history(ram + page);
+        say("; %s; writes: mark %llu, noted %llu, folded %llu (session %u of %u), armed %llu, stored %llu", audit, static_cast<unsigned long long>(h.mark),
+            static_cast<unsigned long long>(h.noted), static_cast<unsigned long long>(h.folded), h.fold_session, h.session,
+            static_cast<unsigned long long>(h.armed), static_cast<unsigned long long>(h.stored));
+    }
+}
+
 bool core::take_back_now(u32 begin, u32 end, u64 &wait_for) {
     constexpr u32 MOST = 256; // pages at a time: a wider range is a surface's, better released whole
     static const bool off = test_env("XBOX360_TAKE_BACK") && test_env("XBOX360_TAKE_BACK")[0] == '0';
@@ -576,6 +612,7 @@ bool core::take_back_now(u32 begin, u32 end, u64 &wait_for) {
             ++got;
         }
     pages_taken_back.fetch_add(got, std::memory_order_relaxed);
+    if (got) leaves.add({begin, end, frames, serials[0], true});
     if (got < n) takes_refused.fetch_add(1, std::memory_order_relaxed);
     return got == n;
 }

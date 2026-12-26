@@ -293,6 +293,10 @@ void core::reset() {
         auto &self = *static_cast<core *>(c);
         return self.kept_page ? self.kept_page(self.machine, physical) : false;
     };
+    cp.port.page_story = [](void *c, u32 physical, char *out, size_t size) {
+        auto &self = *static_cast<core *>(c);
+        if (self.page_story) self.page_story(self.machine, physical, out, size);
+    };
     cp.port.keep_pages = [](void *c, u32 begin, u32 end, u64 serial, std::vector<u32> *taken) {
         auto &self = *static_cast<core *>(c);
         if (self.keep_pages) self.keep_pages(self.machine, begin, end, serial, taken);

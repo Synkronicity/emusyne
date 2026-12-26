@@ -59,6 +59,8 @@ struct cp_port {
     const std::atomic<u64> *kept_serials{};
     // Whether the page at `physical` is trapped as kept (XBOX360_STORE_CHECK's release check).
     bool (*kept_page)(void *, u32 physical){};
+    // What is known of the RAM page at `physical`, as text for the log: the resolves kept over it, how they left it, its writes.
+    void (*page_story)(void *, u32 physical, char *out, size_t size){};
     // A write the CPU can see is in RAM (the read pointer's writeback, a fence, a scratch register's,
     // a packet's memory write), made now or later by the renderer (renderer_port::write_later): a
     // thread parked waiting on the GPU looks again. From any thread.

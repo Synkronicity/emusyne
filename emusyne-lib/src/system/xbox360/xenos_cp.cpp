@@ -1682,11 +1682,35 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             // machine later). Far Cry 3 now and then loads one of zeros or garbage words.
             if (loaded[type] && !loaded[type]->parsed) {
                 static std::atomic<u32> told{0};
-                if (told.fetch_add(1, std::memory_order_relaxed) < 16)
+                if (told.fetch_add(1, std::memory_order_relaxed) < 16) {
                     std::fprintf(stderr, "[xenos cp] frame %llu: a %s shader that does not parse, %s %zu words%s%08x; its first words %08x %08x %08x %08x %08x %08x: %s\n",
                                  static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), type ? "pixel" : "vertex",
                                  opcode == IM_LOAD ? "IM_LOAD of" : "IM_LOAD_IMMEDIATE of", length, opcode == IM_LOAD ? " from " : " in the packet; type word ",
                                  opcode == IM_LOAD ? first & ~3u : first, head[0], head[1], head[2], head[3], head[4], head[5], loaded[type]->refused);
+                    if (opcode == IM_LOAD) {
+                        const auto began = std::chrono::steady_clock::now();
+                        for (const u32 wait_ms : {0u, 1u, 20u}) {
+                            if (wait_ms) std::this_thread::sleep_until(began + std::chrono::milliseconds(wait_ms));
+                            std::vector<u32> again(length);
+                            bool read = true;
+                            char error[240];
+                            for (size_t n = 0; n < length && read; ++n) read = ram_read(from + 4 * static_cast<u32>(n) | 2, again[n], error, sizeof error);
+                            size_t differ = 0, first_differ = 0;
+                            for (size_t n = length; n-- > 0;)
+                                if (again[n] != loaded[type]->words[n]) ++differ, first_differ = n;
+                            std::fprintf(stderr, "[xenos cp]   read again after %.1f ms: %zu words differ%s%s\n",
+                                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), differ,
+                                         differ ? (", the first at " + std::to_string(first_differ)).c_str() : "",
+                                         differ ? parse_shader(type == 1, std::move(again))->parsed ? "; they parse now" : "; still not one" : "");
+                        }
+                        if (port.page_story)
+                            for (u32 page = from & ~4095u; page < from + 4 * static_cast<u32>(length); page += 4096) {
+                                char story[1024];
+                                port.page_story(port.context, page, story, sizeof story);
+                                std::fprintf(stderr, "[xenos cp]   %s\n", story);
+                            }
+                    }
+                }
             }
             return skip_rest();
         }
