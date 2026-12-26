@@ -484,10 +484,17 @@ struct core final : jsm_system {
     u64 poll_word(u32 t) const;
     void poll_store_wake(u64 ea);
     void poll_find(PPC::core &c);
+    bool yield_has_taker(const PPC::core &c); // the kernel has another thread for this hardware thread's processor now
     bool poll_call(PPC::core &c, u32 site, u64 &cycles);
     bool halt_report{}; // the halt report patch (native_call::halt_all): real time only
     std::array<u64, THREADS> yield_last{}, yield_sleeps{}, yield_sleep_ticks{};
     std::array<u32, THREADS> yield_run{}; // NtYieldExecution's, one after another with less than a millisecond between (yield_now)
+    // Zero-length delays one after another likewise, with three host threads (delay_yield), and poll_parks as the last one
+    // found it: a loop the poll park takes is left to it.
+    std::array<u32, THREADS> delay_run{};
+    std::array<u64, THREADS> delay_polls{}, delay_began{}; // and when the row began
+    std::array<bool, THREADS> delay_parked{};              // the last one parked: the next may come a park's length later
+    u64 delay_spin{};                                      // host ticks a row spins before its first park (XBOX360_YIELD_SPIN_US)
     // A bit each: the threads a yield parked for XBOX360_YIELD_NOW_US with three host threads (park_until its end; passed
     // by in free_turn until then, its decrementer or an interrupt for it; no event ends it).
     std::atomic<u32> yield_parked{0};

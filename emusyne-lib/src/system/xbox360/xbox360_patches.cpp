@@ -254,18 +254,21 @@ std::vector<guest_patch> make() {
 
     // A yield repeated in a loop sleeps the host thread a little first (native_call::delay_yield; the
     // owner, 2026-12-12: look for idle loops to eliminate, the host is a fanless MacBook Air). The 17559
-    // kernel's KeDelayExecutionThread at 0x80072B58; applied in real time with XBOX360_YIELD_US set
-    // (core::apply_guest_patches), never on the fixed clock, so its state hashes are unchanged.
+    // kernel's KeDelayExecutionThread at 0x80072B58; applied in real time with XBOX360_YIELD_US set or the poll park on
+    // (core::apply_guest_patches), never on the fixed clock, so its state hashes are unchanged. With three host threads
+    // the wait is from the sixteenth in a row, the thread's turns passing it by, as the yield's below.
     list.push_back({"yield sleep (17559)", "xbox360 kernel",
                     "the kernel's KeDelayExecutionThread (17559: 0x80072B58): a zero-length delay repeated within a "
-                    "millisecond first waits on the host (XBOX360_YIELD_US), an interrupt ending the wait; the "
-                    "kernel's own code then runs",
+                    "millisecond first waits on the host (XBOX360_YIELD_US; three host threads: from the sixteenth in a row, "
+                    "its turns pass it by), an interrupt ending the wait; the kernel's own code then runs",
                     run(0x72b58, std::array<u32, 6>{HOST_CALL_DISPLACED, 0x4809a059, 0x9421ff50, 0x83ed0100, 0x7c7c1b78, 0x7c982378}),
                     {{0x72b58, native_call_word(native_call::delay_yield)}},
                     true});
 
     // The same for a yield proper (native_call::yield_now): the 17559 kernel's NtYieldExecution at 0x80075EA8; applied in
-    // real time with XBOX360_YIELD_NOW_US set (none by default: it changes when a thread that waits so sees the time).
+    // real time with XBOX360_YIELD_NOW_US set, and by default on macOS with three host threads (200 us; elsewhere none: it
+    // changes when a thread that waits so sees the time). Both parks ask the kernel's queues first (core::yield_has_taker):
+    // those offsets are this kernel's, and the expected words here keep the patch from any other.
     list.push_back({"yield sleep, NtYieldExecution (17559)", "xbox360 kernel",
                     "the kernel's NtYieldExecution (17559: 0x80075EA8): from the sixteenth yield in a row (less than a millisecond between them) each first "
                     "waits on the host (XBOX360_YIELD_NOW_US; three host threads: its turns pass it by), an interrupt ending the wait; the kernel's own code then runs",
