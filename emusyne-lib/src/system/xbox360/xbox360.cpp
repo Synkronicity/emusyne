@@ -2992,6 +2992,10 @@ void core::set_wait_ticks() {
     // no parks); XBOX360_POLL_CHECK_US (100) how often a poll-parked thread looks at its word,
     // XBOX360_POLL_MOST_US (2000) its longest park; a yield's return to its loop within 200 us.
     yield_ticks = real_time && test_env("XBOX360_YIELD_US") ? hz * us("XBOX360_YIELD_US", 0) / 1'000'000 : 0;
+    {
+        const char *l = test_env("XBOX360_YIELD_LAX");
+        yield_lax = !(l && l[0] == '0');
+    }
     // XBOX360_YIELD_SPIN_US: how long a row of zero-length delays spins before its first park with three host threads (50).
     delay_spin = hz * us("XBOX360_YIELD_SPIN_US", 50) / 1'000'000;
     // The yield sleep's wait (native_call::yield_now). On macOS 200 us by default, with three host threads only
@@ -4583,11 +4587,23 @@ void core::core_wait(u32 w, u64 until) {
         host_clock.arm(until);
         core_timer_at[w] = until;
     }
+    // A wait that ends with a yield's park (XBOX360_YIELD_NOW_US, XBOX360_YIELD_US), before either decrementer, may end
+    // late: the host's sleep then takes the whole wait on its timer. A precise sleep on HVF ends its timer 60 us early
+    // and spins the rest out, a quarter of a 200 us park and more; the park's end is no deadline of the game's.
+    // XBOX360_YIELD_LAX=0: precise, as before.
+    bool lax = false;
+    if (until && yield_lax && g_cpu_workers.lax_sleep) {
+        const u32 timed = yield_parked.load(std::memory_order_relaxed);
+        for (u32 t = a; t <= b; ++t) lax = lax || (park_until[t] == until && ((timed >> t) & 1));
+        for (u32 t = a; t <= b; ++t) lax = lax && dec_counter(threads[t]) > until;
+    }
     ba.sleeping.store(1, std::memory_order_seq_cst);
     bb.sleeping.store(1, std::memory_order_seq_cst);
     late_slept[a].store(host_clock.counter(), std::memory_order_relaxed);
     late_slept[b].store(host_clock.counter(), std::memory_order_relaxed);
+    if (lax) g_cpu_workers.lax_sleep(g_cpu_workers.host, true);
     while (!done()) g_cpu_workers.sleep(g_cpu_workers.host);
+    if (lax) g_cpu_workers.lax_sleep(g_cpu_workers.host, false);
     // Before either's bell is looked at again (core_loop): a ringer that still saw them asleep only wakes.
     ba.sleeping.store(0, std::memory_order_seq_cst);
     bb.sleeping.store(0, std::memory_order_seq_cst);
