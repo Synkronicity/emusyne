@@ -82,6 +82,15 @@ const u32 xenos_resolve_3_spv[] = {
 const u32 xenos_resolve_4_spv[] = {
 #include "xenos_resolve_4.comp.spv.inc"
 };
+const u32 xenos_resolve_5_spv[] = {
+#include "xenos_resolve_5.comp.spv.inc"
+};
+const u32 xenos_resolve_6_spv[] = {
+#include "xenos_resolve_6.comp.spv.inc"
+};
+const u32 xenos_resolve_7_spv[] = {
+#include "xenos_resolve_7.comp.spv.inc"
+};
 const u32 xenos_untile_1_spv[] = {
 #include "xenos_untile_1.comp.spv.inc"
 };
@@ -1261,6 +1270,15 @@ bool xenos_renderer::setup(vk_context *context) {
         direct_decodes = !off("XBOX360_DIRECT_DECODES") && vk->storage_write_any_format &&
                          direct({BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, sizeof(untile_push), untile_direct_set_layout, untile_direct_layout,
                                 {{xenos_untile_1_spv, sizeof xenos_untile_1_spv}}, &untile_direct_pipeline);
+        // A depth resolve's conversion that writes its picture too (the command processor asks for one whatever the
+        // path here: all three are needed).
+        if (!direct({SAMPLED, SAMPLED, BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, sizeof(resolve_push), resolve_picture_set_layout, resolve_picture_layout,
+                    {{xenos_resolve_6_spv, sizeof xenos_resolve_6_spv}, {xenos_resolve_7_spv, sizeof xenos_resolve_7_spv}}, resolve_picture_pipelines.data()) ||
+            !direct({BUFFER, BUFFER, BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, sizeof(resolve_push), resolve_buffers_picture_set_layout,
+                    resolve_buffers_picture_layout, {{xenos_resolve_5_spv, sizeof xenos_resolve_5_spv}}, &resolve_buffers_picture_pipeline)) {
+            std::fprintf(stderr, "xenos renderer: a depth resolve's picture pipelines could not be made\n");
+            return false;
+        }
     }
     {
         // A multisampled colour target's one-sample resolve: the target (sampled), the buffer.
@@ -1793,6 +1811,11 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(encodes_deferred), static_cast<unsigned long long>(encodes_pictured),
                      static_cast<unsigned long long>(encodes_flushed), static_cast<unsigned long long>(encodes_dropped),
                      static_cast<unsigned long long>(encodes_pictured_now));
+    if (links_bound)
+        std::fprintf(stderr, "[xenos renderer] draws' textures bound to resolves' pictures: %llu (%llu to a 32-bit float one, %llu to a depth resolve's); "
+                             "depth resolves whose conversion wrote their picture too: %llu\n",
+                     static_cast<unsigned long long>(links_bound), static_cast<unsigned long long>(links_bound_float),
+                     static_cast<unsigned long long>(links_bound_depth), static_cast<unsigned long long>(depth_pictures_written));
     for (auto &[base, m] : memories) {
         for (auto &e : m.pending) free_buffer(e.pixels), free_buffer(e.stencil);
         free_buffer(m.bytes);
@@ -1862,6 +1885,12 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(export_checks[2]));
     for (VkPipeline &p : resolve_direct_pipelines)
         if (p) vkDestroyPipeline(device, p, nullptr), p = VK_NULL_HANDLE;
+    for (VkPipeline *p : {&resolve_picture_pipelines[0], &resolve_picture_pipelines[1], &resolve_buffers_picture_pipeline})
+        if (*p) vkDestroyPipeline(device, *p, nullptr), *p = {};
+    for (VkPipelineLayout *l : {&resolve_picture_layout, &resolve_buffers_picture_layout})
+        if (*l) vkDestroyPipelineLayout(device, *l, nullptr), *l = {};
+    for (VkDescriptorSetLayout *l : {&resolve_picture_set_layout, &resolve_buffers_picture_set_layout})
+        if (*l) vkDestroyDescriptorSetLayout(device, *l, nullptr), *l = {};
     for (VkPipeline *p : {&resolve_pipeline, &untile_direct_pipeline, &untile_pipeline, &depth_sample_pipeline, &colour_sample_pipeline})
         if (*p) vkDestroyPipeline(device, *p, nullptr), *p = {};
     for (VkPipelineLayout *l : {&resolve_direct_layout, &untile_direct_layout, &resolve_layout, &untile_layout, &depth_sample_layout, &colour_sample_layout, &export_layout})
@@ -5094,10 +5123,10 @@ bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u3
     return true;
 }
 
-bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made) {
+bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage) {
     picture &kept = pictures[dest];
     image &pic = kept.img;
-    if (pic.handle && pic.width == width && pic.height == height && pic.format == format && kept.swap == swap) return true;
+    if (pic.handle && pic.width == width && pic.height == height && pic.format == format && kept.swap == swap && kept.storage == storage) return true;
     // The one it replaces may be bound earlier in this batch: freed with the batch. One an encode put off still reads is
     // kept on until that has run or been dropped (parked_pictures), and those no longer read go with this batch.
     const auto let_go = [&](picture &p) {
@@ -5119,7 +5148,9 @@ bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat forma
     vi.format = format;
     vi.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (!make_image(width, height, format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, pic) ||
+    kept.storage = storage;
+    if (!make_image(width, height, format, VK_SAMPLE_COUNT_1_BIT,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0), pic) ||
         (vi.image = pic.handle, vkCreateImageView(device, &vi, nullptr, &kept.swapped) != VK_SUCCESS)) {
         made.images.push_back(pic);
         pictures.erase(dest);
@@ -5958,6 +5989,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     struct resolve_picture {
         VkImage img{};
         bool fresh{};
+        VkImageView view{};
     };
     std::vector<resolve_picture> resolve_pictures(commands.size());
     // The textures read from a resolve destination's GPU copy (texture_pending): each decoded there
@@ -6094,9 +6126,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
-            const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
-            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, color_format(sf == 1 ? 0 : sf),
-                             (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1, made)) {
+            // (A depth resolve's: one float a texel, its red and blue swap in the values its conversion writes.)
+            const bool depth = c.depth_resolve();
+            const u32 sf = depth ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
+            const bool swap = !depth && ((c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1);
+            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, depth ? VK_FORMAT_R32_SFLOAT : color_format(sf == 1 ? 0 : sf), swap, made, depth)) {
                 error = "xenos renderer: a resolve's picture could not be made";
                 release();
                 vkEndCommandBuffer(cb);
@@ -6104,9 +6138,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             picture &kept = pictures[dest];
             picture_at[dest] = n;
-            resolve_pictures[n] = {kept.img.handle, !kept.written};
+            resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view};
             kept.written = true;
-            kept.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
+            kept.swap = swap;
         }
         const bool export_textured = c.what == X::render_command::kind::memory_export && std::ranges::any_of(c.vs->program.steps, [](const auto &st) {
             return st.what == X::UCODE::step::kind::texture_fetch;
@@ -6390,6 +6424,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
                 picture &pic = found->second;
                 const bool float_picture = pic.img.format == VK_FORMAT_R32_SFLOAT;
+                ++links_bound;
+                if (pic.storage) ++links_bound_depth;
+                else if (float_picture) ++links_bound_float;
                 // The texels it reads: the picture whole, or cut from its origin where the texture is smaller (copied after
                 // the batch's last resolve into it before this draw); its components reversed where it reads the bytes in
                 // the other order of 32.
@@ -7029,7 +7066,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // A resolve's rectangle encoded into its destination's GPU copy (made from the captured bytes,
     // or carried on from the pending resolves' before it: render_command::chain), as retire writes
     // it into RAM. After its readback's copy, which it reads.
-    const auto encode_resolve = [&](const X::render_command &c, pending_resolve &r, bool depth, const direct_source *direct = nullptr) -> bool {
+    // `picture_out`: a depth resolve's picture (in GENERAL), written with the bytes: encoded at once.
+    const auto encode_resolve = [&](const X::render_command &c, pending_resolve &r, bool depth, const direct_source *direct = nullptr,
+                                    VkImageView picture_out = VK_NULL_HANDLE) -> bool {
         const u32 dest = c.memory[0].address, need = c.dest_extent;
         std::vector<std::pair<u32, gpu_memory>> joined;
         const auto [lo, hi] = place_resolve(memories, dest, need, c.chain, joined);
@@ -7269,7 +7308,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             return covered;
         });
-        if ((!direct || direct->put_off) && lazy_encodes && c.keep && !c.encode_now && !c.traced && !verify_encode) {
+        if ((!direct || direct->put_off) && !picture_out && lazy_encodes && c.keep && !c.encode_now && !c.traced && !verify_encode) {
             // Kept: put off until something reads the copy; past 8 put off on one copy they run (their pixels held
             // meanwhile).
             // One left that reads this destination's picture runs before this resolve's pixels go into the picture (the
@@ -7309,30 +7348,49 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // this batch).
         if (!flush_encodes(cb, slot.pool, made, mem, false, dest & ~0xfffu, (u64{dest} + need + 0xfff) & ~0xfffull)) return false;
         VkDescriptorSet set = VK_NULL_HANDLE;
+        const VkDescriptorImageInfo picture_image{VK_NULL_HANDLE, picture_out, VK_IMAGE_LAYOUT_GENERAL};
         if (direct) {
-            set = direct_set(resolve_direct_set_layout, {});
+            set = direct_set(picture_out ? resolve_picture_set_layout : resolve_direct_set_layout, {});
             if (!set) return false;
             const VkDescriptorImageInfo images[2] = {{vk->sampler_nearest, direct->view, direct->layout},
                                                      {vk->sampler_nearest, direct->stencil ? direct->stencil : direct->view, direct->layout}};
             const VkDescriptorBufferInfo bytes{memories[base].bytes.handle, 0, VK_WHOLE_SIZE};
-            const VkWriteDescriptorSet writes[3] = {
+            const VkWriteDescriptorSet writes[4] = {
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[0], nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[1], nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bytes, nullptr}};
-            vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bytes, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &picture_image, nullptr, nullptr}};
+            vkUpdateDescriptorSets(device, picture_out ? 4 : 3, writes, 0, nullptr);
             push.source = direct->source;
+        } else if (picture_out) {
+            set = direct_set(resolve_buffers_picture_set_layout, {});
+            if (!set) return false;
+            const VkDescriptorBufferInfo buffers[3] = {{r.readback.handle, 0, VK_WHOLE_SIZE},
+                                                       {r.stencil.handle ? r.stencil.handle : dummy_vertices.handle, 0, VK_WHOLE_SIZE},
+                                                       {memories[base].bytes.handle, 0, VK_WHOLE_SIZE}};
+            const VkWriteDescriptorSet writes[4] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[0], nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[1], nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[2], nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &picture_image, nullptr, nullptr}};
+            vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
         } else {
             set = compute_set(resolve_set_layout, {r.readback.handle, r.stencil.handle ? r.stencil.handle : dummy_vertices.handle, memories[base].bytes.handle});
             if (!set) return false;
         }
         memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        const VkPipelineLayout own_layout = direct ? resolve_direct_layout : resolve_layout;
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, direct ? resolve_direct_pipelines[direct->pipeline] : resolve_pipeline);
+        // (A picture's: a depth resolve's, `direct->pipeline` 2 or 3.)
+        const VkPipelineLayout own_layout = picture_out ? (direct ? resolve_picture_layout : resolve_buffers_picture_layout)
+                                                        : direct ? resolve_direct_layout : resolve_layout;
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          picture_out ? (direct ? resolve_picture_pipelines[direct->pipeline & 1] : resolve_buffers_picture_pipeline)
+                                      : direct ? resolve_direct_pipelines[direct->pipeline] : resolve_pipeline);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, own_layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cb, own_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         vkCmdDispatch(cb, (c.rect_w + 7) / 8, (c.rect_h + 7) / 8, 1);
         ++recording_makeup[6];
+        if (picture_out) ++depth_pictures_written;
         if (encode_census) {
             ++census_encodes;
             if (c.keep) {
@@ -7985,17 +8043,39 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const bool multisampled = zt->samples != VK_SAMPLE_COUNT_1_BIT;
                 constexpr VkAccessFlags ds_access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
                 constexpr VkPipelineStageFlags ds_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-                if (direct_resolves && c.gpu_memory && c.keep && !c.traced && !verify_encode && depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                // Its picture (render_command::keep_picture: made as the batch's draws were bound), written by the
+                // conversion itself with the bytes; a storage image's layout around that.
+                const VkImage depth_picture = c.keep_picture ? resolve_pictures[n].img : VK_NULL_HANDLE;
+                const VkImageView depth_picture_view = depth_picture ? resolve_pictures[n].view : VK_NULL_HANDLE;
+                const auto picture_open = [&] {
+                    if (!depth_picture) return;
+                    const bool fresh = resolve_pictures[n].fresh;
+                    image_barrier(cb, depth_picture, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                  fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : SAMPLING_STAGES,
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                };
+                const auto picture_close = [&] {
+                    if (!depth_picture) return;
+                    image_barrier(cb, depth_picture, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+                                  VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, SAMPLING_STAGES);
+                };
+                // (XBOX360_DIRECT_RESOLVES=3, a test for replays, which keep none on the GPU: one not kept is read from its target too, the
+                // bytes the GPU made of it brought back.)
+                static const bool depth_unkept_too = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
+                if (direct_resolves && c.gpu_memory && (c.keep || (depth_unkept_too && encoded_readback)) && !c.traced && !verify_encode &&
+                    depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
                     if (const VkImageView stencil = stencil_view(*zt)) {
                         // Kept on the GPU: converted from the depth target itself, no copies of it made first.
                         const VkImageLayout readable = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                         target_barrier(cb, *zt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, readable, ds_access, VK_ACCESS_SHADER_READ_BIT,
                                       ds_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                         phase(PHASE_ENCODE);
+                        picture_open();
                         const direct_source from{zt->img.view, stencil, readable, multisampled ? 3u : 2u, ((c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7) << 8};
-                        const bool encoded = encode_resolve(c, r, true, &from);
+                        const bool encoded = encode_resolve(c, r, true, &from, depth_picture_view);
                         resolves.push_back(r);
                         if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
+                        picture_close();
                         target_barrier(cb, *zt, readable, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, ds_access,
                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds_stages);
                         phase(PHASE_OTHER);
@@ -8054,9 +8134,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
                     host_reads = true;
                     phase(PHASE_ENCODE);
-                    const bool encoded = !c.gpu_memory || encode_resolve(c, r, true);
+                    picture_open();
+                    const bool encoded = !c.gpu_memory || encode_resolve(c, r, true, nullptr, depth_picture_view);
                     resolves.push_back(r);
                     if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
+                    picture_close();
                     phase(PHASE_OTHER);
                     goto clears;
                 }
@@ -8072,9 +8154,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 target_barrier(cb, *zt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                               VK_ACCESS_TRANSFER_READ_BIT, ds_access, VK_PIPELINE_STAGE_TRANSFER_BIT, ds_stages);
                 phase(PHASE_ENCODE);
-                const bool encoded = !c.gpu_memory || encode_resolve(c, r, true);
+                picture_open();
+                const bool encoded = !c.gpu_memory || encode_resolve(c, r, true, nullptr, depth_picture_view);
                 resolves.push_back(r);
                 if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
+                picture_close();
                 phase(PHASE_OTHER);
                 goto clears;
             }

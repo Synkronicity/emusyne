@@ -14,8 +14,22 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // 8 (a half-float target's four halves).
 // SOURCE (the build's): 0 those buffers; else the target itself, no copy of it made first: 1 a colour target, 2 a
 // multisampled one (one sample, or their average), 3 a depth target and its stencil, 4 a multisampled one (one sample).
+// 5, 6 and 7: as 0, 3 and 4, a depth resolve's picture written too (DEPTH_PICTURE).
 #ifndef SOURCE
 #define SOURCE 0
+#endif
+#if SOURCE == 5
+#undef SOURCE
+#define SOURCE 0
+#define DEPTH_PICTURE 1
+#elif SOURCE == 6
+#undef SOURCE
+#define SOURCE 3
+#define DEPTH_PICTURE 1
+#elif SOURCE == 7
+#undef SOURCE
+#define SOURCE 4
+#define DEPTH_PICTURE 1
 #endif
 #if SOURCE == 0
 layout(set = 0, binding = 0) readonly buffer Pixels { uint pixels[]; };
@@ -33,6 +47,11 @@ layout(set = 0, binding = 1) uniform usampler2DMS target_stencil;
 #endif
 // The copy holding the destination (from dest_offset).
 layout(set = 0, binding = 2) buffer Memory { uint memory[]; };
+#ifdef DEPTH_PICTURE
+// A depth resolve's picture (xenos_renderer's pictures), the destination surface's size: each texel as a 24:8 texture
+// of the bytes written here decodes it (xenos_untile.comp's kinds 1 and 2).
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D depth_picture;
+#endif
 
 layout(push_constant) uniform Push {
     uint rect_x, rect_y, rect_w, rect_h;
@@ -173,6 +192,14 @@ uint float_to_20e4(float f) {
 
 float half_value(uint word, uint which) { return (which == 0u ? unpackHalf2x16(word).x : unpackHalf2x16(word).y) * p.scale; }
 
+#ifdef DEPTH_PICTURE
+// As xenos_untile.comp reads a 20e4 depth.
+float from_20e4(uint v) {
+    const uint e = (v >> 20) & 15u, m = v & 0xfffffu;
+    return e != 0u ? ldexp(1.0 + float(m) / 1048576.0, int(e) - 15) : ldexp(float(m), -34);
+}
+#endif
+
 // One half-float component into 16:16:16:16 (unsigned or signed normalised, float, or as an
 // unsigned (10) or signed (11) integer, rounded and clamped).
 uint component16(float v) {
@@ -262,6 +289,11 @@ void main() {
             v = d24 << 8 | pixel_stencil();
         }
         if ((p.flags & 1u) != 0u) v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
+#ifdef DEPTH_PICTURE
+        // The word as a 24:8 texture reads it: 20e4 where the guest's depth is, else 24-bit unsigned normalised.
+        if (p.kind == 5u)
+            imageStore(depth_picture, ivec2(gx, gy), vec4((p.flags & 4u) != 0u ? from_20e4(v >> 8) : float(v >> 8) / 16777215.0, 0.0, 0.0, 1.0));
+#endif
         // Into a 3D texture's slice (flags bit 16, the slice in its group in bits 14-15): the 3D layout.
         const uint z3 = ((p.flags >> 14) & 3u) | ((p.flags >> 15) & 4u); // the slice in its eight (bit 17 its group's parity)
         const uint at = 4u * ((p.flags & 0x10000u) != 0u ? tiled_offset_3d_32(gx, gy, z3) - (z3 >> 2) * 4096u : tiled_offset_2d(gx, gy, p.pitch, 2u));

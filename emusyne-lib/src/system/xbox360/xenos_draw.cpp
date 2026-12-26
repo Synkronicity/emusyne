@@ -1746,13 +1746,18 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // A resolve's whole surface, read as it was written (8:8:8:8, 2D, tiled, the same pitch,
             // size and byte order, from its origin): the renderer's picture of it. Else the bytes,
             // once the resolves are in RAM.
+            // A depth resolve's picture stands for a 24:8 texture of its bytes: 24:8 where the depth target is 24-bit
+            // unsigned normalised, 24:8 float where it is 20e4 (the picture holds each texel as that format decodes it).
+            const auto picture_format = [](const pending_surface &p) {
+                return p.depth == 2 ? TF_24_8_FLOAT : p.depth == 1 ? TF_24_8 : p.is_float ? TF_32_FLOAT : TF_8_8_8_8;
+            };
             const pending_surface *link = nullptr;
             const auto &pending = slims(); // (the same order and indices as unsettled's)
             // What the list answers about this texture's range (pending_list::about: kept between draws). By value: a
             // later ask may take its place.
             const pending_list::answer here = unsettled_list->about(address, bytes);
             const auto links = [&](const pending_surface &p) {
-                return p.picture && format == (p.is_float ? TF_32_FLOAT : TF_8_8_8_8) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                return p.picture && format == picture_format(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
                        !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian;
             };
             if (!here.more) {
@@ -1783,8 +1788,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 // components reversed). Off: no game seen needing it, the reversal not checked against a decode.
                 static const bool reversed_links = test_env("XBOX360_REVERSED_LINKS") && test_env("XBOX360_REVERSED_LINKS")[0] == '1';
                 const bool order = q && (texture_endian == q->endian ||
-                                         (reversed_links && !q->is_float && ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
-                if (q && q->picture && q->rects_n && order && format == (q->is_float ? TF_32_FLOAT : TF_8_8_8_8) && pitch == q->pitch &&
+                                         (reversed_links && !q->is_float && !q->depth &&
+                                          ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
+                if (q && q->picture && q->rects_n && order && format == picture_format(*q) && pitch == q->pitch &&
                     width <= q->pitch && height <= q->height) {
                     // The rectangles' union over [0, width) x [0, height): each cell between their edges covered.
                     std::array<u32, 18> xs{}, ys{};
@@ -2621,12 +2627,16 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
             return false;
         }
         // A picture kept for texture_links: an 8:8:8:8 target's (its red and blue swapped, where
-        // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's. Not a
-        // depth resolve's: a draw reading it waits for it in RAM.
-        // Nor a 64-bit target's (converted on the CPU).
+        // the resolve swaps them, by the view the renderer binds) or a 32-bit float one's.
+        // A depth resolve's where the renderer keeps the destination in GPU memory (its encode there writes the picture
+        // too: each texel as a 24:8 texture of the bytes decodes it), a 2D destination; XBOX360_DEPTH_PICTURES=0: none
+        // (a draw reading it has it decoded from the copy's bytes).
+        // Not a 64-bit target's (converted on the CPU).
         // The picture is the destination surface's whole size, each resolve's rectangle at its place (composed links):
         // only where the rectangle lies within it and the surface is no larger than 2560x2560.
-        out.keep_picture = !depth_source && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
+        static const bool depth_pictures = !(test_env("XBOX360_DEPTH_PICTURES") && test_env("XBOX360_DEPTH_PICTURES")[0] == '0');
+        const bool depth_picture = depth_source && depth_pictures && out.gpu_memory && !(out.reg(CTX::RB_COPY_DEST_INFO) & 8);
+        out.keep_picture = (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
                            out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }
     out.what = render_command::kind::resolve;

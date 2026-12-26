@@ -680,12 +680,15 @@ private:
         bool swap{};
         // Written by a resolve yet (its layout shader-readable); a new one is undefined.
         bool written{};
+        // A depth resolve's (one float a texel, written by the resolve's conversion: a storage image).
+        bool storage{};
     };
     // A picture for `dest` of this size and format, made (or remade) where it has none such; false
     // where it could not be made. What it replaces goes with the batch (`made`).
     // The picture is the destination surface's whole size (each resolve's rectangle copied to its place: composed
     // links), remade where its size, format or red and blue swap change.
-    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made);
+    // `storage`: a depth resolve's, written by its conversion (xenos_resolve.comp's DEPTH_PICTURE).
+    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage = false);
     // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
     // (`reverse`); null where it could not be made.
     VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
@@ -734,6 +737,10 @@ private:
     u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
     // Of those put off, and of those run at once: from the destination's picture.
     u64 encodes_pictured{}, encodes_pictured_now{};
+    // Depth resolves whose conversion wrote their picture too.
+    u64 depth_pictures_written{};
+    // Draws' textures bound to a resolve's picture: all, those of a 32-bit float picture, those of a depth resolve's.
+    u64 links_bound{}, links_bound_float{}, links_bound_depth{};
     // A copy's put-off encodes recorded into `cb` (outside a render pass; descriptor sets from `pool`, their pixels freed
     // with `made`), its bytes then readable by compute, transfers and shaders. `timed`: inside XBOX360_RENDER_TIMES=5's
     // timed batch (marked as encodes).
@@ -831,6 +838,12 @@ private:
     VkDescriptorSetLayout resolve_direct_set_layout{}, untile_direct_set_layout{};
     VkPipelineLayout resolve_direct_layout{}, untile_direct_layout{};
     std::array<VkPipeline, 4> resolve_direct_pipelines{};
+    // A depth resolve's conversion writing its picture too (xenos_resolve.comp's SOURCE 6 and 7: a depth target, a
+    // multisampled one; SOURCE 5: from the readback buffers): the same bindings and the picture, a storage image.
+    VkDescriptorSetLayout resolve_picture_set_layout{}, resolve_buffers_picture_set_layout{};
+    VkPipelineLayout resolve_picture_layout{}, resolve_buffers_picture_layout{};
+    std::array<VkPipeline, 2> resolve_picture_pipelines{};
+    VkPipeline resolve_buffers_picture_pipeline{};
     VkPipeline untile_direct_pipeline{};
     u32 unpack_family{VK_QUEUE_FAMILY_IGNORED}; // the queue family 2x depth is handed to before it is read (target_barrier)
     bool direct_resolves{}, direct_decodes{};

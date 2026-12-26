@@ -738,6 +738,9 @@ struct pending_surface {
     u32 begin{}, end{};
     u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
     bool picture{}, is_float{};
+    // A depth resolve's (its picture one float a texel, as a 24:8 texture of its bytes decodes them): 1 its depth
+    // 24-bit unsigned normalised, 2 20e4 (D24FS8); 0 a colour resolve's.
+    u8 depth{};
     // Its picture's red and blue swap (RB_COPY_DEST_INFO bit 24), and the rectangles of the resolves into this
     // destination the picture holds while it stands for their bytes (the same surface, byte order, format and swap,
     // nothing else written over them since: a resolve over the range that is not one of them empties the list). A
