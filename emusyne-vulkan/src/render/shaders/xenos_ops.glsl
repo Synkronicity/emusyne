@@ -321,6 +321,56 @@ vec4 xenos_texture_2d(const uint slot, const vec4 coord, const uint denormalized
     return xenos_fetch_result(slot, xenos_sample(xenos_constants.texture_binding[slot], slot, uv, lod, reg), known);
 }
 
+#ifdef XENOS_PIECES
+// xenos_texture_2d's operations in its order, one piece for each part of a fetch's form (xenos_shader_spirv.cpp names the form).
+// AMD's Windows compiler folds the whole helper down to these at every fetch and takes its time over it: one of Far Cry 3's
+// lighting shaders has 65 fetches, 17,700 of its 30,800 instructions once inlined.
+// Texel coordinates (a denormalised fetch's) to the image's.
+vec2 xenos_coord_texels(const uint slot, const vec2 uv) {
+    return uv / vec2(textureSize(xenos_textures[xenos_constants.texture_binding[slot]], 0));
+}
+// The fetch's offset, in texels.
+vec2 xenos_coord_offset(const uint slot, const vec2 uv, const vec4 offset) {
+    return uv + offset.xy / vec2(textureSize(xenos_textures[xenos_constants.texture_binding[slot]], 0));
+}
+// The sample (xenos_sample's): at the computed level of detail, biased; _level: at an explicit one; `own`: the fetch's own
+// bias; _reg: with set_tex_lod's register LOD.
+vec4 xenos_sample_2d(const uint slot, const vec2 uv, const float own) {
+    const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own;
+#ifdef XENOS_VERTEX
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+#else
+    return texture(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+#endif
+}
+vec4 xenos_sample_2d_level(const uint slot, const vec2 uv, const float own) {
+    const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own;
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+}
+vec4 xenos_sample_2d_reg(const uint slot, const vec2 uv, const float own, const vec4 reg) {
+    const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own + reg.x;
+#ifdef XENOS_VERTEX
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+#else
+    return texture(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+#endif
+}
+vec4 xenos_sample_2d_level_reg(const uint slot, const vec2 uv, const float own, const vec4 reg) {
+    const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own + reg.x;
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+}
+// The result (xenos_fetch_result's) of a slot with no conversion but its scale (code 0), and of one whose x y z are gamma
+// (code 0x3f).
+vec4 xenos_result_plain(const uint slot, const vec4 sampled) {
+    const uvec4 f = xenos_constants.fetch_fast[slot];
+    return sampled * uintBitsToFloat(f.y);
+}
+vec4 xenos_result_gamma(const uint slot, const vec4 sampled) {
+    const uvec4 f = xenos_constants.fetch_fast[slot];
+    return mix(sampled, xenos_gamma_to_linear(sampled), bvec4(true, true, true, false)) * uintBitsToFloat(f.y);
+}
+#endif
+
 // A 2D fetch with the gradients setGradientH (along x) and setGradientV (along y) set, in the
 // coordinates' units (texels where denormalised).
 vec4 xenos_texture_2d_grad(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset, const vec4 gh, const vec4 gv, const uint known) {
@@ -492,6 +542,10 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
            xenos_texture_2d(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d(0u, v, 0u, v, v, v, 0u) +
            xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube_grad(0u, v, 0u, v, v, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
+#ifdef XENOS_PIECES
+           xenos_result_plain(0u, xenos_sample_2d(0u, xenos_coord_texels(0u, v.xy), 0.0)) + xenos_result_gamma(0u, xenos_sample_2d_level(0u, xenos_coord_offset(0u, v.xy, v), 0.0)) +
+           xenos_sample_2d_reg(0u, v.xy, 0.0, v) + xenos_sample_2d_level_reg(0u, v.xy, 0.0, v) +
+#endif
            xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
            xenos_v_kill_ne(v, v, vec4(0.0)) +
            xenos_splat(xenos_s_kills_eq(v.x, 0.0, v.x) + xenos_s_kills_gt(v.x, 0.0, v.x) + xenos_s_kills_ge(v.x, 0.0, v.x) +

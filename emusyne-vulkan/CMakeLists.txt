@@ -307,7 +307,7 @@ list(APPEND DC_SHADER_OUTS "${_out}")
 # Xenos's shader skeletons, unoptimised: the translator (xenos_shader_spirv.cpp) replaces
 # xenos_generated()'s body with calls to their named operations, which -O would inline away.
 # The vertex skeleton twice: rectangle lists' own (xenos_vertex_main.glsl).
-foreach(_variant "vert;xenos.vert;-DXENOS_NO_RECTANGLES" "vert;xenos_rectangles.vert;-DXENOS_RECTANGLES" "frag;xenos.frag;-DXENOS_PIXEL")
+foreach(_variant "vert;xenos.vert;-DXENOS_NO_RECTANGLES" "vert;xenos_rectangles.vert;-DXENOS_RECTANGLES" "frag;xenos.frag;-DXENOS_PIXEL" "frag;xenos_pieces.frag;-DXENOS_PIECES")
     list(GET _variant 0 _stage)
     list(GET _variant 1 _name)
     list(GET _variant 2 _define)
@@ -351,17 +351,23 @@ add_custom_command(OUTPUT "${_out}"
         COMMENT "glslc xenos_lay.comp -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # The pixel skeleton for shaders that export their depth (gl_FragDepth).
-set(_out "${DC_SHADER_GEN_DIR}/xenos_depth.frag.spv.inc")
+foreach(_pieces "" "_pieces")
+set(_out "${DC_SHADER_GEN_DIR}/xenos_depth${_pieces}.frag.spv.inc")
+set(_def "")
+if(_pieces)
+    set(_def "-DXENOS_PIECES")
+endif()
 add_custom_command(OUTPUT "${_out}"
-        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num -DXENOS_DEPTH
+        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num -DXENOS_DEPTH ${_def}
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos.frag"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
-        COMMENT "glslc xenos.frag (depth-exporting skeleton) -> SPIR-V" VERBATIM)
+        COMMENT "glslc xenos.frag (depth-exporting skeleton${_pieces}) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
 # Xenos's shader interpreter (xenos_interp.glsl): a draw's shaders run from their steps while its own
 # pipeline is built. Unoptimised, as the skeletons: -O inlines the interpreter into each of a
 # rectangle's three vertex runs (1.1 MB of SPIR-V); the driver optimises it.
