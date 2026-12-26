@@ -233,10 +233,13 @@ bool apply_console_settings(std::vector<u8> &physical, std::vector<u8> &logical,
         std::memcpy(logical.data() + size_t(mobile.page + i) * DATA, page, DATA);
     }
     std::fprintf(stderr, "[xbox360] settings: MobileB.dat %s at flash page %x (block %x): language %u, time zone %s, "
-                         "first-run setup marked done; signs in %016llx, starts %s\n",
+                         "first-run setup marked done; signs in %s, starts %s\n",
                  made ? "made" : "updated", mobile.page, mobile.page / BLOCK_PAGES, get32(user + LANGUAGE),
                  settings.time_zone == 1 && zone ? "this computer's" : "the console's",
-                 static_cast<unsigned long long>(get32(user + DEFAULT_PROFILE)) << 32 | get32(user + DEFAULT_PROFILE + 4),
+                 // (Not which one: a log is passed on with a report, and the number is the player's.)
+                 settings.sign_in == 1 && settings.profile                                ? "the drive's profile"
+                 : get32(user + DEFAULT_PROFILE) | get32(user + DEFAULT_PROFILE + 4) ? "the console's own profile"
+                                                                                          : "nobody",
                  settings.start_up == 1 ? "the disc" : settings.start_up == 2 ? "the dashboard" : "as the console's own flags say");
     return true;
 }
