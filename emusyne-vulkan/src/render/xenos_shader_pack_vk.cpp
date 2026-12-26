@@ -13,6 +13,10 @@
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #elif defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -159,7 +163,17 @@ struct xenos_renderer::shader_pack {
         bool ahead{}; // a batch's lookahead: a draw waits for it soon
         bool interp{}; // the shader interpreter's pipeline for the recipe's state (interp_recipe)
         bool opening{}; // one of those queued as the pack opened
+        // The early twin of a recipe the pack also holds without the flag (EARLY_TESTS): its draws go on with that one
+        // until this is built (pipeline()), so nothing ever waits for it.
+        bool spare{};
     };
+    // The threads on spare jobs now, and how many may be at once (0: any number). A pack of before the early tests gets a
+    // twin for nearly every recipe at its first opening, minutes of compiling; on a host with few cores the threads doing
+    // that took the emulation's cores and its power with them (a Steam Deck, four cores at 15 W: the first 90 s of that
+    // start at 10-26 pictures a second where a warm one shows 50-60, the game's loading 25 s longer; with one thread on
+    // them the pictures as warm, the loading 5-10 s longer, the twins done after four and a half minutes and the game's
+    // rate in play the same while they compiled; with two the loading was 15-20 s longer).
+    u32 spare_running{}, spare_limit{};
     std::vector<std::deque<job>> queues;
     // The compile threads' lanes, by key (`lanes` of them); after them, with the interpreter on, one of
     // the interpreter's states alone (few, ~1 ms each once Metal has compiled them), so a draw waits
@@ -270,6 +284,25 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     return at->second;
 }
 
+#if defined(__linux__)
+// Whether a thread that took a nice value of 19 can come back to 0. That is a lowering of the value, which the nice limit
+// (RLIMIT_NICE) has to allow: the soft limit is raised to what allows 0, where the hard one lets it (SteamOS's does; most
+// systems' is 0, and there the threads stay as they are). XBOX360_PIPELINE_NICE=0: not tried.
+static bool can_renice() {
+    static const bool can = [] {
+        if (const char *e = test_env("XBOX360_PIPELINE_NICE"); e && e[0] == '0') return false;
+        rlimit limit{};
+        if (getrlimit(RLIMIT_NICE, &limit)) return false;
+        if (limit.rlim_cur < 20 && limit.rlim_max >= 20) {
+            limit.rlim_cur = 20;
+            if (setrlimit(RLIMIT_NICE, &limit)) return false;
+        }
+        return limit.rlim_cur >= 20;
+    }();
+    return can;
+}
+#endif
+
 void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t which) {
 #if defined(__APPLE__)
     pthread_setname_np("xenos-pipelines");
@@ -289,6 +322,14 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             for (;;) {
                 if (stopping) return;
                 from = next_queue(which);
+                if (from < queues.size() && queues[from].front().spare && !hurry && spare_limit && spare_running >= spare_limit) {
+                    // A spare job, and enough threads are on those: another lane's job that is not one, where the lanes
+                    // share their cache; else nothing for now (a job's end and a new job both wake this).
+                    from = queues.size();
+                    if (shared_cache)
+                        for (size_t k = 0; k < queues.size() && from == queues.size(); ++k)
+                            if (!queues[k].empty() && !queues[k].front().spare) from = k;
+                }
                 if (from < queues.size()) break;
                 // Idle: the first thread writes the pack (and the driver's caches) half a minute
                 // after it grew.
@@ -305,6 +346,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             pending.erase(j.key);
             building.insert(j.key);
             fast = j.ahead || j.interp || hurry;
+            if (j.spare) ++spare_running;
         }
 #if defined(__APPLE__)
         // A lookahead's job, or an interpreter's state, on the faster cores where it can be: a draw is
@@ -313,6 +355,9 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
 #elif defined(_WIN32)
         // Behind the emulation's threads, but where something waits for it.
         SetThreadPriority(GetCurrentThread(), fast ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+        // The same: this thread's nice value (a thread's own on Linux), where it can be taken back.
+        if (can_renice()) setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), fast ? 0 : 19);
 #endif
         const auto start = clock_type::now();
         VkPipeline p{};
@@ -321,6 +366,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         if (only && !j.interp && j.r.vs != only) {
             const std::lock_guard held(lock);
             building.erase(j.key);
+            if (j.spare) --spare_running;
             changed.notify_all();
             continue;
         }
@@ -351,6 +397,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         } else
             ++thread_failures;
         if (j.opening && interp_waiting) opened = !--interp_waiting;
+        if (j.spare) --spare_running;
         thread_ns += nanoseconds(end - start);
         finished = end;
         changed.notify_all();
@@ -579,6 +626,13 @@ void xenos_renderer::open_pack() {
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
     p.shared_cache = !own_caches;
+    // The spare jobs' threads at once (shader_pack::spare_limit): one on a Linux host of eight logical processors or fewer,
+    // any number elsewhere (Windows and macOS put those threads behind the emulation's by priority, and a host of twelve
+    // showed no loss with all of them). XBOX360_PIPELINE_SPARE=n: that many (0: any number).
+#if defined(__linux__)
+    p.spare_limit = std::thread::hardware_concurrency() <= 8 ? 1 : 0;
+#endif
+    if (const char *e = test_env("XBOX360_PIPELINE_SPARE"); e && *e) p.spare_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
     p.queues.resize(threads + (interp_mode ? 1 : 0));
     size_t queued = 0;
     // First, the shader interpreter's pipelines for every state the game drew with (few: a draw's
@@ -629,7 +683,13 @@ void xenos_renderer::open_pack() {
         if (!pass) continue;
         const u64 key = r.key();
         if (!p.pending.insert(key).second) continue;
-        p.queue_of(key, false).push_back({r, key, pass, unblended_of(r)});
+        bool spare = false;
+        if (r.depth_export & EARLY_TESTS) {
+            recipe plain = r;
+            plain.depth_export &= ~EARLY_TESTS;
+            spare = p.known.count(plain.key()) != 0;
+        }
+        p.queue_of(key, false).push_back({r, key, pass, unblended_of(r), false, false, false, spare});
         ++queued;
     }
     p.began = p.finished = clock_type::now();
