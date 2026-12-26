@@ -2025,29 +2025,28 @@ void core::free_stop() {
         // XBOX360_VMEM_DUMP_AT_END=path: the guest's 32-bit virtual memory (the heap, the images and the
         // kernel's views of RAM) as a sparse file at each page's virtual address, through a thread's translation with data relocation on (the title's address space),
         // and path.map: each run of mapped pages (first and last address). To read a game's objects.
+        // The pages are found here, through the thread's translation; the files are the host's to write, outside the VM
+        // (a stream's seeks and writes from inside it are served by the host's adapter, and not every host serves them all).
         if (const char *path = test_env("XBOX360_VMEM_DUMP_AT_END"); path && ram) {
             PPC::core *with = nullptr;
             for (u32 t = 1; t < THREADS && !with; ++t)
                 if (threads[t].regs.msr & PPC::MSR_DR) with = &threads[t];
             if (!with && (threads[0].regs.msr & PPC::MSR_DR)) with = &threads[0];
-            FILE *out = with ? std::fopen(path, "wb") : nullptr;
-            const std::string map_path = std::string(path) + ".map";
-            FILE *map = out ? std::fopen(map_path.c_str(), "w") : nullptr;
-            // Each page at its address in the file.
-            const auto put_page = [&](const u8 *page, u64 ea) {
-#if defined(_WIN32)
-                if (_fseeki64(out, static_cast<long long>(ea), SEEK_SET)) return false;
-#else
-                if (fseeko(out, static_cast<off_t>(ea), SEEK_SET)) return false;
-#endif
-                return std::fwrite(page, 1, 0x1000, out) == 0x1000;
+            // Pages that follow one another in both address spaces, as one piece.
+            struct vmem_piece {
+                u64 ea, physical, pages;
             };
-            if (out && map) {
+            struct vmem_dump {
+                const char *path;
+                std::string map_path;
+                const u8 *ram;
+                std::vector<vmem_piece> pieces;
+                bool written;
+            } dump{path, std::string(path) + ".map", ram, {}, false};
+            u64 pages = 0, probed = 0;
+            if (with) {
                 PPC::core *const saved = tls_cpu;
                 tls_cpu = with;
-                u64 pages = 0, run_from = 0;
-                bool in_run = false;
-                u64 probed = 0;
                 for (u64 ea = 0; ea < 0x100000000ull; ea += 0x1000) {
                     const translation tr = translate(ea, access::read);
                     u64 physical = tr.physical;
@@ -2062,24 +2061,55 @@ void core::free_stop() {
                             mapped = physical + 0x1000 <= RAM_SIZE;
                         }
                     }
-                    if (mapped && put_page(ram + (physical & ~0xfffull), ea)) {
-                        ++pages;
-                        if (!in_run) run_from = ea, in_run = true;
-                    } else if (in_run) {
-                        std::fprintf(map, "%08llx %08llx\n", static_cast<unsigned long long>(run_from), static_cast<unsigned long long>(ea - 1));
-                        in_run = false;
+                    if (!mapped) continue;
+                    physical &= ~0xfffull;
+                    ++pages;
+                    if (!dump.pieces.empty()) {
+                        vmem_piece &last = dump.pieces.back();
+                        if (last.ea + (last.pages << 12) == ea && last.physical + (last.pages << 12) == physical) {
+                            ++last.pages;
+                            continue;
+                        }
                     }
+                    dump.pieces.push_back({ea, physical, 1});
                 }
-                if (in_run) std::fprintf(map, "%08llx %08llx\n", static_cast<unsigned long long>(run_from), 0xffffffffull);
                 tls_cpu = saved;
+                host_call(+[](void *context) {
+                    auto &d = *static_cast<vmem_dump *>(context);
+                    FILE *out = std::fopen(d.path, "wb");
+                    FILE *map = out ? std::fopen(d.map_path.c_str(), "w") : nullptr;
+                    bool good = out && map;
+                    // Each page at its address in the file; the map's runs by virtual address alone.
+                    u64 from = 0, end = 0;
+                    bool listing = false;
+                    for (const vmem_piece &p : d.pieces) {
+                        if (!good) break;
+#if defined(_WIN32)
+                        good = !_fseeki64(out, static_cast<long long>(p.ea), SEEK_SET);
+#else
+                        good = !fseeko(out, static_cast<off_t>(p.ea), SEEK_SET);
+#endif
+                        good = good && std::fwrite(d.ram + p.physical, 0x1000, p.pages, out) == p.pages;
+                        if (listing && p.ea != end)
+                            std::fprintf(map, "%08llx %08llx\n", static_cast<unsigned long long>(from), static_cast<unsigned long long>(end - 1));
+                        if (!listing || p.ea != end) from = p.ea;
+                        end = p.ea + (p.pages << 12);
+                        listing = true;
+                    }
+                    if (good && listing)
+                        std::fprintf(map, "%08llx %08llx\n", static_cast<unsigned long long>(from), static_cast<unsigned long long>(end - 1));
+                    if (map) good = !std::fclose(map) && good;
+                    if (out) good = !std::fclose(out) && good;
+                    d.written = good;
+                    return 0;
+                }, &dump);
+            }
+            if (dump.written)
                 std::fprintf(stderr, "[xbox360] virtual memory written to %s (%llu pages, %llu of them by the hypervisor's miss handler, "
                              "through thread %u's translation; runs in %s)\n", path, static_cast<unsigned long long>(pages),
-                             static_cast<unsigned long long>(probed), static_cast<unsigned>(with->regs.pir), map_path.c_str());
-            } else {
+                             static_cast<unsigned long long>(probed), static_cast<unsigned>(with->regs.pir), dump.map_path.c_str());
+            else
                 std::fprintf(stderr, "[xbox360] XBOX360_VMEM_DUMP_AT_END: %s\n", with ? "cannot write the file" : "no thread with data relocation on");
-            }
-            if (map) std::fclose(map);
-            if (out) std::fclose(out);
         }
         for (u32 n = 0; n < 2; ++n)
             if (const sata_hold &h = sata_holds[n]; h.moves.load())
