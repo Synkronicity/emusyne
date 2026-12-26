@@ -1185,6 +1185,8 @@ struct core final : jsm_system {
     std::shared_ptr<void> hdd_owner;
     bool attach_hard_disk_reader(const disc_reader &reader, std::shared_ptr<void> owner, const char *name);
     void detach_hard_disk();
+    // The profile on the hard drive that is signed in at the start (xbox360_content::last_profile): its offline XUID, 0 for none.
+    u64 drive_profile();
 
     // jsm_system
     u32 finish_frame() override;

@@ -143,6 +143,9 @@ struct installed_content {
 [[nodiscard]] bool install_content(fatx::volume &data, std::span<const u8> bytes, std::string_view file_name,
                                    const fatx::times &stamps, installed_content &out, std::string &error);
 [[nodiscard]] bool remove_content(fatx::volume &data, const std::string &path, std::string &error);
+// The profile on a drive that was written last (Content/<XUID>/FFFE07D1/00010000/<XUID>, a CON package): its offline
+// XUID, the folder's name in hexadecimal; 0 where the drive has none.
+[[nodiscard]] u64 last_profile(fatx::volume &data);
 // A title's updates taken off the drive (none active then); `removed` counts them.
 [[nodiscard]] bool remove_title_updates(fatx::volume &data, u32 title_id, u32 &removed, std::string &error);
 

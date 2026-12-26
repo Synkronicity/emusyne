@@ -4,6 +4,7 @@
 #include <ctime>
 #include <string>
 
+#include "helpers/fatx/xbox360_content.h"
 #include "helpers/host_call.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/sha1.h"
@@ -274,6 +275,24 @@ bool core::attach_hard_disk_reader(const disc_reader &reader, std::shared_ptr<vo
     sata_hdd.link.device_attached = true;
     std::fprintf(stderr, "[xbox360] hard drive: %s (QCOW2, %llu sectors)\n", name, static_cast<unsigned long long>(reader.bytes / 512));
     return true;
+}
+
+u64 core::drive_profile() {
+    struct drive_blocks final : fatx::block_io {
+        explicit drive_blocks(ATA::core &drive) : drive(drive) {}
+        bool read(u64 offset, std::span<u8> out) override {
+            if (offset > drive.image_size || out.size() > drive.image_size - offset) return false;
+            if (drive.image) return std::memcpy(out.data(), drive.image + offset, out.size()), true;
+            return drive.read_at && drive.read_at(drive.io_context, offset, out.data(), out.size());
+        }
+        bool write(u64, std::span<const u8>) override { return false; }
+        [[nodiscard]] u64 size() const override { return drive.image_size; }
+        [[nodiscard]] bool writable() const override { return false; }
+        ATA::core &drive;
+    } blocks(sata_hdd.drive);
+    if (!sata_hdd.link.device_attached || blocks.size() < MIN_BYTES) return 0;
+    fatx::volume data;
+    return data.open_xbox360_partition(blocks, "data") ? xbox360_content::last_profile(data) : 0;
 }
 
 void core::detach_hard_disk() {

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 
@@ -478,6 +479,24 @@ bool remove_title_updates(fatx::volume &data, u32 title_id, u32 &removed, std::s
     }
     if (!data.flush()) return fail(error, data.error());
     return true;
+}
+
+u64 last_profile(fatx::volume &data) {
+    std::vector<fatx::entry> folders;
+    if (!data.list("Content", folders)) return 0;
+    u64 best = 0;
+    u32 written = 0;
+    for (const fatx::entry &folder : folders) {
+        if (!folder.directory() || folder.name.size() != 16) continue;
+        u64 xuid = 0;
+        const auto [end, failed] = std::from_chars(folder.name.data(), folder.name.data() + 16, xuid, 16);
+        if (failed != std::errc{} || end != folder.name.data() + 16 || !xuid) continue; // (0: what every profile shares)
+        fatx::entry package;
+        if (!data.stat("Content/" + folder.name + "/FFFE07D1/00010000/" + folder.name, package) || package.directory() || !package.size) continue;
+        if (best && package.stamps.written <= written) continue;
+        best = xuid, written = package.stamps.written;
+    }
+    return best;
 }
 
 } // namespace xbox360_content
