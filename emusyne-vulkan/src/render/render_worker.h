@@ -209,9 +209,11 @@ void render_worker<Renderer>::loop() {
         guard.unlock();
         done.notify_all();
         const u64 start = now_ns();
+        if constexpr (requires { renderer.job_begins(); }) renderer.job_begins();
         job(renderer);
         renderer.complete(false);
         const u64 ran = now_ns() - start;
+        if constexpr (requires { renderer.job_ended(u64{}); }) renderer.job_ended(ran);
         busy_time.fetch_add(ran, std::memory_order_relaxed);
         jsm::render_census.render_busy_ns.fetch_add(ran, std::memory_order_relaxed);
         guard.lock();
