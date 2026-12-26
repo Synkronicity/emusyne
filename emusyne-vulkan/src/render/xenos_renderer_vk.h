@@ -4,6 +4,7 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -73,6 +74,10 @@ struct xenos_renderer {
     [[nodiscard]] bool busy() const { return completed < submissions; }
     void complete(bool wait);
     void complete_within(u64 timeout_ns);
+    // The worker's, round each of its jobs: one of 100 ms and more says what it waited in (XBOX360_JOB_MS=n: of n ms and
+    // more; 0: none does).
+    void job_begins() { job_now = {}; }
+    void job_ended(u64 ns);
     // The oldest batch not yet retired waited for on `fences`' thread, where it is with the GPU (else `fences.passed` is called
     // once the submissions' thread has handed it over). False where none is out.
     bool watch_oldest();
@@ -327,6 +332,26 @@ private:
     // built, and the waits for them (XBOX360_PIPELINE_REPORT=1 prints them at teardown).
     u64 draw_builds{}, draw_build_ns{}, draw_build_max_ns{}, pack_hits{}, pack_waits{}, pack_wait_ns{};
     u64 stall_lines{}; // draws' pipeline stalls logged, stamped (the first 2000)
+    void helpers_finish(); // helpers->finish(), its time the job's
+    // What the worker's job has waited in so far, and what it drew by the interpreter.
+    struct job_account {
+        // Earlier batches' fences (and, of those, the batches that hold interpreted draws: their cost and parts), this
+        // batch's own parts' fence, the retired batches' results taken into RAM.
+        u64 fence_ns{}, fence_cost{}, parts_ns{}, results_ns{};
+        // Pipelines built on this thread, waited for whole, waited for a moment while a compile thread built them
+        // (and how many of those moments ended without it), the interpreter's states built or waited for.
+        u64 built_ns{}, waited_ns{}, moment_ns{}, state_ns{};
+        // The textures' helpers finishing.
+        u64 helpers_ns{};
+        u32 fences{}, fence_parts{}, built{}, waited{}, moments{}, moments_without{}, states{};
+        u32 commands{}, interpreted{}, parts{}, costly{}, left_out{};
+        u64 cost{};
+    } job_now;
+    u64 job_lines{};
+    static u64 ns_between(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+    }
+    static u64 ns_since(std::chrono::steady_clock::time_point from) { return ns_between(from, std::chrono::steady_clock::now()); }
     // Draws never wait for their pipeline (XBOX360_ASYNC_PIPELINES=0: they do): one not built yet
     // is queued for the pack's compile threads and the draw left out until it is (a moment's missing
     // effect, where waiting had stood the game still: Deus Ex's walks, 0.8-1.3 s a pipeline on the
