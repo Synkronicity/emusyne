@@ -14,8 +14,11 @@
 
 #include "imgui.h"
 #include "my_texture.h"
+#include "render/host_display.h"
 #include "render/vk_context.h"
+#include "render/xenos_host_renderer_vk.h"
 #include "render/xenos_replay_vk.h"
+#include "../vendor/stb_image_write.h"
 #include "system/xbox360/xbox360_bus.h"
 
 // The Xbox 360's Render Inspector. Capture asks the machine for a dump of the next frames
@@ -52,6 +55,42 @@ struct x360_picture {
     std::vector<u32> rgba;
 };
 
+// The pictures the window showed while a capture ran, in order, written beside it as it ends (<capture>_shown1.png, ...): what the
+// live run made of them, to compare a replay's with. The last ones only, where the game goes on showing them.
+struct x360_live_pictures {
+    static constexpr size_t MOST = 8;
+    std::vector<x360_picture> pictures;
+    u64 sequence{};
+    std::thread writer;
+    ~x360_live_pictures() { if (writer.joinable()) writer.join(); }
+    void start() { pictures.clear(), sequence = 0; }
+    void look(xenos_host_renderer &renderer) {
+        host_shown_display shown;
+        if (!renderer.acquire_display(shown)) return;
+        if (shown.sequence != sequence) {
+            sequence = shown.sequence;
+            x360_picture p;
+            if (renderer.read_display(shown.slot, p.rgba, p.width, p.height)) {
+                if (pictures.size() >= MOST) pictures.erase(pictures.begin());
+                pictures.push_back(std::move(p));
+            }
+        }
+        renderer.release_display(shown.slot);
+    }
+    void write(const fs::path &capture) {
+        if (writer.joinable()) writer.join();
+        writer = std::thread([base = fs::path(capture).replace_extension().string(), all = std::move(pictures)] {
+            for (size_t i = 0; i < all.size(); ++i) {
+                const std::string path = base + "_shown" + std::to_string(i + 1) + ".png";
+                if (!stbi_write_png(path.c_str(), static_cast<int>(all[i].width), static_cast<int>(all[i].height), 4, all[i].rgba.data(),
+                                    static_cast<int>(all[i].width * 4)))
+                    std::fprintf(stderr, "[x360-capture] %s could not be written\n", path.c_str());
+            }
+        });
+        start();
+    }
+};
+
 // A capture drawn again on its own thread: its pictures as they come, and how it went.
 struct x360_replay_job {
     std::thread thread;
@@ -72,6 +111,7 @@ struct x360_inspector_state {
     bool capturing{};
     u64 capture_seen{};
     bool by_hotkey{};      // the capture running is a hotkey's: how it went is the console menu's note too
+    x360_live_pictures live;
     const void *machine{}; // the one all this is of: another game's starts afresh
     std::string message;
     // The captures in the game's inspector folder, newest first; the one chosen.
@@ -179,6 +219,7 @@ void imgui_emusyne_app::render_x360_inspector() {
     const auto capture = [&](u32 frames) {
         const std::string base = fsys->numbered_dump_base(root.string(), {".x3d"});
         s.capture_seen = cp.capture_finished.load(std::memory_order_acquire);
+        s.live.start();
         return s.capturing = cp.request_capture((base + ".x3d").c_str(), frames, true);
     };
     // The capture hotkeys (xbox_capture): the note goes up as they are pressed, and says how it went.
@@ -194,6 +235,7 @@ void imgui_emusyne_app::render_x360_inspector() {
         else note("A capture is running already");
     }
 
+    if (s.capturing && x360_host_renderer) s.live.look(*x360_host_renderer);
     // A capture asked for: done once the machine counts it.
     if (s.capturing && cp.capture_finished.load(std::memory_order_acquire) != s.capture_seen) {
         s.capturing = false;
@@ -203,6 +245,7 @@ void imgui_emusyne_app::render_x360_inspector() {
         } else {
             s.message = "Captured " + fs::path(result).filename().string();
             s.chosen = result;
+            s.live.write(result);
         }
         s.listed_at = -100.0;
         if (s.by_hotkey) note(s.message);

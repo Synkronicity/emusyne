@@ -124,12 +124,17 @@ struct dump_writer {
     bool seeded{}, frontend{};
     // A capture of whole pictures of the game's (core::request_capture): how many (0: `count` scan-outs), and at its first draw
     // the pictures shown and the scan-out. Over once two more than asked for have been shown since: the first draw is somewhere
-    // in a picture, and the machine may be drawing the one after it before that is shown. Or, where the game shows none, after
-    // as many scan-outs as they take at 7.5 a second. Counted from the first draw, so it always holds some.
+    // in a picture, and the machine may be drawing the one after it before that is shown. Or, where the game shows none, five
+    // seconds of scan-outs after the last one shown: a picture takes long while it is captured (Far Cry 3's ~2,000 draws over a
+    // second on a Steam Deck; given 40 scan-outs for three of them, its captures ended within the first). Counted from the
+    // first draw, so it always holds some.
+    static constexpr u64 PICTURE_WAIT = 300;
     u32 pictures{};
-    u64 shown_from{}, frame_from{};
-    [[nodiscard]] bool pictures_over(u64 frame, u64 shown) const {
-        return file && pictures && seeded && (shown >= shown_from + pictures + 2 || frame >= frame_from + 8ull * (pictures + 2));
+    u64 shown_from{}, frame_from{}, shown_last{};
+    [[nodiscard]] bool pictures_over(u64 frame, u64 shown) {
+        if (!file || !pictures || !seeded) return false;
+        if (shown != shown_last) shown_last = shown, frame_from = frame;
+        return shown >= shown_from + pictures + 2 || frame >= frame_from + PICTURE_WAIT;
     }
 
 private:
