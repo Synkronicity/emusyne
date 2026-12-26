@@ -2,8 +2,10 @@
 // record made in a free block, then updated in place; its spare bytes and ECC.
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
+#include "helpers/fatx/xbox360_content.h"
 #include "system/xbox360/xbox360_settings.h"
 #include "system/xbox360/xbox360_sfcx.h"
 
@@ -83,6 +85,42 @@ int main() {
     settings.apply = 1;
     check(!XBOX360::apply_console_settings(no_spare, bare, settings, &zone, "en", why, sizeof why) && why[0],
           "a flash without spare bytes refused, with a reason");
+
+    // The profile signed in at the start and what the console starts.
+    settings = {};
+    settings.sign_in = 1, settings.profile = 0xE00000025AF96887ull, settings.start_up = 1;
+    check(XBOX360::apply_console_settings(physical, logical, settings, nullptr, "en", why, sizeof why), "a profile and the disc");
+    p = physical.data() + size_t(page) * PAGE;
+    check(get32(p + 0x24) == 0xE0000002u && get32(p + 0x28) == 0x5AF96887u, "the default profile's XUID");
+    check((get32(p + 0x38) & 0x22880) == 0x2000 && (get32(p + 0x38) & 0x40), "the disc started, setup still marked done");
+    settings.profile = 0, settings.start_up = 2;
+    check(XBOX360::apply_console_settings(physical, logical, settings, nullptr, "en", why, sizeof why), "no profile, the dashboard");
+    check(get32(p + 0x24) == 0xE0000002u && (get32(p + 0x38) & 0x22880) == 0x80, "the console's profile kept, the dashboard started");
+    settings.sign_in = 0, settings.profile = 1, settings.start_up = 0;
+    check(!XBOX360::apply_console_settings(physical, logical, settings, nullptr, "en", why, sizeof why) && !why[0],
+          "the console's own for both: nothing changed");
+
+    // The profile found on a drive: the one written last, not the shared folder, a stray name or a folder without its package.
+    {
+        std::vector<u8> bytes(16u << 20);
+        fatx::memory_io disk(bytes);
+        fatx::format_options options;
+        options.kind = fatx::family::xbox360;
+        std::string error;
+        fatx::volume data;
+        check(fatx::format(disk, 0, bytes.size(), options, error) && data.open(disk, 0, bytes.size(), fatx::hdd_sector_bytes), "a drive to look on");
+        check(xbox360_content::last_profile(data) == 0, "no profile on an empty drive");
+        const std::vector<u8> package(16, 1);
+        const auto add = [&](const std::string &xuid, u32 minute, bool whole) {
+            const fatx::times at{minute << 5, minute << 5, minute << 5};
+            const std::string folder = "Content/" + xuid + "/FFFE07D1/00010000";
+            return data.make_directories(folder, at) && (!whole || data.write_file(folder + "/" + xuid, package, at));
+        };
+        check(add("0000000000000000", 9, true) && add("NOT-A-PROFILE-ID", 9, true) && add("E000000000000009", 9, false), "folders that are none");
+        check(xbox360_content::last_profile(data) == 0, "none of those taken for a profile");
+        check(add("E00000025AF96887", 5, true) && add("E0000000000000AA", 3, true), "two profiles");
+        check(xbox360_content::last_profile(data) == 0xE00000025AF96887ull, "the profile written last");
+    }
 
     if (failures) {
         std::printf("%d failure(s)\n", failures);

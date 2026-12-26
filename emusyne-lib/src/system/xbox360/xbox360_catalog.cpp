@@ -96,6 +96,9 @@ CT_OPTION_CHOICES(language_choices,
     CT_CHOICE("fr", "French", 5), CT_CHOICE("es", "Spanish", 6), CT_CHOICE("it", "Italian", 7),
     CT_CHOICE("ko", "Korean", 8), CT_CHOICE("zh", "Chinese (traditional)", 9), CT_CHOICE("pt", "Portuguese", 10));
 CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("console", "The console's", 0), CT_CHOICE("host", "This computer's", 1));
+CT_OPTION_CHOICES(sign_in_choices, CT_CHOICE("console", "The console's", 0), CT_CHOICE("profile", "The profile on the hard drive", 1));
+CT_OPTION_CHOICES(start_up_choices,
+    CT_CHOICE("console", "The console's", 0), CT_CHOICE("disc", "The game disc", 1), CT_CHOICE("dashboard", "The dashboard", 2));
 CT_OPTION_CHOICES(timing_choices, CT_CHOICE("fixed", "Fixed", 0), CT_CHOICE("real_time", "Real time", 1));
 CT_OPTION_CHOICES(drive_timing_choices,
     CT_CHOICE("instant", "Instant", 0), CT_CHOICE("fast", "Fast", 1), CT_CHOICE("realistic", "Realistic", 2));
@@ -127,6 +130,18 @@ CT_OPTIONS(options,
         CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
         CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the console's own. "
                        "Applies at the next restart.")),
+    CT_CORE_OPTION_CHOICE("xbox360_sign_in", "Sign in at start", 1, sign_in_choices,
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The profile on the hard drive: it is signed in as the console starts (the one used last, where "
+                       "there are several), so the sign-in screen does not come up. The console's: its own setting. "
+                       "Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox360_start_up", "Start with", 1, start_up_choices,
+        CT_OPTION_POWER_ON, CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The game disc: the console goes straight into the disc in its drive, or to the dashboard "
+                       "without one. The dashboard: always there first. The console's: its own setting. Applies at the next "
+                       "restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
     CT_CORE_OPTION_CHOICE("xbox360_timing", "Timing", 1, timing_choices,
         CT_OPTION_CATEGORY("Timing"),
         CT_OPTION_HELP("Real time: the console's time is this computer's clock, so a game runs at its real "

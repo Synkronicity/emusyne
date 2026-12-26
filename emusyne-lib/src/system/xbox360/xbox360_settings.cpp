@@ -30,6 +30,12 @@ constexpr u32 MOBILE_B_LENGTH = 0x600;
 constexpr u32 USER_VERSION = 0x04, TZ_BIAS = 0x08, TZ_STD_NAME = 0x0c, TZ_DLT_NAME = 0x10, TZ_STD_DATE = 0x14,
               TZ_DLT_DATE = 0x18, TZ_STD_BIAS = 0x1c, TZ_DLT_BIAS = 0x20, LANGUAGE = 0x2c, RETAIL_FLAGS = 0x38;
 constexpr u32 FLAG_DONT_USE_DST = 0x02, FLAG_OOBE_HAS_RUN = 0x40;
+// The profile signed in at the start (an offline XUID, 64 bits), and what the console starts: the dashboard, IPTV, the disc
+// or the Media Center extender (the names from Xenia's xconfig.h). With the XUID and the disc's flag the 17559 system
+// goes from its boot animation into the disc's title, the profile signed in; with the XUID alone to the dashboard,
+// signed in; with neither to the sign-in screen.
+constexpr u32 DEFAULT_PROFILE = 0x24, FLAG_START_DASHBOARD = 0x80, FLAG_START_DISC = 0x2000,
+              FLAGS_START = FLAG_START_DASHBOARD | 0x800 | FLAG_START_DISC | 0x20000;
 
 u8 type_of(const u8 *page) { return page[DATA + 12] & 0x3f; }
 u32 sequence_of(const u8 *page) {
@@ -184,6 +190,11 @@ bool apply_console_settings(std::vector<u8> &physical, std::vector<u8> &logical,
         put32(user + TZ_DLT_BIAS, static_cast<u32>(zone->daylight_bias));
         flags = zone->daylight() ? flags & ~FLAG_DONT_USE_DST : flags | FLAG_DONT_USE_DST;
     }
+    if (settings.sign_in == 1 && settings.profile) {
+        put32(user + DEFAULT_PROFILE, static_cast<u32>(settings.profile >> 32));
+        put32(user + DEFAULT_PROFILE + 4, static_cast<u32>(settings.profile));
+    }
+    if (settings.start_up) flags = (flags & ~FLAGS_START) | (settings.start_up == 1 ? FLAG_START_DISC : FLAG_START_DASHBOARD);
     put32(user + RETAIL_FLAGS, flags);
     // Experiments: XBOX360_USER_SET and XBOX360_CONSOLE_SET=offset:hex[,...], bytes written into the
     // user settings (the record's first sector) or the console settings (its second: category 7,
@@ -222,9 +233,11 @@ bool apply_console_settings(std::vector<u8> &physical, std::vector<u8> &logical,
         std::memcpy(logical.data() + size_t(mobile.page + i) * DATA, page, DATA);
     }
     std::fprintf(stderr, "[xbox360] settings: MobileB.dat %s at flash page %x (block %x): language %u, time zone %s, "
-                         "first-run setup marked done\n",
+                         "first-run setup marked done; signs in %016llx, starts %s\n",
                  made ? "made" : "updated", mobile.page, mobile.page / BLOCK_PAGES, get32(user + LANGUAGE),
-                 settings.time_zone == 1 && zone ? "this computer's" : "the console's");
+                 settings.time_zone == 1 && zone ? "this computer's" : "the console's",
+                 static_cast<unsigned long long>(get32(user + DEFAULT_PROFILE)) << 32 | get32(user + DEFAULT_PROFILE + 4),
+                 settings.start_up == 1 ? "the disc" : settings.start_up == 2 ? "the dashboard" : "as the console's own flags say");
     return true;
 }
 }

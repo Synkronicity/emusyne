@@ -562,6 +562,12 @@ bool resolve_headless_construction(run_config &cfg)
     }
     cfg.construction_request = request;
     cfg.has_construction_request = true;
+    // A run's presses are given by frame, and an Xbox 360's were made for its sign-in screen and the dashboard before the
+    // game: both stay unless the run asks for the app's defaults (--option xbox360_sign_in=1 --option xbox360_start_up=1).
+    if (cfg.kind == jsm::systems::XBOX360)
+        for (const char *key : {"xbox360_sign_in", "xbox360_start_up"})
+            if (std::none_of(cfg.options.begin(), cfg.options.end(), [&](const auto &given) { return given.first == key; }))
+                cfg.options.emplace_back(key, 0);
     // No --bios: the firmware library's folder for this machine (~/Documents/emu/bios/<id>, as the
     // GUI's settings lay them out; else ~/Documents/<id>, the GUI's own default), where it exists.
     if (cfg.bios_dir.empty() && request.mode->firmware) {

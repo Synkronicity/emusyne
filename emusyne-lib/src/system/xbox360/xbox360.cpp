@@ -7192,7 +7192,9 @@ void core::option_changed(const char *key, i32 value) {
         {"xbox360_settings", &console_settings::apply, 1},
         {"xbox360_language", &console_settings::language, 10},
         {"xbox360_time_zone", &console_settings::time_zone, 1},
-        {"xbox360_video", &console_settings::video, 2}};
+        {"xbox360_video", &console_settings::video, 2},
+        {"xbox360_sign_in", &console_settings::sign_in, 1},
+        {"xbox360_start_up", &console_settings::start_up, 2}};
     for (const auto &setting : settings)
         if (!std::strcmp(key, setting.key) && value >= 0 && value <= setting.last) {
             console_options.*setting.field = value;
@@ -7279,6 +7281,7 @@ void core::apply_console_options() {
     const bool zone_known = query_host_time_zone(local.tm_year + 1900, zone);
     char language[3]{};
     const bool language_known = query_host_language(language);
+    console_options.profile = console_options.sign_in == 1 ? drive_profile() : 0;
     char why[200];
     if (!apply_console_settings(nand_physical, nand, console_options, zone_known ? &zone : nullptr,
                                 language_known ? language : nullptr, why, sizeof why) &&

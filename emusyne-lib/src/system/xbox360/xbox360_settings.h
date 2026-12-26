@@ -19,6 +19,11 @@ struct console_settings {
     // 2 SD 4:3 (the composite cable). The cable is the SMC's AV pack; the display the user settings'
     // video flags and component screen size, written with these settings.
     i32 video{0};
+    // 0 the console's own, 1 the profile below signed in at the start (0 there: none was found, the console's own).
+    i32 sign_in{0};
+    u64 profile{0};
+    // What the console starts: 0 its own setting, 1 the disc in its drive, 2 the dashboard.
+    i32 start_up{0};
 };
 
 // Writes the settings into a flash image of 0x210-byte pages (data and spare bytes) and its
