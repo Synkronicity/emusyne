@@ -1069,8 +1069,10 @@ bool xenos_renderer::setup(vk_context *context) {
                         properties.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         const char *early = std::getenv("XBOX360_EARLY_TESTS");
         tests_early = early ? early[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK;
+        // Mesa's RADV alone by itself: another driver may link as fast (NVIDIA's says so), but what a linked pipeline costs its GPU, and
+        // that its pictures are the same, has been seen on RADV only. XBOX360_FAST_LINK=1: wherever the driver has it.
         const char *link = std::getenv("XBOX360_FAST_LINK");
-        fast_linking = !vk->fast_link || (link && link[0] == '0') ? 0 : link && link[0] == 'o' ? 2 : 1;
+        fast_linking = !vk->fast_link || (link ? link[0] == '0' : driver.driverID != VK_DRIVER_ID_MESA_RADV) ? 0 : link && link[0] == 'o' ? 2 : 1;
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
         // A view's picture of four 8:8:8:8 samples averaged is written as the host's own resolve averages them (xenos_resolve.comp):
