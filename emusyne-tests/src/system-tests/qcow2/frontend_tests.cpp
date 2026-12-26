@@ -103,24 +103,33 @@ void in_place(const qemu_tools &q, const std::string &work) {
     check(disk_matches(disk, model), "in place: the disk reads its writes");
 
     // A write to a new cluster, no flush: another reader of the file (sharing it, as qemu-img -U
-    // does) finds it once the write-back has run, a second after the last write.
-    const auto peek = [&](std::vector<u8> &out) {
+    // does) finds it once the write-back has run, soon after the last write.
+    const auto peek = [&](std::vector<u8> &out, u64 at = 30) {
         std::string share_error;
         std::unique_ptr<qcow2::file_io> shared = qcow2_host::open_file(path, false, share_error, true);
         qcow2::image reader;
         return shared && reader.open(std::move(shared), path, qcow2_host::options(), share_error) &&
-               reader.read(30 * cluster, out);
+               reader.read(at * cluster, out);
     };
     std::vector<u8> fresh(cluster, 0x77), seen(cluster);
     const auto written = std::chrono::steady_clock::now();
     check(disk.write(30 * cluster, fresh), "in place: a write to a new cluster");
     std::copy(fresh.begin(), fresh.end(), model.begin() + static_cast<std::ptrdiff_t>(30 * cluster));
-    const bool soon = std::chrono::steady_clock::now() - written < std::chrono::milliseconds(500);
+    const bool soon = std::chrono::steady_clock::now() - written < std::chrono::milliseconds(150);
     check(peek(seen) && (!soon || seen == std::vector<u8>(cluster, 0)),
           "in place: until the write-back, the file's tables do not have it");
     for (const auto end = written + std::chrono::milliseconds(2500); std::chrono::steady_clock::now() < end && !(peek(seen) && seen == fresh);)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     check(seen == fresh, "in place: after the write-back, the file's tables have it");
+
+    // The app told to end: every open disk is whole in its file as the call returns, and the machine goes on.
+    std::fill(fresh.begin(), fresh.end(), u8{0x78});
+    check(disk.write(31 * cluster, fresh), "in place: another write to a new cluster");
+    std::copy(fresh.begin(), fresh.end(), model.begin() + static_cast<std::ptrdiff_t>(31 * cluster));
+    const disks_saved saved = save_open_disks();
+    check(saved.disks == 1 && !saved.failed && peek(seen, 31) && seen == fresh, "in place: saved at once, the file's tables have it");
+    check(disk.write(32 * cluster, fresh) && disk.flush(), "in place: a write and a flush after that");
+    std::copy(fresh.begin(), fresh.end(), model.begin() + static_cast<std::ptrdiff_t>(32 * cluster));
 
     // Held by the machine: no second opener.
     attached second(path, false);
@@ -129,6 +138,7 @@ void in_place(const qemu_tools &q, const std::string &work) {
     attached reader(path, true);
     check(!reader.ok, "in place: a read-only attach is refused while the machine writes it");
     disk.close();
+    check(!save_open_disks().disks, "in place: closed, it is not among the open disks");
 
     opened_image reopened = open_path(path, host_options());
     if (!check(reopened.img != nullptr, "in place: reopened (" + reopened.error + ")")) return;

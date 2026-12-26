@@ -29,6 +29,7 @@ extern char **environ;
 #include "emusyne_build_config.h"
 #include "legacy_text.h"
 #include "application.h"
+#include "exit_signals.h"
 #include "el1_host.h"
 #include "el1_profile.h"
 #include "el1_execution_mode.h"
@@ -21982,12 +21983,12 @@ static picture_window g_picture_window;
 // A library that ends the process itself while the machine runs (Xlib's exit when its display's connection is
 // lost: the compositor ended under the app) would run the exit handlers and the allocator's teardown under the
 // machine's threads, which faulted and left a core of the whole machine. On Linux the process leaves at once
-// instead (status 1). Not on Android, where no display connection ends the process.
-static std::atomic<bool> g_leaving_in_order{false};
+// instead (status 1), once the machine's disks are saved. Not on Android, where no display connection ends the process.
 #if defined(__linux__) && !defined(__ANDROID__)
 static void leave_at_once_unless_in_order() {
-    if (g_leaving_in_order.load(std::memory_order_acquire)) return;
+    if (exit_signals::leaving_in_order.load(std::memory_order_acquire)) return;
     std::fprintf(stderr, "[gui] the process was ended from within while the machine ran (its display lost?): leaving at once\n");
+    exit_signals::save_disks_within(3000, "its disks first");
     std::fflush(stdout);
     std::fflush(stderr);
     _exit(1);
@@ -22135,6 +22136,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     // Controllers drive the game with the window in the background too (another app in front, the
     // window on another screen): SDL otherwise drops their events while no window of ours has focus.
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    exit_signals::start();
     // A Flatpak's windows carry its app ID (Wayland's app_id, X11's class), so the desktop matches them to
     // its desktop entry and icon.
     if (const char *flatpak_id = std::getenv("FLATPAK_ID"); flatpak_id && *flatpak_id && host().flatpak)
@@ -22974,7 +22976,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
 
         frame = (frame + 1) % FIF;
     }
-    g_leaving_in_order.store(true, std::memory_order_release);
+    exit_signals::leaving_in_order.store(true, std::memory_order_release);
 #if defined(_WIN32)
     // Gone at once: the teardown below waits for the driver's pipeline compiles already running, which a
     // driver cannot stop (several seconds each on a first start with an empty cache).
@@ -22988,6 +22990,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
     g_work_pool.stop();
     vkDeviceWaitIdle(vk.device);
     app.at_end(); // destroy fsys (its my_texture) + the DC renderer while the device is still alive
+    exit_signals::wait_for_saving();
     app.tell_update_at_quit(window); // a newer release, or a week without an answer: the machine is stopped by now
     for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
     for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
