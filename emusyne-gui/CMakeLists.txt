@@ -68,6 +68,8 @@ target_sources(
         src/console_log.h
         src/bug_report.cpp
         src/bug_report.h
+        src/exit_signals.cpp
+        src/exit_signals.h
         src/benchmark_bundle.cpp
         src/benchmark.h
         src/key_combination.cpp

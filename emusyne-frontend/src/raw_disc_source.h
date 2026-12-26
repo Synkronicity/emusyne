@@ -20,3 +20,9 @@ extern bool (*qcow2_disk_before)(qcow2_disk_steps step);
 bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, bool session_only,
                        std::string &note, std::string &error);
 bool qcow2_disk_in_place(const disc_reader &reader);
+// Every disk open and written in place, whole on the host's disk as this returns: what the machine wrote until now, the image's
+// tables, a flush of its file. From any thread, the machine running or not: the app is told to end.
+struct disks_saved {
+    u32 disks{}, failed{};
+};
+disks_saved save_open_disks();

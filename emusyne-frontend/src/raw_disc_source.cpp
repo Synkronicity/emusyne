@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -501,6 +502,10 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
 }
 
 constexpr auto write_back_idle = std::chrono::seconds(1);
+// After a quiet as long as write_back_longest, the first writes go out sooner: a game's save, which a process killed outright
+// loses while the tables do not have it. Each write-back flushes the host's drive, so one that writes all the time gets no
+// more of them for it.
+constexpr auto write_back_soon = std::chrono::milliseconds(200);
 constexpr auto write_back_longest = std::chrono::seconds(5);
 // What the machine wrote and the image does not have yet, at most: past it a write waits. A flush waits for all of
 // it, and a game's driver gives up on a flush that takes long: the queue holds what the image takes in about a
@@ -546,7 +551,7 @@ struct qcow2_disk {
     std::thread writer;
     bool waiting{};
     bool stopping{};
-    std::chrono::steady_clock::time_point first_write, last_write;
+    std::chrono::steady_clock::time_point first_write, last_write, written_back;
     // The machine's side of a disk written in place, under `front`, which is never held while `lock` is taken:
     // what it wrote and the image does not have yet, oldest first, and a copy of the disk. A block the copy
     // has is newest there; one in the image is newest there with what is queued over it.
@@ -554,6 +559,28 @@ struct qcow2_disk {
     std::condition_variable queue_ready, queue_moved;
     std::deque<queued_write> queue;
     u64 queued_bytes{}, queued_ever{}, pushed_ever{};
+    // For the line it closes with: what the machine wrote in all, when last (under `front`); when the tables last went out,
+    // and how often (under `lock`).
+    u64 wrote_bytes{};
+    std::chrono::system_clock::time_point wrote_at{}, tables_at{};
+    u64 tables_out{};
+    void note_tables() {
+        tables_at = std::chrono::system_clock::now();
+        ++tables_out;
+    }
+    static std::string clock_text(std::chrono::system_clock::time_point at) {
+        if (at == std::chrono::system_clock::time_point{}) return "never";
+        const std::time_t t = std::chrono::system_clock::to_time_t(at);
+        std::tm local{};
+#ifdef _WIN32
+        localtime_s(&local, &t);
+#else
+        localtime_r(&t, &local);
+#endif
+        char text[16];
+        std::strftime(text, sizeof text, "%H:%M:%S", &local);
+        return text;
+    }
     f64 write_seconds{queue_first_write_seconds}; // how long a write into the image takes, of late
     bool stuck{};   // the oldest failed: it is tried again
     bool refused{}; // since the last flush said so
@@ -582,9 +609,17 @@ struct qcow2_disk {
             wake.notify_one();
             writer.join();
         }
-        if (in_place && image && !image->close())
-            std::fprintf(stderr, "[disc] %s: the image could not be flushed as it closed: %s\n", what.c_str(),
-                         image->error().c_str());
+        if (in_place && image) {
+            const bool whole = image->close();
+            if (!whole)
+                std::fprintf(stderr, "[disc] %s: the image could not be flushed as it closed: %s\n", what.c_str(),
+                             image->error().c_str());
+            std::fprintf(stderr, "[disc] %s: closed %s at %s; the machine wrote %llu times, %.1f MB, last at %s; the tables went out "
+                                 "%llu times before, last at %s\n", what.c_str(), whole ? "whole" : "NOT whole",
+                         clock_text(std::chrono::system_clock::now()).c_str(), static_cast<unsigned long long>(queued_ever),
+                         static_cast<f64>(wrote_bytes) / (1 << 20), clock_text(wrote_at).c_str(),
+                         static_cast<unsigned long long>(tables_out), clock_text(tables_at).c_str());
+        }
         release(changed, size);
         resident.fetch_sub(copy_held, std::memory_order_relaxed);
         release(copy, size);
@@ -611,13 +646,15 @@ struct qcow2_disk {
                     wake.wait(hold);
                     continue;
                 }
-                const auto due = std::min(last_write + write_back_idle, first_write + write_back_longest);
+                const bool after_quiet = first_write - written_back >= write_back_longest;
+                const auto due = std::min(last_write + (after_quiet ? write_back_soon : write_back_idle), first_write + write_back_longest);
                 if (std::chrono::steady_clock::now() < due) {
                     wake.wait_until(hold, due);
                     continue;
                 }
                 waiting = false;
                 write_back(hold);
+                written_back = std::chrono::steady_clock::now();
             }
         });
     }
@@ -636,6 +673,7 @@ struct qcow2_disk {
             for (u32 step = 0; step < qcow2::image::epoch_steps && written; ++step) written = image->write_epoch(epoch, step);
             hold.lock();
             const bool finished = image->finish_epoch(epoch, written);
+            if (finished) note_tables();
             epoch_done.notify_all();
             if (!finished || epoch_waiters) {
                 if (!finished) fail("write-back");
@@ -981,6 +1019,8 @@ struct qcow2_disk {
             queue.push_back(std::move(made));
             queued_bytes += bytes;
             ++queued_ever;
+            wrote_bytes += bytes;
+            wrote_at = std::chrono::system_clock::now();
             begin_use();
             hold.unlock();
             queue_ready.notify_one();
@@ -1022,9 +1062,19 @@ struct qcow2_disk {
             const std::scoped_lock hold(users, lock);
             waiting = false;
             ok = !in_place || image->flush() || fail("flush");
+            if (ok) note_tables();
         }
         end_use();
         return ok;
+    }
+    // The app's own flush (save_open_disks): a refused write stays for the machine's next flush to say.
+    bool save() {
+        const bool drained = drain(false);
+        const std::scoped_lock hold(users, lock);
+        waiting = false;
+        const bool ok = image->flush() || fail("flush");
+        if (ok) note_tables();
+        return ok && drained;
     }
     // A disk not written in place keeps the bytes: its writes last only until the machine closes.
     bool discard(u64 offset, u64 bytes) {
@@ -1046,6 +1096,9 @@ struct qcow2_disk {
         return ok;
     }
 };
+// The disks written in place that are open (save_open_disks).
+std::mutex open_disks_lock;
+std::vector<std::weak_ptr<qcow2_disk>> open_disks;
 bool qcow2_read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
     return static_cast<qcow2_disk *>(ctx)->read(offset, out, bytes);
 }
@@ -1091,6 +1144,20 @@ std::string snapshot_text(const qcow2::image &image) {
 
 bool raw_disc_attach(multi_file_set *mfs, const char *path, u64 offset, u64 size, const char *what) {
     return attach_disc(mfs, path, offset, size, what);
+}
+disks_saved save_open_disks() {
+    std::vector<std::shared_ptr<qcow2_disk>> disks;
+    {
+        const std::lock_guard<std::mutex> hold(open_disks_lock);
+        for (const auto &open : open_disks)
+            if (auto disk = open.lock()) disks.push_back(std::move(disk));
+    }
+    disks_saved saved;
+    for (const auto &disk : disks) {
+        ++saved.disks;
+        if (!disk->save()) ++saved.failed;
+    }
+    return saved;
 }
 bool qcow2_disk_in_place(const disc_reader &reader) {
     return reader.read_bytes == &qcow2_read_bytes && reader.ctx && static_cast<const qcow2_disk *>(reader.ctx)->in_place;
@@ -1159,6 +1226,9 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
                 const std::lock_guard<std::mutex> hold(raw->front);
                 raw->queue_moved.notify_all();
             });
+        const std::lock_guard<std::mutex> hold(open_disks_lock);
+        std::erase_if(open_disks, [](const auto &open) { return open.expired(); });
+        open_disks.push_back(disk);
     }
     mfs->disc_rd = {};
     mfs->disc_rd.ctx = disk.get();
