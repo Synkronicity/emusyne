@@ -88,14 +88,14 @@ int main() {
 
     // The profile signed in at the start and what the console starts.
     settings = {};
-    settings.sign_in = 1, settings.profile = 0xE00000025AF96887ull, settings.start_up = 1;
+    settings.sign_in = 1, settings.profile = 0xE000001234567890ull, settings.start_up = 1;
     check(XBOX360::apply_console_settings(physical, logical, settings, nullptr, "en", why, sizeof why), "a profile and the disc");
     p = physical.data() + size_t(page) * PAGE;
-    check(get32(p + 0x24) == 0xE0000002u && get32(p + 0x28) == 0x5AF96887u, "the default profile's XUID");
+    check(get32(p + 0x24) == 0xE0000012u && get32(p + 0x28) == 0x34567890u, "the default profile's XUID");
     check((get32(p + 0x38) & 0x22880) == 0x2000 && (get32(p + 0x38) & 0x40), "the disc started, setup still marked done");
     settings.profile = 0, settings.start_up = 2;
     check(XBOX360::apply_console_settings(physical, logical, settings, nullptr, "en", why, sizeof why), "no profile, the dashboard");
-    check(get32(p + 0x24) == 0xE0000002u && (get32(p + 0x38) & 0x22880) == 0x80, "the console's profile kept, the dashboard started");
+    check(get32(p + 0x24) == 0xE0000012u && (get32(p + 0x38) & 0x22880) == 0x80, "the console's profile kept, the dashboard started");
     settings.sign_in = 0, settings.profile = 1, settings.start_up = 0;
     check(!XBOX360::apply_console_settings(physical, logical, settings, nullptr, "en", why, sizeof why) && !why[0],
           "the console's own for both: nothing changed");
@@ -118,8 +118,8 @@ int main() {
         };
         check(add("0000000000000000", 9, true) && add("NOT-A-PROFILE-ID", 9, true) && add("E000000000000009", 9, false), "folders that are none");
         check(xbox360_content::last_profile(data) == 0, "none of those taken for a profile");
-        check(add("E00000025AF96887", 5, true) && add("E0000000000000AA", 3, true), "two profiles");
-        check(xbox360_content::last_profile(data) == 0xE00000025AF96887ull, "the profile written last");
+        check(add("E000001234567890", 5, true) && add("E0000000000000AA", 3, true), "two profiles");
+        check(xbox360_content::last_profile(data) == 0xE000001234567890ull, "the profile written last");
     }
 
     if (failures) {
