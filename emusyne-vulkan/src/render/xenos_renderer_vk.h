@@ -439,7 +439,7 @@ private:
     buffer interp_steps;
     u32 interp_used{}; // steps written
     struct interp_entry {
-        u32 first{}, count{};
+        u32 first{}, count{}, weight{};
         bool ok{};
     };
     std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
@@ -465,7 +465,7 @@ private:
     bool interp_setup();
     void interp_teardown();
     // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
-    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count);
+    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count, u32 &weight);
     // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
     // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
     // pack's compile threads have not built yet is left to them (queued first where new), null

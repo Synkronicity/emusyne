@@ -10,7 +10,7 @@
 //   0: kind (0 vertex fetch, 1 texture fetch, 2 ALU, 3 export end, 4 save predicate, 5 loop start,
 //      6 loop end) | predicated << 3 | condition << 4 | never << 5 | neutral << 6 | repeat << 7 |
 //      loop_break << 8 | save << 9 (4 bits) | loop << 13 (5 bits) | guard + 1 << 18 (8 bits: 0 none,
-//      the guard's bit for xenos_guard plus one)
+//      the guard's bit for xenos_guard plus one) | a loop's do-while << 26 (its id 32: no loop constant)
 //   1: the saved predicates it asks for (16 bits) | the values it wants them at << 16
 //   loop start: 2 its loop end's step, from the program's first
 //   vertex fetch: 2 source register | component << 6 | destination << 8 | its selectors << 14 (3 bits
@@ -220,7 +220,7 @@ void xi_run(const uint first, const uint count, const bool kills) {
         } else if (kind == 5u) {
             // loop_start: its iterations run where the jumps around it and its guard allow; aL from
             // the constant's start, or the enclosing loop's with repeat.
-            const uint id = (w0 >> 13) & 31u;
+            const uint id = (w0 >> 26 & 1u) != 0u ? 32u : (w0 >> 13) & 31u;
             const float live = saved_ok && guard_ok ? 1.0 : 0.0, repeat = float((w0 >> 7) & 1u), outer = xi_aL;
             if (depth < XI_LOOPS && xenos_loop_runs(id, 0.0, live)) {
                 xi_aL = xenos_loop_address(id, 0.0, outer, repeat);
