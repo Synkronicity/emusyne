@@ -2888,12 +2888,19 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             p.endian = c.reg(CTX::RB_COPY_DEST_INFO) & 7;
             p.picture = c.keep_picture;
             p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
+            p.depth = !c.depth_resolve() ? 0 : ((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) ? 2 : 1;
             p.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
             // (A count of entries, not of releases: one colour table's 32 slices pass it at once.)
             static const bool early = !(test_env("XBOX360_EARLY_ENCODE") && test_env("XBOX360_EARLY_ENCODE")[0] == '0');
             if (early && c.keep && p.end > p.begin && p.end - p.begin <= 0x40000)
                 for (u32 g = p.begin >> 16; g <= (p.end - 1) >> 16 && g < taken_back.size(); ++g) c.encode_now |= taken_back[g] >= 8;
             encoded_early += c.encode_now;
+            {
+                // (XBOX360_AVERAGED_FROM_PICTURE=1, the renderer's test: those bytes from the picture too.)
+                static const bool from_picture = test_env("XBOX360_AVERAGED_FROM_PICTURE") && test_env("XBOX360_AVERAGED_FROM_PICTURE")[0] == '1';
+                const u32 msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
+                p.unlike = p.picture && !c.depth_resolve() && msaa && (select == 6 || (msaa == 1 && select == 4)) && !(c.keep && !c.encode_now) && !from_picture;
+            }
             if (c.recorded_tick && !c.keep && u64{p.end} <= port.ram_size) c.ram_then.assign(port.ram + p.begin, port.ram + p.end);
         }
         // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
@@ -2960,7 +2967,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             {
                 const auto one_picture = [&](const pending_surface &q) {
                     return p.picture && q.picture && q.begin == p.begin && q.pitch == p.pitch && q.height == p.height && q.endian == p.endian &&
-                           q.is_float == p.is_float && q.swap == p.swap;
+                           q.is_float == p.is_float && q.depth == p.depth && q.swap == p.swap;
                 };
                 const pending_surface *prior = nullptr;
                 pending.change([&](std::vector<pending_surface> &list) {
@@ -2970,7 +2977,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                     }
                 });
                 p.rects_n = 0;
-                if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n;
+                if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.unlike |= prior->unlike;
                 if (p.picture) {
                     if (p.rects_n == p.rects.size()) {
                         std::copy(p.rects.begin() + 1, p.rects.end(), p.rects.begin());
@@ -2999,8 +3006,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         }
         return true;
     }
-    // Waited for: nothing reads its destination before it is in RAM (no GPU copy of it kept).
+    // Waited for: nothing reads its destination before it is in RAM (no GPU copy of it kept; a depth resolve's
+    // picture, which the conversion into that copy writes, with it).
     c.gpu_memory = c.chain = false;
+    if (resolve && c.depth_resolve()) c.keep_picture = false;
     commands.push_next();
     if (resolve) return hand_over(true, why, why_size);
     return !batch_full() || hand_over(false, why, why_size);
