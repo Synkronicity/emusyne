@@ -211,8 +211,12 @@ struct parser {
             // or magnification of 2 (no source for what it is): refused. The basemap mip filter (2)
             // as point between levels (reported).
             // A 3D fetch's own volume filters (bits 24-27) the same way (dword 4's).
+            // Not a query's: getWeights asks for linear so that it gives lerp factors at all, beside fetches of the same slot
+            // that sample points by the constant (a shadow map's texels, each compared, then blended by those factors: Far Cry
+            // 3's nine, Just Cause 2's). Taken for the slot's, the depths were blended before the comparison: lines along the
+            // map's texel edges, a shadow as through a window screen.
             const u32 vol = t.dimension == 2 ? (d[1] >> 24) & 0xf : 0xf;
-            if (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7 || vol != 0xf) {
+            if (!t.query && (((d[1] >> 12) & 0x3f) != 0x3f || ((d[1] >> 18) & 7) != 7 || vol != 0xf)) {
                 const u32 mag = (d[1] >> 12) & 3, min = (d[1] >> 14) & 3, mip = (d[1] >> 16) & 3, aniso = (d[1] >> 18) & 7;
                 if (mag == 2 || min == 2) return refuse("a texture fetch's own filter of 2", at, d[1]);
                 if (aniso == 6) return refuse("a texture fetch's own anisotropy of 6", at, d[1]);

@@ -164,7 +164,7 @@ struct program {
     std::vector<step> steps;
     // The steps' guards (at most 64, a draw's guards_met one bit each).
     std::vector<guard> guards;
-    // The texture fetches' own filters, a texture slot's where its fetches agree (Xenia's notes: the
+    // The texture fetches' own filters (not the queries'), a texture slot's where its fetches agree (Xenia's notes: the
     // fetch's dword 1 bits 12-13 magnification, 14-15 minification, 16-17 mip, 18-20 anisotropy; 3, 3,
     // 3 and 7 the fetch constant's): bit 15 set where any is its own, then the four fields as the
     // fetch constant's dword 3 holds them from bit 19 (mag 0-1, min 2-3, mip 4-5, aniso 6-8), and a 3D

@@ -290,6 +290,20 @@ int main() {
         check(p.steps[1].op.exporting && p.steps[1].op.vector_dest == 0 && p.steps[1].op.vector_mask == 0xf, "colour 0 = r0");
     }
 
+    {
+        // getWeights asking for linear beside a fetch of the same slot that leaves its filters to the constant (Far Cry 3's
+        // shadow filter): the slot's stay the constant's. A fetch's own filters are the slot's, a query's beside it or not.
+        const std::vector<u32> weights = {0x00052002, 0x00001200, 0xc4000000, 0x00001004, 0x00002200, 0x00000000,
+                                          0x50080013, 0x1f1f5688, 0x00004000, 0x50080001, 0x1f1ff688, 0x00004000,
+                                          0xc80f8000, 0x00000000, 0xc2000000};
+        check(U::parse(weights, true, p, why, sizeof why), "getWeights and a fetch of one slot parse");
+        check(p.steps.size() == 3 && p.steps[0].tfetch.query == 2 && p.steps[1].tfetch.query == 0, "a query, then a fetch");
+        check(p.slot_filters[0] == 0, "getWeights' own filter is not the slot's");
+        std::vector<u32> own = weights;
+        own[10] = 0x1f1f5688;
+        check(U::parse(own, true, p, why, sizeof why) && (p.slot_filters[0] & 0x800f) == 0x8005, "a fetch's own linear filter is");
+    }
+
     check(U::parse(RESOLVE_VS, false, p, why, sizeof why), "the resolve's vertex shader parses");
     check(p.steps.size() == 2 && p.steps[0].vfetch.slot == 95 && p.steps[0].vfetch.stride == 2 &&
               p.steps[0].vfetch.dst_swizzle == std::array<u8, 4>{0, 1, U::ONE, U::ONE},
