@@ -91,6 +91,12 @@ const u32 xenos_resolve_6_spv[] = {
 const u32 xenos_resolve_7_spv[] = {
 #include "xenos_resolve_7.comp.spv.inc"
 };
+const u32 xenos_resolve_8_spv[] = {
+#include "xenos_resolve_8.comp.spv.inc"
+};
+const u32 xenos_resolve_9_spv[] = {
+#include "xenos_resolve_9.comp.spv.inc"
+};
 const u32 xenos_untile_1_spv[] = {
 #include "xenos_untile_1.comp.spv.inc"
 };
@@ -1065,6 +1071,11 @@ bool xenos_renderer::setup(vk_context *context) {
         tests_early = early ? early[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK;
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
+        // A view's picture of four 8:8:8:8 samples averaged is written as the host's own resolve averages them (xenos_resolve.comp):
+        // AMD's Windows driver's, found by its results. Another's is not known: there such a resolve is carried into its surface
+        // and resolved by the host. XBOX360_VIEW_AVERAGES=1 or 0.
+        const char *averages = std::getenv("XBOX360_VIEW_AVERAGES");
+        view_averages = averages ? averages[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
         const char *fill_pass = std::getenv("XBOX360_FILL_PASS");
         fill_in_pass = fill_pass ? fill_pass[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
         // Metal's compiles of a draw's pipeline measured 6 to 130 ms; AMD's on Windows 250 to 780 ms.
@@ -1267,6 +1278,16 @@ bool xenos_renderer::setup(vk_context *context) {
                                  {{xenos_resolve_1_spv, sizeof xenos_resolve_1_spv}, {xenos_resolve_2_spv, sizeof xenos_resolve_2_spv},
                                   {xenos_resolve_3_spv, sizeof xenos_resolve_3_spv}, {xenos_resolve_4_spv, sizeof xenos_resolve_4_spv}},
                                  resolve_direct_pipelines.data());
+        const auto stored = [&](VkFormat f) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(vk->phys, f, &fp);
+            return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+        };
+        resolve_views = !off("XBOX360_RESOLVE_VIEWS");
+        averaged_from_picture = std::getenv("XBOX360_AVERAGED_FROM_PICTURE") && std::getenv("XBOX360_AVERAGED_FROM_PICTURE")[0] == '1';
+        view_pictures = resolve_views && !off("XBOX360_VIEW_PICTURES") && direct_resolves && vk->storage_write_any_format && stored(TARGET_FORMAT) && stored(PACKED10_FORMAT) &&
+                        direct({SAMPLED, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, sizeof(resolve_push), view_picture_set_layout, view_picture_layout,
+                               {{xenos_resolve_8_spv, sizeof xenos_resolve_8_spv}, {xenos_resolve_9_spv, sizeof xenos_resolve_9_spv}}, view_picture_pipelines.data());
         direct_decodes = !off("XBOX360_DIRECT_DECODES") && vk->storage_write_any_format &&
                          direct({BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, sizeof(untile_push), untile_direct_set_layout, untile_direct_layout,
                                 {{xenos_untile_1_spv, sizeof xenos_untile_1_spv}}, &untile_direct_pipeline);
@@ -1790,6 +1811,9 @@ void xenos_renderer::teardown() {
     parked_pictures.clear();
     texture_cache_bytes = 0;
     edram_owner.fill(0);
+    edram_owed.fill(0);
+    edram_owed_tiles = 0;
+    owed_rects.clear();
     ++edram_generation;
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
     pipelines.clear();
@@ -1805,12 +1829,25 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(take_counts[2]), static_cast<unsigned long long>(take_counts[3]));
     if (tiles_written_over)
         std::fprintf(stderr, "[xenos renderer] EDRAM tiles not carried over to a target whose draw or clear writes them whole: %llu\n", static_cast<unsigned long long>(tiles_written_over));
+    if (view_pictures_made || view_pictures_same)
+        std::fprintf(stderr, "[xenos renderer] views' pictures made from their owners: %llu (%llu more held the pixels already)\n",
+                     static_cast<unsigned long long>(view_pictures_made), static_cast<unsigned long long>(view_pictures_same));
     if (encodes_deferred || encodes_pictured_now)
         std::fprintf(stderr, "[xenos renderer] kept resolves' encodes put off %llu (%llu of them reading the destination's picture): run when read %llu, "
                              "dropped unread %llu; %llu more made at once from the picture\n",
                      static_cast<unsigned long long>(encodes_deferred), static_cast<unsigned long long>(encodes_pictured),
                      static_cast<unsigned long long>(encodes_flushed), static_cast<unsigned long long>(encodes_dropped),
                      static_cast<unsigned long long>(encodes_pictured_now));
+    if (owed_marked)
+        std::fprintf(stderr, "[xenos renderer] views' trips owed (their owners' images hold more than EDRAM's words): %llu resolves left one; made %llu (%llu carried into "
+                             "the surface then, the rest held there); tiles written whole first %llu; resolves not taken as views for a tile owed %llu\n",
+                     static_cast<unsigned long long>(owed_marked), static_cast<unsigned long long>(owed_settled), static_cast<unsigned long long>(owed_carried),
+                     static_cast<unsigned long long>(owed_written_over), static_cast<unsigned long long>(owed_not_viewed));
+    if (views_through + views_pictured + views_copied + views_mirrored)
+        std::fprintf(stderr, "[xenos renderer] resolves read through another target's view: %llu straight from the owner, %llu by a picture written from it, %llu copied into "
+                             "the surface (the tiles left the owner's), %llu held by the surface already\n",
+                     static_cast<unsigned long long>(views_through), static_cast<unsigned long long>(views_pictured), static_cast<unsigned long long>(views_copied),
+                     static_cast<unsigned long long>(views_mirrored));
     if (links_bound)
         std::fprintf(stderr, "[xenos renderer] draws' textures bound to resolves' pictures: %llu (%llu to a 32-bit float one, %llu to a depth resolve's, "
                              "%llu read at 16 bits a component); depth resolves whose conversion wrote their picture too: %llu\n",
@@ -1884,6 +1921,8 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] XBOX360_EXPORT_VERIFY: %llu memory exports compared with the CPU's, %llu differed (%llu bytes)\n",
                      static_cast<unsigned long long>(export_checks[0]), static_cast<unsigned long long>(export_checks[1]),
                      static_cast<unsigned long long>(export_checks[2]));
+    for (VkPipeline &p : view_picture_pipelines)
+        if (p) vkDestroyPipeline(device, p, nullptr), p = {};
     for (VkPipeline &p : resolve_direct_pipelines)
         if (p) vkDestroyPipeline(device, p, nullptr), p = VK_NULL_HANDLE;
     for (VkPipeline *p : {&resolve_picture_pipelines[0], &resolve_picture_pipelines[1], &resolve_buffers_picture_pipeline})
@@ -1894,9 +1933,9 @@ void xenos_renderer::teardown() {
         if (*l) vkDestroyDescriptorSetLayout(device, *l, nullptr), *l = {};
     for (VkPipeline *p : {&resolve_pipeline, &untile_direct_pipeline, &untile_pipeline, &depth_sample_pipeline, &colour_sample_pipeline})
         if (*p) vkDestroyPipeline(device, *p, nullptr), *p = {};
-    for (VkPipelineLayout *l : {&resolve_direct_layout, &untile_direct_layout, &resolve_layout, &untile_layout, &depth_sample_layout, &colour_sample_layout, &export_layout})
+    for (VkPipelineLayout *l : {&view_picture_layout, &resolve_direct_layout, &untile_direct_layout, &resolve_layout, &untile_layout, &depth_sample_layout, &colour_sample_layout, &export_layout})
         if (*l) vkDestroyPipelineLayout(device, *l, nullptr), *l = {};
-    for (VkDescriptorSetLayout *l : {&resolve_direct_set_layout, &untile_direct_set_layout, &resolve_set_layout, &untile_set_layout, &depth_sample_set_layout, &colour_sample_set_layout, &export_set_layout, &export_texture_set_layout})
+    for (VkDescriptorSetLayout *l : {&view_picture_set_layout, &resolve_direct_set_layout, &untile_direct_set_layout, &resolve_set_layout, &untile_set_layout, &depth_sample_set_layout, &colour_sample_set_layout, &export_set_layout, &export_texture_set_layout})
         if (*l) vkDestroyDescriptorSetLayout(device, *l, nullptr), *l = {};
     device = {};
 }
@@ -2425,6 +2464,7 @@ void xenos_renderer::fill_tiles(const target &t, const pixel_rect &area, const e
             }
             edram_owner[k] = FILLED;
             edram_fills[k] = f;
+            forget_owed(k);
         }
 }
 
@@ -2679,9 +2719,82 @@ VkFramebuffer xenos_renderer::own_framebuffer(const target &t, VkExtent2D &exten
     return framebuffers[key] = fb;
 }
 
+void xenos_renderer::owe_tiles(target &surface, target &owner, const pixel_rect &r, bool held) {
+    for (const u32 k : view_tiles) {
+        if (!edram_owed[k]) ++edram_owed_tiles;
+        edram_owed[k] = surface.key;
+        edram_owed_held[k] = held;
+    }
+    const auto [at, fresh] = owed_rects.try_emplace(surface.key, r);
+    if (!fresh) at->second = {std::min(at->second.x0, r.x0), std::min(at->second.y0, r.y0), std::max(at->second.x1, r.x1), std::max(at->second.y1, r.y1)};
+    // (Neither's next sync by its synced rectangle alone: the owner's meets the tiles, the surface's does not hold them.)
+    owner.synced_at = 0;
+    surface.synced_at = 0;
+    ++owed_marked;
+}
+
+// The trip a view's resolve left owed (edram_owed): the surface takes its owed tiles, by the copy the resolve would have
+// made (those it holds already, as they are), and whoever needs them next has them from it.
+template <typename F>
+void xenos_renderer::settle_owed(VkCommandBuffer cb, u64 surface, F &&end_pass) {
+    const auto found = targets.find(surface);
+    const auto rect = owed_rects.find(surface);
+    if (found == targets.end() || rect == owed_rects.end()) {
+        for (u32 k = 0; k < EDRAM_TILES; ++k)
+            if (edram_owed[k] == surface) forget_owed(k);
+        if (rect != owed_rects.end()) owed_rects.erase(rect);
+        return;
+    }
+    target &s = found->second;
+    const pixel_rect r = rect->second;
+    owed_rects.erase(rect);
+    const u32 tw = tile_width(s.msaa, wide_target(s.depth, s.format)), th = tile_height(s.msaa), per_row = (s.pitch + tw - 1) / tw;
+    if (!per_row) return;
+    // The rectangle's other tiles are not the surface's to take: its own for the walk, then their owners' again.
+    std::vector<std::pair<u32, u64>> aside;
+    bool carry = false;
+    u64 marked = 0;
+    for (u32 ty = static_cast<u32>(r.y0) / th; ty * th < static_cast<u32>(r.y1); ++ty)
+        for (u32 tx = static_cast<u32>(r.x0) / tw; tx * tw < static_cast<u32>(r.x1) && tx < per_row; ++tx) {
+            const u32 k = (s.base + ty * per_row + tx) % EDRAM_TILES;
+            const u64 from = edram_owner[k];
+            if (edram_owed[k] != surface) {
+                if (from != s.key) aside.emplace_back(k, from), edram_owner[k] = s.key;
+                continue;
+            }
+            forget_owed(k);
+            if (from == s.key) continue;
+            if (!edram_owed_held[k]) {
+                carry = true;
+                continue;
+            }
+            if (from && from != FILLED && from != marked) {
+                if (const auto lost = targets.find(from); lost != targets.end()) lost->second.synced_at = 0;
+                marked = from;
+            }
+            edram_owner[k] = s.key;
+        }
+    if (carry) {
+        const u32 cause = sync_cause;
+        sync_cause = 7;
+        settling_owed = true;
+        s.synced_at = 0;
+        edram_sync(cb, s, r.x0, r.y0, r.x1, r.y1, end_pass, pixel_rect{});
+        settling_owed = false;
+        sync_cause = cause;
+        ++owed_carried;
+    }
+    for (const auto &[k, owner] : aside) edram_owner[k] = owner;
+    s.synced_at = 0;
+    s.mirror_of = 0;
+    ++owed_settled;
+}
+
 template <typename F>
 void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, pixel_rect over) {
     const u32 tw = tile_width(t.msaa, wide_target(t.depth, t.format)), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
+    ++t.readied;
+    t.mirror_of = 0;
     x0 = std::clamp(x0, 0, static_cast<i32>(t.width));
     x1 = std::clamp(x1, x0, static_cast<i32>(t.width));
     y0 = std::clamp(y0, 0, static_cast<i32>(t.height));
@@ -2694,6 +2807,24 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     // XBOX360_DEBUG_FULL_SYNC=1 (a debugging aid): every sync walks its tiles.
     static const bool full_sync = std::getenv("XBOX360_DEBUG_FULL_SYNC") != nullptr;
     if (!full_sync && t.synced_at == edram_generation && x0 >= t.synced_x0 && y0 >= t.synced_y0 && x1 <= t.synced_x1 && y1 <= t.synced_y1) return;
+    // Tiles owed a trip through a view's surface (edram_owed): one written whole here owes nothing; else the trip first.
+    if (edram_owed_tiles && !settling_owed) {
+        std::vector<u64> surfaces;
+        for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
+            for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
+                const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
+                const u64 s = edram_owed[k];
+                if (!s) continue;
+                if (static_cast<i32>(tx * tw) >= over.x0 && static_cast<i32>(ty * th) >= over.y0 &&
+                    static_cast<i32>(std::min(tx * tw + tw, t.width)) <= over.x1 && static_cast<i32>(std::min(ty * th + th, t.height)) <= over.y1) {
+                    forget_owed(k);
+                    ++owed_written_over;
+                    continue;
+                }
+                if (std::find(surfaces.begin(), surfaces.end(), s) == surfaces.end()) surfaces.push_back(s);
+            }
+        for (const u64 s : surfaces) settle_owed(cb, s, end_pass);
+    }
     u64 marked = 0;
     // The copies, by the target they come from; those from targets of another MSAA mode.
     std::map<u64, std::vector<VkImageCopy>> copies;
@@ -4513,6 +4644,9 @@ bool xenos_renderer::seed_edram(const X::edram_seeds &seeds, std::string &error)
         edram_owner[k] = o && o <= keys.size() ? keys[o - 1] : 0;
         held += edram_owner[k] != 0;
     }
+    edram_owed.fill(0);
+    edram_owed_tiles = 0;
+    owed_rects.clear();
     ++edram_generation;
     for (auto &[key, t] : targets) t.synced_at = 0;
     std::fprintf(stderr, "[xenos seeds] EDRAM seeded: %zu targets hold %u tiles (%u left out)\n", seeds.targets.size() - left_out, held, left_out);
@@ -5149,9 +5283,12 @@ bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat forma
     vi.format = format;
     vi.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    // (One a view's resolve may write itself, view_pictures, or a depth resolve's conversion.)
+    const VkImageUsageFlags written_too =
+        storage || (view_pictures && (format == TARGET_FORMAT || format == PACKED10_FORMAT)) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
     kept.storage = storage;
     if (!make_image(width, height, format, VK_SAMPLE_COUNT_1_BIT,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0), pic) ||
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | written_too, pic) ||
         (vi.image = pic.handle, vkCreateImageView(device, &vi, nullptr, &kept.swapped) != VK_SUCCESS)) {
         made.images.push_back(pic);
         pictures.erase(dest);
@@ -5991,6 +6128,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         VkImage img{};
         bool fresh{};
         VkImageView view{};
+        VkFormat format{};
     };
     std::vector<resolve_picture> resolve_pictures(commands.size());
     // The textures read from a resolve destination's GPU copy (texture_pending): each decoded there
@@ -6139,7 +6277,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             picture &kept = pictures[dest];
             picture_at[dest] = n;
-            resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view};
+            resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view, kept.img.format};
             kept.written = true;
             kept.swap = swap;
         }
@@ -8025,6 +8163,87 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 phase(PHASE_OTHER);
                 ++times.pass_ends[0];
             }
+            // A resolve through a view: the one other colour target that wrote all the rectangle's tiles last and holds them at
+            // the same places as the surface resolved (the same base and tiles a row, neither 64-bit: a 640x360 4x surface over a
+            // 1280x720 one's EDRAM, or the same samples as another format's words). The resolve only reads, so the tiles stay that
+            // target's: taken by the surface, the next draw into the owner copied the whole of them back.
+            // `through`: a resolve kept on the GPU reads the owner itself (xenos_resolve.comp), nothing carried into the surface
+            // first. Not where the surface's picture is kept (made from the surface's image); samples of another format averaged
+            // are left to the copy (the average's rounding rests on the values held).
+            // XBOX360_RESOLVE_VIEWS=0: none (resolve_views); XBOX360_RESOLVE_THROUGH=0: every one carried into its surface.
+            target *through = nullptr, *view_of = nullptr;
+            bool view_picture = false;
+            u32 view_code = 0;
+            // The owner's image holds more than EDRAM's words (7e3 as half floats, 8:8:8:8 gamma as 16 bits linear): the trip into the
+            // surface and back, which leaves it EDRAM's words, is owed (edram_owed). XBOX360_VIEWS_UNROUNDED=1, a test: not made at
+            // all, and the owner keeps what its image holds.
+            static const bool unrounded = std::getenv("XBOX360_VIEWS_UNROUNDED") != nullptr;
+            static const bool through_on = !(std::getenv("XBOX360_RESOLVE_THROUGH") && std::getenv("XBOX360_RESOLVE_THROUGH")[0] == '0');
+            static const bool through_unkept = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
+            view_tiles.clear();
+            if (resolve_views && t && c.copy && !c.clear_color && !wide_target(false, t->format) && c.rect_w && c.rect_h && c.rect_x + c.rect_w <= t->width &&
+                c.rect_y + c.rect_h <= t->height) {
+                const u32 tw = tile_width(t->msaa, false), th = tile_height(t->msaa), per_row = (t->pitch + tw - 1) / tw;
+                u64 owner = 0;
+                bool one = per_row && (c.rect_x + c.rect_w + tw - 1) / tw <= per_row;
+                for (u32 ty = c.rect_y / th; one && ty * th < c.rect_y + c.rect_h; ++ty)
+                    for (u32 tx = c.rect_x / tw; tx * tw < c.rect_x + c.rect_w; ++tx) {
+                        const u32 k = (t->base + ty * per_row + tx) % EDRAM_TILES;
+                        const u64 from = edram_owner[k];
+                        if (!from || from == FILLED || from == t->key || (owner && from != owner)) {
+                            one = false;
+                            break;
+                        }
+                        owner = from;
+                        view_tiles.push_back(k);
+                    }
+                if (const auto found = one ? targets.find(owner) : targets.end(); found != targets.end()) {
+                    target &u = found->second;
+                    const u32 utw = tile_width(u.msaa, false);
+                    const u32 sx = t->msaa == 2 ? 2 : 1, sy = t->msaa ? 2 : 1, usx = u.msaa == 2 ? 2 : 1, usy = u.msaa ? 2 : 1;
+                    if (!u.depth && !wide_target(false, u.format) && u.base % EDRAM_TILES == t->base % EDRAM_TILES && (u.pitch + utw - 1) / utw == per_row &&
+                        (c.rect_x + c.rect_w) * sx <= u.width * usx && (c.rect_y + c.rect_h) * sy <= u.height * usy)
+                        view_of = &u;
+                }
+                // How the view reads its owner's words (colour_recode). One of its owner's own kind of word over a tile owed a trip
+                // (edram_owed) is no view: the trip is made, and the surface has the tile from it.
+                if (view_of) {
+                    view_code = colour_recode(*view_of, *t);
+                    if (!view_code && edram_owed_tiles && std::any_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; }))
+                        view_of = nullptr, ++owed_not_viewed;
+                }
+                // One with a picture: where the owner's pixels are its own as they are (the same format, one sample each), which
+                // go into the picture from the owner. XBOX360_PICTURE_THROUGH=0: none, the view brought up to date first.
+                static const bool picture_through = !(std::getenv("XBOX360_PICTURE_THROUGH") && std::getenv("XBOX360_PICTURE_THROUGH")[0] == '0');
+                const bool own_picture = c.keep_picture && resolve_pictures[n].img;
+                if (view_of && through_on && direct_resolves && c.gpu_memory && (c.keep || (through_unkept && encoded_readback)) && !c.traced && !verify_encode &&
+                    (!own_picture || (picture_through && view_of->img.format == t->img.format && view_of->samples == VK_SAMPLE_COUNT_1_BIT &&
+                                      t->samples == VK_SAMPLE_COUNT_1_BIT && !view_code))) {
+                    const VkFormat f = t->img.format;
+                    const bool held = f == TARGET_FORMAT || f == PACKED10_FORMAT || f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT ||
+                                      f == VK_FORMAT_R32_SFLOAT || f == VK_FORMAT_R32G32_SFLOAT;
+                    const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
+                    const bool multisampled = t->samples != VK_SAMPLE_COUNT_1_BIT;
+                    const bool average = multisampled && (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4));
+                    static const bool no_average = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '2';
+                    if (held && !(average && no_average) && (view_code ? !average : view_of->img.format == f)) through = view_of;
+                }
+                // One whose picture a compute pass writes: the picture from the owner, the bytes from the picture (view_pictures).
+                // (Samples averaged: four of 8:8:8:8, which the pass averages as the host's resolve does, where that is known
+                // (view_averages); the bytes are then the picture's, as an encode put off makes them. One made at once is of
+                // the samples, a step of 255 apart in some ties: that resolve is carried into its surface, as are others' averages.)
+                if (view_pictures && view_of && own_picture && c.gpu_memory && (c.keep || (through_unkept && encoded_readback)) && !c.traced && !verify_encode &&
+                    (t->img.format == TARGET_FORMAT || t->img.format == PACKED10_FORMAT) && resolve_pictures[n].format == t->img.format && word_kind(*view_of) &&
+                    word_kind(*t)) {
+                    const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
+                    const bool average = t->samples != VK_SAMPLE_COUNT_1_BIT && (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4));
+                    const auto held_now = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE));
+                    const bool put_off = held_now != pictures.end() && held_now->second.img.handle == resolve_pictures[n].img && picture_encodes &&
+                                         picture_encodes != 2 && lazy_encodes && c.keep && !c.encode_now;
+                    if (!average || (t->samples == VK_SAMPLE_COUNT_4_BIT && t->img.format == TARGET_FORMAT && view_averages && (put_off || averaged_from_picture)))
+                        through = view_of, view_picture = true;
+                }
+            }
             {
                 // What it reads and clears, from the targets that last wrote those tiles of EDRAM.
                 const i32 rx0 = static_cast<i32>(c.rect_x), ry0 = static_cast<i32>(c.rect_y);
@@ -8032,7 +8251,23 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // A target only cleared (not read by the copy) needs none of the tiles the clear covers.
                 sync_cause = c.copy ? 1 : 2;
                 const pixel_rect cleared{rx0, ry0, rx1, ry1};
-                if (t && (c.copy || c.clear_color)) edram_sync(cb, *t, rx0, ry0, rx1, ry1, [] {}, c.copy ? pixel_rect{} : cleared);
+                // (A view resolved again with its owner not readied since: the surface holds the rectangle already.)
+                const bool mirrored = view_of && t->mirror_of == view_of->key && t->mirror_at == view_of->readied && t->mirror_generation == edram_generation &&
+                                      rx0 >= t->mirror_x0 && ry0 >= t->mirror_y0 && rx1 <= t->mirror_x1 && ry1 <= t->mirror_y1;
+                if (t && (c.copy || c.clear_color) && !through && !mirrored) {
+                    edram_sync(cb, *t, rx0, ry0, rx1, ry1, [] {}, c.copy ? pixel_rect{} : cleared);
+                    if (view_of) {
+                        // Read only: the tiles are their owner's again (the surface holds what they held, till the owner draws on).
+                        for (const u32 k : view_tiles) edram_owner[k] = view_of->key;
+                        t->synced_at = 0;
+                        t->mirror_of = view_of->key, t->mirror_at = view_of->readied, t->mirror_generation = edram_generation;
+                        t->mirror_x0 = rx0, t->mirror_y0 = ry0, t->mirror_x1 = rx1, t->mirror_y1 = ry1;
+                    }
+                }
+                // (The surface holds them where they were carried in; read through, or by a picture, it does not.)
+                if (view_of && !mirrored && !unrounded && view_code && finer_than_edram(*view_of))
+                    owe_tiles(*t, *view_of, pixel_rect{rx0, ry0, rx1, ry1}, !through);
+                if (view_of) ++(view_picture ? views_pictured : through ? views_through : mirrored ? views_mirrored : views_copied);
                 sync_cause = c.copy && !t ? 3 : 4;
                 if (c.clear_depth || (c.copy && !t)) edram_sync(cb, *zt, rx0, ry0, rx1, ry1, [] {}, c.copy && !t ? pixel_rect{} : cleared);
             }
@@ -8176,6 +8411,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     VkImage handle;
                 } pic{resolve_pictures[n].img};
                 const bool fresh = resolve_pictures[n].fresh;
+                if (const auto k = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)); k != pictures.end() && k->second.img.handle == pic.handle) k->second.filled_owner = 0;
                 image_barrier(cb, pic.handle, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                               fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
@@ -8195,6 +8431,75 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                               SAMPLING_STAGES);
             };
             const bool pictured = c.keep_picture && resolve_pictures[n].img;
+            if (view_picture) {
+                // (`through` is the owner: nothing was carried into the surface.)
+                const target &owner = *view_of;
+                const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
+                const bool multisampled = t->samples != VK_SAMPLE_COUNT_1_BIT;
+                const bool average = multisampled && (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4));
+                const u32 ka = word_kind(owner), kb = word_kind(*t);
+                const u32 words = t->img.format == TARGET_FORMAT ? 0u : 1u;
+                const u32 source = words | (average ? static_cast<u32>(t->samples) << 4 : 0u) | (multisampled && !average ? select << 8 : 0u) | 1u << 24 |
+                                   (t->msaa == 2 ? 1u << 12 : 0u) | (t->msaa ? 1u << 13 : 0u) | (owner.msaa == 2 ? 1u << 14 : 0u) | (owner.msaa ? 1u << 15 : 0u) |
+                                   (ka == kb ? 0u : (ka | kb << 4) << 16);
+                const auto pic_now = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE));
+                picture *const kept = pic_now != pictures.end() && pic_now->second.img.handle == resolve_pictures[n].img ? &pic_now->second : nullptr;
+                const bool same = kept && kept->filled_owner == owner.key && kept->filled_at == owner.readied && kept->filled_surface == t->key && kept->filled_x == c.rect_x &&
+                                  kept->filled_y == c.rect_y && kept->filled_w == c.rect_w && kept->filled_h == c.rect_h && kept->filled_source == source;
+                // Its bytes from the picture: put off where the picture stays this destination's (one replaced later in this batch
+                // goes with the batch).
+                const bool at_once = !kept || !picture_encodes || picture_encodes == 2 || !(lazy_encodes && c.keep && !c.encode_now);
+                direct_source from{resolve_pictures[n].view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, words};
+                from.put_off = !at_once;
+                const auto fill = [&]() -> bool {
+                    if (same) {
+                        ++view_pictures_same;
+                        return true;
+                    }
+                    const VkDescriptorSet set = direct_set(view_picture_set_layout, {});
+                    if (!set) return false;
+                    const VkDescriptorImageInfo read{vk->sampler_nearest, owner.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    const VkDescriptorImageInfo written{VK_NULL_HANDLE, resolve_pictures[n].view, VK_IMAGE_LAYOUT_GENERAL};
+                    const VkWriteDescriptorSet writes[2] = {
+                        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &read, nullptr, nullptr},
+                        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &written, nullptr, nullptr}};
+                    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+                    phase(PHASE_READBACK);
+                    image_barrier(cb, owner.img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                  VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    const bool fresh = resolve_pictures[n].fresh;
+                    image_barrier(cb, resolve_pictures[n].img, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                  fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : SAMPLING_STAGES,
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    resolve_push push{};
+                    push.rect_x = c.rect_x, push.rect_y = c.rect_y, push.rect_w = c.rect_w, push.rect_h = c.rect_h;
+                    push.source = source;
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, view_picture_pipelines[owner.samples != VK_SAMPLE_COUNT_1_BIT ? 1 : 0]);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, view_picture_layout, 0, 1, &set, 0, nullptr);
+                    vkCmdPushConstants(cb, view_picture_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                    vkCmdDispatch(cb, (c.rect_w + 7) / 8, (c.rect_h + 7) / 8, 1);
+                    image_barrier(cb, resolve_pictures[n].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+                                  VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, SAMPLING_STAGES);
+                    image_barrier(cb, owner.img.handle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                    ++view_pictures_made;
+                    if (kept) {
+                        kept->filled_owner = owner.key, kept->filled_at = owner.readied, kept->filled_surface = t->key;
+                        kept->filled_x = c.rect_x, kept->filled_y = c.rect_y, kept->filled_w = c.rect_w, kept->filled_h = c.rect_h, kept->filled_source = source;
+                    }
+                    return true;
+                };
+                // (At once: those that read the picture's old pixels first. Put off: encode_resolve runs or drops them.)
+                if (at_once && (!flush_picture_readers(cb, slot.pool, made, from.view) || !fill())) return fail("xenos renderer: a view's picture");
+                phase(PHASE_ENCODE);
+                const bool encoded = encode_resolve(c, r, false, &from);
+                resolves.push_back(r);
+                if (!encoded) return fail("xenos renderer: a resolve's GPU copy");
+                if (!at_once && !fill()) return fail("xenos renderer: a view's picture");
+                phase(PHASE_OTHER);
+                goto clears;
+            }
             // (XBOX360_DIRECT_RESOLVES=3, a test for replays, which keep none on the GPU: one not kept is read from its target too, the
             // bytes the GPU made of it brought back.)
             static const bool unkept_too = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '3';
@@ -8213,13 +8518,18 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     // Its picture (single-sampled: copied as it is, the same pixels at the same place): the conversion reads
                     // the picture, put off until something reads the bytes.
                     const auto pic_now = pictured ? pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)) : pictures.end();
-                    const bool from_picture = picture_encodes && pictured && !multisampled && pic_now != pictures.end() &&
+                    // (Through its tiles' owner: the owner's pixels are its own, above.)
+                    const target &pixels = through ? *through : *t;
+                    // (Samples averaged: the picture is the host's own resolve of them, whose rounding is the host's, and an encode
+                    // put off converts the picture. One made here converts the samples: a step of 255 from the picture's in about
+                    // a fifth of the ties. XBOX360_AVERAGED_FROM_PICTURE=1, a test: this one from the picture too.)
+                    const bool from_picture = picture_encodes && pictured && (!multisampled || (average && averaged_from_picture && !through)) && pic_now != pictures.end() &&
                                               pic_now->second.img.handle == resolve_pictures[n].img && pic_now->second.img.format == f;
                     const auto picture_copy = [&](VkImageLayout now, VkAccessFlags access, VkPipelineStageFlags stage) {
                         phase(PHASE_READBACK);
-                        image_barrier(cb, t->img.handle, now, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, access, VK_ACCESS_TRANSFER_READ_BIT, stage, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                        to_picture(t->img.handle, {static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0}, average);
-                        image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                        image_barrier(cb, pixels.img.handle, now, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, access, VK_ACCESS_TRANSFER_READ_BIT, stage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                        to_picture(pixels.img.handle, {static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0}, average);
+                        image_barrier(cb, pixels.img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
                     };
@@ -8242,12 +8552,18 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         phase(PHASE_OTHER);
                         goto clears;
                     }
-                    image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    // (Read through the target that owns its tiles: `through`, above.)
+                    const target &read = through ? *through : *t;
+                    const u32 recode = through ? view_code : 0;
+                    const u32 view = !through ? 0u
+                                              : 1u << 24 | (t->msaa == 2 ? 1u << 12 : 0u) | (t->msaa ? 1u << 13 : 0u) | (read.msaa == 2 ? 1u << 14 : 0u) |
+                                                    (read.msaa ? 1u << 15 : 0u) | recode << 16;
+                    image_barrier(cb, read.img.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     phase(PHASE_ENCODE);
-                    const direct_source from{t->img.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, multisampled ? 1u : 0u,
-                                             words | (average ? static_cast<u32>(t->samples) << 4 : 0u) | (multisampled && !average ? select << 8 : 0u)};
+                    const direct_source from{read.img.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, read.samples != VK_SAMPLE_COUNT_1_BIT ? 1u : 0u,
+                                             words | (average ? static_cast<u32>(t->samples) << 4 : 0u) | (multisampled && !average ? select << 8 : 0u) | view};
                     // (Converted first: an encode put off that reads the picture's old pixels runs before it; then its own pixels into the picture.)
                     const bool encoded = encode_resolve(c, r, false, &from);
                     resolves.push_back(r);
@@ -8255,7 +8571,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     if (pictured) {
                         picture_copy(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     } else {
-                        image_barrier(cb, t->img.handle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                        image_barrier(cb, read.img.handle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
                     }
@@ -8263,6 +8579,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     goto clears;
                 }
             }
+            if (through) return fail("xenos renderer: a resolve read through its tiles' owner left the direct path");
             if (!make_buffer(VkDeviceSize{c.rect_w} * c.rect_h * pixel_bytes,
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | (c.gpu_memory ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0), r.readback))
                 return fail("xenos renderer: a resolve's readback buffer could not be made");
@@ -8276,7 +8593,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // The samples averaged (copy_sample_select 6; the capture refused the rest).
                 image single;
                 if (!make_image(c.rect_w, c.rect_h, t->img.format, VK_SAMPLE_COUNT_1_BIT,
-                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, single)) {
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, single)) {
                     made.images.push_back(single);
                     return fail("xenos renderer: a resolve's single-sample image could not be made");
                 }

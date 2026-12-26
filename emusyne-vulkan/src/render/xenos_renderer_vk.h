@@ -173,6 +173,13 @@ private:
         // within it is its own still.
         u64 synced_at{};
         i32 synced_x0{}, synced_y0{}, synced_x1{}, synced_y1{};
+        // How many times edram_sync has readied it (before each draw, clear or resolve of it).
+        u64 readied{};
+        // A resolve through a view left this surface holding a rectangle of another target's tiles, which stayed that
+        // target's: the owner's key (0: none), its `readied` and edram_generation then. While all three stand the surface
+        // still holds what the owner does there, and a resolve of it again carries nothing over.
+        u64 mirror_of{}, mirror_at{}, mirror_generation{};
+        i32 mirror_x0{}, mirror_y0{}, mirror_x1{}, mirror_y1{};
     };
     // What a batch made for itself, released once it is done.
     struct batch_resources {
@@ -680,6 +687,11 @@ private:
         bool swap{};
         // Written by a resolve yet (its layout shader-readable); a new one is undefined.
         bool written{};
+        // What a view's resolve last made its pixels from (view_pictures): the owner's key (0: none, or copied into since),
+        // the owner's `readied` then, the surface's key, the rectangle and resolve_push::source. All the same again: the
+        // picture holds those pixels already.
+        u64 filled_owner{}, filled_at{}, filled_surface{};
+        u32 filled_x{}, filled_y{}, filled_w{}, filled_h{}, filled_source{};
         // A depth resolve's (one float a texel, written by the resolve's conversion: a storage image).
         bool storage{};
     };
@@ -742,6 +754,9 @@ private:
     // Draws' textures bound to a resolve's picture: all, those of a 32-bit float picture, those of a depth resolve's,
     // those read at 16 bits a component.
     u64 links_bound{}, links_bound_float{}, links_bound_depth{}, links_bound_as16{};
+    // Resolves read through another target's view: straight from the owner, by a picture written from it, by a copy into the
+    // surface with the tiles left the owner's, and those whose surface held the rectangle already.
+    u64 views_through{}, views_pictured{}, views_copied{}, views_mirrored{};
     // A copy's put-off encodes recorded into `cb` (outside a render pass; descriptor sets from `pool`, their pixels freed
     // with `made`), its bytes then readable by compute, transfers and shaders. `timed`: inside XBOX360_RENDER_TIMES=5's
     // timed batch (marked as encodes).
@@ -846,6 +861,25 @@ private:
     std::array<VkPipeline, 2> resolve_picture_pipelines{};
     VkPipeline resolve_buffers_picture_pipeline{};
     VkPipeline untile_direct_pipeline{};
+    // A resolve through a view (a surface over another target's EDRAM: Rise of the Tomb Raider's 640x360 4x reads of its
+    // 1280x720 buffers, and its gamma and 7e3 buffers read as 8:8:8:8 and 2:10:10:10) whose destination keeps a picture:
+    // the picture's pixels made from the owner in one compute pass (xenos_resolve.comp's SOURCE 5 and 6: the surface's
+    // samples as the owner's EDRAM holds them, one or their average), and the copy's bytes from the picture. Before, the
+    // owner was drawn into the surface (0.4 ms for 0.9 megapixels on a Vega 6), the surface copied into the picture (0.1
+    // to 0.45 ms) and, where samples were averaged, the bytes made from the surface at once.
+    // XBOX360_VIEW_PICTURES=0: as before. Only with resolve_views.
+    VkDescriptorSetLayout view_picture_set_layout{};
+    // A resolve of a surface that only views another target's EDRAM reads that target (draw()'s `view_of`).
+    // XBOX360_RESOLVE_VIEWS=0: the surface takes the tiles, and the owner takes them back when it is drawn into again.
+    bool resolve_views{};
+    // A view's picture of averaged samples is written as the host's resolve averages them: only where that is known.
+    bool view_averages{};
+    // XBOX360_AVERAGED_FROM_PICTURE=1, a test: an averaged resolve's bytes made at once are its picture's too.
+    bool averaged_from_picture{};
+    VkPipelineLayout view_picture_layout{};
+    std::array<VkPipeline, 2> view_picture_pipelines{};
+    bool view_pictures{};
+    u64 view_pictures_made{}, view_pictures_same{};
     u32 unpack_family{VK_QUEUE_FAMILY_IGNORED}; // the queue family 2x depth is handed to before it is read (target_barrier)
     bool direct_resolves{}, direct_decodes{};
     // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.
@@ -1200,9 +1234,29 @@ private:
     // copied in from the targets that wrote them last (edram_sync), and become its.
     static constexpr u32 EDRAM_TILES = 2048;
     std::array<u64, EDRAM_TILES> edram_owner{};
+    std::vector<u32> view_tiles; // a resolve's rectangle's tiles where one other target owns them all (draw()'s scratch)
     struct pixel_rect {
         i32 x0, y0, x1, y1;
     };
+    // Tiles a view's resolve read from their owner in place where the owner's image holds more than EDRAM's words (7e3 as
+    // half floats, 8:8:8:8 gamma as 16 bits linear) and the view is another kind of word: carried into the view's surface
+    // and back, as such a resolve otherwise is, the owner would hold EDRAM's words there. The surface's key by tile (0:
+    // none), and whether the surface holds the tile already (carried in, the tile handed back). The trip is owed: made
+    // when a target next needs such a tile's pixels (edram_sync, settle_owed), and never where the tile is written whole
+    // first. XBOX360_VIEWS_UNROUNDED=1: none owed, the owner keeps what its image holds.
+    std::array<u64, EDRAM_TILES> edram_owed{};
+    std::array<u8, EDRAM_TILES> edram_owed_held{};
+    u32 edram_owed_tiles{};
+    bool settling_owed{};
+    // The rectangle (the surface's pixels) its owed tiles lie in, by surface.
+    std::unordered_map<u64, pixel_rect> owed_rects;
+    u64 owed_marked{}, owed_settled{}, owed_carried{}, owed_written_over{}, owed_not_viewed{};
+    bool finer_than_edram(const target &t) { return word_kind(t) == 2 || word_kind(t) == 6; }
+    void forget_owed(u32 k) {
+        if (edram_owed[k]) edram_owed[k] = 0, --edram_owed_tiles;
+    }
+    void owe_tiles(target &surface, target &owner, const pixel_rect &r, bool held);
+    template <typename F> void settle_owed(VkCommandBuffer cb, u64 surface, F &&end_pass);
     // A tile whose owner is FILLED holds one value all over, written by no target yet (edram_fills): a draw that only clears
     // whole tiles (render_command::flat) leaves it so, and the next target that uses the tile is cleared to it (edram_sync).
     static constexpr u64 FILLED = ~u64{};
