@@ -343,6 +343,28 @@ private:
     // one pipeline has taken longer than that to build. pipeline_waited: that wait, `wait_ms` less what it took.
     u32 left_out_wait_ms{};
     u64 draws_waited_for{}, draws_waited_ns{};
+    // The player's choice ("xbox360_unready_draws"; the host renderer sets it before a batch): a draw whose pipeline is not
+    // built yet holds nothing up. No draw waits for a pipeline, its own or the interpreter's, and the interpreter draws only
+    // what INTERP_BOUND_UNREADY allows in a submission (about 20 ms of a Radeon Vega 6); the rest are left out until theirs
+    // are built. Not for the first batches: with the boot animation's first draws left out the console took its GPU for
+    // hung, one boot in 8 to 16. And only draws into what is made again all the time (unready_plan): what is missing from
+    // a map made once would be missing for good. `leaving_out`: so for this draw.
+    bool leaving_out{};
+    u64 batches_drawn{};
+    static constexpr u64 LEAVE_OUT_AFTER = 300, INTERP_BOUND_UNREADY = 8'000'000;
+    // The surfaces resolved to: how often, and in which batch last. One is made again all the time once it was written
+    // REMADE_TIMES, the last time within REMADE_WITHIN batches. And whether the last resolve of an EDRAM target (its base;
+    // depth's | 0x10000) went into such a one: for draws whose resolve comes in a later batch.
+    struct remade {
+        u32 times{};
+        u64 batch{};
+    };
+    std::unordered_map<u32, remade> resolved_to;
+    std::unordered_map<u32, bool> target_remade;
+    static constexpr u32 REMADE_TIMES = 8;
+    static constexpr u64 REMADE_WITHIN = 200;
+    // Which of a batch's draws may be left out.
+    void unready_plan(const XBOX360::XENOS::command_list &commands, std::vector<u8> &may_leave);
     VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
@@ -1177,6 +1199,8 @@ private:
     // anything else in `kept`; whoever takes what is let go does so on a thread of its own (let_go; none: here).
 public:
     std::shared_ptr<void> batch_owner;
+    // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
+    bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;
 
 private:

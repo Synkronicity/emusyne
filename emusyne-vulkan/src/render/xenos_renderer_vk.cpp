@@ -3687,7 +3687,7 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
         // A few ms waited where Metal has compiled the state before (~1 ms); a first compile (~110 ms)
         // not. Built ahead: one missed is waited for a second, once. Waited for till it was built, one took 9.3 s (four
         // 32:32 float targets, the machine running), and Red Dead Redemption took its GPU for hung and stopped.
-        const u32 wait_ms = !INTERP_BUILT_AHEAD ? 4 : interp_waited.insert(key).second ? 1000 : 0;
+        const u32 wait_ms = leaving_out ? 0 : !INTERP_BUILT_AHEAD ? 4 : interp_waited.insert(key).second ? 1000 : 0;
         bool waiting = false;
         if (const VkPipeline made = pack_take(key, true, waiting, true, wait_ms)) return interp_pipelines[key] = made;
         if (!waiting && interp_queue(r, true))
@@ -5871,6 +5871,52 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
     complete(false);
 }
 
+void xenos_renderer::unready_plan(const X::command_list &commands, std::vector<u8> &may_leave) {
+    ++batches_drawn;
+    if (!leave_out_unready) {
+        // Off, it costs nothing; turned on, it knows a surface again after REMADE_TIMES resolves.
+        if (!resolved_to.empty()) resolved_to.clear(), target_remade.clear();
+        return;
+    }
+    // Bounded: a game that streams its surfaces' addresses would grow it (those of old batches are no use).
+    if (resolved_to.size() > 4096) std::erase_if(resolved_to, [&](const auto &r) { return batches_drawn - r.second.batch > REMADE_WITHIN; });
+    const auto target_of = [](const X::render_command &c) {
+        return c.depth_resolve() ? (c.reg(CTX::RB_DEPTH_INFO) & 0xfff) | 0x10000 : c.reg(CTX::color_info(c.resolve_source() & 3)) & 0xfff;
+    };
+    std::vector<u8> goes_to(commands.size(), 0);
+    for (size_t n = 0; n < commands.size(); ++n) {
+        const auto &c = commands[n];
+        if (c.what != X::render_command::kind::resolve || !c.copy) continue;
+        remade &r = resolved_to[c.reg(CTX::RB_COPY_DEST_BASE)];
+        const bool often = r.times >= REMADE_TIMES && batches_drawn - r.batch <= REMADE_WITHIN;
+        r.times = batches_drawn - r.batch <= REMADE_WITHIN ? r.times + 1 : 1;
+        r.batch = batches_drawn;
+        goes_to[n] = often;
+        target_remade[target_of(c)] = often;
+    }
+    if (batches_drawn <= LEAVE_OUT_AFTER) return;
+    may_leave.assign(commands.size(), 0);
+    // From the end: each target's next resolve after a draw.
+    std::unordered_map<u32, bool> next;
+    const auto remade_target = [&](u32 target, bool unknown) {
+        if (const auto f = next.find(target); f != next.end()) return f->second;
+        const auto last = target_remade.find(target);
+        return last == target_remade.end() ? unknown : last->second;
+    };
+    for (size_t n = commands.size(); n-- > 0;) {
+        const auto &c = commands[n];
+        if (c.what == X::render_command::kind::resolve) {
+            if (c.copy) next[target_of(c)] = goes_to[n];
+        } else if (c.what == X::render_command::kind::draw) {
+            // (A depth target never resolved is this picture's own; a colour target never seen resolved is not known.)
+            bool may = remade_target((c.reg(CTX::RB_DEPTH_INFO) & 0xfff) | 0x10000, true);
+            for (u32 i = 0; i < 4 && may; ++i)
+                if (c.color_targets() >> i & 1) may = remade_target(c.reg(CTX::color_info(i)) & 0xfff, false);
+            may_leave[n] = may;
+        }
+    }
+}
+
 bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &stores, std::string &error) {
     render_jitter();
     stores.clear();
@@ -6002,6 +6048,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     u64 interp_cost = 0, interp_cost_all = 0;
     // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
     u32 left_wait_ms = left_out_wait_ms;
+    std::vector<u8> may_leave;
+    unready_plan(commands, may_leave);
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {
         drop_batch();
@@ -8835,6 +8883,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         draw_inputs(c, interpolators, param_gen);
         pipeline_async = true;
         pipeline_not_ready = false;
+        leaving_out = !may_leave.empty() && may_leave[n];
         VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] ? ahead[n] : pipeline(c, interpolators, param_gen, error);
         pipeline_async = false;
         // Not built yet (or XBOX360_SHADER_INTERP=all): drawn by the shader interpreter where it can
@@ -8867,7 +8916,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const char *e = std::getenv("XBOX360_INTERP_BOUND");
                     return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
                 }();
-                if (bound && cost > 4 * bound) {
+                if (leaving_out && interp_cost + cost > INTERP_BOUND_UNREADY) {
+                    // (Its own pipeline is queued already: pipeline() above.)
+                    interpreted = false;
+                    own_pipeline = VK_NULL_HANDLE;
+                    pipeline_not_ready = true;
+                } else if (bound && cost > 4 * bound) {
                     // Alone four times the bound: not the interpreter's. Its own pipeline is built here, or waited for where a
                     // compile thread has begun it.
                     const auto from = std::chrono::steady_clock::now();
@@ -8917,7 +8971,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
         }
         if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error);
-        if (!own_pipeline && pipeline_not_ready && left_wait_ms) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms);
+        if (!own_pipeline && pipeline_not_ready && left_wait_ms && !leaving_out) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms);
         if (!own_pipeline && pipeline_not_ready) {
             ++draws_left_out;
             // Inside an occlusion query, the draw left out is counted visible (1,000 samples, as one
@@ -9416,7 +9470,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 p = pipeline(c, interpolators, param_gen, error, &current_formats);
                 pipeline_async = false;
                 waiting = pipeline_not_ready;
-                if (!p && waiting && left_wait_ms) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
+                if (!p && waiting && left_wait_ms && !leaving_out) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
             }
             if (!p && waiting) {
                 ++draws_left_out;
