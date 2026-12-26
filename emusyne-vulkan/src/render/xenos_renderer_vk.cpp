@@ -1814,6 +1814,7 @@ void xenos_renderer::teardown() {
     edram_owed.fill(0);
     edram_owed_tiles = 0;
     owed_rects.clear();
+    view_dests.clear();
     ++edram_generation;
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
     pipelines.clear();
@@ -2793,7 +2794,7 @@ void xenos_renderer::settle_owed(VkCommandBuffer cb, u64 surface, F &&end_pass) 
 template <typename F>
 void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i32 x1, i32 y1, F &&end_pass, pixel_rect over) {
     const u32 tw = tile_width(t.msaa, wide_target(t.depth, t.format)), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
-    ++t.readied;
+    t.readied = ++readies;
     t.mirror_of = 0;
     x0 = std::clamp(x0, 0, static_cast<i32>(t.width));
     x1 = std::clamp(x1, x0, static_cast<i32>(t.width));
@@ -4410,6 +4411,8 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         return t.depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                        : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     };
+    // (A tile owed a view's trip, edram_owed, goes into the seeds as its owner holds it: finer than EDRAM's words by what
+    // the trip would have rounded off, so a replay may begin a step of the last bit from the run there.)
     std::vector<u64> multisampled;
     for (const u64 key : edram_owner)
         if (key && std::find(multisampled.begin(), multisampled.end(), key) == multisampled.end())
@@ -5258,10 +5261,12 @@ bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u3
     return true;
 }
 
-bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage) {
+bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage, bool by_view) {
     picture &kept = pictures[dest];
     image &pic = kept.img;
-    if (pic.handle && pic.width == width && pic.height == height && pic.format == format && kept.swap == swap && kept.storage == storage) return true;
+    if (pic.handle && pic.width == width && pic.height == height && pic.format == format && kept.swap == swap && kept.storage == storage &&
+        kept.by_view == by_view)
+        return true;
     // The one it replaces may be bound earlier in this batch: freed with the batch. One an encode put off still reads is
     // kept on until that has run or been dropped (parked_pictures), and those no longer read go with this batch.
     const auto let_go = [&](picture &p) {
@@ -5283,10 +5288,10 @@ bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat forma
     vi.format = format;
     vi.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    // (One a view's resolve may write itself, view_pictures, or a depth resolve's conversion.)
-    const VkImageUsageFlags written_too =
-        storage || (view_pictures && (format == TARGET_FORMAT || format == PACKED10_FORMAT)) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+    // (One a view's resolve writes itself, view_dests, or a depth resolve's conversion.)
+    const VkImageUsageFlags written_too = storage || by_view ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
     kept.storage = storage;
+    kept.by_view = by_view;
     if (!make_image(width, height, format, VK_SAMPLE_COUNT_1_BIT,
                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | written_too, pic) ||
         (vi.image = pic.handle, vkCreateImageView(device, &vi, nullptr, &kept.swapped) != VK_SUCCESS)) {
@@ -6269,7 +6274,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const bool depth = c.depth_resolve();
             const u32 sf = depth ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
             const bool swap = !depth && ((c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1);
-            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, depth ? VK_FORMAT_R32_SFLOAT : color_format(sf == 1 ? 0 : sf), swap, made, depth)) {
+            if (!picture_for(dest, surface & 0x3fff, (surface >> 16) & 0x3fff, depth ? VK_FORMAT_R32_SFLOAT : color_format(sf == 1 ? 0 : sf), swap, made, depth,
+                             !depth && view_dests.contains(dest))) {
                 error = "xenos renderer: a resolve's picture could not be made";
                 release();
                 vkEndCommandBuffer(cb);
@@ -8240,8 +8246,13 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const auto held_now = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE));
                     const bool put_off = held_now != pictures.end() && held_now->second.img.handle == resolve_pictures[n].img && picture_encodes &&
                                          picture_encodes != 2 && lazy_encodes && c.keep && !c.encode_now;
-                    if (!average || (t->samples == VK_SAMPLE_COUNT_4_BIT && t->img.format == TARGET_FORMAT && view_averages && (put_off || averaged_from_picture)))
-                        through = view_of, view_picture = true;
+                    if (!average || (t->samples == VK_SAMPLE_COUNT_4_BIT && t->img.format == TARGET_FORMAT && view_averages && (put_off || averaged_from_picture))) {
+                        // (Its picture not a storage image yet: this destination's next one is, view_dests.)
+                        if (held_now != pictures.end() && held_now->second.img.handle == resolve_pictures[n].img && held_now->second.by_view)
+                            through = view_of, view_picture = true;
+                        else
+                            view_dests.insert(c.reg(CTX::RB_COPY_DEST_BASE));
+                    }
                 }
             }
             {

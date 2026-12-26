@@ -16,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -173,7 +174,8 @@ private:
         // within it is its own still.
         u64 synced_at{};
         i32 synced_x0{}, synced_y0{}, synced_x1{}, synced_y1{};
-        // How many times edram_sync has readied it (before each draw, clear or resolve of it).
+        // The renderer's count of readyings (`readies`) when edram_sync last readied it (before each draw, clear or resolve
+        // of it): no two alike, so one made again under its key (grown) never repeats a number it had.
         u64 readied{};
         // A resolve through a view left this surface holding a rectangle of another target's tiles, which stayed that
         // target's: the owner's key (0: none), its `readied` and edram_generation then. While all three stand the surface
@@ -694,13 +696,15 @@ private:
         u32 filled_x{}, filled_y{}, filled_w{}, filled_h{}, filled_source{};
         // A depth resolve's (one float a texel, written by the resolve's conversion: a storage image).
         bool storage{};
+        // One a view's resolve writes itself (view_pictures): a storage image too.
+        bool by_view{};
     };
     // A picture for `dest` of this size and format, made (or remade) where it has none such; false
     // where it could not be made. What it replaces goes with the batch (`made`).
     // The picture is the destination surface's whole size (each resolve's rectangle copied to its place: composed
     // links), remade where its size, format or red and blue swap change.
     // `storage`: a depth resolve's, written by its conversion (xenos_resolve.comp's DEPTH_PICTURE).
-    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage = false);
+    bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage = false, bool by_view = false);
     // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
     // (`reverse`); null where it could not be made.
     VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
@@ -863,7 +867,7 @@ private:
     VkPipeline untile_direct_pipeline{};
     // A resolve through a view (a surface over another target's EDRAM: Rise of the Tomb Raider's 640x360 4x reads of its
     // 1280x720 buffers, and its gamma and 7e3 buffers read as 8:8:8:8 and 2:10:10:10) whose destination keeps a picture:
-    // the picture's pixels made from the owner in one compute pass (xenos_resolve.comp's SOURCE 5 and 6: the surface's
+    // the picture's pixels made from the owner in one compute pass (xenos_resolve.comp's SOURCE 8 and 9: the surface's
     // samples as the owner's EDRAM holds them, one or their average), and the copy's bytes from the picture. Before, the
     // owner was drawn into the surface (0.4 ms for 0.9 megapixels on a Vega 6), the surface copied into the picture (0.1
     // to 0.45 ms) and, where samples were averaged, the bytes made from the surface at once.
@@ -1250,6 +1254,13 @@ private:
     bool settling_owed{};
     // The rectangle (the surface's pixels) its owed tiles lie in, by surface.
     std::unordered_map<u64, pixel_rect> owed_rects;
+    // edram_sync's calls so far (target::readied).
+    u64 readies{};
+    // Destinations a view's resolve would have written by a compute pass (view_pictures): their pictures are storage
+    // images from the next one made. Not every picture: storage usage turns a driver's colour compression off for the
+    // image (Apple's GPUs), and most pictures are only copied into and sampled. The resolve that finds its picture
+    // without the usage is carried as one with no picture pass, once.
+    std::unordered_set<u32> view_dests;
     u64 owed_marked{}, owed_settled{}, owed_carried{}, owed_written_over{}, owed_not_viewed{};
     bool finer_than_edram(const target &t) { return word_kind(t) == 2 || word_kind(t) == 6; }
     void forget_owed(u32 k) {
