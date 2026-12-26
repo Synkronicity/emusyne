@@ -2960,7 +2960,20 @@ void core::set_wait_ticks() {
     // no parks); XBOX360_POLL_CHECK_US (100) how often a poll-parked thread looks at its word,
     // XBOX360_POLL_MOST_US (2000) its longest park; a yield's return to its loop within 200 us.
     yield_ticks = real_time && test_env("XBOX360_YIELD_US") ? hz * us("XBOX360_YIELD_US", 0) / 1'000'000 : 0;
-    yield_now_ticks = real_time && test_env("XBOX360_YIELD_NOW_US") ? hz * us("XBOX360_YIELD_NOW_US", 0) / 1'000'000 : 0;
+    // The yield sleep's wait (native_call::yield_now). On macOS 200 us by default, with three host threads only
+    // (yield_now_by_default: the patch is written where core_mode holds); elsewhere none unless XBOX360_YIELD_NOW_US is
+    // set; XBOX360_YIELD_NOW_US=0 turns it off anywhere. The owner's condition for the Mac's default, 2026-12-25: that
+    // no game is slower. On an M4 over the 29 discs (X360_SWEEP.md, s14): Fable II 1.21 -> 0.88 cores at its menu and
+    // 1.67 -> 1.14 in play, Metal Gear Solid V 1.64 -> 1.31, their rates the same or higher; Halo 3, Dead Space 2 and
+    // two more park now and then at the same rates; the other 23 never park. Other hosts, and six host threads, keep
+    // their own question.
+#if defined(__APPLE__)
+    constexpr u64 yield_now_default_us = 200;
+#else
+    constexpr u64 yield_now_default_us = 0;
+#endif
+    yield_now_by_default = !test_env("XBOX360_YIELD_NOW_US") && yield_now_default_us != 0;
+    yield_now_ticks = real_time ? hz * us("XBOX360_YIELD_NOW_US", yield_now_default_us) / 1'000'000 : 0;
     park_most = real_time ? hz * us("XBOX360_PARK_US", 1000) / 1'000'000 : 0;
     poll_check = hz * std::max<u64>(1, us("XBOX360_POLL_CHECK_US", 100)) / 1'000'000;
     poll_most = hz * std::max<u64>(1, us("XBOX360_POLL_MOST_US", 2000)) / 1'000'000;
@@ -4297,7 +4310,7 @@ void core::apply_guest_patches() {
             continue;
         // (Written once free running has begun, the kernel's image in RAM before that. With three host threads the thread's
         // turns pass it by for the wait: free_turn's yield park.)
-        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire)) &&
+        if ((!yield_now_ticks || !free_running.load(std::memory_order_acquire) || (yield_now_by_default && !core_mode)) &&
             std::any_of(p.write.begin(), p.write.end(), [](const auto &w) { return w.second == native_call_word(native_call::yield_now); }))
             continue;
         // The halt report in real time only (the fixed clock's code and state hashes unchanged).

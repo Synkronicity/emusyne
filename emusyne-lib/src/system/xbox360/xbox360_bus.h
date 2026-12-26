@@ -441,6 +441,7 @@ struct core final : jsm_system {
     // delay waits (0: off, the patch not applied), each thread's last zero-length delay, and what slept.
     u64 yield_ticks{};
     u64 yield_now_ticks{}; // (native_call::yield_now, XBOX360_YIELD_NOW_US)
+    bool yield_now_by_default{}; // its wait is the host's default, not asked for: with three host threads only
     // The poll park (XBOX360_POLL_PARK, on unless 0; real time, six host threads): a loop that yields (a
     // zero-length KeDelayExecutionThread), then loads a word, compares it and branches back (Mirror's
     // Edge's main thread waiting on its workers' job count) is found by its yield, the back chain's return
