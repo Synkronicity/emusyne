@@ -224,6 +224,7 @@ struct xenos_renderer::shader_pack {
     size_t halves_opening{};   // of those queued as the pack opened, not built yet
     size_t whole_opening{};    // the same of the whole pipelines, with fast_linking
     size_t general_opening{};  // and of the halves of general variants wanted from the start (stands_in)
+    size_t exports_opening{};  // and of the memory exports' (EXPORT): waited for in either order, nothing stands in for one
     u64 halves_built{}, halves_failed{}, half_ns{};
     u64 exports_built{}, export_ns{}; // the memory exports' (EXPORT)
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
@@ -268,7 +269,7 @@ struct xenos_renderer::shader_pack {
     // One of the jobs queued as the pack opened is done with, built or not (the interpreter's states have a count of their own).
     void opened_one(const job &j) {
         if (!j.opening || j.interp) return;
-        size_t &left = j.which == WHOLE ? whole_opening : j.general ? general_opening : halves_opening;
+        size_t &left = j.which == WHOLE ? whole_opening : j.which == EXPORT ? exports_opening : j.general ? general_opening : halves_opening;
         if (left) --left;
     }
     // With fast_linking, the order of what an opening pack still has to build. `whole_first` (a frontend holds the machine): the
@@ -285,14 +286,14 @@ struct xenos_renderer::shader_pack {
                     if (j.which == WHOLE && !j.interp && pending.count(j.key)) wanted.insert({part_key(j.r, VERTEX_HALF), part_key(j.r, PIXEL_HALF)});
         }
         const auto rank = [&](const job &j) {
-            if (j.ahead || (j.interp && j.opening)) return 0;
+            if (j.ahead || j.which == EXPORT || (j.interp && j.opening)) return 0;
             if (whole_first) return j.which == WHOLE && j.opening ? 1 : j.general && j.opening ? 2 : 3;
             return j.which != WHOLE && wanted.count(j.key) ? 1 : j.general && j.opening ? 2 : 3;
         };
         for (auto &q : queues) {
             for (job &j : q)
                 if (!whole_first && j.which != WHOLE && wanted.count(j.key)) j.spare = false;
-                else if (whole_first && j.which != WHOLE && !j.general && !j.ahead) j.spare = true;
+                else if (whole_first && (j.which == VERTEX_HALF || j.which == PIXEL_HALF) && !j.general && !j.ahead) j.spare = true;
             std::stable_sort(q.begin(), q.end(), [&](const job &a, const job &b) { return rank(a) < rank(b); });
         }
     }
@@ -469,7 +470,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.erase(j.key);
             if (p) built[j.key] = p, ++exports_built;
             export_ns += nanoseconds(end - start);
-            if (j.opening && halves_opening) --halves_opening;
+            opened_one(j);
             finished = end;
             changed.notify_all();
             continue;
@@ -837,7 +838,7 @@ void xenos_renderer::open_pack() {
         recipe r{};
         r.vs = hash;
         p.queue_of(key, false).push_back({r, key, VK_NULL_HANDLE, 0, false, false, true, false, EXPORT});
-        p.halves_opening += fast_linking != 0;
+        p.exports_opening += fast_linking != 0;
     }
     // Halves first (fast_linking), each once: with them every pipeline of the pack can be drawn with, the whole ones built behind the game.
     if (fast_linking)
@@ -975,7 +976,7 @@ void xenos_renderer::open_pack() {
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
         const std::lock_guard held(p.lock);
-        p.opened_with = fast_linking ? p.general_opening + (fast_linking == 1 && prepares_whole() ? p.whole_opening : p.halves_opening) : p.pending.size();
+        p.opened_with = fast_linking ? p.exports_opening + p.general_opening + (fast_linking == 1 && prepares_whole() ? p.whole_opening : p.halves_opening) : p.pending.size();
     }
     for (size_t i = 0; i < p.queues.size(); ++i)
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
@@ -1055,7 +1056,7 @@ void xenos_renderer::wait_interp() {
         std::unique_lock held(p.lock);
         // (=halves: only until those are built, as the app's "Preparing shaders" waits with XBOX360_PREPARE=halves.)
         if (fast_linking && test_env("XBOX360_PACK_WAIT")[0] == 'h') {
-            p.changed.wait(held, [&] { return (!p.halves_opening && !p.general_opening) || p.stopping; });
+            p.changed.wait(held, [&] { return (!p.exports_opening && !p.halves_opening && !p.general_opening) || p.stopping; });
             std::fprintf(stderr, "[xenos] the pack's halves built %.2f s after it opened: %llu, %.1f s of work on %zu threads; %zu jobs left behind them\n",
                          std::chrono::duration<double>(clock_type::now() - p.began).count(), static_cast<unsigned long long>(p.halves_built), p.half_ns / 1e9,
                          p.threads.size(), p.pending.size());
@@ -1066,7 +1067,7 @@ void xenos_renderer::wait_interp() {
             p.arrange(true);
             p.hurry = true;
             p.changed.notify_all();
-            p.changed.wait(held, [&] { return (!p.general_opening && !p.whole_opening) || p.stopping; });
+            p.changed.wait(held, [&] { return (!p.exports_opening && !p.general_opening && !p.whole_opening) || p.stopping; });
             p.hurry = false;
             std::fprintf(stderr, "[xenos] the pack's whole pipelines and the general variants' halves built %.2f s after it opened: %llu whole, %llu halves, %.1f and %.1f s of work "
                                  "on %zu threads; %zu jobs left behind them\n",
@@ -1085,7 +1086,7 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
     const std::lock_guard held(pack->lock);
     if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
     // (With the halves in, every pipeline of the pack can be drawn with; the whole ones draw faster and need no halves: prepares_whole.)
-    const size_t left = std::min(pack->opened_with, fast_linking ? pack->general_opening + (fast_linking == 1 && prepares_whole() ? pack->whole_opening : pack->halves_opening)
+    const size_t left = std::min(pack->opened_with, fast_linking ? pack->exports_opening + pack->general_opening + (fast_linking == 1 && prepares_whole() ? pack->whole_opening : pack->halves_opening)
                                                                  : pack->pending.size() + pack->building.size());
     return {false, pack->opened_with - left, pack->opened_with};
 }
