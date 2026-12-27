@@ -263,29 +263,52 @@ struct xenos_renderer::shader_pack {
         size_t &left = j.which == WHOLE ? whole_opening : j.which == EXPORT ? exports_opening : j.general ? general_opening : halves_opening;
         if (left) --left;
     }
+    // A recipe's own half that no draw has asked for.
+    static bool own_half(const job &j) { return (j.which == VERTEX_HALF || j.which == PIXEL_HALF) && !j.general && !j.ahead; }
+    bool easy{};      // (arrange)
+    u32 easy_asks{};
+    // A draw found a half of its pipeline missing (pack_half), one not asked for before.
+    void half_asked() {
+        if (!easy || ++easy_asks < 8) return;
+        easy = false;
+        for (auto &q : queues)
+            for (job &j : q)
+                if (own_half(j)) j.spare = false;
+        changed.notify_all();
+    }
     // With fast_linking, the order of what an opening pack still has to build. `whole_first` (a frontend holds the machine): the
     // memory exports, the whole pipelines, which need no halves, and the general variants' halves. Else (the machine starts before
-    // all is built: "Start now"): the halves of every recipe without its whole pipeline in front, as its draws would wait for them.
+    // all is built: "Start now"): the halves of every recipe without its whole pipeline in front, as its draws would wait for them,
+    // and the others' let go. Those are spare jobs at first (`easy`): on every thread they had the console's boot animation down to
+    // ten pictures a second on a Steam Deck. Its own pipelines are the first of every pack (60 to 80 in fourteen games', a second
+    // or two of building), so the first draws that find none are the game's: from then on they are on every thread.
     void arrange(bool whole_first) {
         std::unordered_set<u64> wanted;
-        if (!whole_first)
+        easy = !whole_first, easy_asks = 0;
+        if (!whole_first) {
             for (const auto &q : queues)
                 for (const job &j : q)
                     if (j.which == WHOLE && !j.interp && pending.count(j.key)) wanted.insert({part_key(j.r, VERTEX_HALF), part_key(j.r, PIXEL_HALF)});
+            drop_halves(&wanted);
+            for (auto &q : queues)
+                for (job &j : q)
+                    if (own_half(j) || (j.general && !j.ahead)) j.spare = true;
+        }
         const auto rank = [&](const job &j) {
             if (j.ahead || j.which == EXPORT || (j.interp && j.opening)) return 0;
             if (whole_first) return j.which == WHOLE && j.opening ? 1 : j.general ? 2 : 3;
-            return wanted.count(j.key) ? 1 : j.general && !j.spare ? 2 : 3;
+            return wanted.count(j.key) ? 1 : j.general ? 2 : 3;
         };
         for (auto &q : queues) std::stable_sort(q.begin(), q.end(), [&](const job &a, const job &b) { return rank(a) < rank(b); });
     }
     // Every whole pipeline of the pack is built: the recipes' own halves not begun are let go. A new recipe that shares both of its
     // halves with a known one is a variant of a known pair, whose general variant is there: by eleven games' lists not one more
     // draw would have waited without them. On a Steam Deck they were 246 s of work behind Rise of the Tomb Raider, and no draw used one.
-    void drop_halves() {
+    // `but`: those kept.
+    void drop_halves(const std::unordered_set<u64> *but = nullptr) {
         for (auto &q : queues)
             std::erase_if(q, [&](const job &j) {
-                if ((j.which != VERTEX_HALF && j.which != PIXEL_HALF) || j.general || j.ahead || !pending.erase(j.key)) return false;
+                if (!own_half(j) || (but && but->count(j.key)) || !pending.erase(j.key)) return false;
                 halves.erase(j.key); // (asked for again where a draw wants it: pack_half)
                 return true;
             });
@@ -1445,6 +1468,7 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
         p.halves.try_emplace(key);
         p.pending.insert(key);
         p.put(queue, {r, key, pass, unblended, true, false, false, false, which}, where);
+        p.half_asked();
         p.changed.notify_all();
     } else if (p.pending.count(key)) {
         // Queued as the pack opened, not begun: in front now.
@@ -1455,6 +1479,7 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
             if (j.spare) j.spare = false;
             queue.erase(it);
             p.put(queue, j, where);
+            p.half_asked();
             p.changed.notify_all();
         }
     }
