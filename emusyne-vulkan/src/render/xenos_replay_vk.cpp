@@ -213,11 +213,16 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     // retired as the command processor sees it, as a renderer k behind, so the textures read of them are decoded
     // from the GPU copy; the renderer retires them as ever (RAM written). Its pictures against a plain replay's: where
     // they differ, that path.
-    const u64 hold_pending = o.sync ? 0 : std::getenv("XBOX360_REPLAY_HOLD_PENDING") ? std::strtoull(std::getenv("XBOX360_REPLAY_HOLD_PENDING"), nullptr, 10) : 0;
+    // A dump that does not say which were pending in the live run (one of before 2026-12-14): all of the last 64, as on the live
+    // machine most are. By the replay's own renderer it was chance whether a draw found a resolve in RAM, where the dumped run's
+    // bytes lie over the replay's, or its GPU copy: one build drew two pictures of BioShock Infinite's title.
+    const bool says_pending = std::any_of(dump.events.begin(), dump.events.end(), [](const X::dump_event &e) { return e.retired != ~0ull; });
+    const char *const held = std::getenv("XBOX360_REPLAY_HOLD_PENDING");
+    const u64 hold_pending = o.sync ? 0 : held ? std::strtoull(held, nullptr, 10) : says_pending ? 0 : 64;
     if (hold_pending) std::fprintf(stderr, "xenos-replay: the last %llu resolves held pending (XBOX360_REPLAY_HOLD_PENDING)\n", static_cast<unsigned long long>(hold_pending));
     const bool live_pending = !hold_pending && !o.sync && [&] {
         const char *v = std::getenv("XBOX360_REPLAY_LIVE_PENDING");
-        return (!v || v[0] != '0') && std::any_of(dump.events.begin(), dump.events.end(), [](const X::dump_event &e) { return e.retired != ~0ull; });
+        return (!v || v[0] != '0') && says_pending;
     }();
     if (hold_pending) {
         g_live_retired = {cp->renderer.retired_serial, 0, 0};
