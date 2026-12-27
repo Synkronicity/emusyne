@@ -4735,12 +4735,15 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
         return nullptr;
 #endif
     }
-    // x86-64: its own emitter first; where that stops before an instruction it has no form for, MIR's block if MIR goes further.
+    // x86-64: its own emitter. MIR's block where that stops before an instruction it has no form for was tried too until 2026-12-26:
+    // 24 to 37 ms a compile (this one's: some 0.05) for the few dozen of a game's traces it took further, past an icbi or a tlbiel;
+    // it stops before the mtspr, mtvscr and mfvscr that end nearly all of them as well. XBOX360_JIT_MIR=both: so still.
     if (mir == 2 && x64_tier()) {
         u32 x64_end = 0;
         auto nb = compile_trace_x64(L, t, sf, &x64_end, free_layout);
-        if (nb && !x64_end) {
-            if (ends_at_op) *ends_at_op = 0;
+        static const bool both = std::getenv("XBOX360_JIT_MIR") && std::string_view(std::getenv("XBOX360_JIT_MIR")) == "both";
+        if (!both || (nb && !x64_end)) {
+            if (ends_at_op) *ends_at_op = x64_end;
             return nb;
         }
         u32 mir_end = 0;
