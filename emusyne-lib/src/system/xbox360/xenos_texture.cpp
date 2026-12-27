@@ -201,6 +201,23 @@ texel_map map_texels(u32 format, u32 pitch, u32 width, u32 height, u32 base_x, u
     return map;
 }
 
+void decode_packed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled, u32 *out) {
+    const auto widen = [](u32 c, u32 bits) { return bits == 1 ? c * 255 : bits == 4 ? c * 17 : (c << (8 - bits)) | (c >> (2 * bits - 8)); };
+    for (u32 y = 0; y < height; ++y)
+        for (u32 x = 0; x < width; ++x) {
+            const size_t at = 2 * size_t{tiled ? tiled_offset_2d(x, y, pitch, 1) : y * pitch + x};
+            u32 word = 0;
+            if ((at & ~size_t{3}) + 4 <= size) std::memcpy(&word, bytes + (at & ~size_t{3}), 4);
+            const u32 v = (swap_word(word, endian) >> (8 * (at & 2))) & 0xffff;
+            u32 r, g, b, a;
+            if (format == TF_4_4_4_4) r = widen(v & 15, 4), g = widen((v >> 4) & 15, 4), b = widen((v >> 8) & 15, 4), a = widen(v >> 12, 4);
+            else if (format == TF_1_5_5_5) r = widen(v & 31, 5), g = widen((v >> 5) & 31, 5), b = widen((v >> 10) & 31, 5), a = widen(v >> 15, 1);
+            else if (format == TF_5_6_5) r = widen(v & 31, 5), g = widen((v >> 5) & 63, 6), b = widen(v >> 11, 5), a = b;
+            else r = widen(v & 31, 5), g = widen((v >> 5) & 31, 5), b = widen(v >> 10, 6), a = b;
+            out[size_t{y} * width + x] = r | g << 8 | b << 16 | a << 24;
+        }
+}
+
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled) {
     const u32 log2 = block_bytes_log2(format), blocks_wide = (pitch + 3) / 4, blocks_high = (height + 3) / 4;
     return tiled ? tiled_bytes_2d(blocks_wide, blocks_high, log2) : (blocks_wide * blocks_high) << log2;

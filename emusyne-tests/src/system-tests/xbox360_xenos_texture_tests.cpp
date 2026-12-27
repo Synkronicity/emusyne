@@ -2,9 +2,11 @@
 // known: DXT1's four-colour and three-colour blocks, DXT3's explicit alpha, DXT5's eight- and
 // six-alpha blocks, every endian mode, and a tiled texture whose blocks each carry their own
 // colour (so a block decoded from the wrong place shows).
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "system/xbox360/xenos_texture.h"
@@ -128,6 +130,32 @@ void texels_and_the_rest() {
     }
 }
 
+// The packed 16-bit formats: each texel at its place in the layout of 2-byte texels, by each way of swapping.
+void packed_sixteen() {
+    constexpr u32 pitch = 64, width = 61, height = 47;
+    struct one { u32 format, value, rgba; };
+    const one ones[] = {{TF_4_4_4_4, 0x8c31, 0x88cc3311}, {TF_1_5_5_5, 0x8000 | 31 | 16 << 5 | 1 << 10, 0xff0884ff},
+                        {TF_5_6_5, 1 | 32 << 5 | 31 << 11, 0xffff8208}, {TF_6_5_5, 31 | 1 << 5 | 32 << 10, 0x828208ff}};
+    for (const one &o : ones)
+        for (const bool tiled : {false, true})
+            for (u32 endian = 0; endian < 4; ++endian) {
+                std::vector<u8> mem(64 * 1024);
+                std::vector<u32> out(size_t{width} * height);
+                bool right = true;
+                for (const auto &[x, y] : {std::pair{0u, 0u}, {1u, 0u}, {2u, 0u}, {8u, 0u}, {0u, 1u}, {5u, 9u}, {33u, 2u}, {31u, 31u}, {60u, 46u}, {32u, 40u}}) {
+                    std::fill(mem.begin(), mem.end(), u8{0});
+                    // Its two bytes, high byte first or as the swap has them within their word.
+                    const u32 at = 2 * (tiled ? tiled_offset_2d(x, y, pitch, 1) : y * pitch + x), swap = endian == 1 ? 1 : endian == 2 ? 3 : endian == 3 ? 2 : 0;
+                    mem[at ^ swap] = static_cast<u8>(o.value), mem[(at + 1) ^ swap] = static_cast<u8>(o.value >> 8);
+                    decode_packed16(o.format, mem.data(), mem.size(), pitch, width, height, endian, tiled, out.data());
+                    for (u32 k = 0; k < out.size(); ++k) right &= out[k] == (k == y * width + x ? o.rgba : 0u);
+                }
+                char what[96];
+                std::snprintf(what, sizeof what, "format %u, %s, endian %u: its texels at their places", o.format, tiled ? "tiled" : "linear", endian);
+                check(right, what);
+            }
+}
+
 void dxt1_three_colours() {
     // Colour 0 below colour 1: index 2 the mean, 3 transparent black.
     const u32 words[2] = {0x001Fu | (0xF800u << 16), 0xE4E4E4E4u};
@@ -209,6 +237,7 @@ void volume_slices() {
 int main() {
     for (u32 endian = 0; endian < 4; ++endian) dxt1_four_colours(endian);
     texels_and_the_rest();
+    packed_sixteen();
     dxt1_three_colours();
     dxt3_alpha();
     dxt5_alpha();
