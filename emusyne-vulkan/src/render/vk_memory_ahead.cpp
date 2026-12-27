@@ -1,9 +1,11 @@
 #ifdef JSM_VULKAN
 #include "helpers/int.h"
+#include "helpers/test_env.h"
 #include "vk_memory_ahead.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <map>
 
 namespace {
@@ -12,6 +14,21 @@ std::map<VkDevice, memory_ahead *> by_device;
 
 double ms_since(std::chrono::steady_clock::time_point from) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); }
 constexpr VkDeviceSize SMALLEST = VkDeviceSize{4} << 20; // (a smaller one takes the driver no time)
+
+// Whether a request's pNext does no more than tie the memory to one buffer, which the driver does not insist on: a block of that size
+// does as well. (VMA asks so for every buffer larger than half its blocks.)
+bool tied_to_a_buffer_by_choice(VkDevice device, const VkMemoryAllocateInfo &info) {
+    const auto *next = static_cast<const VkBaseInStructure *>(info.pNext);
+    if (!next || next->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO || next->pNext) return false;
+    const auto *tie = static_cast<const VkMemoryDedicatedAllocateInfo *>(info.pNext);
+    if (!tie->buffer) return false;
+    VkBufferMemoryRequirementsInfo2 of{VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2};
+    of.buffer = tie->buffer;
+    VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 needs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+    vkGetBufferMemoryRequirements2(device, &of, &needs);
+    return !dedicated.requiresDedicatedAllocation;
+}
 } // namespace
 
 memory_ahead::memory_ahead(VkDevice device, VkDeviceSize largest) : device(device), largest(largest) {
@@ -48,13 +65,24 @@ VkResult memory_ahead::allocate_memory(VkDevice device, const VkMemoryAllocateIn
         const std::lock_guard held(by_device_lock);
         if (const auto found = by_device.find(device); found != by_device.end()) self = found->second;
     }
-    if (self && !info->pNext && info->allocationSize <= self->largest) return self->take(*info, callbacks, memory);
-    // No block of the allocator's: one resource's own memory.
+    if (self && info->allocationSize <= self->largest && (!info->pNext || tied_to_a_buffer_by_choice(device, *info))) {
+        VkMemoryAllocateInfo plain = *info;
+        plain.pNext = nullptr;
+        return self->take(plain, callbacks, memory);
+    }
+    // One resource's own memory, and no block does for it.
     const auto from = std::chrono::steady_clock::now();
     const VkResult result = vkAllocateMemory(device, info, callbacks, memory);
+    const double ms = ms_since(from);
+    static const bool log = test_env("EMUSYNE_GPU_ALLOC_LOG") != nullptr;
+    if (log && ms >= 5.0) {
+        const auto *next = static_cast<const VkBaseInStructure *>(info->pNext);
+        const auto *for_one = next && next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO ? static_cast<const VkMemoryDedicatedAllocateInfo *>(info->pNext) : nullptr;
+        std::fprintf(stderr, "[gpu alloc] %s own memory, %.1f MB of type %u, took %.1f ms\n", !for_one ? "a resource's" : for_one->image ? "an image's" : "a buffer's",
+                     static_cast<double>(info->allocationSize) / 1048576.0, info->memoryTypeIndex, ms);
+    }
     if (self) {
         const std::lock_guard held(self->lock);
-        const double ms = ms_since(from);
         ++self->counts.own, self->counts.own_ms += ms, self->counts.own_longest_ms = std::max(self->counts.own_longest_ms, ms);
     }
     return result;

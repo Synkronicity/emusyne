@@ -11,8 +11,10 @@
 // it left, each a freeze (Far Cry 3 on a Steam Deck). So for each memory type blocks were taken of, the next one is made here by a
 // thread of its own as soon as the last is handed out, and handed over when VMA asks for one of that size.
 //
-// Only the allocator's blocks (none larger than its largest, and no pNext: a resource's own memory is no block). One a type is held; one of another size than asked for is
-// given back; all are when the driver has no memory left, and the request is tried again.
+// The allocator's blocks, and a large buffer's own memory where the driver does not insist that it be its own (the Xenos renderer's
+// arenas, 64 MB each: one took 3.1 s in the middle of a picture with memory short): none larger than the allocator's largest. One a
+// type is held; one of another size than asked for is given back; all are when the driver has no memory left, and the request is
+// tried again.
 struct memory_ahead {
     // `largest`: VMA's preferredLargeHeapBlockSize; its first blocks are an eighth, a quarter and a half of it.
     memory_ahead(VkDevice device, VkDeviceSize largest);
