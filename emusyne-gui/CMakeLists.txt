@@ -82,6 +82,8 @@ target_sources(
         src/input_layers.h
         src/gamepad_input.cpp
         src/gamepad_input.h
+        src/live_pads.cpp
+        src/live_pads.h
         src/fps_camera_controls.cpp
         src/fps_camera_controls.h
         src/audiowrap.cpp

@@ -1,4 +1,5 @@
 #include "gamepad_input.h"
+#include "live_pads.h"
 #include <algorithm>
 #include <vector>
 #if defined(__linux__)
@@ -132,6 +133,7 @@ namespace {
     void close_pad(SDL_JoystickID id) {
         for (size_t i = 0; i < pads.size(); i++)
             if (pads[i].id == id) {
+                live_pads::clear();
                 SDL_CloseGamepad(pads[i].h);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
                 rebuild_devices();
@@ -163,6 +165,7 @@ void handle_event(const SDL_Event &e) {
 }
 
 void shutdown() {
+    live_pads::clear();
     for (auto &p : pads) SDL_CloseGamepad(p.h);
     pads.clear();
     for (auto &j : joys) SDL_CloseJoystick(j.h);
@@ -339,9 +342,11 @@ void new_frame() {
 }
 
 void set_menu_chord(bool on) { menu_chord = on; }
+bool waits_for_chord(i32 b) { return menu_chord && (b == SDL_GAMEPAD_BUTTON_BACK || b == SDL_GAMEPAD_BUTTON_START); }
+SDL_Gamepad *handle(i32 pad) { return pad_h(pad); }
 
 bool button_for_game(i32 pad, i32 b) {
-    if (!menu_chord || (b != SDL_GAMEPAD_BUTTON_BACK && b != SDL_GAMEPAD_BUTTON_START)) return button_idx(pad, b);
+    if (!waits_for_chord(b)) return button_idx(pad, b);
     if (pad < 0 || pad >= MAXPADS) return false;
     const chord_state &chord = chords[pad];
     const i32 n = b == SDL_GAMEPAD_BUTTON_START;

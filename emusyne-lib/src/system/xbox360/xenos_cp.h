@@ -74,6 +74,9 @@ struct core {
     // The indexes written that report_unmodelled has been told of: its own lookup, a hash and a
     // probe of its table at every write, was ~2% of the CP's thread.
     std::bitset<REG::REGISTER_COUNT> written_reported;
+    // How many registers from each on are known to be in written_reported (never taken out): what write_registers asks for runs of
+    // constants, hundreds of them many times a draw.
+    std::array<u16, REG::REGISTER_COUNT> written_run{};
     // The host renderer (xenos_draw.h), filled by its attach. With none, draws are reported, not drawn.
     renderer_port renderer;
     // The game's shader pack folder, which a host renderer takes as it attaches (the GUI's under its
