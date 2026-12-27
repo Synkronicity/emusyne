@@ -392,7 +392,8 @@ public:
         fsio() = default;
     } io{};
     // The app's host audio for voice devices; their host devices close (release_voices) before the device tree
-    // changes or the machine goes, since the devices' rings go with them.
+    // changes or the machine goes, since the devices' rings go with them. So do the controllers' buttons and axes,
+    // which live_pads' thread writes: release_voices has it let go of them too.
     voice_audio *voice{};
     void release_voices();
 

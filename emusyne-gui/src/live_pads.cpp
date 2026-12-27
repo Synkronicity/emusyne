@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <condition_variable>
 #include <string>
 #include <thread>
@@ -43,7 +43,7 @@ struct shared {
     std::mutex lock;
     std::vector<port> live;
     u32 changes{}; // of the pads in it
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     std::condition_variable wake;
     bool running{};
 #endif
@@ -54,7 +54,7 @@ shared &now = *new shared;
 
 std::unique_lock<std::mutex> hold() { return std::unique_lock(now.lock); }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 namespace {
 void apply_all() {
     for (const port &p : now.live) {

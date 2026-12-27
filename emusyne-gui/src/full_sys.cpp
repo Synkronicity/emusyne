@@ -1699,6 +1699,7 @@ bool full_system::set_port_device_type(device_instance_id parent_id, std::string
 }
 
 void full_system::release_voices() {
+    live_pads::clear();
     if (voice && !io.voices.empty()) voice->release(io.voices);
 }
 
@@ -4885,7 +4886,6 @@ void full_system::load_state_from_slot(i32 slot)
 void full_system::destroy_system()
 {
     release_voices();
-    live_pads::clear();
     if (sys == nullptr) return;
     sys = nullptr;
     network.reset();

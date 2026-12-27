@@ -216,6 +216,16 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         words >> names;
         if (!(words >> frames)) frames = 1;
         if (!hold_buttons(names, frames)) bad();
+    } else if (verb == "unplug" || verb == "plug") {
+        // The script's own controller, taken out and put back.
+        if ((verb == "plug") == (pad != nullptr)) bad();
+        else if (pad) {
+            const SDL_JoystickID id = SDL_GetJoystickID(pad);
+            SDL_CloseJoystick(pad);
+            pad = nullptr;
+            buttons.clear();
+            SDL_DetachVirtualJoystick(id);
+        } else attach_pad();
     } else if (verb == "pad") {
         std::string button;
         words >> button;

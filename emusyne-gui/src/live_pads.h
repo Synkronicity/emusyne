@@ -11,7 +11,7 @@
 // The loop still reads every input its own way at each refresh (keys, other devices, the settings), and hands over
 // what of it a pad alone moves: which button or axis goes where, and what else holds it.
 namespace live_pads {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 constexpr bool available = true;
 #else
 constexpr bool available = false; // SDL's own thread or run loop reads the pads there

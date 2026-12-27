@@ -1089,7 +1089,6 @@ void imgui_emusyne_app::follow_inputs() {
     devices = gp::devices_revision();
     machine = now;
     key = fsys->port_layout_key;
-    live_pads::clear();
     reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
@@ -6643,7 +6642,7 @@ static void update_gun_bindings(full_system *fsys, AppSettings &settings, const 
 }
 
 static bool update_input(full_system *fsys, AppSettings &settings, const char *core_key, u32 *hotkeys, ImGuiIO &io,
-    bool fullscreen = false, bool virtual_inputs = true, bool menu_holds_input = false) {
+    bool fullscreen = false, bool virtual_inputs = true, bool menu_holds_input = false, bool pads_live = false) {
     bool reset_requested = false;
     // A free camera with focus takes the host keyboard and pads, and so does a menu open over a game that keeps
     // running online (menu_over_running_game): the machine sees them released.
@@ -6758,11 +6757,11 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
     update_gun_bindings(fsys, settings, core_key, sys_kind, kbd_player, pad_for_player, input_withheld);
 
     // The Xbox 360 asks its controller by itself, every few milliseconds: what a pad alone moves follows the pad as it sends.
-    const bool live = live_pads::available && sys_kind == jsm::systems::XBOX360;
+    const bool asks_itself = live_pads::available && sys_kind == jsm::systems::XBOX360, live = asks_itself && pads_live;
     static std::vector<live_pads::port> live_ports;
     live_ports.clear();
     std::unique_lock<std::mutex> live_held;
-    if (live) live_held = live_pads::hold();
+    if (asks_itself) live_held = live_pads::hold();
 
     for (int pnum = 0; pnum < 4; pnum++) {
         auto* cptr = controllers[pnum];
@@ -7016,7 +7015,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         }
         if (live && !(live_port.buttons.empty() && live_port.axes.empty())) live_ports.push_back(std::move(live_port));
     }
-    if (live) {
+    if (asks_itself) {
         live_pads::publish(live_ports);
         live_held.unlock();
     }
@@ -20298,8 +20297,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                         pc_frame_input_mutex);
                 chassis_reset = update_input(
                     fsys, settings, core_key ? core_key : "", hotkeys, io,
-                    fullscreen_mode, !console.active, menu_over_running_game);
-            }
+                    fullscreen_mode, !console.active, menu_over_running_game,
+                    !rec_file && !replaying); // a recording holds each frame's input, which stays through the frame
+            } else live_pads::clear();
             if (chassis_reset && fsys->machine && fsys->machine->devices &&
                 fsys->machine->devices->power_state() == SPS_on) {
                 fsys->audio.lock_all();
