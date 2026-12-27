@@ -773,7 +773,7 @@ void xenos_renderer::say_memory(const char *when) const {
     for (const auto &[key, t] : targets) target_bytes += size_t{t.img.width} * t.img.height * t.img.samples * (t.depth ? 5 : t.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t.img.format == TARGET_FORMAT || t.img.format == PACKED10_FORMAT || t.img.format == VK_FORMAT_R32_SFLOAT ? 4 : 8);
     for (const auto &[base, m] : memories) copies += m.size;
     size_t picture_bytes = 0;
-    for (const auto &[at, k] : pictures) picture_bytes += k.img.bytes() * (k.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : k.img.format == VK_FORMAT_R16G16B16A16_SFLOAT || k.img.format == VK_FORMAT_R16G16B16A16_UNORM ? 2 : 1);
+    for (const auto &[at, k] : pictures) picture_bytes += k.img.bytes();
     kept_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
     kept_index_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
     std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of %llu blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
@@ -7222,7 +7222,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
             const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
                        packed10 = X::texture_packed_word(tf);
-            const VkFormat host = X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
+            const VkFormat host = tf == X::TF_8 ? VK_FORMAT_R8_UNORM : tf == X::TF_8_8 ? VK_FORMAT_R8G8_UNORM
+                                  : X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
                                   : tf == X::TF_16_16_FLOAT || tf == X::TF_16_16_EXPAND ? VK_FORMAT_R16G16_SFLOAT
@@ -7231,9 +7232,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                   : tf == X::TF_32_32_32_32_FLOAT  ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_float_texels(tf)    ? VK_FORMAT_R32_SFLOAT
                                                                    : TARGET_FORMAT;
-            // The host's texel: the source's own size, a 16-bit normalised one's floats twice it,
-            // 2:10:10:10's four floats.
-            const size_t texel_bytes = X::texture_as16(tf) ? 8 : X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
+            const size_t texel_bytes = X::host_texel_bytes(tf);
             // Decoded before where the same bytes had the same layout: the cached image.
             const u64 layout_words[3] = {u64{f[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                          u64{width} << 32 | height, stride | X::texture_decode_bits(f) << 32};
@@ -7425,19 +7424,45 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             } else if (packed16) {
                 X::decode_packed16(packed16, data, size, pitch, width, height, endian, tiled, out);
             } else {
-                // A texel from its place (in texels from the base): 8, 8:8 or a 32-bit word.
+                // By 32x32 macro tiles: a texel's place is its tile's (the tile origin's) plus
+                // one that depends on its place in the tile alone (tested against
+                // tiled_offset_2d over every texel of many pitches and sizes), from a table.
+                // Each texel's own address arithmetic had been ~11% of this thread at
+                // BioShock Infinite's title screen (its video's planes, 8-bit, each frame).
+                static const auto in_tile = [] {
+                    std::array<std::array<u32, 1024>, 3> t{};
+                    for (u32 b = 0; b < 3; ++b)
+                        for (u32 y = 0; y < 32; ++y)
+                            for (u32 x = 0; x < 32; ++x) t[b][y * 32 + x] = X::tiled_offset_2d(x, y, 32, b);
+                    return t;
+                }();
+                // Each texel's place (in texels from the base) to `put`, with its number in the surface.
+                const auto each_texel = [&](u32 log2b, auto &&put) {
+                    if (!tiled) {
+                        for (u32 y = 0; y < height; ++y)
+                            for (u32 x = 0; x < width; ++x) put(size_t{y} * width + x, y * pitch + x);
+                        return;
+                    }
+                    const u32 *table = in_tile[log2b].data();
+                    for (u32 ty = 0; ty < height; ty += 32)
+                        for (u32 tx = 0; tx < width; tx += 32) {
+                            const u32 base = X::tiled_offset_2d(tx, ty, pitch, log2b);
+                            const u32 y_end = std::min(height, ty + 32), x_end = std::min(width, tx + 32);
+                            for (u32 y = ty; y < y_end; ++y) {
+                                const u32 *row = table + (y & 31) * 32;
+                                for (u32 x = tx; x < x_end; ++x) put(size_t{y} * width + x, base + row[x & 31]);
+                            }
+                        }
+                };
+                if (eight || eight_eight) {
+                    // Their bytes alone, each from its place in the word before the swap.
+                    const u32 swap = endian == 1 ? 1 : endian == 2 ? 3 : endian == 3 ? 2 : 0;
+                    const auto byte = [&](u32 at) -> u8 { return (at | 3u) < size ? data[at ^ swap] : 0; };
+                    if (eight) return each_texel(0, [&](size_t to, u32 at) { dst[to] = byte(at); });
+                    return each_texel(1, [&](size_t to, u32 at) { dst[2 * to] = byte(2 * at), dst[2 * to + 1] = byte(2 * at + 1); });
+                }
+                // A texel from its place (in texels from the base): a 32-bit word.
                 const auto texel = [&](u32 at) -> u32 {
-                    if (eight) {
-                        u32 word = 0;
-                        if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
-                        return 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 3))) & 0xff);
-                    }
-                    if (eight_eight) {
-                        at *= 2;
-                        u32 word = 0;
-                        if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
-                        return 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 2))) & 0xffff);
-                    }
                     at *= 4;
                     u32 word = 0;
                     if (at + 4 <= size) std::memcpy(&word, data + at, 4);
@@ -7448,35 +7473,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     }
                     return word;
                 };
-                if (tiled) {
-                    // By 32x32 macro tiles: a texel's place is its tile's (the tile origin's) plus
-                    // one that depends on its place in the tile alone (tested against
-                    // tiled_offset_2d over every texel of many pitches and sizes), from a table.
-                    // Each texel's own address arithmetic had been ~11% of this thread at
-                    // BioShock Infinite's title screen (its video's planes, 8-bit, each frame).
-                    const u32 log2b = eight ? 0 : eight_eight ? 1 : 2;
-                    static const auto in_tile = [] {
-                        std::array<std::array<u32, 1024>, 3> t{};
-                        for (u32 b = 0; b < 3; ++b)
-                            for (u32 y = 0; y < 32; ++y)
-                                for (u32 x = 0; x < 32; ++x) t[b][y * 32 + x] = X::tiled_offset_2d(x, y, 32, b);
-                        return t;
-                    }();
-                    const u32 *table = in_tile[log2b].data();
-                    for (u32 ty = 0; ty < height; ty += 32)
-                        for (u32 tx = 0; tx < width; tx += 32) {
-                            const u32 base = X::tiled_offset_2d(tx, ty, pitch, log2b);
-                            const u32 y_end = std::min(height, ty + 32), x_end = std::min(width, tx + 32);
-                            for (u32 y = ty; y < y_end; ++y) {
-                                const u32 *row = table + (y & 31) * 32;
-                                u32 *o = out + size_t{y} * width;
-                                for (u32 x = tx; x < x_end; ++x) o[x] = texel(base + row[x & 31]);
-                            }
-                        }
-                } else {
-                    for (u32 y = 0; y < height; ++y)
-                        for (u32 x = 0; x < width; ++x) out[y * width + x] = texel(y * pitch + x);
-                }
+                each_texel(2, [&](size_t to, u32 at) { out[to] = texel(at); });
             }
             };
             // A surface decoded from its place in the stored one (a packed tail's: x, y in texels): the

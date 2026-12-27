@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_texture.h"
 #include "system/xbox360/xenos_tiling.h"
 
@@ -156,6 +157,67 @@ void packed_sixteen() {
             }
 }
 
+// What one picture used goes, what later ones use stays (texture_index::begin_picture).
+void used_once() {
+    texture_index idx;
+    const auto look = [&](u64 key, u64 bytes) {
+        if (auto *const e = idx.held.find(key)) e->used = ++idx.use;
+        else idx.held.at(key), idx.hold(key, bytes);
+    };
+    constexpr u64 STAYS = 1, BRIEF = 2, LATE = 3, FILM = 1000;
+    size_t most = 0;
+    std::vector<u64> gone;
+    for (u64 picture = 0; picture < 20000; ++picture) {
+        look(STAYS, 100);
+        if (picture < 3) look(BRIEF, 10);
+        if (picture < 2 || picture == 9) look(LATE, 7); // seen again before it would go
+        look(FILM + picture, 1);
+        gone.insert(gone.end(), idx.dropped.begin(), idx.dropped.end());
+        idx.dropped.clear();
+        most = std::max(most, idx.held.size());
+        idx.begin_picture();
+    }
+    const auto went = [&](u64 key) { return std::count(gone.begin(), gone.end(), key); };
+    check(went(STAYS) == 0 && idx.held.find(STAYS), "a texture used in every picture stays");
+    check(went(BRIEF) == 1 && !idx.held.find(BRIEF), "one used in three pictures goes, once");
+    check(went(LATE) == 0 && idx.held.find(LATE), "one used again stays");
+    check(most < 40, "a film's pictures do not add up");
+    u64 bytes = 0;
+    idx.held.each([&](const texture_index::entry &e) { bytes += e.bytes; });
+    check(bytes == idx.held_bytes, "the bytes held are those of what is held");
+    check(idx.by_use.size() < 8192, "nor do the last uses kept for the limit");
+    // Dropped and asked for again before the renderer hears of it: held, and not dropped.
+    for (u32 n = 0; n < 24 && idx.dropped.empty(); ++n) idx.begin_picture();
+    check(!idx.dropped.empty(), "the film's last ones go too");
+    if (!idx.dropped.empty()) {
+        const u64 back = idx.dropped.front();
+        look(back, 1);
+        check(std::count(idx.dropped.begin(), idx.dropped.end(), back) == 0, "one asked for again is taken off the list");
+    }
+}
+
+// A picture is a flip, or a resolve into the front buffer where the game does not flip; and what comes back stays.
+void pictures_and_flipbooks() {
+    for (const bool flips : {true, false}) {
+        texture_index idx;
+        const auto look = [&](u64 key) {
+            if (auto *const e = idx.held.find(key)) e->used = ++idx.use;
+            else idx.held.at(key), idx.hold(key, 1);
+        };
+        u64 made = 0;
+        for (u64 n = 1; n <= 3000; ++n) {
+            const u64 page = 1 + n % 30; // a flipbook of 30, each shown for one picture
+            made += idx.held.find(page) == nullptr;
+            look(page), look(1000 + n);
+            idx.dropped.clear();
+            idx.pictures_shown(flips ? n : 7, flips ? n / 10 : n);
+        }
+        check(idx.picture >= 3000 && idx.picture < 3010, "a game's pictures, by its flips or by its resolves into the front buffer");
+        check(idx.held.size() < 70, "its films' let go either way");
+        check(made <= 60, "a flipbook's pages are made twice at most");
+    }
+}
+
 void dxt1_three_colours() {
     // Colour 0 below colour 1: index 2 the mean, 3 transparent black.
     const u32 words[2] = {0x001Fu | (0xF800u << 16), 0xE4E4E4E4u};
@@ -238,6 +300,8 @@ int main() {
     for (u32 endian = 0; endian < 4; ++endian) dxt1_four_colours(endian);
     texels_and_the_rest();
     packed_sixteen();
+    used_once();
+    pictures_and_flipbooks();
     dxt1_three_colours();
     dxt3_alpha();
     dxt5_alpha();
