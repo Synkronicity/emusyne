@@ -2860,6 +2860,32 @@ jit::trace engine::build_trace(core &c, const block &b) {
     return t;
 }
 
+static bool code_check() {
+    static const bool on = std::getenv("XBOX360_JIT_CODE_CHECK") && std::getenv("XBOX360_JIT_CODE_CHECK")[0] == '1';
+    return on;
+}
+
+void engine::check_code() {
+    const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (now - code_checked_at < 1000 || !m.ram) return;
+    const std::lock_guard held(lock);
+    code_checked_at = now, ++code_looks;
+    const u8 *ram = m.ram(m.opaque);
+    for (auto &[key, b] : blocks) {
+        if (!b->native) continue;
+        code_words += b->made_of.size();
+        for (const auto &[at, word] : b->made_of) {
+            const u32 holds = u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3];
+            if (holds == word) continue;
+            if (b->differed + 1 == code_looks && ++code_old <= 60)
+                std::fprintf(stderr, "[ppc-ci] OLD CODE: the native block at %016llx (physical %08x) was made of %08x at %08x, where RAM holds %08x for two looks now\n",
+                             static_cast<unsigned long long>(b->ea), b->physical, word, at, holds);
+            b->differed = code_looks;
+            break;
+        }
+    }
+}
+
 void engine::enqueue(core &c, block *b, u64 store_key) {
     note_traced(b->physical >> 12);
     compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
@@ -2919,6 +2945,15 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
             for (const auto &seg : job.t.segments) cover(seg.physical, seg.words.size());
         else cover(b->physical, b->jit_words.size());
     }
+    if (code_check()) {
+        const auto of = [&](u32 physical, const std::vector<u32> &words) {
+            for (size_t i = 0; i < words.size(); ++i) job.made_of.push_back({physical + 4 * static_cast<u32>(i), words[i]});
+        };
+        if (job.traced)
+            for (const auto &seg : job.t.segments) of(seg.physical, seg.words);
+        else of(b->physical, b->jit_words);
+        for (const auto &tail : job.t.tails) of(tail.physical, tail.words);
+    }
     {
         const std::lock_guard held(jobs_lock);
         jobs.push_back(std::move(job));
@@ -2972,7 +3007,7 @@ bool engine::work_one() {
     }
     {
         const std::lock_guard held(jobs_lock);
-        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings)});
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings), std::move(job.made_of)});
     }
     any_done.store(true, std::memory_order_release);
     return true;
@@ -3015,11 +3050,11 @@ void engine::adopt() {
         block *b = found->second.get();
         // A trace through other pages: dropped with its block when one of them changes.
         if (d.nb)
-            for (const auto &[page, generation] : d.pages) trace_cover[page].push_back(d.store_key);
+            for (const auto &[page, generation] : d.pages) trace_cover[page].insert(d.store_key);
         if (d.nb)
             for (const auto &[page, holds] : d.mappings) runs_into[page].insert(d.store_key);
         note_compiled(b, std::move(d.nb), d.ended_at);
-        if (b->native) b->cells[0].p.entry.unused = HOT - 1;
+        if (b->native) b->cells[0].p.entry.unused = HOT - 1, b->made_of = std::move(d.made_of), b->differed = 0;
     }
 }
 
@@ -3177,6 +3212,7 @@ u64 engine::run(core &c, u64 budget) {
             graveyard.clear();
         }
         if (any_done.load(std::memory_order_acquire)) adopt();
+        if (code_check()) [[unlikely]] check_code();
         if (specs_stale.load(std::memory_order_acquire)) [[unlikely]] {
             const std::lock_guard held(lock);
             if (specs_stale.exchange(false, std::memory_order_acq_rel) && !spec_pages.empty()) forget_io_specs();
@@ -3582,6 +3618,8 @@ void engine::invalidate_page(u32 physical_page, gone why) {
             if (auto it = blocks.find(key); it != blocks.end() && it->second->native && (it->second->physical >> 12) != physical_page)
                 pages.push_back(it->second->physical >> 12);
         trace_cover.erase(cover);
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
         stats.cover_pages += pages.size();
         for (const u32 page : pages) {
             invalidate_page(page, gone::COVER);
@@ -4141,6 +4179,9 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.pc64_exits), static_cast<unsigned long long>(s.invalidated_blocks),
                  static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
+    if (code_looks)
+        std::fprintf(stderr, "[ppc-ci] native code against RAM: %llu looks, %llu words, %llu blocks found old at two looks running\n", static_cast<unsigned long long>(code_looks),
+                     static_cast<unsigned long long>(code_words), static_cast<unsigned long long>(code_old));
     std::fprintf(stderr, "[ppc-ci] pages' code dropped (their blocks), by why: icbi %llu (%llu), RAM written %llu (%llu), traces through a dropped page %llu (%llu), "
                          "device cells forgotten %llu (%llu), a block rebuilt for a device %llu (%llu), a mapping gone %llu (%llu)\n",
                  static_cast<unsigned long long>(s.gone_pages[0]), static_cast<unsigned long long>(s.gone_blocks[0]), static_cast<unsigned long long>(s.gone_pages[1]),
