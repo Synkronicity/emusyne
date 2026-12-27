@@ -19,6 +19,9 @@ constexpr u32 NOP = 0x60000000;
 // slower) and it went on, nothing being noted; by the helicopter's way it is out of the piece after some 8.7 s. A disc of 12 or 4 MB
 // a second hung too, and head times of 25 to 145 ms a jump leave the wait at 6.0 s: the processor's pace sets it. A console's own
 // time is not measured. The fix: the branch past the note is gone, and every move makes its own.
+// The address is the plain disc's (media 57290BAA, version 1). With the title update installed the game is another build: the fix does
+// not go in there, and the log says so. Not to be looked for by its words: the disc has the same three in another function
+// (82696D70), and the update has them there alone, not here.
 constexpr u32 jc2_note_was[] = {0x576B063E, 0x2B0B0000, 0x409A003C}, jc2_note_now[] = {0x576B063E, 0x2B0B0000, NOP};
 constexpr code_site jc2_sites[] = {{0x8222DD1C, jc2_note_was, jc2_note_now}};
 constexpr title_fix jc2_fixes[] = {{"a near move waits for the last far move's pieces of the world", jc2_sites}};
