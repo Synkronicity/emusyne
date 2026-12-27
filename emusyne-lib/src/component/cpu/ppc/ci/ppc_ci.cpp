@@ -1946,7 +1946,7 @@ void new_contexts() {
         all = static_cast<u8 *>(::operator new(10 * bytes, std::align_val_t{4096}));
         std::memset(all, 0, 10 * bytes);
     }
-    for (unsigned k = 0; k <= EXIT_CONTEXT; ++k) contexts[k] = all ? new (all + k * bytes) run_state{} : new_context();
+    for (unsigned k = 0; k <= EXIT_CONTEXT; ++k) contexts[k] = all ? new (all + k * bytes) run_state{} : new_context(), contexts[k]->thread = &engine::thread_state();
 }
 static_assert(jit::LEAVE_SHIFT == 5 * 5 * 4096);
 
@@ -2226,16 +2226,12 @@ engine::onward engine::go_on_now(core &c, run_state *rs, exit_kind was) {
     const u64 pc = c.regs.pc;
     if (pc & 3) return {};
     if (e->jit && !rn_off() && (c.regs.fpscr & 3) != t.rounding) {
-#if defined(__aarch64__)
         // FPSCR[RN] changed (mtfsf and its kin): the host's FPCR in the new mode here, as enter would set it for the next chain
         // (Call of Duty 2 changes it ~22,500 times a second, each one the chain's end before).
         t.rounding = c.regs.fpscr & 3;
         t.fpcr = with_guest_rounding(t.fpcr, t.rounding);
         set_host_fpcr(t.fpcr);
         ++tls.hot.rn_entries;
-#else
-        return {};
-#endif
     }
     if (const u64 key = e->m.key(e->m.opaque, c); key != t.key) {
         t.aperture = e->m.select(e->m.opaque, key);
@@ -3088,6 +3084,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.rs_budget = rs_at(&rs.budget), L.rs_aperture = rs_at(&rs.aperture), L.rs_window = rs_at(&rs.window);
     L.rs_exit = rs_at(&rs.exit), L.rs_fold = rs_at(&rs.fold), L.rs_fold_pc = rs_at(&rs.fold_pc);
     L.rs_spill = rs_at(&rs.spill[0]);
+    L.rs_thread = rs_at(&rs.thread);
     L.rs_native = rs_at(&rs.native);
     L.rs_calls = rs_at(&rs.calls[0]);
     L.rs_count = rs_at(&rs.count);
@@ -3126,7 +3123,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.th_last = offsetof(engine_thread_state, last), L.th_native_modes = offsetof(engine_thread_state, hot) + offsetof(hot_counters, native_modes);
     L.th_kicked = offsetof(engine_thread_state, kicked);
     L.fp_off_bits = rn_off() ? 7 : 4;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     if (!rn_off()) L.th_rounding = offsetof(engine_thread_state, rounding), L.th_fpcr = offsetof(engine_thread_state, fpcr);
 #endif
     L.irq_pending = at(&c.irq_pending), L.irq_priority = at(&c.irq_priority), L.irq_counts = at(&c.irq_counts), L.dec_pending = at(&c.dec_pending);
@@ -3161,6 +3158,7 @@ u64 engine::run(core &c, u64 budget) {
     }
     run_state &rs = context_run_state(engine_serial);
     rs = run_state{};
+    rs.thread = &tls;
     rs.budget = static_cast<i64>(budget);
     if (auto &mine = noting[c.regs.pir & 7]; mine.load(std::memory_order_relaxed) != &c) mine.store(&c, std::memory_order_release);
     if (++tls.hot.unmerged >= 64) merge_hot();

@@ -835,6 +835,7 @@ struct fuzzer {
             }
             pool.push_back(e);
         }
+        roundings = std::ranges::any_of(pool, [](const PPC::op_entry *e) { return std::string_view(e->name) == "mtfsf"; });
         std::printf("fuzz: %zu instructions in the pool\n", pool.size());
     }
     static std::unique_ptr<PPC::jit::native_block> compile(const program &p) {
@@ -842,6 +843,7 @@ struct fuzzer {
         return PPC::jit::compile_trace_x64(shared().L, p.t, p.sf, &ended, p.free);
     }
     bool wide_reservations{};
+    bool roundings{};
     u32 instruction(rng &r, bool sf) {
         for (;;) {
             if (r.chance(4)) { // mfspr or mtxer
@@ -849,6 +851,8 @@ struct fuzzer {
                 if (spr == 1 && r.chance(50)) return 31u << 26 | rd << 21 | (spr & 31) << 16 | 467 << 1;
                 return 31u << 26 | rd << 21 | (spr & 31) << 16 | 339 << 1;
             }
+            // The rounding changed as compiled code does it (mtfsf 7, from a register that holds the mode, below).
+            if (r.chance(4) && roundings) return 63u << 26 | 1u << 17 | (28 + r.below(4)) << 11 | 711u << 1;
             const PPC::op_entry *e = pool[r.below(static_cast<u32>(pool.size()))];
             const std::string_view name = e->name;
             // (A reservation of one width taken up by a store of the other is nothing a program may do.)
@@ -1002,6 +1006,8 @@ struct fuzzer {
         }
         for (u32 k = 0; k < 2; ++k) cpu.regs.gpr[INDICES + k] = r.chance(50) ? 16 * r.below(16) : r.below(256);
         for (u32 k = 0; k < 32; ++k) cpu.regs.fpr[k] = std::bit_cast<u64>(number(r));
+        // (No arithmetic writes these: FPSCR's last field, a rounding mode, now and then with NI.)
+        for (u32 k = 28; k < 32; ++k) cpu.regs.fpr[k] = r.below(4) | (r.chance(10) ? 4 : 0);
         for (u32 k = 0; k < 128; ++k)
             for (u32 &w : cpu.regs.vr[k].w)
                 switch (r.below(4)) {
@@ -1215,6 +1221,11 @@ struct fuzzer {
             *reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&got) + e.L.leave) = reinterpret_cast<u64>(leaves) + LEAVES / 2 - reinterpret_cast<u64>(e.rs);
         }
         const host_rounding rounding(0);
+#if defined(__x86_64__)
+        // (As engine::enter leaves it: native code changes the host's rounding with FPSCR[RN], and its thread's record.)
+        auto &thread = PPC::ci::engine::thread_state();
+        thread.rounding = 0, thread.fpcr = _mm_getcsr(), e.rs->thread = &thread;
+#endif
         std::string problem;
         if (!enter(got, *nb) && !faulted) {
             char text[160];
