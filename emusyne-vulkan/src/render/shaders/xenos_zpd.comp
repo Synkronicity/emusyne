@@ -8,7 +8,9 @@
 // A step: (kind, a, endian, extra).
 //   kind 0: a draw's samples, query a's result, added.
 //   kind 1: extra samples (a) added: a draw past the batch's pool, counted as visible.
-//   kind 2: a query block at byte a (in the bound window), its extra samples added first.
+//   kind 2: a query block at byte a (in the bound window), its extra samples added first. Bits 2 on of `endian`: where in Steps its
+//           eight words stand as they were at the event (0: nowhere): one that has changed since is the game's again, and left alone. A
+//           word that reads as the marker is no change: whoever marks a block waits for its result.
 // After any addition by kind 1 or 2: a count whose word, as the CPU reads it, would be Direct3D's
 // "not yet written" marker (0xFFFFFEED) goes one higher.
 layout(local_size_x = 1) in;
@@ -16,7 +18,8 @@ layout(local_size_x = 1) in;
 layout(std430, set = 0, binding = 0) readonly buffer Steps { uvec4 steps[]; } plan;
 // The counted draws' results, then (from pc.counts_at) each block's count as written (XBOX360_ZPD_VERIFY).
 layout(std430, set = 0, binding = 1) buffer Results { uvec2 samples[]; } results;
-layout(std430, set = 0, binding = 2) buffer Running { uvec2 count; } running;
+layout(std430, set = 0, binding = 2) buffer Running { uvec2 count; uint left_out, left_zero; uint cases[]; } running;
+const uint CASES = 20u, CASE_WORDS = 17u; // (ZPD_CASES, ZPD_CASE_WORDS)
 layout(std430, set = 0, binding = 3) buffer Ram { uint words[]; } ram;
 layout(std430, set = 0, binding = 3) buffer Ram4 { uvec4 quads[]; } ram4;
 
@@ -58,6 +61,28 @@ void main() {
         results.samples[pc.counts_at + written++] = count;
         const uint w = (s.y - pc.window) >> 2;
         if (s.y < pc.window || w + 8u > pc.words) continue;
+        const uint was = s.z >> 2;
+        if (was != 0u) {
+            bool same = true;
+            uint any = 0u, now[8];
+            for (uint k = 0u; k < 8u; ++k) {
+                now[k] = ram.words[w + k];
+                any |= now[k];
+                same = same && (now[k] == plan.steps[was + (k >> 2)][k & 3u] || now[k] == 0xedfeffffu);
+            }
+            if (!same) {
+                const uint n = running.left_out++;
+                if (any == 0u) ++running.left_zero;
+                if (n < CASES) {
+                    running.cases[n * CASE_WORDS] = s.y;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        running.cases[n * CASE_WORDS + 1u + k] = plan.steps[was + (k >> 2)][k & 3u];
+                        running.cases[n * CASE_WORDS + 9u + k] = now[k];
+                    }
+                }
+                continue;
+            }
+        }
         // Total and Z pass the count (the A words); B, Z fail and stencil fail 0. As the GPU's one
         // burst: aligned, two 16-byte stores, the words no reader waits on first, then the pass
         // counts with word 7 (Dishonored waits on words 4 and 7); else word by word, the pass

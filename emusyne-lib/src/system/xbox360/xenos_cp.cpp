@@ -84,6 +84,7 @@ void core::reset() {
     batch_resolves = false;
     zpd_count = zpd_draws = 0;
     zpd_open = zpd_missed = zpd_unhanded = false;
+    zpd_waiting.clear();
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     keep_resolves = !(test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '1');
     keep_paused = false;
@@ -208,6 +209,9 @@ bool core::flush_batch(u32 why) {
     renderer_call_ticks[1].fetch_add(f1 - f0, std::memory_order_relaxed);
     commands.clear();
     batch_resolves = false;
+    if (zpd_unhanded)
+        for (zpd_wait &w : zpd_waiting)
+            if (!w.job) w.job = pending_job;
     zpd_unhanded = false;
     resolves_held = 0;
     return true;
@@ -1560,6 +1564,18 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     z.zpd_endian = block & 3;
                     z.zpd_extra = zpd_missed ? SAMPLES : 0;
                     z.zpd_frame = static_cast<u32>(frame.load(std::memory_order_relaxed));
+                    // XBOX360_ZPD_COMPARE=0: written whatever stands there.
+                    static const bool compare = !(test_env("XBOX360_ZPD_COMPARE") && test_env("XBOX360_ZPD_COMPARE")[0] == '0');
+                    std::erase_if(zpd_waiting, [&](const zpd_wait &w) { return w.job && (!renderer.finished || renderer.finished(renderer.context, w.job)); });
+                    z.zpd_compare = compare && u64{at} + 32 <= port.ram_size &&
+                                    std::none_of(zpd_waiting.begin(), zpd_waiting.end(), [&](const zpd_wait &w) { return w.at < at + 32 && at < w.at + 32; });
+                    if (z.zpd_compare) {
+                        // (Read as the CP reads: what a kept resolve still owes these bytes is in RAM then.)
+                        for (u32 n = 0, v = 0; n < 8; ++n)
+                            if (!ram_read((block & ~3u) + 4 * n, v, why, why_size)) return false;
+                        std::memcpy(z.zpd_was.data(), port.ram + at, 32);
+                    }
+                    zpd_waiting.push_back({at, 0});
                     commands.push_back(std::move(z));
                     zpd_open = zpd_unhanded = jobs_unsettled = true;
                     zpd_missed = false;
