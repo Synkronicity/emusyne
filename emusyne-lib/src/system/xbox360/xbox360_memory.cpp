@@ -461,7 +461,11 @@ bool core::take_back(u32 begin, u32 end) {
     // XBOX360_TAKE_WAIT=0: only a submission in flight waited for (as to 2026-12-16); anything else, the whole copies released.
     static const bool patient = !test_env("XBOX360_TAKE_WAIT") || test_env("XBOX360_TAKE_WAIT")[0] != '0';
     using port = XENOS::renderer_port;
-    const u64 began = machine_lock::ticks();
+    // Made again after its thread gave its turn away (pass_turn): one wait still, from its beginning.
+    const u32 waiter = kept_direction != 2 && tls_cpu && tls_cpu->regs.pir < THREADS ? tls_cpu->regs.pir : THREADS;
+    const bool again = waiter < THREADS && take_since[waiter] && take_of[waiter] == begin && machine_lock::ticks() - take_since[waiter] < host_clock.counter_hz / 10;
+    const u64 began = again ? take_since[waiter] : machine_lock::ticks();
+    if (waiter < THREADS) take_since[waiter] = 0;
     bool handed = false, asked = false;
     // XBOX360_TAKE_LOG=from,to: each that waited in those frames: who, its pages, how long, and what for.
     static const std::array<u64, 2> log_frames = [] {
@@ -516,6 +520,7 @@ bool core::take_back(u32 begin, u32 end) {
         }
         ++note.rounds, note.flights += !coming;
         give_way();
+        if (!coming) pass_turn(begin, wait_for, began);
         if (coming) std::this_thread::sleep_for(std::chrono::microseconds(50));
         else r.wait_finished(r.context, wait_for, 250);
     }
@@ -545,6 +550,30 @@ void core::give_way() {
         return;
     }
     gave_way.fetch_add(1, std::memory_order_relaxed);
+    throw PPC::interrupt_taken{};
+}
+
+// The core's turn to its other thread, where that has work: this one parks for a moment (as native_call::yield_now's does), its
+// access abandoned, and makes it again after. Waiting here, it would hold the one host thread the two share: Far Cry 3 has three
+// threads, one a core, read the same small resolve each picture and wait 10 to 14 ms for it, and nothing else of the game ran.
+// It is passed by till that batch is done (free_turn). Not with interrupts off: what it holds then, the other may spin for.
+// XBOX360_TAKE_PARK_US: how often the batch is asked for (250; 0: no parks).
+void core::pass_turn(u32 begin, u64 submission, u64 began) {
+    static const u64 us = test_env("XBOX360_TAKE_PARK_US") ? std::strtoull(test_env("XBOX360_TAKE_PARK_US"), nullptr, 0) : 250;
+    PPC::core *const c = tls_cpu;
+    if (!us || !core_mode || kept_direction == 2 || !c || !c->abandonable || !(c->regs.msr & PPC::MSR_EE) || !free_running.load(std::memory_order_acquire)) return;
+    const u32 t = c->regs.pir;
+    if (t >= THREADS || !shares_core(t) || tls_core != static_cast<int>(worker_of(t)) || park_until[t]) return;
+    if (!core_runnable[t ^ 1] && !free_bells[t ^ 1].rung.load(std::memory_order_seq_cst)) return;
+    const u64 now = host_clock.counter();
+    park_began[t] = now;
+    take_look = host_clock.counter_hz * us / 1'000'000;
+    park_until[t] = now + take_look;
+    take_since[t] = began, take_of[t] = begin, take_wait[t] = submission;
+    yield_parked.fetch_or(1u << t, std::memory_order_seq_cst);
+    ci.leave_soon();
+    c->regs.pc = c->cia;
+    turns_passed.fetch_add(1, std::memory_order_relaxed);
     throw PPC::interrupt_taken{};
 }
 
