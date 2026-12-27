@@ -1772,7 +1772,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             // later ask may take its place.
             const pending_list::answer here = unsettled_list->about(address, bytes);
             const auto links = [&](const pending_surface &p) {
-                return p.picture && pictured_as(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                // (No rectangles: something else was resolved, or exported, over its bytes since.)
+                return p.picture && p.rects_n && pictured_as(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
                        !p.rect_x && !p.rect_y && width == p.rect_w && height == p.rect_h && ((c[1] >> 6) & 3) == p.endian;
             };
             if (!here.more) {
