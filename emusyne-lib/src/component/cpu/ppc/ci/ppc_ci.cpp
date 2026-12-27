@@ -3605,6 +3605,7 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
     // so, a test's).
     static const bool chain = std::getenv("XBOX360_COVER_CHAIN") && std::getenv("XBOX360_COVER_CHAIN")[0] == '1';
     const bool changed = chain || (why != gone::COVER && why != gone::MAPPING);
+    if (chain) word = ~0u;
     built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
     if (changed) ++page_generation[physical_page];
     // The page's mark for traces goes down only where none through it stays, and never for a moment else: holds_code asks without the

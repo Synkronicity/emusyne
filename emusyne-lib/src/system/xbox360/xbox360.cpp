@@ -6320,6 +6320,25 @@ u32 core::finish_frame() {
             }
     }
     if (test_env("XBOX360_TRAP")) arm_traps();
+    // XBOX360_DROP_AT=frame,address (a test's): the native code that holds the instruction there dropped once, as where the machine
+    // puts a call of its own into the guest's code; the word stays. (What a wait loop found at a bad moment costs, at the same moment
+    // in every run.)
+    if (static const char *const drop = test_env("XBOX360_DROP_AT"); drop) {
+        static bool dropped = false;
+        const char *const comma = std::strchr(drop, ',');
+        if (comma && !dropped && frames >= std::strtoull(drop, nullptr, 0)) {
+            PPC::core *const was = running;
+            if (!tls_cpu) running = &threads[0];
+            const translation t = translate(std::strtoull(comma + 1, nullptr, 16), access::fetch);
+            running = was;
+            if (t.what == translation::kind::ram && t.physical + 4 <= RAM_SIZE) {
+                dropped = true;
+                ci.invalidate_word(static_cast<u32>(t.physical));
+                if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
+                std::fprintf(stderr, "[xbox360] frame %llu: the native code of %s dropped (XBOX360_DROP_AT)\n", static_cast<unsigned long long>(frames), comma + 1);
+            }
+        }
+    }
     // XBOX360_PEEK=frame,address:bytes[,address:bytes...] (a debugging aid): at that frame's end each range of guest virtual
     // memory, translated as thread 0 sees it, written to XBOX360_PEEK_DIR (or the working folder) as <address>.bin, to read
     // the code a back chain names (big-endian words, as RAM holds them). A word that does not translate is written as zero
