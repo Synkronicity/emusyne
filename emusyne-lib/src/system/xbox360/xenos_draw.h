@@ -1062,6 +1062,8 @@ struct renderer_port {
     // The renderer counts occlusion queries' samples (render_command::count, kind::zpd): it writes
     // each query block's running counts once the draws before it are done. Else the CP writes them.
     bool counts_samples{};
+    // The renderer keeps the formats of texture_bc as blocks: they are counted so (texture_index).
+    bool keeps_blocks{};
 };
 
 // Records the draw or resolve the register file describes (RB_MODECONTROL). `recorded` false where
@@ -1394,6 +1396,7 @@ struct texture_index {
     }
     // The decoded bytes the renderer may hold before the least recently used go.
     static constexpr u64 LIMIT = u64{1} << 30;
+    bool blocks{}; // (renderer_port::keeps_blocks)
 };
 
 // `pending`: resolves not in RAM yet; where the command reads their bytes it is linked to their

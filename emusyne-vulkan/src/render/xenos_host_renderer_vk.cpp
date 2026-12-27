@@ -64,6 +64,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
     cp->renderer.take_back = &take_back_hook;
     cp->renderer.wait_finished = &wait_finished_hook;
     cp->renderer.counts_samples = true;
+    cp->renderer.keeps_blocks = worker->settled_renderer().keeps_blocks();
     {
         std::lock_guard guard(display_lock);
         displays = {};

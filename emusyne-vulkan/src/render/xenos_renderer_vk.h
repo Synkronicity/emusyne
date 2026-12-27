@@ -141,7 +141,9 @@ private:
         size_t bytes() const {
             const u32 texel = format == VK_FORMAT_R8_UNORM ? 1 : format == VK_FORMAT_R8G8_UNORM ? 2 : format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
                               : format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R16G16B16A16_UNORM || format == VK_FORMAT_R32G32_SFLOAT ? 8 : 4;
-            return size_t{width} * height * texel * samples * (levels > 1 ? 4 : 3) / 3;
+            const bool half = format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || format == VK_FORMAT_BC4_UNORM_BLOCK;
+            const bool one = format == VK_FORMAT_BC2_UNORM_BLOCK || format == VK_FORMAT_BC3_UNORM_BLOCK || format == VK_FORMAT_BC5_UNORM_BLOCK;
+            return (size_t{width} * height * texel * samples * (levels > 1 ? 4 : 3) / 3) >> (half ? 3 : one ? 2 : 0);
         }
     };
     // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
@@ -854,6 +856,12 @@ private:
     static constexpr u64 TEXTURE_IDLE = 4096;
     static constexpr size_t TEXTURE_CACHE_LIMIT = size_t{1} << 30;
     void trim_textures();
+    // DXT1, 2/3, 4/5, DXT5A and DXN uploaded as BC1 to BC5 (X::texture_bc), a quarter or an eighth of their RGBA8, where the device
+    // samples and filters them. XBOX360_BC_TEXTURES=0: decoded by the CPU.
+    bool block_textures{};
+public:
+    [[nodiscard]] bool keeps_blocks() const { return block_textures; }
+private:
     // Each resolve destination's last 8:8:8:8 picture (keep_picture), by its address: a draw's
     // texture linked to a resolve not yet in RAM (texture_links) reads it.
     // A picture: its image, and a view of it with red and blue swapped, bound where its resolve

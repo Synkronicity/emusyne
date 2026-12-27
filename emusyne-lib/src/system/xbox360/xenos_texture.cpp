@@ -315,6 +315,19 @@ static void decode_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u
         }
 }
 
+void untile_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 x, u32 y, u32 width, u32 height, u32 endian, bool tiled, u8 *out) {
+    const u32 log2 = block_bytes_log2(format), block = 1u << log2, blocks_wide = (pitch + 3) / 4;
+    for (u32 by = y / 4; by * 4 < y + height; ++by)
+        for (u32 bx = x / 4; bx * 4 < x + width; ++bx, out += block) {
+            const u32 index = tiled ? tiled_offset_2d(bx, by, blocks_wide, log2) : by * blocks_wide + bx;
+            const size_t at = size_t{index} << log2;
+            u32 w[4]{};
+            if (at + block <= size) std::memcpy(w, bytes + at, block);
+            for (u32 i = 0; i < block / 4; ++i) w[i] = swap_word(w[i], endian);
+            std::memcpy(out, w, block);
+        }
+}
+
 void decode_compressed(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled,
                        u32 *out) {
     report_unmodelled("xbox360 Xenos GPU",
