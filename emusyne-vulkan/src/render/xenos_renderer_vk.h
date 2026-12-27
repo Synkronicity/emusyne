@@ -930,9 +930,10 @@ private:
         // Or its pixels the destination's picture's (pictures: the same pixels at the same place, until the next resolve
         // into it): read by the direct pass, no buffer held.
         VkImageView picture{};
-        std::array<u8, 48> push{};
+        std::array<u8, 52> push{};
         u32 groups_x{}, groups_y{};
         u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
+        u32 picture_x{}, picture_y{}; // where the destination's origin lies in the picture (a strip's, in its surface's)
         u32 extent{}; // the bytes it writes: [dest, dest + extent)
     };
     struct gpu_memory {
@@ -969,7 +970,7 @@ private:
     bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo = 0, u64 hi = ~0ull);
     // Every copy with a put-off encode reading this picture: its put-off encodes run (before the picture is remade, or
     // written by a resolve whose bytes are not kept).
-    bool flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture);
+    bool flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture, u32 x, u32 y, u32 w, u32 h);
     // Whether an encode put off reads that picture's image.
     [[nodiscard]] bool picture_read(VkImageView picture) const;
     // XBOX360_PICTURE_ENCODES (test switches): 0 a pictured resolve's bytes made at once from the target; 2 made at once
@@ -1087,7 +1088,7 @@ private:
     std::array<VkPipeline, 2> view_picture_pipelines{};
     bool view_pictures{};
     u64 view_pictures_made{}, view_pictures_same{};
-    u64 strips_joined{};
+    u64 strips_joined{}, strips_alone{}, strips_unplaced{}; // copied on into their surface's picture; into that alone; with none there
     u32 unpack_family{VK_QUEUE_FAMILY_IGNORED}; // the queue family 2x depth is handed to before it is read (target_barrier)
     bool direct_resolves{}, direct_decodes{};
     // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.

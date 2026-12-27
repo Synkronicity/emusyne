@@ -488,6 +488,8 @@ struct command_fields {
     // Its rectangle is also part of a pending resolve's picture (place_strip): that surface's address + 1 (0: none), and where
     // this destination's origin lies in it.
     u32 strip_of{}, strip_x{}, strip_y{};
+    bool strip_only{}; // it goes into that picture alone: no texture has begun at its own address (core::strips_wanted)
+    u32 strip_wanted{}; // a draw's: the address + 1 of such a strip that one of its textures begins at (0: none)
     // A resolve that also writes its rectangle into the renderer's GPU copy of its destination
     // (memory[0]'s address and extent), as its retirement writes RAM; `chain`: its destination
     // overlaps pending resolves' (all GPU-kept), whose copies it joins into one region over their
@@ -747,6 +749,7 @@ struct pending_surface {
     u32 begin{}, end{};
     u32 pitch{}, height{}, rect_x{}, rect_y{}, rect_w{}, rect_h{}, endian{};
     bool picture{}, is_float{};
+    bool spared{}; // a strip without a picture of its own (render_command::strip_only)
     // Its bytes are not its picture's: samples averaged and the bytes made of them at once, where the picture is the
     // host's own resolve of them, a step of 255 apart in some ties (an encode put off converts the picture instead).
     // Or an earlier resolve's in the same picture were so.
