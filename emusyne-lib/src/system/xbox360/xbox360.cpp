@@ -1984,6 +1984,12 @@ void core::free_stop() {
                      static_cast<unsigned long long>(k[1].load()), static_cast<unsigned long long>(k[2].load()), static_cast<unsigned long long>(k[3].load()),
                      static_cast<unsigned long long>(k[4].load()), static_cast<unsigned long long>(k[5].load()), kept_count.load(),
                      static_cast<unsigned long long>(XENOS::textures_gathered.load()));
+        if (xenos_gpu.cp.exports_kept) {
+            std::fprintf(stderr, "[xbox360] memory exports kept on the GPU, for draws that sample them: %llu, %llu of them into a copy that held their old "
+                                 "bytes; %llu put into RAM after all\n",
+                         static_cast<unsigned long long>(xenos_gpu.cp.exports_kept), static_cast<unsigned long long>(xenos_gpu.cp.exports_in_place),
+                         static_cast<unsigned long long>(xenos_gpu.cp.exports_released));
+        }
         std::fprintf(stderr, "[xbox360] kept pages taken back alone: %llu; %llu accesses ran on from the last one's, %llu pages taken ahead for them; "
                              "the most accesses in a frame %u (frame %llu)\n",
                      static_cast<unsigned long long>(pages_taken_back.load()), static_cast<unsigned long long>(takes_run_on.load()),

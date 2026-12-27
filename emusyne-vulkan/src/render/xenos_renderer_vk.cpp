@@ -403,6 +403,14 @@ std::pair<u64, u64> place_resolve(std::map<u32, V> &copies, u32 base, u32 need, 
     return {lo, hi};
 }
 
+// Whether a memory export takes over the end of the kept copy at `base` (render_command::export_over): the copy goes on as what
+// lies before the export's destination, which begins on a page of its own (core::leave_to_export).
+bool export_cuts(const X::render_command &c, u32 base, u32 size) {
+    const u64 end = u64{base} + size;
+    return base < c.export_begin && end > c.export_begin && end <= u64{c.export_begin} + c.export_bytes &&
+           std::ranges::any_of(c.export_over, [&](const auto &o) { return o.first < end && o.second > c.export_begin; });
+}
+
 // XBOX360_RENDER_JITTER=permille,max_us,seed: random pauses on the render worker, before a batch is
 // recorded and before one retires (as XBOX360_JITTER's in the CPU threads' turns), for timing hangs.
 void render_jitter() {
@@ -754,23 +762,27 @@ void xenos_renderer::say_memory(const char *when) const {
     vmaGetHeapBudgets(vk->allocator, budgets);
     const VkPhysicalDeviceMemoryProperties *properties = nullptr;
     vmaGetMemoryProperties(vk->allocator, &properties);
-    u64 held = 0, blocks = 0, count = 0;
+    u64 held = 0, blocks = 0, count = 0, block_count = 0;
     for (u32 h = 0; h < properties->memoryHeapCount; ++h)
-        held += budgets[h].statistics.allocationBytes, blocks += budgets[h].statistics.blockBytes, count += budgets[h].statistics.allocationCount;
+        held += budgets[h].statistics.allocationBytes, blocks += budgets[h].statistics.blockBytes, count += budgets[h].statistics.allocationCount,
+            block_count += budgets[h].statistics.blockCount;
     size_t pooled_images = 0, idle_images = 0, idle_buffers = 0, target_bytes = 0, copies = 0, vertices = 0;
     for (const auto &[key, pool] : image_pool)
         for (const auto &i : pool) pooled_images += i.bytes(), ++idle_images;
     for (const auto &[key, pool] : buffer_pool) idle_buffers += pool.size();
     for (const auto &[key, t] : targets) target_bytes += size_t{t.img.width} * t.img.height * t.img.samples * (t.depth ? 5 : t.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t.img.format == TARGET_FORMAT || t.img.format == PACKED10_FORMAT || t.img.format == VK_FORMAT_R32_SFLOAT ? 4 : 8);
     for (const auto &[base, m] : memories) copies += m.size;
+    size_t picture_bytes = 0;
+    for (const auto &[at, k] : pictures) picture_bytes += k.img.bytes() * (k.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : k.img.format == VK_FORMAT_R16G16B16A16_SFLOAT || k.img.format == VK_FORMAT_R16G16B16A16_UNORM ? 2 : 1);
     kept_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
     kept_index_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
-    std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
-                         "idle pools %zu MB (%zu images of %zu MB, %zu buffers), EDRAM targets %zu MB (%zu), resolves' copies %zu MB (%zu), vertices and indices %zu MB; "
+    std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of %llu blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
+                         "idle pools %zu MB (%zu images of %zu MB, %zu buffers), resolves' pictures %zu MB (%zu), EDRAM targets %zu MB (%zu), resolves' copies %zu MB (%zu), vertices and indices %zu MB; "
                          "pipelines %zu, shaders %zu\n",
                  when, static_cast<unsigned long long>(held >> 20), static_cast<unsigned long long>(count), static_cast<unsigned long long>(blocks >> 20),
+                 static_cast<unsigned long long>(block_count),
                  texture_cache_bytes >> 20, texture_cache.size(), static_cast<unsigned long long>(decode_cache_bytes >> 20), decode_cache.size(), pooled_bytes >> 20,
-                 idle_images, pooled_images >> 20, idle_buffers, target_bytes >> 20, targets.size(), copies >> 20, memories.size(), vertices >> 20, pipelines.size(), modules.size());
+                 idle_images, pooled_images >> 20, idle_buffers, picture_bytes >> 20, pictures.size(), target_bytes >> 20, targets.size(), copies >> 20, memories.size(), vertices >> 20, pipelines.size(), modules.size());
 }
 
 // Something could not be made: said, with what the device holds, and the pools' idle buffers and images freed for another try.
@@ -792,9 +804,9 @@ bool xenos_renderer::make_room(const char *what, VkResult r) {
         std::fprintf(stderr, "[xenos renderer] %s could not be made (VkResult %d); the pools' %zu MB freed for another try;%s %zu EDRAM targets, %zu viewed images\n", what,
                      static_cast<int>(r), pooled >> 20, heaps.c_str(), targets.size(), viewed_images.size());
     }
-    if (buffer_pool.empty() && image_pool.empty()) return false;
-    drain_pools();
-    return true;
+    const bool some = !buffer_pool.empty() || !image_pool.empty() || releasing();
+    drain_pools(); // (waits for what is on its way back)
+    return some;
 }
 
 bool xenos_renderer::pool_room(size_t bytes) {
@@ -811,13 +823,12 @@ bool xenos_renderer::pool_room(size_t bytes) {
         if (is) {
             image &i = is->front();
             pooled_bytes -= i.bytes();
-            if (i.view) destroy_view(i.view);
-            vmaDestroyImage(vk->allocator, i.handle, i.allocation);
+            release({i}, {});
             is->erase(is->begin());
         } else if (bs) {
             buffer &b = bs->front();
             pooled_bytes -= static_cast<size_t>(b.size);
-            vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+            release({}, {b});
             bs->erase(bs->begin());
         } else {
             return false;
@@ -831,7 +842,7 @@ void xenos_renderer::free_buffer(buffer &b) {
     if (!b.handle) return;
     if (b.usage && pool_room(static_cast<size_t>(b.size))) {
         pooled_bytes += static_cast<size_t>(b.size);
-        b.pooled_at = ++pool_clock;
+        b.pooled_at = ++pool_clock, b.pooled_in = batch_number;
         buffer_pool[{b.usage, b.size}].push_back(b);
         ++pool_counts[2];
     } else {
@@ -888,7 +899,13 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
         ii.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
-    if (VkResult r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr); r != VK_SUCCESS) {
+    if (sampled_memory && !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) aci.pool = sampled_memory;
+    VkResult r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr);
+    if (r != VK_SUCCESS && aci.pool) { // (larger than a block, or of a type it has not)
+        aci.pool = VK_NULL_HANDLE;
+        r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr);
+    }
+    if (r != VK_SUCCESS) {
         char what[128];
         std::snprintf(what, sizeof what, "an image of %ux%u, format %d, %d samples, %u levels (usage %x)", width, height, static_cast<int>(format), static_cast<int>(samples), levels, usage);
         if (!make_room(what, r)) return false;
@@ -960,7 +977,7 @@ void xenos_renderer::free_image(image &i) {
     static const bool pool_mips = !(std::getenv("XBOX360_POOL_MIPS") && std::getenv("XBOX360_POOL_MIPS")[0] == '0'); // =0 (a test switch): none with mip levels
     if (i.view && i.width && (i.levels == 1 || pool_mips) && pool_room(bytes)) {
         pooled_bytes += bytes;
-        i.pooled_at = ++pool_clock;
+        i.pooled_at = ++pool_clock, i.pooled_in = batch_number;
         image_pool[{i.width, i.height, i.format, i.samples, i.usage, i.levels}].push_back(i);
     } else {
         if (i.view) destroy_view(i.view);
@@ -1017,6 +1034,10 @@ struct xenos_renderer::texel_helpers {
         }
         work.notify_one();
     }
+    bool busy() {
+        const std::lock_guard held(lock);
+        return running || !queue.empty();
+    }
     void finish() {
         std::unique_lock held(lock);
         while (!queue.empty()) one(held);
@@ -1035,6 +1056,39 @@ void xenos_renderer::drain_pools() {
         }
     image_pool.clear();
     pooled_bytes = 0;
+    if (releaser) releaser->finish();
+}
+
+bool xenos_renderer::releasing() const { return releaser && releaser->busy(); }
+
+void xenos_renderer::release(std::vector<image> &&images, std::vector<buffer> &&buffers) {
+    for (auto &i : images)
+        if (i.view) destroy_view(i.view);
+    if (!releaser) releaser = std::make_shared<texel_helpers>(1);
+    releaser->put([allocator = vk->allocator, images = std::move(images), buffers = std::move(buffers)] {
+        for (const auto &i : images) vmaDestroyImage(allocator, i.handle, i.allocation);
+        for (const auto &b : buffers) vmaDestroyBuffer(allocator, b.handle, b.allocation);
+    });
+}
+
+void xenos_renderer::trim_pools() {
+    u32 left = POOL_TRIM_MOST;
+    std::vector<image> images;
+    std::vector<buffer> buffers;
+    // (Each pool's longest pooled are its first.)
+    const auto trim = [&](auto &pools, auto &out, auto &&bytes) {
+        for (auto it = pools.begin(); it != pools.end() && left;) {
+            auto &pool = it->second;
+            size_t n = 0;
+            for (; n < pool.size() && left && pool[n].pooled_in + pool_idle < batch_number; ++n, --left, ++pool_idled)
+                pooled_bytes -= bytes(pool[n]), out.push_back(pool[n]);
+            pool.erase(pool.begin(), pool.begin() + static_cast<std::ptrdiff_t>(n));
+            it = pool.empty() ? pools.erase(it) : std::next(it);
+        }
+    };
+    trim(image_pool, images, [](const image &i) { return i.bytes(); });
+    trim(buffer_pool, buffers, [](const buffer &b) { return static_cast<size_t>(b.size); });
+    if (!images.empty() || !buffers.empty()) release(std::move(images), std::move(buffers));
 }
 
 bool xenos_renderer::make_slice(u32 bytes, kept_buffer &k) {
@@ -1426,6 +1480,34 @@ bool xenos_renderer::setup(vk_context *context) {
     if (const char *mb = std::getenv("XBOX360_DECODE_CACHE_MB")) decode_cache_budget = std::strtoull(mb, nullptr, 10) << 20;
     if (const char *lazy = std::getenv("XBOX360_LAZY_ENCODE")) lazy_encodes = lazy[0] != '0';
     verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
+    if (vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !(std::getenv("XBOX360_IMAGES_LARGE_HEAP") && std::getenv("XBOX360_IMAGES_LARGE_HEAP")[0] == '0')) {
+        const VkPhysicalDeviceMemoryProperties *m = nullptr;
+        vmaGetMemoryProperties(vk->allocator, &m);
+        VkDeviceSize local = 0;
+        u32 largest = 0;
+        for (u32 h = 0; h < m->memoryHeapCount; ++h) {
+            if (m->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) local = std::max(local, m->memoryHeaps[h].size);
+            if (m->memoryHeaps[h].size > m->memoryHeaps[largest].size) largest = h;
+        }
+        if (local < (VkDeviceSize{1} << 30) && m->memoryHeaps[largest].size > local) {
+            u32 types = 0;
+            for (u32 t = 0; t < m->memoryTypeCount; ++t)
+                if (m->memoryTypes[t].heapIndex == largest) types |= 1u << t;
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.imageType = VK_IMAGE_TYPE_2D, ii.format = VK_FORMAT_R8G8B8A8_UNORM, ii.extent = {64, 64, 1}, ii.mipLevels = ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT, ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VmaAllocationCreateInfo aci{};
+            aci.usage = VMA_MEMORY_USAGE_AUTO, aci.memoryTypeBits = types;
+            VmaPoolCreateInfo pool{};
+            pool.blockSize = VkDeviceSize{32} << 20;
+            if (vmaFindMemoryTypeIndexForImageInfo(vk->allocator, &ii, &aci, &pool.memoryTypeIndex) != VK_SUCCESS ||
+                vmaCreatePool(vk->allocator, &pool, &sampled_memory) != VK_SUCCESS)
+                sampled_memory = VK_NULL_HANDLE;
+            else
+                std::fprintf(stderr, "[xenos renderer] the device's own heap is %llu MB: sampled images in blocks of 32 MB in heap %u (%llu MB), memory type %u\n",
+                             static_cast<unsigned long long>(local >> 20), largest, static_cast<unsigned long long>(m->memoryHeaps[largest].size >> 20), pool.memoryTypeIndex);
+        }
+    }
     pool_log = std::getenv("XBOX360_POOL_LOG") != nullptr;
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
                                                                                                : VK_FORMAT_D24_UNORM_S8_UINT;
@@ -1962,6 +2044,8 @@ void xenos_renderer::teardown() {
         finished_submission = 0;
     }
     drain_pools();
+    releaser.reset();
+    if (sampled_memory) vmaDestroyPool(vk->allocator, std::exchange(sampled_memory, VK_NULL_HANDLE)); // (its images are all gone)
     if (idle_fence) vkDestroyFence(device, idle_fence, nullptr), idle_fence = VK_NULL_HANDLE;
     for (auto &slot : slots) {
         if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
@@ -5594,6 +5678,7 @@ void xenos_renderer::retire(in_flight &slot) {
     slot.made.views.clear();
     slot.made.buffers.clear();
     slot.made.images.clear();
+    if (pool_idle && batch_number % POOL_TRIM_EVERY == 0) trim_pools();
     slot.used = false;
     completed = slot.number;
     finished_submission.store(completed, std::memory_order_release);
@@ -6710,10 +6795,23 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 note_range_write(w);
             } else note_range_write({.begin = static_cast<u32>(lo), .end = static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), .serial = walked_writes});
         }
+        if (c.what == X::render_command::kind::memory_export && c.keep) {
+            ++walked_version;
+            const auto [lo, hi] = place_resolve(walked, c.export_begin, c.export_bytes, true, walked_joined);
+            walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
+            walked_reach = std::max<u64>(walked_reach, hi - lo);
+            const bool in_place = walked_joined.size() == 1 && walked_joined[0].first == lo && walked_joined[0].second.size == hi - lo;
+            note_range_write({.begin = in_place ? c.export_begin : static_cast<u32>(lo),
+                              .end = in_place ? c.export_begin + c.export_bytes : static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), .serial = walked_writes});
+        }
         // (A memory export's that takes over the copies within its destination: run_export frees them.)
         if (!c.export_over.empty() &&
             std::erase_if(walked, [&](const auto &w) { return w.first >= c.export_begin && u64{w.first} + w.second.size <= u64{c.export_begin} + c.export_bytes; }))
             ++walked_version;
+        // (And cuts off one that ends within it.)
+        if (!c.export_over.empty())
+            for (auto &[b, w] : walked)
+                if (export_cuts(c, b, w.size)) w.size = c.export_begin - b, ++walked_version;
         if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
@@ -7646,7 +7744,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // (Where that walk is all the driver does for it, none: host_barriers, in setup.)
     bool host_reads = false;
     // A compute pass's descriptor set: its storage buffers at bindings 0 on.
-    const auto compute_set = [&](VkDescriptorSetLayout set_layout_of, std::initializer_list<VkBuffer> buffers) -> VkDescriptorSet {
+    // (`last_at`, `last_bytes`: the last one's part bound.)
+    const auto compute_set = [&](VkDescriptorSetLayout set_layout_of, std::initializer_list<VkBuffer> buffers, VkDeviceSize last_at = 0,
+                                 VkDeviceSize last_bytes = VK_WHOLE_SIZE) -> VkDescriptorSet {
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dai.descriptorPool = slot.pool;
         dai.descriptorSetCount = 1;
@@ -7658,6 +7758,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         u32 i = 0;
         for (VkBuffer b : buffers) {
             infos[i] = {b, 0, VK_WHOLE_SIZE};
+            if (i + 1 == buffers.size()) infos[i].offset = last_at, infos[i].range = last_bytes;
             writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &infos[i], nullptr};
             ++i;
         }
@@ -7684,6 +7785,47 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // The view is the destination's picture (the resolve's pixels there once the caller has copied them, after the
         // encode is recorded or put off): the encode may be put off, reading it when it runs.
         bool put_off{};
+    };
+    // A copy just made or carried on for a resolve or a kept memory export, as [base, base + size): pages the CPU had taken back
+    // from the ones it carries on, RAM's bytes over the copy's (after everything before it in the batch that reads the copy).
+    const auto lay_taken = [&](const X::render_command &c, const gpu_memory &m, u32 base, u32 size) {
+        if (c.taken_pages.empty()) return;
+        memory_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (const auto &p : c.taken_pages) {
+            const u64 b = std::max<u64>(p.address, base), e = std::min<u64>(u64{p.address} + p.bytes.size(), u64{base} + size) & ~u64{3};
+            if (e > b) vkCmdUpdateBuffer(cb, m.bytes.handle, b - base, e - b, p.bytes.data() + (b - p.address));
+        }
+        memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    };
+    // Its pages' record, for take_back: the joined copies' carried over (their bytes in the new copy once this batch is done),
+    // the written range's own pages new.
+    const auto note_copy = [&](u64 serial, const gpu_memory &m, const std::vector<std::pair<u32, gpu_memory>> &joined, u32 base, u32 size, u32 dest, u32 need) {
+        const std::lock_guard held(kept_lock);
+        kept_copy k;
+        k.size = size;
+        k.bytes = m.bytes;
+        k.pages.resize(((u64{base} + size - 1) >> 12) - (base >> 12) + 1);
+        const bool in_place = joined.size() == 1 && joined[0].second.bytes.handle == m.bytes.handle;
+        for (const auto &[b, old] : joined)
+            if (const auto was = kept_copies.find(b); was != kept_copies.end()) {
+                for (size_t i = 0; i < was->second.pages.size(); ++i) {
+                    const auto &from = was->second.pages[i];
+                    auto &to = k.pages[(b >> 12) - (base >> 12) + i];
+                    to.serial = std::max(to.serial, from.serial);
+                    to.ready = in_place ? from.ready : m.writer;
+                    to.taken |= from.taken;
+                }
+                kept_copies.erase(was);
+            }
+        kept_copies.erase(base);
+        if (m.kept && size) {
+            const u64 end = std::min<u64>(u64{dest} + std::max(need, 1u), u64{base} + size);
+            for (u64 page = dest >> 12; page <= (end - 1) >> 12; ++page)
+                k.pages[page - (base >> 12)] = {serial, m.writer, false};
+            kept_copies.emplace(base, std::move(k));
+        }
     };
     // A resolve's rectangle encoded into its destination's GPU copy (made from the captured bytes,
     // or carried on from the pending resolves' before it: render_command::chain), as retire writes
@@ -7798,46 +7940,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         m.writer = submissions + 1; // the batch being recorded
         memories[base] = m;
-        // Pages the CPU had taken back from a copy this one carries on: RAM's bytes over it before the encode (after
-        // everything before it in the batch that reads the copy).
-        if (!c.taken_pages.empty()) {
-            memory_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            for (const auto &p : c.taken_pages) {
-                const u64 b = std::max<u64>(p.address, base), e = std::min<u64>(u64{p.address} + p.bytes.size(), u64{base} + size) & ~u64{3};
-                if (e > b) vkCmdUpdateBuffer(cb, m.bytes.handle, b - base, e - b, p.bytes.data() + (b - p.address));
-            }
-            memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-        }
-        {
-            // Its pages' record, for take_back: the joined copies' carried over (their bytes in the new copy once this
-            // batch is done), this resolve's own pages new.
-            const std::lock_guard held(kept_lock);
-            kept_copy k;
-            k.size = size;
-            k.bytes = m.bytes;
-            k.pages.resize(((u64{base} + size - 1) >> 12) - (base >> 12) + 1);
-            const bool in_place = joined.size() == 1 && joined[0].second.bytes.handle == m.bytes.handle;
-            for (const auto &[b, old] : joined)
-                if (const auto was = kept_copies.find(b); was != kept_copies.end()) {
-                    for (size_t i = 0; i < was->second.pages.size(); ++i) {
-                        const auto &from = was->second.pages[i];
-                        auto &to = k.pages[(b >> 12) - (base >> 12) + i];
-                        to.serial = std::max(to.serial, from.serial);
-                        to.ready = in_place ? from.ready : m.writer;
-                        to.taken |= from.taken;
-                    }
-                    kept_copies.erase(was);
-                }
-            kept_copies.erase(base);
-            if (m.kept && size) {
-                const u64 end = std::min<u64>(u64{dest} + std::max(need, 1u), u64{base} + size);
-                for (u64 page = dest >> 12; page <= (end - 1) >> 12; ++page)
-                    k.pages[page - (base >> 12)] = {c.serial, m.writer, false};
-                kept_copies.emplace(base, std::move(k));
-            }
-        }
+        lay_taken(c, m, base, size);
+        note_copy(c.serial, m, joined, base, size, dest, need);
         const u32 info = c.reg(CTX::RB_COPY_DEST_INFO);
         resolve_push push{};
         push.rect_x = c.rect_x;
@@ -8266,6 +8370,56 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         }
     };
+    // A memory export's destination that stays on the GPU (render_command::keep): in the copy it carries on, or one new over the
+    // union of those it overlaps or touches, as encode_resolve places a resolve's; its old bytes there for what it does not write.
+    const auto place_export = [&](const X::render_command &c, const std::vector<u8> &captured, buffer &dest, u32 &base) -> bool {
+        const u32 begin = c.export_begin, bytes = c.export_bytes;
+        std::vector<std::pair<u32, gpu_memory>> joined;
+        const auto [lo, hi] = place_resolve(memories, begin, bytes, true, joined);
+        base = static_cast<u32>(lo);
+        const u32 size = static_cast<u32>(hi - lo);
+        gpu_memory m{.size = size, .written = ++memory_writes, .serial = c.serial, .recorded = c.recorded_tick, .kept = true};
+        for (const auto &[b, old] : joined) {
+            m.serial = std::max(m.serial, old.serial);
+            if (old.recorded && (!m.recorded || old.recorded < m.recorded)) m.recorded = old.recorded;
+        }
+        const auto put_back = [&] {
+            for (auto &[b, old] : joined) memories[b] = std::move(old);
+            return false;
+        };
+        if (joined.size() == 1 && joined[0].first == base && joined[0].second.size == size) {
+            m.bytes = joined[0].second.bytes;
+            m.pending = std::move(joined[0].second.pending);
+            // Its put-off encodes that write there first (the rest stay put off).
+            if (!flush_encodes(cb, slot.pool, made, m, false, begin, u64{begin} + bytes)) return false;
+            memory_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        } else {
+            if (!make_buffer(std::max<VkDeviceSize>(size, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, m.bytes)) return put_back();
+            if (captured.size() == bytes) std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (begin - base), captured.data(), bytes);
+            else if (memory && memory->ram && u64{begin} + bytes <= memory->ram_size) std::memcpy(static_cast<u8 *>(m.bytes.mapped) + (begin - base), memory->ram + begin, bytes);
+            vmaFlushAllocation(vk->allocator, m.bytes.allocation, 0, VK_WHOLE_SIZE);
+            for (auto &[b, old] : joined)
+                if (!flush_encodes(cb, slot.pool, made, old, false)) return false;
+            memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            for (size_t k = 0; k < joined.size(); ++k) {
+                auto &[b, old] = joined[k];
+                if (k) memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                const VkBufferCopy region{0, b - base, old.size};
+                vkCmdCopyBuffer(cb, old.bytes.handle, m.bytes.handle, 1, &region);
+                made.buffers.push_back(old.bytes);
+            }
+            memory_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        m.writer = submissions + 1; // the batch being recorded
+        lay_taken(c, m, base, size);
+        note_copy(c.serial, m, joined, base, size, begin, bytes);
+        dest = m.bytes;
+        memories[base] = std::move(m);
+        return true;
+    };
     const auto run_export = [&](const X::render_command &c, const bound_textures &sampled) -> bool {
         const VkPipeline pipeline_of = export_pipeline(*c.vs, export_error);
         if (!pipeline_of || c.export_memory < 0 || c.export_indices.empty()) return false;
@@ -8343,28 +8497,36 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         made.buffers.push_back(indices);
         std::memcpy(indices.mapped, c.export_indices.data(), c.export_indices.size() * 4);
         vmaFlushAllocation(vk->allocator, indices.allocation, 0, VK_WHOLE_SIZE);
-        // The destination's copy: the readback's, freed when the batch retires.
         const auto &captured = c.memory[static_cast<size_t>(c.export_memory)].bytes;
-        if (!make_buffer((VkDeviceSize{c.export_bytes} + 3) & ~VkDeviceSize{3},
+        VkDeviceSize dest_at = 0;
+        if (c.keep) {
+            u32 base = 0;
+            if (!place_export(c, captured, dest, base)) return false;
+            dest_at = c.export_begin - base;
+        }
+        // The destination's copy: the readback's, freed when the batch retires.
+        else if (!make_buffer((VkDeviceSize{c.export_bytes} + 3) & ~VkDeviceSize{3},
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, dest))
             return false;
-        std::memcpy(dest.mapped, captured.data(), std::min<size_t>(captured.size(), c.export_bytes));
-        vmaFlushAllocation(vk->allocator, dest.allocation, 0, VK_WHOLE_SIZE);
-        readback rb;
-        rb.data = dest;
-        rb.address = c.export_begin;
-        rb.extent = c.export_bytes;
-        rb.serial = c.serial;
-        rb.exported = true;
-        rb.export_verify = c.export_verify;
-        if (c.export_verify) rb.export_expected = c.export_expected;
-        else rb.export_base.assign(captured.begin(), captured.begin() + std::min<size_t>(captured.size(), c.export_bytes));
-        rb.export_vs = c.vs->hash;
-        for (const auto &r : c.export_reads)
-            if (r.slot < 0)
-                for (const auto &o : export_outputs)
-                    if (o.serial == r.serial && r.address >= o.begin) rb.export_starts.push_back({static_cast<const u8 *>(o.data.mapped) + (r.address - o.begin), r.to, r.bytes});
-        slot.readbacks.push_back(std::move(rb));
+        if (!c.keep) {
+            std::memcpy(dest.mapped, captured.data(), std::min<size_t>(captured.size(), c.export_bytes));
+            vmaFlushAllocation(vk->allocator, dest.allocation, 0, VK_WHOLE_SIZE);
+            readback rb;
+            rb.data = dest;
+            rb.address = c.export_begin;
+            rb.extent = c.export_bytes;
+            rb.serial = c.serial;
+            rb.exported = true;
+            rb.export_verify = c.export_verify;
+            if (c.export_verify) rb.export_expected = c.export_expected;
+            else rb.export_base.assign(captured.begin(), captured.begin() + std::min<size_t>(captured.size(), c.export_bytes));
+            rb.export_vs = c.vs->hash;
+            for (const auto &r : c.export_reads)
+                if (r.slot < 0)
+                    for (const auto &o : export_outputs)
+                        if (o.serial == r.serial && r.address >= o.begin) rb.export_starts.push_back({static_cast<const u8 *>(o.data.mapped) + (r.address - o.begin), r.to, r.bytes});
+            slot.readbacks.push_back(std::move(rb));
+        }
         // Kept resolves there let go by the command processor (export_over): their bytes from their copies over the captured
         // ones, and the copies with nothing outside the destination freed with this batch.
         if (!c.export_over.empty()) {
@@ -8373,7 +8535,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 for (auto &[b, m] : memories) {
                     const u64 from = std::max<u64>(lo, b), to = std::min<u64>(hi, u64{b} + m.size);
                     if (from >= to) continue;
-                    if (!flush_encodes(cb, slot.pool, made, m, true)) return false;
+                    // (Of one cut off, those that write what is taken over: the rest stay put off.)
+                    if (export_cuts(c, b, m.size) ? !flush_encodes(cb, slot.pool, made, m, true, c.export_begin, dest_end) : !flush_encodes(cb, slot.pool, made, m, true)) return false;
                     memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
                     const VkBufferCopy region{from - b, from - c.export_begin, to - from};
@@ -8386,6 +8549,17 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const bool within = it->second.kept && it->first >= c.export_begin && u64{it->first} + it->second.size <= dest_end &&
                                     std::none_of(held.begin(), held.end(), [&](const held_stream &h) { return h.from == it->second.bytes.handle; });
                 if (!within) {
+                    if (export_cuts(c, it->first, it->second.size)) {
+                        it->second.size = c.export_begin - it->first;
+                        if (const auto k = kept_copies.find(it->first); k != kept_copies.end())
+                            k->second.size = it->second.size, k->second.pages.resize(((c.export_begin - 1) >> 12) - (it->first >> 12) + 1);
+                    } else if (const auto k = kept_copies.find(it->first); k != kept_copies.end()) {
+                        // One that goes on past the destination, or whose stream a draw is held for: the pages taken over are not
+                        // its any more (as those the CPU took back).
+                        for (const auto &[lo, hi] : c.export_over)
+                            for (u64 page = std::max<u64>(lo, it->first) >> 12; page << 12 < std::min<u64>(hi, u64{it->first} + it->second.size); ++page)
+                                k->second.pages[page - (it->first >> 12)].taken = true;
+                    }
                     ++it;
                     continue;
                 }
@@ -8395,7 +8569,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
         }
         lay_exports(c, true, dest.handle, [](i32) { return 0u; });
-        const VkDescriptorSet set = compute_set(export_set_layout, {vertices.handle, constants.handle, indices.handle, dest.handle});
+        const VkDescriptorSet set = compute_set(export_set_layout, {vertices.handle, constants.handle, indices.handle, dest.handle}, dest_at, c.keep ? c.export_bytes : VK_WHOLE_SIZE);
         if (!set) return false;
         VkDescriptorSet sets[2]{set, VK_NULL_HANDLE};
         {
@@ -8416,6 +8590,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, export_layout, 0, 2, sets, 0, nullptr);
         vkCmdPushConstants(cb, export_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         vkCmdDispatch(cb, (push.count + 63) / 64, 1, 1);
+        if (c.keep) {
+            memory_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            return true;
+        }
         host_reads = true;
         if (!c.export_verify) export_outputs.push_back({c.serial, c.export_begin, c.export_bytes, dest});
         return true;

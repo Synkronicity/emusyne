@@ -35,6 +35,8 @@ struct cp_port;
 }
 struct VmaAllocation_T;
 using VmaAllocation = VmaAllocation_T *;
+struct VmaPool_T;
+using VmaPool = VmaPool_T *;
 struct VmaVirtualBlock_T;
 using VmaVirtualBlock = VmaVirtualBlock_T *;
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation) // as vk_mem_alloc.h defines it
@@ -123,7 +125,7 @@ private:
         void *mapped{};
         VkDeviceSize size{};
         VkBufferUsageFlags usage{};
-        u64 pooled_at{};
+        u64 pooled_at{}, pooled_in{}; // by pool_clock, and the batch
     };
     struct image {
         VkImage handle{};
@@ -133,7 +135,7 @@ private:
         VkFormat format{};
         VkSampleCountFlagBits samples{};
         VkImageUsageFlags usage{};
-        u64 pooled_at{};
+        u64 pooled_at{}, pooled_in{}; // by pool_clock, and the batch
         u32 levels{1}; // mip levels
         // Its bytes, about, for the pools' bound.
         size_t bytes() const { return size_t{width} * height * 4 * samples * (levels > 1 ? 4 : 3) / 3; }
@@ -162,7 +164,27 @@ private:
         const char *mb = std::getenv("XBOX360_POOL_MB");
         return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 1024} << 20;
     }();
+    // Where images that are only sampled or stored to go (none: anywhere). An integrated GPU's device-local heap
+    // can be small (AMD's on Windows: 256 MB) beside one of gigabytes in the same RAM. Past the first's budget VMA gives each image
+    // memory of its own: a call into the kernel for each, and maxMemoryAllocationCount (4,096) of them at most. This is
+    // blocks of 32 MB in the large one. XBOX360_IMAGES_LARGE_HEAP=0: anywhere.
+    VmaPool sampled_memory{};
     void drain_pools();
+    // What no job has asked for in POOL_IDLE batches given back, POOL_TRIM_MOST at a time, every POOL_TRIM_EVERY batches: a
+    // streaming game's textures leave images of sizes nobody asks for again. XBOX360_POOL_IDLE=batches (0: kept to the bound).
+    static constexpr u64 POOL_IDLE = 512, POOL_TRIM_EVERY = 16;
+    static constexpr u32 POOL_TRIM_MOST = 32;
+    const u64 pool_idle = [] {
+        const char *n = std::getenv("XBOX360_POOL_IDLE");
+        return n ? u64{std::strtoull(n, nullptr, 10)} : POOL_IDLE;
+    }();
+    u64 pool_idled{};
+    void trim_pools();
+    // The thread that destroys what the pools give back (VMA and the driver take that from any thread): a call can take Windows
+    // tens of milliseconds while a game loads.
+    std::shared_ptr<texel_helpers> releaser;
+    void release(std::vector<image> &&images, std::vector<buffer> &&buffers);
+    bool releasing() const;
     // Past the bound the longest pooled go first (they had filled it with sizes no job asked for
     // again, and every buffer freed after was destroyed: ~13% of this thread at a menu).
     u64 pool_clock{};
