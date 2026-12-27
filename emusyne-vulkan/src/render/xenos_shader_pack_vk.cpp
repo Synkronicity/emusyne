@@ -166,7 +166,7 @@ struct xenos_renderer::shader_pack {
         bool opening{}; // one of those queued as the pack opened
         // The early twin of a recipe the pack also holds without the flag (EARLY_TESTS): its draws go on with that one
         // until this is built (pipeline()), so nothing ever waits for it. With fast_linking every whole pipeline: its draws go on
-        // with the linked one.
+        // with the linked one. And the interpreter's states no pack or game named (open_pack): one a draw asks for stops being one.
         bool spare{};
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
     };
@@ -353,7 +353,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             queues[from].pop_front();
             pending.erase(j.key);
             building.insert(j.key);
-            fast = j.ahead || j.interp || (hurry && (!renderer.fast_linking || j.which != WHOLE));
+            fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE));
             if (j.spare) ++spare_running;
         }
 #if defined(__APPLE__)
@@ -810,6 +810,12 @@ void xenos_renderer::open_pack() {
         for (const auto &[first, second] : {std::pair{0u, 0u}, {1u, 1u}, {3u, 3u}, {1u, 2u}, {1u, 3u}, {1u, 0u}, {3u, 0u}, {0u, 2u}})
             for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, 0, {first, second});
         for (const u32 format : {0xfu, 0u, 3u, 1u, 0xeu}) ask(4, 0, 0, {format, format, format}), ask(4, 0, 0, {format, format, format, format});
+        // Nothing waits for these: on the spare jobs' threads, behind the machine's. Beside it at its own priority, some 90 of
+        // 1.5 to 2.5 s each after every change of the interpreter, on five threads, they had broken up the boot animation of a
+        // Steam Deck.
+        const std::lock_guard held(p.lock);
+        if (p.queues.size() > p.lanes)
+            for (shader_pack::job &j : p.queues[p.lanes]) j.spare = true;
     }
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
@@ -933,6 +939,7 @@ VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool 
         if (it != queue.end() && it != queue.begin()) {
             shader_pack::job j = *it;
             j.ahead = true;
+            if (j.interp) j.spare = false;
             queue.erase(it);
             queue.push_front(j);
             p.changed.notify_all();
