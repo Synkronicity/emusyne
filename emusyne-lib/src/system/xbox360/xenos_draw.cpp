@@ -1086,6 +1086,14 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
 const u32 *capture_file = nullptr;
 u32 capture_dma_base = 0, capture_dma_size = 0;
 
+// Whether no sample of any pixel lies within 1/16 of a pixel of an upright edge at `at`.
+bool clear_of_samples(const render_command &out, float at) {
+    const float centre = out.reg(CTX::PA_SU_VTX_CNTL) & 1 ? 0.5f : 0.0f, reach = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3 ? 0.375f : 0.0f;
+    for (const float r : {-reach, reach})
+        if (std::ceil(at - centre + r - 0.0625f) != std::ceil(at - centre + r + 0.0625f)) return false;
+    return true;
+}
+
 // A corner of a rectangle in clip space (W 1) on the screen, off the rasteriser's 1/16-pixel steps or outside the clip volume:
 // taken where no sample lies near its edge. A game whose pixels have their centres at whole numbers (PA_SU_VTX_CNTL bit 0)
 // draws its full-screen passes half a pixel up and to the left, edges between the pixels: -0.5 to 639.5. The renderer moves
@@ -1097,10 +1105,7 @@ bool between_samples(const render_command &out, float at, float scale, float off
     const bool half = !(out.reg(CTX::PA_SU_VTX_CNTL) & 1);
     const float lo = offset - std::fabs(scale), hi = offset + std::fabs(scale), moved = half ? at + 0.5f : at;
     if (lo != std::floor(lo) || hi != std::floor(hi) || !(moved >= lo - 0.0625f && moved <= hi + 0.0625f)) return false;
-    const float centre = half ? 0.0f : 0.5f, reach = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3 ? 0.375f : 0.0f;
-    for (const float r : {-reach, reach})
-        if (std::ceil(at - centre + r - 0.0625f) != std::ceil(at - centre + r + 0.0625f)) return false;
-    return true;
+    return clear_of_samples(out, at);
 }
 
 // A list of 2 to 64 rectangles that may write every pixel it reaches: no colour masked or blended, no depth compared. (Only
@@ -1120,7 +1125,9 @@ bool rectangle_columns(const render_command &out) {
 // samples (between_samples): a last bit's difference in the GPU's sums moves no edge across a sample.
 // Or several side by side (rectangle_columns) that make one such rectangle: a depth put back into EDRAM as a colour is drawn
 // as columns 40 pixels wide, each EDRAM tile's halves being the other way round for depth. Their outer edges as a single
-// one's; an inner edge is two rectangles' own, the same sum of the same numbers in both, so no pixel falls between them.
+// one's. An inner edge is two rectangles' own, and may lie on samples: on the 1/16-pixel grid (PA_SU_VTX_CNTL's), to which every vertex is snapped
+// (xenos_vertex_main.glsl's xenos_window), both come to one point, or to two with no sample between them, whatever the last bit
+// of each one's sum on the GPU. Off the grid it must be clear of the samples.
 bool computed_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys) {
     static const bool off = test_env("XBOX360_COVER_RUN") && test_env("XBOX360_COVER_RUN")[0] == '0';
     const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL);
@@ -1219,6 +1226,8 @@ bool computed_positions(const shader &s, u64 met, const render_command &out, con
     u64 vertices = 0;
     char failed[160] = {};
     if (!run_memory_exports(er, written, vertices, failed, sizeof failed) || positions.size() != vertices_n) return false;
+    const float x_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE)), x_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 1));
+    const float y_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 2)), y_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 3));
     if (vertices_n != 3) {
         // The columns as one rectangle's three corners.
         std::vector<std::pair<float, float>> spans;
@@ -1238,13 +1247,16 @@ bool computed_positions(const shader &s, u64 met, const render_command &out, con
             spans.emplace_back(x0, x1);
         }
         std::sort(spans.begin(), spans.end());
-        for (size_t i = 1; i < spans.size(); ++i)
-            if (spans[i].first != spans[i - 1].second) return false;
+        const u32 grid = (out.reg(CTX::PA_SU_VTX_CNTL) >> 3) & 7; // QUANT_MODE: 1/16 pixel, 1/8 to 1; 5-7 finer
+        const float steps = grid <= 4 ? static_cast<float>(16u >> grid) : 16.0f;
+        for (size_t i = 1; i < spans.size(); ++i) {
+            const float edge = spans[i].first * x_scale + x_offset;
+            const bool on_grid = edge * steps == std::floor(edge * steps);
+            if (spans[i].first != spans[i - 1].second || (!on_grid && (steps != 16.0f || !clear_of_samples(out, edge)))) return false;
+        }
         const float z = positions[0][2];
         positions = {{spans.front().first, top, z, 1.0f}, {spans.back().second, top, z, 1.0f}, {spans.front().first, bottom, z, 1.0f}};
     }
-    const float x_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE)), x_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 1));
-    const float y_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 2)), y_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 3));
     for (const auto &p : positions) {
         if (!(p[2] >= 0.0f && p[2] <= 1.0f && p[3] == 1.0f)) return false;
         const float sx = p[0] * x_scale, sy = p[1] * y_scale;
