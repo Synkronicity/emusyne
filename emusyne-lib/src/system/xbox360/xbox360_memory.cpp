@@ -90,6 +90,7 @@ void core::check_real_mode(u64 ea, access a, u64 physical) {
 // so this is inferred from that code, and held to for that code alone.
 translation core::translate(u64 ea, access a) {
     translation t{};
+    t.epoch = xlat_epoch.load(std::memory_order_acquire);
     const bool fetch = a == access::fetch;
     if (cpu().regs.msr & (fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
         t.what = translation::kind::fault;
@@ -302,7 +303,7 @@ void core::mapping_changed(const PPC::mapping_change &c) {
         }
         if (hit) ci.io_specs_hit();
     } else ci.io_specs_stale(c);
-    xlat_epoch.fetch_add(1, std::memory_order_relaxed);
+    xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // (after the TLB's write, before the revokes: translation_stands)
     // The kernel runs (kernel_seen): every context begun again, real mode no longer through the TLB from here on.
     const bool begins = real_mode_tlb() != REAL_MODE_TLB_ALWAYS && kernel_seen.load(std::memory_order_relaxed) && !kernel_runs.exchange(true, std::memory_order_relaxed);
     if (begins) {
@@ -1681,15 +1682,25 @@ void core::xlat_fill(u64 ea, access a, const translation &t) {
     if (a == access::write && !t.writable) return; // real mode's PP 11 store is reported each time
     const u64 page = t.physical & ~0xfffull;
     if (!ram || page + 0x1000 > RAM_SIZE) return;
-    // A page kept on the GPU is not cached: each access goes through bytes_at. (The epoch read first:
-    // mark_kept sets its bits before it moves the epoch on.)
-    const u64 epoch = xlat_epoch.load(std::memory_order_acquire);
+    // A page kept on the GPU is not cached: each access goes through bytes_at. (The epoch is the one read before the translation:
+    // a change by the core's other thread meanwhile, or mark_kept, which sets its bits first, leaves the entry stale from the start.)
     if (kept_page(static_cast<u32>(page))) return;
     xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
     e.vpage = ea >> 12;
     e.msr = cpu().regs.msr & XLAT_MSR;
-    e.epoch = epoch;
+    e.epoch = t.epoch;
     e.host = ram + page;
+}
+
+// Whether RAM at `physical` is still what this thread reaches at `ea`, asked under the host memory layer's lock before a page is
+// mapped or a block's entry published there. The two threads of a core share its TLB: the other may have written it and revoked
+// what it had held (mapping_changed: the TLB, the step, then the revokes, under that lock) between this thread's translation and
+// the mapping, which would then stay. Asked under the lock, either the change is seen here or its revoke comes after.
+bool core::translation_stands(u64 ea, access a, u32 physical) {
+    const translation t = translate(ea, a);
+    if (t.what == translation::kind::ram && t.physical == physical && (a != access::write || t.writable)) return true;
+    translations_overtaken.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 // A big-endian load or store as one host access, so another host thread never sees half of it.

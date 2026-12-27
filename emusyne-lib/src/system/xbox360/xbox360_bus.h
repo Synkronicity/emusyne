@@ -109,6 +109,7 @@ struct translation {
     // on its second page (DAR and the miss hint name that page, not the access's start).
     u64 fault_at{};
     bool fault_at_set{};
+    u64 epoch{}; // the mappings' step (xlat_epoch) read before the look: what is kept of this holds while the step stands
 };
 
 struct core final : jsm_system {
@@ -1482,6 +1483,11 @@ struct core final : jsm_system {
         return nullptr;
     }
     void xlat_fill(u64 ea, access a, const translation &t);
+    // The step of the translation each thread's last data_page gave the CI, and the pages it then asked for whose translation the
+    // core's other thread had changed in between (translation_stands).
+    std::array<u64, THREADS> map_epoch{};
+    std::atomic<u64> translations_overtaken{};
+    bool translation_stands(u64 ea, access a, u32 physical);
     // Reports made on every access, said once without the report helper's lookup.
     bool said_real_mode_tlb{};
     // Real mode below 256 MB goes through TLB entries of VSID 0 for the boot loaders, which make them for that (CB and CD),
