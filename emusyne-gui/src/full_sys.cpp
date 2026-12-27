@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdio>
 #include "qcow2_host.h"
+#include "live_pads.h"
 #include "legacy_text.h"
 #include "helpers/console_diagnostics.h"
 #include <iostream>
@@ -4884,6 +4885,7 @@ void full_system::load_state_from_slot(i32 slot)
 void full_system::destroy_system()
 {
     release_voices();
+    live_pads::clear();
     if (sys == nullptr) return;
     sys = nullptr;
     network.reset();

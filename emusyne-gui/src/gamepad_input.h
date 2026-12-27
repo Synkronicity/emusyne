@@ -29,6 +29,8 @@ namespace gp {
     bool button_pressed_idx(i32 pad, i32 sdl_button);
     bool button_for_game(i32 pad, i32 sdl_button);
     void set_menu_chord(bool on);
+    bool waits_for_chord(i32 sdl_button); // Back and Start, where the two together open the menu
+    SDL_Gamepad *handle(i32 pad);
     // Steam Deck under Steam Input: the virtual pad shows no rear buttons.
     bool rear_buttons_held();
     bool mark_button_held();

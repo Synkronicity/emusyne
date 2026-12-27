@@ -73,6 +73,7 @@ extern char **environ;
 #include "../vendor/stb_image_write.h" // DC_GUIFLICK diag dump (impl lives in full_sys.cpp)
 #include "keymap_translate.h"
 #include "input_layers.h"
+#include "live_pads.h"
 #include "gamepad_input.h"
 #include "fps_camera_controls.h"
 #include "ui_script.h"
@@ -1088,6 +1089,7 @@ void imgui_emusyne_app::follow_inputs() {
     devices = gp::devices_revision();
     machine = now;
     key = fsys->port_layout_key;
+    live_pads::clear();
     reconcile_follow_plugs(*fsys, settings, core_key, this);
 }
 
@@ -6755,6 +6757,13 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
     if (fsys->mouse_gun_port != assignment.mouse_port) fsys->set_mouse_gun_port(assignment.mouse_port);
     update_gun_bindings(fsys, settings, core_key, sys_kind, kbd_player, pad_for_player, input_withheld);
 
+    // The Xbox 360 asks its controller by itself, every few milliseconds: what a pad alone moves follows the pad as it sends.
+    const bool live = live_pads::available && sys_kind == jsm::systems::XBOX360;
+    static std::vector<live_pads::port> live_ports;
+    live_ports.clear();
+    std::unique_lock<std::mutex> live_held;
+    if (live) live_held = live_pads::hold();
+
     for (int pnum = 0; pnum < 4; pnum++) {
         auto* cptr = controllers[pnum];
         if (!cptr->vec) continue;
@@ -6814,6 +6823,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
             cache.buttons.size() != (controller_interface ? controller_interface->controls.size() : 0) ||
             cache.axes.size() != ctr->analog_axes.size())
             build_binding_cache(cache, settings, fsys, controller_interface, *ctr, pnum + 1, core_key, sys_kind);
+        live_pads::port live_port;
         for (HID_digital_button &button : ctr->digital_buttons) button.physical_state = 0;
         HID_digital_button *dpad_up{};
         HID_digital_button *dpad_down{};
@@ -6825,7 +6835,15 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 const player_binding_cache::button_entry &entry = cache.buttons[c];
                 if (!entry.button || !control.object) continue;
                 auto *button = static_cast<HID_digital_button *>(control.object);
-                if (button_binding_held(entry, kbd_this, padix, !input_withheld)) button->physical_state = 1;
+                SDL_Gamepad *live_pad = live && padix >= 0 && entry.trigger_axis < 0 && entry.pad.source == BindingSource::GamepadButton &&
+                                        !gp::waits_for_chord(entry.pad.gamepad_btn) ? gp::handle(entry.pad.pad_index(padix)) : nullptr;
+                if (live_pad) {
+                    // (From the pad itself, not from this refresh's picture of it: the state it has by now may be a newer one.)
+                    const live_pads::button b{button, live_pad, static_cast<SDL_GamepadButton>(entry.pad.gamepad_btn),
+                                              kbd_this && !entry.key.is_none() && entry.key.is_held()};
+                    button->physical_state = live_pads::held(b);
+                    live_port.buttons.push_back(b);
+                } else if (button_binding_held(entry, kbd_this, padix, !input_withheld)) button->physical_state = 1;
                 if (entry.semantic == DBCID_co_up) {
                     button->physical_state |= sd_up;
                     dpad_up = button;
@@ -6847,6 +6865,8 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 dpad_up->state = dpad_down->state = 0;
             if (dpad_left && dpad_right && dpad_left->state && dpad_right->state)
                 dpad_left->state = dpad_right->state = 0;
+            for (live_pads::button &b : live_port.buttons)
+                b.opposite = b.to == dpad_up ? dpad_down : b.to == dpad_down ? dpad_up : b.to == dpad_left ? dpad_right : b.to == dpad_right ? dpad_left : nullptr;
         }
         // Analog axes, each from its min to its max (a stick's 16-bit value: get_condition uses the high byte).
         // Sticks rest centred (0x8000), triggers and pedals at their low end. Sources, in increasing priority:
@@ -6882,6 +6902,16 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         const device_instance *port_device = controller_interface && fsys->machine && fsys->machine->devices
             ? fsys->machine->devices->find_device(controller_interface->owner_id) : nullptr;
         const bool steel_battalion = port_device && port_device->type && port_device->type->id.value == "xbox.steel_battalion";
+        // Each stick's X and Y have their own switch (the right stick is a two-stick pad's look axis; some early
+        // games turn the camera the other way); a one-stick pad's are the left's.
+        const auto flipped = [&](const HID_analog_axis &aa, bool is_trig) {
+            const bool right_stick = strstr(aa.name, "right") != nullptr;
+            if (!is_trig && (strstr(aa.name, "_y") || strstr(aa.name, "vert")))
+                return right_stick ? settings.get_game_input_invert_right_y(core_key, game_input_id.c_str(), pnum + 1)
+                                   : settings.get_game_input_invert_y(core_key, game_input_id.c_str(), pnum + 1);
+            return !is_trig && (strstr(aa.name, "_x") || strstr(aa.name, "horiz")) &&
+                   settings.get_game_input_flag(core_key, game_input_id.c_str(), pnum + 1, right_stick ? "invert_right_x" : "invert_x");
+        };
         for (size_t axis_place = 0; axis_place < ctr->analog_axes.size(); ++axis_place) {
             auto &aa = ctr->analog_axes[axis_place];
             if (!aa.enabled) {
@@ -6931,6 +6961,21 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 stick_pad = padix;
                 stick_axis = entry.auto_axis;
             }
+            // A pad's own stick or trigger; the machine gets its value in one step, while it may be asking.
+            if (SDL_Gamepad *pad = stick_pad >= 0 && !steel_battalion ? gp::handle(stick_pad) : nullptr) {
+                const int other = stick_axis == SDL_GAMEPAD_AXIS_LEFTX ? SDL_GAMEPAD_AXIS_LEFTY
+                                : stick_axis == SDL_GAMEPAD_AXIS_LEFTY ? SDL_GAMEPAD_AXIS_LEFTX
+                                : stick_axis == SDL_GAMEPAD_AXIS_RIGHTX ? SDL_GAMEPAD_AXIS_RIGHTY
+                                : stick_axis == SDL_GAMEPAD_AXIS_RIGHTY ? SDL_GAMEPAD_AXIS_RIGHTX : -1;
+                const bool right = stick_axis == SDL_GAMEPAD_AXIS_RIGHTX || stick_axis == SDL_GAMEPAD_AXIS_RIGHTY;
+                const float skip = !one_sided ? skip_dead_zone[right]
+                                 : is_trig ? skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr] : 0.0f;
+                const live_pads::axis a{&aa, pad, stick_axis, other, skip, one_sided, full, inverted, flipped(aa, is_trig),
+                                        value, rest, low, span};
+                live_pads::apply(a);
+                if (live) live_port.axes.push_back(a);
+                continue;
+            }
             const bool steel_axis = steel_battalion && aa.max == 65535;
             const std::string steel_key = steel_axis ? std::string("sb.") + aa.name : std::string();
             if (moved) {
@@ -6967,19 +7012,13 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 continue;
             }
             if (steel_battalion) continue;
-            const bool is_y_stick = !is_trig && (strstr(aa.name, "_y") || strstr(aa.name, "vert"));
-            const bool is_x_stick = !is_trig && (strstr(aa.name, "_x") || strstr(aa.name, "horiz"));
-            // Each stick's X and Y have their own switch (the right stick is a two-stick pad's look axis; some early
-            // games turn the camera the other way); a one-stick pad's are the left's.
-            const bool right_stick = strstr(aa.name, "right") != nullptr;
-            bool invert = false;
-            if (is_y_stick)
-                invert = right_stick ? settings.get_game_input_invert_right_y(core_key, game_input_id.c_str(), pnum + 1)
-                                     : settings.get_game_input_invert_y(core_key, game_input_id.c_str(), pnum + 1);
-            else if (is_x_stick)
-                invert = settings.get_game_input_flag(core_key, game_input_id.c_str(), pnum + 1, right_stick ? "invert_right_x" : "invert_x");
-            if (invert) aa.value = aa.value == 0x8000u ? 0x8000u : 0xFFFFu - aa.value;
+            if (flipped(aa, is_trig)) aa.value = aa.value == 0x8000u ? 0x8000u : 0xFFFFu - aa.value;
         }
+        if (live && !(live_port.buttons.empty() && live_port.axes.empty())) live_ports.push_back(std::move(live_port));
+    }
+    if (live) {
+        live_pads::publish(live_ports);
+        live_held.unlock();
     }
 
     // Chassis controls come from the live catalog interface. Power remains a
