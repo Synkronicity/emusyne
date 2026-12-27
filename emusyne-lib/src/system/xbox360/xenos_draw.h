@@ -1115,6 +1115,11 @@ struct texture_index {
             slots_[i] = {};
         }
         [[nodiscard]] size_t size() const { return size_; }
+        template <typename F>
+        void each(F &&f) const {
+            for (const entry &e : items_)
+                if (e.key) f(e);
+        }
 
     private:
         struct slot {
@@ -1280,12 +1285,48 @@ struct texture_index {
     // What to drop first past the limit: (last use, key), the least first, each last use as it was when put here (a use since
     // is found as it comes up, and goes back in with that).
     std::priority_queue<std::pair<u64, u64>, std::vector<std::pair<u64, u64>>, std::greater<>> by_use;
+    // What the picture it was made in and the next few used and none after (a film's planes, a table a game writes anew for each
+    // picture: 940 MB of them at BioShock Infinite's title) goes before the limit asks for it, looked for every ONCE_AGE / 2
+    // pictures. A picture is one of the guest's flips, or a resolve into its front buffer where it never flips (Just Cause 2,
+    // Halo 3); `use` as each began tells a last use's. One that comes back once it was let go is left to the limit from then
+    // on: a flipbook's would be decoded again each time round.
+    static constexpr u64 ONCE = 5, ONCE_AGE = 16;
+    std::deque<std::pair<u64, u64>> fresh; // key, the picture it was made in
+    u64 picture{}, flips_seen{}, resolves_seen{};
+    std::array<u64, 64> use_at{};
+    std::vector<u64> let_go = std::vector<u64>(size_t{1} << 14); // keys, each in the place its low bits say
+    void pictures_shown(u64 flips, u64 front_resolves) {
+        const u64 by = std::max(flips - std::min(flips, flips_seen), front_resolves - std::min(front_resolves, resolves_seen));
+        flips_seen = flips, resolves_seen = front_resolves;
+        for (u64 n = 0; n < by; ++n) begin_picture();
+    }
+    void begin_picture() {
+        use_at[++picture % use_at.size()] = use;
+        if (picture % (ONCE_AGE / 2)) return;
+        bool any = false;
+        for (; !fresh.empty() && fresh.front().second + ONCE_AGE <= picture; fresh.pop_front()) {
+            const auto [key, made] = fresh.front();
+            const entry *const e = held.find(key);
+            if (!e || e->used > use_at[(made + ONCE) % use_at.size()]) continue;
+            held_bytes -= e->bytes;
+            dropped.push_back(key);
+            let_go[key % let_go.size()] = key;
+            held.erase(key);
+            any = true;
+        }
+        if (any) ++epoch;
+        if (by_use.size() > 2 * held.size() + 4096) { // (those let go here are still in it)
+            by_use = {};
+            held.each([&](const entry &e) { by_use.emplace(e.used, e.key); });
+        }
+    }
     void hold(u64 key, u64 bytes) {
         auto &e = held.at(key);
         e.bytes = bytes, e.used = ++use;
         held_bytes += bytes;
         by_use.emplace(use, key);
         added.push_back(key);
+        if (let_go[key % let_go.size()] != key) fresh.emplace_back(key, picture);
         if (const auto again = std::find(dropped.begin(), dropped.end(), key); again != dropped.end()) dropped.erase(again);
         while (held_bytes > LIMIT && held.size() > 1 && !by_use.empty()) {
             const auto [used, oldest] = by_use.top();

@@ -1125,6 +1125,7 @@ bool core::run(char *why, size_t why_size) {
             t.session_open = false;
         }
     } session{textures};
+    textures.pictures_shown(flips.load(std::memory_order_acquire), front_resolves.load(std::memory_order_acquire));
 
     if (!jsm::g_ram_write_log.active()) textures.forget_reads();
     if ((!late_interrupts.empty() || !late_writes.empty()) && !raise_late(why, why_size)) return false;

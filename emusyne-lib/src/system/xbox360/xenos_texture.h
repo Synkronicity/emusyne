@@ -129,6 +129,15 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 // each component widened to 8 bits by repeating its high bits; 5:6:5 and 6:5:5 read blue as alpha. `pitch` in texels. Those
 // beyond `size` decode as zero words.
 void decode_packed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled, u32 *out);
+// The bytes a texel takes in the renderer's image of a texture decoded from RAM: 8 and 8:8 as they are (R8, R8G8), "as 16:16:16:16"
+// 16 bits a component, the 16-bit normalised formats' floats twice the source, 2:10:10:10's and 10:11:11's four floats, else 4.
+[[nodiscard]] constexpr u32 host_texel_bytes(u32 format) {
+    return format == TF_8 ? 1 : format == TF_8_8 ? 2 : texture_as16(format) ? 8 : texture_half_single(format) ? 4
+           : texture_float_vector(format) ? 1u << texel_bytes_log2(format)
+           : texture_normalised16(format) ? 2u << texel_bytes_log2(format)
+           : texture_packed_word(format)  ? 16
+                                          : 4;
+}
 
 // The bytes a compressed texture's base level spans from its address: `pitch` and `height` in texels.
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled);

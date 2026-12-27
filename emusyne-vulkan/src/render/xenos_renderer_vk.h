@@ -138,7 +138,11 @@ private:
         u64 pooled_at{}, pooled_in{}; // by pool_clock, and the batch
         u32 levels{1}; // mip levels
         // Its bytes, about, for the pools' bound.
-        size_t bytes() const { return size_t{width} * height * 4 * samples * (levels > 1 ? 4 : 3) / 3; }
+        size_t bytes() const {
+            const u32 texel = format == VK_FORMAT_R8_UNORM ? 1 : format == VK_FORMAT_R8G8_UNORM ? 2 : format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16
+                              : format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R16G16B16A16_UNORM || format == VK_FORMAT_R32G32_SFLOAT ? 8 : 4;
+            return size_t{width} * height * texel * samples * (levels > 1 ? 4 : 3) / 3;
+        }
     };
     // Freed buffers and images kept for later jobs, by usage and size class, and by size, format,
     // samples and usage: allocating afresh in every job made each submission make new memory
