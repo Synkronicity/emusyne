@@ -1005,6 +1005,29 @@ bool fpu_guard_fault(void *, uint64_t, fault_context &context) {
 }
 } // namespace
 
+// A guard page's handler runs in C on IST1, where a fault's delivery begins at the top each time: one of the handler's own (memory a
+// host thread mapped since, a translation older than the tables) went over the handler's frames and the context it was given. The
+// top is this much lower while a handler runs (each stack holds 244 KB or more). Just Cause 2 on a Steam Deck: the native code's
+// guard, looking its block up under the engine's lock, went on with another fault's return address for its registers.
+constexpr uint64_t handler_frames = 64ull << 10;
+class lowered_ist1 {
+    uint8_t *const slot;
+    uint64_t top{};
+    void put(uint64_t value) {
+        std::memcpy(slot, &value, sizeof value);
+        asm volatile("" ::: "memory");
+    }
+
+public:
+    lowered_ist1() : slot((vp_index() ? vp_slots[vp_index()].block : state.arena + 0x2000) + 36) {
+        std::memcpy(&top, slot, sizeof top);
+        put(top - handler_frames);
+    }
+    ~lowered_ist1() { put(top); }
+    lowered_ist1(const lowered_ist1 &) = delete;
+    lowered_ist1 &operator=(const lowered_ist1 &) = delete;
+};
+
 // The entry's frame is a kvm_fault_context's context part, its AVX-512 area below it (kvm_entry.S).
 extern "C" bool kvm_resident_page_fault(host_memory::x86_64_fault_context *frame) {
     fault_context *context = static_cast<fault_context *>(frame);
@@ -1017,6 +1040,7 @@ extern "C" bool kvm_resident_page_fault(host_memory::x86_64_fault_context *frame
             if (g.page && context->address - g.page < page) {
                 if (!g.armed) { invlpg(g.page); return true; } // opened since: its translation was older
                 ++vp_counts.guard_faults;
+                const lowered_ist1 own;
                 return g.handler && g.handler(g.opaque, context->address, *context);
             }
         if (stale_write_fault(context->address)) {
@@ -1041,6 +1065,7 @@ extern "C" bool kvm_resident_page_fault(host_memory::x86_64_fault_context *frame
     state.faults++;
     if (hit) {
         ++hit->hits;
+        const lowered_ist1 own;
         return hit->handler(hit->opaque, context->address, *context);
     }
     return deliver_fault(*context);
