@@ -35,6 +35,8 @@ struct cp_port;
 }
 struct VmaAllocation_T;
 using VmaAllocation = VmaAllocation_T *;
+struct VmaPool_T;
+using VmaPool = VmaPool_T *;
 struct VmaVirtualBlock_T;
 using VmaVirtualBlock = VmaVirtualBlock_T *;
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation) // as vk_mem_alloc.h defines it
@@ -162,6 +164,11 @@ private:
         const char *mb = std::getenv("XBOX360_POOL_MB");
         return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 1024} << 20;
     }();
+    // Where images that are only sampled or stored to go (none: anywhere). An integrated GPU's device-local heap
+    // can be small (AMD's on Windows: 256 MB) beside one of gigabytes in the same RAM. Past the first's budget VMA gives each image
+    // memory of its own: a call into the kernel for each, and maxMemoryAllocationCount (4,096) of them at most. This is
+    // blocks of 32 MB in the large one. XBOX360_IMAGES_LARGE_HEAP=0: anywhere.
+    VmaPool sampled_memory{};
     void drain_pools();
     // What no job has asked for in POOL_IDLE batches given back, POOL_TRIM_MOST at a time, every POOL_TRIM_EVERY batches: a
     // streaming game's textures leave images of sizes nobody asks for again. XBOX360_POOL_IDLE=batches (0: kept to the bound).
