@@ -33,18 +33,14 @@ uvec2 add64(uvec2 a, uint lo, uint hi) {
     return uvec2(sum, a.y + hi + carry);
 }
 
-uint byteswap32(uint v) {
-    return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);
-}
-
 // The GPU's endian swap of a word (the CP's gpu_swap; settle_samples's swapped).
-uint swapped(uint v, uint mode) {
-    switch (mode & 3u) {
-        case 1u: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
-        case 2u: return byteswap32(v);
-        case 3u: return (v << 16) | (v >> 16);
-        default: return v;
-    }
+// The bytes of each half and then the halves, each by the mode as it runs: turned in one expression, or in both steps with the
+// mode known, the low half stays as it was from Intel's compiler on Windows (xenos_resolve.comp's swap_word).
+uint swapped(uint v, uint endian) {
+    const uint mode = endian & 3u;
+    if (mode == 1u || mode == 2u) v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+    if (mode >= 2u) v = (v << 16) | (v >> 16);
+    return v;
 }
 
 void main() {
@@ -57,7 +53,7 @@ void main() {
             continue;
         }
         count = add64(count, s.x == 1u ? s.y : s.w, 0u);
-        if (byteswap32(swapped(count.x, s.z)) == 0xfffffeedu) count = add64(count, 1u, 0u);
+        if (swapped(count.x, s.z) == 0xedfeffffu) count = add64(count, 1u, 0u);
         if (s.x != 2u) continue;
         results.samples[pc.counts_at + written++] = count;
         const uint w = (s.y - pc.window) >> 2;

@@ -225,10 +225,11 @@ uint tiled_offset_2d(uint x, uint y, uint pitch, uint log2b) {
             (((((y & 8u) >> 2) + (x >> 3)) & 3u) << 6)) >> log2b;
 }
 
+// In two steps, the bytes of each half and then the halves: the four bytes turned in one expression came out with the low
+// half left as it was from Intel's compiler on Windows (Far Cry 3's and Deus Ex: Human Revolution's pictures as noise).
 uint swap_word(uint v, uint mode) {
-    if (mode == 1u) return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
-    if (mode == 2u) return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);
-    if (mode == 3u) return (v << 16) | (v >> 16);
+    if (mode == 1u || mode == 2u) v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+    if (mode >= 2u) v = (v << 16) | (v >> 16);
     return v;
 }
 

@@ -1484,7 +1484,7 @@ private:
     bool stencil_by_bits{}; // no shader of this device's writes the stencil: a copy into a depth target draws it bit by bit
     u64 stencil_bit_copies{};
     std::array<VkShaderModule, 25> copy_modules{}; // the vertex stage, then fragment by kind * 4 + MSAA * 2 + source MSAA (kind: colour, depth, depth into colour, colour into depth)
-    std::map<std::tuple<bool, u32, VkFormat, bool, bool, bool>, VkPipeline> copy_pipelines;
+    std::map<std::tuple<bool, u32, VkFormat, bool, bool, bool, bool>, VkPipeline> copy_pipelines;
     std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
     std::unordered_map<VkImage, VkImageView> stencil_views;
     // The pipeline drawing a copy into a depth target, or a colour target of `format`.
