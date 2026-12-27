@@ -11,7 +11,7 @@
 // it left, each a freeze (Far Cry 3 on a Steam Deck). So for each memory type blocks were taken of, the next one is made here by a
 // thread of its own as soon as the last is handed out, and handed over when VMA asks for one of that size.
 //
-// Only plain blocks (no pNext: a dedicated allocation's is not a block). One a type is held; one of another size than asked for is
+// Only the allocator's blocks (none larger than its largest, and no pNext: a resource's own memory is no block). One a type is held; one of another size than asked for is
 // given back; all are when the driver has no memory left, and the request is tried again.
 struct memory_ahead {
     // `largest`: VMA's preferredLargeHeapBlockSize; its first blocks are an eighth, a quarter and a half of it.
@@ -25,7 +25,9 @@ struct memory_ahead {
                                                           VkDeviceMemory *memory);
     struct account {
         unsigned ready{}, waited{}, late{}, given_back{}; // blocks handed over as they lay, once made, made on the spot; not wanted
-        double ready_ms{}, waited_ms{}, late_ms{}, ahead_ms{}; // what the asking thread waited; what the thread here took
+        unsigned own{};                                   // resources' own memory of 4 MB and more, asked for past this
+        double ready_ms{}, waited_ms{}, late_ms{}, own_ms{}, own_longest_ms{}; // what the asking thread waited
+        double ahead_ms{};                                                    // what the thread here took
     };
     account counted();
 

@@ -810,8 +810,8 @@ void vk_context::destroy() {
     if (allocator) { vmaDestroyAllocator(allocator); allocator = nullptr; }
     if (ahead) {
         if (const memory_ahead::account c = ahead->counted(); test_env("EMUSYNE_GPU_ALLOC_LOG"))
-            std::fprintf(stderr, "[gpu alloc] blocks: %u handed over as they lay (%.1f ms), %u once made (%.1f ms), %u made on the spot (%.1f ms), %u not wanted; %.1f ms making them ahead\n",
-                         c.ready, c.ready_ms, c.waited, c.waited_ms, c.late, c.late_ms, c.given_back, c.ahead_ms);
+            std::fprintf(stderr, "[gpu alloc] blocks: %u handed over as they lay (%.1f ms), %u once made (%.1f ms), %u made on the spot (%.1f ms), %u not wanted; %.1f ms making them ahead; %u resources' own memory (%.1f ms, the longest %.1f)\n",
+                         c.ready, c.ready_ms, c.waited, c.waited_ms, c.late, c.late_ms, c.given_back, c.ahead_ms, c.own, c.own_ms, c.own_longest_ms);
         ahead.reset();
     }
     if (device) { vkDestroyDevice(device, nullptr); device = VK_NULL_HANDLE; }

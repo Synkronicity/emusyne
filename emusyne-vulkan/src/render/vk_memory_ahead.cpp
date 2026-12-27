@@ -42,12 +42,22 @@ memory_ahead::account memory_ahead::counted() {
 }
 
 VkResult memory_ahead::allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks, VkDeviceMemory *memory) {
+    if (info->allocationSize < SMALLEST) return vkAllocateMemory(device, info, callbacks, memory);
     memory_ahead *self = nullptr;
-    if (!info->pNext && info->allocationSize >= SMALLEST) {
+    {
         const std::lock_guard held(by_device_lock);
         if (const auto found = by_device.find(device); found != by_device.end()) self = found->second;
     }
-    return self ? self->take(*info, callbacks, memory) : vkAllocateMemory(device, info, callbacks, memory);
+    if (self && !info->pNext && info->allocationSize <= self->largest) return self->take(*info, callbacks, memory);
+    // No block of the allocator's: one resource's own memory.
+    const auto from = std::chrono::steady_clock::now();
+    const VkResult result = vkAllocateMemory(device, info, callbacks, memory);
+    if (self) {
+        const std::lock_guard held(self->lock);
+        const double ms = ms_since(from);
+        ++self->counts.own, self->counts.own_ms += ms, self->counts.own_longest_ms = std::max(self->counts.own_longest_ms, ms);
+    }
+    return result;
 }
 
 VkResult memory_ahead::take(const VkMemoryAllocateInfo &info, const VkAllocationCallbacks *callbacks, VkDeviceMemory *memory) {
@@ -87,7 +97,7 @@ VkResult memory_ahead::take(const VkMemoryAllocateInfo &info, const VkAllocation
     }
     // The next: VMA doubles its blocks' size until the largest; a pool of blocks of one size asks for that size again.
     if (block &mine = blocks[index]; result == VK_SUCCESS && mine.state == at::none) {
-        mine.size = mine.last == info.allocationSize || info.allocationSize >= largest ? info.allocationSize : std::min(info.allocationSize * 2, largest);
+        mine.size = mine.last == info.allocationSize ? info.allocationSize : std::min(info.allocationSize * 2, largest);
         mine.last = info.allocationSize;
         mine.state = at::wanted;
         changed.notify_all();
