@@ -327,6 +327,7 @@ extern std::atomic<u64> side_tails_compiled;
 struct native_block {
     native_block() = default;
     bool first{}; // (trace::first)
+    u32 spent{};  // where a first compile's way out is once its entries are spent (an offset into its code)
     native_block(const native_block &) = delete;
     native_block &operator=(const native_block &) = delete;
     // Its code back to the pool: a native block is destroyed only where no thread can be in it
@@ -481,8 +482,9 @@ void *lookup_stub(void *target, u32 rs_count);
 bool lookups_past_reset();
 // A link slot of b made a branch to the target's native code (false where out of a branch's reach).
 bool link(native_block &b, u32 offset, const native_block &target);
-// Whoever enters a first compile goes on into `to`, its trace.
-bool lead_on(native_block &from, const native_block &to);
+// Whoever enters a first compile by a link goes on into `to`, its trace; from its start, as the aperture leads there, so too, or
+// (`leave`) out for the loop, to have the trace put into the aperture.
+bool lead_on(native_block &from, const native_block &to, bool leave);
 // And back to the dispatch, as it was built.
 void unlink(native_block &b, u32 offset);
 // The x86-64 tier's: on by the aperture's record for the pc in rax (null where that tier is not).

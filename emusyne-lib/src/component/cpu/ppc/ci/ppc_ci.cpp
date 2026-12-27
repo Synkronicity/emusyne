@@ -2292,8 +2292,8 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
         if (b->native && b->native->first) {
             for (const auto &[from, offset] : b->linked) jit::link(*from, offset, *nb);
             b->linked = {};
+            jit::lead_on(*b->native, *nb, true); // (the hot exit puts the trace into the aperture)
             b->led = std::move(b->native);
-            b->runs = 0; // (its next entry leaves, for the trace to be put into the aperture; the ones after it: lead_on)
         }
         else if (b->native) natives_gone.fetch_add(1, std::memory_order_acq_rel), forget_returns();
         b->native = std::move(nb);
@@ -3355,8 +3355,9 @@ u64 engine::run(core &c, u64 budget) {
                 }
                 if (b && !published && !b->cells) {
                     // (Native from its first run: the CI's in its place, to be entered by hand.)
-                    invalidate_page(physical >> 12, gone::REBUILD);
                     const std::lock_guard held(lock);
+                    invalidate_page(physical >> 12, gone::REBUILD);
+                    if (m.invalidate_code) m.invalidate_code(m.opaque, physical >> 12);
                     b = build(c, at, physical, sf);
                 }
                 if (!published) {
@@ -3473,7 +3474,7 @@ u64 engine::run(core &c, u64 budget) {
                     if (b->native && !b->native->first) {
                         m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
                         ++stats.native_published;
-                        if (b->led) b->runs = std::numeric_limits<i32>::max(), jit::lead_on(*b->led, *b->native);
+                        if (b->led) jit::lead_on(*b->led, *b->native, false);
                         // Another context may still hold the CI's P: its next entry leaves once too.
                         if (b->cells) b->cells[0].p.entry.unused = HOT - 1;
                     } else if (b->native ? !b->wanted : !b->native_tried) {
@@ -3570,7 +3571,7 @@ u64 engine::run(core &c, u64 budget) {
                     const std::lock_guard held(lock);
                     if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
                 }
-                if (b) run_ci_once(c, rs, b);
+                if (b && b->cells) run_ci_once(c, rs, b);
                 else if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             }

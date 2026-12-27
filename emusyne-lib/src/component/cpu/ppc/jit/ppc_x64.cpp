@@ -4067,6 +4067,7 @@ kept:
         for (u32 i = 0; i < count; ++i)
             if (g.io[i]) b.source[1 + count + i / 32] |= 1u << (i & 31);
         first_layout = &L;
+        b.spent = static_cast<u32>(c.w.spent.at);
     }
     b.links = std::move(c.links);
     // XBOX360_JIT_X64_DUMP_AT=address,address (hex): the code of the traces starting there, as bytes.

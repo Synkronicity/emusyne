@@ -4554,12 +4554,12 @@ bool place_code(native_block &b, const void *code, size_t bytes) {
     return true;
 }
 
-bool lead_on(native_block &from, const native_block &to) {
+bool lead_on(native_block &from, const native_block &to, bool leave) {
     // At its start, and past the guard, where links enter: each an instruction of 8 bytes or more, on 8 bytes of its own, so that
     // a thread runs either it or the jump.
     for (const u32 offset : {0u, 24u}) {
         u8 *const at = from.code + offset;
-        const i64 distance = reinterpret_cast<i64>(to.code) - reinterpret_cast<i64>(at + 5);
+        const i64 distance = reinterpret_cast<i64>(leave && !offset ? from.code + from.spent : to.code) - reinterpret_cast<i64>(at + 5);
         if (distance != static_cast<i32>(distance) || reinterpret_cast<u64>(at) & 7) return false;
         const u64 jump = 0xe9ull | u64{static_cast<u32>(static_cast<i32>(distance))} << 8 | 0x001f0full << 40;
         __atomic_store_n(reinterpret_cast<u64 *>(at), jump, __ATOMIC_RELEASE);
