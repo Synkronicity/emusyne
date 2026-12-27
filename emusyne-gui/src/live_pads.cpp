@@ -2,6 +2,7 @@
 #include "app_settings.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <condition_variable>
@@ -42,7 +43,8 @@ namespace {
 struct shared {
     std::mutex lock;
     std::vector<port> live;
-    u32 changes{}; // of the pads in it
+    std::vector<SDL_Gamepad *> pads; // in it, or in the last one that was not empty (a menu holds the input)
+    u32 changes{};                   // of those
 #if defined(__linux__) && !defined(__ANDROID__)
     std::condition_variable wake;
     bool running{};
@@ -70,8 +72,9 @@ void apply_all() {
 // The devices behind the pads, opened a second time: each open file gets all a device sends, so these only say when.
 // They are opened after SDL's, and the kernel serves the older first: SDL's has what woke this thread.
 struct device {
-    SDL_Gamepad *pad;
     int fd;
+    std::string path;
+    u64 woke; // times it had sent something
 };
 
 void run() {
@@ -83,20 +86,20 @@ void run() {
     for (;;) {
         {
             std::unique_lock guard(now.lock);
-            now.wake.wait(guard, [] { return !now.live.empty(); });
+            now.wake.wait(guard, [&] { return !now.live.empty() || (!devices.empty() && seen != now.changes); });
             if (seen != now.changes) {
                 seen = now.changes;
-                for (const device &d : devices)
-                    if (d.fd >= 0) close(d.fd);
+                for (const device &d : devices) {
+                    if (d.fd < 0) continue;
+                    close(d.fd);
+                    std::fprintf(stderr, "[pads] %s woke the machine's buttons %llu times\n", d.path.c_str(), static_cast<unsigned long long>(d.woke));
+                }
                 devices.clear();
-                const auto add = [&](SDL_Gamepad *pad) {
-                    if (std::ranges::any_of(devices, [&](const device &d) { return d.pad == pad; })) return;
-                    const char *path = SDL_GetGamepadPath(pad);
-                    devices.push_back({pad, path && path[0] == '/' ? open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1});
-                };
-                for (const port &p : now.live) {
-                    for (const button &b : p.buttons) add(b.pad);
-                    for (const axis &a : p.axes) add(a.pad);
+                for (SDL_Gamepad *pad : now.pads) {
+                    const char *path = SDL_GetGamepadPath(pad), *name = SDL_GetGamepadName(pad);
+                    const int fd = path && path[0] == '/' ? open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+                    devices.push_back({fd, path ? path : "", 0});
+                    std::fprintf(stderr, "[pads] %s: read %s (%s)\n", name ? name : "a pad", fd >= 0 ? "as it sends" : "every 4 ms", path ? path : "no device file");
                 }
                 waits.clear();
                 all_there = true;
@@ -105,6 +108,7 @@ void run() {
                     else all_there = false;
                 }
             }
+            if (now.live.empty()) continue;
         }
         // A pad with no file of its own to wait at is read every 4 ms, about as often as pads send.
         const int woken = poll(waits.data(), waits.size(), all_there ? 100 : 4);
@@ -112,8 +116,10 @@ void run() {
         bool gone = false;
         for (pollfd &w : waits) {
             char sent[4096];
-            if (w.revents & POLLIN)
+            if (w.revents & POLLIN) {
                 while (read(w.fd, sent, sizeof sent) == static_cast<ssize_t>(sizeof sent)) {}
+                for (device &d : devices) d.woke += d.fd == w.fd;
+            }
             gone |= (w.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
         }
         if (gone) SDL_DelayNS(4'000'000); // until the loop hears of it (close_pad)
@@ -124,22 +130,20 @@ void run() {
     }
 }
 
-bool same_pads(const std::vector<port> &a, const std::vector<port> &b) {
-    const auto all = [](const std::vector<port> &ports) {
-        std::vector<SDL_Gamepad *> pads;
-        const auto add = [&](SDL_Gamepad *pad) { if (std::ranges::find(pads, pad) == pads.end()) pads.push_back(pad); };
-        for (const port &p : ports) {
-            for (const button &one : p.buttons) add(one.pad);
-            for (const axis &one : p.axes) add(one.pad);
-        }
-        return pads;
-    };
-    return all(a) == all(b);
+std::vector<SDL_Gamepad *> pads_of(const std::vector<port> &ports) {
+    std::vector<SDL_Gamepad *> pads;
+    const auto add = [&](SDL_Gamepad *pad) { if (std::ranges::find(pads, pad) == pads.end()) pads.push_back(pad); };
+    for (const port &p : ports) {
+        for (const button &one : p.buttons) add(one.pad);
+        for (const axis &one : p.axes) add(one.pad);
+    }
+    return pads;
 }
 }
 
 void publish(std::vector<port> &ports) {
-    if (!same_pads(now.live, ports)) ++now.changes;
+    if (!ports.empty())
+        if (std::vector<SDL_Gamepad *> pads = pads_of(ports); pads != now.pads) now.pads.swap(pads), ++now.changes;
     const bool woke = now.live.empty() && !ports.empty();
     now.live.swap(ports);
     if (!woke) return;
@@ -149,8 +153,11 @@ void publish(std::vector<port> &ports) {
 
 void clear() {
     const std::lock_guard guard(now.lock);
+    if (now.pads.empty()) return;
     now.live.clear();
+    now.pads.clear();
     ++now.changes;
+    now.wake.notify_one();
 }
 #else
 void publish(std::vector<port> &) {}
