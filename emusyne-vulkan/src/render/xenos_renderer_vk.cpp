@@ -2146,9 +2146,9 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(encodes_pictured_now));
     if (owed_marked)
         std::fprintf(stderr, "[xenos renderer] views' trips owed (their owners' images hold more than EDRAM's words): %llu resolves left one; made %llu (%llu carried into "
-                             "the surface then, the rest held there); tiles written whole first %llu; resolves not taken as views for a tile owed %llu\n",
+                             "the surface then, the rest held there); tiles written whole first %llu; resolves not taken as views for a tile owed %llu, that read them through the words %llu\n",
                      static_cast<unsigned long long>(owed_marked), static_cast<unsigned long long>(owed_settled), static_cast<unsigned long long>(owed_carried),
-                     static_cast<unsigned long long>(owed_written_over), static_cast<unsigned long long>(owed_not_viewed));
+                     static_cast<unsigned long long>(owed_written_over), static_cast<unsigned long long>(owed_not_viewed), static_cast<unsigned long long>(views_rounded));
     if (views_through + views_pictured + views_copied + views_mirrored)
         std::fprintf(stderr, "[xenos renderer] resolves read through another target's view: %llu straight from the owner, %llu by a picture written from it, %llu copied into "
                              "the surface (the tiles left the owner's), %llu held by the surface already\n",
@@ -9023,6 +9023,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             target *through = nullptr, *view_of = nullptr;
             bool view_picture = false;
             u32 view_code = 0;
+            bool view_rounds = false;
             // The owner's image holds more than EDRAM's words (7e3 as half floats, 8:8:8:8 gamma as 16 bits linear): the trip into the
             // surface and back, which leaves it EDRAM's words, is owed (edram_owed). XBOX360_VIEWS_UNROUNDED=1, a test: not made at
             // all, and the owner keeps what its image holds.
@@ -9054,12 +9055,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         (c.rect_x + c.rect_w) * sx <= u.width * usx && (c.rect_y + c.rect_h) * sy <= u.height * usy)
                         view_of = &u;
                 }
-                // How the view reads its owner's words (colour_recode). One of its owner's own kind of word over a tile owed a trip
-                // (edram_owed) is no view: the trip is made, and the surface has the tile from it.
+                // How the view reads its owner's words (colour_recode). One of its owner's own kind of word over tiles owed a trip
+                // (edram_owed): of 7e3 as half floats, all of them owed one, the resolve's shader rounds each sample to its word
+                // itself (view_rounds), and the tiles stay owed. Else it is no view: the trip is made, and the surface has the tile
+                // from it. XBOX360_VIEW_ROUNDS=0: always.
                 if (view_of) {
                     view_code = colour_recode(*view_of, *t);
-                    if (!view_code && edram_owed_tiles && std::any_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; }))
-                        view_of = nullptr, ++owed_not_viewed;
+                    if (!view_code && edram_owed_tiles && std::any_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; })) {
+                        static const bool rounds_on = !(std::getenv("XBOX360_VIEW_ROUNDS") && std::getenv("XBOX360_VIEW_ROUNDS")[0] == '0');
+                        view_rounds = rounds_on && word_kind(*view_of) == 2 && word_kind(*t) == 2 &&
+                                      std::all_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; });
+                        if (view_rounds) view_code = 2u | 2u << 4;
+                        else view_of = nullptr, ++owed_not_viewed;
+                    }
                 }
                 // One with a picture: where the owner's pixels are its own as they are (the same format, one sample each), which
                 // go into the picture from the owner. XBOX360_PICTURE_THROUGH=0: none, the view brought up to date first.
@@ -9075,7 +9083,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const bool multisampled = t->samples != VK_SAMPLE_COUNT_1_BIT;
                     const bool average = multisampled && (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4));
                     static const bool no_average = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '2';
-                    if (held && !(average && no_average) && (view_code ? !average : view_of->img.format == f)) through = view_of;
+                    if (held && !(average && no_average) && (view_code ? !average || view_rounds : view_of->img.format == f)) through = view_of;
                 }
                 // One whose picture a compute pass writes: the picture from the owner, the bytes from the picture (view_pictures).
                 // (Samples averaged: four of 8:8:8:8, which the pass averages as the host's resolve does, where that is known
@@ -9097,6 +9105,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                             view_dests.insert(resolve_pictures[n].at);
                     }
                 }
+                if (view_rounds && !through) view_of = nullptr, view_code = 0, view_rounds = false, ++owed_not_viewed; // (not read by the shader: the trip)
+                views_rounded += view_rounds;
             }
             {
                 // What it reads and clears, from the targets that last wrote those tiles of EDRAM.
@@ -9119,7 +9129,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     }
                 }
                 // (The surface holds them where they were carried in; read through, or by a picture, it does not.)
-                if (view_of && !mirrored && !unrounded && view_code && finer_than_edram(*view_of))
+                if (view_of && !mirrored && !unrounded && view_code && !view_rounds && finer_than_edram(*view_of))
                     owe_tiles(*t, *view_of, pixel_rect{rx0, ry0, rx1, ry1}, !through);
                 if (view_of) ++(view_picture ? views_pictured : through ? views_through : mirrored ? views_mirrored : views_copied);
                 sync_cause = c.copy && !t ? 3 : 4;

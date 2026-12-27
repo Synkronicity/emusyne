@@ -1479,7 +1479,7 @@ private:
     // image (Apple's GPUs), and most pictures are only copied into and sampled. The resolve that finds its picture
     // without the usage is carried as one with no picture pass, once.
     std::unordered_set<u32> view_dests;
-    u64 owed_marked{}, owed_settled{}, owed_carried{}, owed_written_over{}, owed_not_viewed{};
+    u64 owed_marked{}, owed_settled{}, owed_carried{}, owed_written_over{}, owed_not_viewed{}, views_rounded{};
     bool finer_than_edram(const target &t) { return word_kind(t) == 2 || word_kind(t) == 6; }
     void forget_owed(u32 k) {
         if (edram_owed[k]) edram_owed[k] = 0, --edram_owed_tiles;
