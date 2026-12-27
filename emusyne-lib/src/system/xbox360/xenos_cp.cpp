@@ -1072,9 +1072,11 @@ const u8 *core::in_place(const stream &s, u32 count) const {
 bool core::write_registers(stream &s, u32 index, u32 count, char *why, size_t why_size) {
     static const bool watched = test_env("XBOX360_REG_WATCH") != nullptr;
     const u8 *from = index >= render_command::CONTEXT_BASE && u64{index} + count <= REG::REGISTER_COUNT && !watched ? in_place(s, count) : nullptr;
-    if (from)
+    if (from && written_run[index] < count) {
         for (u32 n = 0; n < count && from; ++n)
             if (!written_reported[index + n]) from = nullptr;
+        if (from) written_run[index] = static_cast<u16>(count);
+    }
     if (!from) {
         for (u32 n = 0; n < count; ++n) {
             u32 v = 0;
