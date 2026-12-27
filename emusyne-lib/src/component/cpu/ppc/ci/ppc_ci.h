@@ -518,6 +518,19 @@ struct engine {
     // or an address the window cannot hold: built as interpreter exits, not faults. Their slow
     // accesses so far, and the page whose blocks are to be rebuilt.
     std::unordered_set<u32> io_instructions;
+    // The pages that hold any (never fewer): nearly none do, and every instruction built or traced asks.
+    std::array<u64, 2048> io_pages{};
+    [[nodiscard]] bool io_page(u32 physical) const { return physical >= 1u << 29 || (io_pages[physical >> 18] >> (physical >> 12 & 63) & 1); }
+    // build()'s lists: cells, instructions, each cell's instruction, where its I/O cells are, h_exec's cells and their
+    // instructions' places, which instructions are a device's.
+    struct {
+        std::vector<cell> cells;
+        std::vector<u32> words;
+        std::vector<u16> cell_instruction;
+        std::vector<size_t> io_extensions;
+        std::vector<std::pair<size_t, u32>> charged_back;
+        std::vector<bool> io_flags;
+    } building;
     // Device cells to specialize (jit::io_spec, free running), by the instruction's physical address:
     // the effective address, size and direction it was demoted at (kept), the spec resolved each
     // time a trace is built, on the building thread (machine::native_io). The pages blocks with specs
