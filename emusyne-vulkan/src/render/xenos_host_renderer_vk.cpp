@@ -469,6 +469,24 @@ void xenos_host_renderer::release_display(u32 slot) {
     if (slot < displays.size() && displays[slot].held) --displays[slot].held;
 }
 
+bool xenos_host_renderer::read_display(u32 slot, std::vector<u32> &rgba, u32 &width, u32 &height) {
+    xenos_renderer::display_image image;
+    {
+        std::lock_guard guard(display_lock);
+        if (slot >= displays.size() || !displays[slot].held) return false;
+        image = displays[slot].image;
+    }
+    if (!image.pixels || !image.width || !image.height) return false;
+    // Held, so nothing is composed into it. Its words 0xAARRGGBB.
+    width = image.width, height = image.height;
+    rgba.resize(size_t{width} * height);
+    for (size_t i = 0; i < rgba.size(); ++i) {
+        const u32 v = image.pixels[i];
+        rgba[i] = 0xff000000u | (v & 0xff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+    }
+    return true;
+}
+
 bool xenos_host_renderer::run_waited(std::function<bool(xenos_renderer &, std::string &)> job, std::string &error) {
     if (!worker) {
         error = "xenos renderer: not attached";

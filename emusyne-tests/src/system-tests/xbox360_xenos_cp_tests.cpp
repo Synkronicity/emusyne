@@ -3,9 +3,12 @@
 // packets as Direct3D writes them: register writes, an indirect buffer, MEM_WRITE, scratch
 // writeback, a coherency request, and a WAIT_REG_MEM that holds the ring until memory changes.
 #include <cstdio>
+#include <filesystem>
+#include <string>
 #include <vector>
 
 #include "system/xbox360/xenos_cp.h"
+#include "system/xbox360/xenos_dump.h"
 
 namespace {
 
@@ -139,6 +142,27 @@ int main() {
         put(FENCE, 5);
         check(cp.retry(why, sizeof why) && cp.idle() && cp.file[0x2005] == 1, "until it is there again");
         cp.async_resolves = false;
+    }
+
+    // A capture of whole pictures ends once two more than asked for are shown, however long each takes, or where none is shown.
+    {
+        const auto path = std::filesystem::temp_directory_path() / "emusyne_capture_end_test.x3d";
+        {
+            using XBOX360::XENOS::dump_writer;
+            dump_writer d;
+            std::string error;
+            check(d.open(path.string(), 100, 0, {}, REG::REGISTER_COUNT, error), "a capture opens");
+            d.pictures = 3, d.seeded = true, d.shown_from = d.shown_last = 7, d.frame_from = 100;
+            bool early = false;
+            for (u64 frame = 100, shown = 7; shown < 12; frame += 70, ++shown) early = early || d.pictures_over(frame, shown);
+            check(!early, "a capture lasts through slow pictures");
+            check(d.pictures_over(450, 12), "until two more than asked for are shown");
+            d.shown_from = d.shown_last = 7, d.frame_from = 100;
+            check(!d.pictures_over(100 + dump_writer::PICTURE_WAIT - 1, 7) && d.pictures_over(100 + dump_writer::PICTURE_WAIT, 7),
+                  "a capture ends where no picture is shown");
+        }
+        std::error_code gone;
+        std::filesystem::remove(path, gone);
     }
 
     // An opcode with no model stops the machine.

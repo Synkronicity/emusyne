@@ -64,6 +64,10 @@ u32 slice_stride(u32 format, u32 pitch, u32 height, bool tiled) {
     return face_stride(surface_bytes(format, pitch, rows * block, tiled));
 }
 
+u32 volume_stride(u32 format, u32 pitch, u32 height, bool tiled) {
+    return tiled ? face_stride(surface_bytes(format, pitch, height, true)) : slice_stride(format, pitch, height, false);
+}
+
 bool packed_place(u32 width, u32 height, u32 level, u32 block, u32 &x_blocks, u32 &y_blocks) {
     const auto log2_ceil = [](u32 v) { return v <= 1 ? 0u : 32u - static_cast<u32>(std::countl_zero(v - 1)); };
     const u32 lw = log2_ceil(width), lh = log2_ceil(height), smaller = std::min(lw, lh);

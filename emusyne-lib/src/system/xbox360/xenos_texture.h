@@ -199,5 +199,10 @@ texel_map map_texels(u32 format, u32 pitch, u32 width, u32 height, u32 base_x, u
 // ambient cubes are 4 KB apart, their faces 8 KB apart (256-byte rows, 32 of them): two cubes'
 // faces interleaved, which a 4 KB stride read half from the other cube.
 u32 slice_stride(u32 format, u32 pitch, u32 height, bool tiled);
+// The distance between a 3D texture's slices: a linear one's as a stacked texture's layers, its rows rounded up to 32. (Far Cry 3's
+// ambient light: three 96x16x96 linear 8:8:8:8 volumes 0x188000 apart, 16 rows of each slice's 32 empty; read 16 rows apart, every
+// other slice was the padding: too bright here, black there.) A tiled one's as 2D surfaces one after another, but for the 3D layout
+// known (xenos_tiling.h tiled_offset_3d_32), which its readers apply.
+u32 volume_stride(u32 format, u32 pitch, u32 height, bool tiled);
 
 } // namespace XBOX360::XENOS

@@ -6665,7 +6665,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const bool cube = ((f[5] >> 9) & 3) == 3;
                 const bool stacked = ((f[5] >> 9) & 3) == 1 && ((f[1] >> 10) & 1);
                 const u32 faces = cube ? 6 : volume ? ((f[2] >> 22) & 0x3ff) + 1 : stacked ? ((f[2] >> 26) & 0x3f) + 1 : 1, rows = height * faces;
-                const u32 stride = faces <= 1 ? 0 : volume ? X::face_stride(X::surface_bytes(f[1] & 0x3f, pitch, height, tiled))
+                const u32 stride = faces <= 1 ? 0 : volume ? X::volume_stride(f[1] & 0x3f, pitch, height, tiled)
                                                            : X::slice_stride(f[1] & 0x3f, pitch, height, tiled);
                 const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
                 const int kind = X::texture_gpu_kind(tf);
@@ -6977,7 +6977,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // A stacked texture's layers (dword 1 bit 10, 6 bits of depth) the same way.
             const bool stacked = ((f[5] >> 9) & 3) == 1 && ((f[1] >> 10) & 1);
             const u32 faces = cube ? 6 : volume ? ((f[2] >> 22) & 0x3ff) + 1 : stacked ? ((f[2] >> 26) & 0x3f) + 1 : 1, rows = height * faces;
-            const u32 stride = faces <= 1 ? 0 : volume ? X::face_stride(X::surface_bytes(f[1] & 0x3f, pitch, height, tiled))
+            const u32 stride = faces <= 1 ? 0 : volume ? X::volume_stride(f[1] & 0x3f, pitch, height, tiled)
                                                        : X::slice_stride(f[1] & 0x3f, pitch, height, tiled);
             // 32-bit float (k_32_FLOAT): its words as they are, one red float a texel; 16:16 and
             // 16:16:16:16 float, 32:32 and 32:32:32:32 float the same in the host's format of that

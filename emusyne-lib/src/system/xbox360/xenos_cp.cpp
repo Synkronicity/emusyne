@@ -1927,7 +1927,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         // EDRAM as the dump begins, for its replay (edram_seeds): all before it drawn and its
         // resolves in RAM, then the renderer's targets written beside the dump.
         dumper->seeded = true;
-        dumper->shown_from = shown, dumper->frame_from = now;
+        dumper->shown_from = dumper->shown_last = shown, dumper->frame_from = now;
         dump_written.clear();
         // XBOX360_TARGET_DUMP_AT_DUMP=1: the target dumps' draws counted from the dump's first, as its replay counts
         // them: the live run's targets and the replay's at the same draws, to compare.

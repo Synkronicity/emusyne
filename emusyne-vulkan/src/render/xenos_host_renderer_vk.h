@@ -70,6 +70,8 @@ struct xenos_host_renderer {
     std::atomic<u64> frame_due{0}; // the fixed clock's stamps, which this machine's pictures do not carry: 0
     [[nodiscard]] u64 due_now() const { return field_due.load(std::memory_order_relaxed); }
     void release_display(u32 slot);
+    // The pixels of a display slot acquired and not yet released, as RGBA; false where it holds none.
+    bool read_display(u32 slot, std::vector<u32> &rgba, u32 &width, u32 &height);
     std::atomic<u64> presented{0}, presented_from_gpu{0};
 
 private:

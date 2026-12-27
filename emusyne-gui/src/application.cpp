@@ -20797,6 +20797,20 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
 #endif
+        // The Xbox 360's the same (its picture never reaches the CPU's buffer where the window shows the renderer's image).
+#if EMUSYNE_HAS_CORE(xbox360) && defined(JSM_VULKAN)
+        if (host_shown_display shown; fsys->screenshot && x360_host_renderer && fsys->sys && which == jsm::systems::XBOX360 &&
+                                      x360_host_renderer->acquire_display(shown)) {
+            std::vector<u32> pixels;
+            u32 width = 0, height = 0;
+            const bool read = x360_host_renderer->read_display(shown.slot, pixels, width, height);
+            x360_host_renderer->release_display(shown.slot);
+            if (read) {
+                fsys->screenshot = false;
+                fsys->take_screenshot(pixels.data(), width, height, true);
+            }
+        }
+#endif
         // Likewise the Dreamcast's.
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (fsys->screenshot && host_display_ds && dc_host && dc_host->attached() && fsys->sys &&

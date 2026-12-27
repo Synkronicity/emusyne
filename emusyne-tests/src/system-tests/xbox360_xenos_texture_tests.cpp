@@ -196,6 +196,14 @@ void tiled_and_linear_places() {
     }
 }
 
+// A linear 3D texture's slices lie as a stacked texture's layers, their rows rounded up to 32; a tiled one's as 2D surfaces.
+void volume_slices() {
+    check(volume_stride(TF_8_8_8_8, 128, 16, false) == 0x4000, "a linear 96x16x96 volume's slices 32 rows apart (Far Cry 3's ambient light)");
+    check(volume_stride(TF_8_8_8_8, 128, 32, false) == 0x4000, "a linear volume of 32 rows: its slices next to each other");
+    check(volume_stride(TF_8_8_8_8, 128, 33, false) == 0x8000, "a linear volume of 33 rows: 64 apart");
+    check(volume_stride(TF_8_8_8_8, 32, 32, true) == 4096, "a tiled 32x32 volume's slices 4 KB apart");
+}
+
 } // namespace
 
 int main() {
@@ -205,6 +213,7 @@ int main() {
     dxt3_alpha();
     dxt5_alpha();
     tiled_and_linear_places();
+    volume_slices();
     if (failures) {
         std::printf("xbox360 Xenos texture tests: %d failed\n", failures);
         return 1;

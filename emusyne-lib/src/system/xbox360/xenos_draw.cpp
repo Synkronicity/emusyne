@@ -1623,7 +1623,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // Clamp modes (Xenia's ClampMode): 0-2 and 6 (clamp to border, its colour dword 5 bits 0-1) the
         // host's own; 3 and 5 (mirror clamp to edge, to half way) as mirrored repeat, 4 (clamp to half
         // way) as clamp to edge, 7 (mirror clamp to border) as clamp to border (reported).
-        for (u32 clamp : {(c[0] >> 10) & 7, (c[0] >> 13) & 7})
+        for (u32 clamp : {(c[0] >> 10) & 7, (c[0] >> 13) & 7, dimension == 2 ? (c[0] >> 16) & 7 : 0})
             if (clamp == 3 || clamp == 4 || clamp == 5 || clamp == 7)
                 report_unmodelled("xenos draw", "a texture's clamp mode the host lacks (mirror clamp, half way): the nearest host mode", clamp);
         if (((c[3] >> 19) & 3) > 1 || ((c[3] >> 21) & 3) > 1) return fail(why, why_size, "a texture's filters other than point and linear", c[3]);
@@ -1647,13 +1647,13 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         // each slice as a 2D surface, which the 3D tiling is not.
         // A tiled 3D texture of 32-bit texels and slices up to 32x32: the renderer reads it by the 3D layout
         // (xenos_tiling.h tiled_offset_3d_32); its copy, slices rounded up to four at 4 KB each, spans it.
-        if (dimension == 2 && !(tiled && texel_bytes_log2(format) == 2 && !texture_compressed(format) && pitch == 32 && width <= 32 && height <= 32))
-            report_unmodelled("xenos draw", "a 3D texture of another shape than 32-bit texels in 32x32 slices (tiled): each slice read as a "
+        if (dimension == 2 && tiled && !(texel_bytes_log2(format) == 2 && !texture_compressed(format) && pitch == 32 && width <= 32 && height <= 32))
+            report_unmodelled("xenos draw", "a tiled 3D texture of another shape than 32-bit texels in 32x32 slices: each slice read as a "
                                             "2D surface, one after another from 4 KB boundaries (its 3D tiling not known)", depth);
         const u32 slices = dimension == 3 ? 6 : dimension == 2 ? ((depth + 3) & ~3u) : depth;
-        // A cube's faces and a stacked texture's layers a slice stride apart (rows rounded to 32
-        // blocks); a 3D texture's slices from 4 KB boundaries (below).
-        const u32 slice_gap = dimension == 2 ? face_stride(face) : slice_stride(format, pitch, height, tiled);
+        // A cube's faces, a stacked texture's layers and a linear 3D texture's slices a slice stride apart
+        // (rows rounded to 32 blocks); a tiled 3D texture's slices from 4 KB boundaries (below).
+        const u32 slice_gap = dimension == 2 ? volume_stride(format, pitch, height, tiled) : slice_stride(format, pitch, height, tiled);
         const u32 bytes = (slices - 1) * slice_gap + face;
         // XBOX360_RESOLVE_CENSUS: each texture its frames' draws read, and how (link: the resolve's
         // picture; pending: decoded from its GPU copy; overlay: RAM's bytes with the copy's over them;
