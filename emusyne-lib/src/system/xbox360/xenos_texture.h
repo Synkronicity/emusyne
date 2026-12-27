@@ -125,6 +125,11 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
     return format == TF_DXT1 || format == TF_DXT3A || format == TF_DXT5A || format == TF_CTX1 ? 3 : 4;
 }
 
+// A texture of a packed 16-bit format (texture_packed16) decoded to RGBA8 (red in the low byte), from `size` bytes at `bytes`:
+// each component widened to 8 bits by repeating its high bits; 5:6:5 and 6:5:5 read blue as alpha. `pitch` in texels. Those
+// beyond `size` decode as zero words.
+void decode_packed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled, u32 *out);
+
 // The bytes a compressed texture's base level spans from its address: `pitch` and `height` in texels.
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled);
 

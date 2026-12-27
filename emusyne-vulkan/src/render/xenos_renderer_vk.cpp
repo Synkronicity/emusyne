@@ -7447,6 +7447,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                             texels[(size_t{y} * width + x) * words + k] = gpu_swap(word, endian);
                         }
                     }
+            } else if (packed16) {
+                X::decode_packed16(packed16, data, size, pitch, width, height, endian, tiled, out);
             } else {
                 // A texel from its place (in texels from the base): 8, 8:8 or a 32-bit word.
                 const auto texel = [&](u32 at) -> u32 {
@@ -7455,20 +7457,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
                         return 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 3))) & 0xff);
                     }
-                    if (eight_eight || packed16) {
+                    if (eight_eight) {
                         at *= 2;
                         u32 word = 0;
                         if ((at & ~3u) + 4 <= size) std::memcpy(&word, data + (at & ~3u), 4);
-                        const u32 v = (gpu_swap(word, endian) >> (8 * (at & 2))) & 0xffff;
-                        if (!packed16) return 0xff000000u | v;
-                        // Each component widened to 8 bits by repeating its high bits.
-                        const auto widen = [](u32 c, u32 bits) { return bits == 1 ? c * 255 : bits == 4 ? c * 17 : (c << (8 - bits)) | (c >> (2 * bits - 8)); };
-                        u32 r, g, b, a;
-                        if (packed16 == X::TF_4_4_4_4) r = widen(v & 15, 4), g = widen((v >> 4) & 15, 4), b = widen((v >> 8) & 15, 4), a = widen(v >> 12, 4);
-                        else if (packed16 == X::TF_1_5_5_5) r = widen(v & 31, 5), g = widen((v >> 5) & 31, 5), b = widen((v >> 10) & 31, 5), a = widen(v >> 15, 1);
-                        else if (packed16 == X::TF_5_6_5) r = widen(v & 31, 5), g = widen((v >> 5) & 63, 6), b = widen(v >> 11, 5), a = b;
-                        else r = widen(v & 31, 5), g = widen((v >> 5) & 31, 5), b = widen(v >> 10, 6), a = b;
-                        return r | g << 8 | b << 16 | a << 24;
+                        return 0xff000000u | ((gpu_swap(word, endian) >> (8 * (at & 2))) & 0xffff);
                     }
                     at *= 4;
                     u32 word = 0;
