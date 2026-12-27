@@ -221,6 +221,11 @@ struct xenos_renderer::shader_pack {
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
     std::vector<std::thread> threads;
     std::vector<VkPipelineCache> caches; // the threads' (the worker's where they share it)
+    // The one a thread builds into. The interpreter's queue has a thread past the lanes', which takes the other lanes' jobs where they
+    // share their cache: into that one as well, or what it built was in no file and built again at the next start.
+    VkPipelineCache cache_for(size_t which) const {
+        return which < caches.size() ? caches[which] : shared_cache && !caches.empty() ? caches.front() : VK_NULL_HANDLE;
+    }
     bool stopping{};
     // The driver caches' saved parts, each read by a thread of its own as the pack opens. MoltenVK compiles every shader of
     // a part as it makes the cache (2026-12-16: over a minute, for a game whose shaders macOS had not compiled for this app),
@@ -481,7 +486,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             }
             std::string error; // (said where a batch asks for it: export_pipeline builds it again)
             if (const std::shared_ptr<X::shader> s = X::parse_shader(false, std::move(shader.words)); s->parsed && s->hash == j.r.vs)
-                p = renderer.make_export(*s, which < caches.size() ? caches[which] : VK_NULL_HANDLE, error);
+                p = renderer.make_export(*s, cache_for(which), error);
             const auto end = clock_type::now();
             const std::lock_guard held(lock);
             building.erase(j.key);
@@ -498,7 +503,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                                                          (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards)
                                      : shaded ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards)
                                               : VK_NULL_HANDLE;
-            if (m || !shaded) p = renderer.make_part(j.r, j.which, m, j.pass, j.unblended, which < caches.size() ? caches[which] : VK_NULL_HANDLE);
+            if (m || !shaded) p = renderer.make_part(j.r, j.which, m, j.pass, j.unblended, cache_for(which));
             const auto end = clock_type::now();
             const std::lock_guard held(lock);
             building.erase(j.key);
@@ -514,12 +519,12 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         if (j.interp) {
             // (Metal's own cache keeps what it compiled: none of ours there.)
             p = renderer.make_pipeline(j.r, renderer.interp_vs, j.r.depth_export & 3 ? renderer.interp_fs_depth : renderer.interp_fs, j.pass,
-                                       j.unblended, renderer.interp_cache ? renderer.interp_cache : which < caches.size() ? caches[which] : VK_NULL_HANDLE,
+                                       j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which),
                                        renderer.interp_layout);
         } else {
             const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards),
                                  ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards) : VK_NULL_HANDLE;
-            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, which < caches.size() ? caches[which] : VK_NULL_HANDLE)
+            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, cache_for(which))
                    : VK_NULL_HANDLE;
         }
         const auto end = clock_type::now();
