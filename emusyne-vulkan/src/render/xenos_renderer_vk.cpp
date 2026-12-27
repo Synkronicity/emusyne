@@ -55,6 +55,16 @@ const u32 xenos_fs_depth_pieces_spv[] = {
 const u32 xenos_fs_rounded_spv[] = {
 #include "xenos_rounded.frag.spv.inc"
 };
+// The three without pieces with point-sampled reads moved (xenos_ops.glsl, XENOS_NUDGED; fetch_nudge).
+const u32 xenos_fs_nudged_spv[] = {
+#include "xenos_nudged.frag.spv.inc"
+};
+const u32 xenos_fs_depth_nudged_spv[] = {
+#include "xenos_depth_nudged.frag.spv.inc"
+};
+const u32 xenos_fs_rounded_nudged_spv[] = {
+#include "xenos_rounded_nudged.frag.spv.inc"
+};
 // The shader interpreter's skeletons (xenos_interp.vert, .frag; the depth-exporting one).
 const u32 xenos_interp_vs_spv[] = {
 #include "xenos_interp_vert.spv.inc"
@@ -220,7 +230,8 @@ constexpr u32 COPY_SETS = 2048;
 
 // xenos_ops.glsl's fetch_fast: each texture slot's fetch constant worked out once a draw rather than at
 // each fetch (xenos_fetch_result, xenos_lod): y the scale its exponent adjust gives; z the LOD bias (dword 4 bits 12-21,
-// signed, 1/32nds); w what else is to be done with a sample (fetch_code). x is not used.
+// signed, 1/32nds); w what else is to be done with a sample (fetch_code); x what its coordinates are moved by
+// (fetch_nudge), 0 and not read but on NVIDIA's and Intel's GPUs.
 // A set of formats (0-63) as a bit each: 32 slots a draw ask which sets theirs is in.
 template <u32... FORMATS>
 constexpr bool format_in(u32 format) { return ((u64{1} << FORMATS) | ...) >> (format & 63) & 1; }
@@ -275,12 +286,29 @@ u16 fetch_bound(const u32 *w) {
     const bool signs = fetch_decoded(format) && ((w[0] >> 2) & 0xff);
     return (w[3] & 1) || signs ? xenos_shader_generator::FETCH_FINITE : xenos_shader_generator::FETCH_UNIT;
 }
-void fetch_fast_of(const u32 *fetch, u8 *to, u32 slots) {
+// What a point-sampled texture's coordinates are moved by where the skeletons are the nudged ones (NVIDIA's and Intel's GPUs:
+// setup): 1.5/1024 of a texel of its longer side (0 where it filters; a fetch's own filters are in the constant by then,
+// apply_fetch_filters. A 32-bit float texture that a device cannot filter is sampled nearest and not moved). A pass that reads a
+// surface one texel a pixel often asks exactly between two texels, and each GPU's own rounding of the coordinate chose one: an M4
+// the later, a Quadro T2000 and an Intel UHD the earlier (Rise of the Tomb Raider's lights a texel off, dark lines along its
+// edges). With this they take the later. The distance and the way are from Xenia's notes (Halo 3's lighting and an arcade game's
+// logo blocky on NVIDIA's Pascal without it), less than the 1/256 of a texel a GPU's coordinates come in; what the console's chip
+// does there has not been measured. Not on every GPU: an addition a fetch, 0.3 percent of Rise's GPU time on a Steam Deck, and
+// nothing wrong there. (The interpreter's skeletons have no such move, nor have the vertex shaders': on these GPUs a draw
+// interpreted while its pipeline is built reads the other texel for that moment.)
+float fetch_nudge(const u32 *w) {
+    if (((w[3] >> 19) & 3) || ((w[3] >> 21) & 3)) return 0.0f;
+    const u32 dimension = (w[5] >> 9) & 3;
+    const u32 longer = dimension == 0 ? (w[2] & 0xffffff) + 1 : dimension == 2 ? std::max(w[2] & 0x7ff, (w[2] >> 11) & 0x7ff) + 1
+                                                              : std::max(w[2] & 0x1fff, (w[2] >> 13) & 0x1fff) + 1;
+    return 1.5f / 1024.0f / static_cast<float>(longer);
+}
+void fetch_fast_of(const u32 *fetch, u8 *to, u32 slots, bool nudged) {
     for (; slots; slots &= slots - 1) {
         const u32 slot = static_cast<u32>(std::countr_zero(slots));
         const u32 *w = fetch + 6 * slot;
         const float bias = static_cast<float>(static_cast<i32>(w[4] << 10) >> 22) / 32.0f;
-        const u32 v[4] = {0, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), fetch_code(w)};
+        const u32 v[4] = {nudged ? std::bit_cast<u32>(fetch_nudge(w)) : 0, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), fetch_code(w)};
         std::memcpy(to + 16 * slot, v, sizeof v);
     }
 }
@@ -289,13 +317,13 @@ i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
 
 // A draw's constants block, at `k` (mapped, write-combined: written once, in order, never read): what its shaders read of the
 // constants, the fetch constants and what the renderer adds.
-void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, const u32 *binding, bool gamma_as_linear) {
+void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, const u32 *binding, bool gamma_as_linear, bool nudged) {
     c.put_constants(k);
     for (u32 left = c.fetch_taken; left; left &= left - 1) {
         const u32 at = X::render_command::FETCH_PART * static_cast<u32>(std::countr_zero(left));
         std::memcpy(k + FETCH_AT + 4 * at, c.fetch.data() + at, 4 * X::render_command::FETCH_PART);
     }
-    fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
+    fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0), nudged);
     std::memcpy(k + VERTEX_BASE_AT, vertex_base, 96 * 4);
     std::memcpy(k + TEXTURE_BINDING_AT, binding, 32 * 4);
     // (Above the alpha test's bits the depth target's format, for a pixel shader that rounds: xenos_rounded.)
@@ -1188,14 +1216,24 @@ bool xenos_renderer::setup(vk_context *context) {
         const char *in_pieces = std::getenv("XBOX360_FETCH_PIECES"), *copied = std::getenv("XBOX360_HELPER_COPIES");
         fetch_pieces = in_pieces ? in_pieces[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
         helper_copies = copied ? copied[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+        // A point-sampled read between two texels (fetch_nudge): NVIDIA's and Intel's GPUs take the other one. Seen with both
+        // makers' drivers for Windows; Mesa's for the same chips are taken in unseen, as it is the chip that rounds.
+        // XBOX360_NUDGE=1 or 0: on any driver.
+        const char *nudge = std::getenv("XBOX360_NUDGE");
+        const auto is = [&](std::initializer_list<VkDriverId> ids) { return std::find(ids.begin(), ids.end(), driver.driverID) != ids.end(); };
+        nudged_reads = !fetch_pieces && (nudge ? nudge[0] != '0'
+                                               : is({VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA}));
     }
-    const std::span<const u32> pixel_skeleton = fetch_pieces ? std::span<const u32>(xenos_fs_pieces_spv) : std::span<const u32>(xenos_fs_spv),
-                               depth_skeleton = fetch_pieces ? std::span<const u32>(xenos_fs_depth_pieces_spv) : std::span<const u32>(xenos_fs_depth_spv);
+    const std::span<const u32> pixel_skeleton = nudged_reads   ? std::span<const u32>(xenos_fs_nudged_spv)
+                                                : fetch_pieces ? std::span<const u32>(xenos_fs_pieces_spv) : std::span<const u32>(xenos_fs_spv),
+                               depth_skeleton = nudged_reads   ? std::span<const u32>(xenos_fs_depth_nudged_spv)
+                                                : fetch_pieces ? std::span<const u32>(xenos_fs_depth_pieces_spv) : std::span<const u32>(xenos_fs_depth_spv),
+                               rounded_skeleton = nudged_reads ? std::span<const u32>(xenos_fs_rounded_nudged_spv) : std::span<const u32>(xenos_fs_rounded_spv);
     vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false, false, helper_copies);
     rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false, false, helper_copies);
     pixel_generator.emplace(pixel_skeleton, true, false, helper_copies);
     depth_pixel_generator.emplace(depth_skeleton, true, false, helper_copies);
-    rounded_pixel_generator.emplace(std::span<const u32>(xenos_fs_rounded_spv), true, false, helper_copies);
+    rounded_pixel_generator.emplace(rounded_skeleton, true, false, helper_copies);
     export_generator.emplace(std::span<const u32>(xenos_export_spv), false, true, helper_copies);
     if (!export_generator->usable()) {
         std::fprintf(stderr, "xenos renderer: the memory export skeleton is not usable\n");
@@ -8478,7 +8516,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         std::memset(k, 0, CONSTANT_BYTES);
         c.put_constants(k);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
-        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
+        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0), nudged_reads);
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         std::memcpy(k + TEXTURE_BINDING_AT, sampled.binding.data(), 32 * 4);
         const u32 met[2] = {static_cast<u32>(c.vs_met), 0}, met_hi[2] = {static_cast<u32>(c.vs_met >> 32), 0};
@@ -9769,12 +9807,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (recorder && recorder->recording() && batch_owner.get() == &commands) {
             if (kept_for_batch.empty()) kept_for_batch.push_back(batch_owner);
             const u32 *base = recorder->keep(vertex_base.data(), vertex_base.size()), *binding = recorder->keep(textures[n].binding.data(), 32);
-            recorder->put([k, base, binding, from = &c, gamma = gamma_as_linear, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
-                write_constants(k, *from, base, binding, gamma);
+            recorder->put([k, base, binding, from = &c, gamma = gamma_as_linear, nudged = nudged_reads, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
+                write_constants(k, *from, base, binding, gamma, nudged);
                 vmaFlushAllocation(allocator, allocation, constants_at, CONSTANT_BYTES);
             });
         } else {
-            write_constants(k, c, vertex_base.data(), textures[n].binding.data(), gamma_as_linear);
+            write_constants(k, c, vertex_base.data(), textures[n].binding.data(), gamma_as_linear, nudged_reads);
             vmaFlushAllocation(vk->allocator, constants.allocation, constants_at, CONSTANT_BYTES);
         }
 
