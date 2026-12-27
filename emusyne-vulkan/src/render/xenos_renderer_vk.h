@@ -960,7 +960,7 @@ private:
         u64 writer{};
     };
     bool lazy_encodes = true;
-    u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
+    u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{}, resolves_dead{};
     // Of those put off, and of those run at once: from the destination's picture.
     u64 encodes_pictured{}, encodes_pictured_now{};
     // Depth resolves whose conversion wrote their picture too.

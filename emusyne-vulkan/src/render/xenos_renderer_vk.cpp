@@ -2135,6 +2135,8 @@ void xenos_renderer::teardown() {
     if (strips_joined || strips_alone || strips_unplaced)
         std::fprintf(stderr, "[xenos renderer] strips' resolves into their surface's picture alone: %llu; into one of their own and copied on: %llu; with no picture there: %llu\n",
                      static_cast<unsigned long long>(strips_alone), static_cast<unsigned long long>(strips_joined), static_cast<unsigned long long>(strips_unplaced));
+    if (resolves_dead)
+        std::fprintf(stderr, "[xenos renderer] resolves not converted, the next one writing all their bytes: %llu\n", static_cast<unsigned long long>(resolves_dead));
     if (view_pictures_made || view_pictures_same)
         std::fprintf(stderr, "[xenos renderer] views' pictures made from their owners: %llu (%llu more held the pixels already)\n",
                      static_cast<unsigned long long>(view_pictures_made), static_cast<unsigned long long>(view_pictures_same));
@@ -7965,7 +7967,23 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // The view is the destination's picture (the resolve's pixels there once the caller has copied them, after the
         // encode is recorded or put off): the encode may be put off, reading it when it runs.
         bool put_off{};
+        // Nothing is converted: the next command writes all its bytes (overwritten_next).
+        bool dead{};
         u32 picture_at{}; // resolve_push::picture_at, where the view is a picture
+    };
+    // Whether a kept resolve's bytes are never read: the very next command, another kept resolve, writes the same texels of the same
+    // surface, and no texture is decoded from the copies between the two. (Far Cry 3 resolves its 7e3 scene into 2:10:10:10 by value and,
+    // at once, by its bits, into one address.) XBOX360_DEAD_RESOLVES=0: converted.
+    const auto overwritten_next = [&](size_t n) {
+        static const bool on = !(std::getenv("XBOX360_DEAD_RESOLVES") && std::getenv("XBOX360_DEAD_RESOLVES")[0] == '0');
+        if (!on || n + 1 >= commands.size() || !decodes[n + 1].empty()) return false;
+        const auto &a = commands[n], &b = commands[n + 1];
+        const u32 info = a.reg(CTX::RB_COPY_DEST_INFO), next = b.reg(CTX::RB_COPY_DEST_INFO);
+        const u32 pitch = a.reg(CTX::RB_COPY_DEST_PITCH);
+        return b.what == X::render_command::kind::resolve && a.copy && b.copy && a.keep && b.keep && a.gpu_memory && b.gpu_memory && !a.keep_picture && !b.traced &&
+               a.reg(CTX::RB_COPY_DEST_BASE) == b.reg(CTX::RB_COPY_DEST_BASE) && !((pitch ^ b.reg(CTX::RB_COPY_DEST_PITCH)) & 0x3fff) && !((info | next) & 8) &&
+               X::texel_bytes_log2((info >> 7) & 0x3f) == X::texel_bytes_log2((next >> 7) & 0x3f) && a.rect_x >= b.rect_x && a.rect_y >= b.rect_y &&
+               a.rect_x + a.rect_w <= b.rect_x + b.rect_w && a.rect_y + a.rect_h <= b.rect_y + b.rect_h && a.dest_extent <= b.dest_extent;
     };
     // A copy just made or carried on for a resolve or a kept memory export, as [base, base + size): pages the CPU had taken back
     // from the ones it carries on, RAM's bytes over the copy's (after everything before it in the batch that reads the copy).
@@ -8216,6 +8234,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             return covered;
         });
+        if (direct && direct->dead) {
+            ++resolves_dead;
+            return true;
+        }
         if ((!direct || direct->put_off) && !picture_out && lazy_encodes && c.keep && !c.encode_now && !c.traced && !verify_encode) {
             // Kept: put off until something reads the copy; past 8 put off on one copy they run (their pixels held
             // meanwhile).
@@ -9381,6 +9403,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // (One sample's picture: the path below makes it.)
                 // XBOX360_DIRECT_RESOLVES=2 (a test): averaged samples left to the host's own resolve, whose rounding differs.
                 static const bool no_average = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '2';
+                if (words != ~0u && !pictured && overwritten_next(n)) {
+                    direct_source none{};
+                    none.dead = true;
+                    const bool placed = encode_resolve(c, r, false, &none);
+                    resolves.push_back(r);
+                    if (!placed) return fail("xenos renderer: a resolve's GPU copy");
+                    goto clears;
+                }
                 if (words != ~0u && !(pictured && multisampled && !average) && !(average && no_average)) {
                     // Its picture (single-sampled: copied as it is, the same pixels at the same place): the conversion reads
                     // the picture, put off until something reads the bytes.
