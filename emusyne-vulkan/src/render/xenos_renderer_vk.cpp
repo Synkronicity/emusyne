@@ -686,26 +686,32 @@ VkSampleCountFlagBits samples_of(u32 msaa) {
 // a 1x target less 1e-6, is what its 1x passes test GEQUAL against. With the host's sample 0 there the
 // depth came half a pixel off: its first-person arm, near and steep, failed the test at 83% of its
 // pixels and was drawn see-through mid-motion. Sample 1's place inferred (the other corner).
-struct xenos_2x_sample_positions {
-    VkSampleLocationEXT locations[2]{{0.25f, 0.75f}, {0.75f, 0.25f}};
-    VkPipelineSampleLocationsStateCreateInfoEXT state{VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT};
-    // Chained into `multisample` for a 2x pipeline on a host that can (no-op otherwise). The struct
-    // must outlive the pipeline's creation.
-    void apply(const vk_context *vk, VkPipelineMultisampleStateCreateInfo &multisample) {
-        if (!vk->sample_locations_2x || multisample.rasterizationSamples != VK_SAMPLE_COUNT_2_BIT) return;
-        fill();
-        state.pNext = multisample.pNext;
-        multisample.pNext = &state;
-    }
-    void fill() {
-        state.sampleLocationsEnable = VK_TRUE;
-        state.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
-        state.sampleLocationsInfo.sampleLocationsPerPixel = VK_SAMPLE_COUNT_2_BIT;
-        state.sampleLocationsInfo.sampleLocationGridSize = {1, 1};
-        state.sampleLocationsInfo.sampleLocationsCount = 2;
-        state.sampleLocationsInfo.pSampleLocations = locations;
-    }
-};
+//
+// Of static life, all of it: Intel's driver for Windows reads them after the pipeline is made. Given from the stack, as Vulkan
+// allows, both samples came to lie on the pixel's corner (0, 0), or in some runs one pipeline had other places than its fellows:
+// Red Dead's passes that test their depth EQUAL against the pass before lost whole objects (in 10 of 15 runs; so, in none of 8).
+const VkPipelineSampleLocationsStateCreateInfoEXT &xenos_2x_places() {
+    static constexpr VkSampleLocationEXT locations[2]{{0.25f, 0.75f}, {0.75f, 0.25f}};
+    static const VkPipelineSampleLocationsStateCreateInfoEXT state = [] {
+        VkPipelineSampleLocationsStateCreateInfoEXT s{VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT};
+        s.sampleLocationsEnable = VK_TRUE;
+        s.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
+        s.sampleLocationsInfo.sampleLocationsPerPixel = VK_SAMPLE_COUNT_2_BIT;
+        s.sampleLocationsInfo.sampleLocationGridSize = {1, 1};
+        s.sampleLocationsInfo.sampleLocationsCount = 2;
+        s.sampleLocationsInfo.pSampleLocations = locations;
+        return s;
+    }();
+    return state;
+}
+
+// A pipeline's multisample state for RB_SURFACE_INFO's mode: a 2x one's samples where Xenos has them, on a host that can.
+VkPipelineMultisampleStateCreateInfo multisample_of(const vk_context *vk, u32 msaa) {
+    VkPipelineMultisampleStateCreateInfo m{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    m.rasterizationSamples = samples_of(msaa);
+    if (vk->sample_locations_2x && m.rasterizationSamples == VK_SAMPLE_COUNT_2_BIT) m.pNext = &xenos_2x_places();
+    return m;
+}
 
 // `placed`: a 2x depth image drawn with Xenos's sample positions (make_image's flag). A layout change
 // must be told them, for a driver that unpacks compressed depth in it.
@@ -715,18 +721,8 @@ void depth_barrier(VkCommandBuffer cb, VkImage image, bool placed, VkImageLayout
     widen(src_stage, dst_stage, src_access, dst_access);
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     if (placed) {
-        // (Of static life: a recorded command keeps the pointer, not what it points to.)
-        static const xenos_2x_sample_positions positions = [] {
-            xenos_2x_sample_positions p;
-            p.fill();
-            return p;
-        }();
-        static const VkSampleLocationsInfoEXT info = [] {
-            VkSampleLocationsInfoEXT i = positions.state.sampleLocationsInfo;
-            i.pSampleLocations = positions.locations;
-            return i;
-        }();
-        b.pNext = &info;
+        // (Of static life too: a recorded command keeps the pointer, not what it points to.)
+        b.pNext = &xenos_2x_places().sampleLocationsInfo;
     }
     b.oldLayout = from;
     b.newLayout = to;
@@ -936,7 +932,7 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = usage;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    // A 2x depth target drawn with Xenos's sample positions (xenos_2x_sample_positions), which its
+    // A 2x depth target drawn with Xenos's sample positions (xenos_2x_places), which its
     // layout changes pass along (target_barrier).
     if (vk->sample_locations_2x && samples == VK_SAMPLE_COUNT_2_BIT && (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
         ii.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
@@ -2669,12 +2665,9 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     raster.cullMode = VK_CULL_MODE_NONE;
     raster.lineWidth = 1.0f;
     // Each sample its own invocation (the shader reads gl_SampleID): the source's same sample.
-    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = samples_of(msaa);
+    VkPipelineMultisampleStateCreateInfo multisample = multisample_of(vk, msaa);
     multisample.sampleShadingEnable = ms ? VK_TRUE : VK_FALSE;
     multisample.minSampleShading = 1.0f;
-    xenos_2x_sample_positions positions;
-    positions.apply(vk, multisample);
     // Depth and stencil written as they come (the stencil exported), whatever is there.
     VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     if (depth) {
@@ -4312,11 +4305,8 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     assembly.primitiveRestartEnable = fixed.restart;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = viewport.scissorCount = 1;
-    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = samples_of(r.msaa);
+    VkPipelineMultisampleStateCreateInfo multisample = multisample_of(vk, r.msaa);
     multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
-    xenos_2x_sample_positions positions;
-    positions.apply(vk, multisample);
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = fixed.attachment_count;
     blending.pAttachments = fixed.attachments.data();
@@ -4423,11 +4413,8 @@ VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule
     assembly.primitiveRestartEnable = fixed.restart;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = viewport.scissorCount = 1;
-    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = samples_of(r.msaa);
+    VkPipelineMultisampleStateCreateInfo multisample = multisample_of(vk, r.msaa);
     multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
-    xenos_2x_sample_positions positions;
-    positions.apply(vk, multisample);
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = fixed.attachment_count;
     blending.pAttachments = fixed.attachments.data();
