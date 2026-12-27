@@ -1406,7 +1406,7 @@ bool xenos_renderer::setup(vk_context *context) {
                   vkCreatePipelineLayout(device, &cli, nullptr, &copy_layout) == VK_SUCCESS;
         for (size_t i = 0; i < code.size() && ok; ++i) {
             // (Kinds 1 and 3 write the stencil: not made where the device cannot, NVIDIA's say; 4 and 5 in their place.)
-            if (const size_t kind = i ? (i - 1) / 4 : 0; stencil_by_bits ? kind == 1 || kind == 3 : kind >= 4) continue;
+            if (const size_t kind = i ? (i - 1) / 4 : 0; !vk->stencil_export && (kind == 1 || kind == 3)) continue;
             VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             mi.codeSize = code[i].size_bytes();
             mi.pCode = code[i].data();
@@ -2227,6 +2227,9 @@ xenos_renderer::target *xenos_renderer::target_for(bool depth, u32 base, u32 pit
         target &old = found->second;
         target_barrier(cb, old, kept, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kept_access, VK_ACCESS_TRANSFER_READ_BIT, kept_stage,
                 VK_PIPELINE_STAGE_TRANSFER_BIT);
+        // After the clear above: both write the image (the synchronization layer's find).
+        target_barrier(cb, made, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkImageCopy region{};
         region.srcSubresource = region.dstSubresource = {aspect, 0, 0, 1};
         region.extent = {old.width, old.height, 1};
@@ -2463,7 +2466,7 @@ VkRenderPass xenos_renderer::colour_pass(VkFormat format, u32 msaa) {
 
 VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind, bool stencil_bit) {
     const bool by_bits = depth && stencil_by_bits;
-    const auto key = std::make_tuple(depth, msaa, depth ? VK_FORMAT_UNDEFINED : format, source_ms, other_kind, stencil_bit);
+    const auto key = std::make_tuple(depth, msaa, depth ? VK_FORMAT_UNDEFINED : format, source_ms, other_kind, stencil_bit, by_bits);
     if (const auto found = copy_pipelines.find(key); found != copy_pipelines.end()) return found->second;
     const VkRenderPass pass = depth ? pass_for(formats{}, msaa) : colour_pass(format, msaa);
     if (!pass) return VK_NULL_HANDLE;
@@ -2522,7 +2525,18 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     gi.layout = copy_layout;
     gi.renderPass = pass;
     VkPipeline p{};
-    if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gi, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    // XBOX360_STENCIL_BY_BITS=2, a test: the export's pipelines taken as refused.
+    static const bool refuse_export = std::getenv("XBOX360_STENCIL_BY_BITS") && std::getenv("XBOX360_STENCIL_BY_BITS")[0] == '2';
+    if (const VkResult r = refuse_export && depth && !by_bits ? VK_ERROR_UNKNOWN : vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gi, nullptr, &p);
+        r != VK_SUCCESS) {
+        p = VK_NULL_HANDLE;
+        std::fprintf(stderr, "[xenos renderer] a copy's pipeline refused (%d): %s, msaa %u, source %s, %s\n", static_cast<int>(r),
+                     depth ? by_bits ? "depth, its stencil by bits" : "depth, its stencil exported" : "colour", msaa, source_ms ? "multisampled" : "single",
+                     other_kind ? "of the other kind" : "of its kind");
+        // A device may list the export and refuse a pipeline with it (Intel's on Windows): by bits from here on (draw_copies
+        // takes its pipelines anew).
+        if (depth && !by_bits) stencil_by_bits = true;
+    }
     return copy_pipelines[key] = p;
 }
 
@@ -3191,12 +3205,20 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     const auto draw_copies = [&]() -> bool {
         // A pipeline by whether the source's depth goes into colour, and whether it is multisampled.
         VkPipeline pipelines[2][2]{};
-        for (const auto &[from, regions] : copies) {
-            const bool source_ms = targets.find(from)->second.msaa != 0, bits = from_depth.count(from) != 0;
-            VkPipeline &p = pipelines[bits][source_ms];
-            if (!p && !(p = copy_pipeline(t.depth, t.msaa, t.img.format, source_ms, bits))) return cannot("no pipeline");
-            if (t.depth && stencil_by_bits && !copy_pipeline(true, t.msaa, t.img.format, source_ms, bits, true)) return cannot("no pipeline for the stencil's bits");
-        }
+        const auto take_pipelines = [&]() -> const char * {
+            for (auto &row : pipelines) row[0] = row[1] = VK_NULL_HANDLE;
+            for (const auto &[from, regions] : copies) {
+                const bool source_ms = targets.find(from)->second.msaa != 0, bits = from_depth.count(from) != 0;
+                VkPipeline &p = pipelines[bits][source_ms];
+                if (!p && !(p = copy_pipeline(t.depth, t.msaa, t.img.format, source_ms, bits))) return "no pipeline";
+                if (t.depth && stencil_by_bits && !copy_pipeline(true, t.msaa, t.img.format, source_ms, bits, true)) return "no pipeline for the stencil's bits";
+            }
+            return nullptr;
+        };
+        const bool by_bits_before = stencil_by_bits;
+        const char *refused = take_pipelines();
+        if (refused && stencil_by_bits != by_bits_before) refused = take_pipelines();
+        if (refused) return cannot(refused);
         VkExtent2D extent{t.width, t.height};
         const VkFramebuffer fb = own_framebuffer(t, extent);
         if (!fb) return cannot("no framebuffer");
