@@ -1014,6 +1014,18 @@ VkImageView xenos_renderer::ordered_view(VkImageView view, u32 order) {
     return made;
 }
 
+void xenos_renderer::free_made(batch_resources &made) {
+    for (VkImageView v : made.views) destroy_view(v);
+    for (VkFramebuffer f : made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
+    for (auto &b : made.buffers) free_buffer(b);
+    free_slices(made);
+    for (auto &i : made.images) free_image(i);
+    made.views.clear();
+    made.framebuffers.clear();
+    made.buffers.clear();
+    made.images.clear();
+}
+
 void xenos_renderer::free_image(image &i) {
     if (!i.handle) return;
     const size_t bytes = i.bytes();
@@ -1994,6 +2006,9 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(index_missing));
     close_pack();
     destroy_displays();
+    // (A target grown while the next batch was planned is with the batch before it (recording_made), and where that one had retired
+    // already it waits for the slot's next.)
+    for (in_flight &slot : slots) free_made(slot.made);
     for (auto &[key, f] : framebuffers) vkDestroyFramebuffer(device, f, nullptr);
     framebuffers.clear();
     for (auto &[key, t] : targets) free_image(t.img);
@@ -5031,12 +5046,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
             ++twinned;
         }
         end_oneshot(cb);
-        for (VkImageView v : slot.made.views) destroy_view(v);
-        for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
-        for (auto &b : slot.made.buffers) free_buffer(b);
-        free_slices(slot.made);
-        for (auto &i : slot.made.images) free_image(i);
-        slot.made = {};
+        free_made(slot.made);
         vkResetDescriptorPool(device, slot.pool, 0);
         recording_pool = VK_NULL_HANDLE;
         recording_made = nullptr;
@@ -5762,15 +5772,7 @@ void xenos_renderer::retire(in_flight &slot) {
         }
     }
     slot.kinds.clear();
-    for (VkImageView v : slot.made.views) destroy_view(v);
-    for (VkFramebuffer f : slot.made.framebuffers) vkDestroyFramebuffer(device, f, nullptr);
-    slot.made.framebuffers.clear();
-    for (auto &b : slot.made.buffers) free_buffer(b);
-    free_slices(slot.made);
-    for (auto &i : slot.made.images) free_image(i);
-    slot.made.views.clear();
-    slot.made.buffers.clear();
-    slot.made.images.clear();
+    free_made(slot.made);
     if (pool_idle && batch_number % POOL_TRIM_EVERY == 0) trim_pools();
     slot.used = false;
     completed = slot.number;
