@@ -1,7 +1,9 @@
 #include "xenos_shader_spirv.h"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <tuple>
 #include <cstdlib>
 #include <cstring>
@@ -224,6 +226,134 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
 }
 
 namespace {
+// Which words of a SPIR-V instruction are ids, each given to `f` by its place; false for an operation not known here. Those listed
+// are the ones with a literal among their operands; of the others allowed every operand is an id.
+template <typename F>
+bool each_id(const u32 *w, F &&f) {
+    const u32 op = w[0] & 0xffff, count = w[0] >> 16;
+    const auto ids = [&](u32 from, u32 to) {
+        for (u32 n = from; n < std::min(to, count); ++n) f(n);
+        return true;
+    };
+    switch (op) {
+        case 10: case 14: case 17: case 56: case 252: case 253: case 255: return true; // extension, memory model, capability, ends
+        case 11: case 16: case 19: case 20: case 21: case 22: case 26: case 71: case 72: case 247: return ids(1, 2);
+        case 23: case 24: case 25: case 27: case 41: case 42: case 43: case 46: return ids(1, 3);
+        case 32: ids(1, 2); return ids(3, 4);                 // a pointer type's storage class
+        case 12: ids(1, 4); return ids(5, count);             // an extended instruction's number
+        case 54: ids(1, 3); return ids(4, 5);                 // a function's control
+        case 59: ids(1, 3); return ids(4, 5);                 // a variable's storage class
+        case 61: return count == 4 && ids(1, 4);              // a load; a store: no memory operands
+        case 62: return count == 3 && ids(1, 3);
+        case 68: case 81: return ids(1, 4);                   // a runtime array's member, a component
+        case 79: case 82: return ids(1, 5);                   // a shuffle's lanes, a component put in
+        case 87: case 88: case 95: case 98: ids(1, 5); return ids(6, count); // image operands' mask
+        case 89: case 90: case 96: case 97: ids(1, 6); return ids(7, count);
+        case 99: ids(1, 4); return ids(5, count);
+        case 246: return ids(1, 3);                           // a loop's control
+        case 250: return count == 4 && ids(1, 4);             // no weights
+        case 251:
+            ids(1, 3);
+            for (u32 n = 4; n < count; n += 2) f(n);
+            return true;
+        case 15: {                                            // an entry point's name
+            f(2);
+            u32 n = 3;
+            while (n < count && (w[n] >> 24)) ++n;
+            return ids(n + 1, count);
+        }
+        default: break;
+    }
+    const bool all = (op >= 28 && op <= 30) || op == 33 || op == 44 || op == 55 || op == 57 || op == 65 || op == 66 || op == 77 || op == 80 || op == 83 ||
+                     op == 84 || op == 86 || op == 100 || (op >= 103 && op <= 107) || (op >= 109 && op <= 215) || (op >= 224 && op <= 242) || op == 245 ||
+                     op == 248 || op == 249 || op == 254;
+    return all && ids(1, count);
+}
+
+// A module with only what its entry point reaches: functions, types, constants, their decorations, each where it is first used,
+// the ids anew from 1 in that order. The skeleton holds every operation there is, 165 functions of which a shader uses some 30: a
+// change to any one of them made every shader of every game new to the drivers' pipeline caches, and a game's thousands were all
+// built again (a minute and more on a Steam Deck, for each game). So a module depends on what it uses alone, and is a third as
+// long. Empty where an operation is not known (each_id).
+std::vector<u32> lean(const std::vector<u32> &m) {
+    const u32 bound = m[3];
+    std::vector<u32> declared(bound), function(bound); // by id: where its declaration, its function begins
+    std::unordered_map<u32, std::vector<u32>> decorations;
+    std::vector<u32> head, order, functions; // where they begin; functions by id, as they are reached
+    u32 entry = 0;
+    for (size_t at = 5; at < m.size();) {
+        const u32 *const w = &m[at], op = w[0] & 0xffff, count = w[0] >> 16;
+        if (!count || at + count > m.size()) return {};
+        if (op == 54) {
+            function[w[2]] = static_cast<u32>(at);
+            while (at < m.size() && (m[at] & 0xffff) != 56) at += std::max(m[at] >> 16, 1u);
+            at += 1;
+            continue;
+        }
+        if (op == 71 || op == 72) decorations[w[1]].push_back(static_cast<u32>(at));
+        else if ((op >= 19 && op <= 33) || op == 11) declared[w[1]] = static_cast<u32>(at);
+        else if ((op >= 41 && op <= 46) || op == 59) declared[w[2]] = static_cast<u32>(at);
+        else if (op >= 3 && op <= 8) {} // names, sources, lines
+        else if (op == 10 || (op >= 14 && op <= 17)) head.push_back(static_cast<u32>(at));
+        else return {};
+        if (op == 15) entry = w[2];
+        at += count;
+    }
+    if (!entry || !function[entry]) return {};
+    bool known = true;
+    std::vector<bool> seen(bound);
+    std::vector<u32> decorated;
+    const auto need = [&](const auto &self, u32 id) -> void {
+        if (id >= bound) { known = false; return; }
+        if (seen[id]) return;
+        seen[id] = true;
+        if (const auto d = decorations.find(id); d != decorations.end()) decorated.insert(decorated.end(), d->second.begin(), d->second.end());
+        if (function[id]) functions.push_back(id);
+        else if (const u32 at = declared[id]) {
+            known &= each_id(&m[at], [&](u32 n) { self(self, m[at + n]); }); // what it is made of before it
+            order.push_back(at);
+        }
+    };
+    const auto walk = [&](u32 at) { known &= each_id(&m[at], [&](u32 n) { need(need, m[at + n]); }); };
+    for (const u32 at : head) walk(at);
+    for (size_t n = 0; n < functions.size() && known; ++n)
+        for (u32 at = function[functions[n]]; (m[at] & 0xffff) != 56; at += m[at] >> 16) walk(at);
+    if (!known) return {};
+    std::vector<u32> out(m.begin(), m.begin() + 5), renamed(bound);
+    out.reserve(m.size() / 2);
+    u32 next = 1;
+    const auto put = [&](u32 at) {
+        const size_t to = out.size();
+        out.insert(out.end(), m.begin() + at, m.begin() + at + (m[at] >> 16));
+        each_id(&m[at], [&](u32 n) {
+            u32 &id = renamed[m[at + n]];
+            if (!id) id = next++;
+            out[to + n] = id;
+        });
+    };
+    // As SPIR-V lays a module out: capabilities, extensions, the instruction sets imported, the memory model, the entry point and
+    // its modes, decorations, declarations, functions.
+    const auto put_head = [&](std::initializer_list<u32> ops) {
+        for (const u32 op : ops)
+            for (const u32 at : head)
+                if ((m[at] & 0xffff) == op) put(at);
+    };
+    put_head({17, 10});
+    for (const u32 at : order)
+        if ((m[at] & 0xffff) == 11) put(at);
+    put_head({14, 15, 16});
+    for (const u32 at : decorated) put(at);
+    for (const u32 at : order)
+        if ((m[at] & 0xffff) != 11) put(at);
+    for (const u32 id : functions)
+        for (u32 at = function[id];; at += m[at] >> 16) {
+            put(at);
+            if ((m[at] & 0xffff) == 56) break;
+        }
+    out[3] = next;
+    return out;
+}
+
 // XBOX360_PS_PROBE=hash:step:register[:scale[:bias]] (a debugging aid): the pixel shader of that hash (the
 // extent log's ps) ends after that step (UCODE::listing's number, outside any loop), its colour 0 that temporary
 // times scale plus bias (1 and 0 by default) and its other exports as the program left them: a target dump of
@@ -1220,17 +1350,24 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     made.insert(made.end(), code.begin(), code.end());
     made.insert(made.end(), skeleton.begin() + body_end, skeleton.end());
     made[3] = bound;
-    return made;
+    // XBOX360_LEAN=0 (a test's): with the whole skeleton. (The salt is a name, which goes with the others.)
+    static const bool whole = (std::getenv("XBOX360_LEAN") && std::getenv("XBOX360_LEAN")[0] == '0') || (std::getenv("XBOX360_SHADER_SALT") && *std::getenv("XBOX360_SHADER_SALT"));
+    if (whole) return made;
+    std::vector<u32> less = lean(made);
+    if (less.empty()) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "[xenos] a translated shader holds an operation lean() does not know: kept with the whole skeleton\n");
+        return made;
+    }
+    return less;
 }
 
-// The driver caches' stamp (xenos_renderer: the skeletons' words are mixed in after). It had been this
-// file's compile time, so every build that rebuilt it (any change to xenos_draw.h) dropped every
-// game's driver caches and the pack's threads built every pipeline again from nothing at the next
-// start (Deus Ex: 0.8-1.3 s each on the efficiency cores, draws waiting on them for seconds). A
-// driver's pipeline cache is keyed by the shaders' own code (MoltenVK by each SPIR-V module's size and
-// hash): a translator that writes other code misses it and builds, so a stale entry is never used.
-// Raise TRANSLATOR_CACHE_VERSION only to drop the caches on purpose (their size, a driver's fault).
+// The driver caches' stamp. It had been this file's compile time, then the skeletons' words: each change dropped every game's caches,
+// and the pack's threads built every pipeline again from nothing at the next start. A driver's pipeline cache is keyed by the
+// shaders' own code (MoltenVK by each SPIR-V module's size and hash), and a module holds only what its shader uses (lean): one a
+// change does not touch is found again, one it touches is built, and a stale entry is never used. Raise TRANSLATOR_CACHE_VERSION
+// only to drop the caches on purpose (their size, a driver's fault). 2: the first modules by lean.
 u64 xenos_shader_generator::build_stamp() {
-    constexpr u64 TRANSLATOR_CACHE_VERSION = 1;
+    constexpr u64 TRANSLATOR_CACHE_VERSION = 2;
     return 0xcbf29ce484222325ull ^ (TRANSLATOR_CACHE_VERSION * 0x100000001b3ull);
 }

@@ -1646,8 +1646,6 @@ bool xenos_renderer::setup(vk_context *context) {
                   SAMPLING_STAGES);
     end_oneshot(cb);
     translator_stamp = xenos_shader_generator::build_stamp();
-    for (const std::span<const u32> skeleton : {std::span<const u32>(xenos_vs_spv), std::span<const u32>(xenos_vs_rectangles_spv), pixel_skeleton, depth_skeleton})
-        for (const u32 w : skeleton) translator_stamp = mix(translator_stamp, w);
     open_pack();
     submit_start();
     return true;
