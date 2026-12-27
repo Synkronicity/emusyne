@@ -7,6 +7,9 @@
 #include <chrono>
 #include <cstdio>
 #include <map>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 namespace {
 std::mutex by_device_lock;
@@ -146,6 +149,9 @@ void memory_ahead::give_back_all() {
 }
 
 void memory_ahead::work() {
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), "gpu-memory");
+#endif
     std::unique_lock held(lock);
     for (;;) {
         const auto next = [&] { return std::find_if(blocks.begin(), blocks.end(), [](const block &b) { return b.state == at::wanted; }); };
