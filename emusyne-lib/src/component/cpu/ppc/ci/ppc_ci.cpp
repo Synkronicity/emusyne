@@ -3563,12 +3563,20 @@ void engine::note_gone(u32 physical_page, size_t dropped, gone why) {
 
 void engine::invalidate_page(u32 physical_page, gone why) {
     const std::lock_guard held(lock);
-    ++page_generation[physical_page];
+    // A page that goes only for its own blocks' traces (they run through one that changed, or into one no longer mapped) holds the
+    // instructions it held: the traces through it from others are right as they are, and what is being compiled of it too. Dropping
+    // those as well went on from page to page, through nearly all of a program at once where its traces are many (XBOX360_COVER_CHAIN=1:
+    // so, a test's).
+    static const bool chain = std::getenv("XBOX360_COVER_CHAIN") && std::getenv("XBOX360_COVER_CHAIN")[0] == '1';
+    const bool changed = chain || (why != gone::COVER && why != gone::MAPPING);
     built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
-    traced_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
+    if (changed) {
+        ++page_generation[physical_page];
+        traced_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
+    }
     // Traces through this page from blocks on others: those blocks' pages go too (their aperture
     // slots with them), so that no native code runs this page's old instructions.
-    if (auto cover = trace_cover.find(physical_page); cover != trace_cover.end()) {
+    if (auto cover = trace_cover.find(physical_page); changed && cover != trace_cover.end()) {
         std::vector<u32> pages;
         for (const u64 key : cover->second)
             if (auto it = blocks.find(key); it != blocks.end() && it->second->native && (it->second->physical >> 12) != physical_page)
