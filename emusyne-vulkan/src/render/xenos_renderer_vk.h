@@ -181,6 +181,14 @@ private:
         bool drawn{}; // a depth target: a draw that was no clear (render_command::flat) has used it
         // A depth target's format as its last draw had it (RB_DEPTH_INFO bit 16: 1 the 20e4 float).
         u32 depth_format{};
+        // A depth target that took its depth from EDRAM's words (a colour target's bits, edram_sync): 24-bit depths, where the
+        // host's own draws leave 32-bit floats. The pixels that did; none again once a clear covers them. (depth_rounds)
+        i32 words_x0{}, words_y0{}, words_x1{}, words_y1{};
+        bool words() const { return words_x1 > words_x0; }
+        // A draw has tested for equality among such depths here: what writes depth among them is rounded too, until words have
+        // come this many times without another such draw (once or a few times a picture).
+        static constexpr u32 WORDS_EQUAL_LASTS = 8;
+        u32 words_equal{};
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
@@ -248,10 +256,12 @@ private:
     // nothing drops a pixel or moves its depth after them (recipe_of). The skeleton's alpha test is a `discard`, with which a
     // host that writes depth or stencil tests after the shader, each pixel shaded whether or not it passes.
     static constexpr u32 EARLY_TESTS = 64;
+    // In a pixel shader's: its depth, its own or the rasterised one, rounded to the 24 bits EDRAM holds (depth_rounds).
+    static constexpr u32 ROUNDS_DEPTH = 128;
     static void early_tests(std::vector<u32> &code); // a fragment module's words given that mode
     // What of that a recipe says by itself: no depth of the shader's own, no kill that discards, no alpha to mask (its
     // mode's bit 3). The alpha test (RB_COLORCONTROL bit 3) is the draw's to add.
-    static bool early_possible(u32 depth_export, u32 mode, bool kills) { return !(depth_export & 1) && (!kills || (depth_export & 2)) && !(mode & 8); }
+    static bool early_possible(u32 depth_export, u32 mode, bool kills) { return !(depth_export & (1 | ROUNDS_DEPTH)) && (!kills || (depth_export & 2)) && !(mode & 8); }
     // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
     // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
     using fetch_codes = std::array<u16, 16>;
@@ -305,14 +315,14 @@ private:
     // For a draw past the interpreter's bound, which has to wait: its own or the general one, whichever is there first. Null
     // where the general one is no sooner to be had than its own. Metal keeps what it compiled of a shader: the general one in one
     // more state is a few ms there, its own with a new module 100-200.
-    VkPipeline general_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen);
+    VkPipeline general_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, bool rounds = false);
     recipe recipe_of(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen,
-                     const std::array<VkFormat, 4> *in_pass) const;
+                     const std::array<VkFormat, 4> *in_pass, bool rounds = false) const;
     // A draw's pipeline, its shaders' modules made with it; `in_pass`: for the pass open with those
     // colour formats, where the draw writes no colour to the targets it differs in (those attachments
     // masked off).
     VkPipeline pipeline(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
-                        const std::array<VkFormat, 4> *in_pass = nullptr);
+                        const std::array<VkFormat, 4> *in_pass = nullptr, bool rounds = false);
     // A recipe's state beside its shaders and formats, as Vulkan takes it: baked into its pipeline (make_pipeline), or set while
     // drawing where the pipeline is the interpreter's and leaves it dynamic (interp_dynamic).
     struct fixed_state {
@@ -363,6 +373,8 @@ private:
     std::string shader_pack_folder;
     struct shader_pack;
     std::shared_ptr<shader_pack> pack;
+    // Where a job draws wait for goes among its queue's: in front of all, or behind those they wait for already (a later batch's).
+    enum class place : u8 { FRONT, BEHIND };
     VkPipelineCache pipeline_cache{}; // the worker's
     u64 translator_stamp{};           // the skeletons and the translator's build: a cache made by another is dropped
     void open_pack();
@@ -379,13 +391,13 @@ private:
     VkPipeline pack_built(u64 key);
     [[nodiscard]] u64 pack_builds() const; // how many those threads have built (no lock)
     // A half from the pack's threads, or nothing; `ask`: queued in front where it is not known.
-    VkPipeline pack_half(const recipe &r, part which, VkRenderPass pass, u32 unblended, bool ask, bool behind = false);
+    VkPipeline pack_half(const recipe &r, part which, VkRenderPass pass, u32 unblended, bool ask, place where = place::FRONT);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
     // taken from the threads as the pack's (pack_take).
-    // `behind` (here, in pack_half and in interp_queue): a later batch's, behind what draws already wait for.
-    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr, bool behind = false);
+    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr, bool rounds = false,
+                          place where = place::FRONT);
     // The pipelines of the batches still to come (coming) asked for, each batch once: on the worker, where a batch asked for new
     // ones itself and while a draw waits for one. A new scene's batches each met a state of the interpreter's not built yet, and
     // waited for theirs one after the other (three times 200 ms in a pause of 870, Dragon's Dogma's opening on Metal). Where their state is dynamic: not, until it is timed
@@ -397,6 +409,11 @@ private:
     u64 looked_further{}; // batches
     // A draw's own pipeline where it is made already; nothing is changed or asked for (another thread may ask while the worker
     // makes no pipeline).
+    // Whether a draw's depth has to be rounded as EDRAM holds it: it tests for equality with depths that came back from
+    // EDRAM's words (target::words), or leaves its own among them for such a draw to meet. The latter only in a target where
+    // one has (target::words_equal), for a draw that exports its depth has no early test.
+    bool depth_rounds(const XBOX360::XENOS::render_command &c, const target *zt) const;
+    u64 rounded_draws{};
     VkPipeline pipeline_there(const XBOX360::XENOS::render_command &c) const;
     u64 ahead_queued{};
     // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
@@ -467,9 +484,9 @@ private:
     // asked for them, in front of all others). Null where they could not be built, are not the pack's to build, or took longer
     // than `most_ns` (0: waited for to the end).
     VkPipeline linked_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass = nullptr,
-                             u64 most_ns = 0);
+                             bool rounds = false, u64 most_ns = 0);
     u64 linked_waits{}, linked_waits_ns{}, linked_late{}, linked_late_ns{};
-    VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms);
+    VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms, bool rounds = false);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
     // left out, its shaders run from their steps (interp_steps, each shader's written once), the
@@ -555,7 +572,7 @@ private:
     // The interpreter's pipeline for a recipe's state (interp_recipe's) queued on the pack's threads
     // (`ahead`: at the front, a draw waiting on it soon); false where they have it already or it cannot
     // be made. On the worker (it makes the state's render pass).
-    bool interp_queue(const recipe &state, bool ahead, bool behind = false);
+    bool interp_queue(const recipe &state, bool ahead, place where = place::FRONT);
     u64 interp_prebuilt{}, interp_seeded{}, interp_left_out{};
     // The interpreter's pipelines are the same for every game: one cache of theirs, saved beside the games' (interp_cache_path),
     // and the states many games draw with built before the machine starts (wait_interp), behind the shader pop-up's progress bar,
@@ -1363,7 +1380,7 @@ private:
     bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
     // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
-    std::optional<xenos_shader_generator> vertex_generator, rectangle_generator, pixel_generator, depth_pixel_generator, export_generator;
+    std::optional<xenos_shader_generator> vertex_generator, rectangle_generator, pixel_generator, depth_pixel_generator, rounded_pixel_generator, export_generator;
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;

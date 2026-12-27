@@ -12,6 +12,16 @@ vec4 x_c0, x_c1, x_c2, x_c3;
 #ifdef XENOS_DEPTH
 vec4 x_depth;
 #endif
+#ifdef XENOS_ROUNDED
+// A depth in [0, 1] as EDRAM's 24 bits hold it (and xenos_edram_copy.frag gives those back): the 20e4 float (20 bits of
+// mantissa; below 2^-14 steps of 2^-34), or 24-bit unsigned normalised. To nearest, ties to even.
+float xenos_rounded(const float z, const bool float_depth) {
+    if (!float_depth) return float(uint(roundEven(z * 16777215.0))) / 16777215.0;
+    const uint bits = floatBitsToUint(z);
+    if (bits < 0x38800000u) return roundEven(z * 17179869184.0) / 17179869184.0;
+    return uintBitsToFloat((bits + 3u + ((bits >> 3) & 1u)) & ~7u);
+}
+#endif
 
 vec4 xenos_interpolator(const uint i) { return i_interpolators[i]; }
 

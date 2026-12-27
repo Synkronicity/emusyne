@@ -52,6 +52,9 @@ const u32 xenos_fs_pieces_spv[] = {
 const u32 xenos_fs_depth_pieces_spv[] = {
 #include "xenos_depth_pieces.frag.spv.inc"
 };
+const u32 xenos_fs_rounded_spv[] = {
+#include "xenos_rounded.frag.spv.inc"
+};
 // The shader interpreter's skeletons (xenos_interp.vert, .frag; the depth-exporting one).
 const u32 xenos_interp_vs_spv[] = {
 #include "xenos_interp_vert.spv.inc"
@@ -271,7 +274,8 @@ void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, 
     fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0));
     std::memcpy(k + VERTEX_BASE_AT, vertex_base, 96 * 4);
     std::memcpy(k + TEXTURE_BINDING_AT, binding, 32 * 4);
-    const u32 alpha[2] = {c.reg(CTX::RB_COLORCONTROL) & 0xf, c.reg(CTX::RB_ALPHA_REF)};
+    // (Above the alpha test's bits the depth target's format, for a pixel shader that rounds: xenos_rounded.)
+    const u32 alpha[2] = {(c.reg(CTX::RB_COLORCONTROL) & 0xf) | ((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) << 4, c.reg(CTX::RB_ALPHA_REF)};
     std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
     // The guards met: each stage's first 32, then (at the block's end) its next 32.
     const u32 met[2] = {static_cast<u32>(c.vs_met), static_cast<u32>(c.ps_met)};
@@ -1113,13 +1117,14 @@ bool xenos_renderer::setup(vk_context *context) {
     rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false, false, helper_copies);
     pixel_generator.emplace(pixel_skeleton, true, false, helper_copies);
     depth_pixel_generator.emplace(depth_skeleton, true, false, helper_copies);
+    rounded_pixel_generator.emplace(std::span<const u32>(xenos_fs_rounded_spv), true, false, helper_copies);
     export_generator.emplace(std::span<const u32>(xenos_export_spv), false, true, helper_copies);
     if (!export_generator->usable()) {
         std::fprintf(stderr, "xenos renderer: the memory export skeleton is not usable\n");
         return false;
     }
     if (!vertex_generator->usable() || !rectangle_generator->usable() || !pixel_generator->usable() || !depth_pixel_generator->usable() ||
-        !depth_pixel_generator->depth_output()) {
+        !depth_pixel_generator->depth_output() || !rounded_pixel_generator->usable() || !rounded_pixel_generator->depth_output()) {
         std::fprintf(stderr, "xenos renderer: the shader skeletons lack what the translator needs\n");
         return false;
     }
@@ -2897,6 +2902,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     static const bool tiles_log = std::getenv("XBOX360_SYNC_TILES") != nullptr;
     std::map<u64, std::pair<u32, u32>> tile_counts;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    bool words_came = false; // this time, EDRAM's words to a depth target (target::words)
     for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
         for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
             const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
@@ -3017,6 +3023,14 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 if (!r.extent.width || !r.extent.height) continue;
             }
             if (tiles_log) ++tile_counts[from].first;
+            if (t.depth && (colour_bits || u.words())) {
+                if (!words_came && t.words_equal) --t.words_equal;
+                words_came = true;
+                const i32 ex = static_cast<i32>(dx + std::min(tw, t.width - dx)), ey = static_cast<i32>(dy + std::min(th, t.height - dy));
+                if (!t.words()) t.words_x0 = static_cast<i32>(dx), t.words_y0 = static_cast<i32>(dy), t.words_x1 = ex, t.words_y1 = ey;
+                t.words_x0 = std::min(t.words_x0, static_cast<i32>(dx)), t.words_y0 = std::min(t.words_y0, static_cast<i32>(dy));
+                t.words_x1 = std::max(t.words_x1, ex), t.words_y1 = std::max(t.words_y1, ey);
+            }
             // Joined to the region before where both continue it along a row (the source's place
             // less the destination's the same).
             auto &list = copies[from];
@@ -3343,7 +3357,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
                                              std::string &error) {
     const u64 key = module_key(s.hash, interpolators, param_gen, depth_export, fetches, guards);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
-    const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
+    const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : depth_export & ROUNDS_DEPTH ? *rounded_pixel_generator : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
     std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
                                              depth_export & GUARDS_KNOWN ? &guards : nullptr);
     if (s.pixel && (depth_export & EARLY_TESTS) && !code.empty()) early_tests(code);
@@ -3389,7 +3403,7 @@ u64 xenos_renderer::recipe::key() const {
 }
 
 xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32 interpolators, u32 param_gen,
-                                                 const formats *in_pass) const {
+                                                 const formats *in_pass, bool rounds) const {
     recipe r;
     r.vs = c.vs->hash;
     r.ps = c.ps->hash;
@@ -3454,6 +3468,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     if ((c.reg(CTX::RB_MODECONTROL) & 7) == 5 && !r.depth_export) r.depth_export = 2;
     // The tests before the shader (EARLY_TESTS) where the draw drops no pixel after them: early_possible, and the alpha
     // test off (RB_COLORCONTROL bit 3).
+    if (rounds) r.depth_export |= ROUNDS_DEPTH;
     if (tests_early && early_possible(r.depth_export, r.mode, c.ps->kills) && !(c.reg(CTX::RB_COLORCONTROL) & 8)) r.depth_export |= EARLY_TESTS;
     // The conversion each slot the pixel shader samples needs, for its module's fetches (xenos_fetch_result's `known`).
     // XBOX360_FETCH_CODES=0 (a test switch): none named, each fetch takes the draw's.
@@ -3501,6 +3516,16 @@ void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators,
     param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
 }
 
+bool xenos_renderer::depth_rounds(const X::render_command &c, const target *zt) const {
+    if (!zt || !zt->words()) return false;
+    const u32 dc = c.reg(CTX::RB_DEPTHCONTROL), test = (dc >> 4) & 7;
+    if (!(dc & 2) || !(test == 2 || test == 5 || ((dc & 4) && zt->words_equal)) || c.flat) return false;
+    if (zt->samples == VK_SAMPLE_COUNT_1_BIT) return true;
+    report_unmodelled("xenos renderer", "a draw testing for equal depth, or writing depth, among depths that came back from EDRAM's words in a multisampled "
+                                        "target: its own not rounded as those are (it would take a run of the pixel shader for each sample)", zt->msaa);
+    return false;
+}
+
 VkPipeline xenos_renderer::pipeline_there(const X::render_command &c) const {
     if (!c.vs || !c.ps) return VK_NULL_HANDLE;
     u32 interpolators, param_gen;
@@ -3511,8 +3536,8 @@ VkPipeline xenos_renderer::pipeline_there(const X::render_command &c) const {
     return found != pipelines.end() ? found->second : VK_NULL_HANDLE;
 }
 
-VkPipeline xenos_renderer::pipeline_waited(const X::render_command &c, u32 interpolators, u32 param_gen, const formats *in_pass, u32 &wait_ms) {
-    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
+VkPipeline xenos_renderer::pipeline_waited(const X::render_command &c, u32 interpolators, u32 param_gen, const formats *in_pass, u32 &wait_ms, bool rounds) {
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass, rounds);
     const u64 key = r.key();
     const auto from = std::chrono::steady_clock::now();
     bool not_ready = false;
@@ -3535,8 +3560,8 @@ VkPipeline xenos_renderer::pipeline_waited(const X::render_command &c, u32 inter
 }
 
 VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
-                                    const formats *in_pass) {
-    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
+                                    const formats *in_pass, bool rounds) {
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass, rounds);
     const u64 key = r.key();
     pipeline_not_ready = false;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
@@ -3557,7 +3582,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
             ++link_draws;
             return at->second.p;
         }
-        pack_ahead(c, in_pass); // the whole one queued where the pack does not know it, its halves in front of everything
+        pack_ahead(c, in_pass, rounds); // the whole one queued where the pack does not know it, its halves in front of everything
         pack_note(r, *c.vs, *c.ps);
         if (const VkPipeline p = linked_pipeline(r, key, true)) {
             ++link_draws;
@@ -3612,7 +3637,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     }
     if (async && !not_ready) {
         // Unknown to the pack: queued for its threads (the batch's lookahead queues most first).
-        pack_ahead(c, in_pass);
+        pack_ahead(c, in_pass, rounds);
         bool queued = false;
         if (const VkPipeline p = pack_take(key, true, queued)) { // built in the meantime
             pack_note(r, *c.vs, *c.ps);
@@ -3912,7 +3937,7 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
     // Clipping off (mode bit 4, recipe_of): depth clamped per fragment and nothing clipped at the near
     // and far planes, as the chip draws such primitives (Direct3D's fast clears, below 0).
     raster.depthClampEnable = (mode & 0x10) ? VK_TRUE : VK_FALSE;
-    raster.depthBiasEnable = VK_TRUE; // each draw's slope factor (0: none); its constant is in the window transform
+    raster.depthBiasEnable = VK_TRUE; // each draw's slope factor (0: none); its constant is in the window transform (but for half a step of a rounded depth)
     raster.lineWidth = 1.0f;
     // RB_DEPTHCONTROL: stencil 0, z 1, z write 2, z function 4-6, stencil function 8-10, its fail,
     // pass and depth-fail operations 11-13, 14-16, 17-19 (Xenos's numbering is Vulkan's for both).
@@ -8657,6 +8682,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (view_of) ++(view_picture ? views_pictured : through ? views_through : mirrored ? views_mirrored : views_copied);
                 sync_cause = c.copy && !t ? 3 : 4;
                 if (c.clear_depth || (c.copy && !t)) edram_sync(cb, *zt, rx0, ry0, rx1, ry1, [] {}, c.copy && !t ? pixel_rect{} : cleared);
+                if (c.clear_depth && zt->words() && rx0 <= zt->words_x0 && ry0 <= zt->words_y0 && rx1 >= zt->words_x1 && ry1 >= zt->words_y1) zt->words_x1 = zt->words_x0;
             }
             if (!c.copy) goto clears;
             if (!t) {
@@ -9211,7 +9237,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         pipeline_async = true;
         pipeline_not_ready = false;
         leaving_out = !may_leave.empty() && may_leave[n];
-        VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] ? ahead[n] : pipeline(c, interpolators, param_gen, error);
+        bool rounds = depth_rounds(c, zt);
+        VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] && !rounds ? ahead[n] : pipeline(c, interpolators, param_gen, error, nullptr, rounds);
         pipeline_async = false;
         // Not built yet (or XBOX360_SHADER_INTERP=all): drawn by the shader interpreter where it can
         // run the draw's shaders, its own pipeline still being built for the next time.
@@ -9250,7 +9277,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     own_pipeline = VK_NULL_HANDLE;
                     pipeline_not_ready = true;
                 } else if (const VkPipeline linked_now = fast_linking && interp_mode == 1 && interp_cost_all + cost > INTERP_BATCH_LINKED
-                                                             ? linked_waited(c, interpolators, param_gen, nullptr, std::max<u64>(cost * INTERP_UNIT_NS, 1))
+                                                             ? linked_waited(c, interpolators, param_gen, nullptr, rounds, std::max<u64>(cost * INTERP_UNIT_NS, 1))
                                                              : VK_NULL_HANDLE) {
                     interpreted = false;
                     own_pipeline = linked_now;
@@ -9260,8 +9287,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     // compile thread has begun it.
                     const auto from = std::chrono::steady_clock::now();
                     interpreted = false;
-                    own_pipeline = general_waited(c, interpolators, param_gen);
-                    if (!own_pipeline) own_pipeline = pipeline(c, interpolators, param_gen, error);
+                    own_pipeline = general_waited(c, interpolators, param_gen, rounds);
+                    if (!own_pipeline) own_pipeline = pipeline(c, interpolators, param_gen, error, nullptr, rounds);
                     if (!own_pipeline) return fail(error.c_str());
                     ++job_now.costly;
                     if (++interp_costly <= 20) {
@@ -9308,8 +9335,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
             }
         }
-        if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error);
-        if (!own_pipeline && pipeline_not_ready && left_wait_ms && !leaving_out) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms);
+        if (!own_pipeline && interp_mode == 2 && !pipeline_not_ready) own_pipeline = pipeline(c, interpolators, param_gen, error, nullptr, rounds);
+        if (!own_pipeline && pipeline_not_ready && left_wait_ms && !leaving_out) own_pipeline = pipeline_waited(c, interpolators, param_gen, nullptr, left_wait_ms, rounds);
         if (!own_pipeline && pipeline_not_ready) {
             ++draws_left_out;
             ++job_now.left_out;
@@ -9600,6 +9627,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             static const bool fills_on = !(std::getenv("XBOX360_FILLS") && std::getenv("XBOX360_FILLS")[0] == '0') && !std::getenv("XBOX360_DUMP");
             const u32 z_op = (dc >> 14) & 7;
             zt->drawn |= !c.flat;
+            if (zt->words() && (dc & 6) == 6 && (c.flat & X::render_command::FLAT_DEPTH) && covered.x0 <= zt->words_x0 && covered.y0 <= zt->words_y0 &&
+                covered.x1 >= zt->words_x1 && covered.y1 >= zt->words_y1)
+                zt->words_x1 = zt->words_x0; // cleared
             const bool writes_z = (dc & 6) == 6, stencils = dc & 1,
                        z_fills = writes_z && stencils && (z_op == 1 || z_op == 2) && ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (c.flat & X::render_command::FLAT_DEPTH);
             // XBOX360_FILL_LOG=n (a debugging aid): the first n single rectangles drawn all the same, with what they are.
@@ -9797,6 +9827,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         bool kills_here = interp_kills;
         VkPipeline p = own_pipeline;
+        // The first draw after its depth came back from EDRAM's words (edram_sync, just above): its rounding pipeline where that
+        // one is at hand; else this once as it is.
+        if (!rounds && !interpreted && depth_rounds(c, zt)) {
+            pipeline_async = true;
+            if (const VkPipeline q = pipeline(c, interpolators, param_gen, error, nullptr, true)) p = own_pipeline = q, rounds = true;
+            pipeline_async = false;
+        }
+        rounded_draws += rounds;
+        if (const u32 test = (c.reg(CTX::RB_DEPTHCONTROL) >> 4) & 7; rounds && (test == 2 || test == 5)) zt->words_equal = target::WORDS_EQUAL_LASTS;
         if (current_formats != own_formats) {
             bool waiting = false;
             if (interpreted) {
@@ -9806,12 +9845,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // then. Built here, the draw waiting, the original Deus Ex's lab once stood 8.5 s on one, and the
                 // game, its GPU still, wrote to a register of the GPU's not modelled (+0x3200) and stopped.
                 pipeline_async = true;
-                p = pipeline(c, interpolators, param_gen, error, &current_formats);
+                p = pipeline(c, interpolators, param_gen, error, &current_formats, rounds);
                 pipeline_async = false;
                 waiting = pipeline_not_ready;
                 // (One that waited for its own halves, above, waits for this pass's too: not left out.)
-                if (!p && waiting && waited_linked) p = linked_waited(c, interpolators, param_gen, &current_formats);
-                if (!p && waiting && left_wait_ms && !leaving_out) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
+                if (!p && waiting && waited_linked) p = linked_waited(c, interpolators, param_gen, &current_formats, rounds);
+                if (!p && waiting && left_wait_ms && !leaving_out) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms, rounds);
             }
             if (!p && waiting) {
                 ++draws_left_out;
@@ -9873,6 +9912,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // their shadow maps with both: without them every sunlit surface shadowed itself in a fine hatching (Red Dead
         // Redemption's Armadillo). XBOX360_POLY_OFFSET=0: none, as before 2026-12-16.
         {
+            const u32 dc_here = c.reg(CTX::RB_DEPTHCONTROL);
             static const bool offsets = !std::getenv("XBOX360_POLY_OFFSET") || std::getenv("XBOX360_POLY_OFFSET")[0] != '0';
             const u32 su = c.reg(CTX::PA_SU_SC_MODE_CNTL), prim = c.initiator & 0x3f;
             const bool polygons = prim >= 4 && prim != 8;
@@ -9888,7 +9928,18 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 push.offset[2] = ((push.control[0] & 0x20) ? push.offset[2] : 0.0f) + constant;
                 push.control[0] |= 0x20;
             }
-            vkCmdSetDepthBias(cb, 0.0f, 0.0f, slope / 16.0f);
+            // A nearer (or farther) test against depths that came back from EDRAM's words, the draw's own not rounded as those are
+            // (depth_rounds: that would take its tests early away): half a step of theirs, so that a surface meets itself as on the
+            // chip, there or not there whole; not for one that writes, which would leave its depth moved. In units of a float's last
+            // place at the primitive's depth: a step of the 20e4 format's is eight; of 24-bit unsigned normalised depth's a fixed 2^-24.
+            float half_step = 0.0f;
+            if (zt->words() && !rounds && (dc_here & 2) && !(dc_here & 4) && zt->samples == VK_SAMPLE_COUNT_1_BIT) {
+                const u32 test = (dc_here >> 4) & 7;
+                const float way = test == 1 || test == 6 ? 1.0f : test == 3 || test == 4 ? -1.0f : 0.0f;
+                if (zt->depth_format) half_step = 4.0f * way;
+                else if (way != 0.0f) push.offset[2] = ((push.control[0] & 0x20) ? push.offset[2] : 0.0f) + way * 0x1p-25f, push.control[0] |= 0x20;
+            }
+            vkCmdSetDepthBias(cb, half_step, 0.0f, slope / 16.0f);
         }
         // Bit 2: PA_CL_CLIP_CNTL's CLIP_DISABLE (bit 16) on a device without depth clamp: the vertex's
         // depth clamped in the shader instead (exact for flat primitives; the pipeline's clamp else).
