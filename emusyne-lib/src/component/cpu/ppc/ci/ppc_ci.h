@@ -147,9 +147,9 @@ struct machine {
     // the address its low word's memory as the thread translates now (ppc_ci.cpp folds). Asked at a
     // chain's entry; an mtspr or a TLB write ends a chain. Null: never.
     bool (*fold_keys)(void *opaque, const core &c){};
-    // The first block built from a physical page since its code last changed (engine::invalidate_page):
-    // the machine may rewrite the page's code first (its patches found by pattern), before any block
-    // of it reads a word. Null: none.
+    // The first block or trace made from a physical page since its code last changed (engine::invalidate_page):
+    // the machine may rewrite the page's code first (its patches found by pattern, a title's fixes), before
+    // a word of it is read. On the thread that has just fetched from the page. Null: none.
     void (*code_page_first)(void *opaque, u32 physical_page){};
 };
 
@@ -324,8 +324,8 @@ struct engine {
     // direct tier and MIR). A JIT is judged by a span's time less its compiles (the bench lines
     // beside XBOX360_STATE_HASH's hashes).
     std::atomic<u64> compile_ns{0};
-    // The physical pages a block has been built from since their last invalidation (a bit each, 4 GB of
-    // physical addresses): machine::code_page_first is asked at a page's first.
+    // The physical pages a block or a trace has been made from since their last invalidation (a bit each, 4 GB
+    // of physical addresses): machine::code_page_first is asked at a page's first (note_built).
     std::unique_ptr<std::atomic<u64>[]> built_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
     // The pages compile jobs read words of (a trace's other pages have no block built on them), a bit each.
     std::unique_ptr<std::atomic<u64>[]> traced_pages{new std::atomic<u64>[(1u << 20) / 64]{}};
@@ -568,6 +568,7 @@ struct engine {
     void forget_io_specs();
     std::unordered_map<u32, u32> slow_counts;
     u32 rebuild_page{~0u};
+    void note_built(u32 page);
     block *build(core &c, u64 ea, u32 physical, bool sf);
     // The native code for b, compiled if not yet tried (under the lock); its P or b's.
     void *best_p(block *b);
