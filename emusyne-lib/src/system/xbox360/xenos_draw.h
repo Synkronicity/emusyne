@@ -496,7 +496,8 @@ struct command_fields {
     // stopped counting pending when it recorded this (the renderer's copies holding none newer go).
     bool gpu_memory{}, chain{};
     // Kept on the GPU (the CP's keep_resolves): its copy stays its range's newest bytes and nothing
-    // is read back for RAM until the CP asks (renderer_port::release_kept).
+    // is read back for RAM until the CP asks (renderer_port::release_kept). A memory export's too, where draws sample what
+    // such ones wrote (core::exports_sampled).
     bool keep{};
     // Kept, and the CPU keeps coming back for this memory (core::early_encode): its bytes made in RAM's layout with its
     // batch, not put off until something reads them, so a release waits only for that batch.
@@ -1368,9 +1369,11 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
              texture_index *textures = nullptr);
 // A memory export for the GPU (render_command::kind::memory_export): the vertex shader's state and
 // vertex streams as a draw's, the destination's bytes from `begin` (`bytes` long), the vertices
-// `indices`. needs_settle where a stream or the destination is in a pending resolve.
+// `indices`. needs_settle where a stream or the destination is in a pending resolve. `keep`: its destination may stay in the
+// renderer's GPU copy as a kept resolve's does (render_command::gpu_memory and chain set where it can: nothing but kept
+// resolves pending there).
 bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr<const shader> &vs, u32 initiator, u32 begin,
                     u32 bytes, std::vector<u32> indices, render_command &out, char *why, size_t why_size,
-                    const pending_list *pending = nullptr);
+                    const pending_list *pending = nullptr, bool keep = false);
 
 } // namespace XBOX360::XENOS
