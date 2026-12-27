@@ -39,6 +39,46 @@ std::vector<std::pair<u32, u32>> joined(std::vector<std::pair<u32, u32>> ranges)
 }
 } // namespace
 
+bool picture_ends::finishing(const resolve &r) const {
+    return r.bytes == last.bytes && r.how == last.how &&
+           std::any_of(displays.begin(), displays.end(), [&](u32 d) { return r.base - d == last.base; });
+}
+
+void picture_ends::flipped(u64 count, u32 display, u32 display_bytes) {
+    if (known || count == flips) return;
+    const bool first = flips == ~0ull;
+    flips = count;
+    const bool again = std::find(displays.begin(), displays.end(), display) != displays.end();
+    if (first || (again && display == displays.back())) { // (`displays` ends with the one on display)
+        if (first) displays = {display};
+        return;
+    }
+    std::erase(displays, display);
+    displays.push_back(display);
+    size_t end = seen.size();
+    while (end && seen[end - 1].base - display >= display_bytes) --end;
+    if (!end) return seen.clear(), void(whole = false);
+    if (again && whole) {
+        last = seen[end - 1];
+        last.base -= display;
+        nth = static_cast<u32>(std::count_if(seen.begin(), seen.begin() + static_cast<long>(end), [&](const resolve &r) { return finishing(r); }));
+        matched = static_cast<u32>(std::count_if(seen.begin() + static_cast<long>(end), seen.end(), [&](const resolve &r) { return finishing(r); })) % nth;
+        known = true;
+    }
+    seen.erase(seen.begin(), seen.begin() + static_cast<long>(end));
+    whole = true;
+}
+
+bool picture_ends::resolved(const resolve &r) {
+    if (!known) {
+        if (seen.size() < 65536) seen.push_back(r);
+        return false;
+    }
+    if (!finishing(r) || ++matched < nth) return false;
+    matched = 0;
+    return true;
+}
+
 dump_writer::~dump_writer() {
     if (file) std::fclose(file);
 }
@@ -260,6 +300,7 @@ void dump_writer::finish(const u8 *ram, u64 ram_size, bool ran, const char *why,
     payload.insert(payload.end(), pending.why.begin(), pending.why.end());
     put64(payload, pending.retired);
     put32(payload, pending.pending);
+    put32(payload, pending.picture);
     record(DUMP_EVENT, payload);
     std::fflush(file);
     ++events;
@@ -326,6 +367,7 @@ bool dump_file::load(const std::string &path, std::string &error) {
             at += why_size;
             if (at + 8 <= end) e.retired = get64();
             if (at + 4 <= end) e.pending = get32();
+            if (at + 4 <= end) e.picture = get32();
             events.push_back(std::move(e));
         } else if (tag == DUMP_RAM && size >= 8) {
             ram_page_bytes = get32();

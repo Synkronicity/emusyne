@@ -205,6 +205,42 @@ int main() {
         std::filesystem::remove(path, gone);
     }
 
+    // Where a game's pictures end, learned from its flips: by the last resolve into a display buffer before it is shown.
+    {
+        namespace X = XBOX360::XENOS;
+        constexpr u32 A = 0x14b58000, B = 0x147c0000, C = 0x15000000, SIZE = 0x398000, SCRATCH = 0x10000000;
+        // Far Cry 3's picture: a G-buffer resolve elsewhere, depth into the display buffer in two tiles, the picture over them;
+        // the flip comes after the next picture's first resolve.
+        const auto run = [&](std::vector<u32> buffers, bool twice, u32 most) {
+            X::picture_ends ends;
+            std::vector<u32> found;
+            u64 flips = 7;
+            u32 display = buffers.back(), at = 0;
+            const auto resolve = [&](u32 base, u32 bytes, u32 how) {
+                ends.flipped(flips, display, SIZE);
+                if (ends.resolved({base, bytes, how})) found.push_back(at);
+                ++at;
+            };
+            for (u32 picture = 0; picture < most; ++picture) {
+                const u32 to = buffers[picture % buffers.size()];
+                if (!picture) resolve(SCRATCH, 0x1000, 0);
+                resolve(SCRATCH + 0x100000, SIZE, 0);
+                resolve(to, SIZE, 4);
+                resolve(to + 0x1b000, 0x1b000, 4);
+                if (twice) resolve(to, SIZE, 0); // the scene, then the same again with the HUD over it
+                resolve(to, SIZE, 0);
+                resolve(SCRATCH, 0x1000, 0); // the next picture's first
+                ++flips, display = to;
+            }
+            return found;
+        };
+        // (The packet each picture's last resolve is: 5 a picture and one before, 6 where the scene is resolved twice.)
+        check(run({B, A}, false, 6) == std::vector<u32>{14, 19, 24, 29}, "two buffers: known from the third picture's end");
+        check(run({B, A}, true, 6) == std::vector<u32>{17, 23, 29, 35}, "a buffer resolved twice alike a picture: its second ends it");
+        check(run({B, A, C}, false, 7) == std::vector<u32>{19, 24, 29, 34}, "three buffers: once one is shown again");
+        check(run({A}, false, 6).empty(), "one buffer always on display: not known");
+    }
+
     // An opcode with no model stops the machine.
     ring(type3(0x7e, 1)); ring(1); // no such packet (VIZ_QUERY, 23h, had stood here until it was modelled)
     bool handled = false;
