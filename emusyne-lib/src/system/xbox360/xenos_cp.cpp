@@ -2243,6 +2243,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     ec.retired_seen = retired_seen;
     ec.serial = ++resolve_serial;
     if (ec.gpu_memory) {
+        ec.export_over.clear(); // its copy carries on from theirs: none to let go
         done = true;
         ++sampled->kept;
         return keep_export(ec, why, why_size);
@@ -2305,6 +2306,12 @@ bool core::keep_export(render_command &c, char *why, size_t why_size) {
         auto &b = c.taken_pages.emplace_back();
         b.address = page << 12;
         std::memcpy(b.bytes.data(), port.ram + b.address, b.bytes.size());
+    }
+    // (A store that landed between the capture and the pages' trapping, as a resolve's: draw_packet.)
+    if (auto &then = c.memory[static_cast<size_t>(c.export_memory)]; !then.bytes.empty() && u64{then.address} + then.bytes.size() <= port.ram_size &&
+        std::memcmp(then.bytes.data(), port.ram + then.address, then.bytes.size())) {
+        std::memcpy(then.bytes.data(), port.ram + then.address, then.bytes.size());
+        captures_renewed.fetch_add(1, std::memory_order_relaxed);
     }
     if (c.dest_left) ++exports_in_place;
     commands.push_back(std::move(c));

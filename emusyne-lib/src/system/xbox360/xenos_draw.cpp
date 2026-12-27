@@ -2853,8 +2853,9 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
     if (!out.needs_settle && !copy_textures(*vs, out.vs_met, ram, ram_size, out, why, why_size)) return false;
     if (out.needs_settle) return true;
     // Kept: carried on from the kept resolves it overlaps or touches, as a resolve is; its old bytes theirs where they hold
-    // them all, else RAM's with theirs over them.
+    // them all, else RAM's with theirs over them. (Its place in their copy is a storage buffer's offset: up to 256 bytes' multiple.)
     if (keep && gpu_memory_on() && resolves_kept && std::ranges::all_of(slims(), [&](const pending_list::slim &p) {
+            if (p.gpu && (p.begin & 0xff)) return false;
             return begin >= p.end || u64{begin} + bytes <= p.begin || (p.kept && p.gpu && p.region);
         })) {
         i32 index = static_cast<i32>(out.memory.size());
