@@ -603,6 +603,7 @@ void op_unmodelled_nop(core &, u32 op) {
 // what it built from it.
 void op_icbi(core &c, u32 op) {
     report_unmodelled("ppc instruction run as a no-op (no caches are modelled)", decode(op)->name);
+    last_icbi_pc = c.cia, last_icbi_lr = c.regs.lr;
     if (c.mem.code_invalidated) c.mem.code_invalidated(c.mem.ctx, ea_mode(c, base(c, ra(op)) + gpr(c, rb(op))));
 }
 // Bit 10 (the RT field's low bit) set is dcbz128.

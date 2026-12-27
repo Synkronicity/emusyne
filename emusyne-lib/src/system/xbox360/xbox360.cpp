@@ -144,7 +144,7 @@ core::core() {
             const u32 page = static_cast<u32>(t.physical >> 12);
             if (!m->ci.holds_code(page)) return;
             const machine_guard guard(*m);
-            m->ci.invalidate_page(page);
+            m->ci.invalidate_page(page, PPC::ci::engine::gone::ICBI);
             if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
         };
     for (u32 t = 0; t < THREADS; ++t) iic.hints[t] = &threads[t].irq_hint;
