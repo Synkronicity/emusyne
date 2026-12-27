@@ -8447,9 +8447,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     beside.wait();
     batch_builds = pack_builds();
     if (fast_linking) link_commands += commands.size(), say_links();
-    if (pack)
+    if (pack) {
+        const u64 asked = ahead_queued;
         for (size_t n = commands.size(); n-- > 0;)
             if (!ahead[n] && commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
+        if (ahead_queued != asked) look_further();
+    }
     const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
         commands.look_ahead(n);

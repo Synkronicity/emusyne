@@ -604,7 +604,16 @@ u64 xenos_host_renderer::flush_hook(void *context, X::command_list &commands) {
         xenos_host_renderer *s = q.self;
         const std::lock_guard numbering(s->submit_lock);
         const u64 number = ++s->queued;
+        {
+            auto &coming = s->worker->settled_renderer().coming;
+            const std::lock_guard held(coming.lock);
+            coming.batches.push_back({q.batch});
+        }
         q.job = s->worker->run([s, batch = q.batch, number, core = s->cp](xenos_renderer &renderer) mutable {
+            {
+                const std::lock_guard held(renderer.coming.lock);
+                renderer.coming.batches.pop_front();
+            }
             job_result result;
             const auto from = std::chrono::steady_clock::now();
             // Its resolves reach RAM when the batch retires, on this thread (a GPU's writes land on
