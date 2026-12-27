@@ -357,6 +357,7 @@ private:
     };
     std::unordered_map<u64, linked_one> linked;
     std::unordered_map<u64, VkPipeline> small_parts;
+    std::vector<VkPipeline> own_halves; // =only in a replay: each draw's own two, kept as long as the pipelines linked of them
     u64 batch_builds{}; // pack_builds() as the batch began: a whole pipeline takes a linked one's place at a batch's first draw with it, not later
     u64 links_made{}, link_ns{}, link_draws{}, link_plain_draws{}, links_without{};
     // A line a minute while draws use linked pipelines: how many did, of how many commands (the batches' sizes: no count at a draw).
