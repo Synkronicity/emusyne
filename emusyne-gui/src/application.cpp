@@ -16280,7 +16280,14 @@ bool imgui_emusyne_app::preparing_shaders()
             ImGui::TextUnformatted(title);
             if (*note) ImGui::TextDisabled("%s", note);
             ImGui::ProgressBar(part, ImVec2(360.0f, 0.0f), count);
-            if (may_skip && ImGui::Button("Start now")) done = true;
+            // A or Start on any controller too: in a Steam Deck's Game Mode there is no pointer.
+            if (may_skip) {
+                done = ImGui::Button("Start now");
+                for (int p = 0; p < gp::count(); ++p)
+                    done |= gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH) || gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_START);
+                ImGui::SameLine();
+                ImGui::TextDisabled("A or Start");
+            }
         }
         ImGui::End();
     }
