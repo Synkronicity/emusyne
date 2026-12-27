@@ -138,6 +138,15 @@ bool cache_data(VkDevice device, VkPipelineCache cache, std::vector<u8> &data) {
 }
 } // namespace
 
+// With fast_linking: whether a frontend that holds the machine until the pack is built (shader_progress) waits for the whole
+// pipelines too, or for the halves alone, the whole ones built behind the game. Rise of the Tomb Raider's 7,600 on a Steam
+// Deck after an update: 103 s for all of them, and 29 pictures a second at once; with the halves alone 25 for the first
+// minutes. XBOX360_PREPARE=halves: those alone.
+static bool prepares_whole() {
+    static const bool whole = !(test_env("XBOX360_PREPARE") && test_env("XBOX360_PREPARE")[0] == 'h');
+    return whole;
+}
+
 struct xenos_renderer::shader_pack {
     std::string path, cache_path;
     std::mutex lock;
@@ -212,6 +221,7 @@ struct xenos_renderer::shader_pack {
     std::unordered_map<u64, VkPipeline> halves;
     std::atomic<u64> builds{}; // whole ones built, a count read without the lock
     size_t halves_opening{};   // of those queued as the pack opened, not built yet
+    size_t whole_opening{};    // the same of the whole pipelines, with fast_linking
     u64 halves_built{}, halves_failed{}, half_ns{};
     u64 exports_built{}, export_ns{}; // the memory exports' (EXPORT)
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
@@ -386,7 +396,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             queues[from].erase(queues[from].begin() + static_cast<std::ptrdiff_t>(at));
             pending.erase(j.key);
             building.insert(j.key);
-            fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE));
+            fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || (j.opening && prepares_whole())));
             if (j.spare) ++spare_running;
         }
 #if defined(__APPLE__)
@@ -476,7 +486,8 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             builds.fetch_add(1, std::memory_order_release);
         } else
             ++thread_failures;
-        if (j.opening && interp_waiting) opened = !--interp_waiting;
+        if (j.opening && j.interp && interp_waiting) opened = !--interp_waiting;
+        if (j.opening && !j.interp && whole_opening) --whole_opening;
         if (j.spare) --spare_running;
         thread_ns += nanoseconds(end - start);
         finished = end;
@@ -835,7 +846,8 @@ void xenos_renderer::open_pack() {
             spare = p.known.count(plain.key()) != 0;
         }
         // (With its halves built nothing waits for a whole one either.)
-        p.queue_of(key, false).push_back({r, key, pass, unblended_of(r), false, false, false, spare || fast_linking});
+        p.queue_of(key, false).push_back({r, key, pass, unblended_of(r), false, false, fast_linking != 0, spare || fast_linking});
+        p.whole_opening += fast_linking != 0;
         ++queued;
     }
     p.began = p.finished = clock_type::now();
@@ -885,7 +897,7 @@ void xenos_renderer::open_pack() {
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
         const std::lock_guard held(p.lock);
-        p.opened_with = fast_linking ? p.halves_opening : p.pending.size();
+        p.opened_with = fast_linking ? p.halves_opening + (prepares_whole() ? p.whole_opening : 0) : p.pending.size();
     }
     for (size_t i = 0; i < p.queues.size(); ++i)
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
@@ -971,6 +983,17 @@ void xenos_renderer::wait_interp() {
                          p.threads.size(), p.pending.size());
             return;
         }
+        // (=whole: those and the whole ones, not the interpreter's further states.)
+        if (fast_linking && test_env("XBOX360_PACK_WAIT")[0] == 'w') {
+            p.hurry = true;
+            p.changed.notify_all();
+            p.changed.wait(held, [&] { return (!p.halves_opening && !p.whole_opening) || p.stopping; });
+            p.hurry = false;
+            std::fprintf(stderr, "[xenos] the pack's halves and whole pipelines built %.2f s after it opened: %llu and %llu, %.1f and %.1f s of work on %zu threads; %zu jobs left behind them\n",
+                         std::chrono::duration<double>(clock_type::now() - p.began).count(), static_cast<unsigned long long>(p.halves_built),
+                         static_cast<unsigned long long>(p.thread_builds), p.half_ns / 1e9, p.thread_ns / 1e9, p.threads.size(), p.pending.size());
+            return;
+        }
         p.changed.wait(held, [&] { return (p.pending.empty() && p.building.empty()) || p.stopping; });
         std::fprintf(stderr, "[xenos] the pack's pipelines all built %.2f s after it opened: %llu, %.1f s of work on %zu threads\n",
                      std::chrono::duration<double>(p.finished - p.began).count(), static_cast<unsigned long long>(p.thread_builds), p.thread_ns / 1e9, p.threads.size());
@@ -981,8 +1004,9 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
     if (!pack) return {};
     const std::lock_guard held(pack->lock);
     if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
-    // (With the halves in, every pipeline of the pack can be drawn with.)
-    const size_t left = std::min(pack->opened_with, fast_linking ? pack->halves_opening : pack->pending.size() + pack->building.size());
+    // (With the halves in, every pipeline of the pack can be drawn with; the whole ones draw faster: prepares_whole.)
+    const size_t left = std::min(pack->opened_with, fast_linking ? pack->halves_opening + (prepares_whole() ? pack->whole_opening : 0)
+                                                                 : pack->pending.size() + pack->building.size());
     return {false, pack->opened_with - left, pack->opened_with};
 }
 
