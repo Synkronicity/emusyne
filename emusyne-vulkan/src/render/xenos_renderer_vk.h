@@ -175,6 +175,8 @@ private:
         // host's own draws leave 32-bit floats. The pixels that did; none again once a clear covers them. (depth_rounds)
         i32 words_x0{}, words_y0{}, words_x1{}, words_y1{};
         bool words() const { return words_x1 > words_x0; }
+        // A draw has tested for equality among such depths here: from then on what writes depth among them is rounded too.
+        bool words_equal{};
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
@@ -384,7 +386,8 @@ private:
     // A draw's own pipeline where it is made already; nothing is changed or asked for (another thread may ask while the worker
     // makes no pipeline).
     // Whether a draw's depth has to be rounded as EDRAM holds it: it tests for equality with depths that came back from
-    // EDRAM's words (target::words), or leaves its own among them for such a draw to meet.
+    // EDRAM's words (target::words), or leaves its own among them for such a draw to meet. The latter only in a target where
+    // one has (target::words_equal), for a draw that exports its depth has no early test.
     bool depth_rounds(const XBOX360::XENOS::render_command &c, const target *zt) const;
     u64 rounded_draws{};
     VkPipeline pipeline_there(const XBOX360::XENOS::render_command &c) const;

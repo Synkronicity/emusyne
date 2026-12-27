@@ -3514,7 +3514,7 @@ void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators,
 bool xenos_renderer::depth_rounds(const X::render_command &c, const target *zt) const {
     if (!zt || !zt->words()) return false;
     const u32 dc = c.reg(CTX::RB_DEPTHCONTROL), test = (dc >> 4) & 7;
-    if (!(dc & 2) || !(test == 2 || test == 5 || (dc & 4)) || c.flat) return false;
+    if (!(dc & 2) || !(test == 2 || test == 5 || ((dc & 4) && zt->words_equal)) || c.flat) return false;
     if (zt->samples == VK_SAMPLE_COUNT_1_BIT) return true;
     report_unmodelled("xenos renderer", "a draw testing for equal depth, or writing depth, among depths that came back from EDRAM's words in a multisampled "
                                         "target: its own not rounded as those are (it would take a run of the pixel shader for each sample)", zt->msaa);
@@ -9786,6 +9786,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             pipeline_async = false;
         }
         rounded_draws += rounds;
+        if (const u32 test = (c.reg(CTX::RB_DEPTHCONTROL) >> 4) & 7; rounds && (test == 2 || test == 5)) zt->words_equal = true;
         if (current_formats != own_formats) {
             bool waiting = false;
             if (interpreted) {
@@ -9878,10 +9879,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             // A nearer (or farther) test against depths that came back from EDRAM's words, the draw's own not rounded as those are
             // (depth_rounds: that would take its tests early away): half a step of theirs, so that a surface meets itself as on the
-            // chip, there or not there whole. In units of a float's last place at the primitive's depth: a step of the 20e4 format's
-            // is eight; of 24-bit unsigned normalised depth's a fixed 2^-24.
+            // chip, there or not there whole; not for one that writes, which would leave its depth moved. In units of a float's last
+            // place at the primitive's depth: a step of the 20e4 format's is eight; of 24-bit unsigned normalised depth's a fixed 2^-24.
             float half_step = 0.0f;
-            if (zt->words() && !rounds && (dc_here & 2) && zt->samples == VK_SAMPLE_COUNT_1_BIT) {
+            if (zt->words() && !rounds && (dc_here & 2) && !(dc_here & 4) && zt->samples == VK_SAMPLE_COUNT_1_BIT) {
                 const u32 test = (dc_here >> 4) & 7;
                 const float way = test == 1 || test == 6 ? 1.0f : test == 3 || test == 4 ? -1.0f : 0.0f;
                 if (zt->depth_format) half_step = 4.0f * way;
