@@ -1039,6 +1039,36 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     p.dirty = true;
 }
 
+VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpolators, u32 param_gen, const formats *in_pass,
+                                          u64 most_ns) {
+    if (!pack || !fast_linking) return VK_NULL_HANDLE;
+    shader_pack &p = *pack;
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
+    const u64 halves[2] = {part_key(r, VERTEX_HALF), part_key(r, PIXEL_HALF)};
+    const auto from = std::chrono::steady_clock::now();
+    {
+        std::unique_lock held(p.lock);
+        const auto through = [&] {
+            for (const u64 k : halves)
+                if (p.pending.count(k) || p.building.count(k)) return false;
+            return true;
+        };
+        if (!most_ns)
+            while (!through()) p.changed.wait_for(held, std::chrono::milliseconds(100));
+        else if (!p.changed.wait_until(held, from + std::chrono::nanoseconds(most_ns), through)) {
+            const u64 ns = nanoseconds(clock_type::now() - from);
+            ++job_now.waited, job_now.waited_ns += ns;
+            ++linked_late, linked_late_ns += ns;
+            return VK_NULL_HANDLE;
+        }
+    }
+    const VkPipeline got = linked_pipeline(r, r.key(), false);
+    const u64 ns = nanoseconds(clock_type::now() - from);
+    ++job_now.waited, job_now.waited_ns += ns;
+    if (got) ++linked_waits, linked_waits_ns += ns, ++link_draws;
+    return got;
+}
+
 VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &vs, const X::shader &ps, bool soon) {
     if (!pack || general.wire) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
