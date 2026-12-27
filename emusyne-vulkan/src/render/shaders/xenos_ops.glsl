@@ -299,15 +299,23 @@ vec4 xenos_fetch_result(const uint slot, const vec4 sampled, const uint known) {
 // 12-21, signed, 1/32nds: fetch_fast's z), the fetch's own (lod.x), and set_tex_lod's register LOD where the fetch asks
 // (lod.z; reg.x); explicit where the fetch does not use the computed LOD (lod.y, and always in a vertex
 // shader), else a bias on the computed one. The constant's mip range (dword 4 bits 2-9) is the sampler's.
+//
+// XENOS_NUDGED (the skeletons NVIDIA's and Intel's GPUs get): a point-sampled texture's coordinates a hair further on, fetch_fast's x
+// (xenos_renderer_vk.cpp fetch_nudge); the others' skeletons are the same to the word without it.
+#ifdef XENOS_NUDGED
+#define XENOS_MOVED(slot, uv) ((uv) + uintBitsToFloat(xenos_constants.fetch_fast[slot].x))
+#else
+#define XENOS_MOVED(slot, uv) uv
+#endif
 float xenos_lod(const uint slot, const vec4 lod, const vec4 reg) {
     return uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + lod.x + (lod.z != 0.0 ? reg.x : 0.0);
 }
 vec4 xenos_sample(const uint b, const uint slot, const vec2 uv, const vec4 lod, const vec4 reg) {
     const float l = xenos_lod(slot, lod, reg);
 #ifdef XENOS_VERTEX
-    return textureLod(xenos_textures[b], uv, l);
+    return textureLod(xenos_textures[b], XENOS_MOVED(slot, uv), l);
 #else
-    return lod.y != 0.0 ? textureLod(xenos_textures[b], uv, l) : texture(xenos_textures[b], uv, l);
+    return lod.y != 0.0 ? textureLod(xenos_textures[b], XENOS_MOVED(slot, uv), l) : texture(xenos_textures[b], XENOS_MOVED(slot, uv), l);
 #endif
 }
 
@@ -338,26 +346,26 @@ vec2 xenos_coord_offset(const uint slot, const vec2 uv, const vec4 offset) {
 vec4 xenos_sample_2d(const uint slot, const vec2 uv, const float own) {
     const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own;
 #ifdef XENOS_VERTEX
-    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], XENOS_MOVED(slot, uv), l);
 #else
-    return texture(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+    return texture(xenos_textures[xenos_constants.texture_binding[slot]], XENOS_MOVED(slot, uv), l);
 #endif
 }
 vec4 xenos_sample_2d_level(const uint slot, const vec2 uv, const float own) {
     const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own;
-    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], XENOS_MOVED(slot, uv), l);
 }
 vec4 xenos_sample_2d_reg(const uint slot, const vec2 uv, const float own, const vec4 reg) {
     const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own + reg.x;
 #ifdef XENOS_VERTEX
-    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], XENOS_MOVED(slot, uv), l);
 #else
-    return texture(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+    return texture(xenos_textures[xenos_constants.texture_binding[slot]], XENOS_MOVED(slot, uv), l);
 #endif
 }
 vec4 xenos_sample_2d_level_reg(const uint slot, const vec2 uv, const float own, const vec4 reg) {
     const float l = uintBitsToFloat(xenos_constants.fetch_fast[slot].z) + own + reg.x;
-    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], uv, l);
+    return textureLod(xenos_textures[xenos_constants.texture_binding[slot]], XENOS_MOVED(slot, uv), l);
 }
 // The result (xenos_fetch_result's) of a slot with no conversion but its scale (code 0), and of one whose x y z are gamma
 // (code 0x3f).
@@ -383,7 +391,7 @@ vec4 xenos_texture_2d_grad(const uint slot, const vec4 coord, const uint denorma
         dy /= size;
     }
     if (offset.x != 0.0 || offset.y != 0.0) uv += offset.xy / size;
-    return xenos_fetch_result(slot, textureGrad(xenos_textures[b], uv, dx, dy), known);
+    return xenos_fetch_result(slot, textureGrad(xenos_textures[b], XENOS_MOVED(slot, uv), dx, dy), known);
 }
 
 // getCompTexLOD (fetch opcode 17): the LOD the texture unit computes at the coordinates, in x
@@ -418,7 +426,13 @@ vec4 xenos_gradients(const uint slot, const vec4 coord, const uint denormalized,
 vec4 xenos_texture_weights(const uint slot, const vec4 coord, const uint denormalized, const vec4 offset) {
     const uint b = xenos_constants.texture_binding[slot];
     const vec2 size = vec2(textureSize(xenos_textures[b], 0));
+#ifdef XENOS_NUDGED
+    // (Moved as the slot's samples are: just before a texel's centre the factor is near 1, the samples it blends a texel on, and
+    // one moved without the other would be a texel apart.)
+    const vec2 t = (denormalized != 0u ? coord.xy : coord.xy * size) + offset.xy + uintBitsToFloat(xenos_constants.fetch_fast[slot].x) * size;
+#else
     const vec2 t = (denormalized != 0u ? coord.xy : coord.xy * size) + offset.xy;
+#endif
     return vec4(fract(t - 0.5), 0.0, 0.0);
 }
 
