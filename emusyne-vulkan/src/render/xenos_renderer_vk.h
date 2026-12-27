@@ -123,7 +123,7 @@ private:
         void *mapped{};
         VkDeviceSize size{};
         VkBufferUsageFlags usage{};
-        u64 pooled_at{};
+        u64 pooled_at{}, pooled_in{}; // by pool_clock, and the batch
     };
     struct image {
         VkImage handle{};
@@ -133,7 +133,7 @@ private:
         VkFormat format{};
         VkSampleCountFlagBits samples{};
         VkImageUsageFlags usage{};
-        u64 pooled_at{};
+        u64 pooled_at{}, pooled_in{}; // by pool_clock, and the batch
         u32 levels{1}; // mip levels
         // Its bytes, about, for the pools' bound.
         size_t bytes() const { return size_t{width} * height * 4 * samples * (levels > 1 ? 4 : 3) / 3; }
@@ -163,6 +163,16 @@ private:
         return size_t{mb ? std::max<unsigned long>(16, std::strtoul(mb, nullptr, 10)) : 1024} << 20;
     }();
     void drain_pools();
+    // What no job has asked for in POOL_IDLE batches given back, POOL_TRIM_MOST at a time, every POOL_TRIM_EVERY batches: a
+    // streaming game's textures leave images of sizes nobody asks for again. XBOX360_POOL_IDLE=batches (0: kept to the bound).
+    static constexpr u64 POOL_IDLE = 512, POOL_TRIM_EVERY = 16;
+    static constexpr u32 POOL_TRIM_MOST = 32;
+    const u64 pool_idle = [] {
+        const char *n = std::getenv("XBOX360_POOL_IDLE");
+        return n ? u64{std::strtoull(n, nullptr, 10)} : POOL_IDLE;
+    }();
+    u64 pool_idled{};
+    void trim_pools();
     // Past the bound the longest pooled go first (they had filled it with sizes no job asked for
     // again, and every buffer freed after was destroyed: ~13% of this thread at a menu).
     u64 pool_clock{};
