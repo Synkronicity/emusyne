@@ -169,6 +169,7 @@ struct xenos_renderer::shader_pack {
         // with the linked one. And the interpreter's states no pack or game named (open_pack): one a draw asks for stops being one.
         bool spare{};
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
+        bool general{}; // a half of a pair's general variant (stands_in)
     };
     // The threads on spare jobs now, and how many may be at once (0: any number). A pack of before the early tests gets a
     // twin for nearly every recipe at its first opening, minutes of compiling; on a host with few cores the threads doing
@@ -212,6 +213,9 @@ struct xenos_renderer::shader_pack {
     std::unordered_map<u64, VkPipeline> halves;
     std::atomic<u64> builds{}; // whole ones built, a count read without the lock
     size_t halves_opening{};   // of those queued as the pack opened, not built yet
+    size_t whole_opening{};    // the same of the whole pipelines, with fast_linking
+    size_t general_opening{};  // and of the halves of general variants (stands_in)
+    size_t exports_opening{};  // and of the memory exports' (EXPORT): waited for in either order, nothing stands in for one
     u64 halves_built{}, halves_failed{}, half_ns{};
     u64 exports_built{}, export_ns{}; // the memory exports' (EXPORT)
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
@@ -252,6 +256,40 @@ struct xenos_renderer::shader_pack {
         queue.erase(it);
         put(queue, j, where);
         changed.notify_all();
+    }
+    // One of the jobs queued as the pack opened is done with, built or not (the interpreter's states have a count of their own).
+    void opened_one(const job &j) {
+        if (!j.opening || j.interp) return;
+        size_t &left = j.which == WHOLE ? whole_opening : j.which == EXPORT ? exports_opening : j.general ? general_opening : halves_opening;
+        if (left) --left;
+    }
+    // With fast_linking, the order of what an opening pack still has to build. `whole_first` (a frontend holds the machine): the
+    // memory exports, the whole pipelines, which need no halves, and the general variants' halves. Else (the machine starts before
+    // all is built: "Start now"): the halves of every recipe without its whole pipeline in front, as its draws would wait for them.
+    void arrange(bool whole_first) {
+        std::unordered_set<u64> wanted;
+        if (!whole_first)
+            for (const auto &q : queues)
+                for (const job &j : q)
+                    if (j.which == WHOLE && !j.interp && pending.count(j.key)) wanted.insert({part_key(j.r, VERTEX_HALF), part_key(j.r, PIXEL_HALF)});
+        const auto rank = [&](const job &j) {
+            if (j.ahead || j.which == EXPORT || (j.interp && j.opening)) return 0;
+            if (whole_first) return j.which == WHOLE && j.opening ? 1 : j.general ? 2 : 3;
+            return wanted.count(j.key) ? 1 : j.general && !j.spare ? 2 : 3;
+        };
+        for (auto &q : queues) std::stable_sort(q.begin(), q.end(), [&](const job &a, const job &b) { return rank(a) < rank(b); });
+    }
+    // Every whole pipeline of the pack is built: the recipes' own halves not begun are let go. A new recipe that shares both of its
+    // halves with a known one is a variant of a known pair, whose general variant is there: by eleven games' lists not one more
+    // draw would have waited without them. On a Steam Deck they were 246 s of work behind Rise of the Tomb Raider, and no draw used one.
+    void drop_halves() {
+        for (auto &q : queues)
+            std::erase_if(q, [&](const job &j) {
+                if ((j.which != VERTEX_HALF && j.which != PIXEL_HALF) || j.general || j.ahead || !pending.erase(j.key)) return false;
+                halves.erase(j.key); // (asked for again where a draw wants it: pack_half)
+                return true;
+            });
+        halves_opening = 0;
     }
     // A state of the interpreter's not begun, in any lane.
     bool next_state(size_t &from, size_t &at) const {
@@ -386,7 +424,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             queues[from].erase(queues[from].begin() + static_cast<std::ptrdiff_t>(at));
             pending.erase(j.key);
             building.insert(j.key);
-            fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE));
+            fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || j.opening));
             if (j.spare) ++spare_running;
         }
 #if defined(__APPLE__)
@@ -407,6 +445,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         if (only && !j.interp && j.r.vs != only) {
             const std::lock_guard held(lock);
             building.erase(j.key);
+            opened_one(j);
             if (j.spare) --spare_running;
             changed.notify_all();
             continue;
@@ -425,7 +464,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.erase(j.key);
             if (p) built[j.key] = p, ++exports_built;
             export_ns += nanoseconds(end - start);
-            if (j.opening && halves_opening) --halves_opening;
+            opened_one(j);
             finished = end;
             changed.notify_all();
             continue;
@@ -443,7 +482,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             halves[j.key] = p;
             ++(p ? halves_built : halves_failed);
             half_ns += nanoseconds(end - start);
-            if (j.opening && halves_opening) --halves_opening;
+            opened_one(j);
             if (j.spare) --spare_running;
             finished = end;
             changed.notify_all();
@@ -476,7 +515,8 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             builds.fetch_add(1, std::memory_order_release);
         } else
             ++thread_failures;
-        if (j.opening && interp_waiting) opened = !--interp_waiting;
+        if (j.opening && j.interp && interp_waiting) opened = !--interp_waiting;
+        opened_one(j);
         if (j.spare) --spare_running;
         thread_ns += nanoseconds(end - start);
         finished = end;
@@ -792,7 +832,7 @@ void xenos_renderer::open_pack() {
         recipe r{};
         r.vs = hash;
         p.queue_of(key, false).push_back({r, key, VK_NULL_HANDLE, 0, false, false, true, false, EXPORT});
-        p.halves_opening += fast_linking != 0;
+        p.exports_opening += fast_linking != 0;
     }
     // Halves first (fast_linking), each once: with them every pipeline of the pack can be drawn with, the whole ones built behind the game.
     if (fast_linking)
@@ -816,6 +856,50 @@ void xenos_renderer::open_pack() {
                     p.halves_opening += !twin;
                 }
             }
+    // The pairs' general variants (stands_in): of those with two variants or more now, of the others last (a frontend waits for all).
+    std::vector<std::pair<recipe, u32>> general_ones;
+    if (stands_in()) {
+        std::unordered_map<u64, size_t> at;
+        for (const recipe *const one : order) {
+            const recipe &r = *one;
+            if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps) || is_long(r.ps)) continue;
+            const recipe any = general_of(r);
+            const u64 pair = stand_in_key(any), key = r.key();
+            const auto [found, fresh] = at.try_emplace(pair, general_ones.size());
+            if (fresh) general_ones.push_back({any, 1});
+            else ++general_ones[found->second].second;
+            const auto [met, first] = stand_ins.try_emplace(pair, key);
+            if (!first && met->second != key) met->second = 0;
+        }
+    }
+    const auto queue_general = [&](bool several) {
+        for (const auto &[any, variants] : general_ones) {
+            if ((variants >= 2) != several) continue;
+            formats color{};
+            for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(any.color[i]);
+            const VkRenderPass pass = pass_for(color, any.msaa);
+            if (!pass) continue;
+            for (const part which : {PIXEL_HALF, VERTEX_HALF}) {
+                const u64 key = part_key(any, which);
+                if (!p.halves.try_emplace(key).second) {
+                    // (A recipe's own as well, one that names nothing: that job counts as the general variant's.)
+                    auto &queue = p.queue_of(key, false);
+                    const auto own = std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return j.key == key; });
+                    if (own == queue.end() || own->general) continue;
+                    if (own->opening) --p.halves_opening;
+                    own->general = own->opening = true;
+                    if (several) own->spare = false;
+                    ++p.general_opening;
+                    continue;
+                }
+                p.pending.insert(key);
+                p.queue_of(key, false).push_back({any, key, pass, unblended_of(any), false, false, true, !several, which, true});
+                ++p.general_opening;
+                ++stand_in_opening;
+            }
+        }
+    };
+    queue_general(true);
     for (const recipe *const one : order) {
         const recipe &r = *one;
         if (fast_linking == 2) break;
@@ -835,9 +919,11 @@ void xenos_renderer::open_pack() {
             spare = p.known.count(plain.key()) != 0;
         }
         // (With its halves built nothing waits for a whole one either.)
-        p.queue_of(key, false).push_back({r, key, pass, unblended_of(r), false, false, false, spare || fast_linking});
+        p.queue_of(key, false).push_back({r, key, pass, unblended_of(r), false, false, fast_linking != 0, spare || fast_linking});
+        p.whole_opening += fast_linking != 0;
         ++queued;
     }
+    queue_general(false);
     p.began = p.finished = clock_type::now();
     if (p.report)
         std::fprintf(stderr, "[xenos] shader pack %s: %zu pipelines, %zu shaders, %llu interpreter states; driver caches %s (%zu bytes%s)\n",
@@ -885,7 +971,7 @@ void xenos_renderer::open_pack() {
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
         const std::lock_guard held(p.lock);
-        p.opened_with = fast_linking ? p.halves_opening : p.pending.size();
+        p.opened_with = fast_linking ? p.exports_opening + p.general_opening + (fast_linking == 1 ? p.whole_opening : p.halves_opening) : p.pending.size();
     }
     for (size_t i = 0; i < p.queues.size(); ++i)
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
@@ -963,12 +1049,18 @@ void xenos_renderer::wait_interp() {
     // XBOX360_PACK_WAIT=1 (a benchmark): the pack's pipelines all built before the machine starts, how long said.
     if (test_env("XBOX360_PACK_WAIT")) {
         std::unique_lock held(p.lock);
-        // (=halves: only until those are built, as the app's "Preparing shaders" waits with them.)
-        if (fast_linking && test_env("XBOX360_PACK_WAIT")[0] == 'h') {
-            p.changed.wait(held, [&] { return !p.halves_opening || p.stopping; });
-            std::fprintf(stderr, "[xenos] the pack's halves built %.2f s after it opened: %llu, %.1f s of work on %zu threads; %zu jobs left behind them\n",
-                         std::chrono::duration<double>(clock_type::now() - p.began).count(), static_cast<unsigned long long>(p.halves_built), p.half_ns / 1e9,
-                         p.threads.size(), p.pending.size());
+        // (=whole: as the app waits, for the whole ones and the general variants' halves.)
+        if (fast_linking == 1 && test_env("XBOX360_PACK_WAIT")[0] == 'w') {
+            p.arrange(true);
+            p.hurry = true;
+            p.changed.notify_all();
+            p.changed.wait(held, [&] { return (!p.exports_opening && !p.general_opening && !p.whole_opening) || p.stopping; });
+            p.hurry = false;
+            p.drop_halves();
+            std::fprintf(stderr, "[xenos] the pack's whole pipelines and the general variants' halves built %.2f s after it opened: %llu whole, %llu halves, %.1f and %.1f s of work "
+                                 "on %zu threads; %zu jobs left behind them\n",
+                         std::chrono::duration<double>(clock_type::now() - p.began).count(), static_cast<unsigned long long>(p.thread_builds),
+                         static_cast<unsigned long long>(p.halves_built), p.thread_ns / 1e9, p.half_ns / 1e9, p.threads.size(), p.pending.size());
             return;
         }
         p.changed.wait(held, [&] { return (p.pending.empty() && p.building.empty()) || p.stopping; });
@@ -981,15 +1073,22 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
     if (!pack) return {};
     const std::lock_guard held(pack->lock);
     if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
-    // (With the halves in, every pipeline of the pack can be drawn with.)
-    const size_t left = std::min(pack->opened_with, fast_linking ? pack->halves_opening : pack->pending.size() + pack->building.size());
+    // With fast_linking the halves alone would do to draw with, but a game then shares the processor with the whole ones' building
+    // and draws with linked pipelines meanwhile: Rise of the Tomb Raider on a Steam Deck after an update, 25 pictures a second for 29.
+    const size_t left = std::min(pack->opened_with, fast_linking ? pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening)
+                                                                 : pack->pending.size() + pack->building.size());
     return {false, pack->opened_with - left, pack->opened_with};
 }
 
 void xenos_renderer::hurry_pack(bool on) {
     if (!pack) return;
     const std::lock_guard held(pack->lock);
+    if (fast_linking == 1 && on != pack->hurry) {
+        if (on || pack->whole_opening) pack->arrange(on);
+        else pack->drop_halves();
+    }
     pack->hurry = on;
+    pack->changed.notify_all();
 }
 
 template<typename There>
@@ -1164,6 +1263,29 @@ void xenos_renderer::general_halves(const recipe &general, const X::shader &vs, 
             p.queue_of(half, false).push_back({general, half, pass, unblended, false, false, false, false, which});
         }
     ++general_asked;
+    p.changed.notify_all();
+}
+
+void xenos_renderer::stand_in_met(const recipe &r, u64 key, const recipe &general) {
+    if (!pack || r.wire) return;
+    const auto [at, fresh] = stand_ins.try_emplace(stand_in_key(general), key);
+    if (fresh || !at->second || at->second == key) return;
+    at->second = 0;
+    formats color{};
+    for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(general.color[i]);
+    const VkRenderPass pass = pass_for(color, general.msaa);
+    if (!pass) return;
+    const u32 unblended = unblended_of(general);
+    shader_pack &p = *pack;
+    const std::lock_guard held(p.lock);
+    if (p.queues.empty()) return;
+    // (Its shaders' words are the pack's by now: pack_note. Behind what draws wait for, and on the spare jobs' threads.)
+    for (const part which : {PIXEL_HALF, VERTEX_HALF})
+        if (const u64 half = part_key(general, which); p.halves.try_emplace(half).second) {
+            p.pending.insert(half);
+            p.queue_of(half, false).push_back({general, half, pass, unblended, false, false, false, true, which, true});
+        }
+    ++stand_in_asked;
     p.changed.notify_all();
 }
 

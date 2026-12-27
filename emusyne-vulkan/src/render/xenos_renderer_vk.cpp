@@ -1931,6 +1931,10 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos] general variants of long pixel programs: %llu asked for, %llu draws with one (or with their own less early tests) while "
                              "their own was built, %llu waits for one, %.1f ms in all\n", static_cast<unsigned long long>(general_asked),
                      static_cast<unsigned long long>(general_draws), static_cast<unsigned long long>(general_waits), general_waits_ns / 1e6);
+    if (stand_in_opening || stand_in_asked)
+        std::fprintf(stderr, "[xenos renderer] general variants of the other programs, as halves (stands_in): %llu halves queued as the pack opened, %llu pairs asked for at their second "
+                             "variant, %llu draws with one\n", static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(stand_in_asked),
+                     static_cast<unsigned long long>(stand_in_draws));
     if (!device) return;
     submit_stop();
     complete(true);
@@ -2030,7 +2034,7 @@ void xenos_renderer::teardown() {
     for (auto &[key, p] : small_parts) vkDestroyPipeline(device, p, nullptr);
     for (const VkPipeline half : own_halves) vkDestroyPipeline(device, half, nullptr);
     own_halves.clear();
-    linked.clear();
+    linked.clear(), stand_ins.clear();
     small_parts.clear();
     pipelines.clear();
     for (auto &[key, m] : modules) vkDestroyShaderModule(device, m, nullptr);
@@ -3715,7 +3719,9 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
         report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 with a pixel shader that exports no depth: ignored, by mode", export_mode);
     if (export_mode & ~1u)
         report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bits 1-3: not modelled, by mode", export_mode);
-    return general_mode() == 2 && has_general(*c.ps) ? general_of(r) : r;
+    // (3 and 4, tests: every program's, and those of half the recipes, so that a depth pre-pass and the pass after it differ in it.)
+    const int mode = general_mode();
+    return (mode == 2 && has_general(*c.ps)) || mode == 3 || (mode == 4 && r.key() & 1) ? general_of(r) : r;
 }
 
 int xenos_renderer::general_mode() {
@@ -3800,20 +3806,23 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         }
         pack_ahead(c, in_pass, rounds); // the whole one queued where the pack does not know it, its halves in front of everything
         pack_note(r, *c.vs, *c.ps);
+        const bool longer = has_general(*c.ps);
+        const recipe any = longer || stands_in() ? general_of(r) : recipe{};
+        if (!longer && stands_in()) stand_in_met(r, key, any);
         if (const VkPipeline p = linked_pipeline(r, key, true)) {
             ++link_draws;
             return p;
         }
-        // A long program's general variant (general_mode), linked of its halves where they are there; asked for behind this draw's own.
-        if (has_general(*c.ps)) {
-            const recipe any = general_of(r);
+        // Its general variant (general_mode; stands_in), linked of its halves where they are there; a long program's asked for
+        // behind this draw's own.
+        if (longer || stands_in()) {
             const u64 any_key = any.key();
             const auto there = linked.find(any_key);
             if (const VkPipeline p = any_key == key ? VK_NULL_HANDLE : there != linked.end() ? there->second.p : linked_pipeline(any, any_key, false)) {
-                ++link_draws, ++general_draws;
+                ++link_draws, ++(longer ? general_draws : stand_in_draws);
                 return p;
             }
-            if (any_key != key) general_halves(any, *c.vs, *c.ps);
+            if (longer && any_key != key) general_halves(any, *c.vs, *c.ps);
         }
         // The one without early tests draws the same pixels: whole, where it is at hand.
         if (r.depth_export & EARLY_TESTS) {
