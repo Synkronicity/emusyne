@@ -174,6 +174,8 @@ private:
     // memory of its own: a call into the kernel for each, and maxMemoryAllocationCount (4,096) of them at most. This is
     // blocks of 32 MB in the large one. XBOX360_IMAGES_LARGE_HEAP=0: anywhere.
     VmaPool sampled_memory{};
+    // Query results not written, their blocks changed since the event: by the CPU path (the GPU's count is in zpd_running).
+    u64 zpd_left_out{}, zpd_left_zero{};
     void drain_pools();
     // What no job has asked for in POOL_IDLE batches given back, POOL_TRIM_MOST at a time, every POOL_TRIM_EVERY batches: a
     // streaming game's textures leave images of sizes nobody asks for again. XBOX360_POOL_IDLE=batches (0: kept to the bound).
@@ -1206,6 +1208,8 @@ private:
         struct zpd_step {
             bool write{}; // a query block written (else a draw's samples added)
             u32 query{}, at{}, endian{}, extra{}, frame{};
+            bool compare{}; // (render_command::zpd_compare)
+            std::array<u32, 8> was{};
         };
         std::vector<zpd_step> zpd;
         // Its blocks written by the GPU at the batch's end (draw's count pass): nothing left for

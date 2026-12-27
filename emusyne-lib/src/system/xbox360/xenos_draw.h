@@ -556,6 +556,11 @@ struct command_fields {
     // last write that the renderer did not count (every query they are in ends visible); the
     // frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
     u32 zpd_at{}, zpd_endian{}, zpd_extra{}, zpd_frame{};
+    // The block's words as the command processor met the event, and whether the result is written only where they still stand
+    // (`zpd_compare`): the GPU here writes it later than the Xenos, and a game told of the work's end by an interrupt, which does not
+    // wait for a query's result, may have the memory in use for something else by then (Far Cry 3: a vertex shader).
+    bool zpd_compare{};
+    std::array<u32, 8> zpd_was{};
 };
 
 struct render_command : command_slots, command_registers, command_fields {

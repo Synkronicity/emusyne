@@ -261,6 +261,13 @@ public:
     // the last write went uncounted; `zpd_unhanded`: a write among the commands not handed over.
     static constexpr u32 ZPD_DRAWS = 64;
     bool zpd_open{}, zpd_missed{}, zpd_unhanded{};
+    // Query blocks whose results are still to come, each with its job (0: not handed over yet). Another event for one of them has
+    // that result between: it is written without a comparison.
+    struct zpd_wait {
+        u32 at{};
+        u64 job{};
+    };
+    std::vector<zpd_wait> zpd_waiting;
     u32 zpd_draws{};
     bool keep_paused{};
     u64 keep_budget{};
