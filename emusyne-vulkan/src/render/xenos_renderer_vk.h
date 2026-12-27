@@ -324,7 +324,8 @@ private:
     // conversions and its constants' sizes taken from the draw. Each new set of those is another module to build (Rise of the
     // Tomb Raider's lighting, 642 steps: a new one for nearly every set of lights, 46% of all its pipelines), too long for the
     // interpreter to draw meanwhile, so the draw stood waiting 40-200 ms; it draws with the general one until its own is built.
-    // Built behind the program's first and kept in the pack. XBOX360_GENERAL=0: none; 2 (a test's): nothing else drawn with.
+    // Built behind the program's first and kept in the pack. XBOX360_GENERAL=0: none; tests': 2 nothing else drawn with,
+    // 3 every program's and nothing else, 4 that for half of all recipes.
     static constexpr size_t GENERAL_STEPS = 200;
     static int general_mode();
     static bool has_general(const XBOX360::XENOS::shader &ps) { return general_mode() && ps.program.steps.size() >= GENERAL_STEPS; }

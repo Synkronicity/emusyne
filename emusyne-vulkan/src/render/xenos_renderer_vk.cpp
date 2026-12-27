@@ -3681,7 +3681,9 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
         report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 with a pixel shader that exports no depth: ignored, by mode", export_mode);
     if (export_mode & ~1u)
         report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bits 1-3: not modelled, by mode", export_mode);
-    return general_mode() == 2 && has_general(*c.ps) ? general_of(r) : r;
+    // (3 and 4, tests: every program's, and those of half the recipes, so that a depth pre-pass and the pass after it differ in it.)
+    const int mode = general_mode();
+    return (mode == 2 && has_general(*c.ps)) || mode == 3 || (mode == 4 && r.key() & 1) ? general_of(r) : r;
 }
 
 int xenos_renderer::general_mode() {
