@@ -357,7 +357,10 @@ struct engine {
     // Why: an icbi, RAM rewritten otherwise, a page its traces ran through dropped (cover), device cells forgotten, a block built again
     // for a device, a mapping gone. Counted, and a bulk of pages dropped within a second said as it happens (note_gone).
     enum class gone : u8 { ICBI, WRITTEN, COVER, SPECS, REBUILD, MAPPING };
-    void invalidate_page(u32 physical_page, gone why = gone::WRITTEN);
+    // `word`: the one instruction of the page that changed, where that is known (the machine's own patches): of the traces from other
+    // pages only those that hold it go. (Not for an icbi: the page is asked of once for all the lines written.)
+    void invalidate_page(u32 physical_page, gone why = gone::WRITTEN, u32 word = ~0u);
+    void invalidate_word(u32 physical) { invalidate_page(physical >> 12, gone::WRITTEN, physical & ~3u); }
     void note_gone(u32 physical_page, size_t dropped, gone why);
     void invalidate_all();
     void print_stats() const;

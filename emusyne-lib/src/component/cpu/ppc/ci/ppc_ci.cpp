@@ -3597,7 +3597,7 @@ void engine::note_gone(u32 physical_page, size_t dropped, gone why) {
                      static_cast<unsigned long long>(PPC::last_icbi_lr));
 }
 
-void engine::invalidate_page(u32 physical_page, gone why) {
+void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
     const std::lock_guard held(lock);
     // A page that goes only for its own blocks' traces (they run through one that changed, or into one no longer mapped) holds the
     // instructions it held: the traces through it from others are right as they are, and what is being compiled of it too. Dropping
@@ -3606,18 +3606,27 @@ void engine::invalidate_page(u32 physical_page, gone why) {
     static const bool chain = std::getenv("XBOX360_COVER_CHAIN") && std::getenv("XBOX360_COVER_CHAIN")[0] == '1';
     const bool changed = chain || (why != gone::COVER && why != gone::MAPPING);
     built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
-    if (changed) {
-        ++page_generation[physical_page];
-        traced_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
-    }
+    if (changed) ++page_generation[physical_page];
+    // The page's mark for traces goes down only where none through it stays, and never for a moment else: holds_code asks without the
+    // lock, and an icbi on another thread that found it down would leave what stays with the words it was for.
+    const auto none_through = [&] { traced_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel); };
     // Traces through this page from blocks on others: those blocks' pages go too (their aperture
     // slots with them), so that no native code runs this page's old instructions.
     if (auto cover = trace_cover.find(physical_page); changed && cover != trace_cover.end()) {
         std::vector<u32> pages;
+        std::unordered_set<u64> stay;
         for (const u64 key : cover->second)
-            if (auto it = blocks.find(key); it != blocks.end() && it->second->native && (it->second->physical >> 12) != physical_page)
+            if (auto it = blocks.find(key); it != blocks.end() && it->second->native && (it->second->physical >> 12) != physical_page) {
+                const auto &segments = it->second->native->segments;
+                if (word != ~0u && !segments.empty() && std::none_of(segments.begin(), segments.end(), [&](const auto &s) { return word - s.physical <= 4 * s.n; })) { // (and the one after its last)
+                    stay.insert(key);
+                    continue;
+                }
                 pages.push_back(it->second->physical >> 12);
-        trace_cover.erase(cover);
+            }
+        // (Those that stay are found by the page's next change as ever, by their list and the page's mark.)
+        if (stay.empty()) none_through(), trace_cover.erase(cover);
+        else cover->second = std::move(stay);
         std::sort(pages.begin(), pages.end());
         pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
         stats.cover_pages += pages.size();
@@ -3626,6 +3635,7 @@ void engine::invalidate_page(u32 physical_page, gone why) {
             if (m.invalidate_code) m.invalidate_code(m.opaque, page);
         }
     }
+    else if (changed) none_through();
     // Links waiting for a block in this page: their sources are in it too (links stay in a page).
     pending_links.erase(physical_page);
     // Those from other pages: back to the dispatch, until there is native code here again.

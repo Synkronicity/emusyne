@@ -4880,7 +4880,7 @@ u32 core::wait_site_install(const wait_loop &w) {
     // Known before any thread can meet the word.
     if (n == count) wait_site_count.store(count + 1, std::memory_order_release);
     __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(PPC::HOST_CALL | (WAIT_CALL_BASE + n)), __ATOMIC_RELEASE);
-    ci.invalidate_page(w.site.physical >> 12);
+    ci.invalidate_word(static_cast<u32>(w.site.physical));
     if (ram_in_layer) PPC::host_mmu::invalidate_code(w.site.physical >> 12);
     char text[64];
     PPC::disassemble(s.displaced, s.ea, text, sizeof text);
@@ -4899,7 +4899,7 @@ void core::wait_site_retire(u32 n) {
     u8 *p = ram + s.physical;
     if ((u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3]) == (PPC::HOST_CALL | (WAIT_CALL_BASE + n))) {
         __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(s.displaced), __ATOMIC_RELEASE);
-        ci.invalidate_page(s.physical >> 12);
+        ci.invalidate_word(static_cast<u32>(s.physical));
         if (ram_in_layer) PPC::host_mmu::invalidate_code(s.physical >> 12);
     }
     std::fprintf(stderr, "[xbox360] waiting loop %u at %08llx taken out: met %llu times, parked %llu times, %.0f ms\n", n, static_cast<unsigned long long>(s.ea),
@@ -5200,7 +5200,7 @@ void core::poll_find(PPC::core &c) {
         poll_count.store(n + 1, std::memory_order_release);
         const u32 call = PPC::HOST_CALL | (POLL_CALL_BASE + n);
         __atomic_store_n(reinterpret_cast<u32 *>(ram + t.physical), __builtin_bswap32(call), __ATOMIC_RELEASE);
-        ci.invalidate_page(static_cast<u32>(t.physical >> 12));
+        ci.invalidate_word(static_cast<u32>(t.physical));
         if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
         char load[64], compare[64], branch[64];
         PPC::disassemble(w[1], ra, load, sizeof load);
@@ -5392,7 +5392,7 @@ void core::arm_traps() {
         if (!s.displaced) continue;
         s.physical = t.physical;
         __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(call), __ATOMIC_RELEASE);
-        ci.invalidate_page(static_cast<u32>(t.physical >> 12));
+        ci.invalidate_word(static_cast<u32>(t.physical));
         if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
         s.armed = true;
         char text[64];
