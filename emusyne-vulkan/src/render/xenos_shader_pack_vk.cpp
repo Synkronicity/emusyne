@@ -139,9 +139,9 @@ bool cache_data(VkDevice device, VkPipelineCache cache, std::vector<u8> &data) {
 } // namespace
 
 // With fast_linking: whether a frontend that holds the machine until the pack is built (shader_progress) waits for the whole
-// pipelines too, or for the halves alone, the whole ones built behind the game. Rise of the Tomb Raider's 7,600 on a Steam
-// Deck after an update: 103 s for all of them, and 29 pictures a second at once; with the halves alone 25 for the first
-// minutes. XBOX360_PREPARE=halves: those alone.
+// pipelines, or for the halves alone, the whole ones built behind the game. Rise of the Tomb Raider's 8,400 on a Steam Deck
+// after an update: with all of them built 29 pictures a second at once and no draw that waited; with the halves alone (33 s) 25
+// for the first minutes. XBOX360_PREPARE=halves: those alone.
 static bool prepares_whole() {
     static const bool whole = !(test_env("XBOX360_PREPARE") && test_env("XBOX360_PREPARE")[0] == 'h');
     return whole;
@@ -178,6 +178,7 @@ struct xenos_renderer::shader_pack {
         // with the linked one. And the interpreter's states no pack or game named (open_pack): one a draw asks for stops being one.
         bool spare{};
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
+        bool general{}; // a half of a pair's general variant (stands_in), queued as the pack opened
     };
     // The threads on spare jobs now, and how many may be at once (0: any number). A pack of before the early tests gets a
     // twin for nearly every recipe at its first opening, minutes of compiling; on a host with few cores the threads doing
@@ -222,6 +223,7 @@ struct xenos_renderer::shader_pack {
     std::atomic<u64> builds{}; // whole ones built, a count read without the lock
     size_t halves_opening{};   // of those queued as the pack opened, not built yet
     size_t whole_opening{};    // the same of the whole pipelines, with fast_linking
+    size_t general_opening{};  // and of the halves of general variants wanted from the start (stands_in)
     u64 halves_built{}, halves_failed{}, half_ns{};
     u64 exports_built{}, export_ns{}; // the memory exports' (EXPORT)
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
@@ -262,6 +264,37 @@ struct xenos_renderer::shader_pack {
         queue.erase(it);
         put(queue, j, where);
         changed.notify_all();
+    }
+    // One of the jobs queued as the pack opened is done with, built or not (the interpreter's states have a count of their own).
+    void opened_one(const job &j) {
+        if (!j.opening || j.interp) return;
+        size_t &left = j.which == WHOLE ? whole_opening : j.general ? general_opening : halves_opening;
+        if (left) --left;
+    }
+    // With fast_linking, the order of what an opening pack still has to build. `whole_first` (a frontend holds the machine): the
+    // whole pipelines, which need no halves, then the general variants' halves; the halves of the recipes themselves, wanted then
+    // only by new recipes that share one, behind the game. They had been built first: 60 of the 175 s Rise of the Tomb Raider
+    // waited after an update on a Steam Deck, and two draws of the run used one. Else (the machine starts before all is built:
+    // "Start now"): the halves of every recipe without its whole pipeline in front, as its draws would wait for them.
+    void arrange(bool whole_first) {
+        std::unordered_set<u64> wanted;
+        if (!whole_first) {
+            if (!whole_opening) return;
+            for (const auto &q : queues)
+                for (const job &j : q)
+                    if (j.which == WHOLE && !j.interp && pending.count(j.key)) wanted.insert({part_key(j.r, VERTEX_HALF), part_key(j.r, PIXEL_HALF)});
+        }
+        const auto rank = [&](const job &j) {
+            if (j.ahead || (j.interp && j.opening)) return 0;
+            if (whole_first) return j.which == WHOLE && j.opening ? 1 : j.general && j.opening ? 2 : 3;
+            return j.which != WHOLE && wanted.count(j.key) ? 1 : j.general && j.opening ? 2 : 3;
+        };
+        for (auto &q : queues) {
+            for (job &j : q)
+                if (!whole_first && j.which != WHOLE && wanted.count(j.key)) j.spare = false;
+                else if (whole_first && j.which != WHOLE && !j.general && !j.ahead) j.spare = true;
+            std::stable_sort(q.begin(), q.end(), [&](const job &a, const job &b) { return rank(a) < rank(b); });
+        }
     }
     // A state of the interpreter's not begun, in any lane.
     bool next_state(size_t &from, size_t &at) const {
@@ -417,6 +450,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         if (only && !j.interp && j.r.vs != only) {
             const std::lock_guard held(lock);
             building.erase(j.key);
+            opened_one(j);
             if (j.spare) --spare_running;
             changed.notify_all();
             continue;
@@ -453,7 +487,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             halves[j.key] = p;
             ++(p ? halves_built : halves_failed);
             half_ns += nanoseconds(end - start);
-            if (j.opening && halves_opening) --halves_opening;
+            opened_one(j);
             if (j.spare) --spare_running;
             finished = end;
             changed.notify_all();
@@ -487,7 +521,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         } else
             ++thread_failures;
         if (j.opening && j.interp && interp_waiting) opened = !--interp_waiting;
-        if (j.opening && !j.interp && whole_opening) --whole_opening;
+        opened_one(j);
         if (j.spare) --spare_running;
         thread_ns += nanoseconds(end - start);
         finished = end;
@@ -852,10 +886,19 @@ void xenos_renderer::open_pack() {
             if (!pass) continue;
             for (const part which : {PIXEL_HALF, VERTEX_HALF}) {
                 const u64 key = part_key(any, which);
-                if (!p.halves.try_emplace(key).second) continue;
+                if (!p.halves.try_emplace(key).second) {
+                    // (A recipe's own as well, one that names nothing: that job counts as the general variant's.)
+                    auto &queue = p.queue_of(key, false);
+                    const auto own = std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return j.key == key; });
+                    if (!several || own == queue.end() || own->general) continue;
+                    if (own->opening) --p.halves_opening;
+                    own->general = own->opening = true, own->spare = false;
+                    ++p.general_opening;
+                    continue;
+                }
                 p.pending.insert(key);
-                p.queue_of(key, false).push_back({any, key, pass, unblended_of(any), false, false, several, !several, which});
-                p.halves_opening += several;
+                p.queue_of(key, false).push_back({any, key, pass, unblended_of(any), false, false, several, !several, which, true});
+                p.general_opening += several;
                 ++stand_in_opening;
             }
         }
@@ -932,7 +975,7 @@ void xenos_renderer::open_pack() {
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
         const std::lock_guard held(p.lock);
-        p.opened_with = fast_linking ? p.halves_opening + (prepares_whole() ? p.whole_opening : 0) : p.pending.size();
+        p.opened_with = fast_linking ? p.general_opening + (fast_linking == 1 && prepares_whole() ? p.whole_opening : p.halves_opening) : p.pending.size();
     }
     for (size_t i = 0; i < p.queues.size(); ++i)
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
@@ -1010,23 +1053,25 @@ void xenos_renderer::wait_interp() {
     // XBOX360_PACK_WAIT=1 (a benchmark): the pack's pipelines all built before the machine starts, how long said.
     if (test_env("XBOX360_PACK_WAIT")) {
         std::unique_lock held(p.lock);
-        // (=halves: only until those are built, as the app's "Preparing shaders" waits with them.)
+        // (=halves: only until those are built, as the app's "Preparing shaders" waits with XBOX360_PREPARE=halves.)
         if (fast_linking && test_env("XBOX360_PACK_WAIT")[0] == 'h') {
-            p.changed.wait(held, [&] { return !p.halves_opening || p.stopping; });
+            p.changed.wait(held, [&] { return (!p.halves_opening && !p.general_opening) || p.stopping; });
             std::fprintf(stderr, "[xenos] the pack's halves built %.2f s after it opened: %llu, %.1f s of work on %zu threads; %zu jobs left behind them\n",
                          std::chrono::duration<double>(clock_type::now() - p.began).count(), static_cast<unsigned long long>(p.halves_built), p.half_ns / 1e9,
                          p.threads.size(), p.pending.size());
             return;
         }
-        // (=whole: those and the whole ones, not the interpreter's further states.)
-        if (fast_linking && test_env("XBOX360_PACK_WAIT")[0] == 'w') {
+        // (=whole: as the app waits: the whole ones first, and the general variants' halves.)
+        if (fast_linking == 1 && test_env("XBOX360_PACK_WAIT")[0] == 'w') {
+            p.arrange(true);
             p.hurry = true;
             p.changed.notify_all();
-            p.changed.wait(held, [&] { return (!p.halves_opening && !p.whole_opening) || p.stopping; });
+            p.changed.wait(held, [&] { return (!p.general_opening && !p.whole_opening) || p.stopping; });
             p.hurry = false;
-            std::fprintf(stderr, "[xenos] the pack's halves and whole pipelines built %.2f s after it opened: %llu and %llu, %.1f and %.1f s of work on %zu threads; %zu jobs left behind them\n",
-                         std::chrono::duration<double>(clock_type::now() - p.began).count(), static_cast<unsigned long long>(p.halves_built),
-                         static_cast<unsigned long long>(p.thread_builds), p.half_ns / 1e9, p.thread_ns / 1e9, p.threads.size(), p.pending.size());
+            std::fprintf(stderr, "[xenos] the pack's whole pipelines and the general variants' halves built %.2f s after it opened: %llu whole, %llu halves, %.1f and %.1f s of work "
+                                 "on %zu threads; %zu jobs left behind them\n",
+                         std::chrono::duration<double>(clock_type::now() - p.began).count(), static_cast<unsigned long long>(p.thread_builds),
+                         static_cast<unsigned long long>(p.halves_built), p.thread_ns / 1e9, p.half_ns / 1e9, p.threads.size(), p.pending.size());
             return;
         }
         p.changed.wait(held, [&] { return (p.pending.empty() && p.building.empty()) || p.stopping; });
@@ -1039,8 +1084,8 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
     if (!pack) return {};
     const std::lock_guard held(pack->lock);
     if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
-    // (With the halves in, every pipeline of the pack can be drawn with; the whole ones draw faster: prepares_whole.)
-    const size_t left = std::min(pack->opened_with, fast_linking ? pack->halves_opening + (prepares_whole() ? pack->whole_opening : 0)
+    // (With the halves in, every pipeline of the pack can be drawn with; the whole ones draw faster and need no halves: prepares_whole.)
+    const size_t left = std::min(pack->opened_with, fast_linking ? pack->general_opening + (fast_linking == 1 && prepares_whole() ? pack->whole_opening : pack->halves_opening)
                                                                  : pack->pending.size() + pack->building.size());
     return {false, pack->opened_with - left, pack->opened_with};
 }
@@ -1048,7 +1093,9 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
 void xenos_renderer::hurry_pack(bool on) {
     if (!pack) return;
     const std::lock_guard held(pack->lock);
+    if (fast_linking == 1 && prepares_whole() && on != pack->hurry) pack->arrange(on);
     pack->hurry = on;
+    pack->changed.notify_all();
 }
 
 template<typename There>
