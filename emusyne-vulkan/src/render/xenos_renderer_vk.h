@@ -26,6 +26,7 @@
 #include "render/render_worker.h"
 #include "render/xenos_recorder_vk.h"
 #include "render/xenos_shader_spirv.h"
+#include "system/xbox360/xenos_shader_scan.h"
 #include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_dump.h"
 
@@ -465,6 +466,37 @@ private:
     // hung, one boot in 8 to 16. And only draws into what is made again all the time (unready_plan): what is missing from
     // a map made once would be missing for good. `leaving_out`: so for this draw.
     bool leaving_out{};
+    struct early_programs {
+        std::mutex lock;
+        std::unordered_map<u64, std::chrono::steady_clock::time_point> known; // by shader::hash
+        std::unordered_set<u64> asked;                                       // those a draw's pipeline was made with here
+        std::vector<float> ahead_s;                                          // of the pixel programs among them, found before
+        u64 passes{}, busy_ns{}, most_ns{}, pixel{}, asked_pixel{}, asked_vertex{}, known_vertex{};
+        // Its long pixel programs (has_general) to be built before a draw asks for them (build_ahead).
+        struct program {
+            std::shared_ptr<XBOX360::XENOS::shader> ps;
+            u32 interpolators{}, param_gen{};
+            bool several{}; // colour outputs
+        };
+        std::vector<program> to_build;
+        std::atomic<bool> fresh{};
+        u64 queued{}, taken{};
+        std::unordered_set<u64> keys; // their pipelines'
+    } early;
+    // The states long pixel programs were drawn in, by one colour target or several: the likeliest for one not drawn yet.
+    struct long_states {
+        std::unordered_map<u64, std::pair<u32, recipe>> seen;
+        u64 best{};
+    } long_states_of[2];
+    void note_long_state(const recipe &r);
+    // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
+    // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
+    // has the driver's own cache of its code. Not in the pack: they are found again.
+    // XBOX360_SHADERS_AHEAD=1: so. Off until it gains somewhere: beside the loading of Far Cry 3 on Metal it cost more than it gave.
+    void build_ahead();
+    // A pipeline asked for the first time: its programs, where they are new.
+    void program_asked(const XBOX360::XENOS::shader &s);
+    void print_early();
     u64 batches_drawn{};
     static constexpr u64 LEAVE_OUT_AFTER = 300, INTERP_BOUND_UNREADY = 8'000'000;
     // The surfaces resolved to: how often, and in which batch last. One is made again all the time once it was written
@@ -1329,6 +1361,10 @@ private:
     // anything else in `kept`; whoever takes what is let go does so on a thread of its own (let_go; none: here).
 public:
     std::shared_ptr<void> batch_owner;
+    // Programs of the game's found in its memory before it draws with them (the host renderer's program_watch), from its thread:
+    // `busy_ns` the pass's own time. Known until now for the report alone: how many of the programs whose pipelines a draw asked
+    // for first were found before it, and how long before.
+    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, u64 busy_ns);
     // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
     bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;

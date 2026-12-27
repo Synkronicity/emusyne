@@ -1781,6 +1781,7 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos] general variants of long pixel programs: %llu asked for, %llu draws with one (or with their own less early tests) while "
                              "their own was built, %llu waits for one, %.1f ms in all\n", static_cast<unsigned long long>(general_asked),
                      static_cast<unsigned long long>(general_draws), static_cast<unsigned long long>(general_waits), general_waits_ns / 1e6);
+    print_early();
     if (!device) return;
     submit_stop();
     complete(true);
@@ -3569,6 +3570,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     // whose recipe the pack keeps now).
     const bool async = pipeline_async && async_pipelines && pack && !r.wire;
     bool not_ready = false;
+    if (!r.wire) program_asked(*c.vs), program_asked(*c.ps);
     if (fast_linking && async) {
         const auto at = linked.find(key);
         if (fast_linking == 1 && (at == linked.end() || at->second.seen != batch_builds)) {
@@ -6189,6 +6191,50 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
     complete(false);
 }
 
+void xenos_renderer::programs_found(std::vector<X::found_program> &&found, u64 busy_ns) {
+    const auto now = std::chrono::steady_clock::now();
+    const std::lock_guard guard(early.lock);
+    ++early.passes, early.busy_ns += busy_ns, early.most_ns = std::max(early.most_ns, busy_ns);
+    for (const X::found_program &p : found)
+        if (early.known.emplace(X::shader_hash(p.pixel, p.words), now).second) {
+            early.pixel += p.pixel;
+            // (Three words an instruction, about: only those that may be long are parsed.)
+            if (!p.pixel || !general_mode() || p.words.size() < 2 * GENERAL_STEPS) continue;
+            const auto ps = X::parse_shader(true, p.words);
+            if (!ps->parsed || !has_general(*ps)) continue;
+            early.to_build.push_back({ps, std::min(16u, ((p.program_control >> 8) & 0x3f) + 1),
+                                      (p.program_control >> 18) & 1 ? (p.context_misc >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN, (p.outputs & (p.outputs - 1)) != 0});
+            early.fresh.store(true, std::memory_order_release);
+        }
+}
+
+void xenos_renderer::program_asked(const X::shader &s) {
+    const std::lock_guard guard(early.lock);
+    if (!early.asked.insert(s.hash).second) return;
+    ++(s.pixel ? early.asked_pixel : early.asked_vertex);
+    const auto k = early.known.find(s.hash);
+    if (k == early.known.end()) return;
+    if (!s.pixel) ++early.known_vertex;
+    else early.ahead_s.push_back(std::chrono::duration<float>(std::chrono::steady_clock::now() - k->second).count());
+}
+
+void xenos_renderer::print_early() {
+    const std::lock_guard guard(early.lock);
+    if (!early.passes) return;
+    auto &a = early.ahead_s;
+    std::ranges::sort(a);
+    const auto at = [&](double q) { return a.empty() ? 0.f : a[static_cast<size_t>(q * static_cast<double>(a.size() - 1))]; };
+    std::fprintf(stderr, "[xenos] programs found in the game's memory: %zu (%llu pixel) in %llu passes of %.0f ms each, %.0f at most; of %llu pixel programs "
+                         "new to a draw here %zu were known, %.1f s before it at the median, %.1f at the 10th in a hundred; of %llu vertex programs %llu\n",
+                 early.known.size(), static_cast<unsigned long long>(early.pixel), static_cast<unsigned long long>(early.passes),
+                 static_cast<double>(early.busy_ns) / 1e6 / static_cast<double>(early.passes), static_cast<double>(early.most_ns) / 1e6,
+                 static_cast<unsigned long long>(early.asked_pixel), a.size(), at(.5), at(.1), static_cast<unsigned long long>(early.asked_vertex),
+                 static_cast<unsigned long long>(early.known_vertex));
+    if (early.queued)
+        std::fprintf(stderr, "[xenos] long programs built before a draw asked for them: %llu asked for, %zu waiting for a state to be drawn in, %llu taken by a draw as they were\n",
+                     static_cast<unsigned long long>(early.queued), early.to_build.size(), static_cast<unsigned long long>(early.taken));
+}
+
 void xenos_renderer::unready_plan(const X::command_list &commands, std::vector<u8> &may_leave) {
     ++batches_drawn;
     if (!leave_out_unready) {
@@ -6367,6 +6413,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
     u32 left_wait_ms = left_out_wait_ms;
     std::vector<u8> may_leave;
+    build_ahead();
     unready_plan(commands, may_leave);
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {

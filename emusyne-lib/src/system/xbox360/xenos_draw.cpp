@@ -2654,7 +2654,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
 // host thread allocated cannot be (its heap's memory is not mapped there: the device thread's free
 // of a shader pack thread's shader at the clear past 8,192 was a data abort in mimalloc's delayed
 // free, Dishonored's first loading screen). A host thread parses its own (parse_shader).
-static u64 shader_hash(bool pixel, std::span<const u32> words) {
+u64 shader_hash(bool pixel, std::span<const u32> words) {
     u64 h = 0xcbf29ce484222325ull ^ pixel;
     for (u32 w : words) h = (h ^ w) * 0x100000001b3ull;
     return h;
