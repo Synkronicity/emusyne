@@ -2,6 +2,8 @@
 // x86-64 machine code for the PowerPC JIT's own x86-64 tier (ppc_x64.cpp): bytes appended to a buffer, labels with
 // 32-bit displacements, and a pool of 16-byte constants after the code, reached from rip. It assumes the x86-64-v3
 // instructions (AVX2, FMA3, BMI2, MOVBE, LZCNT): the tier checks for them.
+#include <cstring>
+#include <memory>
 #include <vector>
 
 #include "helpers/int.h"
@@ -35,64 +37,125 @@ struct opnd {
 
 struct label {
     i32 at{-1};
-    std::vector<u32> refs; // displacements to fill in when it is bound
+    // Displacements to fill in when it is bound: nearly always one or two.
+    u32 few_n{}, few[4]{};
+    std::vector<u32> more;
+    void refer(u32 where) {
+        if (few_n < 4) few[few_n++] = where;
+        else more.push_back(where);
+    }
+    void reset() { at = -1, few_n = 0, more.clear(); }
+};
+
+// The code as it is written: grown by doubling, kept from one use to the next.
+struct code_bytes {
+    [[nodiscard]] u8 *data() { return held.get(); }
+    [[nodiscard]] const u8 *data() const { return held.get(); }
+    [[nodiscard]] size_t size() const { return n; }
+    [[nodiscard]] const u8 *begin() const { return held.get(); }
+    [[nodiscard]] const u8 *end() const { return held.get() + n; }
+    u8 &operator[](size_t i) { return held[i]; }
+    void clear() { n = 0; }
+    void push_back(u8 v) {
+        if (n == room) grow(1);
+        held[n++] = v;
+    }
+    // The first `count` of 16 bytes.
+    void put(const u8 (&from)[16], u32 count) {
+        if (room - n < 16) grow(16);
+        std::memcpy(held.get() + n, from, 16);
+        n += count;
+    }
+    void put32(u32 v) {
+        if (room - n < 4) grow(4);
+        std::memcpy(held.get() + n, &v, 4);
+        n += 4;
+    }
+
+private:
+    void grow(size_t by) {
+        const size_t to = std::max<size_t>(room * 2, std::max<size_t>(4096, n + by));
+        std::unique_ptr<u8[]> next(new u8[to]);
+        if (n) std::memcpy(next.get(), held.get(), n);
+        held = std::move(next), room = to;
+    }
+    std::unique_ptr<u8[]> held;
+    size_t n{}, room{};
 };
 
 constexpr bool fits8(i64 v) { return v >= -128 && v <= 127; }
 constexpr bool fits32(i64 v) { return v == static_cast<i32>(v); }
 
 struct assembler {
-    std::vector<u8> b;
+    code_bytes b;
 
+    // `dry`: nothing written, for a pass that only finds out what the code will use.
+    bool dry{};
+    void reset(bool dry_pass = false) { b.clear(), pool.clear(), fixes.clear(), too_far = false, dry = dry_pass; }
     u32 pos() const { return static_cast<u32>(b.size()); }
-    void put8(u32 v) { b.push_back(static_cast<u8>(v)); }
+    void put8(u32 v) {
+        if (!dry) b.push_back(static_cast<u8>(v));
+    }
     void put32(u32 v) {
-        for (u32 k = 0; k < 4; ++k) put8(v >> (8 * k));
+        if (!dry) b.put32(v);
     }
     void put64(u64 v) { put32(static_cast<u32>(v)), put32(static_cast<u32>(v >> 32)); }
 
     // ---- Encodings ----
-    void modrm(u32 r, const opnd &o, u32 imm_bytes) {
-        if (!o.is_mem) return put8(0xc0 | (r & 7) << 3 | (o.r & 7));
+    // An instruction up to its immediate (15 bytes at most), put together here and written at once.
+    struct bytes16 {
+        u8 at[16];
+        u32 n{};
+        void put(u32 v) { at[n++] = static_cast<u8>(v); }
+        void put32(u32 v) { std::memcpy(at + n, &v, 4), n += 4; }
+    };
+    void modrm(bytes16 &i, u32 r, const opnd &o, u32 imm_bytes) {
+        if (!o.is_mem) return i.put(0xc0 | (r & 7) << 3 | (o.r & 7));
         const mem &m = o.m;
         if (m.pool >= 0) {
-            put8((r & 7) << 3 | 5);
-            fixes.push_back({pos(), static_cast<u32>(m.pool), pos() + 4 + imm_bytes});
-            return put32(0);
+            i.put((r & 7) << 3 | 5);
+            fixes.push_back({pos() + i.n, static_cast<u32>(m.pool), pos() + i.n + 4 + imm_bytes});
+            return i.put32(0);
         }
         if (m.base == NOREG) { // (an address alone)
-            put8((r & 7) << 3 | 4), put8(0x25);
-            return put32(static_cast<u32>(m.disp));
+            i.put((r & 7) << 3 | 4), i.put(0x25);
+            return i.put32(static_cast<u32>(m.disp));
         }
         const u32 base = m.base & 7;
         const bool sib = m.index != NOREG || base == 4;
         const u32 mod = m.disp == 0 && base != 5 ? 0 : fits8(m.disp) ? 1 : 2;
-        put8(mod << 6 | (r & 7) << 3 | (sib ? 4 : base));
-        if (sib) put8(static_cast<u32>(m.scale) << 6 | (m.index != NOREG ? m.index & 7u : 4u) << 3 | base);
-        if (mod == 1) put8(static_cast<u32>(m.disp));
-        else if (mod == 2) put32(static_cast<u32>(m.disp));
+        i.put(mod << 6 | (r & 7) << 3 | (sib ? 4 : base));
+        if (sib) i.put(static_cast<u32>(m.scale) << 6 | (m.index != NOREG ? m.index & 7u : 4u) << 3 | base);
+        if (mod == 1) i.put(static_cast<u32>(m.disp));
+        else if (mod == 2) i.put32(static_cast<u32>(m.disp));
     }
     static u32 high(u8 r) { return r != NOREG ? (r >> 3) & 1 : 0; }
     // pp: 0 none, 1 66, 2 F3, 3 F2. map: 0 one byte, 1 0F, 2 0F38, 3 0F3A. `byte`: register operands are bytes.
     void op(u32 pp, u32 map, u32 code, bool w, u32 r, const opnd &o, u32 imm_bytes = 0, bool byte = false) {
-        if (o.is_mem && o.m.seg) put8(o.m.seg), put8(0x67);
-        if (pp) put8(pp == 1 ? 0x66 : pp == 2 ? 0xf3 : 0xf2);
+        if (dry) return;
+        bytes16 i;
+        if (o.is_mem && o.m.seg) i.put(o.m.seg), i.put(0x67);
+        if (pp) i.put(pp == 1 ? 0x66 : pp == 2 ? 0xf3 : 0xf2);
         const u32 x = o.is_mem ? high(o.m.index) : 0, base = o.is_mem ? high(o.m.base) : high(o.r);
         const u32 rex = (w ? 8 : 0) | ((r >> 3) & 1) << 2 | x << 1 | base;
-        if (rex || (byte && ((r >= 4 && r < 8) || (!o.is_mem && o.r >= 4 && o.r < 8)))) put8(0x40 | rex);
-        if (map) put8(0x0f);
-        if (map > 1) put8(map == 2 ? 0x38 : 0x3a);
-        put8(code);
-        modrm(r, o, imm_bytes);
+        if (rex || (byte && ((r >= 4 && r < 8) || (!o.is_mem && o.r >= 4 && o.r < 8)))) i.put(0x40 | rex);
+        if (map) i.put(0x0f);
+        if (map > 1) i.put(map == 2 ? 0x38 : 0x3a);
+        i.put(code);
+        modrm(i, r, o, imm_bytes);
+        b.put(i.at, i.n);
     }
     void vex(u32 pp, u32 map, u32 code, bool w, bool l, u32 r, u32 v, const opnd &o, u32 imm_bytes = 0) {
-        if (o.is_mem && o.m.seg) put8(o.m.seg), put8(0x67);
+        if (dry) return;
+        bytes16 i;
+        if (o.is_mem && o.m.seg) i.put(o.m.seg), i.put(0x67);
         const u32 x = o.is_mem ? high(o.m.index) : 0, base = o.is_mem ? high(o.m.base) : high(o.r);
         const u32 nr = ((r >> 3) & 1) ^ 1, tail = (~v & 15) << 3 | (l ? 4 : 0) | pp;
-        if (map == 1 && !w && !x && !base) put8(0xc5), put8(nr << 7 | tail);
-        else put8(0xc4), put8(nr << 7 | (x ^ 1) << 6 | (base ^ 1) << 5 | map), put8((w ? 0x80 : 0) | tail);
-        put8(code);
-        modrm(r, o, imm_bytes);
+        if (map == 1 && !w && !x && !base) i.put(0xc5), i.put(nr << 7 | tail);
+        else i.put(0xc4), i.put(nr << 7 | (x ^ 1) << 6 | (base ^ 1) << 5 | map), i.put((w ? 0x80 : 0) | tail);
+        i.put(code);
+        modrm(i, r, o, imm_bytes);
+        b.put(i.at, i.n);
     }
 
     // ---- Integer ----
@@ -191,24 +254,26 @@ struct assembler {
 
     // ---- Branches ----
     void refer(label &l) {
+        if (dry) return;
         if (l.at >= 0) return put32(static_cast<u32>(l.at - static_cast<i32>(pos()) - 4));
-        l.refs.push_back(pos());
+        l.refer(pos());
         put32(0);
     }
     void jcc(u8 c, label &l) { put8(0x0f), put8(0x80 | c), refer(l); }
     void jmp(label &l) { put8(0xe9), refer(l); }
     void bind(label &l) {
+        if (dry) return;
         l.at = static_cast<i32>(pos());
-        for (u32 at : l.refs) patch32(at, static_cast<u32>(l.at - static_cast<i32>(at) - 4));
-        l.refs.clear();
+        for (u32 k = 0; k < l.few_n; ++k) patch32(l.few[k], static_cast<u32>(l.at - static_cast<i32>(l.few[k]) - 4));
+        for (u32 at : l.more) patch32(at, static_cast<u32>(l.at - static_cast<i32>(at) - 4));
+        l.few_n = 0, l.more.clear();
     }
-    void patch32(u32 where, u32 v) {
-        for (u32 k = 0; k < 4; ++k) b[where + k] = static_cast<u8>(v >> (8 * k));
-    }
+    void patch32(u32 where, u32 v) { std::memcpy(&b[where], &v, 4); }
     // A short forward branch over a few instructions.
     u32 jcc8(u8 c) { return put8(0x70 | c), put8(0), pos(); }
     u32 jmp8() { return put8(0xeb), put8(0), pos(); }
     void bind8(u32 from) {
+        if (dry) return;
         const u32 distance = pos() - from;
         if (distance > 127) too_far = true;
         b[from - 1] = static_cast<u8>(distance);
@@ -242,6 +307,7 @@ struct assembler {
 
     // ---- Constants ----
     mem k128(u64 lo, u64 hi) {
+        if (dry) return in_pool(0);
         for (size_t i = 0; i < pool.size(); ++i)
             if (pool[i].lo == lo && pool[i].hi == hi) return in_pool(i);
         pool.push_back({lo, hi});

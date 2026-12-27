@@ -1,3 +1,4 @@
+#include "helpers/emu_rdtsc.h"
 #include "ppc_ci.h"
 #include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "ppc_ci_fault.h"
@@ -1433,31 +1434,17 @@ inline u32 load_be32(const u8 *p) {
     return std::byteswap(v);
 }
 
-// A compile's host time, added to engine::compile_ns when it ends. On AArch64 by the counter register: the steady
-// clock reads Apple's own counter, which leaves the VM for the host on every read (two a build, ~5,700 a second in
-// Mirror's Edge, most of the VM's exits there besides throws' unwinding).
+// A compile's host time, added to engine::compile_ns when it ends. By the processor's own counter: the steady clock leaves the
+// VM for the host on every read (Apple's: two a build, ~5,700 a second in Mirror's Edge, most of the VM's exits there besides
+// throws' unwinding; in a WHP guest 5 us a read, two for a build of 3).
 struct compile_timer {
     std::atomic<u64> &into;
-#if defined(__aarch64__)
-    static u64 counter() {
-        u64 v;
-        asm volatile("mrs %0, cntvct_el0" : "=r"(v));
-        return v;
+    const u64 from = emu_rdtsc();
+    ~compile_timer() { into.fetch_add(static_cast<u64>(static_cast<double>(emu_rdtsc() - from) * ns_a_tick()), std::memory_order_relaxed); }
+    static double ns_a_tick() {
+        static const double ns = 1e9 / static_cast<double>(std::max<u64>(emu_rdtsc_hz(), 1));
+        return ns;
     }
-    const u64 from = counter();
-    ~compile_timer() {
-        u64 hz;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-        into.fetch_add((counter() - from) * 1'000'000'000ull / (hz ? hz : 1), std::memory_order_relaxed);
-    }
-#else
-    const std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
-    ~compile_timer() {
-        into.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                            std::chrono::steady_clock::now() - from).count()),
-                       std::memory_order_relaxed);
-    }
-#endif
 };
 
 } // namespace
@@ -1519,12 +1506,9 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     // caller's PC folds, or is below 4 GB), its branches and exits carrying the entry PC's key.
     const bool keyed = sf && !(c.regs.msr & MSR_IR) && m.fold_keys;
     if (keyed) ea &= 0xffffffffull;
-    std::vector<cell> cells;
-    std::vector<u32> words;
-    std::vector<u16> cell_instruction;
-    std::vector<size_t> io_extensions;
-    std::vector<std::pair<size_t, u32>> charged_back; // h_exec's cells and their instructions' places
-    std::vector<bool> io_flags;
+    // (Under the engine's lock: kept from one block to the next.)
+    auto &[cells, words, cell_instruction, io_extensions, charged_back, io_flags] = building;
+    cells.clear(), words.clear(), cell_instruction.clear(), io_extensions.clear(), charged_back.clear(), io_flags.clear();
     cells.push_back({&h_entry, {}});
     cell_instruction.push_back(0);
     if (verify || (keyed && key_stats)) cells.push_back({}), cell_instruction.push_back(0);
@@ -1543,7 +1527,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         }
         const u32 op = load_be32(ram + physical + offset);
         built b;
-        const bool flagged = io_instructions.contains(physical + offset), io = flagged && io_capable(op);
+        const bool flagged = io_page(physical + offset) && io_instructions.contains(physical + offset), io = flagged && io_capable(op);
         if (flagged && !io) {
             // XBOX360_DEMOTE_TRACE=1: a flag left on an instruction that cannot be an I/O cell.
             static const bool trace = std::getenv("XBOX360_DEMOTE_TRACE") != nullptr;
@@ -1598,15 +1582,15 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     // The JIT's input: the CI's words, and where the CI stopped at an instruction it leaves to the
     // interpreter, the words after it up to the page's end or a branch (the JIT emits what it can of
     // them: X360_PPC_JIT_DESIGN.md section 1).
-    std::vector<u32> jit_words = words;
-    std::vector<bool> jit_io = io_flags;
+    std::vector<u32> jit_words(words.begin(), words.end());
+    std::vector<bool> jit_io(io_flags.begin(), io_flags.end());
     if (jit && interp_end) {
         for (u32 k = 0; k < 128; ++k) {
             const u32 offset = static_cast<u32>(at - ea);
             if (k && ((physical + offset) & 0xfff) == 0) break;
             const u32 op = load_be32(ram + physical + offset);
             jit_words.push_back(op);
-            jit_io.push_back(io_instructions.contains(physical + offset) && io_capable(op));
+            jit_io.push_back(io_page(physical + offset) && io_instructions.contains(physical + offset) && io_capable(op));
             const u32 primary = op >> 26;
             if (primary == 18 || primary == 16 || (primary == 19 && (((op >> 1) & 0x3ff) == 16 || ((op >> 1) & 0x3ff) == 528)))
                 break;
@@ -1624,13 +1608,13 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     b->physical = physical;
     b->n = n;
     b->sf = sf;
-    b->words = std::move(words);
-    b->io = std::move(io_flags);
+    b->words.assign(words.begin(), words.end());
+    b->io.assign(io_flags.begin(), io_flags.end());
     b->jit_words = std::move(jit_words);
     b->jit_io = std::move(jit_io);
     b->cells = std::make_unique<cell[]>(cells.size());
     b->cell_count = cells.size();
-    b->cell_instruction = std::move(cell_instruction);
+    b->cell_instruction.assign(cell_instruction.begin(), cell_instruction.end());
     std::memcpy(static_cast<void *>(b->cells.get()), cells.data(), cells.size() * sizeof(cell));
     b->cells[0].p.entry.n = n;
     // Free running, the machine's idle loop (machine::charged) charged 256 times over: a chunk
@@ -2721,7 +2705,10 @@ jit::trace engine::build_trace(core &c, const block &b) {
     const u64 start = b.ea;
     const auto wrap = [&](u64 v) { return b.sf ? v : (v & 0xffffffffull); };
     std::vector<u64> returns;
-    std::unordered_set<u64> seen;
+    // Whether the trace holds the instruction at `at` already (its segments are runs of them).
+    const auto seen = [&](u64 at) {
+        return std::ranges::any_of(t.segments, [&](const jit::trace_segment &g) { return at - g.ea < 4 * g.words.size() && !((at - g.ea) & 3); });
+    };
     // How hot the block at an address is: -1 no code there, 0 no block, else its entries (a block
     // with native code, or queued for it, the hottest).
     const auto heat = [&](u64 addr) -> int {
@@ -2740,15 +2727,16 @@ jit::trace engine::build_trace(core &c, const block &b) {
         if (!m.code_page(m.opaque, c, ea, physical)) break;
         note_traced(physical >> 12); // before its words are read (holds_code)
         jit::trace_segment seg{ea, physical, {}, {}};
+        seg.words.reserve(16), seg.io.reserve(64);
         u64 cia = ea;
         u32 at = physical;
         bool more = false;
         u64 next_ea = 0;
         for (;;) {
-            if (total >= 384 || (cia != start && seen.count(cia)) || (cia == start && total)) break;
+            if (total >= 384 || (cia != start && seen(cia)) || (cia == start && total)) break;
             if (cia != start && charged(cia)) break; // the CI's: the trace ends before it
             const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
-            const bool io = io_instructions.count(at) != 0 && io_capable(word);
+            const bool io = io_page(at) && io_instructions.count(at) != 0 && io_capable(word);
             seg.words.push_back(word);
             seg.io.push_back(io);
             if (io && m.native_io && free_layouts())
@@ -2761,7 +2749,6 @@ jit::trace engine::build_trace(core &c, const block &b) {
                         ++stats.io_specs_made;
                     }
                 }
-            seen.insert(cia);
             ++total;
             if (io) break;
             const u32 primary = word >> 26;
@@ -2840,7 +2827,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
             for (u32 i = 0; i < jit::SIDE_TAIL_MAX && !ended; ++i) {
                 const u64 at_ea = wrap(target + 4ull * i);
                 const u32 at = physical + 4 * i;
-                if ((at_ea >> 12) != (target >> 12) || charged(at_ea) || io_instructions.count(at)) break;
+                if ((at_ea >> 12) != (target >> 12) || charged(at_ea) || (io_page(at) && io_instructions.count(at))) break;
                 const u32 word = (u32(ram[at]) << 24) | (u32(ram[at + 1]) << 16) | (u32(ram[at + 2]) << 8) | ram[at + 3];
                 const u32 primary = word >> 26, xo = (word >> 1) & 0x3ff, bo = (word >> 21) & 31;
                 const bool always = (bo & 0x14) == 0x14, lk = word & 1;
@@ -3750,7 +3737,7 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // A device's access (rule 3): its block is rebuilt, at the loop, with an I/O cell there, at
     // once; an address the window cannot hold, after a few. A guest page fault is neither.
     if (const u32 at_physical = b->physical + 4 * instruction; demote(c, at_physical, b->words[instruction], linear, write, outside)) {
-        io_instructions.insert(at_physical);
+        note_io_instruction(at_physical);
         demote_trace("CI", at_physical, b->words[instruction], c.regs.pc, linear, write);
         if (!outside) note_io_spec(c, at_physical, b->words[instruction], b->sf);
         rebuild_page = at_physical >> 12;
@@ -3920,7 +3907,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).
     if (const u32 at_physical = sg.physical + 4 * instruction;
         demote(c, at_physical, m.ram(m.opaque) ? load_be32(m.ram(m.opaque) + at_physical) : 0, linear, write, outside)) {
-        io_instructions.insert(at_physical);
+        note_io_instruction(at_physical);
         if (const u8 *ram = m.ram(m.opaque); ram && !outside) {
             const u8 *w = ram + at_physical;
             demote_trace("JIT", at_physical, (u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3], c.regs.pc, linear, write);

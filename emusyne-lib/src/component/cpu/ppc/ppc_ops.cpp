@@ -1,3 +1,6 @@
+#include <memory>
+#include <map>
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <bit>
@@ -998,16 +1001,51 @@ constexpr op_entry table[] = {
     {M_PRIMARY, HOST_CALL, "hostcall", form::host_call, op_hostcall, op_id::hostcall},
 };
 
-// Decode looks up the primary opcode, then the low eleven bits (the extended opcode and Rc); each
-// cell lists the entries that can match, checked against their full masks.
+// Decode looks up the primary opcode, then, where its entries need it, the low eleven bits (the extended opcode and Rc): a
+// list of the entries that can match, checked against their full masks. Small, since every block built and every trace compiled
+// goes through it for each instruction: 64 lists, a table of 4 KB for each primary opcode with extended ones, and the lists'
+// masks beside each other.
 struct lookup_t {
-    std::array<std::array<std::vector<const op_entry *>, 2048>, 64> cells;
+    struct can {
+        u32 mask, match;
+        const op_entry *entry; // (null: the list's end)
+    };
+    static constexpr u16 SPLIT = 0xffff;
+    std::array<u16, 64> whole{}, split{}; // by primary opcode: its list, or SPLIT and which table
+    std::vector<std::array<u16, 2048>> tables;
+    std::vector<can> lists;
     lookup_t() {
-        for (const op_entry &e : table) add(e);
+        auto cells = std::make_unique<std::array<std::array<std::vector<const op_entry *>, 2048>, 64>>();
+        for (const op_entry &e : table) add(*cells, e);
         // The vector unit's table (ppc_vmx.cpp), after this one: its own order decides within it.
-        for (size_t i = 0; i < vmx::table_size; ++i) add(vmx::table[i]);
+        for (size_t i = 0; i < vmx::table_size; ++i) add(*cells, vmx::table[i]);
+        std::map<std::vector<const op_entry *>, u16> made;
+        const auto list = [&](const std::vector<const op_entry *> &v) {
+            const auto [it, fresh] = made.try_emplace(v, static_cast<u16>(lists.size()));
+            if (fresh) {
+                for (const op_entry *e : v) lists.push_back({e->mask, e->match, e});
+                lists.push_back({0, 0, nullptr});
+            }
+            return it->second;
+        };
+        for (u32 p = 0; p < 64; ++p) {
+            const auto &of = (*cells)[p];
+            if (std::all_of(of.begin(), of.end(), [&](const auto &v) { return v == of[0]; })) {
+                whole[p] = list(of[0]);
+                continue;
+            }
+            whole[p] = SPLIT, split[p] = static_cast<u16>(tables.size());
+            auto &t = tables.emplace_back();
+            for (u32 low = 0; low < 2048; ++low) t[low] = list(of[low]);
+        }
     }
-    void add(const op_entry &e) {
+    [[nodiscard]] const op_entry *find(u32 op) const {
+        u16 at = whole[op >> 26];
+        if (at == SPLIT) at = tables[split[op >> 26]][op & 0x7ff];
+        for (const can *c = &lists[at];; ++c)
+            if ((op & c->mask) == c->match) return c->entry; // (the end's masks match anything)
+    }
+    static void add(std::array<std::array<std::vector<const op_entry *>, 2048>, 64> &cells, const op_entry &e) {
         // Its id names it (ppc_op_ids.h is generated from these tables: run tools/ppc_op_ids.py
         // after changing one).
         const auto at = static_cast<size_t>(e.id);
@@ -1053,9 +1091,7 @@ int reserve_check() {
 }
 
 const op_entry *decode(u32 op) {
-    for (const op_entry *e : lookup().cells[op >> 26][op & 0x7ff])
-        if ((op & e->mask) == e->match) return e;
-    return nullptr;
+    return lookup().find(op);
 }
 
 } // namespace PPC

@@ -17,6 +17,7 @@
 //
 // VMX arithmetic runs in an MXCSR of its own (nearest, denormals zero in and out: VMX's non-Java mode), switched to at the
 // first such instruction and back before scalar FP, a call or an exit.
+#include "helpers/emu_rdtsc.h"
 #include "ppc_jit.h"
 #include "x64.h"
 
@@ -371,18 +372,88 @@ const void *by_table_stub() {
 }
 namespace {
 
+// What a slow path's code is made by, once the trace's own is: a small lambda, kept in place.
+struct closure {
+    alignas(8) unsigned char held[112];
+    void (*run)(void *){};
+    template<class F>
+    void set(const F &f) {
+        static_assert(sizeof(F) <= sizeof held && alignof(F) <= 8 && std::is_trivially_copyable_v<F> && std::is_trivially_destructible_v<F>);
+        new (held) F(f);
+        run = [](void *p) { (*static_cast<F *>(p))(); };
+    }
+    void operator()() { run(held); }
+};
+// Things whose addresses stay while more are added, their memory kept when cleared.
+template<class T, size_t EACH>
+struct chunks {
+    std::vector<std::unique_ptr<T[]>> blocks;
+    size_t n{};
+    T &add() {
+        if (n == blocks.size() * EACH) blocks.push_back(std::make_unique<T[]>(EACH));
+        T &t = (*this)[n];
+        ++n;
+        return t;
+    }
+    T &operator[](size_t i) { return blocks[i / EACH][i % EACH]; }
+    [[nodiscard]] size_t size() const { return n; }
+    void clear() { n = 0; }
+};
+struct cold {
+    label from;
+    state st;
+    u32 seg{}, now{};
+    u64 cia{};
+    closure f;
+};
+// A compile's, kept for the next one.
+struct workspace {
+    assembler a;
+    chunks<cold, 32> colds;
+    chunks<label, 64> labels;
+    chunks<state, 8> kept;
+    // Where each key is used: (key, instruction) as the first pass meets them; then by key, in order (from[k] to from[k + 1]),
+    // with the place each key's last look ended at.
+    std::vector<std::pair<u32, u32>> met;
+    std::vector<u32> at;
+    std::array<u32, KEYS + VKEYS + 1> from;
+    std::array<u32, KEYS + VKEYS> last, look;
+};
+struct workspaces {
+    std::mutex lock;
+    std::vector<std::unique_ptr<workspace>> idle;
+} g_workspaces;
+struct held_workspace {
+    std::unique_ptr<workspace> at;
+    held_workspace() {
+        {
+            const std::lock_guard held(g_workspaces.lock);
+            if (!g_workspaces.idle.empty()) at = std::move(g_workspaces.idle.back()), g_workspaces.idle.pop_back();
+        }
+        if (!at) at = std::make_unique<workspace>();
+    }
+    ~held_workspace() {
+        const std::lock_guard held(g_workspaces.lock);
+        g_workspaces.idle.push_back(std::move(at));
+    }
+    held_workspace(const held_workspace &) = delete;
+    held_workspace &operator=(const held_workspace &) = delete;
+};
+
 struct tier {
     enum class result { done, end_before, end_after, follow, back };
 
     const layout &L;
     const trace &t;
     const bool sf, free;
-    assembler a;
+    held_workspace holding;
+    workspace &w = *holding.at;
+    assembler &a = w.a;
     state s;
 
-    // From the passes before: each segment's instructions, where each key is used, the guard page.
+    // From the passes before: each segment's instructions, where each key is used (workspace::at), the guard page.
     std::vector<u32> counts;
-    std::array<std::vector<u32>, KEYS + VKEYS> uses;
+    u32 sites_met{};
     bool have_uses{}, uses_fp{}, uses_vec{}, fp_used{}, vec_used{}, went_back{}, final{}, peel{};
     u32 length{};
     guard page{G_EVENT};
@@ -413,22 +484,18 @@ struct tier {
     u32 stamp{};
     std::array<u32, KEYS + VKEYS> stamps{};
 
-    struct cold {
-        label from;
-        state st;
-        u32 seg, now;
-        u64 cia;
-        std::function<void()> f;
-    };
-    std::deque<cold> colds;
-    std::deque<label> labels;
-    std::deque<state> kept;
+    chunks<cold, 32> &colds = w.colds;
+    chunks<label, 64> &labels = w.labels;
+    chunks<state, 8> &kept = w.kept;
+    cold unkept; // a pass that is not the last one's
 
     // The segment whose base the window is (window_segment.h), 0 none: in 32-bit mode, where every address is a 32-bit sum.
     const u8 segment;
 
     tier(const layout &l, const trace &tr, bool mode64, bool free_layout)
-        : L(l), t(tr), sf(mode64), free(free_layout), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {}
+        : L(l), t(tr), sf(mode64), free(free_layout), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {
+        w.met.clear(), w.last.fill(0);
+    }
 
     // ---- Registers ----
     u16 gpr_pool() const {
@@ -438,15 +505,32 @@ struct tier {
     static constexpr u16 xmm_pool() { return 0xfff0; }
     void touch(u32 key) {
         stamps[key] = ++stamp;
-        if (!have_uses && (uses[key].empty() || uses[key].back() != now)) uses[key].push_back(now);
+        if (!have_uses && w.last[key] != now + 1) w.last[key] = now + 1, w.met.emplace_back(key, now);
     }
     // How far off a key's next use is.
     u32 next_use(u32 key) const {
         if (!have_uses) return ~0u - stamps[key];
-        const auto &u = uses[key];
-        if (const auto next = std::upper_bound(u.begin(), u.end(), now); next != u.end()) return *next;
-        return went_back && !u.empty() ? length + u.front() : ~0u;
+        // (From where the last look ended: the instructions are gone through in order but for the slow paths'.)
+        const u32 first = w.from[key], end = w.from[key + 1];
+        u32 i = w.look[key];
+        while (i > first && w.at[i - 1] > now) --i;
+        while (i < end && w.at[i] <= now) ++i;
+        w.look[key] = i;
+        if (i < end) return w.at[i];
+        return went_back && first < end ? length + w.at[first] : ~0u;
     }
+    // The first pass's uses by key.
+    void sort_uses() {
+        w.from.fill(0);
+        for (const auto &[key, at] : w.met) ++w.from[key + 1];
+        for (u32 k = 0; k < KEYS + VKEYS; ++k) w.from[k + 1] += w.from[k];
+        std::copy_n(w.from.begin(), KEYS + VKEYS, w.look.begin());
+        w.at.resize(w.met.size());
+        for (const auto &[key, at] : w.met) w.at[w.look[key]++] = at;
+        std::copy_n(w.from.begin(), KEYS + VKEYS, w.look.begin());
+        have_uses = true;
+    }
+    u32 use_count(u32 key) const { return w.from[key + 1] - w.from[key]; }
     bool used_later(u32 key) const { return !have_uses || next_use(key) != ~0u; }
 
     mem gpr_at(u32 k) const { return at(CPU, k == LR ? L.lr : k == CTR ? L.ctr : L.gpr + 8 * k); }
@@ -795,7 +879,7 @@ struct tier {
     // ---- Fault sites ----
     // Before an access's instruction: where each dirty piece of guest state is.
     void note_site(u32 instruction) {
-        if (!final) return;
+        if (!final) return ++sites_met, void();
         site x;
         x.code_offset = a.pos();
         x.instruction = static_cast<u16>(instruction), x.segment = static_cast<u16>(seg);
@@ -841,8 +925,18 @@ struct tier {
 
     // ---- Ways out ----
     // Code after the trace, from the state here. (Its label jumped to with nothing changed in between.)
-    cold &later(std::function<void()> f) { return colds.emplace_back(cold{{}, s, seg, now, cia, std::move(f)}); }
-    label &make_label() { return labels.emplace_back(); }
+    template<class F>
+    cold &later(const F &f) {
+        cold &c = final ? colds.add() : unkept;
+        c.from.reset();
+        if (final) c.st = s, c.seg = seg, c.now = now, c.cia = cia, c.f.set(f);
+        return c;
+    }
+    label &make_label() {
+        label &l = labels.add();
+        l.reset();
+        return l;
+    }
 
     // All guest state into memory; what the registers hold stays (but CA's).
     void write_back() {
@@ -1352,7 +1446,7 @@ struct tier {
         const i64 disp = k.indexed ? 0 : k.ds ? static_cast<i16>(op & 0xfffc) : f_simm(op);
         label &resume = make_label();
         const size_t after = kept.size();
-        kept.emplace_back();
+        kept.add() = {};
         // Everything the access takes a register for, before the path to the machine's copy of the state.
         const u8 x = base >= 0 ? use(static_cast<u32>(base)) : NOREG, y = idx >= 0 ? use(static_cast<u32>(idx)) : NOREG;
         const u8 v = k.store ? use(rd) : pick(rd), tmp = alloc();
@@ -3509,19 +3603,30 @@ struct tier {
         exit_to(cia);
         return result::end_before;
     }
+    // Which unit an instruction needs, by its name, worked out once for each.
+    enum : u8 { UNIT_VEC = 1, UNIT_FP = 2, UNIT_MOVES = 4, UNIT_KNOWN = 0x80 }; // MOVES: VMX's that round nothing
+    static u8 unit_kind(const op_entry &e) {
+        static std::array<std::atomic<u8>, static_cast<size_t>(op_id::count)> kinds{};
+        auto &at = kinds[static_cast<size_t>(e.id)];
+        if (const u8 k = at.load(std::memory_order_relaxed)) return k;
+        const std::string_view name = e.name;
+        const auto is = [&](std::initializer_list<std::string_view> starts) {
+            return std::any_of(starts.begin(), starts.end(), [&](std::string_view s) { return name.starts_with(s); });
+        };
+        const u32 primary = e.match >> 26;
+        const bool vec = primary == 4 || primary == 5 || primary == 6 || (primary == 31 && is({"lv", "stv"})), fp = primary == 59 || primary == 63 || is({"lf", "stf"});
+        const bool moves = vec && is({"lv", "stv", "mfvscr", "mtvscr", "vor", "vand", "vxor", "vnor", "vsel", "vperm", "vsldoi", "vsplt", "vmrg"});
+        const u8 k = UNIT_KNOWN | (vec ? UNIT_VEC : 0) | (fp ? UNIT_FP : 0) | (moves ? UNIT_MOVES : 0);
+        at.store(k, std::memory_order_relaxed);
+        return k;
+    }
     // Before the trace's first instruction of the FPU's or VMX's: a store to its guard's page, which faults with the unit off
     // (or FPSCR[NI], VSCR[NJ] not as native code has them); the fault puts the registers back and takes the interrupt there.
     void unit_guard(u32 op, u32 index) {
         const op_entry *e = decode(op);
         if (!e || !e->name) return;
-        const std::string_view name = e->name;
-        const u32 primary = op >> 26;
-        const bool vec = primary == 4 || primary == 5 || primary == 6 || (primary == 31 && (name.starts_with("lv") || name.starts_with("stv"))),
-                   fp = primary == 59 || primary == 63 || name.starts_with("lf") || name.starts_with("stf");
-        const auto is = [&](std::initializer_list<std::string_view> starts) {
-            return std::any_of(starts.begin(), starts.end(), [&](std::string_view s) { return name.starts_with(s); });
-        };
-        const bool moves = vec && is({"lv", "stv", "mfvscr", "mtvscr", "vor", "vand", "vxor", "vnor", "vsel", "vperm", "vsldoi", "vsplt", "vmrg"});
+        const u8 kind = unit_kind(*e);
+        const bool vec = kind & UNIT_VEC, fp = kind & UNIT_FP, moves = kind & UNIT_MOVES;
         if ((!vec && !fp) || (fp && fp_on) || (vec && vec_on) || (moves && vec_moves)) return;
         (fp ? fp_on : moves ? vec_moves : vec_on) = true;
         note_site(index);
@@ -3555,8 +3660,8 @@ struct tier {
         const auto most_used = [&](u32 first, u32 count, u32 limit, auto &&skip) {
             std::vector<u32> keys;
             for (u32 k = 0; k < count; ++k)
-                if (!uses[first + k].empty() && !skip(k)) keys.push_back(k);
-            std::stable_sort(keys.begin(), keys.end(), [&](u32 x, u32 y) { return uses[first + x].size() > uses[first + y].size(); });
+                if (use_count(first + k) && !skip(k)) keys.push_back(k);
+            std::stable_sort(keys.begin(), keys.end(), [&](u32 x, u32 y) { return use_count(first + x) > use_count(first + y); });
             if (keys.size() > limit) keys.resize(limit);
             return keys;
         };
@@ -3698,8 +3803,9 @@ struct tier {
 
     // One pass over the whole block.
     result run() {
-        a = {};
+        a.reset(!final);
         s = {};
+        if (final && sites.capacity() < sites_met) sites.reserve(peel ? 2 * sites_met : sites_met);
         colds.clear(), labels.clear(), kept.clear(), sites.clear(), links.clear(), handled.clear();
         head_at = {};
         again = false;
@@ -3777,22 +3883,23 @@ bool x64_tier() {
 namespace {
 // What this tier made, for XBOX360_JIT_X64_REPORT at the end of a run.
 struct tallies {
-    std::atomic<u64> blocks{}, instructions{}, bytes{}, ns{}, unsettled{}, called{};
-    std::mutex lock;
-    std::map<std::string, u64> ends, handlers;
+    std::atomic<u64> blocks{}, instructions{}, bytes{}, ticks{}, unsettled{}, called{};
+    // By op_id, 0 a word the decoder has no entry for.
+    std::array<std::atomic<u32>, static_cast<size_t>(op_id::count)> ends{}, handlers{};
     ~tallies() {
         if (!std::getenv("XBOX360_JIT_X64_REPORT")) return;
         const u64 n = instructions.load();
         std::fprintf(stderr, "[ppc-x64] made %llu blocks, %llu instructions in %llu bytes (%.1f each) in %.1f ms; %llu given up on\n",
                      static_cast<unsigned long long>(blocks.load()), static_cast<unsigned long long>(n), static_cast<unsigned long long>(bytes.load()),
-                     n ? static_cast<double>(bytes.load()) / static_cast<double>(n) : 0.0, static_cast<double>(ns.load()) / 1e6,
+                     n ? static_cast<double>(bytes.load()) / static_cast<double>(n) : 0.0, 1e3 * static_cast<double>(ticks.load()) / static_cast<double>(std::max<u64>(emu_rdtsc_hz(), 1)),
                      static_cast<unsigned long long>(unsettled.load()));
-        const auto list = [](const char *title, const std::map<std::string, u64> &m) {
-            std::vector<std::pair<u64, std::string>> v;
-            for (const auto &[k, c] : m) v.push_back({c, k});
+        const auto list = [](const char *title, const std::array<std::atomic<u32>, static_cast<size_t>(op_id::count)> &m) {
+            std::vector<std::pair<u32, size_t>> v;
+            for (size_t id = 0; id < m.size(); ++id)
+                if (m[id]) v.push_back({m[id], id});
             std::sort(v.rbegin(), v.rend());
             std::fprintf(stderr, "[ppc-x64] %s:", title);
-            for (size_t i = 0; i < v.size() && i < 30; ++i) std::fprintf(stderr, " %s %llu", v[i].second.c_str(), static_cast<unsigned long long>(v[i].first));
+            for (size_t i = 0; i < v.size() && i < 30; ++i) std::fprintf(stderr, " %s %u", v[i].second ? op_id_names[v[i].second] : "(unknown)", v[i].first);
             std::fprintf(stderr, "\n");
         };
         list("stopped before", ends);
@@ -3800,21 +3907,16 @@ struct tallies {
     }
 };
 tallies g_made;
-void tally(std::map<std::string, u64> tallies::*list, u32 op) {
+void tally(std::array<std::atomic<u32>, static_cast<size_t>(op_id::count)> tallies::*list, u32 op) {
     const op_entry *e = decode(op);
-    const std::lock_guard held(g_made.lock);
-    char word[16];
-    std::snprintf(word, sizeof word, ".long:%08x", op);
-    ++(g_made.*list)[e && e->name ? e->name : word];
+    (g_made.*list)[e ? static_cast<size_t>(e->id) : 0].fetch_add(1, std::memory_order_relaxed);
 }
 } // namespace
 
 std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     struct timed {
-        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        ~timed() {
-            g_made.ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-        }
+        const u64 start = emu_rdtsc();
+        ~timed() { g_made.ticks.fetch_add(emu_rdtsc() - start, std::memory_order_relaxed); }
     } const timing;
     if (!L.ready || L.census || !L.rs_spill || (cycle_tally && free_layout) || t.segments.empty() || t.segments[0].words.empty() || !ret_stub()) return nullptr;
     // XBOX360_JIT_X64_KEEP=a,b: only this tier's compiles a to b - 1, the rest MIR's (bisecting, with XBOX360_JIT_SYNC=1).
@@ -3874,7 +3976,7 @@ kept:
         c.guarded = c.guarded || c.fp_used || c.vec_used;
         c.page = c.fp_used ? (c.vec_used ? G_FP_VEC : G_FP) : (c.vec_used ? G_VEC : G_EVENT);
     }
-    c.have_uses = true;
+    c.sort_uses();
     c.final = true;
     static const bool no_links = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
     c.linking = can_link() && !no_links && !cycle_tally;

@@ -112,7 +112,7 @@ int mir_tier_mode() {
         if (!v || !*v) return 2;
 #endif
         if (*v == '0') return 0;
-        return std::string_view(v) == "only" ? 2 : 1;
+        return std::string_view(v) == "only" || std::string_view(v) == "both" ? 2 : 1;
     }();
     return mode;
 }
