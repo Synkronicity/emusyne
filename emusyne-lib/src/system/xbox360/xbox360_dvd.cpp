@@ -14,20 +14,6 @@
 namespace XBOX360 {
 
 namespace {
-// Titles that need their own DVD timing (2 realistic), by default.xex's title ID; -1 the option's.
-i32 disc_drive_timing(u32 title_id) {
-    switch (title_id) {
-    case 0x535107FA: // Deus Ex: Human Revolution - Director's Cut: its loader's DRM check reads past a one-byte chunk
-        return 2;    // when its 1 MB stream buffer fills to the brim between drains (reads at once)
-    case 0x53510802: // Tomb Raider (2013): its streamer's decompression feed (8246a490) copies each piece of a compressed
-        return 2;    // blob to the start of its buffer, not after the last, so a blob that comes in two pieces loses its size
-                     // word to the second's first bytes and waits for gigabytes that never come: every thread idle at frame
-                     // ~2,775 (its stream in state 5, 0x230 bytes in, none wanted). Reads at once split blobs (3 of 4 runs
-                     // with storage interrupts taken at the site); at the drive's own pace, none in 4.
-    default:
-        return -1;
-    }
-}
 std::string hex_title(u32 id) {
     char text[12];
     std::snprintf(text, sizeof text, "%08X", id);
@@ -87,10 +73,14 @@ bool core::insert_disc(read_file_buf &file) {
         },
         bytes, title, title_error);
     disc_title_id = titled ? title.title_id : 0;
-    title_drive_timing = disc_drive_timing(disc_title_id);
-    std::fprintf(stderr, "[xbox360] disc: %s (game partition at byte %llx, %llu sectors)%s%s\n", file.name,
+    const title_quirks quirks = quirks_of(disc_title_id);
+    title_drive_timing = quirks.drive_timing;
+    // XBOX360_TITLE_FIXES=0 (a test's): the game's code as its disc has it.
+    title_fixes = test_env("XBOX360_TITLE_FIXES") && test_env("XBOX360_TITLE_FIXES")[0] == '0' ? std::span<const title_fix>{} : quirks.fixes;
+    std::fprintf(stderr, "[xbox360] disc: %s (game partition at byte %llx, %llu sectors)%s%s%s\n", file.name,
                  static_cast<unsigned long long>(file.file_offset), static_cast<unsigned long long>(size / 2048),
-                 titled ? (", title " + hex_title(disc_title_id)).c_str() : "", title_drive_timing == 2 ? ", drive timing realistic" : "");
+                 titled ? (", title " + hex_title(disc_title_id)).c_str() : "", title_drive_timing == 2 ? ", drive timing realistic" : "",
+                 title_fixes.empty() ? "" : ", fixes to its code");
     apply_drive_timing();
     return true;
 }
@@ -102,6 +92,7 @@ void core::eject_disc() {
     dvd_mapping.release();
     disc_title_id = 0;
     title_drive_timing = -1;
+    title_fixes = {};
     apply_drive_timing();
 }
 

@@ -42,6 +42,7 @@
 #include "xbox360_settings.h"
 #include "xbox360_smc.h"
 #include "xbox360_soc.h"
+#include "xbox360_titles.h"
 #include "usb/xbox360_controller.h"
 
 // The Xbox 360, first board (Xenon): low-level, so far up to the second boot stage. The CPU runs
@@ -1174,6 +1175,9 @@ struct core final : jsm_system {
     i32 title_drive_timing{-1};
     i32 drive_timing_mode{1};
     u32 disc_title_id{};
+    // The fixes to its code (titles[], xbox360_titles.cpp).
+    std::span<const title_fix> title_fixes;
+    void apply_title_fixes();
     void apply_drive_timing();
     bool stop_reported{};
     bool io_described{};

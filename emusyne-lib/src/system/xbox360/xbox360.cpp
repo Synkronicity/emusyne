@@ -6326,6 +6326,7 @@ u32 core::finish_frame() {
                 }
             }
     }
+    if (!title_fixes.empty()) apply_title_fixes();
     if (test_env("XBOX360_TRAP")) arm_traps();
     // XBOX360_DROP_AT=frame,address (a test's): the native code that holds the instruction there dropped once, as where the machine
     // puts a call of its own into the guest's code; the word stays. (What a wait loop found at a bad moment costs, at the same moment
