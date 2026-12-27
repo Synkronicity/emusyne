@@ -1443,7 +1443,7 @@ bool core::free_turn(PPC::core &c) {
         // A read that waits for the GPU (pass_turn): on when its batch is done, or after 50 ms by the read itself.
         if (take_wait[t] && !pending && now >= park_until[t]) {
             const auto &r = xenos_gpu.cp.renderer;
-            if (r.wait_finished && !r.wait_finished(r.context, take_wait[t], 0) && machine_lock::ticks() - take_since[t] < host_clock.counter_hz / 20) {
+            if (r.wait_finished && !r.wait_finished(r.context, take_wait[t], 0) && now - take_since[t] < host_clock.counter_hz / 20) {
                 park_until[t] = now + take_look.load(std::memory_order_relaxed);
                 core_arm(worker_of(t), false);
             }

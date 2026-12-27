@@ -463,8 +463,8 @@ bool core::take_back(u32 begin, u32 end) {
     using port = XENOS::renderer_port;
     // Made again after its thread gave its turn away (pass_turn): one wait still, from its beginning.
     const u32 waiter = kept_direction != 2 && tls_cpu && tls_cpu->regs.pir < THREADS ? tls_cpu->regs.pir : THREADS;
-    const bool again = waiter < THREADS && take_since[waiter] && take_of[waiter] == begin && machine_lock::ticks() - take_since[waiter] < host_clock.counter_hz / 10;
-    const u64 began = again ? take_since[waiter] : machine_lock::ticks();
+    const bool again = waiter < THREADS && take_since[waiter] && take_of[waiter] == begin && host_clock.counter() - take_since[waiter] < host_clock.counter_hz / 10;
+    const u64 began = again ? take_since[waiter] : host_clock.counter();
     if (waiter < THREADS) take_since[waiter] = 0;
     bool handed = false, asked = false;
     // XBOX360_TAKE_LOG=from,to: each that waited in those frames: who, its pages, how long, and what for.
@@ -485,7 +485,7 @@ bool core::take_back(u32 begin, u32 end) {
             const PPC::core *c = tls_cpu;
             std::fprintf(stderr, "[take] frame %llu thread %d %08x-%08x %s: %.2f ms, %u rounds (%u in flight)%s%s\n", static_cast<unsigned long long>(m.frames),
                          c && c->regs.pir < THREADS ? static_cast<int>(c->regs.pir) : -1, begin, end, kept_direction == 0 ? "read" : kept_direction == 1 ? "write" : "device",
-                         1e3 * static_cast<double>(machine_lock::ticks() - began) / static_cast<double>(emu_rdtsc_hz()), rounds, flights, handed ? ", handed over" : "", asked ? ", conversion asked" : "");
+                         1e3 * static_cast<double>(m.host_clock.counter() - began) / static_cast<double>(m.host_clock.counter_hz), rounds, flights, handed ? ", handed over" : "", asked ? ", conversion asked" : "");
         }
     } note{*this, begin, end, began, handed, asked};
     // (A quarter of a millisecond at a time, 50 ms in all, interrupts looked for between.)
@@ -498,7 +498,7 @@ bool core::take_back(u32 begin, u32 end) {
             take_refusals[end - begin > 256u << 12 ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (host_clock.counter_hz && machine_lock::ticks() - began > host_clock.counter_hz / 20) {
+        if (host_clock.counter_hz && host_clock.counter() - began > host_clock.counter_hz / 20) {
             take_refusals[coming ? wait_for == port::TAKE_PUT_OFF ? 3 : 2 : 4].fetch_add(1, std::memory_order_relaxed);
             return false;
         }
