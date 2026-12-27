@@ -3,7 +3,21 @@
 // colour source's bits into a depth target, depth and stencil; 0 colour, a colour of another kind's
 // bits where offset.w says), MS (the destination multisampled: each sample its own invocation) and SOURCE_MS
 // (the source multisampled).
-#if DEPTH == 1 || DEPTH == 3
+// 5 and 7 are 1 and 3 for a device whose shaders cannot write the stencil (NVIDIA's on Windows): drawn nine times. The first draw
+// (bit -1) writes the depth, the pipeline the stencil as 0; then one for each of its bits writes that bit (the write mask) where the
+// source has it, the other samples discarded.
+#if DEPTH == 5
+#undef DEPTH
+#define DEPTH 1
+#define BY_BITS
+#elif DEPTH == 7
+#undef DEPTH
+#define DEPTH 3
+#define BY_BITS
+#endif
+#ifdef BY_BITS
+layout(push_constant) uniform Bits { layout(offset = 8) int bit; } bits;
+#elif DEPTH == 1 || DEPTH == 3
 #extension GL_ARB_shader_stencil_export : require
 #endif
 
@@ -119,6 +133,16 @@ vec4 colour_of(uint w, int kind) {
 }
 #endif
 
+#if DEPTH == 1 || DEPTH == 3
+void put_stencil(uint stencil) {
+#ifdef BY_BITS
+    if (bits.bit >= 0 && ((stencil >> bits.bit) & 1u) == 0u) discard;
+#else
+    gl_FragStencilRefARB = int(stencil);
+#endif
+}
+#endif
+
 void main() {
     const ivec2 source_scale = ivec2(offset.z & 15, (offset.z >> 4) & 15);
     const ivec2 dest_scale = ivec2((offset.z >> 8) & 15, (offset.z >> 12) & 15);
@@ -158,7 +182,7 @@ void main() {
 #endif
 #if DEPTH == 1
     gl_FragDepth = FETCH(source).r;
-    gl_FragStencilRefARB = int(FETCH(source_stencil).r);
+    put_stencil(FETCH(source_stencil).r);
 #elif DEPTH == 2
     // EDRAM's word for a depth sample: the depth's 24 bits over the stencil's 8; an 8:8:8:8
     // colour's: red in the low byte, alpha in the high (Xenia's layout notes), so the stencil's
@@ -188,7 +212,7 @@ void main() {
     const uint word = word_of(FETCH(source), kind == 0 ? 3 : kind);
     const uint d24 = word >> 8;
     gl_FragDepth = (offset.w & 15) == 1 ? min(from_20e4(d24), 1.0) : float(d24) / 16777215.0;
-    gl_FragStencilRefARB = int(word & 0xffu);
+    put_stencil(word & 0xffu);
 #else
     colour = FETCH(source);
     // offset.w: the source's kind of word, the destination's above it (0: the same format, as it is).
