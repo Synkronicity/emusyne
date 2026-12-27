@@ -116,7 +116,8 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
     for (held_button &b : buttons) {
         if (--b.frames > 0) continue;
         if (b.button >= 0) SDL_SetJoystickVirtualButton(pad, b.button, false);
-        else SDL_SetJoystickVirtualAxis(pad, b.axis, SDL_JOYSTICK_AXIS_MIN);
+        else SDL_SetJoystickVirtualAxis(pad, b.axis, b.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || b.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER
+                                                         ? SDL_JOYSTICK_AXIS_MIN : 0); // (a trigger's rest, a stick's)
     }
     std::erase_if(buttons, [](const held_button &b) { return b.frames <= 0; });
     for (size_t i = 0; i < held.size();) {
