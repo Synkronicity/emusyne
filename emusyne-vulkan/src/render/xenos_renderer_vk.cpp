@@ -792,9 +792,9 @@ bool xenos_renderer::make_room(const char *what, VkResult r) {
         std::fprintf(stderr, "[xenos renderer] %s could not be made (VkResult %d); the pools' %zu MB freed for another try;%s %zu EDRAM targets, %zu viewed images\n", what,
                      static_cast<int>(r), pooled >> 20, heaps.c_str(), targets.size(), viewed_images.size());
     }
-    if (buffer_pool.empty() && image_pool.empty()) return false;
-    drain_pools();
-    return true;
+    const bool some = !buffer_pool.empty() || !image_pool.empty() || releasing();
+    drain_pools(); // (waits for what is on its way back)
+    return some;
 }
 
 bool xenos_renderer::pool_room(size_t bytes) {
@@ -811,13 +811,12 @@ bool xenos_renderer::pool_room(size_t bytes) {
         if (is) {
             image &i = is->front();
             pooled_bytes -= i.bytes();
-            if (i.view) destroy_view(i.view);
-            vmaDestroyImage(vk->allocator, i.handle, i.allocation);
+            release({i}, {});
             is->erase(is->begin());
         } else if (bs) {
             buffer &b = bs->front();
             pooled_bytes -= static_cast<size_t>(b.size);
-            vmaDestroyBuffer(vk->allocator, b.handle, b.allocation);
+            release({}, {b});
             bs->erase(bs->begin());
         } else {
             return false;
@@ -831,7 +830,7 @@ void xenos_renderer::free_buffer(buffer &b) {
     if (!b.handle) return;
     if (b.usage && pool_room(static_cast<size_t>(b.size))) {
         pooled_bytes += static_cast<size_t>(b.size);
-        b.pooled_at = ++pool_clock;
+        b.pooled_at = ++pool_clock, b.pooled_in = batch_number;
         buffer_pool[{b.usage, b.size}].push_back(b);
         ++pool_counts[2];
     } else {
@@ -960,7 +959,7 @@ void xenos_renderer::free_image(image &i) {
     static const bool pool_mips = !(std::getenv("XBOX360_POOL_MIPS") && std::getenv("XBOX360_POOL_MIPS")[0] == '0'); // =0 (a test switch): none with mip levels
     if (i.view && i.width && (i.levels == 1 || pool_mips) && pool_room(bytes)) {
         pooled_bytes += bytes;
-        i.pooled_at = ++pool_clock;
+        i.pooled_at = ++pool_clock, i.pooled_in = batch_number;
         image_pool[{i.width, i.height, i.format, i.samples, i.usage, i.levels}].push_back(i);
     } else {
         if (i.view) destroy_view(i.view);
@@ -1017,6 +1016,10 @@ struct xenos_renderer::texel_helpers {
         }
         work.notify_one();
     }
+    bool busy() {
+        const std::lock_guard held(lock);
+        return running || !queue.empty();
+    }
     void finish() {
         std::unique_lock held(lock);
         while (!queue.empty()) one(held);
@@ -1035,6 +1038,39 @@ void xenos_renderer::drain_pools() {
         }
     image_pool.clear();
     pooled_bytes = 0;
+    if (releaser) releaser->finish();
+}
+
+bool xenos_renderer::releasing() const { return releaser && releaser->busy(); }
+
+void xenos_renderer::release(std::vector<image> &&images, std::vector<buffer> &&buffers) {
+    for (auto &i : images)
+        if (i.view) destroy_view(i.view);
+    if (!releaser) releaser = std::make_shared<texel_helpers>(1);
+    releaser->put([allocator = vk->allocator, images = std::move(images), buffers = std::move(buffers)] {
+        for (const auto &i : images) vmaDestroyImage(allocator, i.handle, i.allocation);
+        for (const auto &b : buffers) vmaDestroyBuffer(allocator, b.handle, b.allocation);
+    });
+}
+
+void xenos_renderer::trim_pools() {
+    u32 left = POOL_TRIM_MOST;
+    std::vector<image> images;
+    std::vector<buffer> buffers;
+    // (Each pool's longest pooled are its first.)
+    const auto trim = [&](auto &pools, auto &out, auto &&bytes) {
+        for (auto it = pools.begin(); it != pools.end() && left;) {
+            auto &pool = it->second;
+            size_t n = 0;
+            for (; n < pool.size() && left && pool[n].pooled_in + pool_idle < batch_number; ++n, --left, ++pool_idled)
+                pooled_bytes -= bytes(pool[n]), out.push_back(pool[n]);
+            pool.erase(pool.begin(), pool.begin() + static_cast<std::ptrdiff_t>(n));
+            it = pool.empty() ? pools.erase(it) : std::next(it);
+        }
+    };
+    trim(image_pool, images, [](const image &i) { return i.bytes(); });
+    trim(buffer_pool, buffers, [](const buffer &b) { return static_cast<size_t>(b.size); });
+    if (!images.empty() || !buffers.empty()) release(std::move(images), std::move(buffers));
 }
 
 bool xenos_renderer::make_slice(u32 bytes, kept_buffer &k) {
@@ -1962,6 +1998,7 @@ void xenos_renderer::teardown() {
         finished_submission = 0;
     }
     drain_pools();
+    releaser.reset();
     if (idle_fence) vkDestroyFence(device, idle_fence, nullptr), idle_fence = VK_NULL_HANDLE;
     for (auto &slot : slots) {
         if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
@@ -5572,6 +5609,7 @@ void xenos_renderer::retire(in_flight &slot) {
     slot.made.views.clear();
     slot.made.buffers.clear();
     slot.made.images.clear();
+    if (pool_idle && batch_number % POOL_TRIM_EVERY == 0) trim_pools();
     slot.used = false;
     completed = slot.number;
     finished_submission.store(completed, std::memory_order_release);
