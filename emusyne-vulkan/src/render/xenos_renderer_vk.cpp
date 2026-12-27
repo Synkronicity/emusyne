@@ -869,6 +869,9 @@ static void say_left_out(u32 at, const u32 *was, const u32 *now) {
     for (u32 n = 0; n < 8; ++n) std::fprintf(stderr, " %08x", std::byteswap(now[n]));
     std::fprintf(stderr, " now\n");
 }
+// X::texture_bc's, by its number.
+static constexpr VkFormat BLOCK_FORMATS[6] = {VK_FORMAT_UNDEFINED,       VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK,
+                                              VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC4_UNORM_BLOCK,      VK_FORMAT_BC5_UNORM_BLOCK};
 
 bool xenos_renderer::make_room(const char *what, VkResult r) {
     const size_t pooled = pooled_bytes;
@@ -1588,6 +1591,15 @@ bool xenos_renderer::setup(vk_context *context) {
     if (const char *mb = std::getenv("XBOX360_DECODE_CACHE_MB")) decode_cache_budget = std::strtoull(mb, nullptr, 10) << 20;
     if (const char *lazy = std::getenv("XBOX360_LAZY_ENCODE")) lazy_encodes = lazy[0] != '0';
     verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
+    // (The debugging aids that read the decoded texels want them decoded.)
+    block_textures = vk->texture_compression_bc && !(std::getenv("XBOX360_BC_TEXTURES") && std::getenv("XBOX360_BC_TEXTURES")[0] == '0') &&
+                     !std::getenv("XBOX360_TEXTURE_DUMP") && !std::getenv("XBOX360_MIP_CHECK");
+    for (u32 n = 1; n < 6 && block_textures; ++n) {
+        VkFormatProperties fp_bc{};
+        vkGetPhysicalDeviceFormatProperties(vk->phys, BLOCK_FORMATS[n], &fp_bc);
+        const VkFormatFeatureFlags all = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        block_textures = (fp_bc.optimalTilingFeatures & all) == all;
+    }
     if (vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !(std::getenv("XBOX360_IMAGES_LARGE_HEAP") && std::getenv("XBOX360_IMAGES_LARGE_HEAP")[0] == '0')) {
         const VkPhysicalDeviceMemoryProperties *m = nullptr;
         vmaGetMemoryProperties(vk->allocator, &m);
@@ -7381,7 +7393,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
             const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
                        packed10 = X::texture_packed_word(tf);
-            const VkFormat host = tf == X::TF_8 ? VK_FORMAT_R8_UNORM : tf == X::TF_8_8 ? VK_FORMAT_R8G8_UNORM
+            const VkFormat unpacked = tf == X::TF_8 ? VK_FORMAT_R8_UNORM : tf == X::TF_8_8 ? VK_FORMAT_R8G8_UNORM
                                   : X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
@@ -7410,7 +7422,6 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             u32 mip_count = 0;
             const std::vector<u8> *mip_bytes = nullptr;
             std::array<size_t, X::MAX_MIP_LEVELS> mip_staging{};
-            size_t staging_bytes = size_t{width} * rows * texel_bytes;
             // A cube's or stacked texture's levels: each its faces or layers stacked as the base's are,
             // so only those levels whose faces are whole rows of the image's own level (its height
             // halved that many times without a remainder).
@@ -7418,10 +7429,22 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 mip_bytes = &c.memory[static_cast<size_t>(c.texture_mips[slot])].bytes;
                 mip_count = X::mip_levels(f[1] & 0x3f, width, height, tiled, (f[5] >> 11) & 1, (f[4] >> 6) & 0xf, mips, faces);
                 if (faces > 1) mip_count = std::min<u32>(mip_count, static_cast<u32>(std::countr_zero(height)));
-                for (u32 level = 0; level < mip_count; ++level) {
-                    mip_staging[level] = staging_bytes;
-                    staging_bytes += size_t{mips[level].width} * mips[level].height * faces * texel_bytes;
-                }
+            }
+            // As the host's blocks, where every face stacked on the first starts at a block's row, in every level.
+            const u32 bc = block_textures ? X::texture_bc(tf) : 0;
+            bool as_blocks = bc != 0;
+            if (faces > 1) {
+                as_blocks &= height % 4 == 0;
+                for (u32 level = 0; level < mip_count; ++level) as_blocks &= mips[level].height % 4 == 0;
+            }
+            const VkFormat host = as_blocks ? BLOCK_FORMATS[bc] : unpacked;
+            const auto surface_bytes = [as_blocks, texel_bytes, log2 = as_blocks ? X::block_bytes_log2(tf) : 0](u32 w, u32 h) {
+                return as_blocks ? (size_t{(w + 3) / 4} * ((h + 3) / 4)) << log2 : size_t{w} * h * texel_bytes;
+            };
+            size_t staging_bytes = surface_bytes(width, height) * faces;
+            for (u32 level = 0; level < mip_count; ++level) {
+                mip_staging[level] = staging_bytes;
+                staging_bytes += surface_bytes(mips[level].width, mips[level].height) * faces;
             }
             image img;
             buffer staging;
@@ -7638,6 +7661,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // A surface decoded from its place in the stored one (a packed tail's: x, y in texels): the
             // region up to it decoded, then its rectangle kept.
             const auto decode_at = [=](const u8 *data, size_t size, u32 pitch_at, u32 x, u32 y, u32 w, u32 h, u8 *dst) {
+                if (as_blocks) return X::untile_blocks(tf, data, size, pitch_at, x, y, w, h, endian, tiled, dst);
                 if (!x && !y) return decode_surface(data, size, pitch_at, w, h, dst);
                 std::vector<u8> region(size_t{x + w} * (y + h) * texel_bytes);
                 decode_surface(data, size, pitch_at, x + w, y + h, region.data());
@@ -7672,7 +7696,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 for (u32 face = 0; face < faces; ++face) {
                     const size_t from = size_t{face} * face_stride_used;
                     decode_at(base.data() + std::min(from, base.size()), base.size() > from ? base.size() - from : 0, pitch, base_x, base_y, width, height,
-                              to + size_t{face} * width * height * texel_bytes);
+                              to + face * surface_bytes(width, height));
                 }
                 for (u32 level = 0; level < mip_count; ++level) {
                     const X::mip_level &m = mips[level];
@@ -7680,7 +7704,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     for (u32 face = 0; face < faces; ++face) {
                         const size_t from = m.offset + size_t{face} * m.bytes;
                         decode_at(mip_bytes->data() + std::min(from, avail), avail > from ? avail - from : 0, m.pitch, m.x, m.y, m.width, m.height,
-                                  to + mip_staging[level] + size_t{face} * m.width * m.height * texel_bytes);
+                                  to + mip_staging[level] + face * surface_bytes(m.width, m.height));
                     }
                 }
                 vmaFlushAllocation(allocator, filled, 0, VK_WHOLE_SIZE);
