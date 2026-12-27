@@ -173,6 +173,11 @@ private:
     }();
     u64 pool_idled{};
     void trim_pools();
+    // The thread that destroys what the pools give back (VMA and the driver take that from any thread): a call can take Windows
+    // tens of milliseconds while a game loads.
+    std::shared_ptr<texel_helpers> releaser;
+    void release(std::vector<image> &&images, std::vector<buffer> &&buffers);
+    bool releasing() const;
     // Past the bound the longest pooled go first (they had filled it with sizes no job asked for
     // again, and every buffer freed after was destroyed: ~13% of this thread at a menu).
     u64 pool_clock{};
