@@ -166,7 +166,7 @@ struct xenos_renderer::shader_pack {
         bool opening{}; // one of those queued as the pack opened
         // The early twin of a recipe the pack also holds without the flag (EARLY_TESTS): its draws go on with that one
         // until this is built (pipeline()), so nothing ever waits for it. With fast_linking every whole pipeline: its draws go on
-        // with the linked one.
+        // with the linked one. And the interpreter's states no pack or game named (open_pack): one a draw asks for stops being one.
         bool spare{};
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
     };
@@ -238,6 +238,19 @@ struct xenos_renderer::shader_pack {
     // A job draws wait for soon: at its queue's front, or `behind` those already there for that.
     static void put(std::deque<job> &queue, const job &j, bool behind) {
         queue.insert(behind ? std::find_if(queue.begin(), queue.end(), [](const job &other) { return !other.ahead; }) : queue.begin(), j);
+    }
+    // A job not begun that a draw asks for, or the batch's lookahead (`soon`: where it is not wanted already): to its lane's
+    // front, on the faster cores. One of the interpreter's states is no spare job from then on.
+    void forward(u64 key, bool interp, bool soon = false, bool behind = false) {
+        auto &queue = queue_with(key, interp);
+        const auto it = std::find_if(queue.begin(), queue.end(), [&](const job &j) { return j.key == key; });
+        if (it == queue.end() || (it == queue.begin() && !it->interp) || (it->ahead && !it->spare && (soon || it == queue.begin()))) return;
+        job j = *it;
+        j.ahead = true;
+        if (j.interp) j.spare = false;
+        queue.erase(it);
+        put(queue, j, behind);
+        changed.notify_all();
     }
     // A state of the interpreter's not begun, in any lane.
     bool next_state(size_t &from, size_t &at) const {
@@ -371,7 +384,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             queues[from].erase(queues[from].begin() + static_cast<std::ptrdiff_t>(at));
             pending.erase(j.key);
             building.insert(j.key);
-            fast = j.ahead || j.interp || (hurry && (!renderer.fast_linking || j.which != WHOLE));
+            fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE));
             if (j.spare) ++spare_running;
         }
 #if defined(__APPLE__)
@@ -828,6 +841,13 @@ void xenos_renderer::open_pack() {
         for (const auto &[first, second] : {std::pair{0u, 0u}, {1u, 1u}, {3u, 3u}, {1u, 2u}, {1u, 3u}, {1u, 0u}, {3u, 0u}, {0u, 2u}})
             for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, 0, {first, second});
         for (const u32 format : {0xfu, 0u, 3u, 1u, 0xeu}) ask(4, 0, 0, {format, format, format}), ask(4, 0, 0, {format, format, format, format});
+        // Nothing waits for these: on the spare jobs' threads, behind the machine's. Beside it at its own priority, some 90 of
+        // 1.5 to 2.5 s each after every change of the interpreter, on five threads, they had broken up the boot animation of a
+        // Steam Deck.
+        const std::lock_guard held(p.lock);
+        if (p.queues.size() > p.lanes)
+            for (shader_pack::job &j : p.queues[p.lanes])
+                if (!j.opening) j.spare = true;
     }
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
@@ -965,15 +985,7 @@ VkPipeline xenos_renderer::pack_take(u64 key, bool async, bool &not_ready, bool 
         }
         // Not begun: to the front of its thread's queue, on the faster cores, the draw not waiting
         // (an interpreter's state: waited for wait_ms at most).
-        auto &queue = p.queue_with(key, interp);
-        const auto it = std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return j.key == key; });
-        if (it != queue.end() && it != queue.begin()) {
-            shader_pack::job j = *it;
-            j.ahead = true;
-            queue.erase(it);
-            queue.push_front(j);
-            p.changed.notify_all();
-        }
+        p.forward(key, interp);
         if (!(interp || wait_pending) ||
             !pack_wait(held, wait_ms, [&] { return !p.pending.count(key) && !p.building.count(key); })) {
             not_ready = true;
@@ -1259,7 +1271,11 @@ bool xenos_renderer::interp_queue(const recipe &state, bool ahead, bool behind) 
     const u64 key = state.key();
     {
         const std::lock_guard held(p.lock);
-        if (p.queues.empty() || p.pending.count(key) || p.building.count(key) || p.built.count(key)) return false;
+        if (p.queues.empty() || p.building.count(key) || p.built.count(key)) return false;
+        if (p.pending.count(key)) {
+            if (ahead && p.queues.size() > p.lanes) p.forward(key, true, true, behind);
+            return false;
+        }
     }
     formats color{};
     for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(state.color[i]);
