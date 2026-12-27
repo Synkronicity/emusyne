@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdio>
 #include "qcow2_host.h"
+#include "live_pads.h"
 #include "legacy_text.h"
 #include "helpers/console_diagnostics.h"
 #include <iostream>
@@ -1698,6 +1699,7 @@ bool full_system::set_port_device_type(device_instance_id parent_id, std::string
 }
 
 void full_system::release_voices() {
+    live_pads::clear();
     if (voice && !io.voices.empty()) voice->release(io.voices);
 }
 
