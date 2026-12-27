@@ -412,6 +412,9 @@ struct core_shared {
 
 static constexpr u32 CTRL_TE0 = 1u << 23, CTRL_TE1 = 1u << 22, CTRL_RUN = 1u;
 
+// The last icbi run on this host thread: from where (its own address, the link register), for the report of code dropped in bulk.
+inline thread_local u64 last_icbi_pc{}, last_icbi_lr{};
+
 struct core {
     core() = default;
     core(const core &) = delete;

@@ -85,6 +85,16 @@ struct xenos_renderer {
     [[nodiscard]] u64 submissions_made() const { return submissions; }
     [[nodiscard]] u64 submissions_completed() const { return completed; }
     size_t queued_behind{};
+    // The batches handed over whose jobs have not begun, oldest first (their hand-over puts them in, their job takes them out):
+    // what look_further goes through. Nobody writes to a batch between the two.
+    struct {
+        struct one {
+            std::shared_ptr<const XBOX360::XENOS::command_list> commands;
+            bool looked{};
+        };
+        std::mutex lock;
+        std::deque<one> batches;
+    } coming;
     // Where a retired batch's resolves are written: the CP's view of RAM (set before each batch).
     const XBOX360::XENOS::cp_port *memory{};
     // A word for RAM (as RAM holds it) once every batch submitted so far has retired: at once
@@ -175,8 +185,10 @@ private:
         // host's own draws leave 32-bit floats. The pixels that did; none again once a clear covers them. (depth_rounds)
         i32 words_x0{}, words_y0{}, words_x1{}, words_y1{};
         bool words() const { return words_x1 > words_x0; }
-        // A draw has tested for equality among such depths here: from then on what writes depth among them is rounded too.
-        bool words_equal{};
+        // A draw has tested for equality among such depths here: what writes depth among them is rounded too, until words have
+        // come this many times without another such draw (once or a few times a picture).
+        static constexpr u32 WORDS_EQUAL_LASTS = 8;
+        u32 words_equal{};
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
@@ -361,6 +373,8 @@ private:
     std::string shader_pack_folder;
     struct shader_pack;
     std::shared_ptr<shader_pack> pack;
+    // Where a job draws wait for goes among its queue's: in front of all, or behind those they wait for already (a later batch's).
+    enum class place : u8 { FRONT, BEHIND };
     VkPipelineCache pipeline_cache{}; // the worker's
     u64 translator_stamp{};           // the skeletons and the translator's build: a cache made by another is dropped
     void open_pack();
@@ -377,12 +391,22 @@ private:
     VkPipeline pack_built(u64 key);
     [[nodiscard]] u64 pack_builds() const; // how many those threads have built (no lock)
     // A half from the pack's threads, or nothing; `ask`: queued in front where it is not known.
-    VkPipeline pack_half(const recipe &r, part which, VkRenderPass pass, u32 unblended, bool ask);
+    VkPipeline pack_half(const recipe &r, part which, VkRenderPass pass, u32 unblended, bool ask, place where = place::FRONT);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
     // taken from the threads as the pack's (pack_take).
-    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr, bool rounds = false);
+    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr, bool rounds = false,
+                          place where = place::FRONT);
+    // The pipelines of the batches still to come (coming) asked for, each batch once: on the worker, where a batch asked for new
+    // ones itself and while a draw waits for one. A new scene's batches each met a state of the interpreter's not built yet, and
+    // waited for theirs one after the other (three times 200 ms in a pause of 870, Dragon's Dogma's opening on Metal). Where their state is dynamic: not, until it is timed
+    // there (XBOX360_LOOK_FURTHER=1 or 0: on or off).
+    void look_further();
+    // Waits `ms` at most, the pack's lock `held`, until `there`: let go every 4 ms to look further, for what was handed over since.
+    template<typename There>
+    bool pack_wait(std::unique_lock<std::mutex> &held, u32 ms, const There &there);
+    u64 looked_further{}; // batches
     // A draw's own pipeline where it is made already; nothing is changed or asked for (another thread may ask while the worker
     // makes no pipeline).
     // Whether a draw's depth has to be rounded as EDRAM holds it: it tests for equality with depths that came back from
@@ -456,6 +480,12 @@ private:
     static constexpr u64 REMADE_WITHIN = 200;
     // Which of a batch's draws may be left out.
     void unready_plan(const XBOX360::XENOS::command_list &commands, std::vector<u8> &may_leave);
+    // With fast_linking: a draw's pipeline linked of its halves, once the compile threads are through with both (pipeline() has
+    // asked for them, in front of all others). Null where they could not be built, are not the pack's to build, or took longer
+    // than `most_ns` (0: waited for to the end).
+    VkPipeline linked_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass = nullptr,
+                             bool rounds = false, u64 most_ns = 0);
+    u64 linked_waits{}, linked_waits_ns{}, linked_late{}, linked_late_ns{};
     VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms, bool rounds = false);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
@@ -496,6 +526,13 @@ private:
     // scissors, so a part of up to a quarter of a second; a hundredth of that where they are small
     // in them.)
     static constexpr u64 INTERP_BOUND = 100'000'000;
+    // With fast_linking the most for a whole batch: a draw past it waits for the two halves of its own pipeline (linked_waited).
+    // The parts keep a submission short, not the batch: 17 draws of 4.4 billion in 17 parts held Far Cry 3 for 3.4 s on a Steam
+    // Deck, three of 1 billion for 2.9 s (up to 3.2 ns a unit there), where a half takes a compile thread 50-200 ms and all
+    // threads build the batch's at once. This much: about 50 ms.
+    // Nor does a draw wait longer than the interpreter would take over it (its cost at INTERP_UNIT_NS a unit): it is interpreted
+    // then. With the driver's cache empty a half takes up to 1.3 s there, and waiting for every one lost 6.5 s of a first start.
+    static constexpr u64 INTERP_BATCH_LINKED = 16'000'000, INTERP_UNIT_NS = 3;
     u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();
@@ -535,7 +572,7 @@ private:
     // The interpreter's pipeline for a recipe's state (interp_recipe's) queued on the pack's threads
     // (`ahead`: at the front, a draw waiting on it soon); false where they have it already or it cannot
     // be made. On the worker (it makes the state's render pass).
-    bool interp_queue(const recipe &state, bool ahead);
+    bool interp_queue(const recipe &state, bool ahead, place where = place::FRONT);
     u64 interp_prebuilt{}, interp_seeded{}, interp_left_out{};
     // The interpreter's pipelines are the same for every game: one cache of theirs, saved beside the games' (interp_cache_path),
     // and the states many games draw with built before the machine starts (wait_interp), behind the shader pop-up's progress bar,

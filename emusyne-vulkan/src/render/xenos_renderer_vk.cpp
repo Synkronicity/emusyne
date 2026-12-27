@@ -2900,6 +2900,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     static const bool tiles_log = std::getenv("XBOX360_SYNC_TILES") != nullptr;
     std::map<u64, std::pair<u32, u32>> tile_counts;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    bool words_came = false; // this time, EDRAM's words to a depth target (target::words)
     for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
         for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
             const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
@@ -3021,6 +3022,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             }
             if (tiles_log) ++tile_counts[from].first;
             if (t.depth && (colour_bits || u.words())) {
+                if (!words_came && t.words_equal) --t.words_equal;
+                words_came = true;
                 const i32 ex = static_cast<i32>(dx + std::min(tw, t.width - dx)), ey = static_cast<i32>(dy + std::min(th, t.height - dy));
                 if (!t.words()) t.words_x0 = static_cast<i32>(dx), t.words_y0 = static_cast<i32>(dy), t.words_x1 = ex, t.words_y1 = ey;
                 t.words_x0 = std::min(t.words_x0, static_cast<i32>(dx)), t.words_y0 = std::min(t.words_y0, static_cast<i32>(dy));
@@ -3769,6 +3772,12 @@ bool xenos_renderer::interp_setup() {
 }
 
 void xenos_renderer::interp_teardown() {
+    if (linked_waits)
+        std::fprintf(stderr, "[xenos] %llu draws waited for the halves of their pipelines, past what the interpreter may draw of a batch: %.1f ms in all\n",
+                     static_cast<unsigned long long>(linked_waits), linked_waits_ns / 1e6);
+    if (linked_late)
+        std::fprintf(stderr, "[xenos] %llu more were interpreted after all, their halves not there in the time the interpreter takes: %.1f ms waited in all\n",
+                     static_cast<unsigned long long>(linked_late), linked_late_ns / 1e6);
     if (interp_mode && (interp_draws || interp_refused || interp_left_out))
         std::fprintf(stderr, "[xenos] the shader interpreter drew %llu draws (%llu pipelines built here, %.1f ms; %llu states pre-built from the "
                      "pack, %llu more from the seed, %zu in use; %llu draws left out while their state's was built; %llu shaders it could not run; %u steps; "
@@ -8469,9 +8478,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     beside.wait();
     batch_builds = pack_builds();
     if (fast_linking) link_commands += commands.size(), say_links();
-    if (pack)
+    if (pack) {
+        const u64 asked = ahead_queued;
         for (size_t n = commands.size(); n-- > 0;)
             if (!ahead[n] && commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
+        if (ahead_queued != asked) look_further();
+    }
     const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
         commands.look_ahead(n);
@@ -9199,7 +9211,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         pipeline_async = false;
         // Not built yet (or XBOX360_SHADER_INTERP=all): drawn by the shader interpreter where it can
         // run the draw's shaders, its own pipeline still being built for the next time.
-        bool interpreted = false, interp_kills = true;
+        bool interpreted = false, interp_kills = true, waited_linked = false;
         u32 interp_steps_of[4]{}, interp_weights[2]{};
         if (!own_pipeline && (pipeline_not_ready || interp_mode == 2) && interp_mode &&
             interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1], interp_weights[0]) &&
@@ -9233,6 +9245,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     interpreted = false;
                     own_pipeline = VK_NULL_HANDLE;
                     pipeline_not_ready = true;
+                } else if (const VkPipeline linked_now = fast_linking && interp_mode == 1 && interp_cost_all + cost > INTERP_BATCH_LINKED
+                                                             ? linked_waited(c, interpolators, param_gen, nullptr, rounds, std::max<u64>(cost * INTERP_UNIT_NS, 1))
+                                                             : VK_NULL_HANDLE) {
+                    interpreted = false;
+                    own_pipeline = linked_now;
+                    waited_linked = true;
                 } else if (bound && cost > 4 * bound) {
                     // Alone four times the bound: not the interpreter's. Its own pipeline is built here, or waited for where a
                     // compile thread has begun it.
@@ -9786,7 +9804,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             pipeline_async = false;
         }
         rounded_draws += rounds;
-        if (const u32 test = (c.reg(CTX::RB_DEPTHCONTROL) >> 4) & 7; rounds && (test == 2 || test == 5)) zt->words_equal = true;
+        if (const u32 test = (c.reg(CTX::RB_DEPTHCONTROL) >> 4) & 7; rounds && (test == 2 || test == 5)) zt->words_equal = target::WORDS_EQUAL_LASTS;
         if (current_formats != own_formats) {
             bool waiting = false;
             if (interpreted) {
@@ -9799,6 +9817,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 p = pipeline(c, interpolators, param_gen, error, &current_formats, rounds);
                 pipeline_async = false;
                 waiting = pipeline_not_ready;
+                // (One that waited for its own halves, above, waits for this pass's too: not left out.)
+                if (!p && waiting && waited_linked) p = linked_waited(c, interpolators, param_gen, &current_formats, rounds);
                 if (!p && waiting && left_wait_ms && !leaving_out) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms, rounds);
             }
             if (!p && waiting) {

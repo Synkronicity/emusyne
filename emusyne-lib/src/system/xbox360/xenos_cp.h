@@ -114,7 +114,8 @@ struct core {
     // By hook: 0 settle (a wait), 1 flush (a resolve's batch handed over), 2 write_later.
     std::array<std::atomic<u64>, 3> renderer_calls{}, renderer_call_ticks{};
     [[nodiscard]] const texture_index &texture_counts() const { return textures; }
-    std::atomic<u32> front_address{0};
+    std::atomic<u32> front_address{0}, front_bytes{0};
+    std::atomic<u64> flips{0}; // the game's flips so far (core::flipped), counted once the surface above is the new one
     // The machine's frame (set at each frame's end): which draws a dump takes.
     std::atomic<u64> frame{0};
     // The game's pictures shown (core::shown_seq): a flip, or a resolve into the buffer on screen; one a scan-out at most.
@@ -137,11 +138,13 @@ struct core {
     // dumper), and closes it once its frames are dumped; capture_finished then counts it, and
     // capture_result holds its path, or why it failed where capture_failed. Plain arrays and atomics
     // only: nothing either thread allocates reaches the other (the machine's runs at EL1).
-    // `pictures`: the frames are the game's own, each whole in the dump, however many scan-outs it takes over one (30 a second:
-    // every other scan-out has no draw at all). Else scan-outs, exactly so many.
+    // `pictures`: the frames are the game's own, from one picture's end to another's (picture_ends), however many scan-outs
+    // each takes. Else scan-outs, exactly so many.
     bool request_capture(const char *path, u32 frames, bool pictures = false);
     std::atomic<bool> capture_asked{false}, capture_running{false}, capture_failed{false};
     std::atomic<u64> capture_finished{0};
+    // The flip that shows a capture's first picture (0: none known yet), those of the others after it by turns.
+    std::atomic<u64> capture_flip{0};
     char capture_path[1024]{}, capture_result[1024]{};
     u32 capture_frames{};
     bool capture_pictures{};

@@ -144,7 +144,7 @@ core::core() {
             const u32 page = static_cast<u32>(t.physical >> 12);
             if (!m->ci.holds_code(page)) return;
             const machine_guard guard(*m);
-            m->ci.invalidate_page(page);
+            m->ci.invalidate_page(page, PPC::ci::engine::gone::ICBI);
             if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
         };
     for (u32 t = 0; t < THREADS; ++t) iic.hints[t] = &threads[t].irq_hint;
@@ -3591,6 +3591,7 @@ void core::flipped(XENOS::present_request &r, bool by_guest) {
     const u64 at = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     flip_at.store(at, std::memory_order_relaxed);
     r.flips = flips.fetch_add(1, std::memory_order_acq_rel) + 1;
+    xenos_gpu.cp.flips.store(r.flips, std::memory_order_release);
     r.flip_at = at;
     flip_catcher::field f{now, now, now};
     const bool shown = xenos_gpu.field_at(now, f);
@@ -6919,6 +6920,7 @@ void core::scan_out() {
     const u32 out_w = display.cur_output_width, out_h = display.cur_output_height;
     if (shown) {
         xenos_gpu.cp.front_address.store(s.address & 0x1ffff000u, std::memory_order_relaxed);
+        xenos_gpu.cp.front_bytes.store(((s.pitch + 31) & ~31u) * ((s.y + s.height + 31) & ~31u) * 4, std::memory_order_relaxed);
         // A new picture: a flip, or a resolve into the buffer on screen (a game that does not flip);
         // one a scan-out however it came. Its machine time since the last: the scan-outs between, each
         // the display's period (cycles at 3.2 GHz).

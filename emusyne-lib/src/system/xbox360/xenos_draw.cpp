@@ -735,9 +735,9 @@ static bool recent_keys_off() {
     return off;
 }
 
-u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
-                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
-                    texture_index::recent_key **region = nullptr, const std::vector<byte_range> *only = nullptr) {
+static u64 region_key_of(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
+                         u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
+                         texture_index::recent_key **region, const std::vector<byte_range> *only) {
     struct timed {
         texture_index &idx;
         u64 from;
@@ -747,7 +747,6 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
     } timing{idx, CAPTURE_TIMES ? emu_rdtsc() : 0};
     ++idx.key_calls;
     idx.key_chunks += (n + 65535) / 65536;
-    note_read(at, n); // a dump's copy of it: the renderer may hold it, a replay's will not
     auto &log = jsm::g_ram_write_log;
     if (log.active() && !idx.session_open) {
         log.begin_session();
@@ -808,6 +807,16 @@ u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8
     ++(chunks_hashed ? hashed : kept);
     const u64 key = XXH3_64bits_withSeed(keys, sizeof(u64) * count, seed);
     return chunks_hashed ? key : remember(key, 0, true);
+}
+
+u64 kept_region_key(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
+                    u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
+                    texture_index::recent_key **region = nullptr, const std::vector<byte_range> *only = nullptr) {
+    const u64 key = region_key_of(idx, run, ram, ram_size, at, n, seed, what, kept, hashed, region, only);
+    // A dump's copy of it: the renderer may hold it, a replay's will not. (A key of parts stands for those alone.)
+    if (only) note_read(at, n);
+    else note_read_keyed(at, n, key);
+    return key;
 }
 
 // The vertex buffers a shader's fetches read: where every fetch is by the vertex's own index, only

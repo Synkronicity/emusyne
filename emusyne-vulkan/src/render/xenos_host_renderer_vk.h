@@ -100,6 +100,7 @@ private:
         bool composing{};
         u32 held{};
         u64 sequence{};
+        u64 flips{};
         u64 ticket{}, due{}; // a picture composed before its flip (present_request::hold), and when the one shown is to be seen
         u32 address{};
         bool waiting{};      // composed and held: no flip to it yet
