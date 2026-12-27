@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <limits>
 #include <atomic>
 #include <chrono>
 #include <array>
@@ -2171,7 +2172,7 @@ bool engine::fill_in_place(core &c, run_state *rs) {
     const std::lock_guard held(e->lock);
     block *b;
     if (auto found = e->blocks.find(store_key); found != e->blocks.end()) b = found->second.get(), ++e->stats.misses_found;
-    else b = e->build(c, at, physical, sf), ++e->stats.misses_built;
+    else b = e->build_best(c, at, physical, sf), ++e->stats.misses_built;
     return b && e->m.publish(e->m.opaque, static_cast<u32>(at), physical, e->best_p(b));
 }
 
@@ -2288,7 +2289,13 @@ void engine::note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 
         by_code[reinterpret_cast<uintptr_t>(nb->code)] = nb.get();
         ++stats.native_blocks;
         stats.native_instructions_compiled += nb->n;
-        if (b->native) natives_gone.fetch_add(1, std::memory_order_acq_rel), forget_returns();
+        if (b->native && b->native->first) {
+            for (const auto &[from, offset] : b->linked) jit::link(*from, offset, *nb);
+            b->linked = {};
+            jit::lead_on(*b->native, *nb, true); // (the hot exit puts the trace into the aperture)
+            b->led = std::move(b->native);
+        }
+        else if (b->native) natives_gone.fetch_add(1, std::memory_order_acq_rel), forget_returns();
         b->native = std::move(nb);
         link_native(b);
     } else ++stats.native_refused;
@@ -2489,6 +2496,13 @@ void restore_site(core &c, const jit::site &at, const u64 *gprs, const u64 *simd
     restore_vectors(c, at, simd, gprs);
 }
 
+// The native code of a block gone that holds `pc`.
+static jit::native_block *holding(const block &b, u64 pc) {
+    for (jit::native_block *const n : {b.native.get(), b.led.get()})
+        if (n && pc >= reinterpret_cast<uintptr_t>(n->code) && pc < reinterpret_cast<uintptr_t>(n->code) + n->code_bytes) return n;
+    return nullptr;
+}
+
 void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
     const std::lock_guard held(lock);
     jit::native_block *nb = nullptr;
@@ -2497,12 +2511,7 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
         if (pc >= reinterpret_cast<uintptr_t>(candidate->code) && pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
             nb = candidate;
     }
-    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
-        jit::native_block *candidate = graveyard[g]->native.get();
-        if (candidate && pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
-            pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
-            nb = candidate;
-    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) nb = holding(*graveyard[g], pc);
     const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
     if (!at) {
         std::fprintf(stderr, "[ppc-jit] a back edge's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
@@ -2523,13 +2532,13 @@ void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
     struct known {
         u64 pc{}, gone{};
         const engine *of{};
-        const jit::native_block *nb{};
+        jit::native_block *nb{};
         const jit::site *at{};
     };
     static thread_local std::array<known, 256> guards{};
     const u64 gone = natives_gone.load(std::memory_order_acquire);
     known &k = guards[(pc ^ pc >> 9) & (guards.size() - 1)];
-    const jit::native_block *nb = nullptr;
+    jit::native_block *nb = nullptr;
     const jit::site *at = nullptr;
     if (k.pc == pc && k.gone == gone && k.of == this) nb = k.nb, at = k.at;
     else {
@@ -2540,7 +2549,7 @@ void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
         if (auto found = by_code.upper_bound(static_cast<uintptr_t>(pc)); found != by_code.begin() && holds(std::prev(found)->second))
             nb = std::prev(found)->second;
         for (size_t g = graveyard.size(); !nb && g-- > 0;)
-            if (holds(graveyard[g]->native.get())) nb = graveyard[g]->native.get();
+            nb = holding(*graveyard[g], pc);
         at = nb ? jit::site_at(*nb, pc) : nullptr;
         k = {pc, gone, this, nb, at};
     }
@@ -2569,6 +2578,48 @@ void engine::note_built(u32 page) {
     std::atomic_thread_fence(std::memory_order_seq_cst); // (holds_code)
 }
 
+static bool code_check() {
+    static const bool on = std::getenv("XBOX360_JIT_CODE_CHECK") && std::getenv("XBOX360_JIT_CODE_CHECK")[0] == '1';
+    return on;
+}
+
+// A block native from its first run (first_runs), without cells. Null where build() has to: keyed code, one the machine charges
+// for, an instruction the emitter has no form for at its start, the fixed clock.
+block *engine::build_native(core &c, u64 ea, u32 physical, bool sf) {
+    if (!jit || jit_sync || verify || !traces || !free_layouts() || jit::cycle_tally || (sf && !(c.regs.msr & MSR_IR) && m.fold_keys) || charged(ea)) return nullptr;
+    const u8 *ram = m.ram(m.opaque);
+    if (!ram) return nullptr;
+    const compile_timer timed{compile_ns};
+    note_built(physical >> 12);
+    first_trace.segments.resize(1);
+    jit::trace_segment &g = first_trace.segments[0];
+    g.ea = ea, g.physical = physical;
+    g.words.clear(), g.io.clear();
+    // Up to a branch, the page's end or 64 instructions.
+    for (u32 at = physical; g.words.size() < 64;) {
+        const u32 op = load_be32(ram + at), primary = op >> 26, xo = (op >> 1) & 0x3ff;
+        g.words.push_back(op);
+        g.io.push_back(io_page(at) && io_instructions.contains(at) && io_capable(op));
+        if (primary == 18 || primary == 16 || primary == 17 || (primary == 19 && (xo == 16 || xo == 528)) || !((at += 4) & 0xfff)) break;
+    }
+    auto b = std::make_unique<block>();
+    b->runs = first_runs;
+    first_trace.first = &b->runs, first_trace.first_exit = static_cast<u8>(exit_kind::hot);
+    u32 ended_at = 0;
+    auto nb = jit::compile_trace_x64(jit_layout, first_trace, sf, &ended_at, true);
+    if (!nb) return nullptr;
+    b->ea = ea, b->physical = physical, b->n = nb->n, b->sf = sf;
+    b->serial = next_serial++;
+    ++stats.blocks_built, ++stats.first_built;
+    block *const raw = b.get();
+    by_page[physical >> 12].push_back(raw);
+    blocks[(static_cast<u64>(static_cast<u32>(ea)) << 32) | physical | (sf ? 1ull << 31 : 0)] = std::move(b);
+    if (code_check())
+        for (u32 i = 0; i < raw->n; ++i) raw->made_of.push_back({physical + 4 * i, g.words[i]});
+    note_compiled(raw, std::move(nb), ended_at);
+    return raw;
+}
+
 void engine::link_native(block *b) {
     // The CI's links to it: on to its native code.
     for (cell *l : b->links_in) __atomic_store_n(&l->p.raw, reinterpret_cast<u64>(b->native->P()), __ATOMIC_RELEASE);
@@ -2585,6 +2636,7 @@ void engine::link_native(block *b) {
         }
         if (auto f = blocks.find(key); f != blocks.end() && f->second->native) {
             links_made += jit::link(nb, l.offset, *f->second->native);
+            if (f->second->native->first) f->second->linked.emplace_back(&nb, l.offset);
         } else {
             pending_links[l.physical >> 12][key].emplace_back(&nb, l.offset);
         }
@@ -2592,6 +2644,7 @@ void engine::link_native(block *b) {
     if (auto page = pending_links.find(b->physical >> 12); page != pending_links.end()) {
         if (auto p = page->second.find(key_of(b->ea, b->physical, b->sf)); p != page->second.end()) {
             for (const auto &[from, offset] : p->second) links_made += jit::link(*from, offset, nb);
+            if (nb.first) b->linked.insert(b->linked.end(), p->second.begin(), p->second.end());
             page->second.erase(p);
         }
     }
@@ -2623,7 +2676,7 @@ void engine::rearm_hot(core &c) {
     if (!m.code_page(m.opaque, c, c.regs.pc, physical)) return;
     const u64 key = (static_cast<u64>(static_cast<u32>(c.regs.pc)) << 32) | physical | (c.mode64() ? 1ull << 31 : 0);
     const std::lock_guard held(lock);
-    if (auto found = blocks.find(key); found != blocks.end() && !found->second->native_tried) {
+    if (auto found = blocks.find(key); found != blocks.end() && !found->second->native_tried && found->second->cells) {
         found->second->cells[0].p.entry.unused = HOT - 1;
         ++stats.hot_rearmed;
     }
@@ -2721,6 +2774,8 @@ jit::trace engine::build_trace(core &c, const block &b) {
         const auto it = blocks.find(key);
         if (it == blocks.end()) return 0;
         const block &x = *it->second;
+        if (x.native && x.native->first) return x.wanted ? first_runs + 2 : std::clamp(first_runs - x.runs, 0, first_runs) + 1;
+        if (first_runs && x.native) return first_runs + 2;
         return x.native || x.native_tried ? static_cast<int>(HOT) + 2 : static_cast<int>(x.cells[0].p.entry.unused) + 1;
     };
     u64 ea = start;
@@ -2851,11 +2906,6 @@ jit::trace engine::build_trace(core &c, const block &b) {
     return t;
 }
 
-static bool code_check() {
-    static const bool on = std::getenv("XBOX360_JIT_CODE_CHECK") && std::getenv("XBOX360_JIT_CODE_CHECK")[0] == '1';
-    return on;
-}
-
 void engine::check_code() {
     const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     if (now - code_checked_at < 1000 || !m.ram) return;
@@ -2865,15 +2915,23 @@ void engine::check_code() {
     for (auto &[key, b] : blocks) {
         if (!b->native) continue;
         code_words += b->made_of.size();
+        bool planned = false;
         for (const auto &[at, word] : b->made_of) {
             const u32 holds = u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3];
             if (holds == word) continue;
+            // A word of the trace as planned, past the instruction the compile ended before: none of its code is of it.
+            if (std::ranges::none_of(b->native->segments, [&](const auto &g) { return at - g.physical < 4 * g.n; })) {
+                planned = true;
+                continue;
+            }
             if (b->differed + 1 == code_looks && ++code_old <= 60)
-                std::fprintf(stderr, "[ppc-ci] OLD CODE: the native block at %016llx (physical %08x) was made of %08x at %08x, where RAM holds %08x for two looks now\n",
-                             static_cast<unsigned long long>(b->ea), b->physical, word, at, holds);
+                std::fprintf(stderr, "[ppc-ci] OLD CODE: the native block at %016llx (physical %08x) (%s, %zu segments) was made of %08x at %08x, where RAM holds %08x for two looks now\n",
+                             static_cast<unsigned long long>(b->ea), b->physical, b->native->first ? "its first code" : "a trace", b->native->segments.size(), word, at, holds);
             b->differed = code_looks;
+            planned = false;
             break;
         }
+        code_planned += planned;
     }
 }
 
@@ -3027,7 +3085,7 @@ void engine::adopt() {
         for (const auto &[page, holds] : d.mappings) pages_changed |= mapping_of(page) != holds;
         // Built for the other layout (free running started or stopped since it was queued): dropped.
         const bool other_layout = d.nb && d.nb->free_layout != free_layouts();
-        if (found == blocks.end() || found->second->serial != d.serial || found->second->native || pages_changed || other_layout) {
+        if (found == blocks.end() || found->second->serial != d.serial || (found->second->native && !found->second->native->first) || pages_changed || other_layout) {
             if (job_watched(d.store_key >> 32))
                 std::fprintf(stderr, "[ci-job] %08llx dropped: block %s, serial %s, native already %d, pages changed %d, other layout %d\n",
                              static_cast<unsigned long long>(d.store_key >> 32), found == blocks.end() ? "gone" : "there",
@@ -3044,8 +3102,10 @@ void engine::adopt() {
             for (const auto &[page, generation] : d.pages) trace_cover[page].insert(d.store_key);
         if (d.nb)
             for (const auto &[page, holds] : d.mappings) runs_into[page].insert(d.store_key);
+        const bool made = d.nb != nullptr;
         note_compiled(b, std::move(d.nb), d.ended_at);
-        if (b->native) b->cells[0].p.entry.unused = HOT - 1, b->made_of = std::move(d.made_of), b->differed = 0;
+        if (made) b->made_of = std::move(d.made_of), b->differed = 0; // (refused: its first code stays, of the words it was made of)
+        if (b->native && b->cells) b->cells[0].p.entry.unused = HOT - 1;
     }
 }
 
@@ -3338,9 +3398,16 @@ u64 engine::run(core &c, u64 budget) {
                 {
                     const std::lock_guard held(lock);
                     if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get(), ++stats.misses_found;
-                    else b = build(c, at, physical, sf), ++stats.misses_built;
+                    else b = build_best(c, at, physical, sf), ++stats.misses_built;
                     published = b && m.publish(m.opaque, static_cast<u32>(at), physical, best_p(b));
                     if (!published) ++stats.misses_unpublished;
+                }
+                if (b && !published && !b->cells) {
+                    // (Native from its first run: the CI's in its place, to be entered by hand.)
+                    const std::lock_guard held(lock);
+                    invalidate_page(physical >> 12, gone::REBUILD);
+                    if (m.invalidate_code) m.invalidate_code(m.opaque, physical >> 12);
+                    b = build(c, at, physical, sf);
                 }
                 if (!published) {
                     // Not publishable: run it once from here.
@@ -3394,7 +3461,7 @@ u64 engine::run(core &c, u64 budget) {
                     }
                     std::fprintf(stderr, "[ci-watch] interp exit %08llx: msr %llx fpscr %x; block %s, native %d, tried %d, count %u; aperture %s\n",
                                  static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.msr), c.regs.fpscr,
-                                 b ? "built" : "none", b && b->native, b && b->native_tried, b ? b->cells[0].p.entry.unused : 0u,
+                                 b ? "built" : "none", b && b->native, b && b->native_tried, b && b->cells ? b->cells[0].p.entry.unused : 0u,
                                  !b ? "-" : b->native && slot == b->native->P() ? "native" : slot == b->P() ? "the CI's" : "other");
                     // The blocks that end at it (their cells, then an interpreter cell here).
                     if (page) {
@@ -3404,7 +3471,7 @@ u64 engine::run(core &c, u64 budget) {
                                     void *const *xs = rs.aperture ? *reinterpret_cast<void *const *const *>(rs.aperture + (static_cast<u64>(static_cast<u32>(x->ea)) << 1)) : nullptr;
                                     const auto cov = pending_cover.find(x->physical);
                                     std::fprintf(stderr, "[ci-watch]   ending here: block %08llx (%u instructions), native %d, tried %d, count %u, covered %s; aperture %s\n",
-                                                 static_cast<unsigned long long>(x->ea), x->n, x->native != nullptr, x->native_tried, x->cells[0].p.entry.unused,
+                                                 static_cast<unsigned long long>(x->ea), x->n, x->native != nullptr, x->native_tried, x->cells ? x->cells[0].p.entry.unused : 0u,
                                                  cov != pending_cover.end() ? "yes" : "no",
                                                  x->native && xs == x->native->P() ? "native" : xs == x->P() ? "the CI's" : "other");
                                 }
@@ -3419,7 +3486,7 @@ u64 engine::run(core &c, u64 budget) {
                         void *const *pslot = rs.aperture ? *reinterpret_cast<void *const *const *>(rs.aperture + (static_cast<u64>(static_cast<u32>(prev)) << 1)) : nullptr;
                         std::fprintf(stderr, "[ci-watch]   before it %08llx: block %s, native %d, tried %d, count %u, native ends after %u of %u; aperture %s\n",
                                      static_cast<unsigned long long>(prev), pb ? "built" : "none", pb && pb->native, pb && pb->native_tried,
-                                     pb ? pb->cells[0].p.entry.unused : 0u, pb && pb->native ? pb->native->n : 0u, pb ? static_cast<u32>(pb->jit_words.size()) : 0u,
+                                     pb && pb->cells ? pb->cells[0].p.entry.unused : 0u, pb && pb->native ? pb->native->n : 0u, pb ? static_cast<u32>(pb->jit_words.size()) : 0u,
                                      !pb ? "-" : pb->native && pslot == pb->native->P() ? "native" : pslot == pb->P() ? "the CI's" : "other");
                     }
                 }
@@ -3453,16 +3520,18 @@ u64 engine::run(core &c, u64 budget) {
                     if (ci_watched(at))
                         std::fprintf(stderr, "[ci-watch] hot %08llx: native %d, tried %d, charged %d, %zu JIT words\n",
                                      static_cast<unsigned long long>(at), b->native != nullptr, b->native_tried, charged(b->ea), b->jit_words.size());
-                    if (b->native) {
+                    if (b->native && !b->native->first) {
                         m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
                         ++stats.native_published;
+                        if (b->led) jit::lead_on(*b->led, *b->native, false);
                         // Another context may still hold the CI's P: its next entry leaves once too.
-                        b->cells[0].p.entry.unused = HOT - 1;
-                    } else if (!b->native_tried) {
+                        if (b->cells) b->cells[0].p.entry.unused = HOT - 1;
+                    } else if (b->native ? !b->wanted : !b->native_tried) {
                         static const bool fragments = std::getenv("XBOX360_JIT_FRAGMENTS") != nullptr;
                         if (auto covered = pending_cover.find(physical); !fragments && covered != pending_cover.end() && covered->second != store_key) {
                             // Inside a queued trace: hot again later, once that is in (it will not be entered then, mostly).
-                            b->cells[0].p.entry.unused = 0;
+                            if (b->cells) b->cells[0].p.entry.unused = 0;
+                            b->runs = first_runs;
                             ++stats.covered_waits;
                             static std::atomic<int> told{0};
                             if (std::getenv("XBOX360_CI_WATCH") && (at & 0xffffffffull) == (std::strtoull(std::getenv("XBOX360_CI_WATCH"), nullptr, 16) & 0xffffffffull) &&
@@ -3479,10 +3548,10 @@ u64 engine::run(core &c, u64 budget) {
                                              position == ~size_t{0} ? "being compiled or done, not adopted" : ("queued at " + std::to_string(position)).c_str(), length);
                             }
                         } else {
-                            b->native_tried = true;
+                            b->native_tried = b->wanted = true, b->runs = std::numeric_limits<i32>::max();
                             if (!charged(b->ea)) enqueue(c, b, store_key), queued_here = true;
                         }
-                    }
+                    } else b->runs = std::numeric_limits<i32>::max(); // (its trace refused, or not made yet: on as it is)
                 }
                 // XBOX360_JIT_SYNC=hot: compiled here and now, then adopted as a worker's would be (its
                 // entry count just below HOT): the block's next entry publishes it.
@@ -3551,7 +3620,7 @@ u64 engine::run(core &c, u64 budget) {
                     const std::lock_guard held(lock);
                     if (auto found = blocks.find(store_key); found != blocks.end()) b = found->second.get();
                 }
-                if (b) run_ci_once(c, rs, b);
+                if (b && b->cells) run_ci_once(c, rs, b);
                 else if (!step(c, rs)) return budget - static_cast<u64>(rs.budget);
                 break;
             }
@@ -3642,8 +3711,9 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
         const u64 store_key =
             (static_cast<u64>(static_cast<u32>(b->ea)) << 32) | b->physical | (b->sf ? 1ull << 31 : 0);
         if (auto it = blocks.find(store_key); it != blocks.end()) {
-            by_cells.erase(reinterpret_cast<uintptr_t>(b->cells.get()));
-            if (b->native) by_code.erase(reinterpret_cast<uintptr_t>(b->native->code)), drop_far_exits(*b->native), native_went = true;
+            if (b->cells) by_cells.erase(reinterpret_cast<uintptr_t>(b->cells.get()));
+            for (jit::native_block *const n : {b->native.get(), b->led.get()})
+                if (n) by_code.erase(reinterpret_cast<uintptr_t>(n->code)), drop_far_exits(*n), native_went = true;
             graveyard.push_back(std::move(it->second));
             blocks.erase(it);
             ++stats.invalidated_blocks;
@@ -3845,12 +3915,7 @@ bool engine::guest_pc_at(u64 native_pc, u64 &guest_pc) {
             native_pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
             nb = candidate;
     }
-    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
-        jit::native_block *candidate = graveyard[g]->native.get();
-        if (candidate && native_pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
-            native_pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
-            nb = candidate;
-    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) nb = holding(*graveyard[g], native_pc);
     const jit::site *at = nb ? jit::site_at(*nb, native_pc) : nullptr;
     if (at) {
         const jit::native_block::segment sg =
@@ -3879,12 +3944,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         if (pc >= reinterpret_cast<uintptr_t>(candidate->code) && pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
             nb = candidate;
     }
-    for (size_t g = graveyard.size(); !nb && g-- > 0;) {
-        jit::native_block *candidate = graveyard[g]->native.get();
-        if (candidate && pc >= reinterpret_cast<uintptr_t>(candidate->code) &&
-            pc < reinterpret_cast<uintptr_t>(candidate->code) + candidate->code_bytes)
-            nb = candidate;
-    }
+    for (size_t g = graveyard.size(); !nb && g-- > 0;) nb = holding(*graveyard[g], pc);
     const jit::site *at = nb ? jit::site_at(*nb, pc) : nullptr;
     if (!at) {
         lock.unlock();
@@ -4182,8 +4242,8 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
     if (code_looks)
-        std::fprintf(stderr, "[ppc-ci] native code against RAM: %llu looks, %llu words, %llu blocks found old at two looks running\n", static_cast<unsigned long long>(code_looks),
-                     static_cast<unsigned long long>(code_words), static_cast<unsigned long long>(code_old));
+        std::fprintf(stderr, "[ppc-ci] native code against RAM: %llu looks, %llu words, %llu blocks found old at two looks running; %llu times one whose trace was planned over a word that differs now, its code ending before it\n", static_cast<unsigned long long>(code_looks),
+                     static_cast<unsigned long long>(code_words), static_cast<unsigned long long>(code_old), static_cast<unsigned long long>(code_planned));
     std::fprintf(stderr, "[ppc-ci] pages' code dropped (their blocks), by why: icbi %llu (%llu), RAM written %llu (%llu), traces through a dropped page %llu (%llu), "
                          "device cells forgotten %llu (%llu), a block rebuilt for a device %llu (%llu), a mapping gone %llu (%llu)\n",
                  static_cast<unsigned long long>(s.gone_pages[0]), static_cast<unsigned long long>(s.gone_blocks[0]), static_cast<unsigned long long>(s.gone_pages[1]),
