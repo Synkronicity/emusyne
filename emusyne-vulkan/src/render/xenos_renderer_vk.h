@@ -273,6 +273,29 @@ private:
         u64 vs_guards{}, ps_guards{};
         [[nodiscard]] u64 key() const;
     };
+    // A long pixel program's general variant: the one module that is right for all of its draws, its guards, its slots'
+    // conversions and its constants' sizes taken from the draw. Each new set of those is another module to build (Rise of the
+    // Tomb Raider's lighting, 642 steps: a new one for nearly every set of lights, 46% of all its pipelines), too long for the
+    // interpreter to draw meanwhile, so the draw stood waiting 40-200 ms; it draws with the general one until its own is built.
+    // Built behind the program's first and kept in the pack. XBOX360_GENERAL=0: none; 2 (a test's): nothing else drawn with.
+    static constexpr size_t GENERAL_STEPS = 200;
+    static int general_mode();
+    static bool has_general(const XBOX360::XENOS::shader &ps) { return general_mode() && ps.program.steps.size() >= GENERAL_STEPS; }
+    static recipe general_of(recipe r) {
+        r.depth_export &= ~(CONSTANTS_BOUNDED | GUARDS_KNOWN | EARLY_TESTS);
+        r.fetches = {};
+        r.vs_guards = r.ps_guards = 0;
+        return r;
+    }
+    u64 general_asked{}, general_draws{}, general_waits{}, general_waits_ns{};
+    // That variant where the compile threads have built it; asked for, behind what draws wait for, where they do not know it.
+    VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false);
+    // With fast_linking its halves alone, the pipeline linked of them at the draw.
+    void general_halves(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
+    // For a draw past the interpreter's bound, which has to wait: its own or the general one, whichever is there first. Null
+    // where the general one is no sooner to be had than its own. Metal keeps what it compiled of a shader: the general one in one
+    // more state is a few ms there, its own with a new module 100-200.
+    VkPipeline general_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen);
     recipe recipe_of(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen,
                      const std::array<VkFormat, 4> *in_pass) const;
     // A draw's pipeline, its shaders' modules made with it; `in_pass`: for the pass open with those

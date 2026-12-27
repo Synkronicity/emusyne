@@ -1772,6 +1772,10 @@ void print_phase_times();
 }
 
 void xenos_renderer::teardown() {
+    if (general_asked || general_draws)
+        std::fprintf(stderr, "[xenos] general variants of long pixel programs: %llu asked for, %llu draws with one (or with their own less early tests) while "
+                             "their own was built, %llu waits for one, %.1f ms in all\n", static_cast<unsigned long long>(general_asked),
+                     static_cast<unsigned long long>(general_draws), static_cast<unsigned long long>(general_waits), general_waits_ns / 1e6);
     if (!device) return;
     submit_stop();
     complete(true);
@@ -3478,7 +3482,15 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
         report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bit 0 with a pixel shader that exports no depth: ignored, by mode", export_mode);
     if (export_mode & ~1u)
         report_unmodelled("xenos renderer", "SQ_PROGRAM_CNTL PS_EXPORT_MODE bits 1-3: not modelled, by mode", export_mode);
-    return r;
+    return general_mode() == 2 && has_general(*c.ps) ? general_of(r) : r;
+}
+
+int xenos_renderer::general_mode() {
+    static const int mode = [] {
+        const char *e = std::getenv("XBOX360_GENERAL");
+        return e ? std::atoi(e) : 1;
+    }();
+    return mode;
 }
 
 void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators, u32 &param_gen) {
@@ -3549,6 +3561,17 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
             ++link_draws;
             return p;
         }
+        // A long program's general variant (general_mode), linked of its halves where they are there; asked for behind this draw's own.
+        if (has_general(*c.ps)) {
+            const recipe any = general_of(r);
+            const u64 any_key = any.key();
+            const auto there = linked.find(any_key);
+            if (const VkPipeline p = any_key == key ? VK_NULL_HANDLE : there != linked.end() ? there->second.p : linked_pipeline(any, any_key, false)) {
+                ++link_draws, ++general_draws;
+                return p;
+            }
+            if (any_key != key) general_halves(any, *c.vs, *c.ps);
+        }
         // The one without early tests draws the same pixels: whole, where it is at hand.
         if (r.depth_export & EARLY_TESTS) {
             recipe plain = r;
@@ -3571,6 +3594,12 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         plain_key = plain.key();
         if (const auto found = pipelines.find(plain_key); found != pipelines.end()) plain_pipeline = found->second;
     }
+    // A long program's general variant: the same pixels too, whatever this draw's guards, conversions and constants.
+    const bool general = async && has_general(*c.ps);
+    const recipe any = general ? general_of(r) : recipe{};
+    const u64 any_key = general ? any.key() : 0;
+    if (general && !plain_pipeline && any_key != key)
+        if (const auto found = pipelines.find(any_key); found != pipelines.end()) plain_pipeline = found->second;
     // One a compile thread is building is waited for a moment only where the draw would be left out. With the interpreter
     // it is drawn meanwhile: a pipeline takes tens to hundreds of ms to build, so the moment ended without it for nearly
     // every draw, and each draw of a state being built waited one (2 ms asked last 13-16 ms on Windows: five draws of
@@ -3593,11 +3622,19 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         // The pack keeps its recipe from now, not from the draw that takes the pipeline: a state drawn for less time than
         // its pipeline takes to build was never taken, and met again unbuilt at every start.
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
-        if (plain_pipeline) return plain_pipeline;
+        if (plain_pipeline) {
+            general_draws += general;
+            return plain_pipeline;
+        }
         if (r.depth_export & EARLY_TESTS) {
             bool plain_not_ready = false;
             if (const VkPipeline p = pack_take(plain_key, true, plain_not_ready)) return pipelines[plain_key] = p;
         }
+        if (general && any_key != key)
+            if (const VkPipeline p = pack_general(any, *c.vs, *c.ps)) {
+                ++general_draws;
+                return pipelines[any_key] = p;
+            }
         pipeline_not_ready = true;
         return VK_NULL_HANDLE;
     }
@@ -9177,7 +9214,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     // compile thread has begun it.
                     const auto from = std::chrono::steady_clock::now();
                     interpreted = false;
-                    own_pipeline = pipeline(c, interpolators, param_gen, error);
+                    own_pipeline = general_waited(c, interpolators, param_gen);
+                    if (!own_pipeline) own_pipeline = pipeline(c, interpolators, param_gen, error);
                     if (!own_pipeline) return fail(error.c_str());
                     ++job_now.costly;
                     if (++interp_costly <= 20) {
