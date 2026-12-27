@@ -631,7 +631,7 @@ struct engine {
     // XBOX360_JIT_CODE_CHECK=1 (a test's): once a second every native block's words against RAM. Those that differ at two looks
     // running are old code that nothing dropped (at one: a store whose icbi is still to come). Said, and counted for the end.
     void check_code();
-    u64 code_checked_at{}, code_looks{}, code_words{}, code_old{};
+    u64 code_checked_at{}, code_looks{}, code_words{}, code_old{}, code_planned{};
     // By linear page, those whose traces run on into it, for a change of the MMU's (mapping_gone).
     std::unordered_map<u32, std::unordered_set<u64>> runs_into;
     // The instructions a queued compile's trace holds (physical address -> its job's store key), until it is adopted: a

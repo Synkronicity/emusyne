@@ -2915,15 +2915,23 @@ void engine::check_code() {
     for (auto &[key, b] : blocks) {
         if (!b->native) continue;
         code_words += b->made_of.size();
+        bool planned = false;
         for (const auto &[at, word] : b->made_of) {
             const u32 holds = u32{ram[at]} << 24 | u32{ram[at + 1]} << 16 | u32{ram[at + 2]} << 8 | ram[at + 3];
             if (holds == word) continue;
+            // A word of the trace as planned, past the instruction the compile ended before: none of its code is of it.
+            if (std::ranges::none_of(b->native->segments, [&](const auto &g) { return at - g.physical < 4 * g.n; })) {
+                planned = true;
+                continue;
+            }
             if (b->differed + 1 == code_looks && ++code_old <= 60)
-                std::fprintf(stderr, "[ppc-ci] OLD CODE: the native block at %016llx (physical %08x) was made of %08x at %08x, where RAM holds %08x for two looks now\n",
-                             static_cast<unsigned long long>(b->ea), b->physical, word, at, holds);
+                std::fprintf(stderr, "[ppc-ci] OLD CODE: the native block at %016llx (physical %08x) (%s, %zu segments) was made of %08x at %08x, where RAM holds %08x for two looks now\n",
+                             static_cast<unsigned long long>(b->ea), b->physical, b->native->first ? "its first code" : "a trace", b->native->segments.size(), word, at, holds);
             b->differed = code_looks;
+            planned = false;
             break;
         }
+        code_planned += planned;
     }
 }
 
@@ -3094,8 +3102,9 @@ void engine::adopt() {
             for (const auto &[page, generation] : d.pages) trace_cover[page].insert(d.store_key);
         if (d.nb)
             for (const auto &[page, holds] : d.mappings) runs_into[page].insert(d.store_key);
+        const bool made = d.nb != nullptr;
         note_compiled(b, std::move(d.nb), d.ended_at);
-        if (b->native) b->made_of = std::move(d.made_of), b->differed = 0;
+        if (made) b->made_of = std::move(d.made_of), b->differed = 0; // (refused: its first code stays, of the words it was made of)
         if (b->native && b->cells) b->cells[0].p.entry.unused = HOT - 1;
     }
 }
@@ -4233,8 +4242,8 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
     if (code_looks)
-        std::fprintf(stderr, "[ppc-ci] native code against RAM: %llu looks, %llu words, %llu blocks found old at two looks running\n", static_cast<unsigned long long>(code_looks),
-                     static_cast<unsigned long long>(code_words), static_cast<unsigned long long>(code_old));
+        std::fprintf(stderr, "[ppc-ci] native code against RAM: %llu looks, %llu words, %llu blocks found old at two looks running; %llu times one whose trace was planned over a word that differs now, its code ending before it\n", static_cast<unsigned long long>(code_looks),
+                     static_cast<unsigned long long>(code_words), static_cast<unsigned long long>(code_old), static_cast<unsigned long long>(code_planned));
     std::fprintf(stderr, "[ppc-ci] pages' code dropped (their blocks), by why: icbi %llu (%llu), RAM written %llu (%llu), traces through a dropped page %llu (%llu), "
                          "device cells forgotten %llu (%llu), a block rebuilt for a device %llu (%llu), a mapping gone %llu (%llu)\n",
                  static_cast<unsigned long long>(s.gone_pages[0]), static_cast<unsigned long long>(s.gone_blocks[0]), static_cast<unsigned long long>(s.gone_pages[1]),
