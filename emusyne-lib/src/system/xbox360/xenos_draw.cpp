@@ -2027,7 +2027,8 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             if (mip_count && !copy_memory(ram, ram_size, mip_address, mip_bytes, out, out.texture_mips[slot], "a texture's mips", why, why_size))
                 return false;
             // The renderer's from this draw on; the least recently used dropped past the limit.
-            const u64 decoded = u64{width} * height * faces * host_texel_bytes(format) * (mip_count ? 4 : 3) / 3;
+            const u32 bc = idx->blocks ? texture_bc(format) : 0;
+            const u64 decoded = (u64{width} * height * faces * host_texel_bytes(format) * (mip_count ? 4 : 3) / 3) >> (!bc ? 0 : bc == 1 || bc == 4 ? 3 : 2);
             idx->hold(key, decoded);
             ++idx->textures_copied, idx->texture_bytes_copied += bytes + mip_bytes;
             continue;

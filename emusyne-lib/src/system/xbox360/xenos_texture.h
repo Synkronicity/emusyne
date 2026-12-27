@@ -129,6 +129,12 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 // each component widened to 8 bits by repeating its high bits; 5:6:5 and 6:5:5 read blue as alpha. `pitch` in texels. Those
 // beyond `size` decode as zero words.
 void decode_packed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 width, u32 height, u32 endian, bool tiled, u32 *out);
+// The BC format (BC1 to BC5) a compressed one's blocks are, once untiled and swapped, texel for texel as decode_compressed's: red
+// alone (DXT5A) and red and green (DXN) with 0 for the rest and alpha 1. 0: none (DXT3A, CTX1), or not at the chip's precision (the
+// "as 16:16:16:16" ones, filtered at 16 bits).
+[[nodiscard]] constexpr u32 texture_bc(u32 format) {
+    return format == TF_DXT1 ? 1 : format == TF_DXT2_3 ? 2 : format == TF_DXT4_5 ? 3 : format == TF_DXT5A ? 4 : format == TF_DXN ? 5 : 0;
+}
 // The bytes a texel takes in the renderer's image of a texture decoded from RAM: 8 and 8:8 as they are (R8, R8G8), "as 16:16:16:16"
 // 16 bits a component, the 16-bit normalised formats' floats twice the source, 2:10:10:10's and 10:11:11's four floats, else 4.
 [[nodiscard]] constexpr u32 host_texel_bytes(u32 format) {
@@ -178,6 +184,9 @@ struct mip_level {
 // of `width` x `height`, rounded down to the format's block (`block`: 4 a compressed format's, else 1);
 // false where the level is not in the tail (its smaller side over 16).
 bool packed_place(u32 width, u32 height, u32 level, u32 block, u32 &x, u32 &y);
+// The blocks of the `width` x `height` texels from (x, y) on (at a block's corner), untiled, their words swapped, row by row
+// into `out` without gaps. Blocks beyond `size` are zero, as decode_compressed's.
+void untile_blocks(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 x, u32 y, u32 width, u32 height, u32 endian, bool tiled, u8 *out);
 constexpr u32 MAX_MIP_LEVELS = 13;
 // Levels 1 up to `max_level` (dword 4 bits 6-9), into `out` (level 1 first; those stored on their own,
 // then a packed tail's after level 0, all at the tail's offset, each at its place); their count. A

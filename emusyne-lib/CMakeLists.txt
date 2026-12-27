@@ -385,6 +385,7 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360_bus.h"
         "src/system/xbox360/xbox360_memory.cpp"
         "src/system/xbox360/xbox360_dvd.cpp"
+        "src/system/xbox360/xbox360_titles.cpp"
         "src/system/xbox360/xbox360_hdd.cpp"
         "src/system/xbox360/xbox360_settings.h"
         "src/system/xbox360/xbox360_settings.cpp"

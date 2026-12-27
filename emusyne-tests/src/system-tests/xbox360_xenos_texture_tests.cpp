@@ -218,6 +218,40 @@ void pictures_and_flipbooks() {
     }
 }
 
+// The blocks as a host's BC image takes them, row by row without gaps and swapped: decoded as they lie there, the texels of the
+// texture's own decode, at a packed tail's place, under a block's size and past the end of its bytes.
+void blocks_untiled() {
+    u32 seed = 4242;
+    const auto next = [&seed] { return seed = seed * 1664525u + 1013904223u; };
+    struct shape { u32 format, pitch, x, y, width, height, endian; bool tiled; };
+    const shape shapes[] = {{TF_DXT1, 128, 0, 0, 128, 128, 1, true}, {TF_DXT1, 64, 0, 0, 60, 33, 2, false}, {TF_DXT1, 32, 16, 0, 16, 16, 1, true},
+                            {TF_DXT1, 32, 4, 8, 2, 1, 1, true},      {TF_DXT2_3, 256, 0, 0, 200, 120, 1, true}, {TF_DXT4_5, 128, 0, 0, 128, 64, 1, true},
+                            {TF_DXT4_5, 32, 8, 16, 7, 5, 3, true},   {TF_DXN, 256, 0, 0, 200, 120, 1, true},    {TF_DXT5A, 64, 0, 0, 64, 64, 2, true},
+                            {TF_DXT5A, 32, 0, 0, 1, 1, 0, false}};
+    for (const shape &t : shapes)
+        for (const bool cut : {false, true}) {
+            check(texture_bc(t.format) != 0, "a format a host has blocks for");
+            std::vector<u8> mem(compressed_bytes(t.format, t.pitch, t.y + t.height, t.tiled) / (cut ? 2 : 1));
+            for (u8 &b : mem) b = static_cast<u8>(next() >> 24);
+            const u32 w = t.x + t.width, h = t.y + t.height, across = (t.width + 3) / 4, down = (t.height + 3) / 4;
+            std::vector<u32> whole(size_t{w} * h), again(size_t{t.width} * t.height);
+            decode_compressed(t.format, mem.data(), mem.size(), t.pitch, w, h, t.endian, t.tiled, whole.data());
+            std::vector<u8> blocks(((size_t{across} * down) << block_bytes_log2(t.format)) + 16, 0xa5);
+            untile_blocks(t.format, mem.data(), mem.size(), t.pitch, t.x, t.y, t.width, t.height, t.endian, t.tiled, blocks.data());
+            decode_compressed(t.format, blocks.data(), blocks.size() - 16, across * 4, t.width, t.height, 0, false, again.data());
+            bool same = true, clear = true;
+            for (u32 y = 0; y < t.height; ++y)
+                for (u32 x = 0; x < t.width; ++x) same &= again[size_t{y} * t.width + x] == whole[size_t{t.y + y} * w + t.x + x];
+            for (u32 i = 0; i < 16; ++i) clear &= blocks[blocks.size() - 16 + i] == 0xa5;
+            char what[120];
+            std::snprintf(what, sizeof what, "format %u, %ux%u at (%u,%u)%s: its blocks untiled", t.format, t.width, t.height, t.x, t.y, cut ? ", half its bytes" : "");
+            check(same, what);
+            check(clear, "nothing written past the last block");
+        }
+    for (const u32 none : {TF_DXT3A, TF_CTX1, TF_DXT1_AS_16_16_16_16, TF_DXT2_3_AS_16_16_16_16, TF_DXT4_5_AS_16_16_16_16, TF_8_8_8_8})
+        check(texture_bc(none) == 0, "a format decoded by the CPU");
+}
+
 void dxt1_three_colours() {
     // Colour 0 below colour 1: index 2 the mean, 3 transparent black.
     const u32 words[2] = {0x001Fu | (0xF800u << 16), 0xE4E4E4E4u};
@@ -299,6 +333,7 @@ void volume_slices() {
 int main() {
     for (u32 endian = 0; endian < 4; ++endian) dxt1_four_colours(endian);
     texels_and_the_rest();
+    blocks_untiled();
     packed_sixteen();
     used_once();
     pictures_and_flipbooks();

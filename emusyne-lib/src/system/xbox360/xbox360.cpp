@@ -4729,6 +4729,7 @@ u64 core::park(u32 t) {
 void core::scan_code_page(u32 page) {
     const u64 base = u64{page} << 12;
     if (!ram || base + 0x1000 > RAM_SIZE) return;
+    if (!title_fixes.empty()) apply_title_fixes(page);
     if (static const char *off = test_env("XBOX360_BARRIERS"); core_mode && !(off && *off == '0'))
         for (u64 at = base; at < base + 0x1000; at += 4) {
             u32 loop = 0;
@@ -6340,6 +6341,8 @@ u32 core::finish_frame() {
                 }
             }
     }
+    if (!title_fixes.empty() && frames == title_fixes_from + 7200 && !title_fixes_made.load(std::memory_order_relaxed))
+        std::fprintf(stderr, "[xbox360] title %08X: none of its fixes is in its code two minutes after its disc came: another version of it, or that code has not run\n", disc_title_id);
     if (test_env("XBOX360_TRAP")) arm_traps();
     // XBOX360_DROP_AT=frame,address (a test's): the native code that holds the instruction there dropped once, as where the machine
     // puts a call of its own into the guest's code; the word stays. (What a wait loop found at a bad moment costs, at the same moment

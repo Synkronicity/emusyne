@@ -42,6 +42,7 @@
 #include "xbox360_settings.h"
 #include "xbox360_smc.h"
 #include "xbox360_soc.h"
+#include "xbox360_titles.h"
 #include "usb/xbox360_controller.h"
 
 // The Xbox 360, first board (Xenon): low-level, so far up to the second boot stage. The CPU runs
@@ -635,8 +636,8 @@ struct core final : jsm_system {
     u64 park(u32 t);
     // A sleep inside a run, `ticks` long: kept out of the run's busy time; its cycles at 3.2 GHz.
     u64 slept(u32 t, u64 ticks);
-    // The CI's first block from a physical page (PPC::CI::machine::code_page_first): the waits found by
-    // pattern there get their parks.
+    // The CI's first look at a physical page's code (PPC::CI::machine::code_page_first): the title's fixes to
+    // its code go in, and the waits found by pattern there get their parks.
     void scan_code_page(u32 page);
     bool free_ready() const;
     u64 live_time_base(PPC::core &c);
@@ -1179,6 +1180,11 @@ struct core final : jsm_system {
     i32 title_drive_timing{-1};
     i32 drive_timing_mode{1};
     u32 disc_title_id{};
+    // The fixes to its code (titles[], xbox360_titles.cpp).
+    std::span<const title_fix> title_fixes;
+    std::atomic<u32> title_fixes_made{};
+    u64 title_fixes_from{}; // the frame its disc came at
+    void apply_title_fixes(u32 page);
     void apply_drive_timing();
     bool stop_reported{};
     bool io_described{};
