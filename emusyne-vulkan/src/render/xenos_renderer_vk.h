@@ -85,6 +85,16 @@ struct xenos_renderer {
     [[nodiscard]] u64 submissions_made() const { return submissions; }
     [[nodiscard]] u64 submissions_completed() const { return completed; }
     size_t queued_behind{};
+    // The batches handed over whose jobs have not begun, oldest first (their hand-over puts them in, their job takes them out):
+    // what look_further goes through. Nobody writes to a batch between the two.
+    struct {
+        struct one {
+            std::shared_ptr<const XBOX360::XENOS::command_list> commands;
+            bool looked{};
+        };
+        std::mutex lock;
+        std::deque<one> batches;
+    } coming;
     // Where a retired batch's resolves are written: the CP's view of RAM (set before each batch).
     const XBOX360::XENOS::cp_port *memory{};
     // A word for RAM (as RAM holds it) once every batch submitted so far has retired: at once
@@ -369,12 +379,22 @@ private:
     VkPipeline pack_built(u64 key);
     [[nodiscard]] u64 pack_builds() const; // how many those threads have built (no lock)
     // A half from the pack's threads, or nothing; `ask`: queued in front where it is not known.
-    VkPipeline pack_half(const recipe &r, part which, VkRenderPass pass, u32 unblended, bool ask);
+    VkPipeline pack_half(const recipe &r, part which, VkRenderPass pass, u32 unblended, bool ask, bool behind = false);
     // A batch's draws whose pipelines are new, before it is recorded: each to the front of the pack's
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
     // taken from the threads as the pack's (pack_take).
-    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr);
+    // `behind` (here, in pack_half and in interp_queue): a later batch's, behind what draws already wait for.
+    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr, bool behind = false);
+    // The pipelines of the batches still to come (coming) asked for, each batch once: on the worker, where a batch asked for new
+    // ones itself and while a draw waits for one. A new scene's batches each met a state of the interpreter's not built yet, and
+    // waited for theirs one after the other (three times 200 ms in a pause of 870, Dragon's Dogma's opening on Metal). Where their state is dynamic: not, until it is timed
+    // there (XBOX360_LOOK_FURTHER=1 or 0: on or off).
+    void look_further();
+    // Waits `ms` at most, the pack's lock `held`, until `there`: let go every 4 ms to look further, for what was handed over since.
+    template<typename There>
+    bool pack_wait(std::unique_lock<std::mutex> &held, u32 ms, const There &there);
+    u64 looked_further{}; // batches
     // A draw's own pipeline where it is made already; nothing is changed or asked for (another thread may ask while the worker
     // makes no pipeline).
     VkPipeline pipeline_there(const XBOX360::XENOS::render_command &c) const;
@@ -522,7 +542,7 @@ private:
     // The interpreter's pipeline for a recipe's state (interp_recipe's) queued on the pack's threads
     // (`ahead`: at the front, a draw waiting on it soon); false where they have it already or it cannot
     // be made. On the worker (it makes the state's render pass).
-    bool interp_queue(const recipe &state, bool ahead);
+    bool interp_queue(const recipe &state, bool ahead, bool behind = false);
     u64 interp_prebuilt{}, interp_seeded{}, interp_left_out{};
     // The interpreter's pipelines are the same for every game: one cache of theirs, saved beside the games' (interp_cache_path),
     // and the states many games draw with built before the machine starts (wait_interp), behind the shader pop-up's progress bar,
