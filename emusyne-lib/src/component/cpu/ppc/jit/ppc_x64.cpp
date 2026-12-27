@@ -449,6 +449,7 @@ struct tier {
     const layout &L;
     const trace &t;
     const bool sf, free;
+    const bool wakes; // a store-conditional that stored calls PPC::store_wake
     held_workspace holding;
     workspace &w = *holding.at;
     assembler &a = w.a;
@@ -496,7 +497,7 @@ struct tier {
     const u8 segment;
 
     tier(const layout &l, const trace &tr, bool mode64, bool free_layout)
-        : L(l), t(tr), sf(mode64), free(free_layout), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {
+        : L(l), t(tr), sf(mode64), free(free_layout), wakes(tr.sites_into ? tr.wakes : PPC::store_wake_mask != nullptr), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {
         if (!t.first) w.met.clear(), w.last.fill(0);
     }
 
@@ -1593,13 +1594,12 @@ struct tier {
         a.alu(CMP, true, RDX, at(CPU, L.reserve_ea));
         a.jcc(CC_NE, fail);
         a.movbe_load(dword ? 8 : 4, RAX, at(CPU, L.reserve_value));
-        const bool wake = PPC::store_wake_mask != nullptr;
         a.mov(dword, value, v), a.bswap(dword, value);
         note_site(index);
         a.lock_cmpxchg(dword, m, value);
         a.setcc(CC_E, stored);
         a.bind(fail);
-        if (wake) {
+        if (wakes) {
             // A thread parked on a polled word is woken (PPC::store_wake), while any is.
             label &resume = make_label();
             cold &c = later([this, &resume] {
@@ -3930,11 +3930,12 @@ void first_sites(native_block &b) {
     const std::unique_ptr<u32[]> from = std::move(b.source);
     trace t;
     i32 runs = 0;
-    t.first = &runs, t.sites_into = &b.sites;
+    t.first = &runs, t.sites_into = &b.sites, t.wakes = from[0] >> 31;
+    const u32 count = from[0] & 0x7fffffff;
     trace_segment &g = t.segments.emplace_back();
     g.ea = b.ea, g.physical = b.physical;
-    g.words.assign(&from[1], &from[1] + from[0]);
-    for (u32 i = 0; i < from[0]; ++i) g.io.push_back(from[1 + from[0] + i / 32] >> (i & 31) & 1);
+    g.words.assign(&from[1], &from[1] + count);
+    for (u32 i = 0; i < count; ++i) g.io.push_back(from[1 + count + i / 32] >> (i & 31) & 1);
     u32 bytes = 0;
     compile_trace_x64(*first_layout, t, b.sf, &bytes, true);
     if (bytes != b.code_bytes) {
@@ -4062,7 +4063,7 @@ kept:
         const trace_segment &g = t.segments[0];
         const u32 count = static_cast<u32>(g.words.size());
         b.source = std::make_unique<u32[]>(1 + count + (count + 31) / 32);
-        b.source[0] = count;
+        b.source[0] = count | (c.wakes ? 1u << 31 : 0);
         std::memcpy(&b.source[1], g.words.data(), 4 * count);
         for (u32 i = 0; i < count; ++i)
             if (g.io[i]) b.source[1 + count + i / 32] |= 1u << (i & 31);

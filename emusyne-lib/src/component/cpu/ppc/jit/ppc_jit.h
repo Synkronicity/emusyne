@@ -315,6 +315,7 @@ struct trace {
     i32 *first{};
     u8 first_exit{};
     std::vector<site> *sites_into{}; // (first_sites: its fault sites wanted, not its code)
+    bool wakes{};                    // (and whether that code calls PPC::store_wake after its stores: the machine may have turned it on since)
 };
 // The longest side tail (instructions, its branch included).
 constexpr u32 SIDE_TAIL_MAX = 8;

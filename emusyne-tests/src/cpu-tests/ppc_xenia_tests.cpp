@@ -1146,6 +1146,14 @@ struct fuzzer {
     std::string run(const program &p, bool &nan, u64 *ran = nullptr) {
         env &e = shared();
         nan = false;
+        // Some first code made before the machine turned the stores' wake on, and asked for its fault sites after.
+        struct wake_option {
+            std::atomic<u32> *const mask = PPC::store_wake_mask;
+            void set(bool on) const { PPC::store_wake_mask = on ? mask : nullptr; }
+            ~wake_option() { set(true); }
+        } const option;
+        const bool off = first && p.state % 3 == 0;
+        option.set(!off);
         test_memory ref_memory;
         PPC::core ref;
         registers(p, ref);
@@ -1220,7 +1228,10 @@ struct fuzzer {
         }
         const host_rounding rounding(0);
         std::string problem;
-        if (!enter(got, *nb) && !faulted) {
+        option.set(true);
+        const bool came_out = enter(got, *nb);
+        option.set(!off);
+        if (!came_out && !faulted) {
             char text[160];
             std::snprintf(text, sizeof text, "    native code faulted at +%#llx%s\n",
                           static_cast<unsigned long long>(fault_pc - reinterpret_cast<u64>(nb->code)), sites_missing ? " (no site there)" : "");
