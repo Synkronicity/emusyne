@@ -1812,6 +1812,7 @@ bool core::request_capture(const char *path, u32 frames, bool pictures) {
     std::snprintf(capture_path, sizeof capture_path, "%s", path);
     capture_frames = frames;
     capture_pictures = pictures;
+    capture_flip.store(0, std::memory_order_relaxed);
     capture_running.store(true, std::memory_order_relaxed);
     capture_asked.store(true, std::memory_order_release);
     return true;
@@ -1828,13 +1829,13 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     // XBOX360_CAPTURE_EVERY=every,frames[,offset] (a test aid): a frontend's capture of `frames` frames asked for at
     // `offset` into every `every` frames, as the headless runner asks for its last pictures' (kc_<frame>.x3d in the
     // working folder): what a capture does to the pictures round it, many times in one run.
-    static const std::array<u64, 3> capture_test = [] {
-        std::array<u64, 3> v{};
+    // A fourth number, 1: the game's own pictures, as the frontend asks for them.
+    static const std::array<u64, 4> capture_test = [] {
+        std::array<u64, 4> v{};
         if (const char *e = test_env("XBOX360_CAPTURE_EVERY")) {
             char *end{};
             v[0] = std::strtoull(e, &end, 10);
-            if (*end == ',') v[1] = std::strtoull(end + 1, &end, 10);
-            if (*end == ',') v[2] = std::strtoull(end + 1, &end, 10);
+            for (size_t i = 1; i < v.size() && *end == ','; ++i) v[i] = std::strtoull(end + 1, &end, 10);
         }
         return v;
     }();
@@ -1864,7 +1865,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
         capture_test_last = now;
         char path[64];
         std::snprintf(path, sizeof path, "kc_%llu.x3d", static_cast<unsigned long long>(now));
-        request_capture(path, static_cast<u32>(capture_test[1]));
+        request_capture(path, static_cast<u32>(capture_test[1]), capture_test[3] != 0);
     }
     // A frontend's capture asked for: a dump from the next frame (any dump running ends first).
     if (capture_asked.exchange(false, std::memory_order_acquire)) {
@@ -1881,6 +1882,7 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
                              static_cast<unsigned long long>(now + capture_frames), capture_path);
             dumper = std::move(d);
             dumper->frontend = true;
+            dumper->waiting = capture_pictures, dumper->waiting_from = now;
         } else {
             finished(true, error.c_str());
         }
@@ -1917,10 +1919,28 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     const bool test_pause = pause_test[0] && now >= pause_test[0] && (now + pause_test[0] - pause_test[2] % pause_test[0]) % pause_test[0] < pause_test[1];
     // A dump running: nothing kept on the GPU (its replay reads RAM as the dump has it), the kept
     // resolves put into RAM as it begins.
-    if (const bool paused = !!dumper || test_pause; keep_resolves && paused != keep_paused) {
+    if (const bool paused = (dumper && dumper->wanted(now)) || test_pause; keep_resolves && paused != keep_paused) {
         keep_paused = paused;
         if (test_pause && keep_paused) std::fprintf(stderr, "[xenos CP] frame %llu: keeping paused (XBOX360_KEEP_PAUSE)\n", static_cast<unsigned long long>(now));
         if (keep_paused && !release_kept(0, ~0u, why, why_size, 1)) return false;
+    }
+    const auto picture_ended = [&] {
+        return last_resolve.second && dumper->ends.resolved({file[CTX::RB_COPY_DEST_BASE] & 0x1ffff000u, last_resolve.second, file[CTX::RB_COPY_CONTROL] & 7});
+    };
+    if (dumper && dumper->waiting) {
+        // Until a picture of the game's ends: the capture's first packet is the next one's first.
+        const u64 count = flips.load(std::memory_order_acquire);
+        dumper->ends.flipped(count, front_address.load(std::memory_order_relaxed), front_bytes.load(std::memory_order_relaxed));
+        last_resolve = {};
+        const bool ran = draw_packet(initiator, dma_base, dma_size, why, why_size);
+        const bool ended = picture_ended();
+        if (ended || now >= dumper->waiting_from + dump_writer::LEARN_WAIT) {
+            dumper->waiting = false;
+            // (The picture just ended has its flip before the first captured one's.)
+            capture_flip.store(count + (ended ? 2 : 1), std::memory_order_release);
+            if (!ended) std::fprintf(stderr, "[xenos dump] %s: where the game's pictures end is not known: it begins within one\n", dumper->path.c_str());
+        }
+        return ran;
     }
     if (!dumper || !dumper->wanted(now)) return draw_packet(initiator, dma_base, dma_size, why, why_size);
     if (!dumper->seeded) {
@@ -2013,7 +2033,15 @@ bool core::draw(u32 initiator, u32 dma_base, u32 dma_size, char *why, size_t why
     }
     last_resolve = {};
     const bool ran = draw_packet(initiator, dma_base, dma_size, why, why_size);
+    if (dumper->pictures && picture_ended()) dumper->note_picture(++dumper->pictures_done);
     dumper->finish(port.ram, port.ram_size, ran, why, owned);
+    if (dumper->pictures && dumper->pictures_done >= dumper->pictures) {
+        std::fprintf(stderr, "[xenos dump] %s: %u pictures, %llu events\n", dumper->path.c_str(), dumper->pictures_done,
+                     static_cast<unsigned long long>(dumper->events));
+        if (dumper->frontend) finished(false, dumper->path.c_str());
+        dumper.reset();
+        return ran;
+    }
     if (leave_owned && last_resolve.second && u64{last_resolve.first} + last_resolve.second <= port.ram_size && log.active())
         dump_written.push_back({last_resolve.first, last_resolve.second, 0, false});
     return ran;

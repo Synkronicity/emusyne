@@ -575,7 +575,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
             if (o.resolve_done && ((info >> 7) & 0x3f) == 6 && front_picture(ram, base, pitch, height, rgba)) {
                 if ((info >> 24) & 1)
                     for (u32 &px : rgba) px = (px & 0xff00ff00u) | (px & 0xff) << 16 | (px >> 16 & 0xff);
-                o.resolve_done(n, e.frame, base, pitch, height, e.front && base == e.front, rgba);
+                o.resolve_done(n, e.frame, base, pitch, height, e.picture || (e.front && base == e.front), rgba);
             }
         } else {
             // A draw's number as the extent log and the target dumps count it (none where it was not captured).

@@ -55,34 +55,41 @@ struct x360_picture {
     std::vector<u32> rgba;
 };
 
-// The pictures the window showed while a capture ran, in order, written beside it as it ends (<capture>_shown1.png, ...): what the
-// live run made of them, to compare a replay's with. The last ones only, where the game goes on showing them.
+// A capture's pictures as the window showed them, written beside it (<capture>_shown1.png, ...): what the live run made of them,
+// to compare a replay's with. Each by the flip that showed it.
 struct x360_live_pictures {
     static constexpr size_t MOST = 8;
     std::vector<x360_picture> pictures;
-    u64 sequence{};
+    u64 sequence{}, flips{};
     std::thread writer;
     ~x360_live_pictures() { if (writer.joinable()) writer.join(); }
-    void start() { pictures.clear(), sequence = 0; }
-    void look(xenos_host_renderer &renderer) {
+    void start() { pictures.clear(), sequence = flips = 0; }
+    // From the flip `first` (0: not known yet) on, `count` of them.
+    void look(xenos_host_renderer &renderer, u64 first, u32 count) {
+        if (!first || all(first, count)) return;
         host_shown_display shown;
         if (!renderer.acquire_display(shown)) return;
         if (shown.sequence != sequence) {
             sequence = shown.sequence;
             x360_picture p;
-            // (One is composed at each scan-out, the game's picture new or not.)
-            if (renderer.read_display(shown.slot, p.rgba, p.width, p.height) && (pictures.empty() || p.rgba != pictures.back().rgba)) {
+            // (One is composed at each scan-out in some modes, the game's picture new or not.)
+            if (shown.flips >= first && shown.flips < first + count && shown.flips != flips && renderer.read_display(shown.slot, p.rgba, p.width, p.height)) {
+                flips = shown.flips;
+                p.label = std::to_string(flips - first + 1);
                 if (pictures.size() >= MOST) pictures.erase(pictures.begin());
                 pictures.push_back(std::move(p));
+            } else if (shown.flips >= first + count) {
+                flips = shown.flips; // (the last ones skipped by the window)
             }
         }
         renderer.release_display(shown.slot);
     }
+    [[nodiscard]] bool all(u64 first, u32 count) const { return flips + 1 >= first + count; }
     void write(const fs::path &capture) {
         if (writer.joinable()) writer.join();
         writer = std::thread([base = fs::path(capture).replace_extension().string(), all = std::move(pictures)] {
             for (size_t i = 0; i < all.size(); ++i) {
-                const std::string path = base + "_shown" + std::to_string(i + 1) + ".png";
+                const std::string path = base + "_shown" + all[i].label + ".png";
                 if (!stbi_write_png(path.c_str(), static_cast<int>(all[i].width), static_cast<int>(all[i].height), 4, all[i].rgba.data(),
                                     static_cast<int>(all[i].width * 4)))
                     std::fprintf(stderr, "[x360-capture] %s could not be written\n", path.c_str());
@@ -111,6 +118,8 @@ struct x360_inspector_state {
     // The machine's captures counted when this one was asked (XENOS::core::capture_finished).
     bool capturing{};
     u64 capture_seen{};
+    u32 capture_frames{};
+    double capture_ended{}; // the machine has counted it: its last pictures are on their way to the window
     bool by_hotkey{};      // the capture running is a hotkey's: how it went is the console menu's note too
     x360_live_pictures live;
     const void *machine{}; // the one all this is of: another game's starts afresh
@@ -220,6 +229,7 @@ void imgui_emusyne_app::render_x360_inspector() {
     const auto capture = [&](u32 frames) {
         const std::string base = fsys->numbered_dump_base(root.string(), {".x3d"});
         s.capture_seen = cp.capture_finished.load(std::memory_order_acquire);
+        s.capture_frames = frames, s.capture_ended = 0;
         s.live.start();
         return s.capturing = cp.request_capture((base + ".x3d").c_str(), frames, true);
     };
@@ -236,9 +246,13 @@ void imgui_emusyne_app::render_x360_inspector() {
         else note("A capture is running already");
     }
 
-    if (s.capturing && x360_host_renderer) s.live.look(*x360_host_renderer);
-    // A capture asked for: done once the machine counts it.
-    if (s.capturing && cp.capture_finished.load(std::memory_order_acquire) != s.capture_seen) {
+    const u64 flip = cp.capture_flip.load(std::memory_order_acquire);
+    if (s.capturing && x360_host_renderer) s.live.look(*x360_host_renderer, flip, s.capture_frames);
+    // A capture asked for: done once the machine counts it, and its pictures have been shown (or a second later).
+    const bool counted = s.capturing && cp.capture_finished.load(std::memory_order_acquire) != s.capture_seen;
+    if (counted && !s.capture_ended) s.capture_ended = ImGui::GetTime();
+    if (counted && (!x360_host_renderer || !flip || cp.capture_failed.load(std::memory_order_relaxed) || s.live.all(flip, s.capture_frames) ||
+                    ImGui::GetTime() > s.capture_ended + 1)) {
         s.capturing = false;
         const std::string result = cp.capture_result;
         if (cp.capture_failed.load(std::memory_order_relaxed)) {

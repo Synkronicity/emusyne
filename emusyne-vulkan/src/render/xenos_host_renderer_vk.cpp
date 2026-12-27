@@ -189,6 +189,7 @@ i32 xenos_host_renderer::claim_display(const X::present_request &r) {
 void xenos_host_renderer::publish(i32 slot, const flip &f) {
     display_record &d = displays[slot];
     d.sequence = f.sequence;
+    d.flips = f.flips;
     d.due = f.due;
     d.waiting = false;
     d.shown = false;
@@ -461,6 +462,7 @@ bool xenos_host_renderer::acquire_display(host_shown_display &shown, u64 due_by)
     ++d.held;
     shown = {static_cast<u32>(chosen), d.sequence, d.image.generation, d.image.texture, d.image.memory_fd, d.image.memory_size,
              d.image.memory_type, d.image.device_uuid, d.image.width, d.image.height, host_shown_display::sixths_one};
+    shown.flips = d.flips;
     return true;
 }
 
