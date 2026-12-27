@@ -1495,13 +1495,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     const compile_timer timed{compile_ns};
     const u8 *ram = m.ram(m.opaque);
     if (!ram) return nullptr;
-    if (m.code_page_first) {
-        const u32 page = physical >> 12;
-        std::atomic<u64> &w = built_pages[page >> 6];
-        const u64 bit = 1ull << (page & 63);
-        if (!(w.load(std::memory_order_relaxed) & bit) && !(w.fetch_or(bit, std::memory_order_acq_rel) & bit)) m.code_page_first(m.opaque, page);
-        std::atomic_thread_fence(std::memory_order_seq_cst); // (holds_code)
-    }
+    note_built(physical >> 12);
     // Real mode in 64-bit mode: a keyed block, built at the key-folded address (its low word: the
     // caller's PC folds, or is below 4 GB), its branches and exits carrying the entry PC's key.
     const bool keyed = sf && !(c.regs.msr & MSR_IR) && m.fold_keys;
@@ -2566,6 +2560,15 @@ void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
 
 void engine::chain_fpcr_back() { set_host_fpcr(tls.fpcr); }
 
+// A page about to have code built from it.
+void engine::note_built(u32 page) {
+    if (!m.code_page_first) return;
+    std::atomic<u64> &w = built_pages[page >> 6];
+    const u64 bit = 1ull << (page & 63);
+    if (!(w.load(std::memory_order_relaxed) & bit) && !(w.fetch_or(bit, std::memory_order_acq_rel) & bit)) m.code_page_first(m.opaque, page);
+    std::atomic_thread_fence(std::memory_order_seq_cst); // (holds_code)
+}
+
 void engine::link_native(block *b) {
     // The CI's links to it: on to its native code.
     for (cell *l : b->links_in) __atomic_store_n(&l->p.raw, reinterpret_cast<u64>(b->native->P()), __ATOMIC_RELEASE);
@@ -2725,6 +2728,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
     while (t.segments.size() < 24 && total < 384) {
         u32 physical{};
         if (!m.code_page(m.opaque, c, ea, physical)) break;
+        note_built(physical >> 12); // a branch may lead to a page no block was built from
         note_traced(physical >> 12); // before its words are read (holds_code)
         jit::trace_segment seg{ea, physical, {}, {}};
         seg.words.reserve(16), seg.io.reserve(64);
