@@ -415,6 +415,7 @@ set(EMUSYNE_VULKAN_SOURCES
         src/render/vk_external_memory.cpp
         src/render/vk_context.h
         src/render/vk_vma_impl.cpp
+        src/render/vk_memory_ahead.cpp
         src/render/fence_watch.h
         src/render/render_worker.h
         src/render/host_display.h)
