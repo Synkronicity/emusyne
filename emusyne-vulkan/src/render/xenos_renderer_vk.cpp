@@ -2030,9 +2030,13 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] images: %llu made, %llu taken from the pool again\n", static_cast<unsigned long long>(images_made),
                      static_cast<unsigned long long>(images_reused));
     if (flat_draws)
-        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu\n",
+        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu; of all these %llu while an occlusion query counted, their samples added\n",
                      static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears),
-                     static_cast<unsigned long long>(stencil_fills));
+                     static_cast<unsigned long long>(stencil_fills), static_cast<unsigned long long>(fills_counted));
+    for (u32 k = 0; k < 8; ++k)
+        if (fills_checked[k] || fills_wrong[k])
+            std::fprintf(stderr, "[xenos zpd] clears drawn to check their counts, %ux MSAA%s: %llu as known, %llu not\n", (k & 3) == 0 ? 1u : (k & 3) == 1 ? 2u : 4u,
+                         k & 4 ? ", cut by the scissor" : "", static_cast<unsigned long long>(fills_checked[k]), static_cast<unsigned long long>(fills_wrong[k]));
     if (kept_made || kept_gathered)
         std::fprintf(stderr, "[xenos renderer] kept vertex buffers: %llu made, %zu held at the end; draws bound to one as it is %llu, "
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
@@ -6077,6 +6081,12 @@ void xenos_renderer::settle_samples(in_flight &slot) {
     for (const auto &s : slot.zpd) {
         if (!s.write) {
             zpass_count += samples[s.query];
+            if (s.extra) {
+                ++(samples[s.query] == s.extra ? fills_checked : fills_wrong)[s.endian & 7];
+                if (static u32 said = 0; samples[s.query] != s.extra && said++ < 20)
+                    std::fprintf(stderr, "[xenos zpd] a clear of %u samples (MSAA mode %u%s) counted %llu\n", s.extra, s.endian & 3, s.endian & 4 ? ", cut by the scissor" : "",
+                                 static_cast<unsigned long long>(samples[s.query]));
+            }
             if (each > 0) {
                 --each;
                 std::fprintf(stderr, "[xenos zpd each] query %u: %llu samples\n", s.query, static_cast<unsigned long long>(samples[s.query]));
@@ -6738,6 +6748,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     }
     if (counted && slot.samples) vkCmdResetQueryPool(cb, slot.samples, 0, std::min(counted, slot.samples_capacity));
     u32 next_query = 0;
+    u32 samples_known = 0, samples_kind = 0; // the draw's, where it is a clear whose count is checked (XBOX360_COUNTED_FILLS=2): its MSAA mode, bit 2 cut by the scissor
     size_t next_write = 0;
     // The query writes before command n (all of them past the last), in order with its query.
     const auto writes_before = [&](size_t n) {
@@ -10141,7 +10152,21 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     return t.depth && t.drawn && t.depth_format && t.samples != VK_SAMPLE_COUNT_1_BIT && t.base == zt->base;
                 });
             };
-            if (fills_on && c.flat && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
+            // Counted by an occlusion query, a clear still need not be drawn: every sample of its rectangle passes, a number known here.
+            // XBOX360_COUNTED_FILLS=0: drawn. 2 (a test's, with XBOX360_ZPD_ON_CPU=1): drawn, the query's result held against the number.
+            static const char counted_fills = std::getenv("XBOX360_COUNTED_FILLS") ? std::getenv("XBOX360_COUNTED_FILLS")[0] : '1';
+            const u32 fill_samples = !c.count ? 0u
+                                              : static_cast<u32>(std::max(std::min(covered.x1, static_cast<i32>(zt->width)) - covered.x0, 0)) *
+                                                    static_cast<u32>(std::max(std::min(covered.y1, static_cast<i32>(zt->height)) - covered.y0, 0)) * static_cast<u32>(zt->samples);
+            const bool countable = !c.count || (counted_fills == '1' && c.cover_exact);
+            const auto count_fill = [&] {
+                if (!c.count) return;
+                if (slot.samples && fill_samples) slot.zpd.push_back({true, ~0u, 0, 0, fill_samples});
+                ++fills_counted;
+            };
+            samples_known = counted_fills == '2' && c.cover_exact && fills_on && every_pixel && ((c.flat && z_fills) || (!c.cover_transformed && stencils && !writes_z)) ? fill_samples : 0;
+            samples_kind = (zt->msaa & 3) | (covered.x0 > c.cover_x0 || covered.y0 > c.cover_y0 || covered.x1 < c.cover_x1 || covered.y1 < c.cover_y1 ? 4u : 0u);
+            if (fills_on && c.flat && every_pixel && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
                 (z_fills ? !exact_depth() : !(writes_z || stencils))) {
                 bool fill = !z_fills || whole_tiles(*zt, covered);
                 std::array<edram_fill, 4> colours;
@@ -10168,14 +10193,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         fill_tiles(*zt, covered, f);
                     }
                     ++flat_draws;
+                    count_fill();
                     continue;
                 }
                 drawn("part of a tile, or a target's state");
-            } else if (fills_on && every_pixel && !c.cover_transformed && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
+            } else if (fills_on && every_pixel && !c.cover_transformed && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
                        ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) &&
                        fill_stencil(cb, *zt, covered, z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0, end_pass)) {
                 // The stencil alone cleared (between a scene's lights, through that same 4x view: the whole depth had been carried
                 // over sample by sample, and back into the scene's target after. Red Dead Redemption's town: 5 ms of a picture.)
+                count_fill();
                 continue;
             } else drawn("not a clear");
             // A draw that writes no colour to a target (a Z pass) leaves that target's tiles to
@@ -10504,7 +10531,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             if (next_query < slot.samples_capacity) {
                 vkCmdBeginQuery(cb, slot.samples, next_query, vk->occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                slot.zpd.push_back({false, next_query, 0, 0, 0});
+                slot.zpd.push_back({false, next_query, 0, samples_kind, samples_known});
                 counting.on = true;
                 ++next_query;
             } else {

@@ -1221,7 +1221,7 @@ private:
         u32 samples_capacity{};
         struct zpd_step {
             bool write{}; // a query block written (else a draw's samples added)
-            u32 query{}, at{}, endian{}, extra{}, frame{};
+            u32 query{}, at{}, endian{}, extra{}, frame{}; // (extra: samples added with it; of a draw, those its query should give, or 0, and in endian its kind)
             bool compare{}; // (render_command::zpd_compare)
             std::array<u32, 8> was{};
         };
@@ -1510,7 +1510,8 @@ private:
     bool fill_value(const target &t, const edram_fill &f, VkClearValue &value) const;
     bool colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const;
     bool clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills);
-    u64 flat_draws{}, fill_clears{}, fill_clears_whole{}, stencil_fills{};
+    u64 flat_draws{}, fill_clears{}, fill_clears_whole{}, stencil_fills{}, fills_counted{};
+    std::array<u64, 8> fills_checked{}, fills_wrong{}; // by MSAA mode, and from 4 those a scissor cut
     // Bumped where every tile's owner is forgotten (target::synced_at).
     u64 edram_generation = 1;
     // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one
