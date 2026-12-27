@@ -7,7 +7,7 @@
 
 namespace XBOX360 {
 
-// Words of a game's code, written in RAM once its image is there, never on the disc: `was` as the disc has them, `now` as many.
+// Words of a game's code, written in RAM before its page first runs, never on the disc: `was` as the disc has them, `now` as many.
 // An address is the game's own (a virtual one).
 struct code_site {
     u32 address;
@@ -15,6 +15,7 @@ struct code_site {
 };
 // A mistake of the game's own mended, not an improvement of it: one a console can show too, or one that shows here because the game
 // waits less here. All of its sites or none: only where each holds the disc's words, so another version of the game is left alone.
+// The sites of one fix lie in one 4 KB page.
 struct title_fix {
     const char *what;
     std::span<const code_site> sites;

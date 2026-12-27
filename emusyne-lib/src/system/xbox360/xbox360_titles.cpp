@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <iterator>
 
-#include "component/cpu/ppc/host_mmu/ppc_host_mmu.h"
 #include "xbox360_bus.h"
 
 namespace XBOX360 {
@@ -51,10 +50,12 @@ constexpr bool sites_whole() {
     for (const title_entry &t : titles)
         for (const title_fix &f : t.quirks.fixes)
             for (const code_site &s : f.sites)
-                if (s.was.empty() || s.was.size() != s.now.size() || (s.address & 3)) return false;
+                if (s.was.empty() || s.was.size() != s.now.size() || (s.address & 3) || s.address >> 12 != f.sites[0].address >> 12 ||
+                    (s.address & 0xfff) + 4 * s.was.size() > 0x1000)
+                    return false;
     return true;
 }
-static_assert(sites_whole(), "a code_site's words before and after differ in number, or its address is no word's");
+static_assert(sites_whole(), "a code_site's words before and after differ in number, its address is no word's, or a fix's sites are not in one 4 KB page");
 } // namespace
 
 title_quirks quirks_of(u32 title_id) {
@@ -63,34 +64,27 @@ title_quirks quirks_of(u32 title_id) {
     return {};
 }
 
-// At each frame's end where the disc's title has fixes, the threads held: its image comes into RAM some time after the disc, and
-// again where the game is started again.
-void core::apply_title_fixes() {
-    PPC::core *const was = running;
-    if (!tls_cpu) running = &threads[0];
-    const auto word_at = [&](u32 address) -> u32 * {
-        const translation at = translate(address, access::fetch);
-        return at.what == translation::kind::ram && at.physical + 4 <= RAM_SIZE ? reinterpret_cast<u32 *>(ram + at.physical) : nullptr;
-    };
-    for (const title_fix &fix : title_fixes) {
-        const bool there = std::all_of(fix.sites.begin(), fix.sites.end(), [&](const code_site &s) {
-            for (u32 n = 0; n < s.was.size(); ++n)
-                if (const u32 *w = word_at(s.address + 4 * n); !w || __builtin_bswap32(__atomic_load_n(w, __ATOMIC_RELAXED)) != s.was[n]) return false;
-            return true;
-        });
-        if (!there) continue;
+// Before the first word of a page's code is read, on the thread that has just fetched from it (scan_code_page): no block or trace
+// holds the old words, nothing of the page runs yet, and the thread's TLB says whether the page is the site's. (At a frame's end
+// that was a matter of luck: a TLB is a core's own, and holds a page while the core uses it.)
+void core::apply_title_fixes(u32 page) {
+    const u64 base = u64{page} << 12;
+    const auto words = [&](const code_site &s) { return reinterpret_cast<u32 *>(ram + base + (s.address & 0xfff)); };
+    for (size_t i = 0; i < title_fixes.size(); ++i) {
+        const title_fix &fix = title_fixes[i];
+        if (!std::ranges::all_of(fix.sites, [&](const code_site &s) {
+                for (size_t n = 0; n < s.was.size(); ++n)
+                    if (__builtin_bswap32(__atomic_load_n(words(s) + n, __ATOMIC_RELAXED)) != s.was[n]) return false;
+                const translation at = translate(s.address, access::fetch);
+                return at.what == translation::kind::ram && at.physical == base + (s.address & 0xfff);
+            }))
+            continue;
         for (const code_site &s : fix.sites)
-            for (u32 n = 0; n < s.was.size(); ++n) {
-                if (s.was[n] == s.now[n]) continue;
-                u32 *const w = word_at(s.address + 4 * n);
-                const u32 physical = static_cast<u32>(reinterpret_cast<u8 *>(w) - ram);
-                __atomic_store_n(w, __builtin_bswap32(s.now[n]), __ATOMIC_RELEASE);
-                ci.invalidate_word(physical);
-                if (ram_in_layer) PPC::host_mmu::invalidate_code(physical >> 12);
-            }
+            for (size_t n = 0; n < s.now.size(); ++n)
+                if (s.now[n] != s.was[n]) __atomic_store_n(words(s) + n, __builtin_bswap32(s.now[n]), __ATOMIC_RELEASE);
+        title_fixes_made.fetch_add(1, std::memory_order_relaxed);
         std::fprintf(stderr, "[xbox360] title %08X: its code fixed: %s (frame %llu)\n", disc_title_id, fix.what, static_cast<unsigned long long>(frames));
     }
-    running = was;
 }
 
 } // namespace XBOX360
