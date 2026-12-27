@@ -153,6 +153,22 @@ struct xenos_renderer::shader_pack {
     std::unordered_set<u64> known;
     bool dirty{};
     clock_type::time_point grew{};
+    // Whether the driver's caches hold more than their file (a build of under 5 ms was found in a cache), and the bytes last read
+    // or written.
+    bool unsaved{};
+    size_t caches_bytes{};
+    bool waited{}; // the wait for the opening pack is over, what it built not written yet
+    void fresh(clock_type::duration took) { unsaved |= took >= std::chrono::milliseconds(5); }
+    // Whether the first thread writes now: the pack half a minute after it grew; the caches as soon as the wait before the game is
+    // over, and then at the end alone. They had been written with the pack and at a clean end: an app told to end from Steam's
+    // menu may have no time for one, and all that a first start after an update had built, a minute or more, was built again.
+    // Never as the game runs: 33 MB written to a Steam Deck's own drive cost a pause of 65 to 82 ms about every other time (Rise
+    // of the Tomb Raider's ridge; none on a RAM disk). What a machine killed in play loses is built behind the next start's bar.
+    enum class due { NOTHING, PACK, CACHES };
+    [[nodiscard]] due save_due() const {
+        if (waited) return due::CACHES;
+        return dirty && clock_type::now() - grew >= std::chrono::seconds(30) ? due::PACK : due::NOTHING;
+    }
     // The compile threads': their jobs (a recipe's render pass and unblendable targets found on the
     // worker as the pack opened), each thread its share by key; the keys queued and not begun
     // (`pending`; a draw that takes one first builds it itself), begun, and built and not yet taken.
@@ -405,6 +421,21 @@ static bool can_renice() {
 }
 #endif
 
+// A compile thread's rank for its next job.
+static void rank_thread([[maybe_unused]] bool fast) {
+#if defined(__APPLE__)
+    // A lookahead's job, or an interpreter's state, on the faster cores where it can be: a draw is
+    // about to wait for it.
+    pthread_set_qos_class_self_np(fast ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
+#elif defined(_WIN32)
+    // Behind the emulation's threads, but where something waits for it.
+    SetThreadPriority(GetCurrentThread(), fast ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+    // The same: this thread's nice value (a thread's own on Linux), where it can be taken back.
+    if (can_renice()) setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), fast ? 0 : 19);
+#endif
+}
+
 void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t which, bool states_only) {
 #if defined(__APPLE__)
     pthread_setname_np("xenos-pipelines");
@@ -423,6 +454,13 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             size_t from = which, at = 0;
             for (;;) {
                 if (stopping) return;
+                if (const due now = which == 0 && !hurry && !states_only ? save_due() : due::NOTHING; now != due::NOTHING) {
+                    held.unlock();
+                    rank_thread(false);
+                    save(renderer.device, renderer.pipeline_cache, renderer.translator_stamp, now == due::CACHES);
+                    held.lock();
+                    continue;
+                }
                 if (states_only) {
                     if (next_state(from, at)) break;
                     changed.wait_for(held, std::chrono::seconds(5));
@@ -438,14 +476,6 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                             if (!queues[k].empty() && !queues[k].front().spare) from = k;
                 }
                 if (from < queues.size()) break;
-                // Idle: the first thread writes the pack (and the driver's caches) half a minute
-                // after it grew.
-                if (which == 0 && dirty && clock_type::now() - grew >= std::chrono::seconds(30)) {
-                    held.unlock();
-                    save(renderer.device, renderer.pipeline_cache, renderer.translator_stamp, true);
-                    held.lock();
-                    continue;
-                }
                 changed.wait_for(held, std::chrono::seconds(5));
             }
             j = queues[from][at];
@@ -455,17 +485,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || j.opening));
             if (j.spare) ++spare_running;
         }
-#if defined(__APPLE__)
-        // A lookahead's job, or an interpreter's state, on the faster cores where it can be: a draw is
-        // about to wait for it.
-        pthread_set_qos_class_self_np(fast ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0);
-#elif defined(_WIN32)
-        // Behind the emulation's threads, but where something waits for it.
-        SetThreadPriority(GetCurrentThread(), fast ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
-#elif defined(__linux__)
-        // The same: this thread's nice value (a thread's own on Linux), where it can be taken back.
-        if (can_renice()) setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), fast ? 0 : 19);
-#endif
+        rank_thread(fast);
         const auto start = clock_type::now();
         VkPipeline p{};
         // XBOX360_PIPELINE_ONLY=vs hash (a test's): the others of the pack left out.
@@ -490,7 +510,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             const auto end = clock_type::now();
             const std::lock_guard held(lock);
             building.erase(j.key);
-            if (p) built[j.key] = p, ++exports_built;
+            if (p) built[j.key] = p, ++exports_built, fresh(end - start);
             export_ns += nanoseconds(end - start);
             opened_one(j);
             finished = end;
@@ -509,6 +529,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.erase(j.key);
             halves[j.key] = p;
             ++(p ? halves_built : halves_failed);
+            if (p) fresh(end - start);
             half_ns += nanoseconds(end - start);
             opened_one(j);
             if (j.spare) --spare_running;
@@ -541,6 +562,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             built[j.key] = p;
             ++thread_builds;
             builds.fetch_add(1, std::memory_order_release);
+            if (!j.interp || !renderer.interp_cache) fresh(end - start);
         } else
             ++thread_failures;
         if (j.opening && j.interp && interp_waiting) opened = !--interp_waiting;
@@ -581,9 +603,11 @@ void xenos_renderer::shader_pack::save(VkDevice device, VkPipelineCache worker_c
         const std::lock_guard held(lock);
         if (dirty && !path.empty()) data = contents();
         dirty = false;
+        if (caches_too) unsaved = waited = false;
     }
     if (!data.empty()) write_file(path, data);
     if (!caches_too || cache_path.empty()) return;
+    const auto from = clock_type::now();
     cache_header header;
     header.stamp = stamp;
     std::vector<VkPipelineCache> all{worker_cache};
@@ -597,7 +621,12 @@ void xenos_renderer::shader_pack::save(VkDevice device, VkPipelineCache worker_c
         out.insert(out.end(), part.begin(), part.end());
     }
     std::memcpy(out.data(), &header, sizeof header);
+    if (out.size() == caches_bytes) return; // (a cache only grows)
     write_file(cache_path, out);
+    caches_bytes = out.size();
+    if (report)
+        std::fprintf(stderr, "[xenos] the driver's caches written: %.1f MB in %.0f ms\n", static_cast<double>(out.size()) / 1e6,
+                     std::chrono::duration<double, std::milli>(clock_type::now() - from).count());
 }
 
 void xenos_renderer::open_pack() {
@@ -718,6 +747,7 @@ void xenos_renderer::open_pack() {
         }
     }
     const size_t cached_bytes = cached.size();
+    if (cache_good) p.caches_bytes = cached_bytes;
     struct span {
         size_t first{}, bytes{};
     };
@@ -1083,7 +1113,8 @@ void xenos_renderer::wait_interp() {
             p.hurry = true;
             p.changed.notify_all();
             p.changed.wait(held, [&] { return (!p.exports_opening && !p.general_opening && !p.whole_opening) || p.stopping; });
-            p.hurry = false;
+            p.hurry = false, p.waited = p.unsaved;
+            p.changed.notify_all();
             p.drop_halves();
             std::fprintf(stderr, "[xenos] the pack's whole pipelines and the general variants' halves built %.2f s after it opened: %llu whole, %llu halves, %.1f and %.1f s of work "
                                  "on %zu threads; %zu jobs left behind them\n",
@@ -1092,6 +1123,8 @@ void xenos_renderer::wait_interp() {
             return;
         }
         p.changed.wait(held, [&] { return (p.pending.empty() && p.building.empty()) || p.stopping; });
+        p.waited = p.unsaved;
+        p.changed.notify_all();
         std::fprintf(stderr, "[xenos] the pack's pipelines all built %.2f s after it opened: %llu, %.1f s of work on %zu threads\n",
                      std::chrono::duration<double>(p.finished - p.began).count(), static_cast<unsigned long long>(p.thread_builds), p.thread_ns / 1e9, p.threads.size());
     }
@@ -1116,6 +1149,8 @@ void xenos_renderer::hurry_pack(bool on) {
         else pack->drop_halves();
     }
     pack->hurry = on;
+    // (Not at "Start now": the game is waiting for what is left.)
+    pack->waited = !on && pack->unsaved && (fast_linking ? !pack->whole_opening : pack->pending.empty() && pack->building.empty());
     pack->changed.notify_all();
 }
 
