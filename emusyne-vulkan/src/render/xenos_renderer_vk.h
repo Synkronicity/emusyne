@@ -769,6 +769,7 @@ private:
     u64 kept_spread{}, kept_again{}; // draws bound to an arena with several buffers of it; kept buffers put into one more arena
     // A batch's slices let go (with its buffers).
     void free_slices(batch_resources &r);
+    void free_made(batch_resources &made); // all a batch made or was left to free
     u64 slices_made{};
     // Kept buffers by key, open addressing in one array of 16 bytes a slot: looked up twice a draw, a node map's two or three
     // waits for memory each time (~9% of the render worker's thread in Red Dead Redemption's town). Pointers stand until the
