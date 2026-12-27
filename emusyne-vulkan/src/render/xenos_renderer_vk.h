@@ -171,6 +171,10 @@ private:
         bool drawn{}; // a depth target: a draw that was no clear (render_command::flat) has used it
         // A depth target's format as its last draw had it (RB_DEPTH_INFO bit 16: 1 the 20e4 float).
         u32 depth_format{};
+        // A depth target that took its depth from EDRAM's words (a colour target's bits, edram_sync): 24-bit depths, where the
+        // host's own draws leave 32-bit floats. The pixels that did; none again once a clear covers them. (depth_rounds)
+        i32 words_x0{}, words_y0{}, words_x1{}, words_y1{};
+        bool words() const { return words_x1 > words_x0; }
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
@@ -238,10 +242,12 @@ private:
     // nothing drops a pixel or moves its depth after them (recipe_of). The skeleton's alpha test is a `discard`, with which a
     // host that writes depth or stencil tests after the shader, each pixel shaded whether or not it passes.
     static constexpr u32 EARLY_TESTS = 64;
+    // In a pixel shader's: its depth, its own or the rasterised one, rounded to the 24 bits EDRAM holds (depth_rounds).
+    static constexpr u32 ROUNDS_DEPTH = 128;
     static void early_tests(std::vector<u32> &code); // a fragment module's words given that mode
     // What of that a recipe says by itself: no depth of the shader's own, no kill that discards, no alpha to mask (its
     // mode's bit 3). The alpha test (RB_COLORCONTROL bit 3) is the draw's to add.
-    static bool early_possible(u32 depth_export, u32 mode, bool kills) { return !(depth_export & 1) && (!kills || (depth_export & 2)) && !(mode & 8); }
+    static bool early_possible(u32 depth_export, u32 mode, bool kills) { return !(depth_export & (1 | ROUNDS_DEPTH)) && (!kills || (depth_export & 2)) && !(mode & 8); }
     // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
     // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
     using fetch_codes = std::array<u16, 16>;
@@ -295,14 +301,14 @@ private:
     // For a draw past the interpreter's bound, which has to wait: its own or the general one, whichever is there first. Null
     // where the general one is no sooner to be had than its own. Metal keeps what it compiled of a shader: the general one in one
     // more state is a few ms there, its own with a new module 100-200.
-    VkPipeline general_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen);
+    VkPipeline general_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, bool rounds = false);
     recipe recipe_of(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen,
-                     const std::array<VkFormat, 4> *in_pass) const;
+                     const std::array<VkFormat, 4> *in_pass, bool rounds = false) const;
     // A draw's pipeline, its shaders' modules made with it; `in_pass`: for the pass open with those
     // colour formats, where the draw writes no colour to the targets it differs in (those attachments
     // masked off).
     VkPipeline pipeline(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, std::string &error,
-                        const std::array<VkFormat, 4> *in_pass = nullptr);
+                        const std::array<VkFormat, 4> *in_pass = nullptr, bool rounds = false);
     // A recipe's state beside its shaders and formats, as Vulkan takes it: baked into its pipeline (make_pipeline), or set while
     // drawing where the pipeline is the interpreter's and leaves it dynamic (interp_dynamic).
     struct fixed_state {
@@ -374,9 +380,13 @@ private:
     // compile threads' queues, so a level's first pipelines build side by side rather than one at a
     // time at their draws (Deus Ex: Human Revolution's first load, 70 s). Its draws' pipelines are
     // taken from the threads as the pack's (pack_take).
-    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr);
+    VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr, bool rounds = false);
     // A draw's own pipeline where it is made already; nothing is changed or asked for (another thread may ask while the worker
     // makes no pipeline).
+    // Whether a draw's depth has to be rounded as EDRAM holds it: it tests for equality with depths that came back from
+    // EDRAM's words (target::words), or leaves its own among them for such a draw to meet.
+    bool depth_rounds(const XBOX360::XENOS::render_command &c, const target *zt) const;
+    u64 rounded_draws{};
     VkPipeline pipeline_there(const XBOX360::XENOS::render_command &c) const;
     u64 ahead_queued{};
     // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
@@ -443,7 +453,7 @@ private:
     static constexpr u64 REMADE_WITHIN = 200;
     // Which of a batch's draws may be left out.
     void unready_plan(const XBOX360::XENOS::command_list &commands, std::vector<u8> &may_leave);
-    VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms);
+    VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms, bool rounds = false);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
     // left out, its shaders run from their steps (interp_steps, each shader's written once), the
@@ -1329,7 +1339,7 @@ private:
     bool submit(VkCommandBuffer cb, VkFence fence, std::string &error);
     void retire(in_flight &s);
     // The pixel shaders that export their depth from a skeleton of their own (gl_FragDepth).
-    std::optional<xenos_shader_generator> vertex_generator, rectangle_generator, pixel_generator, depth_pixel_generator, export_generator;
+    std::optional<xenos_shader_generator> vertex_generator, rectangle_generator, pixel_generator, depth_pixel_generator, rounded_pixel_generator, export_generator;
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;

@@ -256,6 +256,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     const std::shared_ptr<X::shader> s = X::parse_shader(shader.pixel, std::move(shader.words));
     if (!s->parsed || s->hash != hash) return VK_NULL_HANDLE;
     const auto &generator = !s->pixel                     ? (depth_export & VERTEX_RECTANGLES ? *renderer.rectangle_generator : *renderer.vertex_generator)
+                            : depth_export & ROUNDS_DEPTH                    ? *renderer.rounded_pixel_generator
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
     std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
@@ -1044,10 +1045,10 @@ void xenos_renderer::general_halves(const recipe &general, const X::shader &vs, 
     p.changed.notify_all();
 }
 
-VkPipeline xenos_renderer::general_waited(const X::render_command &c, u32 interpolators, u32 param_gen) {
+VkPipeline xenos_renderer::general_waited(const X::render_command &c, u32 interpolators, u32 param_gen, bool rounds) {
     if (!pack || general_mode() != 1 || !has_general(*c.ps)) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
-    const recipe own = recipe_of(c, interpolators, param_gen, nullptr), any = general_of(own);
+    const recipe own = recipe_of(c, interpolators, param_gen, nullptr, rounds), any = general_of(own);
     const u64 own_key = own.key(), any_key = any.key();
     if (own.wire || own_key == any_key) return VK_NULL_HANDLE;
     bool made = false;
@@ -1086,12 +1087,12 @@ VkPipeline xenos_renderer::general_waited(const X::render_command &c, u32 interp
     return pipelines[key] = got;
 }
 
-VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats *in_pass) {
+VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats *in_pass, bool rounds) {
     if (!pack || !c.vs || !c.ps) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
     u32 interpolators, param_gen;
     draw_inputs(c, interpolators, param_gen);
-    const recipe r = recipe_of(c, interpolators, param_gen, in_pass);
+    const recipe r = recipe_of(c, interpolators, param_gen, in_pass, rounds);
     const u64 key = r.key();
     if (r.wire) return VK_NULL_HANDLE;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;

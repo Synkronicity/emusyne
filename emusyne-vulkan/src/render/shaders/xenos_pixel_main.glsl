@@ -24,6 +24,10 @@ void main() {
     o_color2 = xenos_held(x_c2 * xenos_constants.color_scale[2], clamped >> 2);
     o_color3 = xenos_held(x_c3 * xenos_constants.color_scale[3], clamped >> 3);
 #ifdef XENOS_DEPTH
+#ifdef XENOS_ROUNDED
+    gl_FragDepth = xenos_rounded(clamp(x_depth.x, 0.0, 1.0), (test & 16u) != 0u);
+#else
     gl_FragDepth = clamp(x_depth.x, 0.0, 1.0);
+#endif
 #endif
 }
