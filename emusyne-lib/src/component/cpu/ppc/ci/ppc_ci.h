@@ -238,6 +238,8 @@ struct counters : hot_counters {
     // The blocks those forgettings invalidated, and the pages invalidated because a trace ran
     // through a page that changed (invalidate_page's cover).
     u64 io_specs_blocks{}, cover_pages{};
+    // The pages whose blocks were dropped and those blocks, by why (gone).
+    std::array<u64, 6> gone_pages{}, gone_blocks{};
     // Pages traces run on into whose mapping went or changed (mapping_gone), the pages of blocks invalidated for it, and those
     // found changed at a compile, no change told of.
     u64 mappings_gone{}, mapping_pages{}, mappings_missed{};
@@ -350,7 +352,11 @@ struct engine {
     // sleep may have taken a ring meant for an interrupt).
     void leave_soon();
     // The blocks built from a physical page are gone (icbi, or RAM rewritten).
-    void invalidate_page(u32 physical_page);
+    // Why: an icbi, RAM rewritten otherwise, a page its traces ran through dropped (cover), device cells forgotten, a block built again
+    // for a device, a mapping gone. Counted, and a bulk of pages dropped within a second said as it happens (note_gone).
+    enum class gone : u8 { ICBI, WRITTEN, COVER, SPECS, REBUILD, MAPPING };
+    void invalidate_page(u32 physical_page, gone why = gone::WRITTEN);
+    void note_gone(u32 physical_page, size_t dropped, gone why);
     void invalidate_all();
     void print_stats() const;
     // XBOX360_EXIT_CENSUS: where native code and the CI's chains leave for the interpreter.
@@ -475,6 +481,11 @@ struct engine {
     void forget_returns();
     void mapping_gone(u32 first, u32 count);
     void mappings_gone();
+    struct {
+        u64 from{};
+        u32 pages{}, first{}, told{};
+        std::array<u32, 6> by{};
+    } bulk; // note_gone's second
     // A change the machine found reaches a specialized cell's page (its own, finer test).
     void io_specs_hit() { specs_stale.store(true, std::memory_order_release); }
     // The specialized cells' effective addresses' pages (up to 64; past that, every change counts).

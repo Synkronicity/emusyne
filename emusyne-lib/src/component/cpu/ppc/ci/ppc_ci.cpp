@@ -2423,7 +2423,7 @@ void engine::forget_io_specs() {
     std::unordered_set<u32> pages;
     pages.swap(spec_pages);
     for (u32 page : pages) {
-        invalidate_page(page);
+        invalidate_page(page, gone::SPECS);
         if (m.invalidate_code) m.invalidate_code(m.opaque, page);
     }
     ++stats.io_specs_forgotten;
@@ -3171,7 +3171,7 @@ u64 engine::run(core &c, u64 budget) {
         if (rebuild_page != ~0u) {
             const std::lock_guard held(lock);
             if (rebuild_page != ~0u) {
-                invalidate_page(rebuild_page);
+                invalidate_page(rebuild_page, gone::REBUILD);
                 if (m.invalidate_code) m.invalidate_code(m.opaque, rebuild_page);
                 rebuild_page = ~0u;
                 ++stats.io_rebuilds;
@@ -3527,7 +3527,28 @@ u64 engine::run(core &c, u64 budget) {
     return budget - static_cast<u64>(rs.budget > 0 ? rs.budget : 0);
 }
 
-void engine::invalidate_page(u32 physical_page) {
+void engine::note_gone(u32 physical_page, size_t dropped, gone why) {
+    static constexpr const char *names[] = {"icbi", "RAM written", "traces through a dropped page", "device cells forgotten", "a block rebuilt for a device", "a mapping gone"};
+    const auto w = static_cast<size_t>(why);
+    ++stats.gone_pages[w], stats.gone_blocks[w] += dropped;
+    const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (now - bulk.from > 1000) {
+        if (bulk.pages >= 256 && bulk.told <= 40) {
+            std::fprintf(stderr, "[ppc-ci] within a second %u pages' code was dropped:", bulk.pages);
+            for (size_t i = 0; i < bulk.by.size(); ++i)
+                if (bulk.by[i]) std::fprintf(stderr, " %s %u;", names[i], bulk.by[i]);
+            std::fprintf(stderr, "\n");
+        }
+        bulk.from = now, bulk.pages = 0, bulk.first = physical_page, bulk.by = {};
+    }
+    ++bulk.by[w];
+    if (++bulk.pages == 256 && ++bulk.told <= 40)
+        std::fprintf(stderr, "[ppc-ci] 256 pages' code dropped in %llu ms, from physical page %05x to %05x, the last by %s; this thread's last icbi at %08llx, called from %08llx\n",
+                     static_cast<unsigned long long>(now - bulk.from), bulk.first, physical_page, names[w], static_cast<unsigned long long>(PPC::last_icbi_pc),
+                     static_cast<unsigned long long>(PPC::last_icbi_lr));
+}
+
+void engine::invalidate_page(u32 physical_page, gone why) {
     const std::lock_guard held(lock);
     ++page_generation[physical_page];
     built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
@@ -3542,7 +3563,7 @@ void engine::invalidate_page(u32 physical_page) {
         trace_cover.erase(cover);
         stats.cover_pages += pages.size();
         for (const u32 page : pages) {
-            invalidate_page(page);
+            invalidate_page(page, gone::COVER);
             if (m.invalidate_code) m.invalidate_code(m.opaque, page);
         }
     }
@@ -3554,6 +3575,7 @@ void engine::invalidate_page(u32 physical_page) {
             for (const far_exit &e : exits) jit::unlink(*e.from, e.offset), ++far_links_cut;
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
+    note_gone(physical_page, found->second.size(), why);
     bool native_went = false;
     for (block *b : found->second) {
         const u64 store_key =
@@ -3594,7 +3616,7 @@ void engine::mapping_gone(u32 first, u32 count) {
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     stats.mapping_pages += pages.size();
     for (const u32 page : pages) {
-        invalidate_page(page);
+        invalidate_page(page, gone::MAPPING);
         if (m.invalidate_code) m.invalidate_code(m.opaque, page);
     }
 }
@@ -4098,6 +4120,12 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.pc64_exits), static_cast<unsigned long long>(s.invalidated_blocks),
                  static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
                  static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
+    std::fprintf(stderr, "[ppc-ci] pages' code dropped (their blocks), by why: icbi %llu (%llu), RAM written %llu (%llu), traces through a dropped page %llu (%llu), "
+                         "device cells forgotten %llu (%llu), a block rebuilt for a device %llu (%llu), a mapping gone %llu (%llu)\n",
+                 static_cast<unsigned long long>(s.gone_pages[0]), static_cast<unsigned long long>(s.gone_blocks[0]), static_cast<unsigned long long>(s.gone_pages[1]),
+                 static_cast<unsigned long long>(s.gone_blocks[1]), static_cast<unsigned long long>(s.gone_pages[2]), static_cast<unsigned long long>(s.gone_blocks[2]),
+                 static_cast<unsigned long long>(s.gone_pages[3]), static_cast<unsigned long long>(s.gone_blocks[3]), static_cast<unsigned long long>(s.gone_pages[4]),
+                 static_cast<unsigned long long>(s.gone_blocks[4]), static_cast<unsigned long long>(s.gone_pages[5]), static_cast<unsigned long long>(s.gone_blocks[5]));
     std::fprintf(stderr, "[ppc-ci] compiles: %llu queued, %llu hot blocks waited for a queued trace, at most %llu queued at once; "
                          "%llu hot exits taken up again (made outside the loop)\n",
                  static_cast<unsigned long long>(s.native_queued), static_cast<unsigned long long>(s.covered_waits),
