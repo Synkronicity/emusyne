@@ -521,6 +521,10 @@ struct engine {
     // The pages that hold any (never fewer): nearly none do, and every instruction built or traced asks.
     std::array<u64, 2048> io_pages{};
     [[nodiscard]] bool io_page(u32 physical) const { return physical >= 1u << 29 || (io_pages[physical >> 18] >> (physical >> 12 & 63) & 1); }
+    void note_io_instruction(u32 physical) {
+        io_instructions.insert(physical);
+        if (physical < 1u << 29) io_pages[physical >> 18] |= 1ull << (physical >> 12 & 63);
+    }
     // build()'s lists: cells, instructions, each cell's instruction, where its I/O cells are, h_exec's cells and their
     // instructions' places, which instructions are a device's.
     struct {

@@ -3737,7 +3737,7 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // A device's access (rule 3): its block is rebuilt, at the loop, with an I/O cell there, at
     // once; an address the window cannot hold, after a few. A guest page fault is neither.
     if (const u32 at_physical = b->physical + 4 * instruction; demote(c, at_physical, b->words[instruction], linear, write, outside)) {
-        io_instructions.insert(at_physical), io_pages[at_physical >> 18] |= 1ull << (at_physical >> 12 & 63);
+        note_io_instruction(at_physical);
         demote_trace("CI", at_physical, b->words[instruction], c.regs.pc, linear, write);
         if (!outside) note_io_spec(c, at_physical, b->words[instruction], b->sf);
         rebuild_page = at_physical >> 12;
@@ -3907,7 +3907,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // A device's access: its block is rebuilt with it as an I/O cell at once (as the CI's above).
     if (const u32 at_physical = sg.physical + 4 * instruction;
         demote(c, at_physical, m.ram(m.opaque) ? load_be32(m.ram(m.opaque) + at_physical) : 0, linear, write, outside)) {
-        io_instructions.insert(at_physical), io_pages[at_physical >> 18] |= 1ull << (at_physical >> 12 & 63);
+        note_io_instruction(at_physical);
         if (const u8 *ram = m.ram(m.opaque); ram && !outside) {
             const u8 *w = ram + at_physical;
             demote_trace("JIT", at_physical, (u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3], c.regs.pc, linear, write);
