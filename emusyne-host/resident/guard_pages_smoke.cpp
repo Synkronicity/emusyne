@@ -18,6 +18,7 @@ namespace rt = kvm;
 #endif
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <new>
 
 namespace {
@@ -47,7 +48,31 @@ bool on_guard(void *opaque, uint64_t address, rt::fault_context &) {
     return true; // the store runs again, now writable
 }
 
+// A guard's handler that meets memory the VM does not have yet: that fault is delivered while this one's handler runs, whose
+// frames and context have to be as they were.
+constexpr size_t fresh_bytes = 1 << 20;
+unsigned char *fresh{};
+volatile unsigned fresh_faults{}, deep_calls{};
+volatile bool deep_ok{};
+
+bool on_deep_guard(void *opaque, uint64_t address, rt::fault_context &context) {
+    volatile uint64_t marks[128];
+    for (unsigned i = 0; i != 128; ++i) marks[i] = 0x9e3779b97f4a7c15ull * (i + 1);
+    const auto gpr = context.gpr;
+    const uint64_t pc = context.pc, flags = context.flags, error = context.error;
+    fresh[64 * 1024 * deep_calls] = 1;
+    bool same = gpr == context.gpr && pc == context.pc && flags == context.flags && error == context.error && address == context.address;
+    for (unsigned i = 0; i != 128; ++i) same &= marks[i] == 0x9e3779b97f4a7c15ull * (i + 1);
+    deep_ok = same && (deep_ok || !deep_calls);
+    deep_calls = deep_calls + 1;
+    return on_guard(opaque, address, context);
+}
+
 bool on_fault(void *, rt::fault_context &context) {
+    if (context.address - reinterpret_cast<uint64_t>(fresh) < fresh_bytes) {
+        fresh_faults = fresh_faults + 1;
+        return rt::add_memory(reinterpret_cast<void *>(context.address & ~uint64_t{65535}), 65536, true);
+    }
 #if defined(_WIN32)
     if (context.error == rt::fault_context::fpu_guard &&
         context.address - reinterpret_cast<uint64_t>(s->fpu) < 4096) {
@@ -105,6 +130,16 @@ int two_in_one_stop(void *) {
     if (s->hits[1] != 2 || s->hits[2] != 2) return 51;
     // A store under way as the VP stopped counts after the arm.
     return s->stray[1] <= 1 && s->stray[2] <= 1 ? 0 : 52;
+}
+
+int deep_guards(void *) {
+    const unsigned before = s->hits[3];
+    for (unsigned i = 0; i != 8; ++i) {
+        if (!rt::protect_guard(3)) return 90;
+        store(s->page[3]);
+        if (s->hits[3] != before + i + 1) return 91;
+    }
+    return 0;
 }
 
 unsigned char *nobodys{};
@@ -190,6 +225,17 @@ int main() {
                 (unsigned long long)(stats.hits - fpu_before.hits), s->fpu_faults);
     rt::set_fpu_guard_page(nullptr);
 #endif
+#if defined(_WIN32)
+    fresh = static_cast<unsigned char *>(VirtualAlloc(nullptr, fresh_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void *mapped = mmap(nullptr, fresh_bytes + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    fresh = mapped == MAP_FAILED ? nullptr : reinterpret_cast<unsigned char *>((reinterpret_cast<uintptr_t>(mapped) + 65535) & ~uintptr_t{65535});
+#endif
+    rt::set_guard_page(0, 3, nullptr, nullptr, nullptr);
+    const bool deep = fresh && rt::set_guard_page(0, 3, s->page[3], on_deep_guard, tag(3));
+    rc = deep ? rt::enter(deep_guards, nullptr) : -1;
+    check(rc == 0 && deep_ok && fresh_faults == 8, "a guard's handler that faults itself keeps its frames and its context");
+    std::printf("  rc=%d handler-calls=%u faults-in-them=%u\n", rc, deep_calls, fresh_faults);
     for (unsigned i = 0; i != pages; ++i) rt::set_guard_page(0, i, nullptr, nullptr, nullptr);
 #if defined(_WIN32)
     nobodys = static_cast<unsigned char *>(VirtualAlloc(nullptr, 65536, MEM_RESERVE, PAGE_NOACCESS));
