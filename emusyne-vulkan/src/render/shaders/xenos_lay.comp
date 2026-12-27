@@ -10,13 +10,21 @@ layout(std430, set = 0, binding = 2) writeonly buffer Blocks { uint words[]; } b
 
 layout(push_constant) uniform Push {
     uint first, count; // this result's entries
+    uint endian;       // 2 (8 in 32), told as it runs: swap_word
 } pc;
+
+// The bytes of each half and then the halves, each by the mode as it runs: turned in one expression, or in both steps with the
+// mode known, the low half stays as it was from Intel's compiler on Windows (xenos_resolve.comp's swap_word).
+uint swap_word(uint v, uint mode) {
+    if (mode == 1u || mode == 2u) v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+    if (mode >= 2u) v = (v << 16) | (v >> 16);
+    return v;
+}
 
 void main() {
     if (gl_GlobalInvocationID.x >= pc.count) return;
     const uvec4 e = plan.entries[pc.first + gl_GlobalInvocationID.x];
     for (uint k = 0u; k < e.z; ++k) {
-        const uint v = result.words[e.x + k];
-        blocks.words[e.y + k] = (v << 24) | ((v & 0xff00u) << 8) | ((v >> 8) & 0xff00u) | (v >> 24);
+        blocks.words[e.y + k] = swap_word(result.words[e.x + k], pc.endian);
     }
 }

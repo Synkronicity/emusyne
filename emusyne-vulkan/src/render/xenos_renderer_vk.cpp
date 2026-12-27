@@ -347,7 +347,7 @@ struct depth_sample_push {
 };
 // xenos_lay.comp's push constants.
 struct lay_push {
-    u32 first, count;
+    u32 first, count, endian;
 };
 // xenos_zpd.comp's push constants.
 struct zpd_push {
@@ -1257,7 +1257,7 @@ bool xenos_renderer::setup(vk_context *context) {
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
         ci.layout = layout_out;
-        const bool ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline_out) == VK_SUCCESS;
+        const bool ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline_out) == VK_SUCCESS && pipeline_out;
         vkDestroyShaderModule(device, module, nullptr);
         return ok;
     };
@@ -1331,7 +1331,7 @@ bool xenos_renderer::setup(vk_context *context) {
             VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
             ci.layout = depth_sample_layout;
-            ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &depth_sample_pipeline) == VK_SUCCESS;
+            ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &depth_sample_pipeline) == VK_SUCCESS && depth_sample_pipeline;
         }
         if (module) vkDestroyShaderModule(device, module, nullptr);
         if (!ok) {
@@ -1368,7 +1368,8 @@ bool xenos_renderer::setup(vk_context *context) {
                 VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
                 ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
                 ci.layout = layout_out;
-                const bool ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, pipelines_out++) == VK_SUCCESS;
+                const bool ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, pipelines_out) == VK_SUCCESS && *pipelines_out;
+                ++pipelines_out;
                 vkDestroyShaderModule(device, module, nullptr);
                 if (!ok) return false;
             }
@@ -1428,7 +1429,7 @@ bool xenos_renderer::setup(vk_context *context) {
             VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
             ci.layout = colour_sample_layout;
-            ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &colour_sample_pipeline) == VK_SUCCESS;
+            ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &colour_sample_pipeline) == VK_SUCCESS && colour_sample_pipeline;
         }
         if (module) vkDestroyShaderModule(device, module, nullptr);
         if (!ok) {
@@ -2141,7 +2142,7 @@ VkPipeline xenos_renderer::export_pipeline(const X::shader &vs, std::string &err
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
     ci.layout = export_layout;
     VkPipeline pipeline{};
-    const bool ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline) == VK_SUCCESS;
+    const bool ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline) == VK_SUCCESS && pipeline;
     vkDestroyShaderModule(device, module, nullptr);
     if (!ok) {
         error = "xenos renderer: a memory export's compute pipeline could not be made";
@@ -2609,12 +2610,14 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     gi.layout = copy_layout;
     gi.renderPass = pass;
     VkPipeline p{};
-    // XBOX360_STENCIL_BY_BITS=2, a test: the export's pipelines taken as refused.
-    static const bool refuse_export = std::getenv("XBOX360_STENCIL_BY_BITS") && std::getenv("XBOX360_STENCIL_BY_BITS")[0] == '2';
-    if (const VkResult r = refuse_export && depth && !by_bits ? VK_ERROR_UNKNOWN : vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gi, nullptr, &p);
-        r != VK_SUCCESS) {
+    // XBOX360_STENCIL_BY_BITS, a test: 2 takes the export's pipelines as refused, 3 as made but null.
+    static const char refuse_export = std::getenv("XBOX360_STENCIL_BY_BITS") ? std::getenv("XBOX360_STENCIL_BY_BITS")[0] : '\0';
+    const bool refuse = depth && !by_bits && (refuse_export == '2' || refuse_export == '3');
+    const VkResult r = refuse ? refuse_export == '2' ? VK_ERROR_UNKNOWN : VK_SUCCESS : vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gi, nullptr, &p);
+    // (A success and no pipeline is a refusal too: by all signs what Intel's driver on Windows answers for the export's.)
+    if (r != VK_SUCCESS || !p) {
         p = VK_NULL_HANDLE;
-        std::fprintf(stderr, "[xenos renderer] a copy's pipeline refused (%d): %s, msaa %u, source %s, %s\n", static_cast<int>(r),
+        std::fprintf(stderr, "[xenos renderer] a copy's pipeline refused (%d%s): %s, msaa %u, source %s, %s\n", static_cast<int>(r), r == VK_SUCCESS ? ", a null handle" : "",
                      depth ? by_bits ? "depth, its stencil by bits" : "depth, its stencil exported" : "colour", msaa, source_ms ? "multisampled" : "single",
                      other_kind ? "of the other kind" : "of its kind");
         // A device may list the export and refuse a pipeline with it (Intel's on Windows): by bits from here on (draw_copies
@@ -4254,7 +4257,7 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     gi.layout = with ? with : layout;
     gi.renderPass = pass;
     VkPipeline p{};
-    if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS || !p) return VK_NULL_HANDLE;
     // XBOX360_SHADER_ISA=folder (with VK_AMD_shader_info): each pipeline's shaders' statistics and disassembly, by hash.
     static const char *isa = std::getenv("XBOX360_SHADER_ISA");
     static const auto info = isa ? reinterpret_cast<PFN_vkGetShaderInfoAMD>(vkGetDeviceProcAddr(device, "vkGetShaderInfoAMD")) : nullptr;
@@ -4400,7 +4403,7 @@ VkPipeline xenos_renderer::link_halves(const recipe &r, VkRenderPass pass, u32 u
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &from};
     gi.layout = layout;
     VkPipeline p{};
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS || !p) return VK_NULL_HANDLE;
     ++links_made;
     link_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     return p;
@@ -8672,7 +8675,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             const VkDescriptorSet set = compute_set(lay_set_layout, {plan.handle, o->data.handle, all.handle});
             if (!set) return false;
-            const lay_push push{static_cast<u32>(first), static_cast<u32>(last - first)};
+            const lay_push push{static_cast<u32>(first), static_cast<u32>(last - first), 2};
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lay_layout, 0, 1, &set, 0, nullptr);
             vkCmdPushConstants(cb, lay_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
             vkCmdDispatch(cb, (push.count + 63) / 64, 1, 1);
