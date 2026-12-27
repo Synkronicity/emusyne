@@ -7078,8 +7078,9 @@ void core::scan_out() {
         }
         // (Where the renderer is so far behind that it has no room for another picture, the last one stays shown. Drawn from RAM
         // instead until 2026-12-27, the kept resolve waited for with every batch before it: Just Cause 2's opening stood still
-        // for 230-280 ms at its cuts.)
-        if (there || xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r) != XENOS::present_result::no) {
+        // for 230-280 ms at its cuts. So still on a fixed clock, where each frame's own picture is what counts.)
+        const auto made = there ? XENOS::present_result::queued : xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r);
+        if (made == XENOS::present_result::queued || (made == XENOS::present_result::full && free_running.load(std::memory_order_acquire))) {
             if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
                 xenos_gpu.cp.renderer.take_picture(xenos_gpu.cp.renderer.context, out, MAX_PICTURE_WIDTH, out_w, out_h,
                                                    !free_running.load(std::memory_order_acquire));
