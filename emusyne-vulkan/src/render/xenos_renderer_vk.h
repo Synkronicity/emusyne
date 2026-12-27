@@ -247,10 +247,12 @@ private:
     };
 
     bool make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);
+    bool make_buffer_as_it_is(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out);
     void free_buffer(buffer &b);
     bool make_image(u32 width, u32 height, VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage, image &out,
                     u32 levels = 1);
     void free_image(image &i);
+    void poison(const image &i, u32 levels); // (XBOX360_POISON)
     // An image's view with a fetch constant's swizzle over it (fetch_order's 12 bits), made once and kept with it: the
     // sampler gives the components in their order, which the shaders had chosen them into at every fetch. Every view that
     // may be sampled is noted as it is made (viewed_images) and goes by destroy_view, its ordered ones with it.
