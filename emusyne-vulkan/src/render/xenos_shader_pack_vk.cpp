@@ -827,6 +827,40 @@ void xenos_renderer::open_pack() {
                     p.halves_opening += !twin;
                 }
             }
+    // The pairs' general variants (stands_in): of those with two variants or more now, of the others last.
+    std::vector<std::pair<recipe, u32>> general_ones;
+    if (stands_in()) {
+        std::unordered_map<u64, size_t> at;
+        for (const recipe *const one : order) {
+            const recipe &r = *one;
+            if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps) || is_long(r.ps)) continue;
+            const recipe any = general_of(r);
+            const u64 pair = stand_in_key(any), key = r.key();
+            const auto [found, fresh] = at.try_emplace(pair, general_ones.size());
+            if (fresh) general_ones.push_back({any, 1});
+            else ++general_ones[found->second].second;
+            const auto [met, first] = stand_ins.try_emplace(pair, key);
+            if (!first && met->second != key) met->second = 0;
+        }
+    }
+    const auto queue_general = [&](bool several) {
+        for (const auto &[any, variants] : general_ones) {
+            if ((variants >= 2) != several) continue;
+            formats color{};
+            for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(any.color[i]);
+            const VkRenderPass pass = pass_for(color, any.msaa);
+            if (!pass) continue;
+            for (const part which : {PIXEL_HALF, VERTEX_HALF}) {
+                const u64 key = part_key(any, which);
+                if (!p.halves.try_emplace(key).second) continue;
+                p.pending.insert(key);
+                p.queue_of(key, false).push_back({any, key, pass, unblended_of(any), false, false, several, !several, which});
+                p.halves_opening += several;
+                ++stand_in_opening;
+            }
+        }
+    };
+    queue_general(true);
     for (const recipe *const one : order) {
         const recipe &r = *one;
         if (fast_linking == 2) break;
@@ -850,6 +884,7 @@ void xenos_renderer::open_pack() {
         p.whole_opening += fast_linking != 0;
         ++queued;
     }
+    queue_general(false);
     p.began = p.finished = clock_type::now();
     if (p.report)
         std::fprintf(stderr, "[xenos] shader pack %s: %zu pipelines, %zu shaders, %llu interpreter states; driver caches %s (%zu bytes%s)\n",
@@ -1188,6 +1223,29 @@ void xenos_renderer::general_halves(const recipe &general, const X::shader &vs, 
             p.queue_of(half, false).push_back({general, half, pass, unblended, false, false, false, false, which});
         }
     ++general_asked;
+    p.changed.notify_all();
+}
+
+void xenos_renderer::stand_in_met(const recipe &r, u64 key, const recipe &general) {
+    if (!pack || r.wire) return;
+    const auto [at, fresh] = stand_ins.try_emplace(stand_in_key(general), key);
+    if (fresh || !at->second || at->second == key) return;
+    at->second = 0;
+    formats color{};
+    for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(general.color[i]);
+    const VkRenderPass pass = pass_for(color, general.msaa);
+    if (!pass) return;
+    const u32 unblended = unblended_of(general);
+    shader_pack &p = *pack;
+    const std::lock_guard held(p.lock);
+    if (p.queues.empty()) return;
+    // (Its shaders' words are the pack's by now: pack_note. Behind what draws wait for, and on the spare jobs' threads.)
+    for (const part which : {PIXEL_HALF, VERTEX_HALF})
+        if (const u64 half = part_key(general, which); p.halves.try_emplace(half).second) {
+            p.pending.insert(half);
+            p.queue_of(half, false).push_back({general, half, pass, unblended, false, false, false, true, which});
+        }
+    ++stand_in_asked;
     p.changed.notify_all();
 }
 

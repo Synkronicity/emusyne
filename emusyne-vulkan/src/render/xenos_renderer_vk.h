@@ -2,6 +2,7 @@
 
 #ifdef JSM_VULKAN
 #include <array>
+#include <bit>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -338,6 +339,17 @@ private:
     VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false);
     // With fast_linking its halves alone, the pipeline linked of them at the draw.
     void general_halves(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
+    // With fast_linking a general variant costs two halves, so every program may have one, not the long ones alone: its next
+    // variant then draws with it at once, where the draw stood waiting for its own halves (Rise of the Tomb Raider's first
+    // scene of play on a Steam Deck: 79 pipelines waited for, 1.3 s, not one of a shader the pack did not know). Built for a
+    // pair of shaders in a state once two variants of it are known: of the last tenth of that game's list 257 of the 289 not at
+    // hand would have had one, for a tenth more halves; built for every pair 276, for four tenths more. Those are built last,
+    // behind the game. Its halves are not kept in the pack's file: they follow from its recipes.
+    bool stands_in() const { return fast_linking && general_mode() == 1; }
+    static u64 stand_in_key(const recipe &general) { return part_key(general, VERTEX_HALF) ^ std::rotl(part_key(general, PIXEL_HALF), 1); }
+    std::unordered_map<u64, u64> stand_ins; // the pairs met, by stand_in_key: the one variant known, 0 once there were two (the worker's)
+    void stand_in_met(const recipe &r, u64 key, const recipe &general);
+    u64 stand_in_opening{}, stand_in_asked{}, stand_in_draws{};
     // For a draw past the interpreter's bound, which has to wait: its own or the general one, whichever is there first. Null
     // where the general one is no sooner to be had than its own. Metal keeps what it compiled of a shader: the general one in one
     // more state is a few ms there, its own with a new module 100-200.
