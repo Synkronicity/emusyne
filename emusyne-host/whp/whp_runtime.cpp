@@ -2472,6 +2472,28 @@ void set_vp_register(unsigned vp, unsigned n, uint64_t value) {
     if (n < 16) WHvSetVirtualProcessorRegisters(state.partition, vp, &gpr_names[n], 1, &v);
 }
 
+// A guard page's handler runs in C on IST1, where a fault's delivery begins at the top each time: one of the handler's own (another
+// guard page, a translation older than the tables) went over the handler's frames and the context it was given. The top is this
+// much lower while a handler runs (each stack holds 244 KB or more).
+constexpr uint64_t handler_frames = 64ull << 10;
+class lowered_ist1 {
+    uint8_t *const slot;
+    uint64_t top{};
+    void put(uint64_t value) {
+        std::memcpy(slot, &value, sizeof value);
+        asm volatile("" ::: "memory");
+    }
+
+public:
+    lowered_ist1() : slot(reinterpret_cast<uint8_t *>(tss_of(this_vp()) + 36)) {
+        std::memcpy(&top, slot, sizeof top);
+        put(top - handler_frames);
+    }
+    ~lowered_ist1() { put(top); }
+    lowered_ist1(const lowered_ist1 &) = delete;
+    lowered_ist1 &operator=(const lowered_ist1 &) = delete;
+};
+
 extern "C" bool whp_resident_page_fault(fault_context *context) {
     // The host sends a stopped VP through whp_tlb_flush by its RIP (the run loop). One stopped while an exception was still
     // being delivered (the first ones, their stack not mapped until then) takes it after that, with the stub's address for its
@@ -2494,7 +2516,12 @@ extern "C" bool whp_resident_page_fault(fault_context *context) {
             if (g.handler && context->address - g.page < 4096) {
                 if (!g.armed) return ++vp_guard_stats[tl_vp].stale, true;
                 ++vp_guard_stats[tl_vp].faults;
-                if (g.handler(g.opaque, context->address, *context)) return true;
+                bool taken;
+                {
+                    const lowered_ist1 own;
+                    taken = g.handler(g.opaque, context->address, *context);
+                }
+                if (taken) return true;
                 std::fprintf(stderr, "[whp] VP %u: a write to its guard page %llx at %llx refused by its handler (pc %llx, r14 %llx)\n", tl_vp,
                              static_cast<unsigned long long>(g.page), static_cast<unsigned long long>(context->address),
                              static_cast<unsigned long long>(context->pc), static_cast<unsigned long long>(context->gpr[14]));
@@ -2527,6 +2554,7 @@ extern "C" bool whp_resident_page_fault(fault_context *context) {
     state.faults++;
     if (hit) {
         ++hit->hits;
+        const lowered_ist1 own;
         return hit->handler(hit->opaque, context->address, *context);
     }
     return deliver_fault(*context);
