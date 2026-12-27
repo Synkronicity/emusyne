@@ -1440,6 +1440,14 @@ bool core::free_turn(PPC::core &c) {
             park_until[t] = std::min(poll_limit[t], now + poll_check);
             if (core_mode) core_arm(worker_of(t), false);
         }
+        // A read that waits for the GPU (pass_turn): on when its batch is done, or after 50 ms by the read itself.
+        if (take_wait[t] && !pending && now >= park_until[t]) {
+            const auto &r = xenos_gpu.cp.renderer;
+            if (r.wait_finished && !r.wait_finished(r.context, take_wait[t], 0) && now - take_since[t] < host_clock.counter_hz / 20) {
+                park_until[t] = now + take_look.load(std::memory_order_relaxed);
+                core_arm(worker_of(t), false);
+            }
+        }
         if (!event && !pending && !changed && !moved && now < park_until[t]) {
             if (PPC::jit::cycle_tally && !tally_idle_since[t]) {
                 std::atomic_ref<u64>(tally_idle_since[t]).store(now, std::memory_order_release);
@@ -1489,7 +1497,8 @@ bool core::free_turn(PPC::core &c) {
             if (now - park_began[t] > site.longest.load(std::memory_order_relaxed)) site.longest.store(now - park_began[t], std::memory_order_relaxed);
         } else if (timed) {
             yield_parked.fetch_and(~(1u << t), std::memory_order_seq_cst);
-            yield_sleep_ticks[t] += now - park_began[t];
+            (take_wait[t] ? take_park_ticks : yield_sleep_ticks)[t] += now - park_began[t];
+            take_wait[t] = 0;
         } else {
             ++park_sleeps[t];
             park_ticks[t] += now - park_began[t];
@@ -1937,6 +1946,11 @@ void core::free_stop() {
                          static_cast<unsigned long long>(l.over_5ms), l.worst / 3.2e6, static_cast<unsigned long long>(l.worst_frame));
     std::fprintf(stderr, "[xbox360] vertical blanks raised with the last one not acknowledged yet: %llu; interrupts taken in the middle of a wait for the GPU: %llu\n",
                  static_cast<unsigned long long>(xenos_gpu.vblanks_unseen), static_cast<unsigned long long>(gave_way.load()));
+    if (const u64 n = turns_passed.load())
+        std::fprintf(stderr, "[xbox360] waits for the GPU's copies that gave the core's turn to its other thread: %llu, ms parked by thread %.0f %.0f %.0f %.0f %.0f %.0f\n",
+                     static_cast<unsigned long long>(n), take_park_ticks[0] * 1e3 / host_clock.counter_hz, take_park_ticks[1] * 1e3 / host_clock.counter_hz,
+                     take_park_ticks[2] * 1e3 / host_clock.counter_hz, take_park_ticks[3] * 1e3 / host_clock.counter_hz, take_park_ticks[4] * 1e3 / host_clock.counter_hz,
+                     take_park_ticks[5] * 1e3 / host_clock.counter_hz);
     std::fprintf(stderr, "[xbox360] those over 1 ms, by the lock's holder: threads 0-5 %llu %llu %llu %llu %llu %llu, others %llu; waits for the GPU's copies: %.0f ms for their pages, %.0f for the GPU's lock, %.0f in the release\n",
                  (unsigned long long)late_lock_owner[0], (unsigned long long)late_lock_owner[1], (unsigned long long)late_lock_owner[2], (unsigned long long)late_lock_owner[3],
                  (unsigned long long)late_lock_owner[4], (unsigned long long)late_lock_owner[5], (unsigned long long)late_lock_owner[6], 1e3 * pause_stages[0] / host_clock.counter_hz,
@@ -2511,7 +2525,7 @@ void core::run_free(u64 budget) {
             // decrementer, up to 43 s: no picture by 15 s (a build whose timing had moved hung 1 boot in 3 so).
             core_runnable.fill(true);
             core_spun = {};
-            park_until = park_began = {};
+            park_until = park_began = take_wait = {};
             wait_look_at = {};
             for (auto &ask : wait_ask) ask.store(0, std::memory_order_relaxed);
             if (const u32 were = wait_parked.exchange(0, std::memory_order_seq_cst)) poll_parked.fetch_and(~were, std::memory_order_seq_cst);
@@ -4802,7 +4816,7 @@ void core::park_drop(u32 t) {
     if (wait_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_parked.fetch_and(~bit, std::memory_order_seq_cst);
     else if (poll_parked.fetch_and(~bit, std::memory_order_seq_cst) & bit) poll_watch[t].store(~0ull, std::memory_order_relaxed);
     yield_parked.fetch_and(~bit, std::memory_order_seq_cst);
-    park_until[t] = 0;
+    park_until[t] = take_wait[t] = 0;
     park_seen[t] = park_events.load(std::memory_order_seq_cst);
 }
 

@@ -115,6 +115,7 @@ struct xenos_renderer {
     void take_back(u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 &wait_for);
     // From any thread: waits for submission `number` to be retired, `most_us` at most.
     bool wait_finished(u64 number, u32 most_us) const;
+    [[nodiscard]] bool finished_to(u64 number) const { return finished_submission.load(std::memory_order_acquire) >= number; }
     // Retires the batches up to submission `number` (waited for), none after it.
     void complete_to(u64 number);
     u64 kept_released{}, kept_bytes_released{};

@@ -1113,6 +1113,11 @@ struct core final : jsm_system {
     // console's CPU is never held by the GPU so; here its vertical blank and clock would wait with it, two vertical
     // blanks in one wait reaching the game as one. Returns where there is none, or where the access cannot be abandoned.
     void give_way();
+    void pass_turn(u32 begin, u64 submission, u64 began);
+    // By thread, its own host thread's: the submission it is parked for (0: none), the read's first page and beginning.
+    std::array<u64, THREADS> take_wait{}, take_since{}, take_park_ticks{};
+    std::array<u32, THREADS> take_of{};
+    std::atomic<u64> take_look{0}, turns_passed{0}; // host ticks between two looks at the submission; how many parks
     // The guest threads' waits for the GPU's lock at a register access, by register (its word offset in BAR0, a write's with
     // bit 0 set) and thread: printed where any came to a millisecond.
     struct register_wait {

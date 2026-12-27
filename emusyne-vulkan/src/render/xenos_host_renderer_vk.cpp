@@ -385,6 +385,7 @@ void xenos_host_renderer::take_back_hook(void *context, u8 *ram, const u32 *page
 
 bool xenos_host_renderer::wait_finished_hook(void *context, u64 submission, u32 most_us) {
     auto &self = *static_cast<xenos_host_renderer *>(context);
+    if (!most_us) return self.worker && self.worker->settled_renderer().finished_to(submission); // (a look: neither out of the VM nor a sleep)
     struct request {
         xenos_host_renderer *self;
         u64 submission;
