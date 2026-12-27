@@ -961,6 +961,13 @@ struct ram_store {
     std::vector<u8> bytes;
 };
 
+// What became of a picture asked for (present below).
+enum class present_result : u8 {
+    no,     // not taken: the machine draws it from RAM itself
+    queued,
+    full,   // every one of the renderer's display pictures being made or read: the last one stays shown, this one not made
+};
+
 // The scan-out's picture as the host renderer composes it on the GPU (core::scan_out): the primary
 // surface (32 bits a pixel, B, G, R, A in memory, tiled in 32x32 blocks), its window from the
 // viewport, through the scaler where it is on, inside the borders, black round it.
@@ -1036,9 +1043,8 @@ struct renderer_port {
     // done: a dump's seeds. Waited for; false with `why` where it could not be written.
     bool (*snapshot)(void *context, const char *path, char *why, size_t why_size){};
     // The scan-out's picture composed on the GPU, after every job handed over before it (from the
-    // GPU's copy of the surface's memory where it holds one, else from RAM). False where it was not
-    // queued (the machine draws it from RAM itself).
-    bool (*present)(void *context, const present_request &r){};
+    // GPU's copy of the surface's memory where it holds one, else from RAM).
+    present_result (*present)(void *context, const present_request &r){};
     // A picture composed and held (present_request::hold) shown now, or as soon as the GPU has made it. From any thread; it
     // waits for nothing (neither the render worker nor room in its queue). False where that picture is not there any more.
     bool (*show)(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame){};

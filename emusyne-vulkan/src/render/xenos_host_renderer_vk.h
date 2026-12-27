@@ -89,7 +89,7 @@ private:
     static bool recorded_hook(void *context, u64 job);
     static bool lost_hook(void *context, char *why, size_t why_size);
     static bool snapshot_hook(void *context, const char *path, char *why, size_t why_size);
-    static bool present_hook(void *context, const XBOX360::XENOS::present_request &r);
+    static XBOX360::XENOS::present_result present_hook(void *context, const XBOX360::XENOS::present_request &r);
     static bool show_hook(void *context, u64 ticket, u64 flips, u64 flip_at, u64 due, u64 frame);
     static bool take_picture_hook(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait);
     static void take_back_hook(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for);
