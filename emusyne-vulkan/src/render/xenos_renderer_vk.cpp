@@ -1888,6 +1888,8 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(take_counts[2]), static_cast<unsigned long long>(take_counts[3]));
     if (tiles_written_over)
         std::fprintf(stderr, "[xenos renderer] EDRAM tiles not carried over to a target whose draw or clear writes them whole: %llu\n", static_cast<unsigned long long>(tiles_written_over));
+    if (strips_joined)
+        std::fprintf(stderr, "[xenos renderer] strips' resolves copied into their surface's picture: %llu\n", static_cast<unsigned long long>(strips_joined));
     if (view_pictures_made || view_pictures_same)
         std::fprintf(stderr, "[xenos renderer] views' pictures made from their owners: %llu (%llu more held the pixels already)\n",
                      static_cast<unsigned long long>(view_pictures_made), static_cast<unsigned long long>(view_pictures_same));
@@ -6473,6 +6475,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         bool fresh{};
         VkImageView view{};
         VkFormat format{};
+        VkImage whole{}; // its surface's, where it is a strip of one (render_command::strip_of)
     };
     std::vector<resolve_picture> resolve_pictures(commands.size());
     // The textures read from a resolve destination's GPU copy (texture_pending): each decoded there
@@ -6641,9 +6644,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 kept.written = true;
             }
             picture_at[dest] = n;
-            resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view, kept.img.format};
+            resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view, kept.img.format, VK_NULL_HANDLE};
             kept.written = true;
             kept.swap = swap;
+            if (c.strip_of) {
+                const auto whole = pictures.find(c.strip_of - 1);
+                if (whole != pictures.end() && whole->second.written && whole->second.swap == swap && whole->second.img.format == kept.img.format &&
+                    c.strip_x + c.rect_x + c.rect_w <= whole->second.img.width && c.strip_y + c.rect_y + c.rect_h <= whole->second.img.height) {
+                    resolve_pictures[n].whole = whole->second.img.handle;
+                    picture_at[c.strip_of - 1] = n;
+                } else {
+                    report_unmodelled("xenos renderer", "a strip's resolve with no picture of its surface: the surface's shows the pixels before");
+                }
+            }
         }
         const bool export_textured = c.what == X::render_command::kind::memory_export && std::ranges::any_of(c.vs->program.steps, [](const auto &st) {
             return st.what == X::UCODE::step::kind::texture_fetch;
@@ -9052,6 +9065,24 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             phase(PHASE_OTHER);
             }
         clears:
+            if (const VkImage whole = resolve_pictures[n].whole) {
+                const VkImage strip = resolve_pictures[n].img;
+                phase(PHASE_READBACK);
+                image_barrier(cb, strip, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_TRANSFER_READ_BIT, SAMPLING_STAGES | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                image_barrier(cb, whole, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              SAMPLING_STAGES, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                const VkImageCopy region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0},
+                                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {static_cast<i32>(c.strip_x + c.rect_x), static_cast<i32>(c.strip_y + c.rect_y), 0},
+                                         {c.rect_w, c.rect_h, 1}};
+                vkCmdCopyImage(cb, strip, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, whole, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                image_barrier(cb, strip, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, SAMPLING_STAGES);
+                image_barrier(cb, whole, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, SAMPLING_STAGES);
+                phase(PHASE_OTHER);
+                ++strips_joined;
+            }
             if (c.clear_color || c.clear_depth) {
                 // The rectangle cleared afterwards, in a pass of its own: the targets' raw bits,
                 // R in the colour's low byte; D24S8's depth in bits 8-31, stencil 0-7.

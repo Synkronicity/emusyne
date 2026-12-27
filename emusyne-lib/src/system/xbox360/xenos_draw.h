@@ -485,6 +485,9 @@ struct command_fields {
     // A resolve the renderer keeps a picture of, for texture_links: an 8:8:8:8 target's copy
     // (RB_COPY_DEST_INFO's red and blue swap applied by the view it binds).
     bool keep_picture{};
+    // Its rectangle is also part of a pending resolve's picture (place_strip): that surface's address + 1 (0: none), and where
+    // this destination's origin lies in it.
+    u32 strip_of{}, strip_x{}, strip_y{};
     // A resolve that also writes its rectangle into the renderer's GPU copy of its destination
     // (memory[0]'s address and extent), as its retirement writes RAM; `chain`: its destination
     // overlaps pending resolves' (all GPU-kept), whose copies it joins into one region over their
@@ -750,7 +753,9 @@ struct pending_surface {
     // nothing else written over them since: a resolve over the range that is not one of them empties the list). A
     // texture within their union reads the picture (composed links); the oldest dropped past 8.
     bool swap{};
+    u8 source{}; // the resolved target's colour format (RB_COLOR_INFO; 8:8:8:8 for its gamma form)
     u8 rects_n{};
+    u32 rects_end{}; // where the rectangles' bytes end: past `end` where a strip's are among them, short of it in a band's rest
     std::array<std::array<u16, 4>, 8> rects{};
     // The renderer keeps the destination in GPU memory (render_command::gpu_memory); the resolve's
     // serial (the entry goes once it has retired). `region`: the renderer's copy it is in, shared by
@@ -767,6 +772,20 @@ struct pending_surface {
     u32 region{};
     u64 frame{}; // the machine's frame as it was recorded (XBOX360_KEPT_CENSUS)
 };
+
+// A surface too large for EDRAM is drawn in strips, and Direct3D resolves each to the address of its own first tile. Where in a
+// pending resolve's surface `p` lies so: that surface's address + 1 (0: in none), and p's origin in it.
+struct strip_place {
+    u32 of{}, x{}, y{};
+};
+strip_place place_strip(std::span<const pending_surface> pending, const pending_surface &p);
+// The pictures' rectangles once `p` is resolved: it goes on from the one at its address, a surface it is a strip of gets its
+// rectangle, and every other picture with bytes in its range stands for them no more.
+void note_rects(std::vector<pending_surface> &pending, pending_surface &p, const strip_place &strip);
+// The same after a write that has no picture.
+void written_over(std::vector<pending_surface> &pending, u32 begin, u32 end);
+// Whether a texture of this size at its address reads its picture's rectangles alone.
+bool rects_cover(const pending_surface &q, u32 width, u32 height);
 
 // The command processor's pending resolves, in the order they were recorded. Read freely (its entries are const); every
 // change goes through change, push_back, erase_if or clear, so what is worked out from the list (below) is made again

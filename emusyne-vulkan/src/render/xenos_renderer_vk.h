@@ -1018,6 +1018,7 @@ private:
     std::array<VkPipeline, 2> view_picture_pipelines{};
     bool view_pictures{};
     u64 view_pictures_made{}, view_pictures_same{};
+    u64 strips_joined{};
     u32 unpack_family{VK_QUEUE_FAMILY_IGNORED}; // the queue family 2x depth is handed to before it is read (target_barrier)
     bool direct_resolves{}, direct_decodes{};
     // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.
