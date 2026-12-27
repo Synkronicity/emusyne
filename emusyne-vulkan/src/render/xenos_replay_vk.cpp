@@ -206,6 +206,8 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     // XBOX360_REPLAY_KEEP=1: kept, as the live machine keeps them when no dump is made (the paths only they take, compared
     // one way against another; what a frame reads of the dump's own RAM may differ).
     cp->keep_resolves = std::getenv("XBOX360_REPLAY_KEEP") && std::getenv("XBOX360_REPLAY_KEEP")[0] == '1';
+    // (Memory exports too, core::keep_export: they ask for the machine's trap, and no CPU runs here to be trapped.)
+    if (cp->keep_resolves && !cp->port.keep_pages) cp->port.keep_pages = [](void *, u32, u32, u64, std::vector<u32> *) {};
     std::fprintf(stderr, "xenos-replay: resolves %s\n", o.sync ? "waited for (XBOX360_REPLAY_SYNC=1)" : "handed over as the machine's are (real time)");
     // The live run's pending resolves (dump_event::retired), where the dump records them and resolves are handed
     // over (XBOX360_REPLAY_LIVE_PENDING=0: the replay's renderer's own).
@@ -602,6 +604,10 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     say_draw_time(repeat - 1);
     frame_done();
+    if (cp->keep_resolves)
+        std::fprintf(stderr, "xenos-replay: memory exports kept on the GPU: %llu, %llu of them into a copy that held their old bytes; %llu put into RAM after all\n",
+                     static_cast<unsigned long long>(cp->exports_kept), static_cast<unsigned long long>(cp->exports_in_place),
+                     static_cast<unsigned long long>(cp->exports_released));
     renderer.detach();
     if (guard) {
 #if defined(_WIN32)

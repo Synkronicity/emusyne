@@ -275,7 +275,8 @@ public:
     // conversions put off in the copies there (render_command::kind::encode). Under the GPU's lock.
     void hand_kept(u32 begin, u32 end, bool encode);
     // The kept resolves a memory export writes over, [begin, end): where all of them, and all their copies hold, lie within,
-    // let go without going into RAM; `over` gets their ranges (render_command::export_over). False, nothing done, where not.
+    // let go without going into RAM; `over` gets their ranges (render_command::export_over). Of a region that begins before the
+    // destination, what lies within. False, nothing done, where not.
     bool leave_to_export(u64 begin, u64 end, std::vector<std::pair<u32, u32>> &over);
     // The pages from `lo` to `hi` that no kept resolve covers: trapped no more.
     void untrap(u64 lo, u64 hi);
@@ -286,6 +287,8 @@ public:
     bool tidy_pending(render_command &next, char *why, size_t why_size);
     static constexpr u32 RELEASE_WHOLE = 6; // release_kept's cause: whole regions, no page alone
     std::atomic<u64> kept_releases{0}, kept_release_bytes{0};
+    // Memory exports kept on the GPU, those of them whose old bytes were left to the copy they went into, those put into RAM.
+    u64 exports_kept{}, exports_in_place{}, exports_released{};
     std::array<std::atomic<u64>, 6> kept_release_causes{};
     // How often the machine's own accesses (or a memory export) took small kept resolves from each 64 KB of RAM: memory a
     // game goes round every frame, whose resolves are made in RAM's layout at once (render_command::encode_now).
@@ -315,6 +318,14 @@ private:
     bool constants_here(const shader *vs, const char *reason, char *why, size_t why_size);
     // The memory exports' shaders whose results it has read so: the CPU's from then on (gpu_export).
     std::vector<u64> exports_read_here;
+    // Those whose results a draw samples as a texture, each waited for, put into RAM and decoded from there: kept on the GPU
+    // from then on, as resolves are (Just Cause 2 turns its three shadow maps into one 16-bit texture so, each picture).
+    // `kept`, `released`: how often one was, and how often such a one had to be put into RAM: no more where most are.
+    struct sampled_export {
+        u64 hash{}, kept{}, released{};
+    };
+    std::vector<sampled_export> exports_sampled;
+    bool keep_export(render_command &c, char *why, size_t why_size);
     // Resolves counted (render_command::serial).
     u64 resolve_serial{};
 public:

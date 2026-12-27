@@ -140,13 +140,13 @@ double trace_ms() {
 
 bool core::batch_has_sync() const {
     return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export;
+        return (c.what == render_command::kind::resolve && !c.keep) || (c.what == render_command::kind::memory_export && !c.keep);
     });
 }
 
 bool core::batch_writes_ram() const {
     return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && !c.keep) || c.what == render_command::kind::memory_export ||
+        return (c.what == render_command::kind::resolve && !c.keep) || (c.what == render_command::kind::memory_export && !c.keep) ||
                c.what == render_command::kind::zpd;
     });
 }
@@ -192,11 +192,11 @@ bool core::flush_batch(u32 why) {
     const bool writes_ram = batch_writes_ram();
     u8 sync_kind = 0;
     for (auto c = commands.rbegin(); c != commands.rend() && !sync_kind; ++c)
-        sync_kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2 : 0;
+        sync_kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export && !c->keep ? 2 : 0;
     u8 kind = 0;
     if (writes_ram)
         for (auto c = commands.rbegin(); c != commands.rend() && !kind; ++c)
-            kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export ? 2
+            kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export && !c->keep ? 2
                  : c->what == render_command::kind::zpd ? 3 : 0;
     pending_job = renderer.flush(renderer.context, commands);
     handed_job = std::max(handed_job, pending_job);
@@ -307,9 +307,14 @@ bool core::leave_to_export(u64 begin, u64 end, std::vector<std::pair<u32, u32>> 
             if (std::none_of(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; })) regions.push_back({p.region, ~0ull, 0});
         }
     if (regions.empty()) return false;
+    // (A region that begins before the destination, whole pages of it: its rest stays kept, the renderer's copy cut off where the
+    // destination begins. Just Cause 2 exports into the memory one of its targets was resolved into right behind another's, the
+    // two one region as they touch: 4.5 MB put into RAM each picture, the GPU waited for. XBOX360_EXPORT_CUT=0: so still.)
+    static const bool cut = !(test_env("XBOX360_EXPORT_CUT") && test_env("XBOX360_EXPORT_CUT")[0] == '0');
     for (const auto &p : pending)
         for (auto &s : regions)
             if (p.region == s.region) {
+                if (cut && p.end <= begin && !(begin & 0xfff)) continue;
                 if (p.begin < begin || p.end > end) return false;
                 s.lo = std::min<u64>(s.lo, p.begin), s.hi = std::max<u64>(s.hi, p.end);
             }
@@ -318,7 +323,7 @@ bool core::leave_to_export(u64 begin, u64 end, std::vector<std::pair<u32, u32>> 
         for (u64 page = s.lo >> 12; page <= (s.hi - 1) >> 12; ++page)
             if (!((port.kept_bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1)) return false;
     pending.erase_if([&](const pending_surface &p) {
-        return std::any_of(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; });
+        return p.end > begin && std::any_of(regions.begin(), regions.end(), [&](const span &s) { return s.region == p.region; });
     });
     for (const auto &s : regions) {
         over.emplace_back(static_cast<u32>(s.lo), static_cast<u32>(s.hi));
@@ -376,6 +381,11 @@ bool core::release_kept(u32 begin, u32 end, char *why, size_t why_size, u32 caus
                 if (p.end - p.begin <= 0x40000 && std::find(regions.begin(), regions.end(), p.region) != regions.end())
                     for (u32 g = p.begin >> 16; g <= (p.end - 1) >> 16 && g < taken_back.size(); ++g)
                         if (taken_back[g] < 255) ++taken_back[g];
+        if (!all)
+            for (const auto &p : pending)
+                if (p.exporter && p.kept && std::find(regions.begin(), regions.end(), p.region) != regions.end())
+                    for (auto &x : exports_sampled)
+                        if (x.hash == p.exporter) ++x.released, ++exports_released;
         pending.erase_if([&](const pending_surface &p) { return std::find(regions.begin(), regions.end(), p.region) != regions.end(); });
         kept_releases.fetch_add(1, std::memory_order_relaxed);
         kept_release_causes[std::min<u32>(cause, 5)].fetch_add(1, std::memory_order_relaxed);
@@ -2188,11 +2198,16 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     }
     if (no_textures) waits = false;
     if (!verify && !waits && u64{program.steps.size()} * indices.size() <= cpu_steps) return cpus("small, and nothing of the GPU's to wait for");
+    // Kept on the GPU where draws sample what it writes: whole pages. XBOX360_EXPORT_KEEP=0: none.
+    static const bool keeps = !(test_env("XBOX360_EXPORT_KEEP") && test_env("XBOX360_EXPORT_KEEP")[0] == '0');
+    const auto sampled = std::ranges::find(exports_sampled, loaded[0]->hash, &sampled_export::hash);
+    const bool keep = keeps && !verify && keep_resolves && !keep_paused && !keep_over_budget && port.keep_pages && !((begin | bytes) & 0xfff) &&
+                      sampled != exports_sampled.end() && (sampled->kept < 32 || sampled->released * 4 < sampled->kept);
     render_command ec;
     std::vector<std::pair<u32, u32>> over;
     for (u32 round = 0;; ++round) {
         if (!capture_export(file.data(), port.ram, port.ram_size, loaded[0], initiator, static_cast<u32>(begin), static_cast<u32>(bytes), indices, ec,
-                            why, why_size, &pending))
+                            why, why_size, &pending, keep))
             return false;
         if (!ec.needs_settle) break;
         // A stream or the destination in a pending resolve: put into RAM (kept ones released, others
@@ -2227,6 +2242,12 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     ec.export_verify = verify;
     ec.retired_seen = retired_seen;
     ec.serial = ++resolve_serial;
+    if (ec.gpu_memory) {
+        ec.export_over.clear(); // its copy carries on from theirs: none to let go
+        done = true;
+        ++sampled->kept;
+        return keep_export(ec, why, why_size);
+    }
     if (!verify) {
         pending_surface p;
         p.serial = ec.serial;
@@ -2264,6 +2285,60 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     if (async == '0') return settle_pending("a memory export on the GPU", why, why_size);
     if (++resolves_held >= per_batch || async != '1' || batch_full()) flush_batch(5);
+    return true;
+}
+
+// A memory export whose destination stays on the GPU: recorded as a kept resolve is (draw_packet), with no picture of its own.
+bool core::keep_export(render_command &c, char *why, size_t why_size) {
+    c.keep = true;
+    pending_surface p;
+    p.serial = c.serial;
+    p.frame = frame.load(std::memory_order_relaxed);
+    p.gpu = p.kept = true;
+    p.begin = c.export_begin;
+    p.end = c.export_begin + c.export_bytes;
+    p.exporter = loaded[0]->hash;
+    if (pending.size() > 48 && !(resolve_serial & 15) && !tidy_pending(c, why, why_size)) return false;
+    std::vector<u32> taken;
+    port.keep_pages(port.context, p.begin, p.end, p.serial, &taken);
+    // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
+    for (const u32 page : taken) {
+        auto &b = c.taken_pages.emplace_back();
+        b.address = page << 12;
+        std::memcpy(b.bytes.data(), port.ram + b.address, b.bytes.size());
+    }
+    // (A store that landed between the capture and the pages' trapping, as a resolve's: draw_packet.)
+    if (auto &then = c.memory[static_cast<size_t>(c.export_memory)]; !then.bytes.empty() && u64{then.address} + then.bytes.size() <= port.ram_size &&
+        std::memcmp(then.bytes.data(), port.ram + then.address, then.bytes.size())) {
+        std::memcpy(then.bytes.data(), port.ram + then.address, then.bytes.size());
+        captures_renewed.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (c.dest_left) ++exports_in_place;
+    commands.push_back(std::move(c));
+    batch_resolves = true;
+    jobs_unsettled = true;
+    // Its region: every one it overlaps or touches joined, as the renderer joins its copies (place_resolve).
+    p.region = ++region_count;
+    std::vector<u32> joined;
+    for (const auto &q : pending)
+        if (q.gpu && q.begin <= p.end && q.end >= p.begin) joined.push_back(q.region);
+    pending.change([&](std::vector<pending_surface> &list) {
+        for (auto &q : list)
+            if (std::find(joined.begin(), joined.end(), q.region) != joined.end()) q.region = p.region;
+        written_over(list, p.begin, p.end);
+    });
+    const auto same = std::find_if(pending.begin(), pending.end(), [&](const pending_surface &q) { return q.begin == p.begin && q.gpu && !q.hollow; });
+    if (same == pending.end()) pending.push_back(p);
+    else {
+        p.end = std::max(p.end, same->end);
+        pending.change([&](std::vector<pending_surface> &list) { list[static_cast<size_t>(same - pending.begin())] = p; });
+    }
+    ++exports_kept;
+    static const u32 per_batch = [] {
+        const char *n = test_env("XBOX360_RESOLVE_BATCH");
+        return n ? std::max<u32>(1, static_cast<u32>(std::strtoul(n, nullptr, 10))) : 8u;
+    }();
+    if (++resolves_held >= per_batch || batch_full()) flush_batch(5);
     return true;
 }
 
@@ -2693,6 +2768,11 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 if (!release_kept(b & ~0xfffu, e > ~0xfffu ? ~0u : (e + 0xfff) & ~0xfffu, why, why_size, 1)) return false;
                 bool unkept = false;
                 for (const auto &p : pending) unkept |= !p.kept && (round >= 8 || (p.begin < e && p.end > b));
+                // (A texture made by memory exports: theirs kept on the GPU from now on.)
+                if (unkept && std::string_view(c.needs_settle_why).starts_with("a texture"))
+                    for (const auto &p : pending)
+                        if (p.exported && p.begin < e && p.end > b && std::ranges::find(exports_sampled, p.exporter, &sampled_export::hash) == exports_sampled.end())
+                            exports_sampled.push_back({p.exporter});
                 if (unkept && !settle_pending(c.needs_settle_why, why, why_size)) return false;
                 if (!jsm::g_ram_write_log.active()) textures.forget_reads();
                 if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded,
