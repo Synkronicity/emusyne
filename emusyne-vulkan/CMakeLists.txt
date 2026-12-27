@@ -94,8 +94,8 @@ foreach(_sh ${DC_SHADER_SRCS})
 endforeach()
 # The Xenos renderer's EDRAM copies by drawing: colour, depth and stencil, a depth source's bits into
 # colour, or a colour source's bits into depth and stencil; the destination multisampled or not, the
-# source multisampled or not.
-foreach(_depth 0 1 2 3)
+# source multisampled or not. 5 and 7: 1 and 3 for a device without VK_EXT_shader_stencil_export, the stencil bit by bit.
+foreach(_depth 0 1 2 3 5 7)
     foreach(_ms 0 1)
         foreach(_src 0 1)
             set(_out "${DC_SHADER_GEN_DIR}/xenos_edram_copy_d${_depth}m${_ms}s${_src}.frag.spv.inc")

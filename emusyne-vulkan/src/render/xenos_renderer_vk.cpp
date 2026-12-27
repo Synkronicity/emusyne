@@ -167,6 +167,30 @@ const u32 xenos_edram_copy_d3m1s0_spv[] = {
 const u32 xenos_edram_copy_d3m1s1_spv[] = {
 #include "xenos_edram_copy_d3m1s1.frag.spv.inc"
 };
+const u32 xenos_edram_copy_d5m0s0_spv[] = {
+#include "xenos_edram_copy_d5m0s0.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d5m0s1_spv[] = {
+#include "xenos_edram_copy_d5m0s1.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d5m1s0_spv[] = {
+#include "xenos_edram_copy_d5m1s0.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d5m1s1_spv[] = {
+#include "xenos_edram_copy_d5m1s1.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d7m0s0_spv[] = {
+#include "xenos_edram_copy_d7m0s0.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d7m0s1_spv[] = {
+#include "xenos_edram_copy_d7m0s1.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d7m1s0_spv[] = {
+#include "xenos_edram_copy_d7m1s0.frag.spv.inc"
+};
+const u32 xenos_edram_copy_d7m1s1_spv[] = {
+#include "xenos_edram_copy_d7m1s1.frag.spv.inc"
+};
 
 namespace X = XBOX360::XENOS;
 namespace CTX = XBOX360::XENOS::CTX;
@@ -1367,19 +1391,22 @@ bool xenos_renderer::setup(vk_context *context) {
         VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sli.bindingCount = 3;
         sli.pBindings = b;
-        const VkPushConstantRange r{VK_SHADER_STAGE_VERTEX_BIT, 0, 2 * sizeof(float)};
+        const VkPushConstantRange r[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 2 * sizeof(float)}, {VK_SHADER_STAGE_FRAGMENT_BIT, 2 * sizeof(float), sizeof(i32)}};
         VkPipelineLayoutCreateInfo cli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         cli.setLayoutCount = 1;
         cli.pSetLayouts = &copy_set_layout;
-        cli.pushConstantRangeCount = 1;
-        cli.pPushConstantRanges = &r;
-        // The vertex stage, then the fragment stage's variants by kind * 4 + MSAA * 2 + source MSAA.
-        const std::array<std::span<const u32>, 17> code{std::span<const u32>(xenos_edram_copy_vs_spv), std::span<const u32>(xenos_edram_copy_d0m0s0_spv), std::span<const u32>(xenos_edram_copy_d0m0s1_spv), std::span<const u32>(xenos_edram_copy_d0m1s0_spv), std::span<const u32>(xenos_edram_copy_d0m1s1_spv), std::span<const u32>(xenos_edram_copy_d1m0s0_spv), std::span<const u32>(xenos_edram_copy_d1m0s1_spv), std::span<const u32>(xenos_edram_copy_d1m1s0_spv), std::span<const u32>(xenos_edram_copy_d1m1s1_spv), std::span<const u32>(xenos_edram_copy_d2m0s0_spv), std::span<const u32>(xenos_edram_copy_d2m0s1_spv), std::span<const u32>(xenos_edram_copy_d2m1s0_spv), std::span<const u32>(xenos_edram_copy_d2m1s1_spv), std::span<const u32>(xenos_edram_copy_d3m0s0_spv), std::span<const u32>(xenos_edram_copy_d3m0s1_spv), std::span<const u32>(xenos_edram_copy_d3m1s0_spv), std::span<const u32>(xenos_edram_copy_d3m1s1_spv)};
+        cli.pushConstantRangeCount = 2;
+        cli.pPushConstantRanges = r;
+        // XBOX360_STENCIL_BY_BITS=1 (a test's): as on a device whose shaders cannot write the stencil.
+        stencil_by_bits = !vk->stencil_export || (std::getenv("XBOX360_STENCIL_BY_BITS") && std::getenv("XBOX360_STENCIL_BY_BITS")[0] == '1');
+        if (stencil_by_bits) std::fprintf(stderr, "[xenos renderer] copies into depth targets draw their stencil bit by bit (%s)\n", vk->stencil_export ? "XBOX360_STENCIL_BY_BITS" : "no shader stencil export here");
+        // The vertex stage, then the fragment stage's variants by kind * 4 + MSAA * 2 + source MSAA; kinds 4 and 5 are 1 and 3 by bits.
+        const std::array<std::span<const u32>, 25> code{std::span<const u32>(xenos_edram_copy_vs_spv), std::span<const u32>(xenos_edram_copy_d0m0s0_spv), std::span<const u32>(xenos_edram_copy_d0m0s1_spv), std::span<const u32>(xenos_edram_copy_d0m1s0_spv), std::span<const u32>(xenos_edram_copy_d0m1s1_spv), std::span<const u32>(xenos_edram_copy_d1m0s0_spv), std::span<const u32>(xenos_edram_copy_d1m0s1_spv), std::span<const u32>(xenos_edram_copy_d1m1s0_spv), std::span<const u32>(xenos_edram_copy_d1m1s1_spv), std::span<const u32>(xenos_edram_copy_d2m0s0_spv), std::span<const u32>(xenos_edram_copy_d2m0s1_spv), std::span<const u32>(xenos_edram_copy_d2m1s0_spv), std::span<const u32>(xenos_edram_copy_d2m1s1_spv), std::span<const u32>(xenos_edram_copy_d3m0s0_spv), std::span<const u32>(xenos_edram_copy_d3m0s1_spv), std::span<const u32>(xenos_edram_copy_d3m1s0_spv), std::span<const u32>(xenos_edram_copy_d3m1s1_spv), std::span<const u32>(xenos_edram_copy_d5m0s0_spv), std::span<const u32>(xenos_edram_copy_d5m0s1_spv), std::span<const u32>(xenos_edram_copy_d5m1s0_spv), std::span<const u32>(xenos_edram_copy_d5m1s1_spv), std::span<const u32>(xenos_edram_copy_d7m0s0_spv), std::span<const u32>(xenos_edram_copy_d7m0s1_spv), std::span<const u32>(xenos_edram_copy_d7m1s0_spv), std::span<const u32>(xenos_edram_copy_d7m1s1_spv)};
         bool ok = vkCreateDescriptorSetLayout(device, &sli, nullptr, &copy_set_layout) == VK_SUCCESS &&
                   vkCreatePipelineLayout(device, &cli, nullptr, &copy_layout) == VK_SUCCESS;
         for (size_t i = 0; i < code.size() && ok; ++i) {
-            // (Kinds 1 and 3 write the stencil: none are drawn where the device cannot, NVIDIA's say.)
-            if (i && ((i - 1) / 4 & 1) && !vk->stencil_export) continue;
+            // (Kinds 1 and 3 write the stencil: not made where the device cannot, NVIDIA's say; 4 and 5 in their place.)
+            if (const size_t kind = i ? (i - 1) / 4 : 0; stencil_by_bits ? kind == 1 || kind == 3 : kind >= 4) continue;
             VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             mi.codeSize = code[i].size_bytes();
             mi.pCode = code[i].data();
@@ -2434,8 +2461,9 @@ VkRenderPass xenos_renderer::colour_pass(VkFormat format, u32 msaa) {
     return colour_passes[{format, msaa}] = pass;
 }
 
-VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind) {
-    const auto key = std::make_tuple(depth, msaa, depth ? VK_FORMAT_UNDEFINED : format, source_ms, other_kind);
+VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind, bool stencil_bit) {
+    const bool by_bits = depth && stencil_by_bits;
+    const auto key = std::make_tuple(depth, msaa, depth ? VK_FORMAT_UNDEFINED : format, source_ms, other_kind, stencil_bit);
     if (const auto found = copy_pipelines.find(key); found != copy_pipelines.end()) return found->second;
     const VkRenderPass pass = depth ? pass_for(formats{}, msaa) : colour_pass(format, msaa);
     if (!pass) return VK_NULL_HANDLE;
@@ -2443,7 +2471,7 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, copy_modules[0], "main", nullptr};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-                 copy_modules[1 + (depth ? (other_kind ? 12 : 4) : other_kind ? 8 : 0) + (ms ? 2 : 0) + (source_ms ? 1 : 0)], "main", nullptr};
+                 copy_modules[1 + (by_bits ? (other_kind ? 20 : 16) : depth ? (other_kind ? 12 : 4) : other_kind ? 8 : 0) + (ms ? 2 : 0) + (source_ms ? 1 : 0)], "main", nullptr};
     VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
@@ -2467,6 +2495,8 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
         depth_stencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
         depth_stencil.stencilTestEnable = VK_TRUE;
         depth_stencil.front = {VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xff, 0xff, 0};
+        // By bits: the depth's draw puts the stencil at 0 (the reference above); a bit's leaves the depth, its write mask set at the draw.
+        if (by_bits && stencil_bit) depth_stencil.depthWriteEnable = VK_FALSE, depth_stencil.front.reference = 0xff;
         depth_stencil.back = depth_stencil.front;
     }
     VkPipelineColorBlendAttachmentState attachment{};
@@ -2474,9 +2504,9 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blend.attachmentCount = depth ? 0 : 1;
     blend.pAttachments = &attachment;
-    const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = 2;
+    dynamic.dynamicStateCount = by_bits && stencil_bit ? 3 : 2;
     dynamic.pDynamicStates = dynamic_states;
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gi.stageCount = 2;
@@ -2957,7 +2987,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             // so, drawing them as colour over the depth target's tiles, and its lighting draws only
             // where that stencil is 1; not carried over, the lighting drew nowhere and the cleared
             // EDRAM under it showed white from the cage scene on.
-            const bool colour_bits = word_kind(u) && t.depth && vk->stencil_export && (u.samples == t.samples || vk->sample_rate_shading);
+            const bool colour_bits = word_kind(u) && t.depth && (u.samples == t.samples || vk->sample_rate_shading);
             // (A 64-bit target's tiles hold half the samples a 32-bit one's do: between those the
             // bits would have to be reinterpreted, which is not modelled.)
             // Tiles of a colour target of another kind of word (another format, or MSAA mode too): carried
@@ -3150,19 +3180,28 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     static const bool blits = std::getenv("XBOX360_EDRAM_BLITS") != nullptr;
     u32 total = 0;
     for (const auto &[from, regions] : copies) total += static_cast<u32>(regions.size());
+    // (What it could not do is said, the first 20 times: "it could not be done" alone told nobody why, on Intel's driver for Windows.)
+    const auto cannot = [&](const char *what) {
+        static int told = 0;
+        if (++told <= 20)
+            std::fprintf(stderr, "[xenos sync] a copy into %s base %u pitch %u msaa %u host format %u could not be drawn: %s\n", t.depth ? "depth" : "colour", t.base, t.pitch, t.msaa,
+                     static_cast<unsigned>(t.img.format), what);
+        return false;
+    };
     const auto draw_copies = [&]() -> bool {
         // A pipeline by whether the source's depth goes into colour, and whether it is multisampled.
         VkPipeline pipelines[2][2]{};
         for (const auto &[from, regions] : copies) {
             const bool source_ms = targets.find(from)->second.msaa != 0, bits = from_depth.count(from) != 0;
             VkPipeline &p = pipelines[bits][source_ms];
-            if (!p && !(p = copy_pipeline(t.depth, t.msaa, t.img.format, source_ms, bits))) return false;
+            if (!p && !(p = copy_pipeline(t.depth, t.msaa, t.img.format, source_ms, bits))) return cannot("no pipeline");
+            if (t.depth && stencil_by_bits && !copy_pipeline(true, t.msaa, t.img.format, source_ms, bits, true)) return cannot("no pipeline for the stencil's bits");
         }
         VkExtent2D extent{t.width, t.height};
         const VkFramebuffer fb = own_framebuffer(t, extent);
-        if (!fb) return false;
+        if (!fb) return cannot("no framebuffer");
         buffer list;
-        if (!make_buffer(VkDeviceSize{total} * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, list)) return false;
+        if (!make_buffer(VkDeviceSize{total} * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, list)) return cannot("no buffer");
         recording_made->buffers.push_back(list);
         // A source's layouts and accesses as it is kept and as it is read (a depth source of a colour
         // target's: its own).
@@ -3186,9 +3225,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             dai.descriptorSetCount = 1;
             dai.pSetLayouts = &copy_set_layout;
             VkDescriptorSet set{};
-            if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) return false;
+            if (vkAllocateDescriptorSets(device, &dai, &set) != VK_SUCCESS) return cannot("no descriptor set");
             const VkImageView second = u.depth ? stencil_view(u) : u.img.view;
-            if (!second) return false;
+            if (!second) return cannot("no view of the stencil");
             const VkImageLayout readable = readable_of(u);
             const VkDescriptorImageInfo images[2] = {{vk->sampler_nearest, u.img.view, readable}, {vk->sampler_nearest, second, readable}};
             const VkDescriptorBufferInfo regions_info{list.handle, 0, VK_WHOLE_SIZE};
@@ -3260,14 +3299,26 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[d.u->depth != t.depth][d.u->msaa != 0]);
             command_recording::forget_state(cb);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &d.set, 0, nullptr);
+            const auto bit_is = [&](i32 bit) { vkCmdPushConstants(cb, copy_layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof size, sizeof bit, &bit); };
+            if (t.depth && stencil_by_bits) bit_is(-1);
             vkCmdDraw(cb, 4, d.count, 0, d.first);
+            if (t.depth && stencil_by_bits) {
+                ++stencil_bit_copies;
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline(true, t.msaa, t.img.format, d.u->msaa != 0, d.u->depth != t.depth, true));
+                command_recording::forget_state(cb);
+                for (i32 bit = 0; bit < 8; ++bit) {
+                    vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 1u << bit);
+                    bit_is(bit);
+                    vkCmdDraw(cb, 4, d.count, 0, d.first);
+                }
+            }
         }
         vkCmdEndRenderPass(cb);
         for (const source_draw &d : sources) source_barrier(*d.u, false);
         return true;
     };
     // Copies from another MSAA mode can only be drawn: dropped (reported) where they cannot be.
-    const bool can_draw = recording_pool && (t.depth ? vk->stencil_export : t.img.format != VK_FORMAT_R32_SFLOAT && t.img.format != VK_FORMAT_R32G32_SFLOAT) &&
+    const bool can_draw = recording_pool && (t.depth || (t.img.format != VK_FORMAT_R32_SFLOAT && t.img.format != VK_FORMAT_R32G32_SFLOAT)) &&
                           (vk->sample_rate_shading || (!t.msaa && reinterpreted.empty()));
     if ((!reinterpreted.empty() || !recoded.empty() || (!blits && total >= 8)) && can_draw && draw_copies()) {
         phase(PHASE_OTHER);
@@ -3780,6 +3831,7 @@ bool xenos_renderer::interp_setup() {
 }
 
 void xenos_renderer::interp_teardown() {
+    if (stencil_bit_copies) std::fprintf(stderr, "[xenos renderer] %llu copies into depth targets with their stencil bit by bit\n", static_cast<unsigned long long>(stencil_bit_copies));
     if (linked_waits)
         std::fprintf(stderr, "[xenos] %llu draws waited for the halves of their pipelines, past what the interpreter may draw of a batch: %.1f ms in all\n",
                      static_cast<unsigned long long>(linked_waits), linked_waits_ns / 1e6);
@@ -4742,7 +4794,7 @@ bool xenos_renderer::snapshot_edram(const std::string &path, std::string &error)
         std::vector<std::pair<u64, u64>> twins;
         for (const u64 key : multisampled) {
             const target &u = targets.find(key)->second;
-            if (!vk->sample_rate_shading || (u.depth ? !vk->stencil_export : u.img.format == VK_FORMAT_R32_SFLOAT || u.img.format == VK_FORMAT_R32G32_SFLOAT)) {
+            if (!vk->sample_rate_shading || (!u.depth && (u.img.format == VK_FORMAT_R32_SFLOAT || u.img.format == VK_FORMAT_R32G32_SFLOAT))) {
                 report_unmodelled("xenos renderer", "a dump's seeds: a multisampled target this host cannot copy sample by sample (left out: its tiles start as zeros in the replay)");
                 ++not_twinned;
                 continue;
