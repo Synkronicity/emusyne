@@ -214,7 +214,22 @@ bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
     VmaAllocatorCreateInfo aci = {};
     aci.instance = instance; aci.physicalDevice = phys; aci.device = device;
     aci.vulkanApiVersion = VK_API_VERSION_1_2;
+    // A GPU that shares the system's memory: the kernel finds and clears a block's pages as it is asked for, on the thread that asks.
+    // Smaller blocks than VMA's 256 MB, and the next one made before it is wanted (memory_ahead).
+    VmaVulkanFunctions functions{};
+    VkDeviceSize block_size = 0;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) block_size = VkDeviceSize{64} << 20;
+#endif
+    // (EMUSYNE_GPU_BLOCK_MB=n, a test: 0 VMA's own.)
+    if (const char *mb = test_env("EMUSYNE_GPU_BLOCK_MB")) block_size = VkDeviceSize{std::strtoull(mb, nullptr, 10)} << 20;
+    if (block_size) {
+        aci.preferredLargeHeapBlockSize = block_size;
+        functions.vkAllocateMemory = memory_ahead::allocate_memory;
+        aci.pVulkanFunctions = &functions;
+    }
     if (vmaCreateAllocator(&aci, &allocator) != VK_SUCCESS) { printf("vk: VMA create failed\n"); return false; }
+    if (block_size) ahead = std::make_unique<memory_ahead>(device, block_size);
 
     VkCommandPoolCreateInfo pci = {};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -793,6 +808,12 @@ void vk_context::destroy() {
     if (descriptor_pool) { vkDestroyDescriptorPool(device, descriptor_pool, nullptr); descriptor_pool = VK_NULL_HANDLE; }
     if (cmd_pool) { vkDestroyCommandPool(device, cmd_pool, nullptr); cmd_pool = VK_NULL_HANDLE; }
     if (allocator) { vmaDestroyAllocator(allocator); allocator = nullptr; }
+    if (ahead) {
+        if (const memory_ahead::account c = ahead->counted(); test_env("EMUSYNE_GPU_ALLOC_LOG"))
+            std::fprintf(stderr, "[gpu alloc] blocks: %u handed over as they lay (%.1f ms), %u once made (%.1f ms), %u made on the spot (%.1f ms), %u not wanted; %.1f ms making them ahead; %u resources' own memory (%.1f ms, the longest %.1f)\n",
+                         c.ready, c.ready_ms, c.waited, c.waited_ms, c.late, c.late_ms, c.given_back, c.ahead_ms, c.own, c.own_ms, c.own_longest_ms);
+        ahead.reset();
+    }
     if (device) { vkDestroyDevice(device, nullptr); device = VK_NULL_HANDLE; }
     if (surface) { vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
     if (debug_messenger) {

@@ -5,9 +5,12 @@
 #ifdef JSM_VULKAN
 #include <array>
 #include <atomic>
+#include <memory>
 #include <vulkan/vulkan.h>
 #include <string>
 #include <vector>
+
+#include "vk_memory_ahead.h"
 
 struct SDL_Window;
 struct VmaAllocator_T;
@@ -25,6 +28,7 @@ struct vk_context {
     u32 queue_family{~0u};
     VkQueue queue{};
     VmaAllocator allocator{};
+    std::unique_ptr<memory_ahead> ahead; // the allocator's next blocks, where its memory is the system's
     VkCommandPool cmd_pool{};
     VkDescriptorPool descriptor_pool{};
     VkSampler sampler_nearest{};
