@@ -310,6 +310,11 @@ struct trace {
     // own page are, the engine cutting the link when the code there goes.
     std::vector<std::pair<u64, u32>> far_exits;
     std::vector<side_tail> tails;
+    // A block compiled as it first runs, alone and in one pass (x86-64, free running): the entries it counts down, and how it
+    // leaves for the loop once they are spent.
+    i32 *first{};
+    u8 first_exit{};
+    std::vector<site> *sites_into{}; // (first_sites: its fault sites wanted, not its code)
 };
 // The longest side tail (instructions, its branch included).
 constexpr u32 SIDE_TAIL_MAX = 8;
@@ -321,6 +326,7 @@ extern std::atomic<u64> side_tails_compiled;
 
 struct native_block {
     native_block() = default;
+    bool first{}; // (trace::first)
     native_block(const native_block &) = delete;
     native_block &operator=(const native_block &) = delete;
     // Its code back to the pool: a native block is destroyed only where no thread can be in it
@@ -367,6 +373,9 @@ struct native_block {
     // offset of a jmp's 4-byte displacement (aligned, so written whole while other threads run it).
     bool x64{};
     std::vector<site> sites;
+    // A first compile's in their place, a site being 224 bytes and few ever asked for: what it was made from, to make them again
+    // (site_at). The instructions' count, they themselves, a bit for each that is a device's.
+    std::unique_ptr<u32[]> source;
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
     std::vector<u32> calls;
@@ -472,6 +481,8 @@ void *lookup_stub(void *target, u32 rs_count);
 bool lookups_past_reset();
 // A link slot of b made a branch to the target's native code (false where out of a branch's reach).
 bool link(native_block &b, u32 offset, const native_block &target);
+// Whoever enters a first compile goes on into `to`, its trace.
+bool lead_on(native_block &from, const native_block &to);
 // And back to the dispatch, as it was built.
 void unlink(native_block &b, u32 offset);
 // The x86-64 tier's: on by the aperture's record for the pc in rax (null where that tier is not).
@@ -502,6 +513,7 @@ constexpr u32 VR = 32, FPR = 160, CR = 192, LR = 200, CTR = 201, XER = 202, COUN
 }
 
 // The site at a host pc in b, or null.
-const site *site_at(const native_block &b, u64 pc);
+const site *site_at(native_block &b, u64 pc); // (under the engine's lock)
+void first_sites(native_block &b);
 
 } // namespace PPC::jit

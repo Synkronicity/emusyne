@@ -811,6 +811,8 @@ struct fuzzer {
     static constexpr u32 DATA[4] = {0x00110000u, 0x00230000u, 0x90350000u, 0xa0470000u};
 
     std::vector<const PPC::op_entry *> pool;
+    bool first{}; // --first: blocks alone, as a first run compiles them (jit::trace::first)
+    static inline i32 runs = 0x7fffffff;
     bool nans{}; // the programs with a NaN in them reported too (its bits may differ rightly)
     std::string only; // names wanted, by prefix (comma separated)
     u64 programs{}, instructions{}, differ{}, by_nan{}, faults{}, declined{}, given_up{};
@@ -902,7 +904,8 @@ struct fuzzer {
         p.t.mappings_followed = r.chance(50); // (nothing checks its pages then: they stay)
         p.page_gone = !p.t.mappings_followed && r.chance(24);
         if ((!p.free || p.counted) && r.chance(35)) p.unit_off = 1 + r.below(2);
-        const u32 segments = 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
+        if (first) p.free = true, p.rounds = -1, p.counted = false, p.budget = 1'000'000, p.unit_off = 0;
+        const u32 segments = first ? 1 : 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
         u32 ea = START_ADDRESS, exits = 0, placed = 1, return_to = 0;
         bool called = false;
         const auto exit_at = [&] { return p.ends.emplace_back(EXITS + 16 * exits++); };
@@ -937,7 +940,7 @@ struct fuzzer {
                     seg.words.push_back(bc(condition(false), bi, at, exit_at()));
                     ea = at + 4;
                 }
-            } else if (r.chance(55)) {
+            } else if (!first && r.chance(55)) {
                 static constexpr u32 loops[] = {16, 16, 8, 0};
                 seg.words.push_back(bc(loops[r.below(4)], bi, at, START_ADDRESS));
                 p.t.loops = true;
@@ -958,6 +961,7 @@ struct fuzzer {
             seg.io.assign(seg.words.size(), false);
             p.t.segments.push_back(std::move(seg));
         }
+        if (first) p.t.first = &runs, p.t.first_exit = 0x55;
         // Its exits as ones the engine follows, to be linked (link_exits).
         if (p.t.mappings_followed)
             for (u32 a : p.ends) p.t.far_exits.push_back({a, a});
@@ -1395,13 +1399,14 @@ fuzz_step fuzz_fault(ucontext_t *uc, u64 address) {
 int main(int argc, char **argv) {
     std::string dir;
     std::string only;
-    bool verbose = false, jit = false, segment = false;
+    bool verbose = false, jit = false, segment = false, first = false;
     u64 fuzz = 0, seed = 1;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
         else if (!std::strcmp(argv[i], "--verbose")) verbose = true;
         else if (!std::strcmp(argv[i], "--jit")) jit = true;
         else if (!std::strcmp(argv[i], "--segment")) segment = true;
+        else if (!std::strcmp(argv[i], "--first")) first = true;
         else if (!std::strcmp(argv[i], "--fuzz") && i + 1 < argc) fuzz = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
         else dir = argv[i];
@@ -1414,7 +1419,7 @@ int main(int argc, char **argv) {
         window_segment::gs;
 #endif
 #else
-    (void)segment;
+    (void)segment, (void)first;
 #endif
 #if !defined(PPC_TESTS_JIT)
     if (jit) {
@@ -1427,7 +1432,7 @@ int main(int argc, char **argv) {
     if (fuzz) {
 #if defined(PPC_TESTS_JIT) && defined(__x86_64__)
         jit_mode::fuzzer f;
-        f.only = only, f.nans = verbose;
+        f.only = only, f.nans = verbose, f.first = first;
         return f.go(fuzz, seed);
 #else
         std::printf("ppc-xenia-tests: --fuzz needs x86-64 Windows or Linux: skipped\n");
