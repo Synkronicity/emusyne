@@ -3747,6 +3747,12 @@ bool xenos_renderer::interp_setup() {
 }
 
 void xenos_renderer::interp_teardown() {
+    if (linked_waits)
+        std::fprintf(stderr, "[xenos] %llu draws waited for the halves of their pipelines, past what the interpreter may draw of a batch: %.1f ms in all\n",
+                     static_cast<unsigned long long>(linked_waits), linked_waits_ns / 1e6);
+    if (linked_late)
+        std::fprintf(stderr, "[xenos] %llu more were interpreted after all, their halves not there in the time the interpreter takes: %.1f ms waited in all\n",
+                     static_cast<unsigned long long>(linked_late), linked_late_ns / 1e6);
     if (interp_mode && (interp_draws || interp_refused || interp_left_out))
         std::fprintf(stderr, "[xenos] the shader interpreter drew %llu draws (%llu pipelines built here, %.1f ms; %llu states pre-built from the "
                      "pack, %llu more from the seed, %zu in use; %llu draws left out while their state's was built; %llu shaders it could not run; %u steps; "
@@ -9178,7 +9184,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         pipeline_async = false;
         // Not built yet (or XBOX360_SHADER_INTERP=all): drawn by the shader interpreter where it can
         // run the draw's shaders, its own pipeline still being built for the next time.
-        bool interpreted = false, interp_kills = true;
+        bool interpreted = false, interp_kills = true, waited_linked = false;
         u32 interp_steps_of[4]{}, interp_weights[2]{};
         if (!own_pipeline && (pipeline_not_ready || interp_mode == 2) && interp_mode &&
             interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1], interp_weights[0]) &&
@@ -9212,6 +9218,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     interpreted = false;
                     own_pipeline = VK_NULL_HANDLE;
                     pipeline_not_ready = true;
+                } else if (const VkPipeline linked_now = fast_linking && interp_mode == 1 && interp_cost_all + cost > INTERP_BATCH_LINKED
+                                                             ? linked_waited(c, interpolators, param_gen, nullptr, std::max<u64>(cost * INTERP_UNIT_NS, 1))
+                                                             : VK_NULL_HANDLE) {
+                    interpreted = false;
+                    own_pipeline = linked_now;
+                    waited_linked = true;
                 } else if (bound && cost > 4 * bound) {
                     // Alone four times the bound: not the interpreter's. Its own pipeline is built here, or waited for where a
                     // compile thread has begun it.
@@ -9766,6 +9778,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 p = pipeline(c, interpolators, param_gen, error, &current_formats);
                 pipeline_async = false;
                 waiting = pipeline_not_ready;
+                // (One that waited for its own halves, above, waits for this pass's too: not left out.)
+                if (!p && waiting && waited_linked) p = linked_waited(c, interpolators, param_gen, &current_formats);
                 if (!p && waiting && left_wait_ms && !leaving_out) p = pipeline_waited(c, interpolators, param_gen, &current_formats, left_wait_ms);
             }
             if (!p && waiting) {

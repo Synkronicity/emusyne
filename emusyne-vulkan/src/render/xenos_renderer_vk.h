@@ -463,6 +463,12 @@ private:
     static constexpr u64 REMADE_WITHIN = 200;
     // Which of a batch's draws may be left out.
     void unready_plan(const XBOX360::XENOS::command_list &commands, std::vector<u8> &may_leave);
+    // With fast_linking: a draw's pipeline linked of its halves, once the compile threads are through with both (pipeline() has
+    // asked for them, in front of all others). Null where they could not be built, are not the pack's to build, or took longer
+    // than `most_ns` (0: waited for to the end).
+    VkPipeline linked_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass = nullptr,
+                             u64 most_ns = 0);
+    u64 linked_waits{}, linked_waits_ns{}, linked_late{}, linked_late_ns{};
     VkPipeline pipeline_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass, u32 &wait_ms);
     // The shader interpreter (xenos_shader_interp.h, shaders/xenos_interp.glsl; the owner's idea,
     // 2026-12-11): a draw whose own pipeline is not built yet drawn by the interpreter's instead of
@@ -503,6 +509,13 @@ private:
     // scissors, so a part of up to a quarter of a second; a hundredth of that where they are small
     // in them.)
     static constexpr u64 INTERP_BOUND = 100'000'000;
+    // With fast_linking the most for a whole batch: a draw past it waits for the two halves of its own pipeline (linked_waited).
+    // The parts keep a submission short, not the batch: 17 draws of 4.4 billion in 17 parts held Far Cry 3 for 3.4 s on a Steam
+    // Deck, three of 1 billion for 2.9 s (up to 3.2 ns a unit there), where a half takes a compile thread 50-200 ms and all
+    // threads build the batch's at once. This much: about 50 ms.
+    // Nor does a draw wait longer than the interpreter would take over it (its cost at INTERP_UNIT_NS a unit): it is interpreted
+    // then. With the driver's cache empty a half takes up to 1.3 s there, and waiting for every one lost 6.5 s of a first start.
+    static constexpr u64 INTERP_BATCH_LINKED = 16'000'000, INTERP_UNIT_NS = 3;
     u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();
