@@ -246,20 +246,23 @@ bool xenos_host_renderer::show_hook(void *context, u64 ticket, u64 flips, u64 fl
     return q.ok;
 }
 
-bool xenos_host_renderer::present_hook(void *context, const X::present_request &r) {
+X::present_result xenos_host_renderer::present_hook(void *context, const X::present_request &r) {
     auto &self = *static_cast<xenos_host_renderer *>(context);
     struct request {
         xenos_host_renderer *self;
         X::present_request r;
-        bool ok;
-    } q{&self, r, false};
+        X::present_result what;
+    } q{&self, r, X::present_result::no};
     self.host(+[](void *p) {
         auto &q = *static_cast<request *>(p);
         xenos_host_renderer *s = q.self;
         if (!s->worker) return 0;
         // Every slot composing or held: this frame's picture not composed (the last one stays shown).
         const i32 slot = s->claim_display(q.r);
-        if (slot < 0) return 0;
+        if (slot < 0) {
+            q.what = X::present_result::full;
+            return 0;
+        }
         u64 sequence;
         {
             std::lock_guard guard(s->display_lock);
@@ -305,10 +308,10 @@ bool xenos_host_renderer::present_hook(void *context, const X::present_request &
             s->presented.store(renderer.presents, std::memory_order_relaxed);
             s->presented_from_gpu.store(renderer.presents_from_gpu, std::memory_order_relaxed);
         });
-        q.ok = true;
+        q.what = X::present_result::queued;
         return 0;
     }, &q);
-    return q.ok;
+    return q.what;
 }
 
 bool xenos_host_renderer::take_picture_hook(void *context, u32 *out, u32 stride, u32 width, u32 height, bool wait) {

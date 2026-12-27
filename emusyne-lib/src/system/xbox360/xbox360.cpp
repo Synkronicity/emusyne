@@ -3654,7 +3654,7 @@ void core::swap_compose() {
     // Into the surface shown: that is the flip.
     if (!swap_next.hold) flipped(swap_next), note_flip(swap_next.address, true, true), shown_held.fetch_add(1, std::memory_order_relaxed);
     const auto &r = xenos_gpu.cp.renderer;
-    if (!r.present(r.context, swap_next)) {
+    if (r.present(r.context, swap_next) != XENOS::present_result::queued) {
         const std::lock_guard held(swaps_lock);
         for (auto &s : swaps)
             if (s.ticket == swap_next.ticket) s.ticket = 0;
@@ -7076,7 +7076,11 @@ void core::scan_out() {
                 shown_changed.fetch_add(1, std::memory_order_relaxed);
             } else if (!there) shown_from_ram.fetch_add(1, std::memory_order_relaxed);
         }
-        if (there || xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r)) {
+        // (Where the renderer is so far behind that it has no room for another picture, the last one stays shown. Drawn from RAM
+        // instead until 2026-12-27, the kept resolve waited for with every batch before it: Just Cause 2's opening stood still
+        // for 230-280 ms at its cuts. So still on a fixed clock, where each frame's own picture is what counts.)
+        const auto made = there ? XENOS::present_result::queued : xenos_gpu.cp.renderer.present(xenos_gpu.cp.renderer.context, r);
+        if (made == XENOS::present_result::queued || (made == XENOS::present_result::full && free_running.load(std::memory_order_acquire))) {
             if (!frontend_shows_renderer_display.load(std::memory_order_relaxed))
                 xenos_gpu.cp.renderer.take_picture(xenos_gpu.cp.renderer.context, out, MAX_PICTURE_WIDTH, out_w, out_h,
                                                    !free_running.load(std::memory_order_acquire));
