@@ -179,6 +179,12 @@ struct block {
     std::vector<std::pair<u32, u32>> made_of; // check_code's
     u64 differed{};                           // its look that last found one changed
     bool native_tried{};
+    // Its first run's code once its trace is `native`: threads and links may enter it still (jit::lead_on).
+    std::unique_ptr<jit::native_block> led;
+    i32 runs{};    // of its first run's code, the entries left until its trace is wanted (jit::trace::first)
+    bool wanted{}; // it was
+    // The exits of its own page's native code linked to its first run's: on to its trace, once it has one.
+    std::vector<std::pair<jit::native_block *, u32>> linked;
     // Built in real mode in 64-bit mode: its branches and exits carry the entry PC's key (key
     // folding, ppc_ci.cpp folds). Native code: the x86-64 tier's alone (jit::trace::keyed).
     bool keyed{};
@@ -228,7 +234,7 @@ struct counters : hot_counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses_found{}, misses_built{}, misses_unpublished{}, invalidated_blocks{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
         native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_faults_taken{}, native_queued{},
-        native_stale{}, native_published{};
+        native_stale{}, native_published{}, first_built{};
     // Rule 4's test: native faults sent the slow way on purpose.
     u64 forced_slow{};
     // Free running's events taken at a loop's back edge (the rest at a block's entry).
@@ -449,6 +455,12 @@ struct engine {
     // from what one takes on this host. 0: none.
     u32 spin_pause{};
     static constexpr u32 HOT = 8;
+    // x86-64, free running: a block native from its first run, compiled alone as it is built, and its trace compiled after this
+    // many entries. XBOX360_JIT_FIRST=n; 0: the CI's cells until HOT, as before 2026-12-26.
+    static inline const i32 first_runs = [] {
+        const char *v = std::getenv("XBOX360_JIT_FIRST");
+        return !jit::x64_tier() ? 0 : v && *v ? static_cast<i32>(std::strtol(v, nullptr, 0)) : 300;
+    }();
     // One queued compile, on the calling thread: false where the queue is empty.
     bool work_one();
     bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0; }
@@ -570,6 +582,12 @@ struct engine {
     u32 rebuild_page{~0u};
     void note_built(u32 page);
     block *build(core &c, u64 ea, u32 physical, bool sf);
+    block *build_native(core &c, u64 ea, u32 physical, bool sf);
+    block *build_best(core &c, u64 ea, u32 physical, bool sf) {
+        block *const b = first_runs ? build_native(c, ea, physical, sf) : nullptr;
+        return b ? b : build(c, ea, physical, sf);
+    }
+    jit::trace first_trace; // build_native's, kept from one block to the next
     // The native code for b, compiled if not yet tried (under the lock); its P or b's.
     void *best_p(block *b);
     jit::layout jit_layout{};

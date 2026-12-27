@@ -418,6 +418,9 @@ struct workspace {
     std::vector<u32> at;
     std::array<u32, KEYS + VKEYS + 1> from;
     std::array<u32, KEYS + VKEYS> last, look;
+    state head;
+    cold unkept; // for passes that are not the last one
+    label spent; // (trace::first)
 };
 struct workspaces {
     std::mutex lock;
@@ -462,7 +465,7 @@ struct tier {
 
     // The loop's repeating round: the state at its head, and what an earlier pass found does not hold round after round.
     int round{};
-    state head;
+    state &head = w.head;
     label head_at;
     bool again{}, weaken_all{};
     u64 known_off{}, upper_off{}, dirty_on{}, vdirty_on[3]{};
@@ -487,14 +490,14 @@ struct tier {
     chunks<cold, 32> &colds = w.colds;
     chunks<label, 64> &labels = w.labels;
     chunks<state, 8> &kept = w.kept;
-    cold unkept; // a pass that is not the last one's
+    cold &unkept = w.unkept;
 
     // The segment whose base the window is (window_segment.h), 0 none: in 32-bit mode, where every address is a 32-bit sum.
     const u8 segment;
 
     tier(const layout &l, const trace &tr, bool mode64, bool free_layout)
         : L(l), t(tr), sf(mode64), free(free_layout), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {
-        w.met.clear(), w.last.fill(0);
+        if (!t.first) w.met.clear(), w.last.fill(0);
     }
 
     // ---- Registers ----
@@ -505,7 +508,7 @@ struct tier {
     static constexpr u16 xmm_pool() { return 0xfff0; }
     void touch(u32 key) {
         stamps[key] = ++stamp;
-        if (!have_uses && w.last[key] != now + 1) w.last[key] = now + 1, w.met.emplace_back(key, now);
+        if (!final && w.last[key] != now + 1) w.last[key] = now + 1, w.met.emplace_back(key, now);
     }
     // How far off a key's next use is.
     u32 next_use(u32 key) const {
@@ -880,6 +883,7 @@ struct tier {
     // Before an access's instruction: where each dirty piece of guest state is.
     void note_site(u32 instruction) {
         if (!final) return ++sites_met, void();
+        if (t.first && !t.sites_into) return;
         site x;
         x.code_offset = a.pos();
         x.instruction = static_cast<u16>(instruction), x.segment = static_cast<u16>(seg);
@@ -3818,6 +3822,13 @@ struct tier {
             a.put8(0x49), a.put8(0x8b), a.put8(0x84), a.put8(0x24), a.put32(L.leave);
             a.put8(0x49), a.put8(0xc7), a.put8(0x84), a.put8(0x06), a.put32(4096u * (1 + page)), a.put32(0);
         } else if (guarded) a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + page)), a.put32(0);
+        if (t.first) {
+            a.put8(0x0f), a.put8(0x1f), a.put8(0x40), a.put8(0);                          // (the next instruction on 8 bytes: lead_on)
+            a.put8(0x48), a.put8(0xb8), a.put64(reinterpret_cast<u64>(t.first)); // rax, whatever the address 10 bytes
+            a.alui(SUB, false, at(RAX), 1);
+            w.spent.reset();
+            a.jcc(CC_S, w.spent);
+        }
         if (!segment) a.mov(true, WIN, at(RS, L.rs_window)); // (r13 arrives holding the CI's cells)
         round = 0;
         if (t.loops && !peel) head = s, a.bind(head_at);
@@ -3837,6 +3848,7 @@ struct tier {
             if (again) return r;
         }
         if (!final) return r;
+        if (t.first) a.bind(w.spent), leave_with(t.first_exit, trace_start);
         for (size_t i = 0; i < colds.size(); ++i) {
             cold &c = colds[i];
             s = c.st, seg = c.seg, now = c.now, cia = c.cia;
@@ -3913,6 +3925,25 @@ void tally(std::array<std::atomic<u32>, static_cast<size_t>(op_id::count)> talli
 }
 } // namespace
 
+static const layout *first_layout = nullptr; // (the engine's, one for all)
+void first_sites(native_block &b) {
+    const std::unique_ptr<u32[]> from = std::move(b.source);
+    trace t;
+    i32 runs = 0;
+    t.first = &runs, t.sites_into = &b.sites;
+    trace_segment &g = t.segments.emplace_back();
+    g.ea = b.ea, g.physical = b.physical;
+    g.words.assign(&from[1], &from[1] + from[0]);
+    for (u32 i = 0; i < from[0]; ++i) g.io.push_back(from[1 + from[0] + i / 32] >> (i & 31) & 1);
+    u32 bytes = 0;
+    compile_trace_x64(*first_layout, t, b.sf, &bytes, true);
+    if (bytes != b.code_bytes) {
+        std::fprintf(stderr, "[ppc-x64] the block at %08llx, made again for its fault sites, is %u bytes and not %u\n",
+                     static_cast<unsigned long long>(b.ea), bytes, b.code_bytes);
+        std::abort();
+    }
+}
+
 std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     struct timed {
         const u64 start = emu_rdtsc();
@@ -3960,34 +3991,48 @@ kept:
     tier c(L, t, sf, free_layout);
     // Where native code ends, each segment's count and where each key is used.
     c.guarded = free_layout || !g_jit_guards.kick_budget;
-    c.waits = trace_waits_only(t);
-    if (c.run() == tier::result::end_before && c.ended_at) tally(&tallies::ends, c.ended_at);
-    if (!c.n) {
-        if (ends_at_op) *ends_at_op = c.ended_at;
-        return nullptr;
-    }
-    c.length = c.n;
-    for (const auto &sg : c.segs) c.counts.push_back(sg.n);
-    c.fp_used = c.uses_fp, c.vec_used = c.uses_vec;
-    // XBOX360_JIT_X64_UNIT_GUARDS=0: one guard at the trace's entry for the units it uses, as before 2026-12-22.
-    static const bool entry_only = std::getenv("XBOX360_JIT_X64_UNIT_GUARDS") && std::getenv("XBOX360_JIT_X64_UNIT_GUARDS")[0] == '0';
-    c.unit_guards = !entry_only && (c.fp_used || c.vec_used);
-    if (!c.unit_guards) {
-        c.guarded = c.guarded || c.fp_used || c.vec_used;
-        c.page = c.fp_used ? (c.vec_used ? G_FP_VEC : G_FP) : (c.vec_used ? G_VEC : G_EVENT);
-    }
-    c.sort_uses();
-    c.final = true;
-    static const bool no_links = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
-    c.linking = can_link() && !no_links && !cycle_tally;
-    // A loop's repeating round apart from its first, where it is not too long to have twice.
-    constexpr u32 PEEL_MAX = 300;
-    c.peel = c.went_back && c.length <= PEEL_MAX;
     tier::result r{};
-    for (u32 tries = 0; tries < 8; ++tries) {
-        c.weaken_all = tries >= 5;
+    if (t.first) {
+        // In one pass: the registers' next uses not known (the one used longest ago goes), a guard before the first instruction of
+        // either unit, its exits through the aperture: most of these blocks run a few times, and a link costs more to make.
+        if (!free_layout) return nullptr;
+        c.final = c.unit_guards = true;
         r = c.run();
-        if (!c.again) break;
+        if (t.sites_into) {
+            *t.sites_into = std::move(c.sites), *ends_at_op = c.a.pos();
+            return nullptr;
+        }
+        if (r == tier::result::end_before && c.ended_at) tally(&tallies::ends, c.ended_at);
+        if (!c.n) return nullptr;
+    } else {
+        c.waits = trace_waits_only(t);
+        if (c.run() == tier::result::end_before && c.ended_at) tally(&tallies::ends, c.ended_at);
+        if (!c.n) {
+            if (ends_at_op) *ends_at_op = c.ended_at;
+            return nullptr;
+        }
+        c.length = c.n;
+        for (const auto &sg : c.segs) c.counts.push_back(sg.n);
+        c.fp_used = c.uses_fp, c.vec_used = c.uses_vec;
+        // XBOX360_JIT_X64_UNIT_GUARDS=0: one guard at the trace's entry for the units it uses, as before 2026-12-22.
+        static const bool entry_only = std::getenv("XBOX360_JIT_X64_UNIT_GUARDS") && std::getenv("XBOX360_JIT_X64_UNIT_GUARDS")[0] == '0';
+        c.unit_guards = !entry_only && (c.fp_used || c.vec_used);
+        if (!c.unit_guards) {
+            c.guarded = c.guarded || c.fp_used || c.vec_used;
+            c.page = c.fp_used ? (c.vec_used ? G_FP_VEC : G_FP) : (c.vec_used ? G_VEC : G_EVENT);
+        }
+        c.sort_uses();
+        c.final = true;
+        static const bool no_links = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
+        c.linking = can_link() && !no_links && !cycle_tally;
+        // A loop's repeating round apart from its first, where it is not too long to have twice.
+        constexpr u32 PEEL_MAX = 300;
+        c.peel = c.went_back && c.length <= PEEL_MAX;
+        for (u32 tries = 0; tries < 8; ++tries) {
+            c.weaken_all = tries >= 5;
+            r = c.run();
+            if (!c.again) break;
+        }
     }
     if (c.unit_guards && ((c.uses_fp && !c.fp_on) || (c.uses_vec && !c.vec_on && !c.vec_moves))) {
         std::fprintf(stderr, "[ppc-x64] the trace at %08llx uses a unit no guard names: left to the cached interpreter\n",
@@ -4002,6 +4047,7 @@ kept:
     auto made = std::make_unique<native_block>();
     native_block &b = *made;
     b.keyed = t.keyed;
+    b.first = t.first != nullptr;
     b.ea = t.segments[0].ea;
     b.physical = t.segments[0].physical;
     b.sf = sf;
@@ -4012,6 +4058,17 @@ kept:
     b.free_layout = free_layout;
     b.mir = b.x64 = true;
     b.sites = std::move(c.sites);
+    if (t.first) {
+        const trace_segment &g = t.segments[0];
+        const u32 count = static_cast<u32>(g.words.size());
+        b.source = std::make_unique<u32[]>(1 + count + (count + 31) / 32);
+        b.source[0] = count;
+        std::memcpy(&b.source[1], g.words.data(), 4 * count);
+        for (u32 i = 0; i < count; ++i)
+            if (g.io[i]) b.source[1 + count + i / 32] |= 1u << (i & 31);
+        first_layout = &L;
+        b.spent = static_cast<u32>(c.w.spent.at);
+    }
     b.links = std::move(c.links);
     // XBOX360_JIT_X64_DUMP_AT=address,address (hex): the code of the traces starting there, as bytes.
     static const std::vector<u64> dump_at = [] {
@@ -4056,6 +4113,7 @@ bool x64_tier() { return false; }
 u64 note_checks[7]{};
 const void *by_table_stub() { return nullptr; }
 std::unique_ptr<native_block> compile_trace_x64(const layout &, const trace &, bool, u32 *, bool) { return nullptr; }
+void first_sites(native_block &) {}
 #endif
 
 } // namespace PPC::jit

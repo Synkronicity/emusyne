@@ -4307,15 +4307,19 @@ compiler::result compiler::call_interpreter(u32 op, const op_entry *e) {
 // ---- The code pool: chunks from the host's code allocator, bump-allocated, and freed blocks'
 // memory reused by size class (64-byte classes up to 16 KB; larger ones only by exact size) ----
 std::mutex pool_lock;
-u8 *chunk{}, *chunk_end{};
 constexpr size_t CHUNK = 4u << 20, CLASS = 64, CLASSES = 256;
-std::vector<u8 *> free_by_class[CLASSES];
-std::vector<std::pair<size_t, u8 *>> free_large;
+struct code_pool {
+    std::vector<u8 *> free_by_class[CLASSES];
+    std::vector<std::pair<size_t, u8 *>> free_large;
+    u8 *chunk{}, *chunk_end{};
+} pools[2];
 u64 reused_allocations{}, freed_allocations{};
 
 size_t rounded(size_t bytes) { return (bytes + CLASS - 1) & ~(CLASS - 1); }
 
-u8 *code_alloc(size_t bytes, MIR_code_alloc *alloc) {
+u8 *code_alloc(size_t bytes, MIR_code_alloc *alloc, bool first = false) {
+    // (First compiles in chunks of their own: most run a few times, and among the traces they spread those over more pages.)
+    auto &[free_by_class, free_large, chunk, chunk_end] = pools[first];
     bytes = rounded(bytes);
     if (bytes / CLASS < CLASSES) {
         auto &list = free_by_class[bytes / CLASS];
@@ -4533,7 +4537,7 @@ bool place_code(native_block &b, const void *code, size_t bytes) {
     u8 *mem;
     {
         const std::lock_guard held(pool_lock);
-        mem = code_alloc(total, alloc);
+        mem = code_alloc(total, alloc, b.first);
     }
     if (!mem) return false;
     b.allocation = mem;
@@ -4547,6 +4551,19 @@ bool place_code(native_block &b, const void *code, size_t bytes) {
     std::memcpy(b.code, code, bytes);
     if (alloc->mem_protect) alloc->mem_protect(mem, total, PROT_READ_EXEC, alloc->user_data);
     else __builtin___clear_cache(reinterpret_cast<char *>(mem), reinterpret_cast<char *>(mem + total));
+    return true;
+}
+
+bool lead_on(native_block &from, const native_block &to, bool leave) {
+    // At its start, and past the guard, where links enter: each an instruction of 8 bytes or more, on 8 bytes of its own, so that
+    // a thread runs either it or the jump.
+    for (const u32 offset : {0u, 24u}) {
+        u8 *const at = from.code + offset;
+        const i64 distance = reinterpret_cast<i64>(leave && !offset ? from.code + from.spent : to.code) - reinterpret_cast<i64>(at + 5);
+        if (distance != static_cast<i32>(distance) || reinterpret_cast<u64>(at) & 7) return false;
+        const u64 jump = 0xe9ull | u64{static_cast<u32>(static_cast<i32>(distance))} << 8 | 0x001f0full << 40;
+        __atomic_store_n(reinterpret_cast<u64 *>(at), jump, __ATOMIC_RELEASE);
+    }
     return true;
 }
 
@@ -4668,9 +4685,10 @@ u8 site_cr(const site &s, u32 field, const u64 *gprs, u32 xer) {
     std::abort();
 }
 
-const site *site_at(const native_block &b, u64 pc) {
+const site *site_at(native_block &b, u64 pc) {
     const u64 start = reinterpret_cast<u64>(b.code);
     if (pc < start || pc >= start + b.code_bytes) return nullptr;
+    if (b.source) first_sites(b);
     const u32 off = static_cast<u32>(pc - start);
     for (const site &s : b.sites)
         if (s.code_offset == off) return &s;
@@ -5207,8 +5225,9 @@ native_block::~native_block() {
     if (!allocation) return;
     const size_t bytes = rounded(allocation_bytes);
     const std::lock_guard held(pool_lock);
-    if (bytes / CLASS < CLASSES) free_by_class[bytes / CLASS].push_back(allocation);
-    else free_large.push_back({bytes, allocation});
+    code_pool &p = pools[first];
+    if (bytes / CLASS < CLASSES) p.free_by_class[bytes / CLASS].push_back(allocation);
+    else p.free_large.push_back({bytes, allocation});
     ++freed_allocations;
 }
 
