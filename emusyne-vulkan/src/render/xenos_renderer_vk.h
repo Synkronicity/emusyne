@@ -26,6 +26,7 @@
 #include "render/render_worker.h"
 #include "render/xenos_recorder_vk.h"
 #include "render/xenos_shader_spirv.h"
+#include "system/xbox360/xenos_shader_scan.h"
 #include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_dump.h"
 
@@ -448,6 +449,16 @@ private:
     // hung, one boot in 8 to 16. And only draws into what is made again all the time (unready_plan): what is missing from
     // a map made once would be missing for good. `leaving_out`: so for this draw.
     bool leaving_out{};
+    struct early_programs {
+        std::mutex lock;
+        std::unordered_map<u64, std::chrono::steady_clock::time_point> known; // by shader::hash
+        std::unordered_set<u64> asked;                                       // those a draw's pipeline was made with here
+        std::vector<float> ahead_s;                                          // of the pixel programs among them, found before
+        u64 passes{}, busy_ns{}, most_ns{}, pixel{}, asked_pixel{}, asked_vertex{}, known_vertex{};
+    } early;
+    // A pipeline asked for the first time: its programs, where they are new.
+    void program_asked(const XBOX360::XENOS::shader &s);
+    void print_early();
     u64 batches_drawn{};
     static constexpr u64 LEAVE_OUT_AFTER = 300, INTERP_BOUND_UNREADY = 8'000'000;
     // The surfaces resolved to: how often, and in which batch last. One is made again all the time once it was written
@@ -1298,6 +1309,10 @@ private:
     // anything else in `kept`; whoever takes what is let go does so on a thread of its own (let_go; none: here).
 public:
     std::shared_ptr<void> batch_owner;
+    // Programs of the game's found in its memory before it draws with them (the host renderer's program_watch), from its thread:
+    // `busy_ns` the pass's own time. Known until now for the report alone: how many of the programs whose pipelines a draw asked
+    // for first were found before it, and how long before.
+    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, u64 busy_ns);
     // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
     bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;

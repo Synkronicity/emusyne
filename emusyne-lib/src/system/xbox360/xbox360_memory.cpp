@@ -949,6 +949,7 @@ void core::sata_transfer(SATA::port &port) {
             // see: noted (a texture streamed from disc is read by the GPU after it).
             jsm::g_ram_write_log.note(m->ram + address, bytes);
             XENOS::note_device_write(static_cast<u32>(address), static_cast<u32>(address + bytes));
+            m->xenos_gpu.cp.drives_read.fetch_add(bytes, std::memory_order_relaxed);
             return true;
         }};
     const u64 started = emu_rdtsc();
