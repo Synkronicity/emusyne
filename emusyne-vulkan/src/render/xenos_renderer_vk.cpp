@@ -1378,6 +1378,8 @@ bool xenos_renderer::setup(vk_context *context) {
         bool ok = vkCreateDescriptorSetLayout(device, &sli, nullptr, &copy_set_layout) == VK_SUCCESS &&
                   vkCreatePipelineLayout(device, &cli, nullptr, &copy_layout) == VK_SUCCESS;
         for (size_t i = 0; i < code.size() && ok; ++i) {
+            // (Kinds 1 and 3 write the stencil: none are drawn where the device cannot, NVIDIA's say.)
+            if (i && ((i - 1) / 4 & 1) && !vk->stencil_export) continue;
             VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             mi.codeSize = code[i].size_bytes();
             mi.pCode = code[i].data();
@@ -1878,6 +1880,8 @@ void xenos_renderer::teardown() {
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
     for (auto &[key, one] : linked) vkDestroyPipeline(device, one.p, nullptr);
     for (auto &[key, p] : small_parts) vkDestroyPipeline(device, p, nullptr);
+    for (const VkPipeline half : own_halves) vkDestroyPipeline(device, half, nullptr);
+    own_halves.clear();
     linked.clear();
     small_parts.clear();
     pipelines.clear();
@@ -1967,6 +1971,7 @@ void xenos_renderer::teardown() {
     set_layout = texture_set_layout = {};
     release_ram_import();
     if (zpd_running.handle) free_buffer(zpd_running);
+    drain_pools(); // (those two: the pools were emptied before them)
     if (zpd_pipeline) vkDestroyPipeline(device, zpd_pipeline, nullptr), zpd_pipeline = {};
     if (lay_pipeline) vkDestroyPipeline(device, lay_pipeline, nullptr), lay_pipeline = {};
     if (lay_layout) vkDestroyPipelineLayout(device, lay_layout, nullptr), lay_layout = {};
@@ -3684,7 +3689,8 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         VkPipeline halves[2] = {make_part(r, VERTEX_HALF, vs, pass, unblended, pipeline_cache),
                                 make_part(r, PIXEL_HALF, draws_pixels(r, unblended) ? ps : VK_NULL_HANDLE, pass, unblended, pipeline_cache)};
         if (halves[0] && halves[1]) p = link_halves(r, pass, unblended, halves[0], halves[1]);
-        for (const VkPipeline half : halves) vkDestroyPipeline(device, half, nullptr);
+        // (A linked pipeline needs its halves for as long as it is drawn with.)
+        own_halves.insert(own_halves.end(), std::begin(halves), std::end(halves));
     } else p = make_pipeline(r, vs, ps, pass, unblended_of(r), pipeline_cache);
     if (!p) {
         error = "xenos renderer: a draw's pipeline could not be made";
