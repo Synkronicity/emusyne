@@ -905,6 +905,7 @@ private:
     // links), remade where its size, format or red and blue swap change.
     // `storage`: a depth resolve's, written by its conversion (xenos_resolve.comp's DEPTH_PICTURE).
     bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage = false, bool by_view = false);
+    void let_go_picture(const picture &gone, batch_resources &made);
     // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
     // (`reverse`); null where it could not be made.
     VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);

@@ -3070,9 +3070,9 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 const u32 msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
                 p.unlike = p.picture && !c.depth_resolve() && msaa && (select == 6 || (msaa == 1 && select == 4)) && !(c.keep && !c.encode_now) && !from_picture;
             }
-            // XBOX360_STRIP_OWN=1: each strip a picture of its own too, as before 2026-12-27.
-            static const bool strips_own = test_env("XBOX360_STRIP_OWN") && test_env("XBOX360_STRIP_OWN")[0] == '1';
-            c.strip_only = strip.of && !strips_own && !strips_wanted.contains(p.begin);
+            // XBOX360_STRIP_OWN=1: each strip a picture of its own too, as before 2026-12-27. 2 (a test's): every other resolve.
+            static const char strips_own = test_env("XBOX360_STRIP_OWN") ? test_env("XBOX360_STRIP_OWN")[0] : '0';
+            c.strip_only = strip.of && strips_own != '1' && !strips_wanted.contains(p.begin) && !(strips_own == '2' && (resolve_serial & 1));
             if (c.strip_only) p.picture = false, p.spared = true, ++strips_spared;
             if (c.recorded_tick && !c.keep && u64{p.end} <= port.ram_size) c.ram_then.assign(port.ram + p.begin, port.ram + p.end);
         }

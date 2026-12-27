@@ -5872,27 +5872,31 @@ bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u3
     return true;
 }
 
+// A picture's place taken. It may be bound earlier in this batch: freed with the batch. One an encode put off still reads is
+// kept on until that has run or been dropped (parked_pictures), and those no longer read go with this batch.
+void xenos_renderer::let_go_picture(const picture &gone, batch_resources &made) {
+    const auto free = [&](const picture &p) {
+        if (p.swapped) made.views.push_back(p.swapped);
+        for (VkImageView v : p.reversed)
+            if (v) made.views.push_back(v);
+        if (p.img.handle) made.images.push_back(p.img);
+    };
+    std::erase_if(parked_pictures, [&](const picture &p) {
+        if (picture_read(p.img.view)) return false;
+        free(p);
+        return true;
+    });
+    if (gone.img.handle && picture_read(gone.img.view)) parked_pictures.push_back(gone);
+    else free(gone);
+}
+
 bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage, bool by_view) {
     picture &kept = pictures[dest];
     image &pic = kept.img;
     if (pic.handle && pic.width == width && pic.height == height && pic.format == format && kept.swap == swap && kept.storage == storage &&
         kept.by_view == by_view)
         return true;
-    // The one it replaces may be bound earlier in this batch: freed with the batch. One an encode put off still reads is
-    // kept on until that has run or been dropped (parked_pictures), and those no longer read go with this batch.
-    const auto let_go = [&](picture &p) {
-        if (p.swapped) made.views.push_back(p.swapped);
-        for (VkImageView v : p.reversed)
-            if (v) made.views.push_back(v);
-        if (p.img.handle) made.images.push_back(p.img);
-    };
-    std::erase_if(parked_pictures, [&](picture &p) {
-        if (picture_read(p.img.view)) return false;
-        let_go(p);
-        return true;
-    });
-    if (pic.handle && picture_read(pic.view)) parked_pictures.push_back(kept);
-    else let_go(kept);
+    let_go_picture(kept, made);
     kept = {};
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -6973,7 +6977,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 ++strips_unplaced;
             }
             // (One of its own from before: its pixels are not its destination's any more.)
-            if (const auto own = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)); own != pictures.end()) own->second.written = false;
+            if (const auto own = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)); own != pictures.end()) let_go_picture(own->second, made), pictures.erase(own);
         } else if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
