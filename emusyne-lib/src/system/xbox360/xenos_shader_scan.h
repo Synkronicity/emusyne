@@ -21,6 +21,9 @@ namespace XBOX360::XENOS {
 struct found_program {
     bool pixel{};
     std::vector<u32> words; // as the command processor would load them, in the host's byte order
+    // From its description: SQ_PROGRAM_CNTL and SQ_CONTEXT_MISC as Direct3D sets them for it (the interpolators, the register of the
+    // generated parameters; Far Cry 3: right for 318 of 343 pixel programs it drew with), and its colour outputs, one bit each.
+    u32 program_control{}, context_misc{}, outputs{};
 };
 
 // A pass over RAM in pieces, read beside the running machine: what is torn is not taken (each program is read twice and must

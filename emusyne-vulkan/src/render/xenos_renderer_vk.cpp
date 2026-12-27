@@ -6163,7 +6163,16 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, u64 b
     const std::lock_guard guard(early.lock);
     ++early.passes, early.busy_ns += busy_ns, early.most_ns = std::max(early.most_ns, busy_ns);
     for (const X::found_program &p : found)
-        if (early.known.emplace(X::shader_hash(p.pixel, p.words), now).second) early.pixel += p.pixel;
+        if (early.known.emplace(X::shader_hash(p.pixel, p.words), now).second) {
+            early.pixel += p.pixel;
+            // (Three words an instruction, about: only those that may be long are parsed.)
+            if (!p.pixel || !general_mode() || p.words.size() < 2 * GENERAL_STEPS) continue;
+            const auto ps = X::parse_shader(true, p.words);
+            if (!ps->parsed || !has_general(*ps)) continue;
+            early.to_build.push_back({ps, std::min(16u, ((p.program_control >> 8) & 0x3f) + 1),
+                                      (p.program_control >> 18) & 1 ? (p.context_misc >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN, (p.outputs & (p.outputs - 1)) != 0});
+            early.fresh.store(true, std::memory_order_release);
+        }
 }
 
 void xenos_renderer::program_asked(const X::shader &s) {
@@ -6188,6 +6197,9 @@ void xenos_renderer::print_early() {
                  static_cast<double>(early.busy_ns) / 1e6 / static_cast<double>(early.passes), static_cast<double>(early.most_ns) / 1e6,
                  static_cast<unsigned long long>(early.asked_pixel), a.size(), at(.5), at(.1), static_cast<unsigned long long>(early.asked_vertex),
                  static_cast<unsigned long long>(early.known_vertex));
+    if (early.queued)
+        std::fprintf(stderr, "[xenos] long programs built before a draw asked for them: %llu asked for, %zu waiting for a state to be drawn in, %llu taken by a draw as they were\n",
+                     static_cast<unsigned long long>(early.queued), early.to_build.size(), static_cast<unsigned long long>(early.taken));
 }
 
 void xenos_renderer::unready_plan(const X::command_list &commands, std::vector<u8> &may_leave) {
@@ -6368,6 +6380,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
     u32 left_wait_ms = left_out_wait_ms;
     std::vector<u8> may_leave;
+    build_ahead();
     unready_plan(commands, may_leave);
     // On a failure before the submission: what the batch made, freed now.
     const auto release = [&] {

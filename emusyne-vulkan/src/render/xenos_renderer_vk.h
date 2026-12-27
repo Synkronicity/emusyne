@@ -455,7 +455,27 @@ private:
         std::unordered_set<u64> asked;                                       // those a draw's pipeline was made with here
         std::vector<float> ahead_s;                                          // of the pixel programs among them, found before
         u64 passes{}, busy_ns{}, most_ns{}, pixel{}, asked_pixel{}, asked_vertex{}, known_vertex{};
+        // Its long pixel programs (has_general) to be built before a draw asks for them (build_ahead).
+        struct program {
+            std::shared_ptr<XBOX360::XENOS::shader> ps;
+            u32 interpolators{}, param_gen{};
+            bool several{}; // colour outputs
+        };
+        std::vector<program> to_build;
+        std::atomic<bool> fresh{};
+        u64 queued{}, taken{};
+        std::unordered_set<u64> keys; // their pipelines'
     } early;
+    // The states long pixel programs were drawn in, by one colour target or several: the likeliest for one not drawn yet.
+    struct long_states {
+        std::unordered_map<u64, std::pair<u32, recipe>> seen;
+        u64 best{};
+    } long_states_of[2];
+    void note_long_state(const recipe &r);
+    // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
+    // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
+    // has the driver's own cache of its code. Not in the pack: they are found again. XBOX360_SHADERS_AHEAD=0: not.
+    void build_ahead();
     // A pipeline asked for the first time: its programs, where they are new.
     void program_asked(const XBOX360::XENOS::shader &s);
     void print_early();
