@@ -176,6 +176,8 @@ struct block {
     std::vector<bool> jit_io;
     // Its native code (the JIT, X360_PPC_JIT_DESIGN.md), once compiled; tried once.
     std::unique_ptr<jit::native_block> native;
+    std::vector<std::pair<u32, u32>> made_of; // check_code's
+    u64 differed{};                           // its look that last found one changed
     bool native_tried{};
     // Its first run's code once its trace is `native`: threads and links may enter it still (jit::lead_on).
     std::unique_ptr<jit::native_block> led;
@@ -361,7 +363,10 @@ struct engine {
     // Why: an icbi, RAM rewritten otherwise, a page its traces ran through dropped (cover), device cells forgotten, a block built again
     // for a device, a mapping gone. Counted, and a bulk of pages dropped within a second said as it happens (note_gone).
     enum class gone : u8 { ICBI, WRITTEN, COVER, SPECS, REBUILD, MAPPING };
-    void invalidate_page(u32 physical_page, gone why = gone::WRITTEN);
+    // `word`: the one instruction of the page that changed, where that is known (the machine's own patches): of the traces from other
+    // pages only those that hold it go. (Not for an icbi: the page is asked of once for all the lines written.)
+    void invalidate_page(u32 physical_page, gone why = gone::WRITTEN, u32 word = ~0u);
+    void invalidate_word(u32 physical) { invalidate_page(physical >> 12, gone::WRITTEN, physical & ~3u); }
     void note_gone(u32 physical_page, size_t dropped, gone why);
     void invalidate_all();
     void print_stats() const;
@@ -604,6 +609,7 @@ struct engine {
         std::vector<std::pair<u32, u64>> pages;
         // And the linear pages it runs on into, each with the physical page (and 1) it was read from (jit::trace::mappings_followed).
         std::vector<std::pair<u32, u32>> mappings;
+        std::vector<std::pair<u32, u32>> made_of; // XBOX360_JIT_CODE_CHECK's: every word it reads, by its physical address
     };
     struct compile_done {
         u64 serial{}, store_key{};
@@ -611,6 +617,7 @@ struct engine {
         u32 ended_at{};
         std::vector<std::pair<u32, u64>> pages;
         std::vector<std::pair<u32, u32>> mappings;
+        std::vector<std::pair<u32, u32>> made_of;
     };
     // The path a hot block's trace takes (jit::trace), read from RAM through c's translation.
     jit::trace build_trace(core &c, const block &b);
@@ -619,7 +626,12 @@ struct engine {
     // Each page's invalidations so far (a trace compiled from a page since changed is dropped),
     // and the blocks whose traces run through a page other than their own (by store key).
     std::unordered_map<u32, u64> page_generation;
-    std::unordered_map<u32, std::vector<u64>> trace_cover;
+    // (Each once: a page whose own code never changes keeps its list while its blocks come and go.)
+    std::unordered_map<u32, std::unordered_set<u64>> trace_cover;
+    // XBOX360_JIT_CODE_CHECK=1 (a test's): once a second every native block's words against RAM. Those that differ at two looks
+    // running are old code that nothing dropped (at one: a store whose icbi is still to come). Said, and counted for the end.
+    void check_code();
+    u64 code_checked_at{}, code_looks{}, code_words{}, code_old{};
     // By linear page, those whose traces run on into it, for a change of the MMU's (mapping_gone).
     std::unordered_map<u32, std::unordered_set<u64>> runs_into;
     // The instructions a queued compile's trace holds (physical address -> its job's store key), until it is adopted: a

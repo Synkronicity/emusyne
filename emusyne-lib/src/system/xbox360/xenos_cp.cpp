@@ -2235,6 +2235,7 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
         p.region = ++region_count;
         p.exported = true;
         p.exporter = loaded[0]->hash;
+        pending.change([&](std::vector<pending_surface> &list) { written_over(list, p.begin, p.end); });
         pending.push_back(p);
         jsm::g_ram_write_log.note(port.ram + begin, static_cast<size_t>(bytes));
         if (!jsm::g_ram_write_log.active()) textures.forget_reads();
@@ -2931,6 +2932,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         c.recorded_tick = store_check_tick();
         c.keep = keep_resolves && !keep_paused && c.gpu_memory && c.copy && !c.memory.empty();
         pending_surface p;
+        strip_place strip;
         p.serial = c.serial;
         p.frame = frame.load(std::memory_order_relaxed);
         p.gpu = c.gpu_memory;
@@ -2950,6 +2952,12 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             p.is_float = !c.depth_resolve() && ((c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf) == 0xe;
             p.depth = !c.depth_resolve() ? 0 : ((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) ? 2 : 1;
             p.swap = (c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1;
+            const u32 from = c.depth_resolve() ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
+            p.source = static_cast<u8>(from == 1 ? 0 : from);
+            // XBOX360_STRIP_PICTURES=0 (a test's): each resolve a surface of its own.
+            static const bool strips = !(test_env("XBOX360_STRIP_PICTURES") && test_env("XBOX360_STRIP_PICTURES")[0] == '0');
+            if (strips && !(c.reg(CTX::RB_COPY_DEST_INFO) & 8)) strip = place_strip(pending.all(), p);
+            c.strip_of = strip.of, c.strip_x = strip.x, c.strip_y = strip.y;
             // (A count of entries, not of releases: one colour table's 32 slices pass it at once.)
             static const bool early = !(test_env("XBOX360_EARLY_ENCODE") && test_env("XBOX360_EARLY_ENCODE")[0] == '0');
             if (early && c.keep && p.end > p.begin && p.end - p.begin <= 0x40000)
@@ -3024,28 +3032,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             // Its picture's rectangles: those of the newest resolve into this address its picture goes on from (the same
             // surface, byte order, format and swap) and its own. Every other pending resolve over its range stands for
             // its picture no more (its bytes written over).
-            {
-                const auto one_picture = [&](const pending_surface &q) {
-                    return p.picture && q.picture && q.begin == p.begin && q.pitch == p.pitch && q.height == p.height && q.endian == p.endian &&
-                           q.is_float == p.is_float && q.depth == p.depth && q.swap == p.swap;
-                };
-                const pending_surface *prior = nullptr;
-                pending.change([&](std::vector<pending_surface> &list) {
-                    for (auto &q : list) {
-                        if (q.begin == p.begin) prior = &q;
-                        if (q.begin < p.end && q.end > p.begin && !one_picture(q)) q.rects_n = 0;
-                    }
-                });
-                p.rects_n = 0;
-                if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.unlike |= prior->unlike;
-                if (p.picture) {
-                    if (p.rects_n == p.rects.size()) {
-                        std::copy(p.rects.begin() + 1, p.rects.end(), p.rects.begin());
-                        --p.rects_n;
-                    }
-                    p.rects[p.rects_n++] = {static_cast<u16>(p.rect_x), static_cast<u16>(p.rect_y), static_cast<u16>(p.rect_w), static_cast<u16>(p.rect_h)};
-                }
-            }
+            pending.change([&](std::vector<pending_surface> &list) { note_rects(list, p, strip); });
             const auto same = std::find_if(pending.begin(), pending.end(), [&](const pending_surface &q) { return q.begin == p.begin && !q.hollow; });
             if (same == pending.end() || !chained) pending.push_back(p);
             else {
