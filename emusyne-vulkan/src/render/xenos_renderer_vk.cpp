@@ -730,23 +730,27 @@ void xenos_renderer::say_memory(const char *when) const {
     vmaGetHeapBudgets(vk->allocator, budgets);
     const VkPhysicalDeviceMemoryProperties *properties = nullptr;
     vmaGetMemoryProperties(vk->allocator, &properties);
-    u64 held = 0, blocks = 0, count = 0;
+    u64 held = 0, blocks = 0, count = 0, block_count = 0;
     for (u32 h = 0; h < properties->memoryHeapCount; ++h)
-        held += budgets[h].statistics.allocationBytes, blocks += budgets[h].statistics.blockBytes, count += budgets[h].statistics.allocationCount;
+        held += budgets[h].statistics.allocationBytes, blocks += budgets[h].statistics.blockBytes, count += budgets[h].statistics.allocationCount,
+            block_count += budgets[h].statistics.blockCount;
     size_t pooled_images = 0, idle_images = 0, idle_buffers = 0, target_bytes = 0, copies = 0, vertices = 0;
     for (const auto &[key, pool] : image_pool)
         for (const auto &i : pool) pooled_images += i.bytes(), ++idle_images;
     for (const auto &[key, pool] : buffer_pool) idle_buffers += pool.size();
     for (const auto &[key, t] : targets) target_bytes += size_t{t.img.width} * t.img.height * t.img.samples * (t.depth ? 5 : t.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : t.img.format == TARGET_FORMAT || t.img.format == PACKED10_FORMAT || t.img.format == VK_FORMAT_R32_SFLOAT ? 4 : 8);
     for (const auto &[base, m] : memories) copies += m.size;
+    size_t picture_bytes = 0;
+    for (const auto &[at, k] : pictures) picture_bytes += k.img.bytes() * (k.img.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : k.img.format == VK_FORMAT_R16G16B16A16_SFLOAT || k.img.format == VK_FORMAT_R16G16B16A16_UNORM ? 2 : 1);
     kept_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
     kept_index_buffers.each([&](const kept_buffer &k) { vertices += k.bytes; });
-    std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
-                         "idle pools %zu MB (%zu images of %zu MB, %zu buffers), EDRAM targets %zu MB (%zu), resolves' copies %zu MB (%zu), vertices and indices %zu MB; "
+    std::fprintf(stderr, "[xenos memory] %s: the device's %llu MB in %llu allocations (%llu MB of %llu blocks): textures %zu MB (%zu), decodes %llu MB (%zu), "
+                         "idle pools %zu MB (%zu images of %zu MB, %zu buffers), resolves' pictures %zu MB (%zu), EDRAM targets %zu MB (%zu), resolves' copies %zu MB (%zu), vertices and indices %zu MB; "
                          "pipelines %zu, shaders %zu\n",
                  when, static_cast<unsigned long long>(held >> 20), static_cast<unsigned long long>(count), static_cast<unsigned long long>(blocks >> 20),
+                 static_cast<unsigned long long>(block_count),
                  texture_cache_bytes >> 20, texture_cache.size(), static_cast<unsigned long long>(decode_cache_bytes >> 20), decode_cache.size(), pooled_bytes >> 20,
-                 idle_images, pooled_images >> 20, idle_buffers, target_bytes >> 20, targets.size(), copies >> 20, memories.size(), vertices >> 20, pipelines.size(), modules.size());
+                 idle_images, pooled_images >> 20, idle_buffers, picture_bytes >> 20, pictures.size(), target_bytes >> 20, targets.size(), copies >> 20, memories.size(), vertices >> 20, pipelines.size(), modules.size());
 }
 
 // Something could not be made: said, with what the device holds, and the pools' idle buffers and images freed for another try.
@@ -863,7 +867,13 @@ bool xenos_renderer::make_image(u32 width, u32 height, VkFormat format, VkSample
         ii.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
-    if (VkResult r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr); r != VK_SUCCESS) {
+    if (sampled_memory && !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) aci.pool = sampled_memory;
+    VkResult r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr);
+    if (r != VK_SUCCESS && aci.pool) { // (larger than a block, or of a type it has not)
+        aci.pool = VK_NULL_HANDLE;
+        r = vmaCreateImage(vk->allocator, &ii, &aci, &out.handle, &out.allocation, nullptr);
+    }
+    if (r != VK_SUCCESS) {
         char what[128];
         std::snprintf(what, sizeof what, "an image of %ux%u, format %d, %d samples, %u levels (usage %x)", width, height, static_cast<int>(format), static_cast<int>(samples), levels, usage);
         if (!make_room(what, r)) return false;
@@ -1433,6 +1443,34 @@ bool xenos_renderer::setup(vk_context *context) {
     if (const char *mb = std::getenv("XBOX360_DECODE_CACHE_MB")) decode_cache_budget = std::strtoull(mb, nullptr, 10) << 20;
     if (const char *lazy = std::getenv("XBOX360_LAZY_ENCODE")) lazy_encodes = lazy[0] != '0';
     verify_encode = std::getenv("XBOX360_VERIFY_ENCODE") != nullptr;
+    if (vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && !(std::getenv("XBOX360_IMAGES_LARGE_HEAP") && std::getenv("XBOX360_IMAGES_LARGE_HEAP")[0] == '0')) {
+        const VkPhysicalDeviceMemoryProperties *m = nullptr;
+        vmaGetMemoryProperties(vk->allocator, &m);
+        VkDeviceSize local = 0;
+        u32 largest = 0;
+        for (u32 h = 0; h < m->memoryHeapCount; ++h) {
+            if (m->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) local = std::max(local, m->memoryHeaps[h].size);
+            if (m->memoryHeaps[h].size > m->memoryHeaps[largest].size) largest = h;
+        }
+        if (local < (VkDeviceSize{1} << 30) && m->memoryHeaps[largest].size > local) {
+            u32 types = 0;
+            for (u32 t = 0; t < m->memoryTypeCount; ++t)
+                if (m->memoryTypes[t].heapIndex == largest) types |= 1u << t;
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.imageType = VK_IMAGE_TYPE_2D, ii.format = VK_FORMAT_R8G8B8A8_UNORM, ii.extent = {64, 64, 1}, ii.mipLevels = ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT, ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VmaAllocationCreateInfo aci{};
+            aci.usage = VMA_MEMORY_USAGE_AUTO, aci.memoryTypeBits = types;
+            VmaPoolCreateInfo pool{};
+            pool.blockSize = VkDeviceSize{32} << 20;
+            if (vmaFindMemoryTypeIndexForImageInfo(vk->allocator, &ii, &aci, &pool.memoryTypeIndex) != VK_SUCCESS ||
+                vmaCreatePool(vk->allocator, &pool, &sampled_memory) != VK_SUCCESS)
+                sampled_memory = VK_NULL_HANDLE;
+            else
+                std::fprintf(stderr, "[xenos renderer] the device's own heap is %llu MB: sampled images in blocks of 32 MB in heap %u (%llu MB), memory type %u\n",
+                             static_cast<unsigned long long>(local >> 20), largest, static_cast<unsigned long long>(m->memoryHeaps[largest].size >> 20), pool.memoryTypeIndex);
+        }
+    }
     pool_log = std::getenv("XBOX360_POOL_LOG") != nullptr;
     depth_format = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D32_SFLOAT_S8_UINT
                                                                                                : VK_FORMAT_D24_UNORM_S8_UINT;
@@ -1968,6 +2006,7 @@ void xenos_renderer::teardown() {
     }
     drain_pools();
     releaser.reset();
+    if (sampled_memory) vmaDestroyPool(vk->allocator, std::exchange(sampled_memory, VK_NULL_HANDLE)); // (its images are all gone)
     if (idle_fence) vkDestroyFence(device, idle_fence, nullptr), idle_fence = VK_NULL_HANDLE;
     for (auto &slot : slots) {
         if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
