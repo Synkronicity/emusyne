@@ -213,6 +213,7 @@ struct xenos_renderer::shader_pack {
     std::atomic<u64> builds{}; // whole ones built, a count read without the lock
     size_t halves_opening{};   // of those queued as the pack opened, not built yet
     u64 halves_built{}, halves_failed{}, half_ns{};
+    u64 exports_built{}, export_ns{}; // the memory exports' (EXPORT)
     std::unordered_map<u64, VkShaderModule> modules; // the threads'
     std::vector<std::thread> threads;
     std::vector<VkPipelineCache> caches; // the threads' (the worker's where they share it)
@@ -407,6 +408,25 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             const std::lock_guard held(lock);
             building.erase(j.key);
             if (j.spare) --spare_running;
+            changed.notify_all();
+            continue;
+        }
+        if (j.which == EXPORT) {
+            packed_shader shader;
+            {
+                const std::lock_guard held(lock);
+                shader = shaders.at(j.r.vs);
+            }
+            std::string error; // (said where a batch asks for it: export_pipeline builds it again)
+            if (const std::shared_ptr<X::shader> s = X::parse_shader(false, std::move(shader.words)); s->parsed && s->hash == j.r.vs)
+                p = renderer.make_export(*s, which < caches.size() ? caches[which] : VK_NULL_HANDLE, error);
+            const auto end = clock_type::now();
+            const std::lock_guard held(lock);
+            building.erase(j.key);
+            if (p) built[j.key] = p, ++exports_built;
+            export_ns += nanoseconds(end - start);
+            if (j.opening && halves_opening) --halves_opening;
+            finished = end;
             changed.notify_all();
             continue;
         }
@@ -762,6 +782,18 @@ void xenos_renderer::open_pack() {
     for (const bool general : {true, false})
         for (const recipe &r : p.recipes)
             if (names_none(r) == general) order.push_back(&r);
+    // The memory exports' first of all: a batch with one waits for it, whatever else is built.
+    for (const u64 hash : p.shader_order) {
+        const shader_pack::packed_shader &s = p.shaders.at(hash);
+        if (s.pixel) continue;
+        if (const auto parsed = X::parse_shader(false, s.words); !parsed->parsed || !parsed->program.memory_export) continue;
+        const u64 key = export_key(hash);
+        if (!p.pending.insert(key).second) continue;
+        recipe r{};
+        r.vs = hash;
+        p.queue_of(key, false).push_back({r, key, VK_NULL_HANDLE, 0, false, false, true, false, EXPORT});
+        p.halves_opening += fast_linking != 0;
+    }
     // Halves first (fast_linking), each once: with them every pipeline of the pack can be drawn with, the whole ones built behind the game.
     if (fast_linking)
         for (const bool twins : {false, true})
@@ -1036,6 +1068,17 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
         if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
+    if (!p.dirty) p.grew = clock_type::now();
+    p.dirty = true;
+}
+
+// A memory export's shader, in the pack with no recipe that names it: its pipeline needs nothing else (open_pack builds it).
+void xenos_renderer::pack_note_export(const X::shader &vs) {
+    if (!pack) return;
+    shader_pack &p = *pack;
+    const std::lock_guard held(p.lock);
+    if (!p.shaders.emplace(vs.hash, shader_pack::packed_shader{vs.pixel, vs.words}).second) return;
+    p.shader_order.push_back(vs.hash);
     if (!p.dirty) p.grew = clock_type::now();
     p.dirty = true;
 }
@@ -1360,6 +1403,9 @@ void xenos_renderer::close_pack() {
                      static_cast<unsigned long long>(p.thread_builds), static_cast<unsigned long long>(p.thread_failures),
                      ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, static_cast<unsigned long long>(ahead_queued), static_cast<unsigned long long>(looked_further),
                      p.recipes.size(), p.shaders.size());
+        if (p.exports_built || !export_pipelines.empty())
+            std::fprintf(stderr, "[xenos] memory exports: %zu pipelines used, %llu built ahead in %.1f ms of work\n", export_pipelines.size(),
+                         static_cast<unsigned long long>(p.exports_built), ms(p.export_ns));
         if (fast_linking)
             std::fprintf(stderr, "[xenos] halves: %llu built (%llu failed) in %.1f ms of work; %llu pipelines linked of them (%.1f us each), %llu draws with a linked one "
                                  "(%llu of them without its early tests), %llu requests with a half missing\n",

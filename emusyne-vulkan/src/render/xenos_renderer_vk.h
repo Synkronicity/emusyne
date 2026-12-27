@@ -369,7 +369,8 @@ private:
     // pipelines that hold it; the vertex input and the outputs hold no shader. A draw whose whole pipeline is not built links the four
     // (0.01 ms on RADV, where the whole takes 40 at the median) and goes on with that until the whole one is in. XBOX360_FAST_LINK=0:
     // none of this; =only: the linked ones for good, no whole one built (what the missing optimization across them costs).
-    enum part : u8 { WHOLE, VERTEX_INPUT, VERTEX_HALF, PIXEL_HALF, OUTPUTS };
+    // (EXPORT: no part of one but a memory export's compute pipeline, export_pipeline, among the pack's jobs.)
+    enum part : u8 { WHOLE, VERTEX_INPUT, VERTEX_HALF, PIXEL_HALF, OUTPUTS, EXPORT };
     u8 fast_linking{}; // 0 off, 1 on, 2 only
     [[nodiscard]] static u64 part_key(const recipe &r, part which);
     [[nodiscard]] bool draws_pixels(const recipe &r, u32 unblended) const; // false: no pixel shader in its pipeline (no_pixel_stage)
@@ -414,6 +415,7 @@ private:
     // too, as with `wait_pending`.
     VkPipeline pack_take(u64 key, bool async, bool &not_ready, bool interp = false, u32 wait_ms = 2, bool wait_pending = false);
     void pack_note(const recipe &r, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
+    void pack_note_export(const XBOX360::XENOS::shader &vs);
     // A pipeline the pack's threads have built, taken; nothing else asked (no job moved, no wait).
     VkPipeline pack_built(u64 key);
     [[nodiscard]] u64 pack_builds() const; // how many those threads have built (no lock)
@@ -1010,7 +1012,10 @@ private:
     VkDescriptorSetLayout export_texture_set_layout{}; // its textures, as a draw's set 1
     VkPipelineLayout export_layout{};
     std::unordered_map<u64, VkPipeline> export_pipelines;
+    // A memory export's: built ahead by the pack's threads where an earlier run met its shader, else here, the batch waiting.
     VkPipeline export_pipeline(const XBOX360::XENOS::shader &vs, std::string &error);
+    VkPipeline make_export(const XBOX360::XENOS::shader &vs, VkPipelineCache cache, std::string &error) const; // any thread
+    [[nodiscard]] static u64 export_key(u64 hash); // its job's, of the vertex shader's
     // Each export's destination as it left it, in order, for the later draws and exports that read it before it is in RAM
     // (render_command::export_reads): kept until the command processor has seen it retired, no later command naming it then.
     struct export_output {
