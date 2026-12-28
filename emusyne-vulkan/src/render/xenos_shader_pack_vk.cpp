@@ -821,11 +821,12 @@ void xenos_renderer::open_pack() {
     if (interp_mode)
         for (const recipe &r : p.recipes)
             if (!r.wire && interp_queue(interp_recipe(r), false)) ++interp_prebuilt;
-    // Then the states many games draw with (xenos_interp_seed.inc, from the packs of 19 games), so a
-    // game with no pack yet, or a new scene, finds its commonest states built: a new game shares about
-    // half its states with them. Behind the pack's own on the interpreter's lane, a draw's own
-    // lookahead in front of both. XBOX360_INTERP_SEED=1 or 0: on or off (by default where they are built ahead: every host now;
-    // on macOS ~164 more compiles at a game's first start after the interpreter changed, ~1 ms each after, Metal's cache).
+    // Then every kind of state the games at hand drew with (xenos_interp_seed.inc, from the packs of 33 games; one state for each
+    // kind of pipeline a device without dynamic state needs), so a game with no pack yet, or a new scene, finds its states built:
+    // a list by whole states had held 50 of the 380 kinds, and a scene's first draw of a missing one stood 166 ms in play
+    // (Dishonored's boat). Behind the pack's own on the interpreter's lane, a draw's own lookahead in front of both.
+    // XBOX360_INTERP_SEED=1 or 0: on or off (by default where they are built ahead: every host now; on macOS a compile each at
+    // the first start after the interpreter changed, ~1 ms each after, Metal's cache).
     static const bool seed_on = [] {
         const char *e = std::getenv("XBOX360_INTERP_SEED");
         return e ? *e != '0' : INTERP_BUILT_AHEAD;
@@ -838,6 +839,15 @@ void xenos_renderer::open_pack() {
         static constexpr seed_state seeds[] = {
 #include "render/xenos_interp_seed.inc"
         };
+        // Without dynamic state (Metal) the whole list is waited for once (380 in ~8 s), and noted beside the cache: from then on
+        // Metal has them (1 to 3 s for all), and a start waits for the game's own alone while these come in behind it, on one thread of
+        // the slower cores. A game with none of its own yet waits for all: Dishonored's first pictures stood 150 ms for two.
+        if (!interp_dynamic && !interp_cache_path.empty()) {
+            interp_kinds = fnv(0xcbf29ce484222325ull ^ interp_stamp, seeds, sizeof seeds);
+            std::vector<u8> noted;
+            read_file(interp_cache_path + ".kinds", noted);
+            interp_kinds_built = noted.size() == sizeof interp_kinds && !std::memcmp(noted.data(), &interp_kinds, sizeof interp_kinds);
+        }
         for (const seed_state &s : seeds) {
             recipe r{};
             r.prim = s.prim, r.mode = s.mode, r.mask = s.mask, r.depth = s.depth, r.msaa = s.msaa, r.restart = s.restart;
@@ -992,6 +1002,11 @@ void xenos_renderer::open_pack() {
     if (INTERP_BUILT_AHEAD && p.queues.size() > p.lanes) {
         std::deque<shader_pack::job> states;
         states.swap(p.queues[p.lanes]);
+        while (interp_kinds_built && interp_prebuilt && states.size() > interp_prebuilt) {
+            states.back().spare = true;
+            p.queues[p.lanes].push_front(states.back());
+            states.pop_back();
+        }
         size_t lane = 0;
         for (auto it = states.rbegin(); it != states.rend(); ++it) {
             it->opening = true;
@@ -1012,6 +1027,7 @@ void xenos_renderer::open_pack() {
         for (const u32 depth_export : {0u, 1u})
             for (const u32 format : single)
                 for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, depth_export, {format});
+        for (const u32 format : single) ask(4, 0, ROUNDS_DEPTH, {format}); // (single-sampled targets alone: depth_rounds)
         for (const u32 prim : {1u, 2u})
             for (const u32 format : {0u, 3u, 1u})
                 for (u32 msaa = 0; msaa < 3; ++msaa) ask(prim, msaa, 0, {format});
@@ -1085,7 +1101,7 @@ void xenos_renderer::save_interp_cache() const {
         if (const std::string n = f.path().filename().string(); n.size() == name.size() && n != name && n.starts_with(before) && n.ends_with(after))
             files.emplace_back(f.last_write_time(none), f.path());
     std::sort(files.rbegin(), files.rend());
-    for (size_t i = 1; i < files.size(); ++i) std::filesystem::remove(files[i].second, none);
+    for (size_t i = 1; i < files.size(); ++i) std::filesystem::remove(files[i].second, none), std::filesystem::remove(files[i].second.string() + ".kinds", none);
 }
 
 void xenos_renderer::wait_interp() {
@@ -1100,6 +1116,11 @@ void xenos_renderer::wait_interp() {
         p.changed.notify_all();
         p.changed.wait(held, [&] { return !p.interp_waiting || p.stopping; });
         p.hurry = false;
+    }
+    if (interp_kinds && !interp_kinds_built && !p.stopping) {
+        const auto *bytes = reinterpret_cast<const u8 *>(&interp_kinds);
+        write_file(interp_cache_path + ".kinds", {bytes, bytes + sizeof interp_kinds});
+        interp_kinds_built = true;
     }
     const double seconds = std::chrono::duration<double>(clock_type::now() - start).count();
     if (seconds > 1) std::fprintf(stderr, "[xenos] the shader interpreter's %u commonest pipelines built in %.1f s, before the machine starts (kept for every game: %s)\n", states,

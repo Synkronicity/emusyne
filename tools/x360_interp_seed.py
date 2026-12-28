@@ -1,64 +1,91 @@
 #!/usr/bin/env python3
 """The Xbox 360 shader interpreter's seed states (emusyne-vulkan/src/render/xenos_interp_seed.inc).
 
-Reads every game's shader pack (xenos-shader-pack.bin, the packs folder given, by default the macOS
-settings folder's shaders/Xbox 360) and writes the draw states (the interpreter's pipeline key:
-interp_recipe's, the shaders left out) that at least MIN_GAMES games drew with, the most widely used
-first. The renderer queues them on the interpreter's compile lane after a pack's own states, so a game
-with no pack yet has its commonest states built before its first draws need them.
+Reads every game's shader pack (xenos-shader-pack.bin, versions 04 and 05, in the packs folder given, by default the macOS
+settings folder's shaders/Xbox 360) and writes the draw states the interpreter needs a pipeline of its own for, one for each
+that a graphics API with nothing dynamic (Metal) tells apart: the primitives' class, the targets' formats, each target's write
+mask and blend, the sample count, alpha to coverage, and which pixel shader (its depth left alone, exported, rounded). What
+differs in depth test, culling or restart alone is one state here: Metal makes the second in a millisecond. The states most
+games drew with come first. The renderer queues them before a game starts, after its pack's own; a device whose states are
+dynamic makes far fewer of them (interp_recipe).
 
-    python3 tools/x360_interp_seed.py [packs folder] [--min-games N]
+    python3 tools/x360_interp_seed.py [packs folder] [--min-games N] [--count]
 """
-import collections, glob, os, struct, sys
+import collections
+import glob
+import os
+import struct
+import sys
+
+RECIPE = 136           # xenos_renderer::recipe
+ROUNDS_DEPTH = 128     # its depth_export's bit
+
+
+def states(data):
+    """The draw states of a pack, as (prim, mode, mask, depth, msaa, restart, depth_export, blends, formats)."""
+    shaders, recipes = struct.unpack_from('<II', data, 8)
+    at = 24
+    for _ in range(shaders):
+        at += 8 + 4 * struct.unpack_from('<II', data, at)[1]
+    if len(data) - at != recipes * RECIPE:
+        raise ValueError('its recipes do not fit')
+    out = set()
+    for i in range(recipes):
+        w = struct.unpack_from('<16I', data, at + RECIPE * i + 24)
+        prim, mode, mask, depth, msaa, restart, wire, export = w[:8]
+        if not wire:
+            out.add((prim, mode, mask, depth, msaa, restart, ROUNDS_DEPTH if export & ROUNDS_DEPTH else export & 1, w[8:12], w[12:16]))
+    return out
+
+
+def kind(state):
+    """What Metal bakes into a pipeline of it."""
+    prim, mode, mask, _, msaa, _, export, blend, color = state
+    targets = tuple((color[i], mask >> 4 * i & 15, blend[i] & 0x1fff1fff if mask >> 4 * i & 15 else 0) if color[i] else (0, 0, 0) for i in range(4))
+    shape = 1 if prim == 1 else 2 if prim in (2, 3) else 3 if prim == 8 else 4
+    return shape, mode & 8, msaa, export, targets
+
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
-    min_games = 2
-    if '--min-games' in sys.argv:
-        min_games = int(sys.argv[sys.argv.index('--min-games') + 1])
-        args = [a for a in args if a != str(min_games)]
-    root = args[0] if args else os.path.expanduser('~/Library/Application Support/emusyne-emu/shaders/Xbox 360')
-    # One game's packs in folders whose names differ only by a truncation (one name a prefix of the
-    # other): their states merged, the game counted once.
-    by_game = {}
+    args = sys.argv[1:]
+    count_only = '--count' in args
+    min_games = int(args[args.index('--min-games') + 1]) if '--min-games' in args else 1
+    folders = [a for i, a in enumerate(args) if not a.startswith('--') and (not i or args[i - 1] != '--min-games')]
+    root = folders[0] if folders else os.path.expanduser('~/Library/Application Support/emusyne-emu/shaders/Xbox 360')
+    # One game's packs in folders whose names differ only by a truncation (one name a prefix of the other) count as one game.
+    games = {}
     for path in sorted(glob.glob(os.path.join(root, '*', 'xenos-shader-pack.bin'))):
-        data = open(path, 'rb').read()
-        if data[:8] != b'XENOSP01':
+        with open(path, 'rb') as f:
+            data = f.read()
+        if data[:8] not in (b'XENOSP04', b'XENOSP05'):
+            print('skipped (another version):', path, file=sys.stderr)
             continue
-        shaders, recipes = struct.unpack_from('<II', data, 8)
-        at = 24
-        for _ in range(shaders):
-            _, words = struct.unpack_from('<II', data, at)
-            at += 8 + 4 * words
-        if len(data) - at != recipes * 88:
-            print('skipped (recipes do not fit):', path, file=sys.stderr)
+        try:
+            found = states(data)
+        except (ValueError, struct.error) as e:
+            print('skipped (%s):' % e, path, file=sys.stderr)
             continue
-        states = set()
-        for i in range(recipes):
-            w = struct.unpack_from('<QQ' + 'I' * 18, data, at + 88 * i)
-            prim, mode, mask, depth, msaa, restart, wire, depth_export = w[4:12]
-            if wire:
-                continue
-            states.add((prim, mode, mask, depth, msaa, restart, depth_export & 1, tuple(w[12:16]), tuple(w[16:20])))
         name = os.path.basename(os.path.dirname(path)).rstrip(' (')
-        same = next((g for g in by_game if g.startswith(name) or name.startswith(g)), None)
-        if same is None:
-            by_game[name] = states
-        else:
-            by_game[same] |= states
-    counts = collections.Counter()
-    for states in by_game.values():
-        counts.update(states)
-    games = len(by_game)
-    seed = sorted((s for s, n in counts.items() if n >= min_games), key=lambda s: (-counts[s], s))
+        same = next((g for g in games if g.startswith(name) or name.startswith(g)), name)
+        games.setdefault(same, set()).update(found)
+    # Each kind once: by how many games drew it, shown by its commonest state.
+    drew, shown = collections.Counter(), collections.defaultdict(collections.Counter)
+    for found in games.values():
+        drew.update({kind(s) for s in found})
+        for s in found:
+            shown[kind(s)][s] += 1
+    seed = [min(shown[k], key=lambda s: (-shown[k][s], s)) for k in sorted((k for k, n in drew.items() if n >= min_games), key=lambda k: (-drew[k], k))]
+    print('%d games, %d states, %d kinds, %d of them in %d games or more' % (len(games), len(set().union(*games.values())) if games else 0, len(drew), len(seed), min_games))
+    if count_only or not seed:
+        return
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'emusyne-vulkan', 'src', 'render', 'xenos_interp_seed.inc')
     with open(out, 'w') as f:
-        f.write('// Generated by tools/x360_interp_seed.py from %d games\' shader packs: the %d draw states at least %d\n'
-                '// of them drew with, the most widely used first. {prim, mode, mask, depth, msaa, restart,\n'
-                '// depth_export, {blend 0-3}, {colour formats 0-3}}\n' % (games, len(seed), min_games))
-        for prim, mode, mask, depth, msaa, restart, dexp, blend, color in seed:
-            f.write('{%u, %u, 0x%x, 0x%x, %u, %u, %u, {0x%x, 0x%x, 0x%x, 0x%x}, {%u, %u, %u, %u}},\n'
-                    % ((prim, mode, mask, depth, msaa, restart, dexp) + blend + color))
-    print('%d games, %d states, %d written (in %d or more games)' % (games, len(counts), len(seed), min_games))
+        f.write("// Generated by tools/x360_interp_seed.py from %d games' shader packs: a draw state for each of the %d kinds of pipeline\n"
+                '// they need with nothing dynamic, those of most games first. {prim, mode, mask, depth, msaa, restart, depth_export\n'
+                '// (128: rounded), {blend 0-3}, {colour formats 0-3}}\n' % (len(games), len(seed)))
+        for prim, mode, mask, depth, msaa, restart, export, blend, color in seed:
+            f.write('{%u, %u, 0x%x, 0x%x, %u, %u, %u, {0x%x, 0x%x, 0x%x, 0x%x}, {%u, %u, %u, %u}},\n' % ((prim, mode, mask, depth, msaa, restart, export) + blend + color))
 
-main()
+
+if __name__ == '__main__':
+    main()
