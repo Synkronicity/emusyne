@@ -52,6 +52,7 @@ set(DC_SHADER_SRCS
         src/render/shaders/nvxx_copy_bounds.comp
         src/render/shaders/xenos_resolve.comp
         src/render/shaders/xenos_untile.comp
+        src/render/shaders/xenos_words.comp
         src/render/shaders/xenos_depth_sample.comp
         src/render/shaders/xenos_colour_sample.comp
         src/render/shaders/xenos_edram_copy.vert
@@ -90,6 +91,7 @@ foreach(_sh ${DC_SHADER_SRCS})
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_texel.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_texel.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_tiled.glsl"
             COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
@@ -111,11 +113,12 @@ foreach(_depth 0 1 2 3 5 7)
 endforeach()
 # The Xenos resolves' conversion reading the render target itself (colour, multisampled colour, depth, multisampled
 # depth), a depth resolve's writing its picture too (from buffers, a depth target, a multisampled one), and a texture's
-# writing its image itself; a resolve's writing its texture's image itself (10 to 13).
+# writing its image itself; a resolve's writing its texture's image itself (10 to 15).
 foreach(_variant "xenos_resolve;1;-DSOURCE=1" "xenos_resolve;2;-DSOURCE=2" "xenos_resolve;3;-DSOURCE=3" "xenos_resolve;4;-DSOURCE=4"
                  "xenos_resolve;5;-DSOURCE=5" "xenos_resolve;6;-DSOURCE=6" "xenos_resolve;7;-DSOURCE=7"
                  "xenos_resolve;8;-DSOURCE=8" "xenos_resolve;9;-DSOURCE=9"
                  "xenos_resolve;10;-DSOURCE=10" "xenos_resolve;11;-DSOURCE=11" "xenos_resolve;12;-DSOURCE=12" "xenos_resolve;13;-DSOURCE=13"
+                 "xenos_resolve;14;-DSOURCE=14" "xenos_resolve;15;-DSOURCE=15"
                  "xenos_untile;1;-DTO_IMAGE=1")
     list(GET _variant 0 _name)
     list(GET _variant 1 _number)
@@ -125,6 +128,7 @@ foreach(_variant "xenos_resolve;1;-DSOURCE=1" "xenos_resolve;2;-DSOURCE=2" "xeno
             COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp ${_define}
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_name}.comp" -o "${_out}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_name}.comp" "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_texel.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_tiled.glsl"
             COMMENT "glslc ${_name}.comp (${_define}) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
