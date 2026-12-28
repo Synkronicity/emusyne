@@ -7129,7 +7129,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u32 from = c.depth_resolve() ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
                 const u32 pitch = ((c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff) + 31) & ~31u, log2 = X::texel_bytes_log2(to);
                 if (c.depth_resolve() && c.strip_of) surface = c.strip_of - 1, surface_x = c.strip_x, surface_y = c.strip_y;
-                if ((c.depth_resolve() || (from >= 2 && from <= 7) || from == 0xc) && log2 >= 2 && !(info & 8) && dest == c.memory[0].address) {
+                if ((c.depth_resolve() || (from >= 2 && from <= 7) || from == 0xc || from == 0xe || from == 0xf) && log2 >= 2 && !(info & 8) &&
+                    dest == c.memory[0].address) {
                     u32 found = 0;
                     for (auto it = decode_cache.begin(); it != decode_cache.end(); ++it) {
                         const cached_decode &d = it->second;

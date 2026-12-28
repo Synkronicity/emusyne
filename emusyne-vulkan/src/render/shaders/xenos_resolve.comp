@@ -437,16 +437,6 @@ void main() {
     if (x >= p.rect_w || y >= p.rect_h) return;
     const uint gx = p.rect_x + x, gy = p.rect_y + y;
     load_pixel(x, y);
-#ifndef TEXTURE
-    if (p.kind == 6u) {
-        const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
-        if ((at & ~3u) + 4u > p.memory_bytes) return;
-        const uint shift = 8u * ((p.dest_offset + at) & 2u), h16 = packHalf2x16(vec2(uintBitsToFloat(pixel(1u, 0u)), 0.0)) & 0xffffu;
-        const uint w = (p.dest_offset + at) >> 2;
-        atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
-        atomicOr(memory[w], swap_word(h16 << shift, p.mode));
-        return;
-    }
     if (p.kind == 14u) {
         // A 32:32 float target's two floats (two words a pixel) into 32:32 float (37: both words, an
         // 8-byte texel), 32-bit float (36: red) or 16:16 float (31: red the low half), the format in
@@ -457,6 +447,16 @@ void main() {
             return;
         }
         store_texel(gx, gy, 2u, uvec2(f == 36u ? r : float_to_half(uintBitsToFloat(r)) | float_to_half(uintBitsToFloat(g)) << 16, 0u));
+        return;
+    }
+#ifndef TEXTURE
+    if (p.kind == 6u) {
+        const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
+        if ((at & ~3u) + 4u > p.memory_bytes) return;
+        const uint shift = 8u * ((p.dest_offset + at) & 2u), h16 = packHalf2x16(vec2(uintBitsToFloat(pixel(1u, 0u)), 0.0)) & 0xffffu;
+        const uint w = (p.dest_offset + at) >> 2;
+        atomicAnd(memory[w], ~swap_word(0xffffu << shift, p.mode));
+        atomicOr(memory[w], swap_word(h16 << shift, p.mode));
         return;
     }
     if (p.kind == 13u) {
