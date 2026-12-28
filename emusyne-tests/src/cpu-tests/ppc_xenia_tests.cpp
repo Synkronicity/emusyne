@@ -58,13 +58,13 @@
 #include <immintrin.h>
 #include <thread>
 #else
+#include <chrono>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #if defined(__x86_64__)
-#include <chrono>
 #include <immintrin.h>
-#include <thread>
 #include <ucontext.h>
 #endif
 #endif
@@ -526,22 +526,16 @@ void catch_native_faults() {
 sigjmp_buf native_jump;
 volatile sig_atomic_t in_native = 0;
 volatile u64 fault_pc = 0;
-#if defined(__x86_64__)
-// The fuzzer's traps (x86-64 Linux, as Windows'): a fault it goes on from, or one that leaves through the landing.
+// The fuzzer's traps (as Windows'): a fault it goes on from, or one that leaves through the landing.
 enum class fuzz_step { none, go_on, leave };
 fuzz_step fuzz_fault(ucontext_t *uc, u64 address);
-#endif
 void on_native_fault(int sig, siginfo_t *info, void *uc) {
     if (!in_native) {
         std::signal(sig, SIG_DFL);
         std::raise(sig);
         return;
     }
-#if defined(__x86_64__)
-    if (sig == SIGSEGV && fuzz_fault(static_cast<ucontext_t *>(uc), reinterpret_cast<u64>(info->si_addr)) == fuzz_step::go_on) return;
-#else
-    (void)info;
-#endif
+    if ((sig == SIGSEGV || sig == SIGBUS) && fuzz_fault(static_cast<ucontext_t *>(uc), reinterpret_cast<u64>(info->si_addr)) == fuzz_step::go_on) return;
 #if defined(__APPLE__)
     fault_pc = static_cast<ucontext_t *>(uc)->uc_mcontext->__ss.__pc;
 #elif defined(__x86_64__)
@@ -775,14 +769,29 @@ result run_jit_test(const test_case &t, tally &n) {
     return {outcome::fail, detail};
 }
 
-#if defined(__x86_64__)
 // ---- --fuzz ----
-// Random programs through the x86-64 tier (compile_trace_x64), against the interpreter: a trace of one to five segments
+// Random programs through the x86-64 tier (compile_trace_x64), on AArch64 through the direct one, against the interpreter: a trace of one to five segments
 // (branches followed taken and not, calls and their returns, side exits, a loop back to its start), in either mode and
 // layout, its registers and memory random. Where a page of its data is trapped, the native run faults at its first access
 // there: the state the fault's site gives goes on in the interpreter (as engine's native faults do). A program that
 // differs is made smaller, its instructions one by one taken out while it still differs, and printed.
+// (AArch64: without the x86-64 tier's counted blocks, first code, linked exits, unit guards and asking a thread to leave.)
 struct fuzzer {
+#if defined(__x86_64__)
+    static constexpr bool X64 = true, TRAPS = true;
+#elif defined(__APPLE__)
+    static constexpr bool X64 = false, TRAPS = true;
+#else
+    static constexpr bool X64 = false, TRAPS = false; // (Linux's fault context: its SIMD registers not read here)
+#endif
+    static u64 host_page() {
+#if defined(_WIN32)
+        return 4096;
+#else
+        static const u64 bytes = static_cast<u64>(getpagesize());
+        return bytes;
+#endif
+    }
     struct rng {
         u64 s;
         u64 next() {
@@ -842,7 +851,14 @@ struct fuzzer {
     }
     static std::unique_ptr<PPC::jit::native_block> compile(const program &p) {
         u32 ended = 0;
+#if defined(__x86_64__)
         return PPC::jit::compile_trace_x64(shared().L, p.t, p.sf, &ended, p.free);
+#else
+        write_mode(true);
+        auto nb = PPC::jit::compile_trace(shared().L, p.t, p.sf, &ended, p.free);
+        write_mode(false);
+        return nb;
+#endif
     }
     bool wide_reservations{};
     bool roundings{};
@@ -908,6 +924,8 @@ struct fuzzer {
         p.t.mappings_followed = r.chance(50); // (nothing checks its pages then: they stay)
         p.page_gone = !p.t.mappings_followed && r.chance(24);
         if ((!p.free || p.counted) && r.chance(35)) p.unit_off = 1 + r.below(2);
+        if (!X64) p.rounds = -1, p.counted = false, p.unit_off = 0;
+        if (!TRAPS) p.trap = -1;
         if (first) p.free = true, p.rounds = -1, p.counted = false, p.budget = 1'000'000, p.unit_off = 0;
         const u32 segments = first ? 1 : 1 + r.below(5), longest = r.chance(50) ? 6 : 30;
         u32 ea = START_ADDRESS, exits = 0, placed = 1, return_to = 0;
@@ -1062,7 +1080,7 @@ struct fuzzer {
         if (!running) return fuzz_step::none;
         const bool guard = leaves && address - reinterpret_cast<u64>(leaves) < LEAVES;
         const bool unit = unit_page && address - reinterpret_cast<u64>(unit_page) < 4096;
-        if (!guard && !unit && (!trapped || address - reinterpret_cast<u64>(trapped) >= 4096)) return fuzz_step::none;
+        if (!guard && !unit && (!trapped || address - reinterpret_cast<u64>(trapped) >= host_page())) return fuzz_step::none;
         if (guard && ((address & 4095) == 0 || rounds_left-- > 0)) { // the entry's (the run is only beginning), or a round to go
             *c.rax = 0;
             return fuzz_step::go_on;
@@ -1072,7 +1090,7 @@ struct fuzzer {
         PPC::ci::restore_site(*running_core, *at, c.gprs, c.simd);
         const auto &seg = running->segments[at->segment];
         running_core->regs.pc = guard ? running->ea : seg.ea + 4 * at->instruction; // (a back edge's: the block's start)
-        if (!running->free_layout) shared().rs->budget = static_cast<i64>(c.gprs[3]) + (seg.n - at->instruction); // rbx
+        if (!running->free_layout) shared().rs->budget = static_cast<i64>(c.gprs[X64 ? 3 : 15]) + (seg.n - at->instruction); // rbx, x15
         else if (counting && !guard) shared().rs->count += seg.n - at->instruction; // (as engine::native_fault; a back edge's block is not entered yet)
         faulted = true;
         if (guard) ++asked;
@@ -1084,6 +1102,7 @@ struct fuzzer {
     static inline bool unit_faulted{};
     // Its exits each linked to a block that writes its address as the PC, as a block entered by a link does where it leaves, and
     // stops (with room for the prologue a link enters past), or linked and cut again.
+#if defined(__x86_64__)
     static void link_exits(PPC::jit::native_block &nb, bool cut, u32 pc_at) {
         static std::vector<std::unique_ptr<PPC::jit::native_block>> stops;
         constexpr u32 ROOM = 40;
@@ -1109,7 +1128,8 @@ struct fuzzer {
             if (cut) PPC::jit::unlink(nb, l.offset);
         }
     }
-    static inline u64 linked{};
+#endif
+    static inline u64 linked{}, misaligned{}, conditionals{};
     // Whether an instruction is one of a unit's, as the tier's guards have it.
     static bool of_unit(u32 op, u32 unit) {
         const PPC::op_entry *e = PPC::decode(op);
@@ -1175,6 +1195,13 @@ struct fuzzer {
             for (u32 i = 0; i < 4; ++i) word = word << 8 | ref_memory.at(static_cast<u32>(ref.regs.pc) + i);
             if (!nan) op = PPC::decode(word);
             if (p.unit_off && unit_at == ~0ull && of_unit(word, p.unit_off)) unit_at = ref_steps;
+            // (A store-conditional across its operand's alignment is nothing a program may do: the chip interrupts there, and
+            // AArch64's compare-and-swap faults.)
+            if (const u32 extended = word >> 1 & 0x3ff; !X64 && word >> 26 == 31 && (word & 1) && (extended == 150 || extended == 214)) {
+                const u32 ra = word >> 16 & 31, rb = word >> 11 & 31;
+                if (((ra ? ref.regs.gpr[ra] : 0) + ref.regs.gpr[rb]) & (extended == 214 ? 7 : 3)) return ++misaligned, std::string();
+                ++conditionals;
+            }
             const std::string_view name = op ? op->name : "";
             const bool arithmetic = name.starts_with("f") || (name.starts_with("v") && name.find("fp") != std::string_view::npos);
             ref_steps += ref.run(1);
@@ -1194,7 +1221,9 @@ struct fuzzer {
         write_mode(false);
         if (!nb) return ++declined, std::string();
         if (ran) *ran += nb->n;
+#if defined(__x86_64__)
         if (p.free && p.state % 4) link_exits(*nb, p.state % 4 == 1, e.L.pc);
+#endif
 
         u8 *window = window_;
         window_memory memory{window};
@@ -1219,7 +1248,7 @@ struct fuzzer {
         e.rs->count = 0, e.rs->budget = p.budget, e.rs->exit = PPC::ci::exit_kind::none;
         trapped = nullptr, faulted = sites_missing = false;
         if (p.trap >= 0) {
-            trapped = window + (static_cast<u32>(got.regs.gpr[POINTERS + p.trap]) & ~4095u);
+            trapped = window + (static_cast<u32>(got.regs.gpr[POINTERS + p.trap]) & ~static_cast<u32>(host_page() - 1));
             page_access(trapped, false);
         }
         unit_faulted = false;
@@ -1237,6 +1266,9 @@ struct fuzzer {
         // (As engine::enter leaves it: native code changes the host's rounding with FPSCR[RN], and its thread's record.)
         auto &thread = PPC::ci::engine::thread_state();
         thread.rounding = 0, thread.fpcr = _mm_getcsr(), e.rs->thread = &thread;
+#else
+        auto &thread = PPC::ci::engine::thread_state();
+        thread.rounding = 0, thread.fpcr = rounding.saved, e.rs->thread = &thread;
 #endif
         std::string problem;
         option.set(true);
@@ -1308,8 +1340,14 @@ struct fuzzer {
     static void page_zero(void *at) { VirtualFree(at, 4096, MEM_DECOMMIT); }
     static u8 *no_access(u64 bytes) { return static_cast<u8 *>(VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS)); }
 #else
-    static void page_access(void *at, bool on) { mprotect(at, 4096, on ? PROT_READ | PROT_WRITE : PROT_NONE); }
-    static void page_zero(void *at) { madvise(at, 4096, MADV_DONTNEED); }
+    static void page_access(void *at, bool on) { mprotect(at, host_page(), on ? PROT_READ | PROT_WRITE : PROT_NONE); }
+#if defined(__linux__)
+    static void page_zero(void *at) { madvise(reinterpret_cast<void *>(reinterpret_cast<u64>(at) & ~(host_page() - 1)), host_page(), MADV_DONTNEED); }
+#else
+    static void page_zero(void *at) { // (macOS's MADV_DONTNEED keeps the bytes: the page made anew)
+        mmap(reinterpret_cast<void *>(reinterpret_cast<u64>(at) & ~(host_page() - 1)), host_page(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    }
+#endif
     static u8 *no_access(u64 bytes) {
         void *p = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         return p == reinterpret_cast<void *>(-1) ? nullptr : static_cast<u8 *>(p);
@@ -1322,6 +1360,17 @@ struct fuzzer {
     static inline u64 wakes{}, wake_mix{};
     [[gnu::noinline]] static void wake(void *, u64 ea) {
         ++wakes, wake_mix = wake_mix * 31 + ea;
+#if defined(__aarch64__)
+        __asm__ volatile("mov x0, #0x5555555555555555; mov x1, x0; mov x2, x0; mov x3, x0; mov x4, x0; mov x5, x0; mov x6, x0; mov x7, x0; mov x8, x0; "
+                         "mov x9, x0; mov x10, x0; mov x11, x0; mov x12, x0; mov x13, x0; mov x14, x0; mov x15, x0; mov x16, x0; mov x17, x0" ::: "x0", "x1", "x2",
+                         "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc");
+        __asm__ volatile("movi v0.16b, #0x5a; movi v1.16b, #0x5a; movi v2.16b, #0x5a; movi v3.16b, #0x5a; movi v4.16b, #0x5a; movi v5.16b, #0x5a; "
+                         "movi v6.16b, #0x5a; movi v7.16b, #0x5a; movi v16.16b, #0x5a; movi v17.16b, #0x5a; movi v18.16b, #0x5a; movi v19.16b, #0x5a; "
+                         "movi v20.16b, #0x5a; movi v21.16b, #0x5a; movi v22.16b, #0x5a; movi v23.16b, #0x5a; movi v24.16b, #0x5a; movi v25.16b, #0x5a; "
+                         "movi v26.16b, #0x5a; movi v27.16b, #0x5a; movi v28.16b, #0x5a; movi v29.16b, #0x5a; movi v30.16b, #0x5a; movi v31.16b, #0x5a" ::: "v0",
+                         "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28",
+                         "v29", "v30", "v31");
+#else
         __asm__ volatile("movabs $0x5a5a5a5a5a5a5a5a, %%rax; mov %%rax, %%rcx; mov %%rax, %%rdx; mov %%rax, %%r8; mov %%rax, %%r9; "
                          "mov %%rax, %%r10; mov %%rax, %%r11; movq %%rax, %%xmm0; punpcklqdq %%xmm0, %%xmm0; movaps %%xmm0, %%xmm1; "
                          "movaps %%xmm0, %%xmm2; movaps %%xmm0, %%xmm3; movaps %%xmm0, %%xmm4; movaps %%xmm0, %%xmm5" ::: "rax", "rcx", "rdx", "r8",
@@ -1334,6 +1383,7 @@ struct fuzzer {
                          "movaps %%xmm6, %%xmm12; movaps %%xmm6, %%xmm13; movaps %%xmm6, %%xmm14; movaps %%xmm6, %%xmm15" ::: "rax", "rsi", "rdi",
                          "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc");
 #endif
+#endif
     }
 
     int go(u64 count, u64 seed) {
@@ -1344,7 +1394,7 @@ struct fuzzer {
         leaves = no_access(LEAVES);
         catch_native_faults();
         make_pool();
-        std::thread(&watch).detach();
+        if (X64) std::thread(&watch).detach();
         u32 printed = 0;
         for (u64 i = 0; i < count; ++i) {
             program p = make(seed + i);
@@ -1389,8 +1439,12 @@ struct fuzzer {
                     static_cast<unsigned long long>(by_nan), static_cast<unsigned long long>(faults), static_cast<unsigned long long>(asked), static_cast<unsigned long long>(declined),
                     static_cast<unsigned long long>(given_up),
                     static_cast<unsigned long long>(instructions));
-        std::printf("fuzz: %llu left at the guard of a unit that is off, %llu exits linked\n", static_cast<unsigned long long>(units_off),
-                    static_cast<unsigned long long>(linked));
+        if (X64)
+            std::printf("fuzz: %llu left at the guard of a unit that is off, %llu exits linked\n", static_cast<unsigned long long>(units_off),
+                        static_cast<unsigned long long>(linked));
+        else
+            std::printf("fuzz: %llu not compared for a misaligned store-conditional, %llu store-conditionals run\n", static_cast<unsigned long long>(misaligned),
+                        static_cast<unsigned long long>(conditionals));
         return differ ? 1 : 0;
     }
 };
@@ -1398,6 +1452,21 @@ struct fuzzer {
 fuzz_step fuzz_fault(EXCEPTION_POINTERS *e, u64 address) {
     CONTEXT &c = *e->ContextRecord;
     return fuzzer::on_fault({&c.Rax, reinterpret_cast<const u64 *>(&c.FltSave.XmmRegisters[0]), c.Rip, &c.Rax}, address);
+}
+#elif defined(__aarch64__)
+fuzz_step fuzz_fault(ucontext_t *uc, u64 address) {
+#if defined(__APPLE__)
+    const auto &g = uc->uc_mcontext->__ss;
+    u64 gprs[31], unused = 0;
+    for (u32 k = 0; k < 29; ++k) gprs[k] = g.__x[k];
+    gprs[29] = g.__fp, gprs[30] = g.__lr;
+    u64 simd[64]; // the low halves, then the high ones (the engine's restore_vectors)
+    for (u32 k = 0; k < 32; ++k) simd[k] = static_cast<u64>(uc->uc_mcontext->__ns.__v[k]), simd[32 + k] = static_cast<u64>(uc->uc_mcontext->__ns.__v[k] >> 64);
+    return fuzzer::on_fault({gprs, simd, g.__pc, &unused}, address);
+#else
+    (void)uc, (void)address;
+    return fuzz_step::none;
+#endif
 }
 #else
 fuzz_step fuzz_fault(ucontext_t *uc, u64 address) {
@@ -1410,7 +1479,6 @@ fuzz_step fuzz_fault(ucontext_t *uc, u64 address) {
                              reinterpret_cast<u64 *>(&g[REG_RAX])},
                             address);
 }
-#endif
 #endif
 
 } // namespace jit_mode
@@ -1441,7 +1509,8 @@ int main(int argc, char **argv) {
         window_segment::gs;
 #endif
 #else
-    (void)segment, (void)first;
+    (void)segment;
+    first = false; // (first code: the x86-64 tier's)
 #endif
 #if !defined(PPC_TESTS_JIT)
     if (jit) {
@@ -1452,12 +1521,12 @@ int main(int argc, char **argv) {
     jit_mode::tally tally;
 #endif
     if (fuzz) {
-#if defined(PPC_TESTS_JIT) && defined(__x86_64__)
+#if defined(PPC_TESTS_JIT)
         jit_mode::fuzzer f;
         f.only = only, f.nans = verbose, f.first = first;
         return f.go(fuzz, seed);
 #else
-        std::printf("ppc-xenia-tests: --fuzz needs x86-64 Windows or Linux: skipped\n");
+        std::printf("ppc-xenia-tests: --fuzz needs an AArch64 host or x86-64 Windows or Linux: skipped\n");
         return 77;
 #endif
     }
