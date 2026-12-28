@@ -106,6 +106,7 @@ struct layout {
     // record both, as ci::engine::enter does at a chain's start (mtfsf goes on through them). 0: not followed (rn_off, or a
     // tier whose mode changes do not).
     u32 th_rounding{}, th_fpcr{};
+    u32 rs_thread{}; // run_state::thread
     u32 fp_off_bits{};
     u32 irq_pending{}, irq_priority{}, irq_counts{}, dec_pending{}; // core's
     const void *contexts_moved{};

@@ -83,6 +83,8 @@ struct run_state {
     // Key folding is exact in this chain (machine::fold_keys, asked at its entry in real mode): for
     // data addresses (fold), for PCs (fold_pc). The FP/VEC-off states take fold alone (engine::enter).
     bool fold{}, fold_pc{};
+    // The host thread's engine_thread_state, whose own this is.
+    void *thread{};
     // The x86-64 JIT tier's scratch words (a lazy compare's operands whose registers were written since, MXCSR).
     u64 spill[jit::RS_SPILLS]{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).

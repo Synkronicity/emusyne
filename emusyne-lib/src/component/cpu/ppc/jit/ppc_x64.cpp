@@ -2658,8 +2658,9 @@ struct tier {
                 fp_record(op);
                 return result::done;
             }
-            // mtfsf: the fields FLM selects, VX and FEX summarised. An enable set: the interpreter's. RN or NI changed: out
-            // after it, the next chain's context and host mode by the new ones.
+            // mtfsf: the fields FLM selects, VX and FEX summarised. An enable set: the interpreter's. NI changed: out after it, the
+            // next chain's context by the new one. RN alone: the host's MXCSR in the new mode, and on (Far Cry 3 sets it and puts it
+            // back some 40,000 times a second as it rounds, each one the chain's end before).
             case op_id::mtfsf: {
                 if (!L.exit_mode || ((op >> 25) & 1) || ((op >> 16) & 1)) return result::end_before;
                 uses_fp = true;
@@ -2691,7 +2692,25 @@ struct tier {
                 a.alu(XOR, false, RCX, RAX);
                 fp_record(op);
                 a.testi(false, RCX, 7);
+                if (!L.rs_thread || !L.th_rounding) {
+                    a.jcc(CC_NE, later([this, index] { out(L.exit_mode, next_address(), index + 1); }).from);
+                    return result::done;
+                }
+                const u32 same = a.jcc8(CC_E);
+                a.testi(false, RCX, 4);
                 a.jcc(CC_NE, later([this, index] { out(L.exit_mode, next_address(), index + 1); }).from);
+                // The thread's record of both, as engine::enter's; and the slot VMX's arithmetic goes back to it from.
+                a.mov(true, RDX, at(RS, L.rs_thread));
+                a.mov(false, RAX, at(CPU, L.fpscr)), a.alui(AND, false, RAX, 3);
+                a.store(false, at(RDX, L.th_rounding), RAX);
+                a.lea(false, RAX, at(RAX, RAX, 1, 0)); // MXCSR.RC (nearest, down, up, zero) is 3 RN (nearest, zero, up, down) modulo 4
+                a.alui(AND, false, RAX, 3), a.shi(SHL, false, RAX, 13);
+                a.mov(false, RCX, at(RDX, L.th_fpcr)), a.alui(AND, false, RCX, ~(3 << 13));
+                a.alu(OR, false, RAX, RCX);
+                a.store(true, at(RDX, L.th_fpcr), RAX);
+                if (s.mxcsr_saved) a.store(false, slot(MXCSR_SLOT), RAX);
+                if (!s.vmx_mode) a.vldmxcsr(at(RDX, L.th_fpcr));
+                a.bind8(same);
                 return result::done;
             }
             default: return result::end_before;
