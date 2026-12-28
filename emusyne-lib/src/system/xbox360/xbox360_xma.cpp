@@ -430,9 +430,12 @@ bool xma_decoder::next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_
             }
         }
         // The read offset: a frame's first bit; on a packet's start (where no frame can begin),
-        // the first frame of that packet or of this stream's next packet with one.
+        // the first frame of that packet or of this stream's next packet with one. The same on the first bit
+        // after its header: a frame begins there only where the header says so. Just Cause 2's library starts
+        // a voice at bit 32 of a packet whose header has its first frame at bit 157, after the end of one of the
+        // packet before, and that end was taken for two or three frames, each broken: silence, then a jump.
         u64 start = field(w[2], 0, 26);
-        if (start % PACKET_BITS == 0) {
+        if (start % PACKET_BITS == 0 || start % PACKET_BITS == 32) {
             u32 packet = static_cast<u32>(start / PACKET_BITS);
             while (packet < packets && in.first_frame(packet) == ~0u) packet = in.next_packet(packet);
             if (packet >= packets) {
@@ -455,6 +458,13 @@ bool xma_decoder::next_frame(u32 index, context &c, u32 w[16], u8 *ram, u64 ram_
         }
         const u32 length = (u32(bits[0]) << 7) | (bits[1] >> 1);
         if (length == FINAL_FRAME) {
+            done_with_buffer();
+            continue;
+        }
+        if (!length) {
+            // Nothing more in this packet: zeros, which Just Cause 2's library gives a voice at times (120 buffers of one
+            // packet each in one opening; the disc's English and French speech files hold no such packet).
+            report_unmodelled("xbox360 XMA decoder", "a packet's zeros where a frame would begin: the buffer passed over");
             done_with_buffer();
             continue;
         }
