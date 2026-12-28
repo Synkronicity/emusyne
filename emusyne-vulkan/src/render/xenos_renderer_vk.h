@@ -714,6 +714,12 @@ private:
             bool flat{};
         } form;
         bool read{}; // by a draw, since a resolve last wrote it so
+        // Being written by resolves of one strip each (a depth surface too large for EDRAM, read as 8:8:8:8): the rectangle they have
+        // written of it from its origin, the range_version after the last of them (0: none), and how often that was begun and not
+        // finished since a draw's decode.
+        VkRect2D filled{};
+        u64 filled_at{};
+        u32 begun{};
     };
     // The GPU copies' writes as the batches' walks meet them (a resolve's destination range, or a whole copy made or
     // joined), newest last, with their write serials: a texture's bytes are as they were while no write since overlaps
@@ -1090,10 +1096,14 @@ private:
     VkDescriptorSetLayout resolve_picture_set_layout{}, resolve_buffers_picture_set_layout{};
     VkPipelineLayout resolve_picture_layout{}, resolve_buffers_picture_layout{};
     // A resolve that writes the image of the texture its destination was last decoded for (cached_decode), from the target,
-    // no copy's bytes between (xenos_resolve.comp SOURCE 10, 11: a target, a multisampled one). XBOX360_DECODED_RESOLVES=0: none.
+    // no copy's bytes between (xenos_resolve.comp SOURCE 10, 11: a target, a multisampled one; 12, 13: a depth target, a multisampled
+    // one, its words as an 8:8:8:8 texture has them, and its picture). XBOX360_DECODED_RESOLVES=0: none.
     VkDescriptorSetLayout resolve_texture_set_layout{};
     VkPipelineLayout resolve_texture_layout{};
     std::array<VkPipeline, 2> resolve_texture_pipelines{};
+    VkDescriptorSetLayout depth_texture_set_layout{};
+    VkPipelineLayout depth_texture_layout{};
+    std::array<VkPipeline, 2> depth_texture_pipelines{};
     bool decoded_resolves{};
     // XBOX360_DECODED_RESOLVES=2, a test's: each such resolve's bytes made from the target at once, then again from the texture where
     // they would be put off, and the texture decoded again from those bytes: the words and the texels that differ, counted.
