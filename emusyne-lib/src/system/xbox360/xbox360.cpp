@@ -3277,6 +3277,21 @@ void core::run_cpu(u64 budget) {
             slice = std::min(budget, std::max<u64>(next_event() - machine_cycles, 1));
             park_skipped += slice;
         }
+        // XBOX360_STATE_PCS=from,to (cycles; a debugging aid): each slice between them, where each thread is and what it has taken.
+        static const std::pair<u64, u64> told = [] {
+            const char *v = test_env("XBOX360_STATE_PCS");
+            char *end = nullptr;
+            const u64 from = v ? std::strtoull(v, &end, 0) : ~0ull;
+            return std::pair<u64, u64>{from, end && *end == ',' ? std::strtoull(end + 1, nullptr, 0) : ~0ull};
+        }();
+        PPC::tell_interrupts = PPC::ci::tell_chains = machine_cycles >= told.first && machine_cycles < told.second && test_env("XBOX360_STATE_CHAINS");
+        if (machine_cycles >= told.first && machine_cycles < told.second) {
+            std::fprintf(stderr, "[xbox360 pcs] %llu%s", static_cast<unsigned long long>(machine_cycles), all_parked ? " parked" : "");
+            for (const auto &c : threads)
+                std::fprintf(stderr, " %llx:%llx:%llx:%llx", static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr), static_cast<unsigned long long>(c.interrupts_taken),
+                             static_cast<unsigned long long>(state_hash(c) & 0xffff));
+            std::fprintf(stderr, "\n");
+        }
         if (state_period && machine_cycles >= state_next) {
             u64 h = 0;
             for (const auto &c : threads) h = h * 31 + state_hash(c);
@@ -5434,21 +5449,29 @@ void core::arm_traps() {
     if (frames < trap_from) return;
     PPC::core *was = running;
     if (!tls_cpu) running = &threads[0];
+    if (!(cpu().regs.msr & PPC::MSR_IR)) return void(running = was); // (its addresses are RAM's now: another frame's end)
     for (u32 n = 0; n < trap_count; ++n) {
         trap_site &s = trap_sites[n];
         const u32 call = PPC::HOST_CALL | (TRAP_CALL_BASE + n);
         if (s.armed) {
-            // Still ours? A load may have written the image over it.
+            // Still ours? A load may have written the image over it, or another program's page may be there now.
             const u8 *q = ram + s.physical;
-            if ((u32{q[0]} << 24 | u32{q[1]} << 16 | u32{q[2]} << 8 | q[3]) == call) continue;
+            const translation now = translate(s.ea, access::fetch);
+            const bool moved = now.what == translation::kind::ram && now.physical != s.physical;
+            if (!moved && (u32{q[0]} << 24 | u32{q[1]} << 16 | u32{q[2]} << 8 | q[3]) == call) continue;
             s.armed = false;
         }
         const translation t = translate(s.ea, access::fetch);
         if (t.what != translation::kind::ram || t.physical + 4 > RAM_SIZE) continue;
         u8 *p = ram + t.physical;
-        s.displaced = u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3];
-        if (!s.displaced) continue;
+        const u32 there = u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3];
+        if (!there) continue;
         s.physical = t.physical;
+        if (there == call) {
+            s.armed = true;
+            continue;
+        }
+        s.displaced = there;
         __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(call), __ATOMIC_RELEASE);
         ci.invalidate_word(static_cast<u32>(t.physical));
         if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
@@ -5494,6 +5517,10 @@ bool core::run_host_call(PPC::core &c, u32 n, u64 &cycles) {
                 }
             }
         }
+        // XBOX360_TRAP_HOLD_US=n: the thread held there n us at each reported hit (a race between threads opened wide).
+        static const u64 hold = test_env("XBOX360_TRAP_HOLD_US") ? std::strtoull(test_env("XBOX360_TRAP_HOLD_US"), nullptr, 0) : 0;
+        if (hold && wanted && s.hits <= most_hits)
+            for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(hold); std::chrono::steady_clock::now() < until;) {}
         PPC::decode(s.displaced)->exec(c, s.displaced);
         return true;
     }
@@ -5901,6 +5928,7 @@ void core::profile_begin() {
             }
         }
     });
+    PPC::jit::exit_window(true);
     std::fprintf(stderr, "[xbox360 profile] sampling every %llu us from frame %llu\n", static_cast<unsigned long long>(profile_us),
                  static_cast<unsigned long long>(frames));
     std::fprintf(stderr, "[xbox360 profile] (a thread's blocks below are where its last stored pc stood at each sample, not the code running then: "
@@ -5916,6 +5944,7 @@ void core::profile_stop() {
 }
 
 void core::profile_end() {
+    PPC::jit::exit_window(false);
     profile_running.store(false, std::memory_order_release);
     profile_thread.join();
     if (g_vcpu_sampling) g_vcpu_sampling(false);

@@ -133,26 +133,28 @@ struct state {
 // The ways out taken (tier::count_exit).
 struct exit_counts {
     enum kind_t : u32 { START, AHEAD, BEHIND, NEAR, FAR, DYNAMIC, NOTED, ENTRIES, KINDS };
-    struct one { u64 trace{}, target{}, taken{}; u32 kind{}; };
+    struct one { u64 trace{}, target{}, taken{}; u32 kind{}; u64 before{}; }; // (before: the window's start)
     std::deque<one> all;
     std::mutex lock;
-    ~exit_counts() {
+    ~exit_counts() { tell("in all"); }
+    // (The counts go on being taken meanwhile: a report.)
+    void tell(const char *when) const {
         if (all.empty()) return;
         static constexpr const char *names[KINDS] = {"back to the trace's start", "ahead in the trace itself", "behind in it", "another block of its page",
                                                      "another page", "through a register (returns, calls)", "of them returns by a note", "entries"};
         u64 by[KINDS]{}, sum = 0;
-        for (const one &e : all) by[e.kind] += e.taken, sum += e.kind != ENTRIES && e.kind != NOTED ? e.taken : 0;
-        std::fprintf(stderr, "[ppc-x64 exits] %llu taken of %zu;", static_cast<unsigned long long>(sum), all.size());
+        for (const one &e : all) by[e.kind] += e.taken - e.before, sum += e.kind != ENTRIES && e.kind != NOTED ? e.taken - e.before : 0;
+        std::fprintf(stderr, "[ppc-x64 exits] %s: %llu taken of %zu;", when, static_cast<unsigned long long>(sum), all.size());
         for (u32 k = 0; k < KINDS; ++k)
             std::fprintf(stderr, " %s %llu (%.1f%%);", names[k], static_cast<unsigned long long>(by[k]), sum ? 100.0 * static_cast<double>(by[k]) / static_cast<double>(sum) : 0.0);
         std::fprintf(stderr, "\n");
         std::vector<const one *> v;
         for (const one &e : all)
-            if (e.taken && e.kind != ENTRIES) v.push_back(&e);
-        std::sort(v.begin(), v.end(), [](const one *x, const one *y) { return x->taken > y->taken; });
+            if (e.taken != e.before && e.kind != ENTRIES) v.push_back(&e);
+        std::sort(v.begin(), v.end(), [](const one *x, const one *y) { return x->taken - x->before > y->taken - y->before; });
         for (size_t i = 0; i < v.size() && i < 60; ++i)
             std::fprintf(stderr, "[ppc-x64 exits]   %08llx -> %08llx %s: %llu\n", static_cast<unsigned long long>(v[i]->trace), static_cast<unsigned long long>(v[i]->target),
-                         names[v[i]->kind], static_cast<unsigned long long>(v[i]->taken));
+                         names[v[i]->kind], static_cast<unsigned long long>(v[i]->taken - v[i]->before));
     }
 };
 exit_counts g_exits;
@@ -369,6 +371,13 @@ const void *by_table_stub() {
         return pool_keep(a.b.data(), a.b.size());
     }();
     return stub;
+}
+void exit_window(bool begins) {
+    if (!exit_census()) return;
+    const std::lock_guard held(g_exits.lock);
+    if (begins)
+        for (auto &e : g_exits.all) e.before = e.taken;
+    else g_exits.tell("in the profile's window");
 }
 namespace {
 
@@ -4466,6 +4475,7 @@ kept:
 
 #else
 bool x64_tier() { return false; }
+void exit_window(bool) {}
 u64 note_checks[7]{};
 const void *by_table_stub() { return nullptr; }
 std::unique_ptr<native_block> compile_trace_x64(const layout &, const trace &, bool, u32 *, bool) { return nullptr; }

@@ -348,6 +348,7 @@ struct regs_t {
 // No"): the TLB, the HIDs, LPCR (only some of its fields are shared there; all are here), LPIDR,
 // HRMOR, the thread switch registers, the hypervisor decrementer, the time base and CTRL's
 // thread-enable, history and run bits.
+inline bool tell_interrupts{}; // (a debugging aid)
 struct core_shared {
     u64 hid[7]{};
     u64 lpcr{}, lpidr{}, hrmor{};

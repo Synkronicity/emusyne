@@ -474,6 +474,7 @@ int mir_tier_mode();
 // host, no x86-64-v3, a trace it cannot start). XBOX360_JIT_X64=0: off.
 std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
 bool x64_tier();
+void exit_window(bool begins); // XBOX360_JIT_X64_EXITS's counts: from here, or told since then
 // What native code calls in C (ppc_mir.cpp): hostcall, and a pure VMX instruction's interpreter handler, each with the host
 // rounding to nearest around it. trace_waits_only: a loop that only waits for another thread's store.
 u64 native_run_host_call(core *c, u64 op, u64 cia, i64 *budget);

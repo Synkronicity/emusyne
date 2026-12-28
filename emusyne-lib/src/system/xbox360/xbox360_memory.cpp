@@ -111,6 +111,17 @@ translation core::translate(u64 ea, access a) {
         t.physical = seg.vsid;
         PPC::core::tlb_hit hit;
         if (!cpu().tlb_translate(seg.vsid, ea, seg.shift, fetch, hit)) {
+            // XBOX360_QUIET_FETCHES=1 (a test's, on the fixed clock): a fetch's missing entry looked up aside, without the interrupt that
+            // loads it. Whether a branch to another page meets that depends on what was compiled and dropped before, so two runs that
+            // compile differently come apart by its time, and compare no more.
+            static const bool quiet = test_env("XBOX360_QUIET_FETCHES") != nullptr;
+            if (u64 real = 0; quiet && fetch)
+                if (u32 shift = 0; probe_page(cpu(), ea, real, shift)) {
+                    t.page_bytes = 0x1000;
+                    t.windowed = (ea >> 31) == 0;
+                    t.linear = static_cast<u32>(ea);
+                    return classify(t, (real & ~((u64{1} << shift) - 1)) | (ea & ((u64{1} << shift) - 1)));
+                }
             t.why = "no TLB entry for its page";
             t.fault = translation::cause::not_found;
             t.shift = seg.shift;

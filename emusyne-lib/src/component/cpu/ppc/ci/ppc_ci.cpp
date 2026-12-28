@@ -3069,6 +3069,15 @@ jit::trace engine::make_region(const jit::region::found &f, const jit::trace &t,
             if (to >= 0) meets |= ++ways[static_cast<size_t>(to)] > 1;
     }
     if (u.blocks.size() < 2 || (!loop && !meets) || (t.loops && !loop)) return {};
+    // XBOX360_JIT_REGIONS_AT=from,to (hex; a test switch): those that start there alone, each told.
+    static const std::pair<u64, u64> only = [] {
+        const char *v = std::getenv("XBOX360_JIT_REGIONS_AT");
+        char *end = nullptr;
+        const u64 from = v ? std::strtoull(v, &end, 16) : 0;
+        return std::pair<u64, u64>{from, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : ~0ull};
+    }();
+    if (f.start < only.first || f.start >= only.second) return {};
+    if (only.second != ~0ull) std::fprintf(stderr, "[ppc-jit] region %08llx: %zu blocks, %u instructions\n", static_cast<unsigned long long>(f.start), u.blocks.size(), u.instructions);
     jit::trace r = jit::region::as_trace(u);
     for (auto &seg : r.segments) seg.io.assign(seg.words.size(), false);
     // XBOX360_JIT_REGIONS_KEEP=file (a test): each region as the compiler gets it, for ppc-xenia-tests --regions-from.
@@ -3678,6 +3687,8 @@ u64 engine::run(core &c, u64 budget) {
         const u64 ran = static_cast<u64>(before - rs.budget);
         c.cycles += ran;
         tls.hot.chain_instructions += ran;
+        if (tell_chains) std::fprintf(stderr, "[ci chain] t%u: ran %llu, exit %u at %llx lr %llx, %lld left, %llu interrupts\n", static_cast<unsigned>(c.regs.pir), static_cast<unsigned long long>(ran), static_cast<unsigned>(rs.exit),
+                                      static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.regs.lr), static_cast<long long>(rs.budget), static_cast<unsigned long long>(c.interrupts_taken));
         switch (rs.exit) {
             case exit_kind::miss: {
                 ++tls.hot.misses;

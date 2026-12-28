@@ -157,6 +157,7 @@ struct machine {
     void (*code_page_first)(void *opaque, u32 physical_page){};
 };
 
+inline bool tell_chains{}; // (a debugging aid: each chain's way out told)
 struct block {
     // The P record: [cells][entry][P]. The CI never jumps to P; a JIT's code would live there.
     struct alignas(16) p_record {
