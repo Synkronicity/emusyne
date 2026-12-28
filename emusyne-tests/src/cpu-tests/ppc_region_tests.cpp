@@ -24,6 +24,7 @@
 namespace {
 using namespace PPC::jit::region;
 u64 checks{}, failures{};
+u64 ways_added{}; // ways in that the look did not say
 bool check(bool ok, const char *what, const std::string &at = {}) {
     ++checks;
     if (!ok && failures++ < 40) std::fprintf(stderr, "%s%s%s\n", what, at.empty() ? "" : ": ", at.c_str());
@@ -184,6 +185,14 @@ unit find(const std::vector<u32> &code, limits most = {}, const std::set<u64> &f
     const u64 t1 = now();
     unit u = build(f, most);
     looking += t1 - t0, making += now() - t1;
+    // What the engine goes by before the unit is made (ci::engine::enqueue: the mappings of a region's own first page): a way in is
+    // always at a place the look told, one that build() adds behind a call without room for its callee too.
+    for (const block &x : u.blocks) {
+        const auto at = std::ranges::find(f.places, x.ea, &found::place::ea);
+        if (!x.entry || x.by != ~u64{0}) continue;
+        CHECK(at != f.places.end());
+        ways_added += at != f.places.end() && !at->entry;
+    }
     // What a look says of all units there.
     bool meets = false, loop = false;
     std::vector<u32> ways(u.blocks.size());
@@ -429,6 +438,8 @@ void units(u32 rounds) {
     std::printf("units: %u of random code, %llu blocks, %llu in loops, %llu units cut by their limits\n", rounds, static_cast<unsigned long long>(blocks),
                 static_cast<unsigned long long>(in_loops), static_cast<unsigned long long>(cut));
     std::printf("folded in: %llu calls, %llu jumps, %llu returns to behind the call\n", static_cast<unsigned long long>(calls_in), static_cast<unsigned long long>(jumps_in), static_cast<unsigned long long>(returns_in));
+    CHECK(ways_added > 0); // (else the case above was never met)
+    std::printf("ways in made for a call without room for its callee: %llu\n", static_cast<unsigned long long>(ways_added));
     std::printf("a unit: %.2f us to look, %.2f us to make; %llu looks found nothing to make\n", static_cast<double>(looking) / 1e3 / rounds,
                 static_cast<double>(making) / 1e3 / rounds, static_cast<unsigned long long>(useless));
 }

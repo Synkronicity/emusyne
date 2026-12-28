@@ -2621,6 +2621,12 @@ static bool code_check() {
     return on;
 }
 
+// Whether hot code is compiled by regions (XBOX360_JIT_REGIONS=1).
+static bool regions_on() {
+    static const bool on = std::getenv("XBOX360_JIT_REGIONS") && std::getenv("XBOX360_JIT_REGIONS")[0] == '1' && jit::x64_tier();
+    return on;
+}
+
 // A block native from its first run (first_runs), without cells. Null where build() has to: keyed code, one the machine charges
 // for, an instruction the emitter has no form for at its start, the fixed clock.
 block *engine::build_native(core &c, u64 ea, u32 physical, bool sf) {
@@ -2638,7 +2644,7 @@ block *engine::build_native(core &c, u64 ea, u32 physical, bool sf) {
         const u32 op = load_be32(ram + at), primary = op >> 26, xo = (op >> 1) & 0x3ff;
         g.words.push_back(op);
         g.io.push_back(io_page(at) && io_instructions.contains(at) && io_capable(op));
-        if (primary == 18 && (op & 3) == 1) called.insert(static_cast<u32>(ea + 4 * (g.words.size() - 1)) + static_cast<u32>(static_cast<i32>((op & 0x03fffffc) << 6) >> 6));
+        if (regions_on() && primary == 18 && (op & 3) == 1) called.insert(static_cast<u32>(ea + 4 * (g.words.size() - 1)) + static_cast<u32>(static_cast<i32>((op & 0x03fffffc) << 6) >> 6));
         if (primary == 18 || primary == 16 || primary == 17 || (primary == 19 && (xo == 16 || xo == 528)) || !((at += 4) & 0xfff)) break;
     }
     auto b = std::make_unique<block>();
@@ -2988,11 +2994,6 @@ static const jit::region::limits &region_limits() {
     return most;
 }
 
-static bool regions_on() {
-    static const bool on = std::getenv("XBOX360_JIT_REGIONS") && std::getenv("XBOX360_JIT_REGIONS")[0] == '1' && jit::x64_tier();
-    return on;
-}
-
 u64 engine::function_start(core &c, u64 ea) {
     const u8 *const ram = m.ram(m.opaque);
     u64 page = ~0ull;
@@ -3185,9 +3186,10 @@ void engine::enqueue(core &c, block *b, u64 store_key, jit::region::found around
             leads.insert(leads.end(), job.region_exits.begin(), job.region_exits.end());
             leads.insert(leads.end(), job.t.far_exits.begin(), job.t.far_exits.end());
         }
-        // (Its own page's mapping is that it was entered by; not where a region has a way in on another page.)
+        // (Its own page's mapping is that it was entered by; not where a region may have a way in on another page: any place there, as
+        // region::build makes one behind a call whose callee it has no room for.)
         bool elsewhere = false;
-        for (const auto &place : job.region.places) elsewhere |= place.entry && place.ea >> 12 != b->ea >> 12;
+        for (const auto &place : job.region.places) elsewhere |= place.ea >> 12 != b->ea >> 12;
         if (job.t.mappings_followed)
             for (const auto &[ea, physical] : leads) {
                 const u32 page = static_cast<u32>(ea) >> 12, holds = (physical >> 12) + 1;
