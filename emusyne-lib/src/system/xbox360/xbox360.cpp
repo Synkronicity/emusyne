@@ -1030,9 +1030,13 @@ int core::compiler_loop() {
         if (ci.work_one()) continue;
         const u32 k = pool.kick.load(std::memory_order_acquire);
         if (pool.quit) return 0;
-        if (ci.work_waiting()) continue;
-        if (el1) g_cpu_workers.sleep(g_cpu_workers.host);
-        else pool.kick.wait(k, std::memory_order_acquire);
+        if (el1) {
+            // (Said before the queue is looked at once more, a full barrier between, as wake_compiler queues before it asks.)
+            compiler_asleep.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!ci.work_waiting()) g_cpu_workers.sleep(g_cpu_workers.host);
+            compiler_asleep.store(false, std::memory_order_relaxed);
+        } else if (!ci.work_waiting()) pool.kick.wait(k, std::memory_order_acquire);
     }
 }
 
@@ -1066,14 +1070,24 @@ void core::wake_compiler() {
     if (!pool.started) return;
     pool.kick.fetch_add(1, std::memory_order_release);
     if (g_cpu_workers.start) {
-        // The compile thread where there is one; free running on six hosts, it alone (the guest threads' take none).
+        // The compile thread where there is one, if it sleeps (a wake takes the host some 13 us, half of what a trace takes to
+        // compile; awake, it goes on until the queue is empty). Free running on six hosts, it alone (the guest threads' take
+        // none); on three, a worker without a core of its own beside it for each 8 it is behind.
+        const bool free = free_running.load(std::memory_order_acquire);
         if (compile_thread) {
-            g_cpu_workers.wake(g_cpu_workers.host, COMPILER);
-            if (free_running.load(std::memory_order_acquire) && !core_mode) return;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (compiler_asleep.load(std::memory_order_relaxed) && compiler_asleep.exchange(false, std::memory_order_acq_rel))
+                g_cpu_workers.wake(g_cpu_workers.host, COMPILER);
+            if (free && !core_mode) return;
+            if (const u32 behind = ci.queue_length(); !behind || behind % 8) return;
         }
         // One worker, in turn (a wake before its sleep ends that sleep at once).
-        pool.next_wake = pool.next_wake % (THREADS - 1) + 1;
-        g_cpu_workers.wake(g_cpu_workers.host, pool.next_wake);
+        for (u32 tries = 0; tries < THREADS; ++tries) {
+            const u32 next = pool.next_wake.fetch_add(1, std::memory_order_relaxed) % (THREADS - 1) + 1;
+            if (free && core_mode && runs_core(next)) continue;
+            g_cpu_workers.wake(g_cpu_workers.host, next);
+            break;
+        }
     } else if (compile_thread) pool.kick.notify_all(); // (one alone might be the helper's)
     else pool.kick.notify_one();
 }

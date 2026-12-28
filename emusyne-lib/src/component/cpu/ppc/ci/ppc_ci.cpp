@@ -2898,8 +2898,8 @@ jit::trace engine::build_trace(core &c, const block &b) {
     // Side tails (jit::side_tail): each static exit's target not followed, where the code there is
     // a few integer instructions ending in an unconditional b, bclr or bcctr, all in the first
     // segment's page (whose code goes with the block), none the CI's or a device access.
-    // XBOX360_JIT_NO_TAILS=1: none, as before 2026-12-12.
-    static const bool no_tails = std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
+    // XBOX360_JIT_NO_TAILS=1: none, as before 2026-12-12. (The x86-64 tier makes no use of them.)
+    static const bool no_tails = jit::x64_tier() || std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
     if (!no_tails && !t.segments.empty()) {
         const jit::trace_segment &first = t.segments.front();
         const std::vector<u64> exits = static_exits(t, b.sf);
@@ -3037,7 +3037,6 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
     const u64 now_queued = queued.fetch_add(1, std::memory_order_release) + 1;
     stats.most_queued = std::max(stats.most_queued, now_queued);
     ++stats.native_queued;
-    if (wake_worker) wake_worker(wake_opaque);
 }
 
 bool engine::work_one() {
@@ -3582,6 +3581,8 @@ u64 engine::run(core &c, u64 budget) {
                         }
                     } else b->runs = std::numeric_limits<i32>::max(); // (its trace refused, or not made yet: on as it is)
                 }
+                // (With the engine's lock let go: a wake takes the host some 13 us, and the other threads wait for the lock.)
+                if (queued_here && wake_worker) wake_worker(wake_opaque);
                 // XBOX360_JIT_SYNC=hot: compiled here and now, then adopted as a worker's would be (its
                 // entry count just below HOT): the block's next entry publishes it.
                 if (queued_here && jit_sync_hot) {
