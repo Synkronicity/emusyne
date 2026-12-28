@@ -58,6 +58,11 @@ bool constant_base(u32 type, u32 &base) {
 
 } // namespace
 
+// (A replay's command processor is never reset: it asks for this itself.)
+void core::read_keep_budget() {
+    keep_budget = u64{test_env("XBOX360_KEEP_MB") ? static_cast<u64>(std::strtoull(test_env("XBOX360_KEEP_MB"), nullptr, 10)) : 256} << 20;
+}
+
 void core::reset() {
     file.fill(0);
     rb_base = rb_cntl = rb_rptr_addr = rb_wptr_delay = rptr = wptr = rb_rptr_wr = 0;
@@ -88,7 +93,7 @@ void core::reset() {
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     keep_resolves = !(test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '1');
     keep_paused = false;
-    keep_budget = u64{test_env("XBOX360_KEEP_MB") ? static_cast<u64>(std::strtoull(test_env("XBOX360_KEEP_MB"), nullptr, 10)) : 256} << 20;
+    read_keep_budget();
     keep_over_budget = false;
     draw_trace = resolve_trace && (test_env("XBOX360_RESOLVE_TRACE")[0] == '2' || test_env("XBOX360_RESOLVE_TRACE")[0] == '3');
     waiting = false;

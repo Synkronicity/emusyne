@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,6 +62,9 @@ struct xenos_replay_options {
     // Every resolve's destination bytes as RAM holds them once it is done (any format): what a CPU
     // reading them sees.
     std::function<void(size_t event, u32 address, const u8 *bytes, u32 size)> resolve_bytes;
+    // The first of the two passes of a replay that keeps its resolves (XBOX360_REPLAY_KEEP): by event, the 4 KB pages it
+    // read whose dumped bytes are not what this replay's resolves left there: the CPU's, written since.
+    std::map<size_t, std::vector<u32>> *cpu_pages{};
     // Set (from another thread) to stop between events.
     const std::atomic<bool> *cancel{};
 };

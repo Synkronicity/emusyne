@@ -274,6 +274,7 @@ public:
     u32 zpd_draws{};
     bool keep_paused{};
     u64 keep_budget{};
+    void read_keep_budget();
     bool keep_over_budget{};
     // A CPU's or device's access reached bytes from `begin` to `end` that a kept resolve's copy holds
     // newer than RAM: every kept range it touches (with the copies joined to it) put into RAM and no
