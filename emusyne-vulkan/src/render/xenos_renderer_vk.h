@@ -639,6 +639,10 @@ private:
             r.depth = r.mask = r.restart = r.wire = 0;
             r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
         }
+        // (A target nothing is written to has no blend: a game's depth-only passes keep whatever it was, and Metal compiled one
+        // for each, 170 ms at a draw. Just Cause 2: eight in its opening.)
+        for (u32 i = 0; i < 4; ++i)
+            if (!(r.mask >> (4 * i) & 0xf)) r.blend[i] = 0x00010001;
         return r;
     }
     // The interpreter's pipeline for a recipe's state (interp_recipe's) queued on the pack's threads
@@ -657,6 +661,8 @@ private:
     std::string interp_cache_path;
     mutable size_t interp_cache_bytes{};
     u64 interp_stamp{}; // the interpreter's shaders
+    u64 interp_kinds{}; // the seed list and those shaders, where the list is built once and noted
+    bool interp_kinds_built{};
     void open_interp_cache();
     void save_interp_cache() const;
 public:
