@@ -2494,9 +2494,11 @@ void core::run_free(u64 budget) {
         }
         {
             // A Xenon core's two threads on one host thread (core_loop): three host cores, the default (the owner,
-            // 2026-12-16: "we should default to 3. We're on a power budget"). XBOX360_HOST_CORES=6: a host thread each.
+            // 2026-12-16: "we should default to 3. We're on a power budget"). XBOX360_HOST_CORES=6: a host thread each, the
+            // default where the host says so (cpu_workers::thread_each: a Steam Deck. Far Cry 3 there 28-30 pictures a second
+            // with six and 23-28 with three, at the same 15 W; Dragon's Dogma 30 with both, at 0 to 0.8 W more with six).
             const char *cores = test_env("XBOX360_HOST_CORES");
-            const unsigned long asked = cores ? std::strtoul(cores, nullptr, 10) : 0;
+            const unsigned long asked = cores ? std::strtoul(cores, nullptr, 10) : g_cpu_workers.thread_each ? 6 : 0;
             core_mode = false;
             if (asked != 6) {
                 if (dec_local && arm_running && device_timeline && g_cpu_workers.start) core_mode = true;
