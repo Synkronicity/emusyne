@@ -528,8 +528,6 @@ struct compiler {
     u32 seg{};
     // Links (rule 6): allowed in this segment; its page by address and in RAM; the slots so far.
     bool link_ok{};
-    u64 seg_page{};
-    u32 seg_physical_page{};
     std::vector<native_block::link> links;
     bool has_follow{}, loop_back{};
     u64 follow_ea{}, trace_start{};
@@ -917,12 +915,14 @@ struct compiler {
         a.ldp(WIN, D0, D1, -16);
         a.br(D0);
     }
-    // A static exit. To a block in the segment's own page (only a block's, or a trace's first
-    // segment: the target is then the same code in every context, and goes with this block when
-    // the page is invalidated), a link slot first (rule 6): a `b` to the dispatch right after it
-    // until the engine links it to the target's native entry, which takes its own guard and charge.
-    // `absolute`: an absolute branch's target, which has no key: the PC's goes (keyed code).
-    void dispatch(u64 target, bool may_tail = false, bool absolute = false) {
+    // A static exit. To a block in the trace's first page (its code goes with this block's when the page does), or in another the
+    // engine follows (trace::far_exits: it cuts the link where the code there goes, and drops this block where the mapping
+    // changes), a link slot (rule 6): a `b` to the block's one way through the aperture (way_out) until the engine links it to
+    // the target's native entry, which takes its own guard and charge. (From a trace's first segment into its own page alone
+    // until 2026-12-28; the x86-64 tier's since 51a37fae8.) `absolute`: an absolute branch's target, which has no key: the PC's
+    // goes (keyed code). `may_link` false: where the trace found the target's mapping changed.
+    const trace *whole{};
+    void dispatch(u64 target, bool may_tail = false, bool absolute = false, bool may_link = true) {
         // A branch's static exit to a side tail: on into its copy (compiled after the trace).
         if (may_tail && tails)
             for (u32 k = 0; k < tails->size(); ++k)
@@ -931,17 +931,73 @@ struct compiler {
                     return;
                 }
         a.mov_imm(D0, target);
-        const u32 pc_bytes = keyed && !absolute ? 4 : 8;
-        if (link_ok && (target >> 12) == seg_page && !(keyed && absolute)) {
-            a.str_off(D0, CPU, L.pc, pc_bytes);
-            const u32 slot = a.b();
-            a.bind(slot, a.pos());
-            links.push_back({slot, target, (seg_physical_page << 12) | static_cast<u32>(target & 0xfff)});
-            dispatch_tail();
-            return;
+        a.str_off(D0, CPU, L.pc, keyed && !absolute ? 4 : 8);
+        if (link_ok && may_link && !(keyed && absolute)) {
+            const u32 at = static_cast<u32>(target & 0xfff);
+            u32 physical = ~0u;
+            if ((target >> 12) == (whole->segments[0].ea >> 12)) physical = (whole->segments[0].physical & ~0xfffu) | at;
+            else
+                for (const auto &[ea, there] : whole->far_exits)
+                    if (ea == target) physical = there;
+            if (physical != ~0u) {
+                links.push_back({a.b(), target, physical}); // (its target: way_out, at the end)
+                return;
+            }
         }
-        a.str_off(D0, CPU, L.pc, pc_bytes);
         dispatch_tail();
+    }
+    // The aperture's way for every link slot not linked, once in the block: the target in D0.
+    u32 way_out() {
+        if (links.empty()) return 0;
+        const u32 at = a.pos();
+        dispatch_tail();
+        for (const auto &l : links) a.bind(l.offset, at);
+        return at;
+    }
+    // ---- Exits out of the way ----
+    // What a branch leaves the trace by, emitted at once (the registers' state is the branch's) and put aside, to go after the
+    // trace's own code: that stays together, and passes no exit by a jump over it. (A third of a hot trace's code was exits, and
+    // a fifth of native time in Far Cry 3 the wait for code after a jump.) `from`: the branch that goes there.
+    struct piece {
+        u32 from;
+        std::vector<u32> code;
+        std::vector<native_block::link> links; // their positions within the piece
+        std::vector<std::pair<u32, u32>> tail_jumps;
+    };
+    std::vector<piece> pieces;
+    u32 pieces_words{};
+    template<class Exit> void aside(u32 from, Exit &&exit) {
+        const u32 begin = a.pos();
+        const size_t l = links.size(), t = tail_jumps.size(), others = refunds.size() + sites.size() + calls.size();
+        exit();
+        if (refunds.size() + sites.size() + calls.size() != others) __builtin_trap(); // (an exit has none: their positions would not follow)
+        piece p{from, {a.w.begin() + begin, a.w.end()}, {links.begin() + static_cast<long>(l), links.end()}, {tail_jumps.begin() + static_cast<long>(t), tail_jumps.end()}};
+        for (auto &x : p.links) x.offset -= begin;
+        for (auto &x : p.tail_jumps) x.first -= begin;
+        a.w.resize(begin);
+        links.resize(l), tail_jumps.resize(t);
+        pieces_words += static_cast<u32>(p.code.size());
+        pieces.push_back(std::move(p));
+        // XBOX360_JIT_EXITS_IN_LINE=1 (a test's): where they arise, jumped over.
+        static const bool in_line = std::getenv("XBOX360_JIT_EXITS_IN_LINE") != nullptr;
+        if (in_line) place_pieces(true);
+    }
+    void place_pieces(bool jumped_over) {
+        if (pieces.empty()) return;
+        const u32 over = jumped_over ? a.b() : 0;
+        for (piece &p : pieces) {
+            const u32 at = a.pos();
+            a.w.insert(a.w.end(), p.code.begin(), p.code.end());
+            for (auto &x : p.links) x.offset += at, links.push_back(x);
+            for (auto &x : p.tail_jumps) x.first += at, tail_jumps.push_back(x);
+            a.bind(p.from, at);
+        }
+        pieces.clear(), pieces_words = 0;
+        if (jumped_over) a.bind(over, a.pos());
+    }
+    // Before each instruction: placed here where a tbz (+-8191 instructions) might not reach them later.
+    void pieces_in_reach() {
+        if (!pieces.empty() && a.pos() + pieces_words - pieces.front().from > 7000) place_pieces(true);
     }
 
     // The effective address of an access into T0 (the whole 64 bits), its window offset into T1. `whole` false: T0 not wanted
@@ -2667,20 +2723,20 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             // A return the trace expects: on where LR is that address, else out to LR.
             a.mov_imm(T1, follow_ea);
             a.cmp(T3, T1);
-            const u32 on = a.b_cond(EQ);
-            write_back();
-            a.mov(D0, T3);
-            dispatch_reg(sf);
-            a.bind(on, a.pos());
+            aside(a.b_cond(NE), [&] {
+                write_back();
+                a.mov(D0, T3);
+                dispatch_reg(sf);
+            });
             return result::follow;
         }
         if (has_follow) {
             // On the side the trace follows; out on the other.
             const bool taken = follow_ea == target;
-            const u32 on = branch_if(taken);
-            write_back();
-            dispatch(taken ? next : target, true);
-            a.bind(on, a.pos());
+            aside(branch_if(!taken), [&] {
+                write_back();
+                dispatch(taken ? next : target, true);
+            });
             return result::follow;
         }
         if (back) {
@@ -4684,7 +4740,7 @@ void unlink(native_block &b, u32 offset) {
         if (b.link_words) __atomic_store_n(&b.link_words[offset], u64{0}, __ATOMIC_RELEASE);
     } else {
         u32 *const slot = reinterpret_cast<u32 *>(b.code) + offset;
-        __atomic_store_n(slot, 0x14000001u, __ATOMIC_RELEASE); // b, to the next instruction
+        __atomic_store_n(slot, 0x14000000u | ((b.way_out - offset) & 0x3ffffff), __ATOMIC_RELEASE); // b, to the way through the aperture
         __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot + 1));
     }
 }
@@ -4979,6 +5035,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     // The window: x21 arrives holding the CI's cell pointer.
     a.ldr_off(WIN, RS, L.rs_window, 8);
     c.trace_start = t.segments[0].ea;
+    c.whole = &t;
     c.loop_pre = c.loop_label = a.pos();
     if (!t.tails.empty()) c.tails = &t.tails;
     if (keep) {
@@ -5004,13 +5061,11 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         c.has_follow = s + 1 < t.segments.size();
         c.follow_ea = c.has_follow ? t.segments[s + 1].ea : 0;
         c.loop_back = t.loops && !c.has_follow;
-        c.link_ok = s == 0 && can_link() && !std::getenv("XBOX360_JIT_NO_LINKS");
-        c.seg_page = ts.ea >> 12;
-        c.seg_physical_page = ts.physical >> 12;
+        c.link_ok = can_link() && !std::getenv("XBOX360_JIT_NO_LINKS");
         cia = ts.ea;
         segs.push_back({ts.ea, ts.physical, 0});
         c.d1_vbase = false; // the page check below takes D1
-        if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12)) {
+        if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12) && !t.mappings_followed) {
             // Into another page: on only where this context's slot there holds the code the trace
             // was built from (code_tag); else out through the dispatch, which takes the miss, the
             // TLB's fault or another block as the CI would.
@@ -5020,10 +5075,10 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             a.ldr_off(T0, D1, 0, 8);
             a.mov_imm(T1, code_tag(ts.physical, sf));
             a.cmp(T0, T1);
-            const u32 same = a.b_cond(EQ);
-            c.write_back();
-            c.dispatch(ts.ea);
-            a.bind(same, a.pos());
+            c.aside(a.b_cond(NE), [&] {
+                c.write_back();
+                c.dispatch(ts.ea, false, false, false);
+            });
         }
         if (s > 0 && !free_layout) {
             // The segment's charge, as a block's entry makes it; out at its start where the budget
@@ -5063,6 +5118,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
             c.d1_vbase = false;
         }
         for (u32 i = 0; i < ts.words.size(); ++i) {
+            c.pieces_in_reach();
             const bool io = i < ts.io.size() && ts.io[i];
             c.cur_spec = io && i < ts.specs.size() ? ts.specs[i] : io_spec{};
             if (c.unit_guards) c.unit_guard(ts.words[i], i);
@@ -5095,6 +5151,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         c.write_back();
         c.dispatch(cia);
     }
+    c.place_pieces(false);
     // The side tails its exits go on into, out of line: each a segment of its own (its count, and
     // the exact layout's budget check, as a later segment's), from nothing cached (every exit wrote
     // its registers back), ending as its last instruction does. Their own exits dispatch.
@@ -5111,8 +5168,6 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
                 c.has_follow = c.loop_back = false;
                 c.follow_ea = 0;
                 c.link_ok = can_link() && !std::getenv("XBOX360_JIT_NO_LINKS");
-                c.seg_page = tl.ea >> 12;
-                c.seg_physical_page = tl.physical >> 12;
                 segs.push_back({tl.ea, tl.physical, 0});
                 if (!free_layout) {
                     seg_charges.push_back({a.pos(), s});
@@ -5237,13 +5292,14 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     b->free_layout = free_layout;
     b->entry_guard = !free_layout || guard_at != ~0u;
     b->sites = std::move(c.sites);
-    b->links = std::move(c.links);
     b->calls = std::move(c.calls);
     b->call_slots = std::move(c.call_slots);
     b->flag_branches = c.flag_branches, b->bit_branches = c.bit_branches, b->reg_branches = c.reg_branches;
     b->specialized = c.specialized;
     b->use_r = std::move(c.use_r);
     b->use_w = std::move(c.use_w);
+    b->way_out = c.way_out();
+    b->links = std::move(c.links);
     a.literals();
     const size_t bytes = BEFORE_CODE + a.w.size() * 4;
     u8 *mem;

@@ -775,7 +775,7 @@ result run_jit_test(const test_case &t, tally &n) {
 // layout, its registers and memory random. Where a page of its data is trapped, the native run faults at its first access
 // there: the state the fault's site gives goes on in the interpreter (as engine's native faults do). A program that
 // differs is made smaller, its instructions one by one taken out while it still differs, and printed.
-// (AArch64: without the x86-64 tier's counted blocks, first code, linked exits, unit guards and asking a thread to leave.)
+// (AArch64: without the x86-64 tier's counted blocks, first code, unit guards and asking a thread to leave.)
 struct fuzzer {
 #if defined(__x86_64__)
     static constexpr bool X64 = true, TRAPS = true;
@@ -1128,6 +1128,37 @@ struct fuzzer {
             if (cut) PPC::jit::unlink(nb, l.offset);
         }
     }
+#else
+    static void link_exits(PPC::jit::native_block &nb, bool cut, u32 pc_at) {
+        static std::vector<std::unique_ptr<PPC::jit::native_block>> stops;
+        constexpr u32 ROOM = 10; // (instructions)
+        g_jit_guards.code_writable = true;
+        write_mode(true);
+        size_t n = 0;
+        for (const auto &l : nb.links) {
+            if (n == stops.size()) {
+                auto stop = std::make_unique<PPC::jit::native_block>();
+                const u64 to = reinterpret_cast<u64>(PPC::jit::ret_stub());
+                u32 code[ROOM + 8];
+                for (u32 k = 0; k < ROOM; ++k) code[k] = 0xd503201fu;
+                code[ROOM] = 0x58000000u | 4 << 5 | 16; // ldr x16, ea; str x16, [x20, pc]; ldr x17, to; br x17
+                code[ROOM + 1] = 0xf9000000u | (pc_at / 8) << 10 | 20 << 5 | 16;
+                code[ROOM + 2] = 0x58000000u | 4 << 5 | 17;
+                code[ROOM + 3] = 0xd61f0000u | 17 << 5;
+                std::memcpy(code + ROOM + 6, &to, 8);
+                stop->free_layout = stop->guarded = true;
+                if (!PPC::jit::place_code(*stop, code, sizeof code)) return write_mode(false);
+                write_mode(true);
+                stops.push_back(std::move(stop));
+            }
+            PPC::jit::native_block &stop = *stops[n++];
+            stop.ea = l.ea, stop.keyed = nb.keyed;
+            std::memcpy(stop.code + 4 * (ROOM + 4), &stop.ea, 8);
+            linked += PPC::jit::link(nb, l.offset, stop);
+            if (cut) PPC::jit::unlink(nb, l.offset);
+        }
+        write_mode(false);
+    }
 #endif
     static inline u64 linked{}, misaligned{}, conditionals{};
     // Whether an instruction is one of a unit's, as the tier's guards have it.
@@ -1221,9 +1252,7 @@ struct fuzzer {
         write_mode(false);
         if (!nb) return ++declined, std::string();
         if (ran) *ran += nb->n;
-#if defined(__x86_64__)
         if (p.free && p.state % 4) link_exits(*nb, p.state % 4 == 1, e.L.pc);
-#endif
 
         u8 *window = window_;
         window_memory memory{window};
@@ -1443,8 +1472,8 @@ struct fuzzer {
             std::printf("fuzz: %llu left at the guard of a unit that is off, %llu exits linked\n", static_cast<unsigned long long>(units_off),
                         static_cast<unsigned long long>(linked));
         else
-            std::printf("fuzz: %llu not compared for a misaligned store-conditional, %llu store-conditionals run\n", static_cast<unsigned long long>(misaligned),
-                        static_cast<unsigned long long>(conditionals));
+            std::printf("fuzz: %llu not compared for a misaligned store-conditional, %llu store-conditionals run, %llu exits linked\n",
+                        static_cast<unsigned long long>(misaligned), static_cast<unsigned long long>(conditionals), static_cast<unsigned long long>(linked));
         return differ ? 1 : 0;
     }
 };
