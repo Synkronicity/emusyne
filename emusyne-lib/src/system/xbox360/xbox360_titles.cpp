@@ -41,6 +41,8 @@ constexpr code_site jc2_sites[] = {{0x8222DD1C, jc2_note_was, jc2_note_now}};
 // the library does with the byte clear (the name kept in a word of open's frame that nothing uses; 8261A020 asked for a file, not for
 // one of the .arc files), and sets the user data to 0 for a file of the disc's, in place of a store to a string it has done with;
 // close, read and seek go by the user data. Addresses of the plain disc (media 57290BAA, version 1).
+// The title update (version 1's) has the same four functions, word for word but for what they call and where the byte lies (833A92EE):
+// open 829B7720, close 829B13C0, read 829B7A20, seek 829B7B68. The same words go in there.
 constexpr u32 jc2_kind_was[] = {0x894B2F5E}; // lbz r10,0x2F5E(r11)
 constexpr u32 jc2_open_name_was[] = {0x3D608303}, jc2_open_name_now[] = {0x9061009C};                             // stw r3,156(r1)
 constexpr u32 jc2_open_kind_was[] = {0x894B2F5E, 0x2B0A0000, 0x419A0218}, jc2_open_kind_now[] = {NOP, NOP, NOP};  // the branch to the disc's
@@ -55,10 +57,21 @@ constexpr code_site jc2_file_sites[] = {
     {0x82680860, jc2_open_disc_was, jc2_open_disc_now}, {0x826808F0, jc2_kind_was, jc2_read_now},
     {0x82680A30, jc2_kind_was, jc2_seek_now},
 };
+constexpr u32 jc2_update_kind_was[] = {0x894B92EE}, jc2_update_open_name_was[] = {0x3D60833B};
+constexpr u32 jc2_update_open_kind_was[] = {0x894B92EE, 0x2B0A0000, 0x419A0218};
+constexpr code_site jc2_update_close_sites[] = {{0x829B13DC, jc2_update_kind_was, jc2_close_now}};
+constexpr code_site jc2_update_file_sites[] = {
+    {0x829B772C, jc2_update_open_name_was, jc2_open_name_now}, {0x829B7740, jc2_update_open_kind_was, jc2_open_kind_now},
+    {0x829B7954, jc2_open_miss_was, jc2_open_miss_now}, {0x829B7998, jc2_open_data_was, jc2_open_data_now},
+    {0x829B79B0, jc2_open_disc_was, jc2_open_disc_now}, {0x829B7A40, jc2_update_kind_was, jc2_read_now},
+    {0x829B7B80, jc2_update_kind_was, jc2_seek_now},
+};
 constexpr title_fix jc2_fixes[] = {
     {"a near move waits for the last far move's pieces of the world", jc2_sites},
     {"a sound file is closed as the kind another thread's is", jc2_close_sites},
     {"a sound file is opened and read as the kind another thread's is", jc2_file_sites},
+    {"a sound file is closed as the kind another thread's is (title update)", jc2_update_close_sites},
+    {"a sound file is opened and read as the kind another thread's is (title update)", jc2_update_file_sites},
 };
 
 struct title_entry {
