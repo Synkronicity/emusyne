@@ -8,6 +8,7 @@
 #include "helpers/render_scale.h"
 #if defined(NVXX_KEPT_VERTICES)
 #include "component/gpu/nvxx/kept_ring.h"
+#include "component/gpu/nvxx/pgraph/vsh.h"
 #endif
 #include <algorithm>
 #include <array>
@@ -202,8 +203,10 @@ struct NVxx_renderer {
     // fog: oFog of a program that does not write it.
     using vertex_attributes = std::array<std::array<f32, 4>, 16>;
     static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f, bool back = false);
+    // loaded: a core with the draw's constants (load_constants), kept for all of the draw's vertices.
     static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, const vertex_attributes &attributes, f32 fog = 0.f,
-                                   bool back = false);
+                                   bool back = false, NVxx::VSH::core *loaded = nullptr);
+    static void load_constants(const NVxx::graphics::draw_capture_t &draw, NVxx::VSH::core &vsh);
     bool batch_attributes(const NVxx::graphics::draw_capture_t &draw, u32 record, vertex_attributes &attributes) const;
     bool screen_shape_draw(const NVxx::graphics::draw_capture_t &draw);
     // One shape of three to six vertices at one depth, whatever its w (Dead to Rights II shrinks its scene by a rectangle of
@@ -959,6 +962,42 @@ private:
         std::vector<region> regions{};
     };
     VkDescriptorSet pixel_set_of(gpu_surface &target);
+    // A draw of particles that each draw into a scratch corner of the target and then read it (plan_scratch): a particle's
+    // triangles of the two kinds, and its slot's offset from the corner, in 1x pixels.
+    struct scratch_particle {
+        u32 corner_first, corner_end, read_first, read_end;
+        i32 to_x, to_y;
+    };
+    // Particles [first, end), and what the batch before drew, for the target's copy.
+    struct scratch_batch {
+        u32 first, end, copies_first, copies_end;
+    };
+    struct scratch_shift {
+        u32 record, count;
+        i32 dx, dy;
+    };
+    struct {
+        std::vector<scratch_particle> particles;
+        std::vector<scratch_batch> batches;
+        std::vector<scratch_shift> shifts;
+        std::vector<VkImageCopy> copies, regions;
+        std::array<i32, 4> corner{}; // x0, y0, x1, y1
+        gpu_surface slots{};
+        depth_target depth{};
+        VkShaderModule shader{};
+        VkPipelineLayout layout{};
+        VkPipeline pipeline{};
+        u64 draws{}, batches_drawn{};
+    } scratch;
+    void make_scratch();
+    void destroy_scratch();
+    bool ensure_scratch_slots(const gpu_surface &target);
+    bool plan_scratch(const NVxx::graphics::draw_capture_t &draw, u32 stage, const gpu_surface &target, bool window_clipped);
+    void shift_scratch_reads(u32 vertex_base, u32 stage, u32 sixths);
+    VkRect2D scratch_corner(const gpu_surface &target, i32 around) const;
+    void leave_scratch_corner(VkCommandBuffer command, const gpu_surface &target, u32 end, VkImage image, VkImageLayout &layout);
+    void draw_scratch_quads(VkCommandBuffer command, gpu_surface &target, const scratch_batch &batch, u32 first_index,
+                            VkImageLayout drawn_layout);
     struct surface_key {
         u32 color{}, zeta{}, width{}, height{}, pitch{}, zeta_pitch{}, format{}, type{};
         bool operator==(const surface_key &) const = default;

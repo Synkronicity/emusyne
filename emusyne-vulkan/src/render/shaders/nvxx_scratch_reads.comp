@@ -1,0 +1,22 @@
+#version 450
+// A particle's records read its slot, not the scratch corner (NVxx_renderer::plan_scratch): the texture coordinates of
+// the stage that reads the target move by the slot's offset in texels, times q, so that s/q and t/q move by the offset. A
+// corner at the target's left or top edge has nothing beside it, and a read there takes the edge's texels: low, the
+// middle of the slot's first, keeps the filter from the image between the slots.
+layout(local_size_x=64) in;
+
+layout(set=0, binding=6) buffer Transformed { vec4 transformed[]; };
+
+layout(push_constant) uniform Push {
+    uint first, count, stage;
+    float dx, dy, low_x, low_y;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    const uint at = (pc.first + i) * 9u + 4u + pc.stage;
+    vec4 t = transformed[at];
+    t.xy = max(t.xy + vec2(pc.dx, pc.dy) * t.w, vec2(pc.low_x, pc.low_y) * t.w);
+    transformed[at] = t;
+}

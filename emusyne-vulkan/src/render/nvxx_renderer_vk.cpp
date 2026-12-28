@@ -1178,6 +1178,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     }
     make_texture_decode();
     make_copy_box();
+    make_scratch();
     vertex_check = test_env("NVXX_VERTEX_CHECK") != nullptr;
 #if !defined(__APPLE__)
     // A draw's vertex arrays decoded on the GPU: the render thread is the busier one here.
@@ -3545,6 +3546,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     NVxx::reads_target_pixel(*command, stage))
                     if (gpu_surface *source = sampled_surface(command->stages[stage])) source->pixel_read = true;
         }
+    const prepared_draw *scratch_draw = nullptr; // the last draw plan_scratch took, and the stage that reads the target
+    u32 scratch_stage = 0;
     size_t next_switch = 0;
     const NVxx::graphics::render_command *switch_at =
         work.texture_switches.empty() ? nullptr : commands.data() + work.texture_switches.front().command;
@@ -3896,8 +3899,17 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     if (!source->copy || source->copy_drawn != source->drawn) end_pass();
                     if (const VkImageView view = sample_copy_view(command_buffer, *source,
                                                                   (command.stages[stage].format >> 8) & 0xff, false,
-                                                                  next_draw - 1))
+                                                                  next_draw - 1)) {
                         views[stage] = view;
+                        // Two particles at the least, each a quad into the corner and a quad that reads it.
+                        if (command.records >= 16 && !draw.alone && !draw.wrap &&
+                            plan_scratch(command, stage, *target, states[draw.state_index].window[0] != 0)) {
+                            shift_scratch_reads(draw.vertex_base, stage, target->sixths);
+                            scratch_draw = &draw;
+                            scratch_stage = stage;
+                            draw.alone = true;
+                        }
+                    }
                 }
             }
             if (((sampled >> stage) & 1) && texture && !texture->volume) {
@@ -4053,6 +4065,48 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         // An indexed draw's records are its distinct vertices, not the strip's: its neighbours are other triangles'.
         const bool strip_records = draw.assembly == topology::triangles && command.elements.empty() &&
                                    strips_only(command);
+        // plan_scratch's: a batch's quads into their slots, then its particles, which read them, into the target.
+        const auto draw_scratch = [&](const draw_push &push, u32 state_offset) {
+            std::array<VkImageView, 4> slot_views = views;
+            slot_views[scratch_stage] = surface_sample_view(scratch.slots, (command.stages[scratch_stage].format >> 8) & 0xff);
+            const VkDescriptorSet slot_reads = make_descriptor(slot_views, volumes, signed_views, samplers);
+            constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+            // The slots lie away from the target's clip edges (nvxx_stage.glsl texture_stage).
+            draw_push quads = push;
+            quads.edges[0] = quads.edges[1] = -1e9f;
+            quads.edges[2] = quads.edges[3] = 1e9f;
+            const bool reads_pixel = shader_blends();
+            target->drawn = ++draw_serial; // the newest at its address: no pass begun here takes another target's picture
+            for (const scratch_batch &batch : scratch.batches) {
+                pass_channels |= command.rs.color_mask;
+                end_pass();
+                vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
+                if (reads_pixel)
+                    if (const VkDescriptorSet pixel = pixel_set_of(scratch.slots))
+                        vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 2, 1, &pixel, 0, nullptr);
+                vkCmdPushConstants(command_buffer, pipeline_layout, stages, 0, offsetof(draw_push, pass_sizes), &quads);
+                draw_scratch_quads(command_buffer, *target, batch, draw.first_index, drawn_layout);
+                begin_pass(target);
+                vkCmdSetViewport(command_buffer, 0, 1, &viewport);
+                vkCmdSetScissor(command_buffer, 0, 1, &scissor);
+                if (!slot_reads) continue;
+                vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &slot_reads, 1, &state_offset);
+                if (reads_pixel)
+                    if (const VkDescriptorSet pixel = pixel_set_of(*target))
+                        vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 2, 1, &pixel, 0, nullptr);
+                vkCmdPushConstants(command_buffer, pipeline_layout, stages, 0, offsetof(draw_push, pass_sizes), &push);
+                for (u32 p = batch.first; p < batch.end; ++p)
+                    if (const scratch_particle &particle = scratch.particles[p]; particle.read_end > particle.read_first)
+                        vkCmdDrawIndexed(command_buffer, (particle.read_end - particle.read_first) * 3, 1,
+                                         draw.first_index + particle.read_first * 3, 0, 0);
+            }
+            // The corner as the card leaves it.
+            pass_channels |= command.rs.color_mask;
+            end_pass();
+            leave_scratch_corner(command_buffer, *target, static_cast<u32>(scratch.particles.size()), target->color, target->color_layout);
+            begin_pass(target);
+            ++scratch.draws;
+        };
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
@@ -4273,6 +4327,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         run = {&command, target, writing, first_index, index_count, four_by_four(command, draw), draw.vertex_base};
                     else if (odd && draw.wrap)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
+                    else if (odd && scratch_draw == &draw) [[unlikely]]
+                        draw_scratch(push, state_offset);
                     else
                         vkCmdDrawIndexed(command_buffer, index_count, 1, first_index, odd ? passes[pass].first_vertex : 0, 0);
                     drew(command, target, writing);
@@ -4441,6 +4497,7 @@ void NVxx_renderer::teardown() {
     }
     if (copy_box_pipeline) vkDestroyPipeline(ctx->device, copy_box_pipeline, nullptr);
     if (copy_bounds_pipeline) vkDestroyPipeline(ctx->device, copy_bounds_pipeline, nullptr);
+    destroy_scratch();
     if (copy_box_layout) vkDestroyPipelineLayout(ctx->device, copy_box_layout, nullptr);
     if (copy_bounds_layout) vkDestroyPipelineLayout(ctx->device, copy_bounds_layout, nullptr);
     if (copy_box_pool) vkDestroyDescriptorPool(ctx->device, copy_box_pool, nullptr);
