@@ -737,6 +737,8 @@ void core::submit_draw(graphics::draw_capture_t &&s, const vertex_source *source
 #else
 void core::submit_draw(graphics::draw_capture_t &&s) {
 #endif
+    // An empty SURFACE_CLIP lets no pixel through: Doom 3: Resurrection of Evil sends draws clipped to 1 by 0 pixels.
+    if (!pgraph.surface.clip_w || !pgraph.surface.clip_h) [[unlikely]] return;
     s.surface_state = pgraph.surface;
     resolve_draw_addresses(s);
     s.fixed_function = pgraph.fixed_blocks.share(pgraph.fixed_function);

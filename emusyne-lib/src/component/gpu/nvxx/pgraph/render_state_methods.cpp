@@ -219,7 +219,7 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
             case 0x1d94:
                 // CLEAR_SURFACE executes against the currently bound surface.
                 surface.clear_flags = parameter;
-                if (host.capture_render_commands) {
+                if (host.capture_render_commands && surface.clip_w && surface.clip_h) { // an empty clip lets no pixel through
                     graphics::clear_capture_t clear{surface};
                     clear.surface_state.clear_flags = stored_clear_flags(surface.format, parameter);
                     resolve_surface_addresses(clear.surface_state);
