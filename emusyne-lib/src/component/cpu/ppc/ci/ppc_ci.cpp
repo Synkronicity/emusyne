@@ -2791,6 +2791,10 @@ std::vector<u64> engine::static_exits(const jit::trace &t, bool sf) {
 // (predicted not taken); a branch back to the start closes a loop. Anything else ends the trace
 // with the branch compiled as a block's. A page's end without a branch goes on to the next page.
 // Device instructions end it before them. At most 24 segments and 384 instructions.
+// It also ends, by a link, where a trace starts already: followed through those, each instruction of Far Cry 3's first minutes
+// stood in 4.0 traces, now in 1.8 (82 MB of code, 35 now, and a quarter less time to make it), and a host is short of code in its
+// caches before it is short of jumps (a Zen 2 core there: 45 misses of the second-level cache for code in 1000 instructions;
+// the jumps between blocks rose by half). XBOX360_JIT_THROUGH=1 (a test switch): through them, as before.
 jit::trace engine::build_trace(core &c, const block &b) {
     jit::trace t;
     const u8 *ram = m.ram(m.opaque);
@@ -2815,6 +2819,29 @@ jit::trace engine::build_trace(core &c, const block &b) {
         if (x.native && x.native->first) return x.wanted ? first_runs + 2 : std::clamp(first_runs - x.runs, 0, first_runs) + 1;
         if (first_runs && x.native) return first_runs + 2;
         return x.native || x.native_tried ? static_cast<int>(HOT) + 2 : static_cast<int>(x.cells[0].p.entry.unused) + 1;
+    };
+    // Whether a trace starts at an address already, and the code there is more than a few instructions up to a branch taken
+    // always: that much is sooner run here than jumped to.
+    static const bool through = std::getenv("XBOX360_JIT_THROUGH") != nullptr;
+    // So is a small function where its return is one the trace expects (`comes_back`): out and back are two jumps, the second by a
+    // register. XBOX360_JIT_SMALL=n (a test switch): how small, in instructions.
+    static const u32 small = std::getenv("XBOX360_JIT_SMALL") ? static_cast<u32>(std::strtoul(std::getenv("XBOX360_JIT_SMALL"), nullptr, 0)) : 16;
+    const auto starts_one = [&](u64 addr, bool comes_back = false) {
+        constexpr u32 FEW = 8;
+        u32 at{};
+        if (through || !m.code_page(m.opaque, c, addr, at)) return false;
+        const auto it = blocks.find((static_cast<u64>(static_cast<u32>(addr)) << 32) | at | (b.sf ? 1ull << 31 : 0));
+        if (it == blocks.end() || !it->second->native || it->second->native->first) return false;
+        if (const jit::native_block &there = *it->second->native; comes_back && there.n <= small && !there.segments.empty()) {
+            const auto &last = there.segments.back();
+            if (last.n && load_be32(ram + last.physical + 4 * (last.n - 1)) == 0x4e800020u) return false; // (blr)
+        }
+        for (const u32 page = at >> 12, end = at + 4 * FEW; at < end && at >> 12 == page; at += 4) {
+            const u32 word = load_be32(ram + at), primary = word >> 26, xo = (word >> 1) & 0x3ff;
+            if (primary == 18 || (primary == 19 && (xo == 16 || xo == 528) && ((word >> 21) & 0x14) == 0x14)) return false;
+            if (primary == 16 || primary == 17 || primary == 19) break;
+        }
+        return true;
     };
     u64 ea = start;
     u32 total = 0;
@@ -2858,6 +2885,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
                     t.loops = !lk;
                     break;
                 }
+                if (starts_one(target, lk || !returns.empty())) break;
                 if (lk && !b.keyed) returns.push_back(wrap(cia + 4)); // (a keyed return's address has the key: not followed)
                 next_ea = target;
                 more = true;
@@ -2876,6 +2904,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
                 const int taken = heat(target), fall = heat(wrap(cia + 4));
                 if (taken > fall) next_ea = target, more = true;
                 else if (fall > taken || target > cia) next_ea = wrap(cia + 4), more = true;
+                if (more && starts_one(next_ea, !returns.empty())) more = false;
                 break;
             }
             if (primary == 19) {
@@ -2886,6 +2915,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
                         returns.pop_back();
                         // A return to the start (a call's return, back round a loop) closes it.
                         if (next_ea == start) t.loops = true;
+                        else if (jit::x64_tier() && starts_one(next_ea)) t.return_to = next_ea;
                         else more = true;
                     }
                     break;
@@ -2898,7 +2928,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
             if (!(at & 0xfff)) {
                 // The page's end: on into the next.
                 next_ea = cia;
-                more = true;
+                more = !starts_one(cia);
                 break;
             }
         }
@@ -2910,8 +2940,8 @@ jit::trace engine::build_trace(core &c, const block &b) {
     // Side tails (jit::side_tail): each static exit's target not followed, where the code there is
     // a few integer instructions ending in an unconditional b, bclr or bcctr, all in the first
     // segment's page (whose code goes with the block), none the CI's or a device access.
-    // XBOX360_JIT_NO_TAILS=1: none, as before 2026-12-12.
-    static const bool no_tails = std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
+    // XBOX360_JIT_NO_TAILS=1: none, as before 2026-12-12. (The x86-64 tier makes no use of them.)
+    static const bool no_tails = jit::x64_tier() || std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
     if (!no_tails && !t.segments.empty()) {
         const jit::trace_segment &first = t.segments.front();
         const std::vector<u64> exits = static_exits(t, b.sf);
@@ -2998,6 +3028,7 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
         if (job.t.mappings_followed) {
             std::vector<u64> exits = static_exits(job.t, b->sf);
             if (const auto &last = job.t.segments.back(); !job.t.loops) exits.push_back(zext32(last.ea + 4 * last.words.size())); // (ended by its length)
+            if (job.t.return_to != ~0ull) exits.push_back(job.t.return_to);
             for (const u64 ea : exits)
                 if (u32 physical{}; ea >> 12 != b->ea >> 12 && m.code_page(m.opaque, c, ea, physical)) job.t.far_exits.push_back({ea, physical});
             for (const auto &seg : job.t.segments) leads.push_back({seg.ea, seg.physical});
@@ -3056,7 +3087,6 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
     const u64 now_queued = queued.fetch_add(1, std::memory_order_release) + 1;
     stats.most_queued = std::max(stats.most_queued, now_queued);
     ++stats.native_queued;
-    if (wake_worker) wake_worker(wake_opaque);
 }
 
 bool engine::work_one() {
@@ -3624,6 +3654,8 @@ u64 engine::run(core &c, u64 budget) {
                         }
                     } else b->runs = std::numeric_limits<i32>::max(); // (its trace refused, or not made yet: on as it is)
                 }
+                // (With the engine's lock let go: a wake takes the host some 13 us, and the other threads wait for the lock.)
+                if (queued_here && wake_worker) wake_worker(wake_opaque);
                 // XBOX360_JIT_SYNC=hot: compiled here and now, then adopted as a worker's would be (its
                 // entry count just below HOT): the block's next entry publishes it.
                 if (queued_here && jit_sync_hot) {
@@ -4394,6 +4426,18 @@ void engine::print_stats() const {
     std::fprintf(stderr, "[ppc-jit] hard links made %llu, waiting %zu; into other pages made %llu, cut %llu; the CI's links %llu\n",
                  static_cast<unsigned long long>(links_made), waiting, static_cast<unsigned long long>(far_links_made),
                  static_cast<unsigned long long>(far_links_cut), static_cast<unsigned long long>(ci_links));
+    {
+        std::unordered_set<u32> different;
+        u64 traces = 0, instructions = 0, bytes = 0;
+        for (const auto &[code, nb] : by_code) {
+            if (nb->first) continue;
+            ++traces, instructions += nb->n, bytes += nb->code_bytes;
+            for (const auto &sg : nb->segments)
+                for (u32 i = 0; i < sg.n; ++i) different.insert(sg.physical + 4 * i);
+        }
+        std::fprintf(stderr, "[ppc-jit] traces there now: %llu of %llu instructions, %zu different ones, %llu bytes of code\n",
+                     static_cast<unsigned long long>(traces), static_cast<unsigned long long>(instructions), different.size(), static_cast<unsigned long long>(bytes));
+    }
     std::fprintf(stderr, "[ppc-jit] code memory: blocks freed %llu, allocations reused %llu\n",
                  static_cast<unsigned long long>(freed), static_cast<unsigned long long>(reused));
         if (jit::note_checks[0] | jit::note_checks[1] | jit::note_checks[2])

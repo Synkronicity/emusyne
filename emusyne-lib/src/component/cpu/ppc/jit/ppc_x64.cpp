@@ -418,6 +418,7 @@ struct workspace {
     std::vector<u32> at;
     std::array<u32, KEYS + VKEYS + 1> from;
     std::array<u32, KEYS + VKEYS> last, look;
+    std::vector<u8> sites; // packed_sites
     state head;
     cold unkept; // for passes that are not the last one
     label spent; // (trace::first)
@@ -443,6 +444,48 @@ struct held_workspace {
     held_workspace &operator=(const held_workspace &) = delete;
 };
 
+// The fault sites of one compile as bytes, one after the other: few are ever asked for (native_block::packed), and a `site` is
+// 224 bytes and up to three lists. Each: `head`; the host register of each dirty general key, in the keys' order (or
+// site::CONSTANT); the values of those that are constants; the compares; the fcmps; the vector registers' keys, then theirs.
+struct packed_sites {
+    struct head {
+        u64 dirty; // (the general keys; the CR fields' are the compares')
+        u32 code_offset;
+        u16 instruction, segment;
+        u8 constants, compares, fp_compares, vectors;
+    };
+    std::vector<u8> &to;
+    template<class T> void put(const T &v) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        const size_t at = to.size();
+        to.resize(at + sizeof(T));
+        std::memcpy(to.data() + at, &v, sizeof(T));
+    }
+    static void unpack(const u8 *from, const u8 *end, std::vector<site> &out) {
+        const auto take = [&](auto &v) { std::memcpy(&v, from, sizeof v), from += sizeof v; };
+        while (from < end) {
+            head h;
+            take(h);
+            site &x = out.emplace_back();
+            x.code_offset = h.code_offset, x.instruction = h.instruction, x.segment = h.segment, x.dirty = h.dirty;
+            std::memset(x.host, site::NONE, sizeof x.host);
+            for (u64 left = h.dirty; left; left &= left - 1) take(x.host[std::countr_zero(left)]);
+            if (h.constants)
+                for (u64 left = h.dirty; left; left &= left - 1)
+                    if (const u32 k = static_cast<u32>(std::countr_zero(left)); x.host[k] == site::CONSTANT) take(x.constants.emplace_back(static_cast<u8>(k), 0).second);
+            for (u32 i = 0; i < h.compares; ++i) {
+                site::compare &c = x.compares.emplace_back();
+                take(c);
+                x.host[c.key] = site::COMPARE, x.dirty |= bit(c.key);
+            }
+            for (u32 i = 0; i < h.fp_compares; ++i) take(x.fp_compares.emplace_back());
+            x.vcount = h.vectors;
+            for (u32 i = 0; i < h.vectors; ++i) take(x.vkey[i]);
+            for (u32 i = 0; i < h.vectors; ++i) take(x.vhost[i]);
+        }
+    }
+};
+
 struct tier {
     enum class result { done, end_before, end_after, follow, back };
 
@@ -457,7 +500,6 @@ struct tier {
 
     // From the passes before: each segment's instructions, where each key is used (workspace::at), the guard page.
     std::vector<u32> counts;
-    u32 sites_met{};
     bool have_uses{}, uses_fp{}, uses_vec{}, fp_used{}, vec_used{}, went_back{}, final{}, peel{};
     u32 length{};
     guard page{G_EVENT};
@@ -480,7 +522,7 @@ struct tier {
     io_spec cur_spec{};
     std::vector<native_block::segment> segs;
     u32 n{};
-    std::vector<site> sites;
+    std::vector<u8> &sites = w.sites;
     std::vector<native_block::link> links;
     bool linking{};
 
@@ -883,18 +925,17 @@ struct tier {
     // ---- Fault sites ----
     // Before an access's instruction: where each dirty piece of guest state is.
     void note_site(u32 instruction) {
-        if (!final) return ++sites_met, void();
-        if (t.first && !t.sites_into) return;
-        site x;
-        x.code_offset = a.pos();
-        x.instruction = static_cast<u16>(instruction), x.segment = static_cast<u16>(seg);
-        std::memset(x.host, 0xff, sizeof x.host);
-        x.dirty = s.dirty;
+        if (!final || (t.first && !t.sites_into)) return;
+        packed_sites into{sites};
+        const size_t start = sites.size();
+        const u64 constants = s.dirty & s.known;
+        into.put(packed_sites::head{s.dirty, a.pos(), static_cast<u16>(instruction), static_cast<u16>(seg), static_cast<u8>(std::popcount(constants)), 0, 0, 0});
         for (u64 left = s.dirty; left; left &= left - 1) {
             const u32 k = static_cast<u32>(std::countr_zero(left));
-            if (s.known & bit(k)) x.host[k] = site::CONSTANT, x.constants.push_back({static_cast<u8>(k), s.value[k]});
-            else x.host[k] = s.host[k];
+            into.put(constants & bit(k) ? site::CONSTANT : s.host[k]);
         }
+        for (u64 left = constants; left; left &= left - 1) into.put(s.value[std::countr_zero(left)]);
+        u8 compares = 0, fp_compares = 0, vectors = 0;
         struct place { u8 where, base; i32 disp; u64 v; };
         const auto resolve = [&](const ref &r) -> place {
             const auto home = [](const mem &m) { return place{site::HOME, m.base, m.disp, 0}; };
@@ -906,12 +947,8 @@ struct tier {
         };
         for (u32 f = 0; f < 9; ++f) {
             const field &c = s.cr[f];
-            if (c.kind == field::MEM) continue;
+            if (c.kind == field::MEM || c.kind == field::FCMP) continue;
             const place p = resolve(c.a), q = resolve(c.b);
-            if (c.kind == field::FCMP) {
-                x.fp_compares.push_back({static_cast<u8>(f), p.where, q.where, p.base, q.base, p.disp, q.disp});
-                continue;
-            }
             site::compare y;
             y.key = static_cast<u8>(site::KEY_CR + f);
             if (c.kind == field::VAL) y.a = y.b = site::CONSTANT, y.is_signed = true, y.ka = c.val == 4, y.kb = c.val == 8;
@@ -919,13 +956,22 @@ struct tier {
                 y.a = p.where, y.b = q.where, y.is_signed = c.sign, y.word = c.word, y.ka = p.v, y.kb = q.v;
                 y.base_a = p.base, y.base_b = q.base, y.disp_a = p.disp, y.disp_b = q.disp;
             }
-            x.host[y.key] = site::COMPARE;
-            x.dirty |= bit(y.key);
-            x.compares.push_back(y);
+            into.put(y), ++compares;
         }
+        for (u32 f = 0; f < 9; ++f) {
+            const field &c = s.cr[f];
+            if (c.kind != field::FCMP) continue;
+            const place p = resolve(c.a), q = resolve(c.b);
+            into.put(site::fp_compare{static_cast<u8>(f), p.where, q.where, p.base, q.base, p.disp, q.disp}), ++fp_compares;
+        }
+        u8 held[16];
         for (u8 r = 0; r < 16; ++r)
-            if (const u8 k = s.vkey_of[r]; k != NOREG && s.vis_dirty(k)) x.vkey[x.vcount] = k, x.vhost[x.vcount++] = r;
-        sites.push_back(std::move(x));
+            if (const u8 k = s.vkey_of[r]; k != NOREG && s.vis_dirty(k)) into.put(k), held[vectors++] = r;
+        for (u8 i = 0; i < vectors; ++i) into.put(held[i]);
+        packed_sites::head h;
+        std::memcpy(&h, &sites[start], sizeof h);
+        h.compares = compares, h.fp_compares = fp_compares, h.vectors = vectors;
+        std::memcpy(&sites[start], &h, sizeof h);
     }
 
     // ---- Ways out ----
@@ -2136,7 +2182,8 @@ struct tier {
             if (use_ctr || !conditional || (bi & 3) == 3 || taken != want_set) return;
             if (c.kind == field::CMP) c = {field::VAL, static_cast<u8>(8 >> (bi & 3))};
         };
-        const auto go = [this, returns](bool is_constant, u64 to) {
+        const bool expected = returns && !use_ctr && !conditional && !has_follow && t.return_to != ~0ull;
+        const auto go = [this, returns, expected](bool is_constant, u64 to) {
             write_back();
             if (is_constant) return dispatch(to);
             if (returns && s.calls_n) {
@@ -2146,6 +2193,11 @@ struct tier {
                 a.mov_imm(RAX, caller), a.alu(CMP, true, RDX, RAX);
                 a.jcc(CC_NE, later([this] { dispatch_dynamic(); }).from);
                 return dispatch(caller);
+            }
+            if (expected) {
+                a.mov_imm(RAX, t.return_to), a.alu(CMP, true, RDX, RAX);
+                a.jcc(CC_NE, later([this] { dispatch_dynamic(); }).from);
+                return dispatch(t.return_to);
             }
             dispatch_dynamic(returns);
         };
@@ -3828,7 +3880,6 @@ struct tier {
     result run() {
         a.reset(!final);
         s = {};
-        if (final && sites.capacity() < sites_met) sites.reserve(peel ? 2 * sites_met : sites_met);
         colds.clear(), labels.clear(), kept.clear(), sites.clear(), links.clear(), handled.clear();
         head_at = {};
         again = false;
@@ -3964,6 +4015,11 @@ void first_sites(native_block &b) {
     }
 }
 
+void unpack_sites(native_block &b) {
+    packed_sites::unpack(b.packed.get(), b.packed.get() + b.packed_bytes, b.sites);
+    b.packed.reset();
+}
+
 std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     struct timed {
         const u64 start = emu_rdtsc();
@@ -4019,7 +4075,7 @@ kept:
         c.final = c.unit_guards = true;
         r = c.run();
         if (t.sites_into) {
-            *t.sites_into = std::move(c.sites), *ends_at_op = c.a.pos();
+            packed_sites::unpack(c.sites.data(), c.sites.data() + c.sites.size(), *t.sites_into), *ends_at_op = c.a.pos();
             return nullptr;
         }
         if (r == tier::result::end_before && c.ended_at) tally(&tallies::ends, c.ended_at);
@@ -4077,7 +4133,11 @@ kept:
     b.guarded = c.guarded;
     b.free_layout = free_layout;
     b.mir = b.x64 = true;
-    b.sites = std::move(c.sites);
+    if (!c.sites.empty()) {
+        b.packed_bytes = static_cast<u32>(c.sites.size());
+        b.packed = std::make_unique_for_overwrite<u8[]>(c.sites.size());
+        std::memcpy(b.packed.get(), c.sites.data(), c.sites.size());
+    }
     if (t.first) {
         const trace_segment &g = t.segments[0];
         const u32 count = static_cast<u32>(g.words.size());
@@ -4104,8 +4164,8 @@ kept:
         std::string text;
         char hex[4];
         for (u8 v : c.a.b) std::snprintf(hex, sizeof hex, "%02x", v), text += hex;
-        std::fprintf(stderr, "[ppc-x64] %#llx: %u instructions, %zu bytes, %zu sites%s; segments", static_cast<unsigned long long>(b.ea), b.n, c.a.b.size(),
-                     b.sites.size(), t.loops ? ", loops" : "");
+        std::fprintf(stderr, "[ppc-x64] %#llx: %u instructions, %zu bytes, %u of its fault sites%s; segments", static_cast<unsigned long long>(b.ea), b.n, c.a.b.size(),
+                     b.packed_bytes, t.loops ? ", loops" : "");
         for (const auto &sg : b.segments) std::fprintf(stderr, " %llx+%u", static_cast<unsigned long long>(sg.ea), sg.n);
         std::fprintf(stderr, "\n");
         for (size_t k = 0; k < b.segments.size() && k < t.segments.size(); ++k)
@@ -4134,6 +4194,7 @@ u64 note_checks[7]{};
 const void *by_table_stub() { return nullptr; }
 std::unique_ptr<native_block> compile_trace_x64(const layout &, const trace &, bool, u32 *, bool) { return nullptr; }
 void first_sites(native_block &) {}
+void unpack_sites(native_block &) {}
 #endif
 
 } // namespace PPC::jit

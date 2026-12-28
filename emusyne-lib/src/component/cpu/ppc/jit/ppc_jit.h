@@ -313,6 +313,9 @@ struct trace {
     // own page are, the engine cutting the link when the code there goes.
     std::vector<std::pair<u64, u32>> far_exits;
     std::vector<side_tail> tails;
+    // Where the unconditional blr it ends with most likely goes, back to a call the trace followed: a trace starts there (~0: not
+    // known). The x86-64 tier links to it behind a compare.
+    u64 return_to{~0ull};
     // A block compiled as it first runs, alone and in one pass (x86-64, free running): the entries it counts down, and how it
     // leaves for the loop once they are spent.
     i32 *first{};
@@ -381,6 +384,9 @@ struct native_block {
     // A first compile's in their place, a site being 224 bytes and few ever asked for: what it was made from, to make them again
     // (site_at). The instructions' count, they themselves, a bit for each that is a device's.
     std::unique_ptr<u32[]> source;
+    // A trace's from the x86-64 tier, packed the same way until one is asked for (site_at): packed_sites.
+    std::unique_ptr<u8[]> packed;
+    u32 packed_bytes{};
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
     std::vector<u32> calls;
@@ -526,5 +532,7 @@ constexpr u32 VR = 32, FPR = 160, CR = 192, LR = 200, CTR = 201, XER = 202, COUN
 // The site at a host pc in b, or null.
 const site *site_at(native_block &b, u64 pc); // (under the engine's lock)
 void first_sites(native_block &b);
+// The x86-64 tier's traces: b.packed made into b.sites.
+void unpack_sites(native_block &b);
 
 } // namespace PPC::jit

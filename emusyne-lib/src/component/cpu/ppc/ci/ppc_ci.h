@@ -469,6 +469,7 @@ struct engine {
     // One queued compile, on the calling thread: false where the queue is empty.
     bool work_one();
     bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0; }
+    u32 queue_length() const { return queued.load(std::memory_order_relaxed); }
     // A CI link's first fill (a static branch's target in its own page): the target's P into the
     // link cell, the cell noted on the target block. From a cell, on the chain's thread.
     static void link_fill(cell *link, void *const *p);

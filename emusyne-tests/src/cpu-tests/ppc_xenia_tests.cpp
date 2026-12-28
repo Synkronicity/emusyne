@@ -977,7 +977,11 @@ struct fuzzer {
                         break;
                     default:
                         if (called) p.ends.push_back(at);
-                        else seg.words.push_back(0x4e800020u);
+                        else {
+                            seg.words.push_back(0x4e800020u);
+                            // Expected back at a place: the right one, or another.
+                            if (!first && r.chance(60)) p.t.return_to = r.chance(60) ? p.lr : exit_at();
+                        }
                 }
             }
             seg.io.assign(seg.words.size(), false);

@@ -179,6 +179,7 @@ struct core final : jsm_system {
     // both waited for ever (2026-12-25).
     static constexpr u32 DEVICE = THREADS, HELPER = THREADS + 1, GPUT = THREADS + 2, COMPILER = THREADS + 3, HOST_THREADS = THREADS + 4;
     bool compile_thread{};
+    std::atomic<bool> compiler_asleep{}; // it is asleep, or about to be once it has looked at the queue again
     int compiler_loop();
     bool gpu_thread{};
     [[nodiscard]] u32 gpu_host() const { return gpu_thread ? GPUT : DEVICE; }
@@ -682,7 +683,7 @@ struct core final : jsm_system {
         std::array<bool, 6> runs{};
         u64 slice{};
         bool quit{}, started{};
-        unsigned next_wake{};
+        std::atomic<u32> next_wake{};
     } pool;
     void stop_workers();
     int worker_loop(unsigned index);
