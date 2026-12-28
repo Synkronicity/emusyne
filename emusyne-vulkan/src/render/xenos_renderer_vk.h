@@ -709,6 +709,20 @@ private:
         u32 begin{}, end{}; // the texture's bytes
         u64 looked{};       // range_writes_ever when last compared with the writes
         bool stale{};       // written over since: decoded again in part (parts_written) when next read
+        // How it is decoded (untile_push), and whether it is a tiled 2D texture of one face whose image a compute pass may write:
+        // a resolve of the same surface may then write it itself (by_resolve).
+        struct {
+            u32 width{}, height{}, pitch{}, endian{}, kind{}, texel_log2{}, signs{}, image_format{};
+            float scale{1.0f};
+            bool flat{};
+        } form;
+        bool read{}; // by a draw, since a resolve last wrote it so
+        // Being written by resolves of one strip each (a depth surface too large for EDRAM, read as 8:8:8:8): the rectangle they have
+        // written of it from its origin, the range_version after the last of them (0: none), and how often that was begun and not
+        // finished since a draw's decode.
+        VkRect2D filled{};
+        u64 filled_at{};
+        u32 begun{};
     };
     // The GPU copies' writes as the batches' walks meet them (a resolve's destination range, or a whole copy made or
     // joined), newest last, with their write serials: a texture's bytes are as they were while no write since overlaps
@@ -917,6 +931,12 @@ private:
     // `storage`: a depth resolve's, written by its conversion (xenos_resolve.comp's DEPTH_PICTURE).
     bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage = false, bool by_view = false);
     void let_go_picture(const picture &gone, batch_resources &made);
+    // The same of a decoded texture's image (decode_cache): an encode put off may read it (by_resolve).
+    void let_go_decoded(const image &gone, batch_resources &made) {
+        picture p;
+        p.img = gone;
+        let_go_picture(p, made);
+    }
     // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
     // (`reverse`); null where it could not be made.
     VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
@@ -1078,6 +1098,21 @@ private:
     // multisampled one; SOURCE 5: from the readback buffers): the same bindings and the picture, a storage image.
     VkDescriptorSetLayout resolve_picture_set_layout{}, resolve_buffers_picture_set_layout{};
     VkPipelineLayout resolve_picture_layout{}, resolve_buffers_picture_layout{};
+    // A resolve that writes the image of the texture its destination was last decoded for (cached_decode), from the target,
+    // no copy's bytes between (xenos_resolve.comp SOURCE 10, 11: a target, a multisampled one; 12, 13: a depth target, a multisampled
+    // one, its words as an 8:8:8:8 texture has them, and its picture). XBOX360_DECODED_RESOLVES=0: none.
+    VkDescriptorSetLayout resolve_texture_set_layout{};
+    VkPipelineLayout resolve_texture_layout{};
+    std::array<VkPipeline, 2> resolve_texture_pipelines{};
+    VkDescriptorSetLayout depth_texture_set_layout{};
+    VkPipelineLayout depth_texture_layout{};
+    std::array<VkPipeline, 2> depth_texture_pipelines{};
+    bool decoded_resolves{};
+    // XBOX360_DECODED_RESOLVES=2, a test's: each such resolve's bytes made from the target at once, then again from the texture where
+    // they would be put off, and the texture decoded again from those bytes: the words and the texels that differ, counted.
+    bool decoded_check{};
+    u64 checked_words{}, checked_words_wrong{}, checked_texels{}, checked_texels_wrong{};
+    u64 textures_by_resolve{}, textures_by_resolve_put_off{}, textures_by_resolve_left{}, textures_twice{};
     std::array<VkPipeline, 2> resolve_picture_pipelines{};
     VkPipeline resolve_buffers_picture_pipeline{};
     VkPipeline untile_direct_pipeline{};
