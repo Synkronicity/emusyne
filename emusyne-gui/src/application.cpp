@@ -20981,7 +20981,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             // it and dips -- which reads as "slow while paused in a menu"). Exclude those explicitly.
             bool ui_open = menu_open || show_settings_window || show_core_options || show_machine_configuration ||
                 show_save_manager;
-            bool measuring = (fsys->run_state == FSS_play) && !ff_held && !ui_open && fsys->actual_fps > 0.0;
+            bool measuring = (fsys->run_state == FSS_play) && !ff_held && !ui_open && !host_sleeping && fsys->actual_fps > 0.0;
             double dt = io.DeltaTime > 0.0f ? io.DeltaTime : 1.0 / 60.0;
             // Settle window after resuming real-time play (menu close / un-pause / end of fast-forward):
             // the first ~1.5s are resync transients (pacing-accumulator refill, JIT warm-up) that dip
@@ -21003,10 +21003,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             else if (settle_left > 0.0) { settle_left -= dt; perf_slow_secs = 0.0; } // settling: ignore transients
             else if (fsys->actual_fps < target * 0.92) perf_slow_secs += dt;
             else perf_slow_secs = (perf_slow_secs > 2.0 * dt) ? perf_slow_secs - 2.0 * dt : 0.0; // decay
-            // Not the Xbox: none of the advice applies to it, and the modal (it pauses the machine) armed
-            // during the first seconds of its boot, holding a black screen.
+            // Not the Xbox or the Xbox 360: none of the advice applies to them, and the modal (it pauses the machine) armed
+            // during the first seconds of the Xbox's boot, holding a black screen, and three seconds after the host's sleep
+            // over a 360's game at full speed.
             if (measuring && !benchmark_mode && perf_slow_secs > 3.0 && !perf_advice_show && !perf_advice_shown_run.count(which) &&
-                which != jsm::systems::XBOX &&
+                which != jsm::systems::XBOX && which != jsm::systems::XBOX360 &&
                 (!core_key || settings.get_core_option(core_key, "perf_advice_off", 0) == 0)) {
                 perf_bottleneck = (perf_gpu_ms > perf_emu_ms) ? 1 : 0;
                 perf_advice_fps = fsys->actual_fps;
