@@ -120,6 +120,8 @@ struct layout {
     // and an update form's rA written in memory), 0 where the chain must leave at the instruction
     // for the interpreter.
     void *io_access{};
+    // The direct tier's: u64 of the same arguments, 0 where not done, 1 done, else done and the run state to go on in.
+    void *io_access_on{};
     // u64 read_tb(core *): the live time base (free running's mftb, a call that stays in native
     // code).
     void *read_tb{};
@@ -422,6 +424,9 @@ struct native_block {
 inline constexpr size_t BEFORE_CODE = 16 + sizeof(native_block::p_record), OWNER_BEFORE_CODE = BEFORE_CODE - 8;
 // The cells its record names (the CI's block at its address): the record is in the code pool.
 void set_cells(native_block &b, const void *cells);
+// Before a call into C from native code that goes on in the run state called_out gives (1: its own), and after it (ppc_ci.cpp).
+void call_out();
+u64 called_out(void *state, bool done);
 
 // The block's words (its instructions in order), its address, mode and physical page offset;
 // `io[i]` true where instruction i is a device's (native code stops before it). Returns null

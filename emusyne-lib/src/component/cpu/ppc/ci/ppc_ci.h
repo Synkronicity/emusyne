@@ -254,7 +254,7 @@ struct counters : hot_counters {
     // found changed at a compile, no change told of.
     u64 mappings_gone{}, mapping_pages{}, mappings_missed{};
     // Free running's kicks that moved native code to the exit context.
-    u64 exit_context_kicks{};
+    u64 exit_context_kicks{}, handed_exits{};
     // What ended chains (the budget exits' causes): kick_budget's and leave_soon's calls.
     u64 kicks_called{}, leave_soon_called{}; // (racy counts: a report)
     u64 covered_waits{}, most_queued{}, hot_rearmed{};
@@ -294,6 +294,9 @@ struct engine_thread_state {
     bool free{}, armed{};
     // A kick moved the chain's native code to the exit context.
     bool exited{};
+    // Native code is out on a call that takes from it the run state to go on in (jit::called_out): leave_soon asks by that, not by
+    // the pages; asked: it did.
+    bool handing{}, asked{};
     // The guest thread of the chain under way.
     core *running{};
     hot_counters hot;
