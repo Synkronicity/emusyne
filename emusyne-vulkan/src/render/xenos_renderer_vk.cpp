@@ -65,7 +65,7 @@ const u32 xenos_fs_depth_nudged_spv[] = {
 const u32 xenos_fs_rounded_nudged_spv[] = {
 #include "xenos_rounded_nudged.frag.spv.inc"
 };
-// The shader interpreter's skeletons (xenos_interp.vert, .frag; the depth-exporting one).
+// The shader interpreter's skeletons (xenos_interp.vert, .frag; the depth-exporting one; the one that rounds its depth).
 const u32 xenos_interp_vs_spv[] = {
 #include "xenos_interp_vert.spv.inc"
 };
@@ -74,6 +74,9 @@ const u32 xenos_interp_fs_spv[] = {
 };
 const u32 xenos_interp_fs_depth_spv[] = {
 #include "xenos_interp_frag_depth.spv.inc"
+};
+const u32 xenos_interp_fs_rounded_spv[] = {
+#include "xenos_interp_frag_rounded.spv.inc"
 };
 const u32 xenos_resolve_spv[] = {
 #include "xenos_resolve.comp.spv.inc"
@@ -3307,6 +3310,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             }
             if (tiles_log) ++tile_counts[from].first;
             if (t.depth && (colour_bits || u.words())) {
+                t.words_at = ++words_clock;
                 const i32 ex = static_cast<i32>(dx + std::min(tw, t.width - dx)), ey = static_cast<i32>(dy + std::min(th, t.height - dy));
                 if (!t.words()) t.words_x0 = static_cast<i32>(dx), t.words_y0 = static_cast<i32>(dy), t.words_x1 = ex, t.words_y1 = ey;
                 t.words_x0 = std::min(t.words_x0, static_cast<i32>(dx)), t.words_y0 = std::min(t.words_y0, static_cast<i32>(dy));
@@ -3831,8 +3835,9 @@ void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators,
 bool xenos_renderer::depth_rounds(const X::render_command &c, const target *zt) const {
     if (!zt || !zt->words()) return false;
     const u32 dc = c.reg(CTX::RB_DEPTHCONTROL), test = (dc >> 4) & 7;
-    if (!(dc & 2) || !(test == 2 || test == 5 || ((dc & 4) && zt->words_equal(batch_number))) || c.flat) return false;
-    if (zt->samples == VK_SAMPLE_COUNT_1_BIT) return true;
+    const bool equal = test == 2 || test == 5;
+    if (!(dc & 2) || !(equal || ((dc & 4) && zt->words_equal(batch_number))) || c.flat) return false;
+    if (zt->samples == VK_SAMPLE_COUNT_1_BIT) return !equal || zt->unrounded_at <= zt->words_at || ((dc & 4) && zt->words_equal(batch_number));
     report_unmodelled("xenos renderer", "a draw testing for equal depth, or writing depth, among depths that came back from EDRAM's words in a multisampled "
                                         "target: its own not rounded as those are (it would take a run of the pixel shader for each sample)", zt->msaa);
     return false;
@@ -4044,13 +4049,14 @@ bool xenos_renderer::interp_setup() {
         return vkCreateShaderModule(device, &mi, nullptr, &out) == VK_SUCCESS;
     };
     if (!module(xenos_interp_vs_spv, sizeof xenos_interp_vs_spv, interp_vs) || !module(xenos_interp_fs_spv, sizeof xenos_interp_fs_spv, interp_fs) ||
-        !module(xenos_interp_fs_depth_spv, sizeof xenos_interp_fs_depth_spv, interp_fs_depth))
+        !module(xenos_interp_fs_depth_spv, sizeof xenos_interp_fs_depth_spv, interp_fs_depth) ||
+        !module(xenos_interp_fs_rounded_spv, sizeof xenos_interp_fs_rounded_spv, interp_fs_rounded))
         return false;
     interp_stamp = 0xcbf29ce484222325ull;
     const auto stamp = [&](std::span<const u32> code) {
         for (const u32 w : code) interp_stamp = (interp_stamp ^ w) * 0x100000001b3ull;
     };
-    stamp(xenos_interp_vs_spv), stamp(xenos_interp_fs_spv), stamp(xenos_interp_fs_depth_spv);
+    stamp(xenos_interp_vs_spv), stamp(xenos_interp_fs_spv), stamp(xenos_interp_fs_depth_spv), stamp(xenos_interp_fs_rounded_spv);
     // Set 2: the steps; sets 0 and 1 the draw's own (the same set layouts, so its sets bind here too).
     const VkDescriptorSetLayoutBinding steps{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -4119,7 +4125,7 @@ void xenos_renderer::interp_teardown() {
     interp_set = VK_NULL_HANDLE;
     if (interp_layout) vkDestroyPipelineLayout(device, std::exchange(interp_layout, VK_NULL_HANDLE), nullptr);
     if (interp_set_layout) vkDestroyDescriptorSetLayout(device, std::exchange(interp_set_layout, VK_NULL_HANDLE), nullptr);
-    for (VkShaderModule *m : {&interp_vs, &interp_fs, &interp_fs_depth})
+    for (VkShaderModule *m : {&interp_vs, &interp_fs, &interp_fs_depth, &interp_fs_rounded})
         if (*m) vkDestroyShaderModule(device, std::exchange(*m, VK_NULL_HANDLE), nullptr);
 }
 
@@ -4157,10 +4163,10 @@ bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count, 
 }
 
 VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kills, std::string &error, const formats *in_pass,
-                                           bool *not_ready) {
+                                           bool *not_ready, bool rounds) {
     u32 interpolators, param_gen;
     draw_inputs(c, interpolators, param_gen);
-    const recipe whole = recipe_of(c, interpolators, param_gen, in_pass);
+    const recipe whole = recipe_of(c, interpolators, param_gen, in_pass, rounds);
     // The shaders and their inputs are the push constants' and the steps': the state alone.
     kills = !(whole.depth_export & 2);
     interp_state = whole;
@@ -4193,7 +4199,7 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
         error = "xenos renderer: a render pass could not be made";
         return VK_NULL_HANDLE;
     }
-    const VkPipeline p = make_pipeline(r, interp_vs, r.depth_export & 3 ? interp_fs_depth : interp_fs, pass, unblended_of(r), interp_cache ? interp_cache : pipeline_cache,
+    const VkPipeline p = make_pipeline(r, interp_vs, interp_pixel(r), pass, unblended_of(r), interp_cache ? interp_cache : pipeline_cache,
                                      interp_layout);
     if (!p) {
         error = "xenos renderer: the shader interpreter's pipeline could not be made";
@@ -9664,7 +9670,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // own cache).
             static const bool leave_out = INTERP_BUILT_AHEAD || std::getenv("XBOX360_INTERP_LEAVE_OUT") != nullptr;
             bool interp_waiting = false;
-            own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, (interp_mode == 2 || !leave_out) ? nullptr : &interp_waiting);
+            own_pipeline = interp_pipeline(c, interp_kills, error, nullptr, (interp_mode == 2 || !leave_out) ? nullptr : &interp_waiting, rounds);
             if (!own_pipeline && !interp_waiting) return fail(error.c_str());
             interpreted = own_pipeline != VK_NULL_HANDLE;
             if (interpreted) {
@@ -10240,13 +10246,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             pipeline_async = true;
             if (const VkPipeline q = pipeline(c, interpolators, param_gen, error, nullptr, true)) p = own_pipeline = q, rounds = true;
             pipeline_async = false;
+        } else if (!rounds && interpreted && depth_rounds(c, zt)) {
+            bool waiting = false;
+            if (const VkPipeline q = interp_pipeline(c, kills_here, error, nullptr, INTERP_BUILT_AHEAD && interp_mode != 2 ? &waiting : nullptr, true)) p = own_pipeline = q, rounds = true;
         }
         rounded_draws += rounds;
-        if (const u32 test = (c.reg(CTX::RB_DEPTHCONTROL) >> 4) & 7; rounds && (test == 2 || test == 5)) zt->words_equal_at = batch_number;
+        if (const u32 dc = c.reg(CTX::RB_DEPTHCONTROL), test = (dc >> 4) & 7; zt && zt->words() && (dc & 2) && !c.flat) {
+            if (test == 2 || test == 5) zt->words_equal_at = batch_number;
+            if ((dc & 4) && !rounds) zt->unrounded_at = ++words_clock;
+        }
         if (current_formats != own_formats) {
             bool waiting = false;
             if (interpreted) {
-                p = interp_pipeline(c, kills_here, error, &current_formats, INTERP_BUILT_AHEAD && interp_mode != 2 ? &waiting : nullptr);
+                p = interp_pipeline(c, kills_here, error, &current_formats, INTERP_BUILT_AHEAD && interp_mode != 2 ? &waiting : nullptr, rounds);
             } else {
                 // For the pass's formats: built by the pack's threads as the draw's own is, the draw left out till
                 // then. Built here, the draw waiting, the original Deus Ex's lab once stood 8.5 s on one, and the

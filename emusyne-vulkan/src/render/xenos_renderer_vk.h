@@ -220,9 +220,13 @@ private:
         // The batch in which a draw last tested for equality among such depths here (0: none has): what writes depth among them is
         // rounded too, for as many batches after it as some fifty pictures take. (By batches, not by how often words come: Rise of
         // the Tomb Raider's save menu brings them more than eight times a picture, which had forgotten each picture's test before
-        // the next one's first pass wrote.) The writes before a target's very first such test are not rounded: one picture.
+        // the next one's first pass wrote.) The writes before a target's very first such test are not rounded.
         static constexpr u64 WORDS_EQUAL_LASTS = 1000;
         u64 words_equal_at{};
+        // The draw before which such depths last came here, and the last draw that left one of its own among them not rounded
+        // (words_clock). A test for equality is rounded where no such draw has come since: else as those were written, so that a
+        // surface meets itself in a scene's first picture too.
+        u64 words_at{}, unrounded_at{};
         bool words_equal(u64 batch) const { return words_equal_at && batch - words_equal_at <= WORDS_EQUAL_LASTS; }
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
@@ -463,9 +467,11 @@ private:
     // makes no pipeline).
     // Whether a draw's depth has to be rounded as EDRAM holds it: it tests for equality with depths that came back from
     // EDRAM's words (target::words), or leaves its own among them for such a draw to meet. The latter only in a target where
-    // one has (target::words_equal), for a draw that exports its depth has no early test.
+    // one has (target::words_equal), for a draw that exports its depth has no early test; the former only where no draw has left
+    // its own unrounded since those came (target::unrounded_at).
     bool depth_rounds(const XBOX360::XENOS::render_command &c, const target *zt) const;
     u64 rounded_draws{};
+    u64 words_clock{1}; // draws among such depths, and their comings
     VkPipeline pipeline_there(const XBOX360::XENOS::render_command &c) const;
     u64 ahead_queued{};
     // A draw's interpolator count and generated-parameter register (its pipeline's inputs).
@@ -548,7 +554,8 @@ private:
         const char *v = std::getenv("XBOX360_SHADER_INTERP");
         return !v ? 1 : v[0] == '0' ? 0 : std::strcmp(v, "all") == 0 ? 2 : 1;
     }();
-    VkShaderModule interp_vs{}, interp_fs{}, interp_fs_depth{};
+    VkShaderModule interp_vs{}, interp_fs{}, interp_fs_depth{}, interp_fs_rounded{};
+    VkShaderModule interp_pixel(const recipe &r) const { return r.depth_export & ROUNDS_DEPTH ? interp_fs_rounded : r.depth_export & 3 ? interp_fs_depth : interp_fs; }
     VkDescriptorSetLayout interp_set_layout{};
     VkPipelineLayout interp_layout{};
     VkDescriptorPool interp_pool{};
@@ -597,7 +604,7 @@ private:
     // returned and the draw left out, never waited for; without it (a pass of other targets, or
     // XBOX360_SHADER_INTERP=all) built here.
     VkPipeline interp_pipeline(const XBOX360::XENOS::render_command &c, bool &kills, std::string &error,
-                               const std::array<VkFormat, 4> *in_pass = nullptr, bool *not_ready = nullptr);
+                               const std::array<VkFormat, 4> *in_pass = nullptr, bool *not_ready = nullptr, bool rounds = false);
     // The interpreter's pipelines leave all the state they can dynamic (built ahead where the device can): one for the
     // primitives' class, the targets' formats, the sample count, alpha to coverage and the depth export, whatever a game
     // draws with, so few that nearly every one a game asks for was built before the machine started. interp_state: the
@@ -610,7 +617,7 @@ private:
     [[nodiscard]] recipe interp_recipe(recipe r) const {
         r.vs = r.ps = 0;
         r.interpolators = r.param_gen = 0;
-        r.depth_export &= 1;
+        r.depth_export = r.depth_export & ROUNDS_DEPTH ? ROUNDS_DEPTH : r.depth_export & 1; // (the rounding one takes a depth of the shader's own too)
         r.fetches = {};
         r.vs_guards = r.ps_guards = 0;
         if (interp_dynamic) {
