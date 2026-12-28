@@ -443,6 +443,41 @@ int main() {
                   "contexts: drained and read: the output buffer let go");
             std::swap(next, ram);
         }
+        {
+            // A voice started at the first bit after the header of a packet that opens with the end of a frame begun
+            // before it (Just Cause 2's library): the frame its header names is the first, the end before it none.
+            const std::vector<u8> kept(ram);
+            put(0, 1 | (1u << 20) | (16u << 22));
+            put(1, (3u << 27) | (1u << 31));
+            put(2, 32);
+            put(4, 0);
+            put(5, in0 + 2048);
+            put(9, 0);
+            XBOX360::xma_decoder y;
+            y.reset();
+            y.kick(0, 1);
+            y.service(ram.data(), ram.size(), ctx);
+            check(y.frames == 1 && y.broken == 0, "contexts: started at bit 32 of a packet, its header's first frame is the first");
+            XMA::stream one;
+            one.reset(48000, 1);
+            float pcm[2][512];
+            bool more, same = decode(one, f2, pcm, more);
+            for (u32 i = 0; i < 512; ++i) {
+                const u8 *p = ram.data() + out + 2 * i;
+                same = same && static_cast<i16>((p[0] << 8) | p[1]) == static_cast<i32>(std::lrintf(std::fmax(-1.f, std::fmin(1.f, pcm[0][i])) * 32767.f));
+            }
+            check(same, "contexts: and its samples are that frame's");
+            // A packet of zeros behind its header, a stream's fill: passed over, no frame of it and none broken.
+            std::memset(ram.data() + in0 + 2048, 0, 2048);
+            put(0, 1 | (1u << 20) | (16u << 22));
+            put(1, (3u << 27) | (1u << 31));
+            put(2, 32);
+            put(4, 0);
+            put(9, 0);
+            y.service(ram.data(), ram.size(), ctx);
+            check(y.frames == 1 && y.broken == 0 && !((get(0) >> 20) & 1), "contexts: a packet of zeros is passed over, not counted broken");
+            ram = kept;
+        }
         // The ring's samples: the frames' own decoding, to 16 bits.
         XMA::stream s;
         s.reset(48000, 1);
