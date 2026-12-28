@@ -2136,7 +2136,8 @@ struct tier {
             if (use_ctr || !conditional || (bi & 3) == 3 || taken != want_set) return;
             if (c.kind == field::CMP) c = {field::VAL, static_cast<u8>(8 >> (bi & 3))};
         };
-        const auto go = [this, returns](bool is_constant, u64 to) {
+        const bool expected = returns && !use_ctr && !conditional && !has_follow && t.return_to != ~0ull;
+        const auto go = [this, returns, expected](bool is_constant, u64 to) {
             write_back();
             if (is_constant) return dispatch(to);
             if (returns && s.calls_n) {
@@ -2146,6 +2147,11 @@ struct tier {
                 a.mov_imm(RAX, caller), a.alu(CMP, true, RDX, RAX);
                 a.jcc(CC_NE, later([this] { dispatch_dynamic(); }).from);
                 return dispatch(caller);
+            }
+            if (expected) {
+                a.mov_imm(RAX, t.return_to), a.alu(CMP, true, RDX, RAX);
+                a.jcc(CC_NE, later([this] { dispatch_dynamic(); }).from);
+                return dispatch(t.return_to);
             }
             dispatch_dynamic(returns);
         };

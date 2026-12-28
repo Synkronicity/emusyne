@@ -311,6 +311,9 @@ struct trace {
     // own page are, the engine cutting the link when the code there goes.
     std::vector<std::pair<u64, u32>> far_exits;
     std::vector<side_tail> tails;
+    // Where the unconditional blr it ends with most likely goes, back to a call the trace followed: a trace starts there (~0: not
+    // known). The x86-64 tier links to it behind a compare.
+    u64 return_to{~0ull};
     // A block compiled as it first runs, alone and in one pass (x86-64, free running): the entries it counts down, and how it
     // leaves for the loop once they are spent.
     i32 *first{};
