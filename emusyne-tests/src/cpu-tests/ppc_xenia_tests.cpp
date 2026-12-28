@@ -42,6 +42,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -140,9 +141,13 @@ std::vector<test_case> load_file(const std::string &path, const std::string &fil
 // Zeroed memory, in 4 KiB pages made as they are touched.
 struct test_memory {
     std::unordered_map<u32, std::unique_ptr<std::array<u8, 4096>>> pages;
+    void (*backdrop)(u8 *to, u32 page){}; // what a page holds at its first touch (none: zeros)
     u8 &at(u32 address) {
         auto &page = pages[address >> 12];
-        if (!page) page = std::make_unique<std::array<u8, 4096>>();
+        if (!page) {
+            page = std::make_unique<std::array<u8, 4096>>();
+            if (backdrop) backdrop(page->data(), address >> 12);
+        }
         return (*page)[address & 0xfff];
     }
     static u64 read(void *ctx, u64 ea, u32 size) {
@@ -815,12 +820,21 @@ struct fuzzer {
         bool page_gone{}; // a page the program goes on into is not the one it was compiled from
         u32 unit_off{}; // the unit whose guard's page faults (jit::G_FP, G_VEC; 0 neither)
         u64 lr{};
+        std::vector<u32> calls; // where its calls go: functions that return at once
+        bool real{}; // a game's region: it ends where the interpreter first leaves it
     };
+    // At a function it calls: back from it.
+    static bool returned(const program &p, PPC::core &cpu) {
+        if (cpu.stopped || std::find(p.calls.begin(), p.calls.end(), static_cast<u32>(cpu.regs.pc)) == p.calls.end()) return false;
+        cpu.regs.pc = cpu.regs.lr & ~3ull;
+        return true;
+    }
     static constexpr u32 NOP = 0x60000000u, POINTERS = 28, INDICES = 26, EXITS = START_ADDRESS + 0x7000;
     static constexpr u32 DATA[4] = {0x00110000u, 0x00230000u, 0x90350000u, 0xa0470000u};
 
     std::vector<const PPC::op_entry *> pool;
     bool first{}; // --first: blocks alone, as a first run compiles them (jit::trace::first)
+    bool regions{}; // --regions: whole functions' blocks (jit::trace::flow)
     static inline i32 runs = 0x7fffffff;
     bool nans{}; // the programs with a NaN in them reported too (its bits may differ rightly)
     std::string only; // names wanted, by prefix (comma separated)
@@ -909,7 +923,253 @@ struct fuzzer {
         }
     }
     static u32 bc(u32 bo, u32 bi, u32 from, u32 to) { return 16u << 26 | bo << 21 | bi << 16 | ((to - from) & 0xfffcu); }
+    // A function's saves or restores: std or ld of one register after another.
+    static void saves(rng &r, std::vector<u32> &to) {
+        const u32 count = 3 + r.below(9), first = r.below(26 - count), base = POINTERS + r.below(4), what = r.chance(50) ? 62u : 58u;
+        const u32 at = (r.below(64) * 8 + (r.chance(20) ? 4 : 0)) & 0xffff;
+        for (u32 k = 0; k < count; ++k) to.push_back(what << 26 | (first + k) << 21 | base << 16 | ((at + 8 * k) & 0xfffc));
+    }
+    // LR or CTR into a register, others between that leave it alone, and back, as a function keeps its return; or CTR set to a small
+    // count, as before a loop.
+    void moves(rng &r, bool sf, std::vector<u32> &to) {
+        const u32 spr = 8 + r.below(2), kept = r.below(24);
+        const auto move = [&](u32 number) { return 31u << 26 | kept << 21 | spr << 16 | number << 1; };
+        if (spr == 9 && r.chance(50)) {
+            to.push_back(14u << 26 | kept << 21 | (1 + r.below(6))); // li
+            to.push_back(move(467));
+            return;
+        }
+        to.push_back(move(339));
+        for (u32 n = r.below(4); n;) {
+            const u32 op = instruction(r, sf);
+            const bool to_spr = op >> 26 == 31 && (op >> 1 & 0x3ff) == 467;
+            if ((op >> 21 & 31) == kept || (op >> 16 & 31) == kept || to_spr) continue;
+            to.push_back(op), --n;
+        }
+        to.push_back(move(467));
+    }
+    // A small function as a region folds it in: one to four blocks, on or forward, each way out a return; LR left alone.
+    struct callee {
+        std::vector<PPC::jit::trace_segment> blocks;
+        std::vector<PPC::jit::block_flow> flow; // `taken` RETURNS: to where it was called from
+    };
+    static constexpr i32 RETURNS = 1000;
+    static inline u64 folds{};
+    callee make_callee(rng &r, bool sf, u32 ea) {
+        const u32 count = 1 + r.below(4);
+        callee f;
+        std::vector<std::vector<u32>> bodies(count);
+        std::vector<u32> at(count + 1, ea);
+        for (u32 k = 0; k < count; ++k) {
+            for (u32 n = r.below(5); n; --n) bodies[k].push_back(instruction(r, sf));
+            if (r.chance(15)) saves(r, bodies[k]);
+            at[k + 1] = at[k] + 4 * (static_cast<u32>(bodies[k].size()) + 1);
+        }
+        for (u32 k = 0; k < count; ++k) {
+            const u32 here = at[k + 1] - 4, bi = r.chance(70) ? r.below(4) : r.below(32);
+            static constexpr u32 forms[] = {12, 4, 16, 18, 8, 0};
+            PPC::jit::block_flow w;
+            u32 word;
+            const u32 kind = k + 1 == count ? 0 : r.below(4);
+            if (kind == 0) word = 0x4e800020u, w.taken = RETURNS;
+            else if (kind == 1) word = 0x4c000020u | forms[r.below(6)] << 21 | bi << 16, w.taken = RETURNS, w.next = static_cast<i32>(k) + 1;
+            else if (kind == 2) word = instruction(r, sf), w.next = static_cast<i32>(k) + 1;
+            else {
+                const u32 to = k + 1 + r.below(count - k - 1);
+                word = bc(forms[r.below(6)], bi, here, at[to]), w.taken = static_cast<i32>(to), w.next = static_cast<i32>(k) + 1;
+            }
+            bodies[k].push_back(word);
+            PPC::jit::trace_segment g;
+            g.ea = at[k], g.physical = at[k] - START_ADDRESS + 0x100000u, g.io.assign(bodies[k].size(), false), g.words = std::move(bodies[k]);
+            f.blocks.push_back(std::move(g)), f.flow.push_back(w);
+        }
+        return f;
+    }
+    // --regions: a region (jit::trace::flow), its blocks one after another in memory, branches between them any way, laid out in
+    // another order now and then. Its loops end by CTR or by a condition, or the program is given up.
+    program make_region(u64 seed) {
+        rng r{seed};
+        program p;
+        p.free = r.chance(75), p.sf = r.chance(25);
+        wide_reservations = r.chance(50);
+        p.state = r.next();
+        p.trap = r.chance(30) ? static_cast<int>(r.below(4)) : -1;
+        p.rounds = p.free && r.chance(35) ? static_cast<int>(r.below(6)) : -1;
+        p.counted = p.free && r.chance(50);
+        if (p.counted && r.chance(25)) p.unit_off = 1 + r.below(2);
+        if (!p.free && r.chance(50)) p.budget = r.below(200); // (spent on the way: out at a block's start)
+        p.lr = EXITS + 0x800;
+        p.ends.push_back(EXITS + 0x800);
+        p.t.mappings_followed = r.chance(50);
+        const u32 count = 2 + r.below(r.chance(30) ? 14 : 6), longest = r.chance(60) ? 5 : 16;
+        std::vector<PPC::jit::trace_segment> blocks(count);
+        std::vector<PPC::jit::block_flow> flow(count);
+        std::vector<std::vector<u32>> bodies(count);
+        std::vector<u32> at(count + 1);
+        at[0] = START_ADDRESS;
+        for (u32 k = 0; k < count; ++k) {
+            for (u32 n = r.below(longest) + (k ? 0 : 1); n; --n) {
+                bodies[k].push_back(instruction(r, p.sf));
+                if (r.chance(6)) saves(r, bodies[k]);
+                if (r.chance(8)) moves(r, p.sf, bodies[k]);
+            }
+            at[k + 1] = at[k] + 4 * (static_cast<u32>(bodies[k].size()) + 1);
+        }
+        u32 exits = 0;
+        const auto exit_at = [&] { return p.ends.emplace_back(EXITS + 16 * exits++); };
+        std::vector<callee> callees;
+        std::vector<PPC::jit::trace_segment> folded; // copies of them, one for each call
+        std::vector<PPC::jit::block_flow> folded_flow;
+        for (u32 k = 0; k < count; ++k) {
+            const u32 here = at[k + 1] - 4;
+            const bool last = k + 1 == count;
+            const bool entered = flow[k].entry;
+            block_flow_to(r, k, count, flow[k]);
+            flow[k].entry = entered;
+            const auto to = [&](i32 block) { return block >= 0 ? at[static_cast<size_t>(block)] : exit_at(); };
+            u32 word;
+            const u32 bi = r.chance(70) ? r.below(4) : r.below(32);
+            const u32 kind = last ? 7 + r.below(3) : r.below(12);
+            static constexpr u32 forms[] = {12, 4, 12, 4, 16, 16, 18, 8, 0, 10, 2};
+            if (kind < 5) { // either way
+                const bool back = flow[k].taken >= 0 && flow[k].taken <= static_cast<i32>(k);
+                word = bc(back && r.chance(60) ? 16 : forms[r.below(11)], bi, here, to(flow[k].taken));
+                flow[k].next = static_cast<i32>(k) + 1;
+            } else if (kind == 5) { // on by itself: a place others come to
+                word = instruction(r, p.sf);
+                flow[k].taken = -1, flow[k].next = static_cast<i32>(k) + 1;
+            } else if (kind == 6) { // a conditional return
+                word = 0x4c000020u | forms[r.below(4)] << 21 | bi << 16;
+                flow[k].taken = -1, flow[k].next = static_cast<i32>(k) + 1;
+            } else if (kind == 7) { // b, forward (one back might never end)
+                if (flow[k].taken >= 0 && flow[k].taken <= static_cast<i32>(k)) flow[k].taken = -1;
+                word = 18u << 26 | ((to(flow[k].taken) - here) & 0x03fffffcu);
+                flow[k].next = -1;
+            } else if (kind == 8) {
+                word = 0x4e800020u;
+                flow[k].taken = flow[k].next = -1;
+            } else if (kind >= 10 && at[count] < START_ADDRESS + 0xc00 && r.chance(60)) { // a call of a small function folded into the region, on from its returns
+                if (callees.empty() || (callees.size() < 3 && r.chance(60))) callees.push_back(make_callee(r, p.sf, START_ADDRESS + (p.t.mappings_followed ? 0x6000 : 0xc00) + 0x140 * static_cast<u32>(callees.size())));
+                const callee &f = callees[r.below(static_cast<u32>(callees.size()))];
+                word = 18u << 26 | ((static_cast<u32>(f.blocks[0].ea) - here) & 0x03fffffcu) | 1;
+                flow[k].taken = static_cast<i32>(count + folded.size()), flow[k].next = -1;
+                for (size_t x = 0; x < f.blocks.size(); ++x) {
+                    PPC::jit::block_flow g = f.flow[x];
+                    const i32 base = static_cast<i32>(count + folded.size());
+                    g.next = g.next < 0 ? -1 : base + g.next, g.taken = g.taken < 0 ? -1 : g.taken == RETURNS ? static_cast<i32>(k) + 1 : base + g.taken;
+                    folded_flow.push_back(g);
+                }
+                folded.insert(folded.end(), f.blocks.begin(), f.blocks.end());
+                ++folds;
+            } else if (kind >= 10) { // a call, on where it returns by a way in
+                word = 18u << 26 | ((p.calls.emplace_back(EXITS + 0x900 + 16 * static_cast<u32>(p.calls.size())) - here) & 0x03fffffcu) | 1;
+                flow[k].taken = -1, flow[k].next = static_cast<i32>(k) + 1;
+                flow[k + 1].entry = true;
+            } else { // either way, both out
+                word = bc(forms[r.below(4)], bi, here, exit_at());
+                p.ends.push_back(here + 4);
+                flow[k].taken = flow[k].next = -1;
+                if (!last) p.ends.pop_back(), flow[k].next = static_cast<i32>(k) + 1;
+            }
+            bodies[k].push_back(word);
+            blocks[k].ea = at[k], blocks[k].physical = at[k] - START_ADDRESS + 0x100000u;
+            blocks[k].words = std::move(bodies[k]);
+            blocks[k].io.assign(blocks[k].words.size(), false);
+        }
+        blocks.insert(blocks.end(), folded.begin(), folded.end()), flow.insert(flow.end(), folded_flow.begin(), folded_flow.end());
+        const u32 all = static_cast<u32>(blocks.size());
+        // The order they are laid out in: as they are, or the start and then any.
+        std::vector<u32> order(all), place(all);
+        for (u32 k = 0; k < all; ++k) order[k] = k;
+        if (r.chance(50))
+            for (u32 k = all - 1; k > 1; --k) std::swap(order[k], order[1 + r.below(k)]);
+        for (u32 k = 0; k < all; ++k) place[order[k]] = k;
+        for (u32 k = 0; k < all; ++k) {
+            PPC::jit::block_flow f = flow[order[k]];
+            for (i32 *to : {&f.taken, &f.next})
+                if (*to >= 0) *to = static_cast<i32>(place[static_cast<size_t>(*to)]);
+            f.depth = static_cast<u8>(r.below(3)), f.entry |= !k;
+            p.t.segments.push_back(std::move(blocks[order[k]]));
+            p.t.flow.push_back(f);
+        }
+        for (u32 k = 0; k < all; ++k)
+            for (const i32 to : {p.t.flow[k].taken, p.t.flow[k].next})
+                if (to >= 0 && to <= static_cast<i32>(k)) p.t.flow[static_cast<size_t>(to)].head = true;
+        if (p.t.mappings_followed)
+            for (u32 a : p.ends) p.t.far_exits.push_back({a, a});
+        if (p.t.mappings_followed)
+            for (u32 a : p.calls) p.t.far_exits.push_back({a, a});
+        return p;
+    }
+    static void block_flow_to(rng &r, u32 k, u32 count, PPC::jit::block_flow &f) {
+        f.taken = r.chance(80) ? static_cast<i32>(r.chance(35) ? r.below(k + 1) : k + 1 < count ? k + 1 + r.below(count - k - 1) : r.below(count)) : -1;
+        f.next = -1;
+    }
+    // --regions-from FILE: the regions a game made (XBOX360_JIT_REGIONS_KEEP), one after another, on registers that are mostly pointers
+    // and small numbers.
+    std::vector<PPC::jit::trace> kept;
+    bool read_kept(const char *path) {
+        std::FILE *f = std::fopen(path, "rb");
+        if (!f) return false;
+        const auto take = [&](auto &v) { return std::fread(&v, sizeof v, 1, f) == 1; };
+        std::unordered_set<u64> seen;
+        for (u32 count = 0; take(count);) {
+            PPC::jit::trace t;
+            bool ok = true, plain = true;
+            u64 hash = count;
+            for (u32 i = 0; ok && i < count; ++i) {
+                PPC::jit::trace_segment g;
+                PPC::jit::block_flow b;
+                u32 words = 0, bits = 0;
+                ok = take(g.ea) && take(g.physical) && take(words);
+                g.words.resize(ok ? words : 0), g.io.assign(g.words.size(), false);
+                ok = ok && std::fread(g.words.data(), 4, words, f) == words && take(b.taken) && take(b.next) && take(bits) && take(b.live);
+                b.depth = static_cast<u8>(bits), b.head = bits >> 8 & 1, b.entry = bits >> 16 & 1;
+                for (const u32 w : g.words) {
+                    hash = (hash ^ w) * 0x100000001b3ull;
+                    // (The time base and the decrementer go by themselves; the MSR's changes are the machine's.)
+                    const PPC::op_entry *e = PPC::decode(w);
+                    const std::string_view name = e && e->name ? e->name : "";
+                    const u32 spr = (w >> 16 & 31) | (w >> 6 & 0x3e0);
+                    plain = plain && !name.empty() && name != "mftb" && name != "mfmsr" && !name.starts_with("mtmsr") && ((name != "mfspr" && name != "mtspr") || spr == 1 || spr == 8 || spr == 9);
+                }
+                t.segments.push_back(std::move(g)), t.flow.push_back(b);
+            }
+            if (!ok) break;
+            if (plain && seen.insert(hash).second) kept.push_back(std::move(t));
+        }
+        std::fclose(f);
+        std::printf("fuzz: %zu different regions of %s\n", kept.size(), path);
+        return !kept.empty();
+    }
+    program make_kept(u64 seed) {
+        rng r{seed};
+        program p;
+        p.t = kept[seed % kept.size()];
+        p.real = true, p.free = r.chance(60);
+        p.state = r.next();
+        p.trap = r.chance(20) ? static_cast<int>(r.below(4)) : -1;
+        p.rounds = p.free && r.chance(35) ? static_cast<int>(r.below(12)) : -1;
+        p.counted = p.free && r.chance(25);
+        if (!p.free && r.chance(60)) p.budget = r.below(400); // (spent on the way: out at a block's start)
+        p.lr = EXITS + 0x800;
+        p.t.mappings_followed = true;
+        const auto inside = [&](u32 a) { return std::ranges::any_of(p.t.segments, [&](const auto &g) { return a - static_cast<u32>(g.ea) < 4 * g.words.size(); }); };
+        for (size_t i = 0; i < p.t.segments.size(); ++i) {
+            const auto &g = p.t.segments[i];
+            const u32 last = static_cast<u32>(g.ea + 4 * (g.words.size() - 1)), w = g.words.back(), primary = w >> 26;
+            const u32 by = primary == 18 ? static_cast<u32>(static_cast<i32>((w & 0x03fffffc) << 6) >> 6) : static_cast<u32>(static_cast<i32>(static_cast<i16>(w & 0xfffc)));
+            if (primary != 18 && primary != 16) continue;
+            const u32 to = (w & 2 ? 0 : last) + by;
+            if (w & 1 && p.t.flow[i].next >= 0 && !inside(to)) p.calls.push_back(to);
+            for (const u32 a : {to, last + 4})
+                if (a >> 12 != p.t.segments[0].ea >> 12) p.t.far_exits.push_back({a, a & 0x1fffffffu});
+        }
+        return p;
+    }
     program make(u64 seed) {
+        if (!kept.empty()) return make_kept(seed);
+        if (regions) return make_region(seed);
         rng r{seed};
         program p;
         p.sf = r.chance(30), p.free = r.chance(60);
@@ -935,7 +1195,11 @@ struct fuzzer {
         for (u32 k = 0; k < segments; ++k) {
             PPC::jit::trace_segment seg;
             seg.ea = ea, seg.physical = ea - START_ADDRESS + 0x100000u;
-            for (u32 count = 1 + r.below(longest); count; --count) seg.words.push_back(instruction(r, p.sf));
+            for (u32 count = 1 + r.below(longest); count; --count) {
+                seg.words.push_back(instruction(r, p.sf));
+                if (r.chance(4)) saves(r, seg.words);
+                if (r.chance(5)) moves(r, p.sf, seg.words);
+            }
             const u32 at = ea + 4 * static_cast<u32>(seg.words.size());
             const auto condition = [&](bool plain) { // BO
                 static constexpr u32 forms[] = {12, 4, 12, 4, 16, 18, 8, 0, 10, 2};
@@ -1031,6 +1295,9 @@ struct fuzzer {
             cpu.regs.gpr[POINTERS + k] = v;
         }
         for (u32 k = 0; k < 2; ++k) cpu.regs.gpr[INDICES + k] = r.chance(50) ? 16 * r.below(16) : r.below(256);
+        for (u32 k = 0; k < POINTERS && p.real; ++k)
+            if (k == 1 || r.chance(50)) cpu.regs.gpr[k] = DATA[r.below(4)] + 16 * r.below(64);
+            else if (r.chance(60)) cpu.regs.gpr[k] = r.below(r.chance(50) ? 4 : 64);
         for (u32 k = 0; k < 32; ++k) cpu.regs.fpr[k] = std::bit_cast<u64>(number(r));
         // (No arithmetic writes these: FPSCR's last field, a rounding mode, now and then with NI.)
         for (u32 k = 28; k < 32; ++k) cpu.regs.fpr[k] = r.below(4) | (r.chance(10) ? 4 : 0);
@@ -1049,11 +1316,21 @@ struct fuzzer {
         cpu.regs.fpscr = 0;
         cpu.regs.msr |= PPC::MSR_FP | PPC::MSR_VEC;
         if (p.sf) cpu.regs.msr |= 1ull << 63;
-        cpu.regs.pc = START_ADDRESS;
+        cpu.regs.pc = p.real ? p.t.segments[0].ea : START_ADDRESS;
+    }
+    // A games' region's memory: pointers to the data, small numbers, floats, some zeros, wherever it looks.
+    static void backdrop(u8 *to, u32 page) {
+        rng r{(static_cast<u64>(page) << 20) + 0x1234567};
+        for (u32 i = 0; i < 4096; i += 4) {
+            const u32 kind = r.below(100);
+            const u32 w = kind < 45 ? DATA[r.below(4)] + 4 * r.below(256) : kind < 70 ? r.below(64) : kind < 78 ? 0 : kind < 92 ? std::bit_cast<u32>(single(r)) : static_cast<u32>(r.next());
+            for (u32 k = 0; k < 4; ++k) to[i + k] = static_cast<u8>(w >> (24 - 8 * k));
+        }
     }
     template<class Put> void fill(const program &p, Put &&put) {
         rng r{p.state ^ 0x5a5a5a5aull};
         for (u32 base : DATA)
+            if (!p.real)
             for (u32 a = base - 512; a < base + 2048; a += 4) {
                 const u32 w = r.chance(50) ? std::bit_cast<u32>(single(r)) : static_cast<u32>(integer(r));
                 for (u32 i = 0; i < 4; ++i) put(a + i, static_cast<u8>(w >> (24 - 8 * i)));
@@ -1063,6 +1340,9 @@ struct fuzzer {
                 for (u32 i = 0; i < 4; ++i) put(static_cast<u32>(seg.ea + 4 * k + i), static_cast<u8>(seg.words[k] >> (24 - 8 * i)));
     }
     static bool ended(const program &p, const PPC::core &cpu) {
+        if (p.real && p.ends.empty() && !cpu.stopped)
+            return std::ranges::find(p.calls, static_cast<u32>(cpu.regs.pc)) == p.calls.end() &&
+                   std::ranges::none_of(p.t.segments, [&](const auto &g) { return static_cast<u32>(cpu.regs.pc) - static_cast<u32>(g.ea) < 4 * g.words.size(); });
         return cpu.stopped || std::find(p.ends.begin(), p.ends.end(), static_cast<u32>(cpu.regs.pc)) != p.ends.end();
     }
 
@@ -1083,17 +1363,20 @@ struct fuzzer {
     static fuzz_step on_fault(const fault_registers &c, u64 address) {
         if (!running) return fuzz_step::none;
         const bool guard = leaves && address - reinterpret_cast<u64>(leaves) < LEAVES;
-        const bool unit = unit_page && address - reinterpret_cast<u64>(unit_page) < 4096;
-        if (!guard && !unit && (!trapped || address - reinterpret_cast<u64>(trapped) >= host_page())) return fuzz_step::none;
+        const bool unit = unit_page && (address - reinterpret_cast<u64>(unit_page) < 4096 || address - reinterpret_cast<u64>(both_page) < 4096);
+        const bool outside = address - (reinterpret_cast<u64>(window_) - WINDOW_ENDS) < WINDOW_ENDS || address - (reinterpret_cast<u64>(window_) + WINDOW_BYTES) < WINDOW_ENDS;
+        if (!guard && !unit && !outside && (!trapped || address - reinterpret_cast<u64>(trapped) >= host_page())) return fuzz_step::none;
         if (guard && ((address & 4095) == 0 || rounds_left-- > 0)) { // the entry's (the run is only beginning), or a round to go
             *c.rax = 0;
             return fuzz_step::go_on;
         }
         const PPC::jit::site *at = PPC::jit::site_at(*running, c.pc);
+        // (The MIR tier asks for its units once, at the entry: nothing has run, the registers and the PC are as they came.)
+        if (!at && unit) return faulted = unit_faulted = true, ++units_off, fuzz_step::leave;
         if (!at) return sites_missing = true, fuzz_step::none;
         PPC::ci::restore_site(*running_core, *at, c.gprs, c.simd);
         const auto &seg = running->segments[at->segment];
-        running_core->regs.pc = guard ? running->ea : seg.ea + 4 * at->instruction; // (a back edge's: the block's start)
+        running_core->regs.pc = guard && !running->region ? running->ea : seg.ea + 4 * at->instruction; // (a back edge's: the block's start)
         if (!running->free_layout) shared().rs->budget = static_cast<i64>(c.gprs[X64 ? 3 : 15]) + (seg.n - at->instruction); // rbx, x15
         else if (counting && !guard) shared().rs->count += seg.n - at->instruction; // (as engine::native_fault; a back edge's block is not entered yet)
         faulted = true;
@@ -1102,7 +1385,8 @@ struct fuzzer {
         return fuzz_step::leave;
     }
     static inline u64 asked{}, units_off{};
-    static inline u8 *unit_page{};
+    u64 instructions_real{}; // run by the interpreter, of games' regions
+    static inline u8 *unit_page{}, *both_page{}; // (that of code that needs both units goes with either)
     static inline bool unit_faulted{};
     // Its exits each linked to a block that writes its address as the PC, as a block entered by a link does where it leaves, and
     // stops (with room for the prologue a link enters past), or linked and cut again.
@@ -1164,7 +1448,7 @@ struct fuzzer {
         write_mode(false);
     }
 #endif
-    static inline u64 linked{}, misaligned{}, conditionals{};
+    static inline u64 linked{}, misaligned{}, conditionals{}, returns_in{};
     // Whether an instruction is one of a unit's, as the tier's guards have it.
     static bool of_unit(u32 op, u32 unit) {
         const PPC::op_entry *e = PPC::decode(op);
@@ -1186,6 +1470,25 @@ struct fuzzer {
             last = at;
         }
     }
+    // The vector registers a caller expects kept (Windows), from before enter(): where it leaves by a fault, LLVM's landing after
+    // __builtin_setjmp puts them back from 128 bytes off their places in its frame.
+    struct kept_vectors {
+#if defined(_WIN32) && defined(__x86_64__)
+        alignas(16) u8 held[160];
+        kept_vectors() {
+            asm volatile("movaps %%xmm6, 0(%0); movaps %%xmm7, 16(%0); movaps %%xmm8, 32(%0); movaps %%xmm9, 48(%0); movaps %%xmm10, 64(%0);"
+                         "movaps %%xmm11, 80(%0); movaps %%xmm12, 96(%0); movaps %%xmm13, 112(%0); movaps %%xmm14, 128(%0); movaps %%xmm15, 144(%0)"
+                         :: "r"(held) : "memory");
+        }
+        void put_back() const {
+            asm volatile("movaps 0(%0), %%xmm6; movaps 16(%0), %%xmm7; movaps 32(%0), %%xmm8; movaps 48(%0), %%xmm9; movaps 64(%0), %%xmm10;"
+                         "movaps 80(%0), %%xmm11; movaps 96(%0), %%xmm12; movaps 112(%0), %%xmm13; movaps 128(%0), %%xmm14; movaps 144(%0), %%xmm15"
+                         :: "r"(held) : "memory", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+        }
+#else
+        void put_back() const {}
+#endif
+    };
     // Into native code; false where it left by a fault. (By itself: the landing keeps none of its caller's registers.)
     [[gnu::noinline]] static bool enter(PPC::core &cpu, PPC::jit::native_block &nb) {
 #if defined(_WIN32)
@@ -1204,7 +1507,7 @@ struct fuzzer {
     }
 
     // Empty where the two runs agree.
-    std::string run(const program &p, bool &nan, u64 *ran = nullptr) {
+    std::string run(program p, bool &nan, u64 *ran = nullptr) {
         env &e = shared();
         nan = false;
         // Some first code made before the machine turned the stores' wake on, and asked for its fault sites after.
@@ -1218,12 +1521,17 @@ struct fuzzer {
         test_memory ref_memory;
         PPC::core ref;
         registers(p, ref);
+        if (p.real) ref_memory.backdrop = &backdrop;
         fill(p, [&](u32 a, u8 v) { ref_memory.at(a) = v; });
         ref.mem = {&ref_memory, test_memory::read, test_memory::write, test_memory::fetch};
         u64 ref_steps = 0, unit_at = ~0ull; // (the instructions before the first of the unit that is off)
         wakes = wake_mix = 0;
         const auto is_nan = [](u32 w) { return (w & 0x7fffffffu) > 0x7f800000u; };
-        while (!ended(p, ref) && ref_steps < 20000) {
+        for (u32 calls = 0; !ended(p, ref) && ref_steps < 20000;) {
+            if (returned(p, ref)) {
+                if (++calls > 5000) break;
+                continue;
+            }
             // (A NaN arithmetic made, not one that was in a register or in memory: the programs' vectors are full of those.)
             const PPC::op_entry *op = nullptr;
             u32 word = 0;
@@ -1248,7 +1556,8 @@ struct fuzzer {
                     for (u32 w : ref.regs.vr[k].w) nan = nan || is_nan(w);
         }
         const u64 ref_wakes = std::exchange(wakes, 0), ref_mix = std::exchange(wake_mix, 0);
-        if (ref.stopped || ref_steps >= 20000) return ++given_up, std::string();
+        if (ref.stopped || ref_steps >= 20000 || !ended(p, ref)) return ++given_up, std::string();
+        if (p.real) p.ends.push_back(static_cast<u32>(ref.regs.pc)), instructions_real += ref_steps;
         write_mode(true);
         PPC::jit::block_count = p.counted;
         auto nb = compile(p);
@@ -1262,6 +1571,9 @@ struct fuzzer {
         window_memory memory{window};
         PPC::core got;
         registers(p, got);
+        // (The pages the interpreter touched; native code that looks at another finds zeros there.)
+        for (const auto &[page, bytes] : ref_memory.pages)
+            if (p.real) backdrop(window + (static_cast<u64>(page) << 12), page);
         fill(p, [&](u32 a, u8 v) { window[a] = v; });
         got.mem = {&memory, window_memory::read, window_memory::write, window_memory::fetch};
         struct alignas(16) record { const void *cells; const void *entry; u64 p[2]; };
@@ -1271,6 +1583,7 @@ struct fuzzer {
             *reinterpret_cast<u64 *>(e.aperture + (static_cast<u64>(pc) << 1)) = reinterpret_cast<u64>(&records.back()->p);
         };
         for (u32 a : p.ends) slot(a, 0);
+        for (u32 a : p.calls) slot(a, 0);
         for (const auto &seg : p.t.segments)
             for (u32 k = 0; k <= seg.words.size(); ++k) {
                 const bool gone = p.page_gone && static_cast<u32>(seg.ea) >> 12 == (START_ADDRESS >> 12) + 2;
@@ -1287,7 +1600,8 @@ struct fuzzer {
         unit_faulted = false;
         if (p.unit_off) {
             unit_page = reinterpret_cast<u8 *>(e.rs) + 4096 * (1 + p.unit_off);
-            page_access(unit_page, false);
+            both_page = reinterpret_cast<u8 *>(e.rs) + 4096 * (1 + PPC::jit::G_FP_VEC);
+            page_access(unit_page, false), page_access(both_page, false);
         }
         running = nb.get(), running_core = &got, counting = p.counted;
         if (p.rounds >= 0) {
@@ -1305,7 +1619,17 @@ struct fuzzer {
 #endif
         std::string problem;
         option.set(true);
-        const bool came_out = enter(got, *nb);
+        const kept_vectors vectors;
+        bool came_out = enter(got, *nb);
+        // (Back from a call by the region's way in there.)
+        while (came_out && returned(p, got)) {
+            const auto way = std::ranges::find_if(nb->ways_in, [&](const auto &x) { return x->ea == static_cast<u32>(got.regs.pc); });
+            if (way == nb->ways_in.end()) break;
+            ++returns_in;
+            e.rs->exit = PPC::ci::exit_kind::none;
+            came_out = enter(got, **way);
+        }
+        vectors.put_back();
         option.set(!off);
         if (!came_out && !faulted) {
             char text[160];
@@ -1315,14 +1639,15 @@ struct fuzzer {
         }
         rounding.restore();
         running = nullptr;
-        if (unit_page) page_access(unit_page, true), unit_page = nullptr;
+        if (unit_page) page_access(unit_page, true), page_access(both_page, true), unit_page = nullptr;
         if (trapped) page_access(trapped, true), trapped = nullptr;
         if (faulted) ++faults;
         *reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&got) + e.L.leave) = 0;
-        if (!problem.empty()) return problem;
+        if (!problem.empty()) return munmap(window_ - WINDOW_ENDS, WINDOW_BYTES + 2 * WINDOW_ENDS), make_window(), problem;
         u64 got_steps = static_cast<u64>(p.counted ? -e.rs->count : p.budget - e.rs->budget);
         const u64 native_steps = got_steps;
-        for (u32 k = 0; !ended(p, got) && k < 20000; ++k) got_steps += got.run(1);
+        for (u32 k = 0; !ended(p, got) && k < 26000; ++k) // (the interpreter's 20,000 and the 5,000 calls it may come back from)
+            if (!returned(p, got)) got_steps += got.run(1);
         if ((!nb->free_layout || p.counted) && got_steps != ref_steps) {
             char text[120];
             std::snprintf(text, sizeof text, "    steps  interpreter %llu native %llu%s\n", static_cast<unsigned long long>(ref_steps),
@@ -1357,12 +1682,21 @@ struct fuzzer {
         // The window's pages zero again for the next.
         for (const auto &[page, bytes] : ref_memory.pages) page_zero(window + (static_cast<u64>(page) << 12));
         if (!problem.empty()) {
-            munmap(window_, WINDOW_BYTES);
-            window_ = static_cast<u8 *>(map_zeroed(WINDOW_BYTES));
+            munmap(window_ - WINDOW_ENDS, WINDOW_BYTES + 2 * WINDOW_ENDS);
+            make_window();
         }
         return problem;
     }
-    u8 *window_{};
+    // The window, with a stretch at either end that no access reaches, as the machine's has: an address below 0 or past 4 GB, which
+    // wraps, leaves native code at its site.
+    static constexpr u64 WINDOW_ENDS = 1u << 20;
+    static inline u8 *window_{};
+    static void make_window() {
+        window_ = static_cast<u8 *>(map_zeroed(WINDOW_BYTES + 2 * WINDOW_ENDS)) + WINDOW_ENDS;
+#if !defined(_WIN32)
+        mprotect(window_ - WINDOW_ENDS, WINDOW_ENDS, PROT_NONE), mprotect(window_ + WINDOW_BYTES, WINDOW_ENDS, PROT_NONE);
+#endif
+    }
 
     // A page's access off (a trap) and on again; a page's bytes zero again; a region no access reaches.
 #if defined(_WIN32)
@@ -1423,7 +1757,7 @@ struct fuzzer {
         PPC::store_wake_mask = &parked, PPC::store_wake = &wake;
         if (!shared().ready) return std::printf("fuzz: the JIT could not be set up in this process\n"), 1;
         PPC::jit::cycle_tally = false;
-        window_ = static_cast<u8 *>(map_zeroed(WINDOW_BYTES));
+        make_window();
         leaves = no_access(LEAVES);
         catch_native_faults();
         make_pool();
@@ -1456,6 +1790,7 @@ struct fuzzer {
             }
             bool ignored = false;
             run(p, ignored); // (its code the last one XBOX360_JIT_X64_DUMP_AT prints)
+            if (p.real) std::printf("(the region at %08llx)\n", static_cast<unsigned long long>(p.t.segments[0].ea));
             std::printf("DIFFERS  --fuzz 1 --seed %llu  (%s, %s%s%s)\n%s", static_cast<unsigned long long>(seed + i), p.sf ? "64-bit" : "32-bit",
                         p.free ? "free running" : "fixed clock", p.t.loops ? ", loops" : "", p.trap >= 0 ? ", a page trapped" : "", problem.c_str());
             for (const auto &seg : p.t.segments)
@@ -1473,11 +1808,12 @@ struct fuzzer {
                     static_cast<unsigned long long>(given_up),
                     static_cast<unsigned long long>(instructions));
         if (X64)
-            std::printf("fuzz: %llu left at the guard of a unit that is off, %llu exits linked\n", static_cast<unsigned long long>(units_off),
-                        static_cast<unsigned long long>(linked));
+            std::printf("fuzz: %llu left at the guard of a unit that is off, %llu exits linked, %llu calls' returns by a region's way in, %llu calls folded in\n",
+                        static_cast<unsigned long long>(units_off), static_cast<unsigned long long>(linked), static_cast<unsigned long long>(returns_in), static_cast<unsigned long long>(folds));
         else
             std::printf("fuzz: %llu not compared for a misaligned store-conditional, %llu store-conditionals run, %llu exits linked\n",
                         static_cast<unsigned long long>(misaligned), static_cast<unsigned long long>(conditionals), static_cast<unsigned long long>(linked));
+        if (!kept.empty()) std::printf("fuzz: %llu instructions of games' regions run by the interpreter\n", static_cast<unsigned long long>(instructions_real));
         return differ ? 1 : 0;
     }
 };
@@ -1522,7 +1858,8 @@ fuzz_step fuzz_fault(ucontext_t *uc, u64 address) {
 int main(int argc, char **argv) {
     std::string dir;
     std::string only;
-    bool verbose = false, jit = false, segment = false, first = false;
+    bool verbose = false, jit = false, segment = false, first = false, regions = false;
+    std::string regions_from;
     u64 fuzz = 0, seed = 1;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
@@ -1530,6 +1867,8 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--jit")) jit = true;
         else if (!std::strcmp(argv[i], "--segment")) segment = true;
         else if (!std::strcmp(argv[i], "--first")) first = true;
+        else if (!std::strcmp(argv[i], "--regions")) regions = true;
+        else if (!std::strcmp(argv[i], "--regions-from") && i + 1 < argc) regions = true, regions_from = argv[++i];
         else if (!std::strcmp(argv[i], "--fuzz") && i + 1 < argc) fuzz = std::strtoull(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
         else dir = argv[i];
@@ -1543,7 +1882,7 @@ int main(int argc, char **argv) {
 #endif
 #else
     (void)segment;
-    first = false; // (first code: the x86-64 tier's)
+    first = regions = false; // (first code and regions: the x86-64 tier's)
 #endif
 #if !defined(PPC_TESTS_JIT)
     if (jit) {
@@ -1556,7 +1895,8 @@ int main(int argc, char **argv) {
     if (fuzz) {
 #if defined(PPC_TESTS_JIT)
         jit_mode::fuzzer f;
-        f.only = only, f.nans = verbose, f.first = first;
+        f.only = only, f.nans = verbose, f.first = first, f.regions = regions;
+        if (!regions_from.empty() && regions && !f.read_kept(regions_from.c_str())) return std::printf("ppc-xenia-tests: no regions in %s\n", regions_from.c_str()), 1;
         return f.go(fuzz, seed);
 #else
         std::printf("ppc-xenia-tests: --fuzz needs an AArch64 host or x86-64 Windows or Linux: skipped\n");
