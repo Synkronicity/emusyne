@@ -559,7 +559,8 @@ struct command_fields {
     // The block's words as the command processor met the event, and whether the result is written only where they still stand
     // (`zpd_compare`): the GPU here writes it later than the Xenos, and a game told of the work's end by an interrupt, which does not
     // wait for a query's result, may have the memory in use for something else by then (Far Cry 3: a vertex shader).
-    bool zpd_compare{};
+    // `zpd_earlier`: another result for the block was still to come at the event, which then is no change either.
+    bool zpd_compare{}, zpd_earlier{};
     std::array<u32, 8> zpd_was{};
 };
 
