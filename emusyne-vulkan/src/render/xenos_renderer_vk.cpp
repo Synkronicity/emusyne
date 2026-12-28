@@ -8385,8 +8385,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             return true;
         }
         if ((!direct || direct->put_off) && !picture_out && lazy_encodes && c.keep && !c.encode_now && !c.traced && !verify_encode) {
-            // Kept: put off until something reads the copy; past 8 put off on one copy they run (their pixels held
-            // meanwhile).
+            // Kept: put off until something reads the copy. Past 8 on one copy that hold pixels of their own meanwhile (a
+            // buffer, or a picture since remade) they run; one that reads its destination's picture as it is holds nothing.
             // One left that reads this destination's picture runs before this resolve's pixels go into the picture (the
             // callers copy them there after this).
             // (The same layout: none. What it reads of this resolve's pixels it writes where this resolve's own encode
@@ -8396,7 +8396,13 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 return e.picture == own_picture && (e.pitch != push.pitch || X::texel_bytes_log2((e.info >> 7) & 0x3f) != own_log2 || ((e.info ^ info) & 0x78));
             });
             if (reads_picture && !flush_encodes(cb, slot.pool, made, mem, false, dest, u64{dest} + need)) return false;
-            if (mem.pending.size() >= 8 && !flush_encodes(cb, slot.pool, made, mem, false)) return false;
+            // XBOX360_ENCODES_HELD=n (a test's): past n of any kind.
+            static const size_t most = std::getenv("XBOX360_ENCODES_HELD") ? std::strtoul(std::getenv("XBOX360_ENCODES_HELD"), nullptr, 0) : 0;
+            const auto holds = [&](const deferred_encode &e) {
+                return e.pixels.handle || std::ranges::any_of(parked_pictures, [&](const picture &p) { return p.img.view == e.picture; });
+            };
+            const size_t holding = most ? mem.pending.size() : static_cast<size_t>(std::ranges::count_if(mem.pending, holds));
+            if ((holding >= (most ? most : 8) || mem.pending.size() >= 128) && !flush_encodes(cb, slot.pool, made, mem, false)) return false;
             deferred_encode e;
             e.pixels = r.readback;
             e.stencil = r.stencil;
