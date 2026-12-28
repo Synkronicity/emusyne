@@ -106,13 +106,13 @@ int pit_test() {
     b->write_io(0x20,0x20,1);at(11);
     check(b->cpu.pin_INTR && b->lpc.acknowledge_irq()==0x30,"next timed IRQ0 edge");
     b->write_io(0x43,0,1);check(b->read_io(0x40,1)==5 && b->read_io(0x40,1)==0,"board latch/read path");
-    for(u8 control:{0x74,0xb4}) {fresh();b->write_io(0x43,control,1);check(b->stopped.valid,"unconnected channel enable stops");}
+    for(u8 control:{0x74,0xb4}) {fresh();b->write_io(0x43,control,1);check(b->refusal.valid,"unconnected channel enable stops");}
     fresh();b->write_io(0x43,0x34,1);b->write_io(0x40,1,1);b->write_io(0x40,0,1);
-    check(b->stopped.valid && !b->pit.chip.ch[0].valid_reload,"illegal periodic count1 stops before mutation");
+    check(b->refusal.valid && !b->pit.chip.ch[0].valid_reload,"illegal periodic count1 stops before mutation");
     fresh();b->write_io(0x43,0x31,1);b->write_io(0x40,0xfa,1);b->write_io(0x40,0,1);
-    check(b->stopped.valid && !b->pit.chip.ch[0].valid_reload,"invalid BCD reload stops");
-    fresh();b->write_io(0x43,0x34,2);check(b->stopped.valid && !b->pit.chip.ch[0].configured,"wide access rejected");
-    fresh();b->read_io(0x43,1);check(b->stopped.valid,"write-only control port read stops");
+    check(b->refusal.valid && !b->pit.chip.ch[0].valid_reload,"invalid BCD reload stops");
+    fresh();b->write_io(0x43,0x34,2);check(b->refusal.valid && !b->pit.chip.ch[0].configured,"wide access rejected");
+    fresh();b->read_io(0x43,1);check(b->refusal.valid,"write-only control port read stops");
     std::printf("Xbox/shared PIT checks=%u failures=%u\n",checks,failures);
     return failures?1:0;
 }
@@ -149,7 +149,7 @@ int pit_payload(void *ptr) {
         const u64 gate=(u64(cpu.regs.CS)<<16)|0x00008e0000006000ull;
         std::memcpy(b.ram_data()+0x5000+0x30*8,&gate,8);
         cpu.halted=cpu.shutdown=cpu.pin_INTR=false;cpu.interrupt_inhibit=0;cpu.rf_pending_clear=false;
-        b.stopped={};std::memset(b.ram_data()+0x310000,0,32);
+        b.stopped=b.refusal={};std::memset(b.ram_data()+0x310000,0,32);
         for(u16 port:{0x20,0xa0}) {
             b.lpc.pic[port==0xa0].reset();
             b.write_io(port,0x11,1);b.write_io(port+1,port==0x20?0x30:0x38,1);
@@ -159,7 +159,7 @@ int pit_payload(void *ptr) {
         cpu.native_mask_refresh();
         const auto before=cpu.native_debug().entries_native;
         b.run_cycles(1'000'000);
-        if(!check(!b.stopped.valid && bool(cpu.halted)==halted,"prepare running or halted guest"))return 1;
+        if(!check(!b.refusal.valid && bool(cpu.halted)==halted,"prepare running or halted guest"))return 1;
         if(t.native && !halted && !check(cpu.native_debug().entries_native>before,"native work before IRQ"))return 1;
         cpu.regs.F.IF=0;
         const u32 count=mode==2?100:101; // odd mode3 must keep the full period
@@ -182,7 +182,7 @@ int pit_payload(void *ptr) {
             std::printf("PIT CPU mode=%u halted=%u irqs=%u last=%llu due=%llu late=%lld\n",mode,halted,data[0],
                 (unsigned long long)last,(unsigned long long)due(4),(long long)(last-due(4)));
         if(!check(data[0]==4 && last>=due(4) && last-due(4)<137 &&
-            !b.lpc.pic[0].isr && !cpu.pin_INTR && !b.stopped.valid,
+            !b.lpc.pic[0].isr && !cpu.pin_INTR && !b.refusal.valid,
             "four autonomous IRQ0 edges with bounded latency, EOI and IRET"))return 1;
         if(!check(halted?cpu.halted:data[4]>100,"guest resumes work or returns to HLT"))return 1;
     }

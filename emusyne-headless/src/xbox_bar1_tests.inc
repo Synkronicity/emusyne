@@ -31,7 +31,7 @@ int bar1_payload(void *ptr) {
     const auto initial=cpu.regs;
     const auto check=[&](bool good,const char *name) {
         ++t.checks;
-        if(!good){++t.failures;std::printf("BAR1 %s FAIL ip=%08x stop=%u/%08x\n",name,cpu.regs.EIP,b.stopped.valid,b.stopped.address);}
+        if(!good){++t.failures;std::printf("BAR1 %s FAIL ip=%08x stop=%u/%08x\n",name,cpu.regs.EIP,b.refusal.valid,b.refusal.address);}
         return good;
     };
     const auto get=[&](u32 a){u32 v;std::memcpy(&v,b.ram_data()+a,4);return v;};
@@ -47,7 +47,7 @@ int bar1_payload(void *ptr) {
     config(0xf018,0x00010100);config(0xf020,0xfd00fd00);config(0xf024,0xf3f0f000);
     config(0x10010,0xfd000000);config(0x10014,0xf0000008);
     config(0xf004,2);config(0x10004,2);
-    check(!b.stopped.valid,"configuration");
+    check(!b.refusal.valid,"configuration");
     // Diagnostic replay substitutes bus_ptr; physical alias identity remains
     // owned by the board rather than following that recording/replay bus.
     void *const bus=cpu.bus_ptr;cpu.bus_ptr=&cpu;
@@ -57,11 +57,11 @@ int bar1_payload(void *ptr) {
     // The first pass establishes writable aliases and can finish in CI after
     // demand faults. Re-enter the same program to exercise its compiled owner.
     run(0x17000);
-    check(get(0x300000)==1000 && get(0x300004)==1000 && !b.stopped.valid,
+    check(get(0x300000)==1000 && get(0x300004)==1000 && !b.refusal.valid,
           "first-touch shared load/store");
     b.write_memory(0xf0300000,0,4);
     run(0x17000);
-    check(get(0x300000)==1000 && get(0x300004)==1000 && !b.stopped.valid,"shared hot load/store");
+    check(get(0x300000)==1000 && get(0x300004)==1000 && !b.refusal.valid,"shared hot load/store");
     check((cpu.host_mmu_mapping_flags[0x40000]&3)==3 &&
           cpu.host_mmu_physical_page[0x40000]==0x301,"direct aperture backing");
     check(!t.native || cpu.native_debug().entries_native>0,"native execution");
@@ -92,7 +92,7 @@ int bar1_payload(void *ptr) {
     cpu.native_mask_refresh();b.run_cycles(100'000);
     X86::host_mmu_page_state probe{};
     check(cpu.host_mmu_probe_page(0x40000000,probe) && probe.directory_page==0x1000 &&
-          probe.table_page==0x3000 && probe.physical_page==0x300000 && !b.stopped.valid,"aliased directory/table walk");
+          probe.table_page==0x3000 && probe.physical_page==0x300000 && !b.refusal.valid,"aliased directory/table walk");
     b.write_memory(0xf0001000,0x2007,4);cpu.physical_decode_changed();
     // Canonical backing must not bypass guest page permissions.
     b.write_memory(0xf0003004,0xf0301005,4);cpu.physical_decode_changed();
@@ -157,7 +157,7 @@ int bar1_payload(void *ptr) {
     b.write_memory(0xfe802030,0x1c000,4);b.write_memory(0xfe820804,1,4);
     b.write_memory(0xfe820808,0x55667abc,4);
     run(0x1c004,0,0x320000);
-    check(get(0x320000)==0x55667000 && !b.stopped.valid,"APU DMA invalidates compiled code");
+    check(get(0x320000)==0x55667000 && !b.refusal.valid,"APU DMA invalidates compiled code");
     run(0x19000);check(cpu.host_mmu_mapping_flags[0x40000]&1,"warm before APU PTE write");
     b.write_memory(0xfe802030,0x3000,4);b.write_memory(0xfe820804,0,4);
     const u32 old_pte=get(0x3000);
@@ -182,7 +182,7 @@ int bar1_payload(void *ptr) {
     for(bool user:{true,false}) {
         const auto before=cpu.native_debug().entries_native;
         run(0x1e000,0x40004754,0x330000,0,user);
-        check(!b.stopped.valid && get(0x330000)==0x11223344 && get(0x330004)==0x55667788 &&
+        check(!b.refusal.valid && get(0x330000)==0x11223344 && get(0x330004)==0x55667788 &&
               cpu.regs.ECX==0 && b.gpu.pgraph.rdi.index==0x00ea0038,"RDI reads advance once per access");
         check((!t.native || cpu.native_debug().entries_native>before) && !(cpu.host_mmu_mapping_flags[0x40004]&1),"RDI native MMIO stays fault-backed");
     }
@@ -212,6 +212,6 @@ int bar1_payload(void *ptr) {
     // BAR0 wins an overlapping decode: register pages must never become RAM.
     config(0xf020,0xf000f000);config(0x10010,0xf0000000);
     check(b.ram_backing_address(0xf0001000)==0xf0001000 && !cpu.host_mmu_mapping_flags[0x40000],"BAR0 excluded");
-    check(!b.stopped.valid && !cpu.halted && !cpu.shutdown,"no unexpected stop");
+    check(!b.refusal.valid && !cpu.halted && !cpu.shutdown,"no unexpected stop");
     return 0;
 }

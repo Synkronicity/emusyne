@@ -39,7 +39,7 @@ template<class Check> bool ptimer_tests(XBOX::core &b,Check check) {
     write(0x9200,3);write(0x9210,2);b.next_deadline=100000;write(0x9420,320);write(0x9140,1);write(0x140,1);
     const u64 due=b.gpu_deadline();
     // The alarm is 64.3 ns of board time away: the first board nanosecond at or after it.
-    if(!check(due==65 && b.next_deadline==65 && !b.stopped.valid))return false;
+    if(!check(due==65 && b.next_deadline==65 && !b.refusal.valid))return false;
     b.advance_gpu(due-1);if(!check(!b.gpu.ptimer.pending && !b.gpu.irq()))return false;
     b.advance_gpu(due);
     if(!check(b.gpu.ptimer.pending && b.gpu.irq() && (b.lpc.pic[0].level&0x20) && b.gpu.interrupt_status()==0x100000))return false;

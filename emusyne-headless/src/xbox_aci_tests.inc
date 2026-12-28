@@ -5,15 +5,15 @@ int aci_test() {
     const auto check=[&](bool good,const char *name){++checks;if(!good){++failures;std::printf("ACI FAIL %s\n",name);}};
     ac97_dma_tests(check);
     const auto pci=[&](u32 offset,u32 value){b.write_io(0xcf8,0x80003000|offset,4);b.write_io(0xcfc,value,4);};
-    const auto clear_stop=[&]{b.stopped={};};
+    const auto clear_stop=[&]{b.stopped=b.refusal={};};
     constexpr u32 base=0xfec00000;
     const auto read=[&](u32 offset,u8 width=4){return b.read_memory(base+offset,width);};
     const auto write=[&](u32 offset,u32 value,u8 width=4){b.write_memory(base+offset,value,width);};
     pci(0x18,base);pci(0x10,0xd001);pci(0x14,0xd201);
-    read(0x130);check(b.stopped.valid,"PCI memory gate");clear_stop();
-    b.read_io(0xd230,4);check(b.stopped.valid,"PCI I/O gate");clear_stop();
+    read(0x130);check(b.refusal.valid,"PCI memory gate");clear_stop();
+    b.read_io(0xd230,4);check(b.refusal.valid,"PCI I/O gate");clear_stop();
     pci(4,3);
-    check(read(0x12c)==0 && read(0x130)==0 && !b.stopped.valid,"link held in cold reset");
+    check(read(0x12c)==0 && read(0x130)==0 && !b.refusal.valid,"link held in cold reset");
     check(read(0x7c,2)==0xffff && (read(0x130)&0x8000),"codec read timeout while reset asserted");
     write(0x132,0,2);check(read(0x130)&0x8000,"zero leaves timeout pending");
     write(0x131,0x80,1);check(read(0x130)==0,"byte W1C codec timeout");
@@ -28,7 +28,7 @@ int aci_test() {
     write(0x12c,6);check(read(0x12c)==2 && read(0x7e,2)==0x4c09,"warm reset self-clears");
     write(0x12c,10);check(!(read(0x130)&0x100),"AC-link shutdown clears readiness");
     write(0x12c,2);
-    write(0x5a,1,2);check(b.stopped.valid,"factory test register stays unsupported");clear_stop();
+    write(0x5a,1,2);check(b.refusal.valid,"factory test register stays unsupported");clear_stop();
     for(u32 stream:{0x100u,0x110u,0x120u,0x170u}) {
         check(read(stream+4)==0x10000 && read(stream+8)==0,"reset stream halted, not already completed");
         write(stream,0x12347);write(stream+5,0xff,1);
@@ -37,9 +37,9 @@ int aci_test() {
         check(read(stream+8)==0x1c000000,"aggregate write preserves read-only count and indices");
         write(stream+8,0x1dffffff);
         if(stream==0x100 || stream==0x120) {
-            check(b.stopped.valid && read(stream+8)==0x1c000000,"unimplemented capture start rejects before mutation");clear_stop();
+            check(b.refusal.valid && read(stream+8)==0x1c000000,"unimplemented capture start rejects before mutation");clear_stop();
         } else {
-            check(!b.stopped.valid && read(stream+8)==0x1d000000,"playback run request waits for PCI bus mastering");
+            check(!b.refusal.valid && read(stream+8)==0x1d000000,"playback run request waits for PCI bus mastering");
             write(stream+11,0x1c,1);
         }
     }
@@ -67,20 +67,20 @@ int aci_test() {
     check(read(0x170)==0x12340 && read(0x7c,2)==0x574d,"stream reset leaves sibling and codec alone");
     write(0x130,0x30000);check((read(0x130)&0x30000)==0x30000,"software audio/modem semaphores");
     write(0x132,0,1);check(!(read(0x130)&0x30000),"semaphores use normal writes, not W1C");
-    write(0x12c,0x100002);check(b.stopped.valid && read(0x12c)==2,"unsupported link mode rejects before mutation");clear_stop();
-    read(0x117,2);check(b.stopped.valid,"unaligned stream access stops");clear_stop();
-    read(0x140);check(b.stopped.valid,"unimplemented register range stops");clear_stop();
-    read(0x7c,4);check(b.stopped.valid,"codec is a 16-bit register endpoint");clear_stop();
-    read(0x17c);check(b.stopped.valid,"unmeasured setup reset read remains unsupported");clear_stop();
-    write(0x17c,0x02000002);check(!b.stopped.valid && read(0x17c)==0x02000002,"S/PDIF channel status for AC-3 (non-audio) retained");
-    write(0x17c,0x02000000);check(!b.stopped.valid && read(0x17c)==0x02000000,"S/PDIF channel status for PCM retained");
-    write(0x17c,2,1);check(b.stopped.valid && read(0x17c)==0x02000000,"unmeasured setup byte write rejected");clear_stop();
+    write(0x12c,0x100002);check(b.refusal.valid && read(0x12c)==2,"unsupported link mode rejects before mutation");clear_stop();
+    read(0x117,2);check(b.refusal.valid,"unaligned stream access stops");clear_stop();
+    read(0x140);check(b.refusal.valid,"unimplemented register range stops");clear_stop();
+    read(0x7c,4);check(b.refusal.valid,"codec is a 16-bit register endpoint");clear_stop();
+    read(0x17c);check(b.refusal.valid,"unmeasured setup reset read remains unsupported");clear_stop();
+    write(0x17c,0x02000002);check(!b.refusal.valid && read(0x17c)==0x02000002,"S/PDIF channel status for AC-3 (non-audio) retained");
+    write(0x17c,0x02000000);check(!b.refusal.valid && read(0x17c)==0x02000000,"S/PDIF channel status for PCM retained");
+    write(0x17c,2,1);check(b.refusal.valid && read(0x17c)==0x02000000,"unmeasured setup byte write rejected");clear_stop();
     check(b.read_io(0xd27c,4)==0x02000000,"Xbox setup word shares I/O alias");
     check(!pcm.irq() && !spdif.irq(),"setup word does not manufacture stream completion");
     pci(0x18,0xfed00000);
-    check(b.read_memory(0xfed00130,4)==0x100 && !b.stopped.valid,"relocated MMIO keeps link state");
-    read(0x130);check(b.stopped.valid,"old MMIO BAR no longer decodes");clear_stop();
-    pci(4,2);b.read_io(0xd230,4);check(b.stopped.valid,"I/O can be disabled independently of MMIO");clear_stop();
+    check(b.read_memory(0xfed00130,4)==0x100 && !b.refusal.valid,"relocated MMIO keeps link state");
+    read(0x130);check(b.refusal.valid,"old MMIO BAR no longer decodes");clear_stop();
+    pci(4,2);b.read_io(0xd230,4);check(b.refusal.valid,"I/O can be disabled independently of MMIO");clear_stop();
     b.reset();
     check(!b.aci.link.control && !b.aci.link.sticky_status && !b.aci.link.semaphore &&
           !b.aci_pci.command && !b.aci.interrupt_summary() && !b.aci.setup_17c_written,"board reset clears link and pending stream sources");

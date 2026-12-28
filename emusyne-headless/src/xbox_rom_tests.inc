@@ -23,13 +23,13 @@ int rom_payload(void *ptr) {
         if(!self) {
             // Cache the old ROM instructions before switching from a RAM block.
             b.run_cycles(100'000);
-            if(!check(cpu.regs.EBX==0x11111111 && b.mcpx_visible && !b.stopped.valid))return 1;
+            if(!check(cpu.regs.EBX==0x11111111 && b.mcpx_visible && !b.refusal.valid))return 1;
             cpu.regs.EIP=0x20000;
             put(0x20000+21,entry); // MOV EAX,target after the disable OUT
             cpu.native_mask_refresh();
         }
         b.run_cycles(100'000);
-        if(!check(!b.stopped.valid && !cpu.halted && !cpu.shutdown && !b.mcpx_visible &&
+        if(!check(!b.refusal.valid && !cpu.halted && !cpu.shutdown && !b.mcpx_visible &&
                   cpu.regs.EBX==0x22222222))return 1;
         for(u32 n=0;n<512;++n)
             if(!check(b.read_memory(0xfffffe00+n,1)==b.flash[0x3fe00+n]))return 1;

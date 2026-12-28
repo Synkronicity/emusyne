@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <mutex>
+#include <set>
+#include <utility>
 
 namespace XBOX {
 void DIAGNOSTICS::say_guest_exceptions(bool kernel_restarted) {
@@ -155,6 +158,38 @@ void DIAGNOSTICS::watch_kernel_launches() {
     if (launch != watch.last_launch && launch) report_launch(launch);
     watch.last_tick = tick;
     watch.last_launch = launch;
+}
+
+static const char *kind_name(access_kind kind) {
+    switch (kind) {
+        case access_kind::memory_read: return "a read of memory address";
+        case access_kind::memory_write: return "a write to memory address";
+        case access_kind::io_read: return "a read of I/O port";
+        case access_kind::io_write: return "a write to I/O port";
+        case access_kind::device_transfer: return "a device transfer at";
+        case access_kind::smc_boot: return "the SMC's boot handshake, register";
+        case access_kind::cpu_config: return "a CPU setting, MSR";
+        case access_kind::pm_event: return "a power management event (SMI) at";
+        case access_kind::dsp_execution: return "an audio DSP's program at";
+        case access_kind::voice_execution: return "an audio voice's record at";
+    }
+    return "an access at";
+}
+
+// Each kind and address once, from the CPU's thread or the APU's.
+void DIAGNOSTICS::report_refused(const stop_record &record) const {
+    static std::mutex lock;
+    static std::set<std::pair<u8, u32>> said;
+    std::lock_guard guard(lock);
+    if (said.size() >= 256 || !said.emplace(static_cast<u8>(record.kind), record.address).second) return;
+    fprintf(stderr, "\n[unmodelled] Xbox: nothing here answers %s %08x, %u bytes, value %08x; the game goes on (frame %llu, EIP %08x)\n",
+            kind_name(record.kind), record.address, record.width, record.value, static_cast<unsigned long long>(bus->frames), record.eip);
+}
+
+void DIAGNOSTICS::report_stop(const stop_record &record) const {
+    fprintf(stderr, "\n[xbox] THE MACHINE STOPPED at frame %llu: %s %08x, value %08x, EIP %08x. The game stays frozen until it is "
+            "started again: please report it with this log\n", static_cast<unsigned long long>(bus->frames), kind_name(record.kind),
+            record.address, record.value, record.eip);
 }
 
 void DIAGNOSTICS::watch_stuck_guest() {

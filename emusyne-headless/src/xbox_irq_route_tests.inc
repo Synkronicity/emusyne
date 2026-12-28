@@ -57,9 +57,9 @@ int irq_route_test() {
     write(0x6a,3,1);check(pins()==8 && b->cpu.pin_INTR,"reenabling retains live source level");
     write(0x6a,0,1);check(!pins() && !b->cpu.pin_INTR,"zero disabled profile");
     const auto prior=b->lpc.irq_routes;
-    write(0x6a,2,1);check(b->stopped.valid && b->lpc.irq_routes.external==prior.external,"cascade routing stops before mutation");
-    init();write(0x6a,0x80,1);check(b->stopped.valid && !b->lpc.irq_routes.external,"unknown external encoding stops");
-    init();write(0x64,0x01000b0c);check(b->stopped.valid && !b->lpc.irq_routes.system,"unknown system control bits stop");
+    write(0x6a,2,1);check(b->refusal.valid && b->lpc.irq_routes.external==prior.external,"cascade routing stops before mutation");
+    init();write(0x6a,0x80,1);check(b->refusal.valid && !b->lpc.irq_routes.external,"unknown external encoding stops");
+    init();write(0x64,0x01000b0c);check(b->refusal.valid && !b->lpc.irq_routes.system,"unknown system control bits stop");
     init();b->write_io(0xcf8,0x8000103c,4);b->write_io(0xcfc,7,1);
     write(0x6c,1);b->lpc.set_device_irq(source::usb0,true);
     check(pins()==2,"PCI Interrupt Line byte does not change routing");

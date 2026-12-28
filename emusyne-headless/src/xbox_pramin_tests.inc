@@ -26,12 +26,12 @@ template<class Check> bool gpu_instance_tests(XBOX::core &b,Check check) {
     write(0xfd70ffc0,0x01020304);write(0xf3ff0000,0xffffffff);
     if(!check(read(0xfd70ffc0)==0x01020304 && read(0xf3ff0000)==0x01020304 && b.ram_backing_address(0xf3ff0000)==0xf3ff0000 && b.ram_backing_address(0xf3fef000)==0x3fef000))return false;
     if(!check(!b.gpu.write(0x100214,4,2) && read(0xfd100214)==1 && !b.gpu.write(0x100214,1,0)))return false;
-    b.read_memory(0xfd7fffff,2);if(!check(b.stopped.valid))return false;b.stopped={};
-    b.write_memory(0xfd7fffff,0,2);if(!check(b.stopped.valid))return false;b.stopped={};
+    b.read_memory(0xfd7fffff,2);if(!check(b.refusal.valid))return false;b.stopped=b.refusal={};
+    b.write_memory(0xfd7fffff,0,2);if(!check(b.refusal.valid))return false;b.stopped=b.refusal={};
     if(!check(read(0xfd7ffffc)==0x98765432))return false;
     write(0xfd100214,0);write(0xf3ff0000,0xabcdef12);
     if(!check(read(0xfd70ffc0)==0xabcdef12 && b.ram_backing_address(0xf3ff0000)==0x3ff0000))return false;
     write(0xfd100214,1);write(0xfd000200,NVxx::regs::engine_mask&~NVxx::regs::engine_fb);
-    if(!check(!b.gpu.pfb.protection && read(0xfd70ffc0)==0xabcdef12 && !b.stopped.valid))return false;
+    if(!check(!b.gpu.pfb.protection && read(0xfd70ffc0)==0xabcdef12 && !b.refusal.valid))return false;
     b.reset();return check(!b.gpu.pfb.protection);
 }

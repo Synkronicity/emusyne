@@ -92,17 +92,17 @@ int rtc_test() {
     fresh();b->write_io(0x70,0x8b,1);check(b->rtc.chip.index==11 && b->rtc.clock.nmi_disabled,"NMI mask is separate from index");
     bw(0x40,0xa5);b->reset();check(br(0x40)==0xa5,"board reset retains CMOS bytes");
     for(u8 value:{0x03,0x0a}) {
-        fresh();bw(11,value);check(b->stopped.valid && b->rtc.chip.ram[11]==2,"unsupported DSE/SQWE stops before mutation");
+        fresh();bw(11,value);check(b->refusal.valid && b->rtc.chip.ram[11]==2,"unsupported DSE/SQWE stops before mutation");
     }
-    fresh();b->write_io(0x70,10,2);check(b->stopped.valid && b->rtc.chip.index==0,"unsupported wide index write");
-    fresh();b->read_io(0x70,1);check(b->stopped.valid,"unverified chipset index read stops");
+    fresh();b->write_io(0x70,10,2);check(b->refusal.valid && b->rtc.chip.index==0,"unsupported wide index write");
+    fresh();b->read_io(0x70,1);check(b->refusal.valid,"unverified chipset index read stops");
     fresh();b->write_io(0x72,0x10,1);b->write_io(0x73,0xa5,1);
-    check(!b->stopped.valid && b->rtc.chip.index==0x10 && br(0x10)==0xa5,"72/73 pair aliases the CMOS index/data registers");
+    check(!b->refusal.valid && b->rtc.chip.index==0x10 && br(0x10)==0xa5,"72/73 pair aliases the CMOS index/data registers");
     b->write_io(0x70,0x10,1);check(b->read_io(0x73,1)==0xa5,"reads through either data port share CMOS bytes");
     // The kernel writes and checks its clock-valid pattern (55h/AAh over 10h-6Fh and 80h-FFh) by
     // index through 72h, all eight bits, and data through 71h: 8Bh is a CMOS byte, not register B.
     fresh();b->write_io(0x70,0x0b,1);b->write_io(0x72,0x8b,1);b->write_io(0x71,0x55,1);
-    check(!b->stopped.valid && b->rtc.chip.index==0x8b && b->rtc.chip.ram[0x8b]==0x55 && b->rtc.chip.ram[11]==2,"72h selects any of the 256 bytes");
+    check(!b->refusal.valid && b->rtc.chip.index==0x8b && b->rtc.chip.ram[0x8b]==0x55 && b->rtc.chip.ram[11]==2,"72h selects any of the 256 bytes");
     check(b->read_io(0x71,1)==0x55 && !b->rtc.clock.nmi_disabled,"71h reads it back; 72h leaves the NMI mask");
     b->write_io(0x72,0x0b,1);check(b->read_io(0x71,1)==2,"72h below 80h reaches the registers");
     // Setting the clock sets the century in 7Fh too, BCD like the rest: 2026-10-10 14:25:40 UTC.
@@ -145,7 +145,7 @@ int rtc_payload(void *ptr) {
         const u64 gate=(u64(cpu.regs.CS)<<16)|0x00008e0000006000ull;
         std::memcpy(b.ram_data()+0x5000+0x38*8,&gate,8);
         cpu.halted=cpu.shutdown=cpu.pin_INTR=false;cpu.interrupt_inhibit=0;cpu.rf_pending_clear=false;
-        b.stopped={};std::memset(b.ram_data()+0x310000,0,32);
+        b.stopped=b.refusal={};std::memset(b.ram_data()+0x310000,0,32);
         for(u16 port:{0x20,0xa0}) {
             b.lpc.pic[port==0xa0].reset();
             b.write_io(port,0x11,1);b.write_io(port+1,port==0x20?0x30:0x38,1);
@@ -156,7 +156,7 @@ int rtc_payload(void *ptr) {
         cpu.native_mask_refresh();
         const auto before=cpu.native_debug().entries_native;
         b.run_cycles(1'000'000);
-        if(!check(!b.stopped.valid && bool(cpu.halted)==halted,"prepare running or halted guest"))return 1;
+        if(!check(!b.refusal.valid && bool(cpu.halted)==halted,"prepare running or halted guest"))return 1;
         if(t.native && !halted && !check(cpu.native_debug().entries_native>before,"native work before IRQ"))return 1;
         b.write_io(0x70,12,1);b.read_io(0x71,1);
         bw(10,0x23);bw(11,0x42);cpu.regs.F.IF=1;
@@ -174,7 +174,7 @@ int rtc_payload(void *ptr) {
             std::printf("RTC CPU halted=%u irqs=%u last=%llu due=%llu late=%lld\n",halted,data[0],
                 (unsigned long long)last,(unsigned long long)due(4),(long long)(last-due(4)));
         if(!check(data[0]==4 && (data[3]&0xff)==0xc0 && last>=due(4) && last-due(4)<137 &&
-            !b.lpc.pic[0].isr && !b.lpc.pic[1].isr && !cpu.pin_INTR && !b.stopped.valid,
+            !b.lpc.pic[0].isr && !b.lpc.pic[1].isr && !cpu.pin_INTR && !b.refusal.valid,
             "four autonomous periodic IRQs with C read, EOIs and IRET"))return 1;
         if(!check(halted?cpu.halted:data[4]>100,"guest resumes work or returns to HLT"))return 1;
     }

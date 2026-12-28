@@ -56,6 +56,13 @@ bool core::drain(bool bus_master, u32 sge_table, void *context, bool (*write_wor
     if ((running & 0xe0) || (running & 0x1007) != 0x1007) return true;
     for (u32 taken = 0; taken < drain_limit && __atomic_load_n(&count, __ATOMIC_ACQUIRE); ++taken) {
         const auto [method, parameter] = commands[head];
+        const auto take = [&] {
+            decoded_method = method;
+            decoded_parameter = parameter;
+            head = (head + 1) % ring;
+            __atomic_sub_fetch(&count, 1, __ATOMIC_RELEASE);
+        };
+        const auto refuse = [&] { take(); return false; }; // it leaves the queue: the ones behind it still run
         if (VOICE::core::accepts(method, parameter)) {
             if (VOICE::core::needs_memory(method) && !bus_master) return true;
             // VOICE_OFF writes no notifier and raises no event: the voice's end reaches the driver
@@ -64,27 +71,27 @@ bool core::drain(bool bus_master, u32 sge_table, void *context, bool (*write_wor
             // lists itself. Given an SSL-done notifier, its DPC would complete the list as played, refill
             // it and start the voice again, and that start waits in the DPC for the removal, which the
             // trap handler holds off while the DPC runs.
-            if (!voices.command(method, parameter, voice_table, context, read_word, write_word)) return false;
+            if (!voices.command(method, parameter, voice_table, context, read_word, write_word)) return refuse();
         } else if (method == 0x808) {
             if (!bus_master) return true;
             // Eight-byte VPSGE entries; only the page-address DWORD is written.
             const u64 destination = static_cast<u64>(sge_table) + static_cast<u64>(input_sge) * 8;
-            if (!write_word || !write_word(context, destination, parameter & 0xfffff000)) return false;
+            if (!write_word || !write_word(context, destination, parameter & 0xfffff000)) return refuse();
         } else if (method == 0x190) ssl_base = parameter;
         else if (method >= 0x600 && method < 0x800) {
             // A segment's sample offset or its length word (count, container size, samples per
             // block, stereo) goes into the SSL table for the stream voice that plays it.
             if (!bus_master) return true;
             const u64 destination = static_cast<u64>(ssl_table) + static_cast<u64>(ssl_base) * 8 + (method - 0x600);
-            if (!ssl_table || !write_word || !write_word(context, destination, parameter)) return false;
+            if (!ssl_table || !write_word || !write_word(context, destination, parameter)) return refuse();
         } else if (method == 0x160) hrtf_entry = parameter;
         else if (method >= 0x400 && method < 0x440) {
             if (!bus_master) return true;
             const u64 destination = static_cast<u64>(hrtf_table) + static_cast<u64>(hrtf_entry) * 64 + (method - 0x400);
-            if (!hrtf_table || !write_word || !write_word(context, destination, parameter)) return false;
+            if (!hrtf_table || !write_word || !write_word(context, destination, parameter)) return refuse();
         } else if (method == 0x1800) output_sge = parameter;
         else if (method == 0x1808) {
-            if (output_sge >= output_pages.size()) return false;
+            if (output_sge >= output_pages.size()) return refuse();
             output_pages[output_sge] = parameter & 0xfffff000;
             output_pages_written |= 1u << output_sge;
         } else if (method >= 0x1000 && method < 0x1020) {
@@ -101,10 +108,7 @@ bool core::drain(bool bus_master, u32 sge_table, void *context, bool (*write_wor
             boot_methods[n] = parameter;
             boot_methods_written |= 1u << n;
         }
-        decoded_method = method;
-        decoded_parameter = parameter;
-        head = (head + 1) % ring;
-        __atomic_sub_fetch(&count, 1, __ATOMIC_RELEASE);
+        take();
     }
     return true;
 }

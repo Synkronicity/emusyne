@@ -75,7 +75,7 @@ int mtrr_payload(void *ptr) {
         b.run_cycles(20'000);
         u32 saved{},error{};std::memcpy(&saved,b.ram_data()+0x310000,4);
         std::memcpy(&error,b.ram_data()+0x310004,4);
-        const bool good=!b.stopped.valid && !cpu.halted &&
+        const bool good=!b.refusal.valid && !cpu.halted &&
             cpu.regs.EBP==(valid?9:8) && saved==(valid?0xffffffff:entry+1) &&
             error==(valid?0xffffffff:0) &&
             (valid || (cpu.mtrr==before && cpu.pat==before_pat && cpu.apic_base==before_apic &&
@@ -95,7 +95,7 @@ int mtrr_payload(void *ptr) {
         b.run_cycles(2'000'000);
         u32 features{};std::memcpy(&features,b.ram_data()+0x310008,4);
         const auto entries=cpu.native_debug().entries_native-before;
-        const bool good=!b.stopped.valid && bool(features&(1u<<9))==expected && (!t.native || entries);
+        const bool good=!b.refusal.valid && bool(features&(1u<<9))==expected && (!t.native || entries);
         if(!check(good))std::printf("APIC CPUID expected=%u features=%x native=%u entries=%llu FAIL\n",
             expected,features,t.native,(unsigned long long)entries);
         return good;
@@ -190,7 +190,7 @@ int mtrr_payload(void *ptr) {
         const u32 address=0x302000+index*4096;
         u32 data{},pte{};std::memcpy(&data,b.ram_data()+address,4);
         std::memcpy(&pte,b.ram_data()+0x2000+(address>>12)*4,4);
-        if(!check(!b.stopped.valid && !cpu.halted && data==0x50607081+index &&
+        if(!check(!b.refusal.valid && !cpu.halted && data==0x50607081+index &&
                   pte==(address|0x67|((index&3)<<3)|((index&4)<<5))))return 1;
     }
     // A full flush must revoke inactive cached address spaces too. Build two
@@ -206,7 +206,7 @@ int mtrr_payload(void *ptr) {
     // Successful writes serialize even when rewriting the same register value.
     if(!access(0x2ff,0x806,true,true) || !access(0x2ff,0x806,true,true))return 1;
     setup(0x19300);b.run_cycles(100'000);
-    if(!check(!b.stopped.valid && !cpu.halted && cpu.regs.EBX==0x22222222)) {
+    if(!check(!b.refusal.valid && !cpu.halted && cpu.regs.EBX==0x22222222)) {
         std::printf("MTRR translation refresh ebx=%08x ip=%08x FAIL\n",cpu.regs.EBX,cpu.regs.EIP);return 1;
     }
     // CPU reset restores enable/BSP/base; an active relocation must stop at
@@ -215,15 +215,15 @@ int mtrr_payload(void *ptr) {
     if(!check(cpu.apic_base.value==0xfee00900 && cpu.apic_present))return 1;
     setup(0x19000);cpu.regs.ECX=0x1b;cpu.regs.EAX=0x00200900;cpu.regs.EDX=0;
     b.run_cycles(20'000);
-    if(!check(b.stopped.valid && b.stopped.kind==XBOX::access_kind::cpu_config &&
-              b.stopped.address==0x1b && cpu.regs.EBP==8 && cpu.apic_base.value==0x00200900)) {
+    if(!check(b.refusal.valid && b.refusal.kind==XBOX::access_kind::cpu_config &&
+              b.refusal.address==0x1b && cpu.regs.EBP==8 && cpu.apic_base.value==0x00200900)) {
         std::printf("APIC relocation stopped=%u kind=%u address=%x retired=%u ip=%x base=%08x FAIL\n",
-            b.stopped.valid,unsigned(b.stopped.kind),b.stopped.address,cpu.regs.EBP,cpu.regs.EIP,cpu.apic_base.value);
+            b.refusal.valid,unsigned(b.refusal.kind),b.refusal.address,cpu.regs.EBP,cpu.regs.EIP,cpu.apic_base.value);
         return 1;
     }
     // The existing PC profile has no APIC. Reset it as a separate fixture;
     // native CPUID must keep the bit clear and MSR access must still fault.
-    b.stopped={};cpu.apic_present=false;cpu.reset();
+    b.stopped=b.refusal={};cpu.apic_present=false;cpu.reset();
     if(!apic_feature(false) || !access(0x1b,0x123456789abcdef0ull,false,false) ||
        !access(0x1b,0xfee00900,true,false))return 1;
     cpu.apic_present=true;cpu.reset();

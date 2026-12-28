@@ -33,12 +33,12 @@ template<class Check> bool gpu_irq_tests(XBOX::core &b,Check check) {
     write(0x600100,0xfffffffe);if(!check(b.gpu.irq() && read(0x600100)==1))return false;
     write(0x600100,0xffffffff);if(!check(!b.gpu.irq() && !read(0x600100)))return false;
     write(0x600140,0xffffffff);write(0x140,0xffffffff);
-    if(!check(read(0x600140)==1 && read(0x140)==3 && !b.stopped.valid))return false;
+    if(!check(read(0x600140)==1 && read(0x140)==3 && !b.refusal.valid))return false;
     for(u32 offset:{0x101u,0x144u,0x600104u,0x600144u}) {
-        read(offset);if(!check(b.stopped.valid))return false;b.stopped={};
+        read(offset);if(!check(b.refusal.valid))return false;b.stopped=b.refusal={};
     }
     b.write_memory(0xfd600140,0,1);
-    if(!check(!b.stopped.valid && b.gpu.pcrtc.enable==0 &&
+    if(!check(!b.refusal.valid && b.gpu.pcrtc.enable==0 &&
               b.read_memory(0xfd600140,1)==0))return false;
     b.reset();if(!check(!b.gpu.irq() && !b.gpu.interrupt_status() && !b.lpc.device_irqs.IF))return false;
     // Free-running vblank producer: one latch per NTSC frame (60000/1001 Hz), delivered on

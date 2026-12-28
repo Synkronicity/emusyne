@@ -11,6 +11,10 @@ namespace XBOX {
 struct core;
 
 enum class access_kind : u8 { memory_read, memory_write, io_read, io_write, device_transfer, smc_boot, cpu_config, pm_event, dsp_execution, voice_execution };
+// Those the machine goes on from (core::fail).
+constexpr bool refused(access_kind kind) {
+    return kind != access_kind::smc_boot && kind != access_kind::cpu_config && kind != access_kind::dsp_execution;
+}
 struct stop_record {
     bool valid{};
     access_kind kind{};
@@ -75,6 +79,8 @@ struct DIAGNOSTICS {
     void report_launch(u32 launch);
     [[nodiscard]] u32 ram_dword(u32 at) const;
     void say_guest_exceptions(bool kernel_restarted);
+    void report_refused(const stop_record &record) const;
+    void report_stop(const stop_record &record) const;
     void watch_stuck_guest();
     void report_stuck_guest();
 #if defined(XBOX_DIAG)

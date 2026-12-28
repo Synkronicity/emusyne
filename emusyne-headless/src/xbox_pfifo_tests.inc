@@ -38,7 +38,7 @@ template<class Check> bool gpu_fifo_tests(XBOX::core &b,Check check) {
     // Off: its registers read 0 (pbkit's interrupt handler reads DEBUG_0 there), its writes are refused.
     if(!check(b.gpu.read(0x2100,4,value) && value==0 && !b.gpu.write(0x2210,4,0) && !b.gpu.write(0x3210,4,0)))return false;
     write(0x200,engine_mask);
-    if(!check(read(0x2100)==0 && !b.gpu.read(0x2210,4,value) && !b.stopped.valid))return false;
+    if(!check(read(0x2100)==0 && !b.gpu.read(0x2210,4,value) && !b.refusal.valid))return false;
     write(0x2210,0x03000100);write(0x200,engine_mask);
     if(!check(read(0x2210)==0x03000100))return false;
     b.reset();if(!check(!fifo.configured && !fifo.pending && !fifo.enable && !b.gpu.irq()))return false;

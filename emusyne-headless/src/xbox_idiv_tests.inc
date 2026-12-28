@@ -51,7 +51,7 @@ int idiv_payload(void *ptr) {
                 (ax&0xffff0000u)|((u32(remainder)&255)<<8)|(u32(quotient)&255);
             const u32 result_dx=word?(dx&0xffff0000u)|(u32(remainder)&0xffff):dx;
             u32 saved{};std::memcpy(&saved,b.ram_data()+0x310000,4);++t.checks;
-            if(b.stopped.valid || cpu.regs.EBP!=8 || saved!=(fault?entry+1:0) ||
+            if(b.refusal.valid || cpu.regs.EBP!=8 || saved!=(fault?entry+1:0) ||
                cpu.regs.EAX!=(fault?ax:result_ax) || cpu.regs.EDX!=(fault?dx:result_dx)) {
                 ++t.failures;
                 std::printf("IDIV width=%u memory=%u dividend=%lld divisor=%lld fault=%u ip=%x saved=%x ax=%x dx=%x prefix=%u FAIL\n",
