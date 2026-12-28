@@ -3186,7 +3186,6 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
     static const bool tiles_log = std::getenv("XBOX360_SYNC_TILES") != nullptr;
     std::map<u64, std::pair<u32, u32>> tile_counts;
     const VkImageAspectFlags aspect = t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    bool words_came = false; // this time, EDRAM's words to a depth target (target::words)
     for (u32 ty = static_cast<u32>(y0) / th; ty * th < static_cast<u32>(y1); ++ty)
         for (u32 tx = static_cast<u32>(x0) / tw; tx * tw < static_cast<u32>(x1) && tx < per_row; ++tx) {
             const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
@@ -3308,8 +3307,6 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             }
             if (tiles_log) ++tile_counts[from].first;
             if (t.depth && (colour_bits || u.words())) {
-                if (!words_came && t.words_equal) --t.words_equal;
-                words_came = true;
                 const i32 ex = static_cast<i32>(dx + std::min(tw, t.width - dx)), ey = static_cast<i32>(dy + std::min(th, t.height - dy));
                 if (!t.words()) t.words_x0 = static_cast<i32>(dx), t.words_y0 = static_cast<i32>(dy), t.words_x1 = ex, t.words_y1 = ey;
                 t.words_x0 = std::min(t.words_x0, static_cast<i32>(dx)), t.words_y0 = std::min(t.words_y0, static_cast<i32>(dy));
@@ -3834,7 +3831,7 @@ void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators,
 bool xenos_renderer::depth_rounds(const X::render_command &c, const target *zt) const {
     if (!zt || !zt->words()) return false;
     const u32 dc = c.reg(CTX::RB_DEPTHCONTROL), test = (dc >> 4) & 7;
-    if (!(dc & 2) || !(test == 2 || test == 5 || ((dc & 4) && zt->words_equal)) || c.flat) return false;
+    if (!(dc & 2) || !(test == 2 || test == 5 || ((dc & 4) && zt->words_equal(batch_number))) || c.flat) return false;
     if (zt->samples == VK_SAMPLE_COUNT_1_BIT) return true;
     report_unmodelled("xenos renderer", "a draw testing for equal depth, or writing depth, among depths that came back from EDRAM's words in a multisampled "
                                         "target: its own not rounded as those are (it would take a run of the pixel shader for each sample)", zt->msaa);
@@ -10245,7 +10242,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             pipeline_async = false;
         }
         rounded_draws += rounds;
-        if (const u32 test = (c.reg(CTX::RB_DEPTHCONTROL) >> 4) & 7; rounds && (test == 2 || test == 5)) zt->words_equal = target::WORDS_EQUAL_LASTS;
+        if (const u32 test = (c.reg(CTX::RB_DEPTHCONTROL) >> 4) & 7; rounds && (test == 2 || test == 5)) zt->words_equal_at = batch_number;
         if (current_formats != own_formats) {
             bool waiting = false;
             if (interpreted) {
