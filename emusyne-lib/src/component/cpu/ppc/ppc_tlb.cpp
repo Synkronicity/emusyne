@@ -61,6 +61,8 @@ const bool victims_on = [] {
 // A writer of the shared TLB (tlb_commit, tlb_invalidate): the writers' lock, then the sequence made
 // odd for the time of the write and even again after it, so a lookup on another host thread sees
 // a whole entry or tries again.
+// (No other lock is taken while it is held: a machine may look an address up under a lock of its own, as the 360's
+// translation_stands does under the host memory layer's. What a change means elsewhere is queued and sent after: send_tlb_notices.)
 struct tlb_writer {
     core_shared::tlb_sync_state &s;
     explicit tlb_writer(core_shared::tlb_sync_state &state) : s(state) {

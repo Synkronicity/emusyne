@@ -2742,9 +2742,17 @@ void core::setup_ci() {
     // audio driver polls them). Found by the access's translation now; forgotten at any change.
     m.native_io = [](void *opaque, PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s) {
         auto *self = static_cast<core *>(opaque);
-        if (!self->native_register(c, ea, size, store, s)) return false;
-        for (u32 r = 0; r < s.count; ++r) self->note_spec_page(c, s.ea + u64{r} * s.ea_stride);
-        return true;
+        // (The pages are looked up a second time for the note. Where the core's other thread wrote the TLB meanwhile, the note may
+        // name a place the cell was not made for: made again. A write after the second look finds the note: mapping_changed.)
+        for (u32 tries = 0; tries < 4; ++tries) {
+            const u32 *const step = &c.shared->tlb_sync.sequence, was = __atomic_load_n(step, __ATOMIC_ACQUIRE);
+            s = {};
+            if (!self->native_register(c, ea, size, store, s)) return false;
+            for (u32 r = 0; r < s.count; ++r) self->note_spec_page(c, s.ea + u64{r} * s.ea_stride);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (__atomic_load_n(step, __ATOMIC_ACQUIRE) == was) return true;
+        }
+        return false;
     };
     m.code_page = [](void *opaque, PPC::core &, u64 ea, u32 &physical) {
         auto *self = static_cast<core *>(opaque);
@@ -2771,8 +2779,12 @@ void core::setup_ci() {
             report_unmodelled("xbox360 memory", "32-bit code with instruction translation off after the boot: traces built translated are not told apart from its own");
         return PPC::host_mmu::select_context(key) ? PPC::host_mmu::aperture() : nullptr;
     };
-    m.publish = [](void *, u32 ea, u32 physical, void *p) {
-        return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
+    m.publish = [](void *opaque, u32 ea, u32 physical, void *p) {
+        return PPC::host_mmu::publish_if(PPC::host_mmu::HOT_BANK, ea, physical, p, [](void *o, u32 linear, u32 at) {
+            auto *self = static_cast<core *>(o);
+            const u64 pc = self->cpu().regs.pc; // (what is published is the block at the PC)
+            return static_cast<u32>(pc) != linear || self->translation_stands(pc, access::fetch, at);
+        }, opaque) != nullptr;
     };
     m.window = [](void *) -> u8 * { return PPC::host_mmu::window(); };
     // Translated 32-bit code, the kernel up (code_mapping_changed): titles' and the kernel's. The hypervisor's is 64-bit, much of it
@@ -2820,6 +2832,7 @@ void core::setup_ci() {
         // the access, which puts them into RAM first (bytes_at), outside the CI's lock.
         if (self->kept_page(static_cast<u32>(t.physical))) return false;
         physical = static_cast<u32>(t.physical);
+        self->map_epoch[self->cpu().regs.pir] = t.epoch;
         return true;
     };
     // A storage interrupt native code's access raises, taken at the site (core::data_fault): the fault handler delivers it and
@@ -2843,9 +2856,16 @@ void core::setup_ci() {
     // Not a page marked kept since data_page looked (mark_kept marks it, then revokes its mappings): mapped after that
     // revoke, the CPU's stores went past the trap, and the resolve's release put its older bytes over them.
     m.map = [](void *opaque, u32 linear, u32 physical, bool write) {
+        struct asked {
+            core *self;
+            u32 linear;
+            bool write;
+        } what{static_cast<core *>(opaque), linear, write};
         return PPC::host_mmu::map_page_if(linear, physical, write, [](void *o, u32 at) {
-            return !static_cast<core *>(o)->kept_page(at);
-        }, opaque);
+            const auto &[self, ea, store] = *static_cast<asked *>(o);
+            return !self->kept_page(at) && (self->map_epoch[self->cpu().regs.pir] == self->xlat_epoch.load(std::memory_order_acquire) ||
+                                            self->translation_stands(ea, store ? access::write : access::read, at));
+        }, &what);
     };
     m.invalidate_code = [](void *, u32 page) { PPC::host_mmu::invalidate_code(page); };
     m.io_read = [](void *opaque, PPC::core &, u64 ea, u32 size, u64 &value) {
@@ -4207,6 +4227,8 @@ void core::print_generation_causes(const std::array<u64, GEN_CAUSES> *from, doub
     }
     if (any) std::fprintf(stderr, "%s\n", line);
     if (!from) {
+        std::fprintf(stderr, "[xbox360] TLB entry changes taken page by page: %llu; %llu mappings refused as the core's other thread had changed their translation\n",
+                     static_cast<unsigned long long>(precise_tlb_changes), static_cast<unsigned long long>(translations_overtaken.load()));
         static constexpr const char *regs[3] = {"LPCR", "LPIDR", "HID6"};
         for (u32 r = 0; r < 3; ++r)
             if (const u64 same = context_writes[r][0].load(), changed = context_writes[r][1].load(); same || changed)
@@ -4225,7 +4247,6 @@ void core::report_stop() {
     if (!census.empty()) print_census();
     if (ci_enabled) ci.print_stats();
     print_host_calls();
-    std::fprintf(stderr, "[xbox360] TLB entry changes taken page by page: %llu\n", static_cast<unsigned long long>(precise_tlb_changes));
     print_generation_causes(nullptr, 0);
     const auto &r = cpu().regs;
     std::fprintf(stderr, "[xbox360] thread %u stopped after %llu of its instructions (%llu cycles in all): %s\n", r.pir,

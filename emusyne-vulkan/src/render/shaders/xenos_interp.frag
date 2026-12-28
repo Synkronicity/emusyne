@@ -1,8 +1,8 @@
 #version 450
 // Xenos's pixel shader interpreter (xenos_interp.glsl): the draw's pixel shader run from its steps in
 // the steps buffer (push constants program.z, program.w), for a draw whose own pipeline is still being
-// built. Otherwise as xenos.frag, whose declarations and main it shares; built twice the same way
-// (XENOS_DEPTH: with the depth export).
+// built. Otherwise as xenos.frag, whose declarations and main it shares; built three times the same way
+// (XENOS_DEPTH: with the depth export; XENOS_ROUNDED with it: its depth, its own or the rasterised one, as EDRAM holds it).
 
 // The draw's vertex memory, as xenos.frag's: a pixel shader's vertex fetches read it.
 layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint words[]; } xenos_vertex_memory;

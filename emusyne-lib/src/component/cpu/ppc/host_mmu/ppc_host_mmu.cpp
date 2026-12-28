@@ -360,6 +360,11 @@ void *publish(u8 bank, u32 linear, u32 physical, void *entry) {
     return host_dispatch_publish(bank, linear, physical, entry, policy_dispatch_fallback(bank));
 }
 
+void *publish_if(u8 bank, u32 linear, u32 physical, void *entry, bool (*may)(void *opaque, u32 linear, u32 physical), void *opaque) {
+    [[maybe_unused]] const layer_guard held_layer;
+    return may(opaque, linear, physical) ? publish(bank, linear, physical, entry) : nullptr;
+}
+
 void invalidate_code(u32 physical_page) { host_dispatch_invalidate(physical_page); }
 void invalidate_all_code() { host_dispatch_invalidate_all(); }
 

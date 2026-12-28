@@ -103,6 +103,8 @@ void invalidate_matching(u32 linear, u32 pages, bool (*match)(u64 key, void *arg
 // The aperture: the slot for `linear` (whose page is `physical`'s) holds `entry` in `bank`.
 // Returns the current aperture, or nullptr where the layer refuses.
 void *publish(u8 bank, u32 linear, u32 physical, void *entry);
+// The same where `may` still lets it, asked under the layer's lock (as map_page_if).
+void *publish_if(u8 bank, u32 linear, u32 physical, void *entry, bool (*may)(void *opaque, u32 linear, u32 physical), void *opaque);
 // Every slot of the blocks built from a physical page goes back to the fallback.
 void invalidate_code(u32 physical_page);
 void invalidate_all_code();
