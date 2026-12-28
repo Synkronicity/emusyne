@@ -2492,11 +2492,15 @@ void core::run_free(u64 budget) {
                 if (g_host_debug.set_watch_vcpus) g_host_debug.set_watch_vcpus(0);
             }
         }
+        const char *cores_from = "by XBOX360_HOST_CORES"; // (for the log: who chose)
         {
             // A Xenon core's two threads on one host thread (core_loop): three host cores, the default (the owner,
-            // 2026-12-16: "we should default to 3. We're on a power budget"). XBOX360_HOST_CORES=6: a host thread each.
+            // 2026-12-16: "we should default to 3. We're on a power budget"). XBOX360_HOST_CORES=6: a host thread each, the
+            // default where the host says so (cpu_workers::thread_each: a Steam Deck. Far Cry 3 there 28-30 pictures a second
+            // with six and 23-28 with three, at the same 15 W; Dragon's Dogma 30 with both, at 0 to 0.8 W more with six).
             const char *cores = test_env("XBOX360_HOST_CORES");
-            const unsigned long asked = cores ? std::strtoul(cores, nullptr, 10) : 0;
+            const unsigned long asked = cores ? std::strtoul(cores, nullptr, 10) : g_cpu_workers.thread_each ? 6 : 0;
+            if (!cores) cores_from = g_cpu_workers.thread_each ? "the default on a Steam Deck" : "the default";
             core_mode = false;
             if (asked != 6) {
                 if (dec_local && arm_running && device_timeline && g_cpu_workers.start) core_mode = true;
@@ -2504,6 +2508,7 @@ void core::run_free(u64 budget) {
                     std::fprintf(stderr, "[xbox360] XBOX360_HOST_CORES=3 needs each vCPU's own timer (EL1, XBOX360_LOCAL_DEC and "
                                          "XBOX360_DEC_ARM_RUNNING on) and the device thread's timeline: six host threads as before\n");
             }
+            if (!core_mode && asked != 6) cores_from = "no timer of its own for each vCPU, or no device thread, for three";
             core_split = core_mode && asked == 4 ? 1 : 0;
             // The slice: 25 us on macOS (100 until 2026-12-25), 100 elsewhere. At 100, Skyrim's rendezvous of its threads at
             // its first load was missed now and then and the game stood still (2 of 25 runs at 100, none of 18 and of three
@@ -2538,9 +2543,10 @@ void core::run_free(u64 budget) {
         if (g_cpu_workers.start)
             for (unsigned k = 1; k < (device_thread ? HOST_THREADS : THREADS); ++k) g_cpu_workers.wake(g_cpu_workers.host, k);
         else pool.kick.notify_all();
-        std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on %s%s\n",
+        std::fprintf(stderr, "[xbox360] free running from %llu machine cycles: six threads on %s (%s)%s\n",
                      static_cast<unsigned long long>(machine_cycles),
-                     core_split ? "four host threads, core 0's two each on one of its own" : core_mode ? "three host threads, a core's two on each" : "host threads of their own (XBOX360_HOST_CORES=6)",
+                     core_split ? "four host threads, core 0's two each on one of its own" : core_mode ? "three host threads, a core's two on each" : "host threads of their own",
+                     cores_from,
                      device_timeline ? ", the timeline and the GPU on a device thread" : device_thread ? ", the GPU on a device thread" : "");
     }
     PPC::core &c0 = threads[0];

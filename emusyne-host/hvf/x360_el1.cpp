@@ -698,6 +698,7 @@ void prepare_workers() {
     g_cpu_workers.name = &name_worker;
 #if !defined(__APPLE__)
     g_cpu_workers.place = &place_worker; // (macOS takes no placement)
+    g_cpu_workers.thread_each = thread_placement::thread_each();
 #endif
     g_cpu_workers.lax_sleep = [](void *, bool lax) { set_lax_sleep(lax); };
 #if defined(__APPLE__)

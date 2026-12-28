@@ -98,9 +98,25 @@ void place(int index, unsigned count) {
     }
     mine = index;
 }
+bool thread_each() { return false; }
 } // namespace thread_placement
 #else
+#include <fstream>
+#include <string>
+
 namespace thread_placement {
 void place(int, unsigned) {}
+bool thread_each() {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // By the board's names: both Decks (LCD Jupiter, OLED Galileo) have the four cores of two threads measured (xbox360.cpp).
+    std::ifstream vendor("/sys/class/dmi/id/sys_vendor"), product("/sys/class/dmi/id/product_name");
+    std::string vendor_name, product_name;
+    std::getline(vendor, vendor_name);
+    std::getline(product, product_name);
+    return vendor_name == "Valve" && (product_name == "Jupiter" || product_name == "Galileo");
+#else
+    return false;
+#endif
+}
 } // namespace thread_placement
 #endif

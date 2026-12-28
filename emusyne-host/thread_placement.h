@@ -7,4 +7,6 @@
 namespace thread_placement {
 // The calling thread runs emulated core `index` of `count` from now on (index -1: none any more).
 void place(int index, unsigned count);
+// Whether the machine's hardware threads are to run on a host thread each here where it could also put two on one: a Steam Deck.
+bool thread_each();
 } // namespace thread_placement

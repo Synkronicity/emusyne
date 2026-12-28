@@ -28,6 +28,8 @@ struct cpu_workers {
     // The calling thread runs the machine's CPU core `index` of `count` from now on (-1: none any more), which share memory
     // all the time: for the host to put them where that is cheap. Optional.
     void (*place)(void *host, int index, unsigned count){};
+    // The machine's hardware threads go on a worker each here unless it is asked otherwise, not two on one.
+    bool thread_each{};
     // The calling thread's timed waits may end late (its deadlines are polls, not timers): the host need not spin to
     // meet them. Optional.
     void (*lax_sleep)(void *host, bool lax){};
