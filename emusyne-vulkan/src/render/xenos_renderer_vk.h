@@ -736,6 +736,9 @@ private:
             float scale{1.0f};
             bool flat{};
         } form;
+        // The image as whole numbers of its texels' size, where they are the bytes' words as they are (floats): a resolve writes it and an
+        // encode put off reads it through this, exact whatever the bits. Made when a resolve first does.
+        VkImageView words{};
         bool read{}; // by a draw, since a resolve last wrote it so
         // Being written by resolves of one strip each (a depth surface too large for EDRAM, read as 8:8:8:8): the rectangle they have
         // written of it from its origin, the range_version after the last of them (0: none), and how often that was begun and not
@@ -952,9 +955,9 @@ private:
     bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage = false, bool by_view = false);
     void let_go_picture(const picture &gone, batch_resources &made);
     // The same of a decoded texture's image (decode_cache): an encode put off may read it (by_resolve).
-    void let_go_decoded(const image &gone, batch_resources &made) {
+    void let_go_decoded(const cached_decode &gone, batch_resources &made) {
         picture p;
-        p.img = gone;
+        p.img = gone.img, p.swapped = gone.words;
         let_go_picture(p, made);
     }
     // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
@@ -981,7 +984,7 @@ private:
         buffer pixels, stencil;
         // Or its pixels the destination's picture's (pictures: the same pixels at the same place, until the next resolve
         // into it): read by the direct pass, no buffer held.
-        VkImageView picture{};
+        VkImageView picture{}; VkImageView words{};
         std::array<u8, 52> push{};
         u32 groups_x{}, groups_y{};
         u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
@@ -1123,7 +1126,8 @@ private:
     // one, its words as an 8:8:8:8 texture has them, and its picture). XBOX360_DECODED_RESOLVES=0: none.
     VkDescriptorSetLayout resolve_texture_set_layout{};
     VkPipelineLayout resolve_texture_layout{};
-    std::array<VkPipeline, 2> resolve_texture_pipelines{};
+    std::array<VkPipeline, 4> resolve_texture_pipelines{}; // 2 and 3: the texture's words as they are (SOURCE 14, 15)
+    VkPipeline words_pipeline{};                           // such a texture's words into the bytes (xenos_words.comp), resolve_direct_layout's
     VkDescriptorSetLayout depth_texture_set_layout{};
     VkPipelineLayout depth_texture_layout{};
     std::array<VkPipeline, 2> depth_texture_pipelines{};

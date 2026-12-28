@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// A put-off resolve's bytes from the image of the texture the resolve wrote (xenos_resolve.comp SOURCE 14, 15): the image's bits are the
+// destination's words, read as whole numbers (a view of the same image), so a denormal or a NaN comes back as it went in.
+#include "xenos_tiled.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform usampler2D texture_words;
+layout(set = 0, binding = 2) buffer Memory { uint memory[]; };
+// xenos_resolve.comp's; kind: the texel's size, 2 one word, 3 two.
+layout(push_constant) uniform Push {
+    uint rect_x, rect_y, rect_w, rect_h;
+    uint pitch, kind, mode, flags;
+    uint memory_bytes;
+    float scale;
+    uint dest_offset, source, picture_at;
+} p;
+
+void main() {
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= p.rect_w || g.y >= p.rect_h) return;
+    const uint x = p.rect_x + g.x, y = p.rect_y + g.y, at = tiled_offset_2d(x, y, p.pitch, p.kind) << p.kind;
+    if (at + (1u << p.kind) > p.memory_bytes) return;
+    const uvec2 words = texelFetch(texture_words, ivec2(x + (p.picture_at & 0xffffu), y + (p.picture_at >> 16)), 0).xy;
+    const uint w = (p.dest_offset + at) >> 2;
+    memory[w] = swap_word(words.x, p.mode);
+    if (p.kind == 3u) memory[w + 1u] = swap_word(words.y, p.mode);
+}
