@@ -399,6 +399,7 @@ struct resolve_push {
     u32 memory_bytes; // the destination's extent, from dest_offset
     float scale;
     u32 dest_offset, source;
+    u32 picture_at; // where the destination's origin lies in the picture read or written: x, y << 16
 };
 struct untile_push {
     u32 offset, width, height, pitch;
@@ -407,7 +408,7 @@ struct untile_push {
     float scale;
     u32 image_format, origin_x, origin_y;
 };
-static_assert(sizeof(resolve_push) == 48 && sizeof(untile_push) == 64);
+static_assert(sizeof(resolve_push) == 52 && sizeof(untile_push) == 64);
 
 // Where a resolve's destination [base, base + need) goes among the renderer's copies (the copies
 // themselves, or draw()'s walk of them through a batch): carried on (chain), every copy it overlaps
@@ -2029,9 +2030,13 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] images: %llu made, %llu taken from the pool again\n", static_cast<unsigned long long>(images_made),
                      static_cast<unsigned long long>(images_reused));
     if (flat_draws)
-        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu\n",
+        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu; of all these %llu while an occlusion query counted, their samples added\n",
                      static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears),
-                     static_cast<unsigned long long>(stencil_fills));
+                     static_cast<unsigned long long>(stencil_fills), static_cast<unsigned long long>(fills_counted));
+    for (u32 k = 0; k < 8; ++k)
+        if (fills_checked[k] || fills_wrong[k])
+            std::fprintf(stderr, "[xenos zpd] clears drawn to check their counts, %ux MSAA%s: %llu as known, %llu not\n", (k & 3) == 0 ? 1u : (k & 3) == 1 ? 2u : 4u,
+                         k & 4 ? ", cut by the scissor" : "", static_cast<unsigned long long>(fills_checked[k]), static_cast<unsigned long long>(fills_wrong[k]));
     if (kept_made || kept_gathered)
         std::fprintf(stderr, "[xenos renderer] kept vertex buffers: %llu made, %zu held at the end; draws bound to one as it is %llu, "
                              "gathered into their own %llu; a kept buffer missing %llu times\n",
@@ -2131,8 +2136,11 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(take_counts[2]), static_cast<unsigned long long>(take_counts[3]));
     if (tiles_written_over)
         std::fprintf(stderr, "[xenos renderer] EDRAM tiles not carried over to a target whose draw or clear writes them whole: %llu\n", static_cast<unsigned long long>(tiles_written_over));
-    if (strips_joined)
-        std::fprintf(stderr, "[xenos renderer] strips' resolves copied into their surface's picture: %llu\n", static_cast<unsigned long long>(strips_joined));
+    if (strips_joined || strips_alone || strips_unplaced)
+        std::fprintf(stderr, "[xenos renderer] strips' resolves into their surface's picture alone: %llu; into one of their own and copied on: %llu; with no picture there: %llu\n",
+                     static_cast<unsigned long long>(strips_alone), static_cast<unsigned long long>(strips_joined), static_cast<unsigned long long>(strips_unplaced));
+    if (resolves_dead)
+        std::fprintf(stderr, "[xenos renderer] resolves not converted, the next one writing all their bytes: %llu\n", static_cast<unsigned long long>(resolves_dead));
     if (view_pictures_made || view_pictures_same)
         std::fprintf(stderr, "[xenos renderer] views' pictures made from their owners: %llu (%llu more held the pixels already)\n",
                      static_cast<unsigned long long>(view_pictures_made), static_cast<unsigned long long>(view_pictures_same));
@@ -2144,9 +2152,9 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(encodes_pictured_now));
     if (owed_marked)
         std::fprintf(stderr, "[xenos renderer] views' trips owed (their owners' images hold more than EDRAM's words): %llu resolves left one; made %llu (%llu carried into "
-                             "the surface then, the rest held there); tiles written whole first %llu; resolves not taken as views for a tile owed %llu\n",
+                             "the surface then, the rest held there); tiles written whole first %llu; resolves not taken as views for a tile owed %llu, that read them through the words %llu\n",
                      static_cast<unsigned long long>(owed_marked), static_cast<unsigned long long>(owed_settled), static_cast<unsigned long long>(owed_carried),
-                     static_cast<unsigned long long>(owed_written_over), static_cast<unsigned long long>(owed_not_viewed));
+                     static_cast<unsigned long long>(owed_written_over), static_cast<unsigned long long>(owed_not_viewed), static_cast<unsigned long long>(views_rounded));
     if (views_through + views_pictured + views_copied + views_mirrored)
         std::fprintf(stderr, "[xenos renderer] resolves read through another target's view: %llu straight from the owner, %llu by a picture written from it, %llu copied into "
                              "the surface (the tiles left the owner's), %llu held by the surface already\n",
@@ -2598,7 +2606,7 @@ struct job_times {
             batches_gpu_printed = batches_gpu;
         }
         if (phases) {
-            static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "readbacks", "encodes", "decodes", "uploads"};
+            static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "copies into resolves' pictures and buffers", "encodes", "decodes", "uploads"};
             std::fprintf(stderr, "[xenos phases] GPU by kind since the last:");
             for (u32 k = 0; k < 8; ++k) std::fprintf(stderr, " %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
             std::fprintf(stderr, "; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu, "
@@ -5879,27 +5887,31 @@ bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u3
     return true;
 }
 
+// A picture's place taken. It may be bound earlier in this batch: freed with the batch. One an encode put off still reads is
+// kept on until that has run or been dropped (parked_pictures), and those no longer read go with this batch.
+void xenos_renderer::let_go_picture(const picture &gone, batch_resources &made) {
+    const auto free = [&](const picture &p) {
+        if (p.swapped) made.views.push_back(p.swapped);
+        for (VkImageView v : p.reversed)
+            if (v) made.views.push_back(v);
+        if (p.img.handle) made.images.push_back(p.img);
+    };
+    std::erase_if(parked_pictures, [&](const picture &p) {
+        if (picture_read(p.img.view)) return false;
+        free(p);
+        return true;
+    });
+    if (gone.img.handle && picture_read(gone.img.view)) parked_pictures.push_back(gone);
+    else free(gone);
+}
+
 bool xenos_renderer::picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage, bool by_view) {
     picture &kept = pictures[dest];
     image &pic = kept.img;
     if (pic.handle && pic.width == width && pic.height == height && pic.format == format && kept.swap == swap && kept.storage == storage &&
         kept.by_view == by_view)
         return true;
-    // The one it replaces may be bound earlier in this batch: freed with the batch. One an encode put off still reads is
-    // kept on until that has run or been dropped (parked_pictures), and those no longer read go with this batch.
-    const auto let_go = [&](picture &p) {
-        if (p.swapped) made.views.push_back(p.swapped);
-        for (VkImageView v : p.reversed)
-            if (v) made.views.push_back(v);
-        if (p.img.handle) made.images.push_back(p.img);
-    };
-    std::erase_if(parked_pictures, [&](picture &p) {
-        if (picture_read(p.img.view)) return false;
-        let_go(p);
-        return true;
-    });
-    if (pic.handle && picture_read(pic.view)) parked_pictures.push_back(kept);
-    else let_go(kept);
+    let_go_picture(kept, made);
     kept = {};
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -6066,6 +6078,12 @@ void xenos_renderer::settle_samples(in_flight &slot) {
     for (const auto &s : slot.zpd) {
         if (!s.write) {
             zpass_count += samples[s.query];
+            if (s.extra) {
+                ++(samples[s.query] == s.extra ? fills_checked : fills_wrong)[s.endian & 7];
+                if (static u32 said = 0; samples[s.query] != s.extra && said++ < 20)
+                    std::fprintf(stderr, "[xenos zpd] a clear of %u samples (MSAA mode %u%s) counted %llu\n", s.extra, s.endian & 3, s.endian & 4 ? ", cut by the scissor" : "",
+                                 static_cast<unsigned long long>(samples[s.query]));
+            }
             if (each > 0) {
                 --each;
                 std::fprintf(stderr, "[xenos zpd each] query %u: %llu samples\n", s.query, static_cast<unsigned long long>(samples[s.query]));
@@ -6276,10 +6294,14 @@ bool xenos_renderer::picture_read(VkImageView picture) const {
     return false;
 }
 
-bool xenos_renderer::flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture) {
+// Those that read the picture's pixels in that rectangle.
+bool xenos_renderer::flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture, u32 x, u32 y, u32 w, u32 h) {
     bool ok = true;
     for (auto &[base, m] : memories)
-        if (std::ranges::any_of(m.pending, [&](const deferred_encode &e) { return e.picture == picture; })) ok &= flush_encodes(cb, pool, made, m, false);
+        if (std::ranges::any_of(m.pending, [&](const deferred_encode &e) {
+                const u32 ex = e.picture_x + e.rect_x, ey = e.picture_y + e.rect_y;
+                return e.picture == picture && ex < x + w && x < ex + e.rect_w && ey < y + h && y < ey + e.rect_h;
+            })) ok &= flush_encodes(cb, pool, made, m, false);
     return ok;
 }
 
@@ -6723,6 +6745,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     }
     if (counted && slot.samples) vkCmdResetQueryPool(cb, slot.samples, 0, std::min(counted, slot.samples_capacity));
     u32 next_query = 0;
+    u32 samples_known = 0, samples_kind = 0; // the draw's, where it is a clear whose count is checked (XBOX360_COUNTED_FILLS=2): its MSAA mode, bit 2 cut by the scissor
     size_t next_write = 0;
     // The query writes before command n (all of them past the last), in order with its query.
     const auto writes_before = [&](size_t n) {
@@ -6812,6 +6835,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         VkImageView view{};
         VkFormat format{};
         VkImage whole{}; // its surface's, where it is a strip of one (render_command::strip_of)
+        u32 at{}, x{}, y{}; // the picture's address (pictures), and where the resolve's destination begins in it: past its origin for a strip_only
     };
     std::vector<resolve_picture> resolve_pictures(commands.size());
     // The textures read from a resolve destination's GPU copy (texture_pending): each decoded there
@@ -6958,7 +6982,25 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (!c.export_over.empty())
             for (auto &[b, w] : walked)
                 if (export_cuts(c, b, w.size)) w.size = c.export_begin - b, ++walked_version;
-        if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
+        if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture && c.strip_only) {
+            // Into its surface's picture, at its place there. None that fits (not expected: said): no picture, its bytes from the target.
+            const bool depth = c.depth_resolve();
+            const u32 sf = depth ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
+            const bool swap = !depth && ((c.reg(CTX::RB_COPY_DEST_INFO) >> 24) & 1);
+            const auto whole = pictures.find(c.strip_of - 1);
+            if (whole != pictures.end() && whole->second.written && whole->second.swap == swap && whole->second.storage == depth &&
+                whole->second.img.format == (depth ? VK_FORMAT_R32_SFLOAT : color_format(sf == 1 ? 0 : sf)) &&
+                c.strip_x + c.rect_x + c.rect_w <= whole->second.img.width && c.strip_y + c.rect_y + c.rect_h <= whole->second.img.height) {
+                resolve_pictures[n] = {whole->second.img.handle, false, whole->second.img.view, whole->second.img.format, VK_NULL_HANDLE, c.strip_of - 1, c.strip_x, c.strip_y};
+                picture_at[c.strip_of - 1] = n;
+                ++strips_alone;
+            } else {
+                report_unmodelled("xenos renderer", "a strip's resolve with no picture of its surface: the surface's shows the pixels before");
+                ++strips_unplaced;
+            }
+            // (One of its own from before: its pixels are not its destination's any more.)
+            if (const auto own = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)); own != pictures.end()) let_go_picture(own->second, made), pictures.erase(own);
+        } else if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
             // (A depth resolve's: one float a texel, its red and blue swap in the values its conversion writes.)
@@ -6993,7 +7035,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 kept.written = true;
             }
             picture_at[dest] = n;
-            resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view, kept.img.format, VK_NULL_HANDLE};
+            resolve_pictures[n] = {kept.img.handle, !kept.written, kept.img.view, kept.img.format, VK_NULL_HANDLE, dest, 0, 0};
             kept.written = true;
             kept.swap = swap;
             if (c.strip_of) {
@@ -7933,6 +7975,23 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // The view is the destination's picture (the resolve's pixels there once the caller has copied them, after the
         // encode is recorded or put off): the encode may be put off, reading it when it runs.
         bool put_off{};
+        // Nothing is converted: the next command writes all its bytes (overwritten_next).
+        bool dead{};
+        u32 picture_at{}; // resolve_push::picture_at, where the view is a picture
+    };
+    // Whether a kept resolve's bytes are never read: the very next command, another kept resolve, writes the same texels of the same
+    // surface, and no texture is decoded from the copies between the two. (Far Cry 3 resolves its 7e3 scene into 2:10:10:10 by value and,
+    // at once, by its bits, into one address.) XBOX360_DEAD_RESOLVES=0: converted.
+    const auto overwritten_next = [&](size_t n) {
+        static const bool on = !(std::getenv("XBOX360_DEAD_RESOLVES") && std::getenv("XBOX360_DEAD_RESOLVES")[0] == '0');
+        if (!on || n + 1 >= commands.size() || !decodes[n + 1].empty()) return false;
+        const auto &a = commands[n], &b = commands[n + 1];
+        const u32 info = a.reg(CTX::RB_COPY_DEST_INFO), next = b.reg(CTX::RB_COPY_DEST_INFO);
+        const u32 pitch = a.reg(CTX::RB_COPY_DEST_PITCH);
+        return b.what == X::render_command::kind::resolve && a.copy && b.copy && a.keep && b.keep && a.gpu_memory && b.gpu_memory && !a.keep_picture && !b.traced &&
+               a.reg(CTX::RB_COPY_DEST_BASE) == b.reg(CTX::RB_COPY_DEST_BASE) && !((pitch ^ b.reg(CTX::RB_COPY_DEST_PITCH)) & 0x3fff) && !((info | next) & 8) &&
+               X::texel_bytes_log2((info >> 7) & 0x3f) == X::texel_bytes_log2((next >> 7) & 0x3f) && a.rect_x >= b.rect_x && a.rect_y >= b.rect_y &&
+               a.rect_x + a.rect_w <= b.rect_x + b.rect_w && a.rect_y + a.rect_h <= b.rect_y + b.rect_h && a.dest_extent <= b.dest_extent;
     };
     // A copy just made or carried on for a resolve or a kept memory export, as [base, base + size): pages the CPU had taken back
     // from the ones it carries on, RAM's bytes over the copy's (after everything before it in the batch that reads the copy).
@@ -7980,7 +8039,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // it into RAM. After its readback's copy, which it reads.
     // `picture_out`: a depth resolve's picture (in GENERAL), written with the bytes: encoded at once.
     const auto encode_resolve = [&](const X::render_command &c, pending_resolve &r, bool depth, const direct_source *direct = nullptr,
-                                    VkImageView picture_out = VK_NULL_HANDLE) -> bool {
+                                    VkImageView picture_out = VK_NULL_HANDLE, u32 picture_out_at = 0) -> bool {
         const u32 dest = c.memory[0].address, need = c.dest_extent;
         std::vector<std::pair<u32, gpu_memory>> joined;
         const auto [lo, hi] = place_resolve(memories, dest, need, c.chain, joined);
@@ -8101,6 +8160,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         push.flags = (info >> 24) & 1;
         push.memory_bytes = need;
         push.dest_offset = dest - base;
+        push.picture_at = picture_out ? picture_out_at : direct ? direct->picture_at : 0;
         push.scale = std::ldexp(1.0f, static_cast<i32>(info << 10) >> 26);
         const u32 sf = (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
         if (depth) {
@@ -8182,6 +8242,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             return covered;
         });
+        if (direct && direct->dead) {
+            ++resolves_dead;
+            return true;
+        }
         if ((!direct || direct->put_off) && !picture_out && lazy_encodes && c.keep && !c.encode_now && !c.traced && !verify_encode) {
             // Kept: put off until something reads the copy; past 8 put off on one copy they run (their pixels held
             // meanwhile).
@@ -8209,6 +8273,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             e.pitch = push.pitch;
             e.info = info;
             e.rect_x = c.rect_x, e.rect_y = c.rect_y, e.rect_w = c.rect_w, e.rect_h = c.rect_h;
+            e.picture_x = push.picture_at & 0xffff, e.picture_y = push.picture_at >> 16;
             mem.pending.push_back(std::move(e));
             ++encodes_deferred;
             // Its pages' bytes are not there until it runs (after any flush above, which readies the pages before it).
@@ -8988,6 +9053,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             target *through = nullptr, *view_of = nullptr;
             bool view_picture = false;
             u32 view_code = 0;
+            bool view_rounds = false;
             // The owner's image holds more than EDRAM's words (7e3 as half floats, 8:8:8:8 gamma as 16 bits linear): the trip into the
             // surface and back, which leaves it EDRAM's words, is owed (edram_owed). XBOX360_VIEWS_UNROUNDED=1, a test: not made at
             // all, and the owner keeps what its image holds.
@@ -9019,12 +9085,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         (c.rect_x + c.rect_w) * sx <= u.width * usx && (c.rect_y + c.rect_h) * sy <= u.height * usy)
                         view_of = &u;
                 }
-                // How the view reads its owner's words (colour_recode). One of its owner's own kind of word over a tile owed a trip
-                // (edram_owed) is no view: the trip is made, and the surface has the tile from it.
+                // How the view reads its owner's words (colour_recode). One of its owner's own kind of word over tiles owed a trip
+                // (edram_owed): of 7e3 as half floats, all of them owed one, the resolve's shader rounds each sample to its word
+                // itself (view_rounds), and the tiles stay owed. Else it is no view: the trip is made, and the surface has the tile
+                // from it. XBOX360_VIEW_ROUNDS=0: always.
                 if (view_of) {
                     view_code = colour_recode(*view_of, *t);
-                    if (!view_code && edram_owed_tiles && std::any_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; }))
-                        view_of = nullptr, ++owed_not_viewed;
+                    if (!view_code && edram_owed_tiles && std::any_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; })) {
+                        static const bool rounds_on = !(std::getenv("XBOX360_VIEW_ROUNDS") && std::getenv("XBOX360_VIEW_ROUNDS")[0] == '0');
+                        view_rounds = rounds_on && word_kind(*view_of) == 2 && word_kind(*t) == 2 &&
+                                      std::all_of(view_tiles.begin(), view_tiles.end(), [&](u32 k) { return edram_owed[k] != 0; });
+                        if (view_rounds) view_code = 2u | 2u << 4;
+                        else view_of = nullptr, ++owed_not_viewed;
+                    }
                 }
                 // One with a picture: where the owner's pixels are its own as they are (the same format, one sample each), which
                 // go into the picture from the owner. XBOX360_PICTURE_THROUGH=0: none, the view brought up to date first.
@@ -9040,7 +9113,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     const bool multisampled = t->samples != VK_SAMPLE_COUNT_1_BIT;
                     const bool average = multisampled && (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4));
                     static const bool no_average = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '2';
-                    if (held && !(average && no_average) && (view_code ? !average : view_of->img.format == f)) through = view_of;
+                    if (held && !(average && no_average) && (view_code ? !average || view_rounds : view_of->img.format == f)) through = view_of;
                 }
                 // One whose picture a compute pass writes: the picture from the owner, the bytes from the picture (view_pictures).
                 // (Samples averaged: four of 8:8:8:8, which the pass averages as the host's resolve does, where that is known
@@ -9051,7 +9124,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     word_kind(*t)) {
                     const u32 select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
                     const bool average = t->samples != VK_SAMPLE_COUNT_1_BIT && (select == 6 || (t->samples == VK_SAMPLE_COUNT_2_BIT && select == 4));
-                    const auto held_now = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE));
+                    const auto held_now = pictures.find(resolve_pictures[n].at);
                     const bool put_off = held_now != pictures.end() && held_now->second.img.handle == resolve_pictures[n].img && picture_encodes &&
                                          picture_encodes != 2 && lazy_encodes && c.keep && !c.encode_now;
                     if (!average || (t->samples == VK_SAMPLE_COUNT_4_BIT && t->img.format == TARGET_FORMAT && view_averages && (put_off || averaged_from_picture))) {
@@ -9059,9 +9132,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         if (held_now != pictures.end() && held_now->second.img.handle == resolve_pictures[n].img && held_now->second.by_view)
                             through = view_of, view_picture = true;
                         else
-                            view_dests.insert(c.reg(CTX::RB_COPY_DEST_BASE));
+                            view_dests.insert(resolve_pictures[n].at);
                     }
                 }
+                if (view_rounds && !through) view_of = nullptr, view_code = 0, view_rounds = false, ++owed_not_viewed; // (not read by the shader: the trip)
+                views_rounded += view_rounds;
             }
             {
                 // What it reads and clears, from the targets that last wrote those tiles of EDRAM.
@@ -9084,7 +9159,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     }
                 }
                 // (The surface holds them where they were carried in; read through, or by a picture, it does not.)
-                if (view_of && !mirrored && !unrounded && view_code && finer_than_edram(*view_of))
+                if (view_of && !mirrored && !unrounded && view_code && !view_rounds && finer_than_edram(*view_of))
                     owe_tiles(*t, *view_of, pixel_rect{rx0, ry0, rx1, ry1}, !through);
                 if (view_of) ++(view_picture ? views_pictured : through ? views_through : mirrored ? views_mirrored : views_copied);
                 sync_cause = c.copy && !t ? 3 : 4;
@@ -9104,6 +9179,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // conversion itself with the bytes; a storage image's layout around that.
                 const VkImage depth_picture = c.keep_picture ? resolve_pictures[n].img : VK_NULL_HANDLE;
                 const VkImageView depth_picture_view = depth_picture ? resolve_pictures[n].view : VK_NULL_HANDLE;
+                const u32 depth_picture_at = resolve_pictures[n].x | resolve_pictures[n].y << 16;
                 const auto picture_open = [&] {
                     if (!depth_picture) return;
                     const bool fresh = resolve_pictures[n].fresh;
@@ -9129,7 +9205,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         phase(PHASE_ENCODE);
                         picture_open();
                         const direct_source from{zt->img.view, stencil, readable, multisampled ? 3u : 2u, ((c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7) << 8};
-                        const bool encoded = encode_resolve(c, r, true, &from, depth_picture_view);
+                        const bool encoded = encode_resolve(c, r, true, &from, depth_picture_view, depth_picture_at);
                         resolves.push_back(r);
                         if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
                         picture_close();
@@ -9192,7 +9268,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     host_reads = true;
                     phase(PHASE_ENCODE);
                     picture_open();
-                    const bool encoded = !c.gpu_memory || encode_resolve(c, r, true, nullptr, depth_picture_view);
+                    const bool encoded = !c.gpu_memory || encode_resolve(c, r, true, nullptr, depth_picture_view, depth_picture_at);
                     resolves.push_back(r);
                     if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
                     picture_close();
@@ -9212,7 +9288,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                               VK_ACCESS_TRANSFER_READ_BIT, ds_access, VK_PIPELINE_STAGE_TRANSFER_BIT, ds_stages);
                 phase(PHASE_ENCODE);
                 picture_open();
-                const bool encoded = !c.gpu_memory || encode_resolve(c, r, true, nullptr, depth_picture_view);
+                const bool encoded = !c.gpu_memory || encode_resolve(c, r, true, nullptr, depth_picture_view, depth_picture_at);
                 resolves.push_back(r);
                 if (!encoded) return fail("xenos renderer: a depth resolve's GPU copy");
                 picture_close();
@@ -9231,14 +9307,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     VkImage handle;
                 } pic{resolve_pictures[n].img};
                 const bool fresh = resolve_pictures[n].fresh;
-                if (const auto k = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)); k != pictures.end() && k->second.img.handle == pic.handle) k->second.filled_owner = 0;
+                if (const auto k = pictures.find(resolve_pictures[n].at); k != pictures.end() && k->second.img.handle == pic.handle) k->second.filled_owner = 0;
                 image_barrier(cb, pic.handle, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, fresh ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                               fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
                                     : SAMPLING_STAGES,
                               VK_PIPELINE_STAGE_TRANSFER_BIT);
                 const VkImageSubresourceLayers whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                const VkOffset3D to_at{static_cast<i32>(c.rect_x), static_cast<i32>(c.rect_y), 0}; // at its place in the surface
+                const VkOffset3D to_at{static_cast<i32>(resolve_pictures[n].x + c.rect_x), static_cast<i32>(resolve_pictures[n].y + c.rect_y), 0}; // at its place in the surface
                 if (average) {
                     const VkImageResolve region{whole, from_at, whole, to_at, {c.rect_w, c.rect_h, 1}};
                     vkCmdResolveImage(cb, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pic.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -9262,15 +9338,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u32 source = words | (average ? static_cast<u32>(t->samples) << 4 : 0u) | (multisampled && !average ? select << 8 : 0u) | 1u << 24 |
                                    (t->msaa == 2 ? 1u << 12 : 0u) | (t->msaa ? 1u << 13 : 0u) | (owner.msaa == 2 ? 1u << 14 : 0u) | (owner.msaa ? 1u << 15 : 0u) |
                                    (ka == kb ? 0u : (ka | kb << 4) << 16);
-                const auto pic_now = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE));
+                const u32 in_x = resolve_pictures[n].x + c.rect_x, in_y = resolve_pictures[n].y + c.rect_y; // its place in the picture
+                const auto pic_now = pictures.find(resolve_pictures[n].at);
                 picture *const kept = pic_now != pictures.end() && pic_now->second.img.handle == resolve_pictures[n].img ? &pic_now->second : nullptr;
-                const bool same = kept && kept->filled_owner == owner.key && kept->filled_at == owner.readied && kept->filled_surface == t->key && kept->filled_x == c.rect_x &&
-                                  kept->filled_y == c.rect_y && kept->filled_w == c.rect_w && kept->filled_h == c.rect_h && kept->filled_source == source;
+                const bool same = kept && kept->filled_owner == owner.key && kept->filled_at == owner.readied && kept->filled_surface == t->key && kept->filled_x == in_x &&
+                                  kept->filled_y == in_y && kept->filled_w == c.rect_w && kept->filled_h == c.rect_h && kept->filled_source == source;
                 // Its bytes from the picture: put off where the picture stays this destination's (one replaced later in this batch
                 // goes with the batch).
                 const bool at_once = !kept || !picture_encodes || picture_encodes == 2 || !(lazy_encodes && c.keep && !c.encode_now);
                 direct_source from{resolve_pictures[n].view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, words};
-                from.put_off = !at_once;
+                from.put_off = !at_once, from.picture_at = resolve_pictures[n].x | resolve_pictures[n].y << 16;
                 const auto fill = [&]() -> bool {
                     if (same) {
                         ++view_pictures_same;
@@ -9293,7 +9370,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     resolve_push push{};
                     push.rect_x = c.rect_x, push.rect_y = c.rect_y, push.rect_w = c.rect_w, push.rect_h = c.rect_h;
-                    push.source = source;
+                    push.source = source, push.picture_at = from.picture_at;
                     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, view_picture_pipelines[owner.samples != VK_SAMPLE_COUNT_1_BIT ? 1 : 0]);
                     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, view_picture_layout, 0, 1, &set, 0, nullptr);
                     vkCmdPushConstants(cb, view_picture_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
@@ -9306,12 +9383,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     ++view_pictures_made;
                     if (kept) {
                         kept->filled_owner = owner.key, kept->filled_at = owner.readied, kept->filled_surface = t->key;
-                        kept->filled_x = c.rect_x, kept->filled_y = c.rect_y, kept->filled_w = c.rect_w, kept->filled_h = c.rect_h, kept->filled_source = source;
+                        kept->filled_x = in_x, kept->filled_y = in_y, kept->filled_w = c.rect_w, kept->filled_h = c.rect_h, kept->filled_source = source;
                     }
                     return true;
                 };
                 // (At once: those that read the picture's old pixels first. Put off: encode_resolve runs or drops them.)
-                if (at_once && (!flush_picture_readers(cb, slot.pool, made, from.view) || !fill())) return fail("xenos renderer: a view's picture");
+                if (at_once && (!flush_picture_readers(cb, slot.pool, made, from.view, in_x, in_y, c.rect_w, c.rect_h) || !fill())) return fail("xenos renderer: a view's picture");
                 phase(PHASE_ENCODE);
                 const bool encoded = encode_resolve(c, r, false, &from);
                 resolves.push_back(r);
@@ -9334,10 +9411,18 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // (One sample's picture: the path below makes it.)
                 // XBOX360_DIRECT_RESOLVES=2 (a test): averaged samples left to the host's own resolve, whose rounding differs.
                 static const bool no_average = std::getenv("XBOX360_DIRECT_RESOLVES") && std::getenv("XBOX360_DIRECT_RESOLVES")[0] == '2';
+                if (words != ~0u && !pictured && overwritten_next(n)) {
+                    direct_source none{};
+                    none.dead = true;
+                    const bool placed = encode_resolve(c, r, false, &none);
+                    resolves.push_back(r);
+                    if (!placed) return fail("xenos renderer: a resolve's GPU copy");
+                    goto clears;
+                }
                 if (words != ~0u && !(pictured && multisampled && !average) && !(average && no_average)) {
                     // Its picture (single-sampled: copied as it is, the same pixels at the same place): the conversion reads
                     // the picture, put off until something reads the bytes.
-                    const auto pic_now = pictured ? pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)) : pictures.end();
+                    const auto pic_now = pictured ? pictures.find(resolve_pictures[n].at) : pictures.end();
                     // (Through its tiles' owner: the owner's pixels are its own, above.)
                     const target &pixels = through ? *through : *t;
                     // (Samples averaged: the picture is the host's own resolve of them, whose rounding is the host's, and an encode
@@ -9356,11 +9441,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     if (from_picture) {
                         const bool at_once = picture_encodes == 2 || !(lazy_encodes && c.keep && !c.encode_now);
                         direct_source from{pic_now->second.img.view, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, words};
-                        from.put_off = !at_once;
+                        from.put_off = !at_once, from.picture_at = resolve_pictures[n].x | resolve_pictures[n].y << 16;
                         if (at_once) {
                             ++encodes_pictured_now;
                             // (At once: the picture's pixels first, those reading its old ones run before.)
-                            if (!flush_picture_readers(cb, slot.pool, made, from.view)) return fail("xenos renderer: a picture's put-off encodes");
+                            if (!flush_picture_readers(cb, slot.pool, made, from.view, resolve_pictures[n].x + c.rect_x, resolve_pictures[n].y + c.rect_y, c.rect_w, c.rect_h))
+                                return fail("xenos renderer: a picture's put-off encodes");
                             picture_copy(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
                         }
                         phase(PHASE_ENCODE);
@@ -9485,8 +9571,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // Converted (or put off) first: an encode put off that reads the picture's old pixels runs before its own go in.
             phase(PHASE_ENCODE);
             if (pictured && !c.gpu_memory)
-                if (const auto pic_now = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE));
-                    pic_now != pictures.end() && !flush_picture_readers(cb, slot.pool, made, pic_now->second.img.view))
+                if (const auto pic_now = pictures.find(resolve_pictures[n].at);
+                    pic_now != pictures.end() && !flush_picture_readers(cb, slot.pool, made, pic_now->second.img.view, resolve_pictures[n].x + c.rect_x,
+                                                                        resolve_pictures[n].y + c.rect_y, c.rect_w, c.rect_h))
                     return fail("xenos renderer: a picture's put-off encodes");
             const bool encoded = !c.gpu_memory || encode_resolve(c, r, false);
             resolves.push_back(r);
@@ -10062,7 +10149,21 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     return t.depth && t.drawn && t.depth_format && t.samples != VK_SAMPLE_COUNT_1_BIT && t.base == zt->base;
                 });
             };
-            if (fills_on && c.flat && every_pixel && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
+            // Counted by an occlusion query, a clear still need not be drawn: every sample of its rectangle passes, a number known here.
+            // XBOX360_COUNTED_FILLS=0: drawn. 2 (a test's, with XBOX360_ZPD_ON_CPU=1): drawn, the query's result held against the number.
+            static const char counted_fills = std::getenv("XBOX360_COUNTED_FILLS") ? std::getenv("XBOX360_COUNTED_FILLS")[0] : '1';
+            const u32 fill_samples = !c.count ? 0u
+                                              : static_cast<u32>(std::max(std::min(covered.x1, static_cast<i32>(zt->width)) - covered.x0, 0)) *
+                                                    static_cast<u32>(std::max(std::min(covered.y1, static_cast<i32>(zt->height)) - covered.y0, 0)) * static_cast<u32>(zt->samples);
+            const bool countable = !c.count || (counted_fills == '1' && c.cover_exact);
+            const auto count_fill = [&] {
+                if (!c.count) return;
+                if (slot.samples && fill_samples) slot.zpd.push_back({true, ~0u, 0, 0, fill_samples});
+                ++fills_counted;
+            };
+            samples_known = counted_fills == '2' && c.cover_exact && fills_on && every_pixel && ((c.flat && z_fills) || (!c.cover_transformed && stencils && !writes_z)) ? fill_samples : 0;
+            samples_kind = (zt->msaa & 3) | (covered.x0 > c.cover_x0 || covered.y0 > c.cover_y0 || covered.x1 < c.cover_x1 || covered.y1 < c.cover_y1 ? 4u : 0u);
+            if (fills_on && c.flat && every_pixel && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
                 (z_fills ? !exact_depth() : !(writes_z || stencils))) {
                 bool fill = !z_fills || whole_tiles(*zt, covered);
                 std::array<edram_fill, 4> colours;
@@ -10089,14 +10190,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         fill_tiles(*zt, covered, f);
                     }
                     ++flat_draws;
+                    count_fill();
                     continue;
                 }
                 drawn("part of a tile, or a target's state");
-            } else if (fills_on && every_pixel && !c.cover_transformed && !c.count && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
+            } else if (fills_on && every_pixel && !c.cover_transformed && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
                        ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) &&
                        fill_stencil(cb, *zt, covered, z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0, end_pass)) {
                 // The stencil alone cleared (between a scene's lights, through that same 4x view: the whole depth had been carried
                 // over sample by sample, and back into the scene's target after. Red Dead Redemption's town: 5 ms of a picture.)
+                count_fill();
                 continue;
             } else drawn("not a clear");
             // A draw that writes no colour to a target (a Z pass) leaves that target's tiles to
@@ -10425,7 +10528,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             if (next_query < slot.samples_capacity) {
                 vkCmdBeginQuery(cb, slot.samples, next_query, vk->occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                slot.zpd.push_back({false, next_query, 0, 0, 0});
+                slot.zpd.push_back({false, next_query, 0, samples_kind, samples_known});
                 counting.on = true;
                 ++next_query;
             } else {

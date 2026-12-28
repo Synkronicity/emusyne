@@ -1783,6 +1783,11 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 for (size_t i = 0; i < pending.size(); ++i)
                     if (pending[i].begin == address && links(unsettled[i])) link = &unsettled[i];
             }
+            // A strip read by itself: decoded from its bytes now, with a picture of its own from its next resolve on.
+            for (u32 k = 0; k < here.starts_n && !link; ++k)
+                if (const pending_surface &p = unsettled[here.starts[k]]; p.spared && pictured_as(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                                                                          width <= p.pitch && height <= p.height && ((c[1] >> 6) & 3) == p.endian)
+                    out.strip_wanted = address + 1;
             // Composed (XBOX360_COMPOSED_LINKS=0: none): the newest resolve into this address holds a picture of the whole
             // surface, and the rectangles it stands for cover the texture's texels from the origin (the same pitch, tiled,
             // 2D); its bytes in the same order of 32, or an 8:8:8:8 texture's in the other (8in32 against none).
@@ -2640,7 +2645,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // only where the rectangle lies within it and the surface is no larger than 2560x2560.
         static const bool depth_pictures = !(test_env("XBOX360_DEPTH_PICTURES") && test_env("XBOX360_DEPTH_PICTURES")[0] == '0');
         const bool depth_picture = depth_source && depth_pictures && out.gpu_memory && !(out.reg(CTX::RB_COPY_DEST_INFO) & 8);
-        out.strip_of = 0;
+        out.strip_of = 0, out.strip_only = false;
         out.keep_picture = (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
                            out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }

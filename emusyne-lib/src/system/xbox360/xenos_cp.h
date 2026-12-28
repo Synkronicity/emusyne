@@ -306,6 +306,10 @@ public:
     // XBOX360_EARLY_ENCODE=0: none.
     std::array<u8, 0x2000> taken_back{};
     u64 encoded_early{};
+    // Strips' addresses a texture has begun at: their resolves get a picture of their own beside their surface's (render_command::
+    // strip_only is for the others); and how many resolves went into their surface's alone.
+    std::set<u32> strips_wanted;
+    u64 strips_spared{};
     // The newest job handed to the renderer (a sampler's, on another thread).
     [[nodiscard]] u64 jobs_handed() const { return handed_job; }
     // Kept resolves whose destination's bytes the CPU had changed between their capture and their pages' trapping.

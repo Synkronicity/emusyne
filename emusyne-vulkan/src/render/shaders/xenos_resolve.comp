@@ -92,9 +92,12 @@ layout(push_constant) uniform Push {
     // SOURCE 1-2, bit 24: `target` is not the surface resolved but the colour target that wrote its EDRAM last, of another
     // MSAA mode or format over the same tiles; the surface's samples are read from it where EDRAM holds them. Bits 12-13 the
     // surface's samples a pixel across and down, less one, 14-15 the target's; 16-19 the target's kind of word and 20-23 the
-    // surface's (xenos_edram_copy.frag's kinds; 0: the same format, the value as it is).
+    // surface's (xenos_edram_copy.frag's kinds; 0: the same format, the value as it is; both 2: 7e3 rounded to its word).
     uint source;
+    // Where the destination's origin lies in the picture that is read (a colour picture as `target`) or written: x, y << 16.
+    uint picture_at;
 } p;
+ivec2 in_picture() { return ivec2(p.picture_at & 0xffffu, p.picture_at >> 16); }
 
 #if SOURCE == 1 || SOURCE == 2
 // A sample's place in EDRAM and a colour's word there: xenos_edram_copy.frag's, the same arithmetic (a surface read from the
@@ -160,8 +163,10 @@ vec4 through(ivec2 at, int s) {
     const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target) - 1);
     vec4 v = texelFetch(target, pixel, index_of(here - pixel * owner_scale, owner_scale));
 #endif
-    const int from = int((p.source >> 16) & 15u);
-    if (from != 0) v = colour_of(word_of(v, from), int((p.source >> 20) & 15u));
+    const int from = int((p.source >> 16) & 15u), to = int((p.source >> 20) & 15u);
+    if (from != 0) v = colour_of(word_of(v, from), to);
+    // (The surface's own kind of word, 7e3: the value after its trip through EDRAM, as the surface's half floats hold it.)
+    if (from != 0 && from == to) v = vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
     return v;
 }
 #endif
@@ -177,7 +182,11 @@ uvec4 pixel_words;
 uint pixel(uint words, uint k) { return pixel_words[k]; }
 uint pixel_stencil() { return pixel_words.y; }
 void load_pixel(uint x, uint y) {
+#ifdef DEPTH_PICTURE
     const ivec2 at = ivec2(p.rect_x + x, p.rect_y + y);
+#else
+    const ivec2 at = ivec2(p.rect_x + x, p.rect_y + y) + in_picture();
+#endif
     const int one = int((p.source >> 8) & 15u);
 #if SOURCE == 3
     pixel_words = uvec4(floatBitsToUint(texelFetch(target, at, 0).r), texelFetch(target_stencil, at, 0).r & 0xffu, 0u, 0u);
@@ -376,7 +385,7 @@ void main() {
         c *= 0.25;
         f = uvec4(unorm8_of(c.x), unorm8_of(c.y), unorm8_of(c.z), unorm8_of(c.w));
     }
-    imageStore(picture, at, (p.source & 15u) == 0u ? vec4(f) / 255.0 : vec4(f) / vec4(1023.0, 1023.0, 1023.0, 3.0));
+    imageStore(picture, at + in_picture(), (p.source & 15u) == 0u ? vec4(f) / 255.0 : vec4(f) / vec4(1023.0, 1023.0, 1023.0, 3.0));
 }
 #else
 void main() {
@@ -458,7 +467,7 @@ void main() {
 #ifdef DEPTH_PICTURE
         // The word as a 24:8 texture reads it: 20e4 where the guest's depth is, else 24-bit unsigned normalised.
         if (p.kind == 5u)
-            imageStore(depth_picture, ivec2(gx, gy), vec4((p.flags & 4u) != 0u ? from_20e4(v >> 8) : float(v >> 8) / 16777215.0, 0.0, 0.0, 1.0));
+            imageStore(depth_picture, ivec2(gx, gy) + in_picture(), vec4((p.flags & 4u) != 0u ? from_20e4(v >> 8) : float(v >> 8) / 16777215.0, 0.0, 0.0, 1.0));
 #endif
         // Into a 3D texture's slice (flags bit 16, the slice in its group in bits 14-15): the 3D layout.
         const uint z3 = ((p.flags >> 14) & 3u) | ((p.flags >> 15) & 4u); // the slice in its eight (bit 17 its group's parity)
