@@ -50,6 +50,7 @@ set(DC_SHADER_SRCS
         src/render/shaders/nvxx_kept_gather.comp
         src/render/shaders/nvxx_copy_box.comp
         src/render/shaders/nvxx_copy_bounds.comp
+        src/render/shaders/nvxx_scratch_reads.comp
         src/render/shaders/xenos_resolve.comp
         src/render/shaders/xenos_untile.comp
         src/render/shaders/xenos_words.comp
@@ -469,6 +470,7 @@ if(_nvxx_renderer)
         src/render/spirv_trim.h
         src/render/nvxx_textures_vk.cpp
         src/render/nvxx_surfaces_vk.cpp
+        src/render/nvxx_scratch_vk.cpp
         src/render/nvxx_display_vk.cpp
         src/render/nvxx_memory_vk.cpp
         src/render/nvxx_renderer_vk.h

@@ -26,8 +26,14 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     return transform_vertex(draw, attributes, fog, back);
 }
 
+void NVxx_renderer::load_constants(const NVxx::graphics::draw_capture_t &draw, NVxx::VSH::core &vsh) {
+    static_assert(sizeof(vsh.c) == 192 * 4 * sizeof(u32));
+    std::memcpy(vsh.c.data(), draw.constants->data(), sizeof(vsh.c));
+    vsh.wrote_constants = false;
+}
+
 NVxx_renderer::vertex NVxx_renderer::transform_vertex(
-    const NVxx::graphics::draw_capture_t &draw, const vertex_attributes &attributes, f32 fog, bool back) {
+    const NVxx::graphics::draw_capture_t &draw, const vertex_attributes &attributes, f32 fog, bool back, NVxx::VSH::core *loaded) {
     vertex output{};
     if (draw.execution_mode == 0) {
         const NVxx::fixed_function_vertex fixed =
@@ -39,11 +45,12 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
         output.tex = fixed.tex;
         return output;
     }
-    NVxx::VSH::core vsh{};
-    for (u32 i = 0; i < 192; ++i)
-        for (u32 component = 0; component < 4; ++component)
-            std::memcpy(&vsh.c[i][component], &(*draw.constants)[i * 4 + component], 4);
+    std::optional<NVxx::VSH::core> own;
+    NVxx::VSH::core &vsh = loaded ? *loaded : own.emplace();
+    if (!loaded || vsh.wrote_constants) load_constants(draw, vsh);
     vsh.v = attributes;
+    vsh.r = {};
+    vsh.a0 = {};
     for (auto &value : vsh.o) value = {0, 0, 0, 1};
     vsh.o[5][0] = fog;
     vsh.run(*draw.program, draw.prog_start);

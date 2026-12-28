@@ -153,6 +153,7 @@ u32 core::run(const program_words &program, u32 start) {
             for (u32 k = 0; k < 4; ++k) if (writes(mask, k)) o[out_addr & 0xf][k] = result[k];
         } else if (out_addr < c.size()) {
             for (u32 k = 0; k < 4; ++k) if (writes(out_o, k)) c[out_addr][k] = result[k];
+            wrote_constants = true;
         }
         if (mac != 0) for (u32 k = 0; k < 4; ++k) if (writes(out_mac, k)) r[out_r & 0xf][k] = mac_result[k];
         if (ilu != 0) for (u32 k = 0; k < 4; ++k) if (writes(out_ilu, k)) r[((mac != 0) ? 1 : out_r) & 0xf][k] = ilu_result[k];
