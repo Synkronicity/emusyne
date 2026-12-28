@@ -3597,6 +3597,7 @@ bool core::picture_request(const GPU::core::surface &s, XENOS::present_request &
     r.pitch = s.pitch;
     r.x = s.x, r.y = s.y, r.width = s.width, r.height = s.height;
     r.view_x = s.view_x, r.view_y = s.view_y;
+    r.in_ram = !kept_any(r.address, static_cast<u32>(std::min<u64>(u64{(s.pitch + 31) & ~31u} * ((s.y + s.height + 31) & ~31u) * 4, RAM_SIZE)));
     r.h_ratio = r.v_ratio = 0;
     if (s.scaled && s.h_ratio && s.v_ratio) r.h_ratio = static_cast<float>(s.h_ratio / 16777216.0), r.v_ratio = static_cast<float>(s.v_ratio / 16777216.0);
     r.out_width = w, r.out_height = h;
