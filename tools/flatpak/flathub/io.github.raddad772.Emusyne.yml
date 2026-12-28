@@ -17,6 +17,11 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
+  # Steam's Game Mode: Gamescope's Vulkan layer, where the user has it, reaches Gamescope through this socket. Without it
+  # the layer opened two error boxes as the window came up, which a controller cannot answer (issue 132); what it still has
+  # to say goes to the log.
+  - --filesystem=xdg-run/gamescope-0:ro
+  - --env=GAMESCOPE_ZENITY_DISABLE=1
   - --socket=pulseaudio
   # The emulated network adapter's router and the debugger stub.
   - --share=network
