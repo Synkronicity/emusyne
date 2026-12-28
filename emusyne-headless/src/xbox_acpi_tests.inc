@@ -63,18 +63,18 @@ int acpi_test() {
     b.write_io(0x9222,2,1);
     check(b.cpu.pin_INTR && b.read_io(0x9220,2)==2,"relocated PM decode retains event");
     b.write_io(0x8020,2,1);
-    check(b.stopped.valid && b.read_io(0x9220,2)==2,"old BAR no longer acknowledges event");
+    check(b.refusal.valid && b.read_io(0x9220,2)==2,"old BAR no longer acknowledges event");
     config(); b.write_io(0x8022,2,2);b.acpi.latch_event(2);
     b.write_io(0x8004,0,1);
-    check(b.stopped.valid && b.stopped.kind==XBOX::access_kind::pm_event &&
+    check(b.refusal.valid && b.refusal.kind==XBOX::access_kind::pm_event &&
           !sci() && b.read_io(0x8020,2)==2,"unimplemented SMI delivery stops with event retained");
     config(); b.write_io(0x8004,0,1);b.acpi.latch_event(2);
-    check(!b.stopped.valid && !sci(),"masked legacy-mode event does not request SMI");
+    check(!b.refusal.valid && !sci(),"masked legacy-mode event does not request SMI");
     b.write_io(0x8022,2,1);
-    check(b.stopped.valid && b.stopped.kind==XBOX::access_kind::pm_event,"unmask in legacy mode requests explicit SMI stop");
+    check(b.refusal.valid && b.refusal.kind==XBOX::access_kind::pm_event,"unmask in legacy mode requests explicit SMI stop");
     config();b.write_io(0x8023,0xffff,2);
-    check(b.stopped.valid && b.read_io(0x8022,2)==0,"unsupported neighboring register stops before mutation");
-    config();check(!b.read_io(0x8020,4) && !sci() && !b.stopped.valid,"reset clears event state/output");
+    check(b.refusal.valid && b.read_io(0x8022,2)==0,"unsupported neighboring register stops before mutation");
+    config();check(!b.read_io(0x8020,4) && !sci() && !b.refusal.valid,"reset clears event state/output");
     // The supplied kernel reports 3,375,000 Hz and extends bit31, not bit23.
     const auto now=[&](u64 ticks) {b.master_cycles=ticks;b.acpi.advance(ticks);};
     const auto counter_deadline=[](u64 count) {
@@ -102,7 +102,7 @@ int acpi_test() {
           !sci() && b.acpi.deadline()==never,"masked MSB rising edge latches without waking scheduler");
     b.write_io(0x8004,0,1); // Timer always uses SCI even when legacy mode is selected.
     b.write_io(0x8002,1,2);
-    check(sci() && !b.stopped.valid && b.acpi.deadline()==never,"unmask pending timer delivers SCI in either mode");
+    check(sci() && !b.refusal.valid && b.acpi.deadline()==never,"unmask pending timer delivers SCI in either mode");
     b.write_io(0x8000,1,2);
     check(!sci() && b.acpi.deadline()==counter_deadline(half*2),"ack schedules only next MSB toggle");
     now(counter_deadline(half*2)-1);
@@ -129,7 +129,7 @@ int acpi_test() {
     b.lpc.set_irq(8,false);b.lpc.set_irq(8,true);
     check(b.read_io(0x8000,2)==0x0400 && sci(),"fresh RTC edge rearms fixed latch");
     b.write_io(0x8002,0xffff,2);
-    check(b.stopped.valid && b.read_io(0x8002,2)==0x0401,"reserved fixed enable write stops before mutation");
+    check(b.refusal.valid && b.read_io(0x8002,2)==0x0401,"reserved fixed enable write stops before mutation");
     config();check(!b.read_io(0x8008,4) && !b.read_io(0x8000,4),"board reset resets timer profile and fixed events");
     config();check(!b.read_io(0x8028,2),"global status reset profile");
     b.acpi.latch_fixed_event(0x0400);
@@ -156,7 +156,7 @@ int acpi_test() {
     b.write_io(0xcf8,0x80000810,4);b.write_io(0xcfc,0x9201,4);
     check(b.read_io(0x9228,2)==4,"global summary follows relocated BAR");
     config();b.acpi.latch_event(0x4720);b.write_io(0x8028,0xffffffff,4);
-    check(b.stopped.valid && b.read_io(0x8028,2)==0x4720,"unsupported spanning write is atomic");
+    check(b.refusal.valid && b.read_io(0x8028,2)==0x4720,"unsupported spanning write is atomic");
     config();check(!b.read_io(0x8028,2),"reset clears underlying global sources");
     std::printf("Xbox ACPI checks=%u failures=%u\n",checks,failures);
     return failures?1:0;

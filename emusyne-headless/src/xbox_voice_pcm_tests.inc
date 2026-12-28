@@ -617,7 +617,7 @@ template<class Check> void voice_pcm_board_tests(XBOX::core &b,Check check) {
     b.write_memory(0x30000,0x40000,4);b.write_memory(0x30008,0x60000,4);
     b.write_memory(0x40ffe,1,2);for(u32 n=1;n<32;++n)b.write_memory(0x60000+(n-1)*2,n+1,2);
     command(0x120,0x1ffff);command(0x124,64);
-    check(!b.stopped.valid && b.process_voice_frame(),"2D voice frame reads discontiguous sample SGE pages");
+    check(!b.refusal.valid && b.process_voice_frame(),"2D voice frame reads discontiguous sample SGE pages");
     // The voice's first frame fades in from silence (sample n at n/32), as a console's.
     bool correct=true;for(u32 n=0;n<32;++n)correct&=b.apu.voice_output[n]==8*n*(n+1);
     check(correct,"a new voice fades in across its first frame");
@@ -633,7 +633,7 @@ template<class Check> void voice_pcm_board_tests(XBOX::core &b,Check check) {
     check(b.read_memory(0xfe835000,4)==256 && b.apu.gp.read_data(false,0x1400,value) && value==256 && b.apu.gp.dma_word(0x1400,value,false) && value==256,"voice output shares host, DSP and DMA MIXBUF backing");
     check(b.apu.gp.write_data(false,0x17ff,0xffabcdef) && b.read_memory(0xfe835ffc,4)==0xabcdef,"DSP MIXBUF write visible through host endpoint");
     command(0x2f8,9);command(0x140,0x40040);
-    check(!b.stopped.valid && b.read_memory(record+0x54,4)==0x240000 && b.apu.front_end.voices.selected==9,"pause targets parameter handle and preserves active state and selection");
+    check(!b.refusal.valid && b.read_memory(record+0x54,4)==0x240000 && b.apu.front_end.voices.selected==9,"pause targets parameter handle and preserves active state and selection");
     check(b.process_voice_frame() && b.apu.front_end.voices.rendered_frames==2 && b.apu.voice_output[0]==0,"paused voice does not fetch or advance PCM");
     command(0x140,64);check(b.process_voice_frame() && b.apu.front_end.voices.rendered_frames==3 && b.apu.voice_output[0]==256,"unpause resumes the same PCM context");
     // Both routes to the same bin add before saturation at frame publication.
@@ -643,22 +643,22 @@ template<class Check> void voice_pcm_board_tests(XBOX::core &b,Check check) {
     // bytes a page); SSL_A and SSL_B go to the current voice's CUR_PSL_START and PAR_NEXT.
     b.write_memory(0xfe802034,0x38000,4);
     command(0x190,0x880);command(0x600,0x7d9308);command(0x604,0x0085033e);command(0x608,0x7fa000);command(0x60c,0x00850400);
-    check(!b.stopped.valid && b.read_memory(0x38000+0x880*8,4)==0x7d9308 && b.read_memory(0x38000+0x880*8+4,4)==0x0085033e &&
+    check(!b.refusal.valid && b.read_memory(0x38000+0x880*8,4)==0x7d9308 && b.read_memory(0x38000+0x880*8+4,4)==0x0085033e &&
           b.read_memory(0x38000+0x881*8,4)==0x7fa000 && b.read_memory(0x38000+0x881*8+4,4)==0x00850400,
           "SSL segment pairs fill the SSL table from the current page");
     command(0x2f8,64);command(0x320,0x0008800d);command(0x35c,0x0008900f);
-    check(!b.stopped.valid && (b.read_memory(record+0x20,4)&0xffffff)==0x08800d && (b.read_memory(record+0x5c,4)&0xffffff)==0x08900f,
+    check(!b.refusal.valid && (b.read_memory(record+0x20,4)&0xffffff)==0x08800d && (b.read_memory(record+0x5c,4)&0xffffff)==0x08900f,
           "a stream voice's SSL A and B land in CUR_PSL_START and PAR_NEXT");
     // SET_CURRENT_HRTF_ENTRY picks the HRTF target entry (VPHTADDR, sixty-four bytes each) that the
     // sixteen SET_HRIR / SET_HRIR_X words fill in method order.
     b.write_memory(0xfe802038,0x50000,4);
     command(0x160,3);command(0x400,0x04030201);command(0x438,0x0807f9fa);command(0x43c,0x0100fffe);
-    check(!b.stopped.valid && b.apu.front_end.hrtf_entry==3 && b.read_memory(0x50000+3*64,4)==0x04030201 &&
+    check(!b.refusal.valid && b.apu.front_end.hrtf_entry==3 && b.read_memory(0x50000+3*64,4)==0x04030201 &&
           b.read_memory(0x50000+3*64+0x38,4)==0x0807f9fa && b.read_memory(0x50000+3*64+0x3c,4)==0x0100fffe,
           "HRIR words fill the current entry of the HRTF target table");
     check(!XBOX::APU::FE::core{}.enqueue(0x160,0x10000),"an HRTF entry handle is sixteen bits");
     command(0x190,0x881);
-    check(b.stopped.valid,"an SSL page that is not a multiple of 64 (BASE_PAGE, bits 21:6) is not accepted");
+    check(b.refusal.valid,"an SSL page that is not a multiple of 64 (BASE_PAGE, bits 21:6) is not accepted");
     b.reset();
     // The voices play in list order: a multipass voice hears its bin as the voices before it left
     // it. Doom 3 shares bin 31 among its submixes, each source voice followed by the multipass voice
@@ -678,7 +678,7 @@ template<class Check> void voice_pcm_board_tests(XBOX::core &b,Check check) {
     constexpr u32 submix=(1u<<26)|(1u<<21)|(31u<<16);
     voice(64,0x52000000,31);voice(65,submix,5);voice(66,0x52000000,31);voice(67,submix,6);
     for(u32 handle:{67u,66u,65u,64u}){command(0x120,0x3ffff);command(0x124,handle);}
-    check(!b.stopped.valid && b.process_voice_frame() && b.process_voice_frame(),"source and multipass voices interleaved in one list render");
+    check(!b.refusal.valid && b.process_voice_frame() && b.process_voice_frame(),"source and multipass voices interleaved in one list render");
     bool own=true;
     for(u32 n=0;n<32;++n)own&=b.apu.voice_output[5*32+n]==(n+1)*256 && b.apu.voice_output[6*32+n]==(n+1)*256 && b.apu.voice_output[31*32+n]==0;
     check(own,"each multipass voice sharing a bin takes only the voice before it");

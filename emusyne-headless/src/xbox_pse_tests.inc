@@ -56,7 +56,7 @@ int pse_payload(void *ptr) {
         put(0x1400,pde);put(0x1804,code_pde); // high code alias
         context(false,0x1f000,false);cpu.regs.EDI=cr4;
         b.run_cycles(20'000); // actual MOV CR3/CR4 clears CPU translation state
-        const bool cr4_written=cpu.regs.CR4==cr4 && !cpu.halted && !b.stopped.valid;
+        const bool cr4_written=cpu.regs.CR4==cr4 && !cpu.halted && !b.refusal.valid;
         context(user,entry,wp);cpu.regs.CR4=cr4;
         return check(cr4_written,"setup CR4");
     };
@@ -71,7 +71,7 @@ int pse_payload(void *ptr) {
         const bool fault=!present || reserved || (user && !(flags&4)) ||
             (write && !(flags&2) && (user || wp));
         const u32 error=(present?1:0)|(write?2:0)|(user?4:0)|(reserved?8:0);
-        bool good=!cpu.halted && !b.stopped.valid && cpu.regs.EBP==(fault?8:9) &&
+        bool good=!cpu.halted && !b.refusal.valid && cpu.regs.EBP==(fault?8:9) &&
             get(0x310000)==(fault?entry+1:0xffffffff) &&
             get(0x310004)==(fault?error:0xffffffff);
         if(fault)good &= cpu.regs.CR2==0x40000000+offset && get(0x400000+offset)==0x12345678;
@@ -95,7 +95,7 @@ int pse_payload(void *ptr) {
     put(0x401000,0);cpu.regs.ESI=0x40001000;
     const u64 hot_before=cpu.native_debug().entries_native;
     b.run_cycles(8'000'000);
-    if(!check(!cpu.halted && !b.stopped.valid && get(0x401000)==10000 &&
+    if(!check(!cpu.halted && !b.refusal.valid && get(0x401000)==10000 &&
         (!t.native || cpu.native_debug().entries_native>hot_before),"hot large-page RMW"))return 1;
     // Faulting instruction fetches must report the target, before INC EBP retires.
     for(u32 flags:{0u,3u,0x2007u}) {
@@ -104,7 +104,7 @@ int pse_payload(void *ptr) {
         if(!setup(0x400087,true,false,0x8041c000,0x610,0x400080|flags))return 1;
         b.run_cycles(100'000);
         const u32 error=!flags?4:flags==3?5:13;
-        if(!check(!cpu.halted && !b.stopped.valid && cpu.regs.EBP==7 &&
+        if(!check(!cpu.halted && !b.refusal.valid && cpu.regs.EBP==7 &&
             cpu.regs.CR2==0x8041c000 && get(0x310000)==0x8041c000 && get(0x310004)==error,
             "large instruction fetch fault"))return 1;
     }
@@ -113,7 +113,7 @@ int pse_payload(void *ptr) {
         put(0x2070,0x1c000|flags);
         if(!setup(0x400087,true,false,0x1c000))return 1;
         b.run_cycles(100'000);
-        if(!check(!cpu.halted && !b.stopped.valid && cpu.regs.EBP==7 &&
+        if(!check(!cpu.halted && !b.refusal.valid && cpu.regs.EBP==7 &&
             cpu.regs.CR2==0x1c000 && get(0x310000)==0x1c000 &&
             get(0x310004)==(flags?5u:4u),"4 KiB cached fetch permission"))return 1;
     }
@@ -122,7 +122,7 @@ int pse_payload(void *ptr) {
         if(!setup(0x400087,true,true,0x1c000+write*256))return 1;
         put(0x1404,0x800087);put(0x7fffff,0x11223344);
         cpu.regs.ESI=0x403fffff;cpu.regs.EDX=0x89abcdef;b.run_cycles(100'000);
-        if(!check(!cpu.halted && !b.stopped.valid &&
+        if(!check(!cpu.halted && !b.refusal.valid &&
             (write?get(0x7fffff)==0x89abcdef:cpu.regs.EBX==0x11223344) &&
             (get(0x1400)&0x60)==(write?0x60:0x20) &&
             (get(0x1404)&0x60)==(write?0x60:0x20),"4 MiB boundary"))return 1;
@@ -156,13 +156,13 @@ int pse_payload(void *ptr) {
         put(0x801000,0x22222222);put(0x802000,0x22222222);
         cpu.regs.ESI=0x40001000;cpu.regs.EDX=0x40002000;
         cpu.regs.EDI=mode==1?0x3007:0x800087;b.run_cycles(100'000);
-        if(!check(!cpu.halted && !b.stopped.valid && cpu.regs.EBX==0x22222222,cr3?"CR3 remap":"INVLPG remap"))return 1;
+        if(!check(!cpu.halted && !b.refusal.valid && cpu.regs.EBX==0x22222222,cr3?"CR3 remap":"INVLPG remap"))return 1;
     }
     for(bool initially_large:{false,true}) {
         if(!setup(0x400087,false,false,0x1e000,initially_large?0x610:0x600))return 1;
         put(0x40008c,0x900007);put(0x900456,0x11111111);put(0x423456,0x22222222);
         cpu.regs.ESI=0x40023456;b.run_cycles(100'000);
-        if(!check(!cpu.halted && !b.stopped.valid &&
+        if(!check(!cpu.halted && !b.refusal.valid &&
             cpu.regs.EBX==(initially_large?0x22222222:0x11111111) &&
             cpu.regs.EDX==(initially_large?0x11111111:0x22222222),"PSE toggle"))return 1;
     }
@@ -171,7 +171,7 @@ int pse_payload(void *ptr) {
     b.gpu_port.pci.command=2;b.gpu_port.pci.mmio_bar=0xfd000000;
     if(!setup(0xfd000087,true,false))return 1;
     cpu.regs.ESI=0x40000000;b.run_cycles(100'000);
-    if(!check(!cpu.halted && !b.stopped.valid && cpu.regs.EBX==0x02a000a3,
+    if(!check(!cpu.halted && !b.refusal.valid && cpu.regs.EBX==0x02a000a3,
         "large-page NV2A MMIO"))return 1;
     return 0;
 }

@@ -173,31 +173,29 @@ bool core::process_voice_frame() {
         while (handle != 0xffff) {
             const u32 address = static_cast<u32>(static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128);
             if (handle >= 256 || seen[handle]) {
-                if (apu_host.thread.async.load(std::memory_order_relaxed)) {
-                    apu_host.thread.broken_lists++;
-                    break;
-                }
-                apu_fail(access_kind::voice_execution, address, handle, 4);
-                return false;
+                // The list as far as it goes: on the APU's own thread the driver may be in the middle of an edit.
+                if (apu_host.thread.async.load(std::memory_order_relaxed)) apu_host.thread.broken_lists++;
+                else apu_fail(access_kind::voice_execution, address, handle, 4);
+                break;
             }
             seen.set(handle);
             u32 state, link;
             if (!word(handle, 0x54, state) || !word(handle, 0x7c, link)) {
                 apu_fail(access_kind::voice_execution, address, handle, 4);
-                return false;
+                break;
             }
             // A paused voice sits the frame out. A locked one plays on: the lock only brackets the
             // host's update of the record, and the hardware's voice processor waits for the unlock
             // rather than dropping the voice.
             if ((state & (1u << 21)) && !(state & (1u << 18))) {
                 std::array<u32, 32> record{};
+                bool whole = true;
                 if (!(address & 3) && static_cast<u64>(address) + sizeof record <= ram_size) {
                     apu_settle(address, sizeof record, false);
                     std::memcpy(record.data(), ram_data() + address, sizeof record);
-                } else for (u32 n = 0; n < record.size(); ++n) if (!word(handle, n * 4, record[n])) {
+                } else for (u32 n = 0; n < record.size() && whole; ++n) if (!(whole = word(handle, n * 4, record[n])))
                     apu_fail(access_kind::voice_execution, address + n * 4, handle, 4);
-                    return false;
-                }
+                if (!whole) break;
                 // One of the first 64 voices is a 3D voice, unless the 2D list holds it: Knockout
                 // Kings 2002's DirectSound plays its stereo menu music through handles 52 and 55 on
                 // the 2D list, routes 0 and 1 to bins 0 and 1 and no HRTF entry. DirectSound's 3D
@@ -231,6 +229,16 @@ bool core::process_voice_frame() {
         apu_fail(access_kind::voice_execution, order[failed].address + 4, jobs[failed].record[1], 4);
         return false;
     };
+    // One that cannot be rendered is left out, and the others of its pass, nothing of which is mixed yet, start over.
+    const auto render_rest = [&](size_t first, size_t count) {
+        while (count && !render(first, count)) {
+            jobs.erase(jobs.begin() + static_cast<std::ptrdiff_t>(failed));
+            order.erase(order.begin() + static_cast<std::ptrdiff_t>(failed));
+            --count;
+            for (size_t n = first; n < first + count; ++n) jobs[n] = {order[n].read, jobs[n].state, false, 0, jobs[n].three_d};
+        }
+        return count;
+    };
 #ifdef EMUSYNE_AUDIO_CAPTURE
     const u64 voice_frame_number = ++apu_host.watch.voice_frames;
     // A stream the driver keeps on that ran out of packets was silent from where it ran dry: report each dry run
@@ -251,7 +259,7 @@ bool core::process_voice_frame() {
     for (size_t first = 0, last; first < jobs.size(); first = last) {
         last = first + 1;
         if (!multipass(jobs[first])) while (last < jobs.size() && !multipass(jobs[last])) ++last;
-        if (!render(first, last - first)) return false;
+        last = first + render_rest(first, last - first);
     }
     for (size_t n = 0; n < jobs.size(); ++n) {
         const auto &job = jobs[n];
@@ -278,16 +286,12 @@ bool core::process_voice_frame() {
         for (u32 list = 0; list < 2; ++list) {
             if (!(job.ssl_done & (1u << list))) continue;
             if (!apu.front_end.notify(handle, list ? APU::FE::core::notifier_sslb_done : APU::FE::core::notifier_ssla_done,
-                                     1, this, voice_store)) {
+                                     1, this, voice_store))
                 apu_fail(access_kind::voice_execution, address + 0x54, job.record[0x54 / 4], 4);
-                return false;
-            }
         }
         if (job.ended && !stream) {
-            if (!apu.front_end.notify(handle, APU::FE::core::notifier_ssla_done, 1, this, voice_store)) {
+            if (!apu.front_end.notify(handle, APU::FE::core::notifier_ssla_done, 1, this, voice_store))
                 apu_fail(access_kind::voice_execution, address + 0x54, job.record[0x54 / 4], 4);
-                return false;
-            }
         }
         __atomic_fetch_or(&apu.interrupt_status, apu.front_end.pending_events, __ATOMIC_ACQ_REL);
         apu.front_end.pending_events = 0;

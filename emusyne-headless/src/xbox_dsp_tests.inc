@@ -848,7 +848,7 @@ template<class Check> void dsp_board_tests(XBOX::core &b,Check check) {
     check(b.apu.gp.cpu.bootstrap_pending && !b.apu.gp.cpu.booted,"board bootstrap waits for bus mastering");
     pci(4,6);
     auto &d=b.apu.gp;
-    check(!b.stopped.valid && d.cpu.booted && !d.cpu.bootstrap_pending && d.program[0]==0x0c0000 && d.program[0x400]==0x123456,"board bootstrap resolves discontiguous scratch pages");
+    check(!b.refusal.valid && d.cpu.booted && !d.cpu.bootstrap_pending && d.program[0]==0x0c0000 && d.program[0x400]==0x123456,"board bootstrap resolves discontiguous scratch pages");
     // An instruction takes 2 clocks at 160 MHz: 12.5 ns of board time, a fraction carried over.
     const u64 short_of=XBOX::core::timing_hz*2/160'000'000, through=short_of+1;
     b.advance_apu(short_of);check(d.cpu.instructions==0,"fractional DSP clock does not execute early");
@@ -867,6 +867,6 @@ template<class Check> void dsp_board_tests(XBOX::core &b,Check check) {
     check(!d.cpu.instructions && !d.cpu.booted && d.program[0]==0x0c0000,"processor hold stops execution without erasing bootstrap");
     // An invalid second SGE must not partially overwrite program memory.
     b.write_memory(0x7008,0x04000000,4);write(0x3fffc,3);
-    check(b.stopped.valid && d.cpu.stopped==DSP56300::core::fault::bootstrap && d.program[0]==0x0c0000 && d.program[0x400]==0x123456,"invalid bootstrap page preserves full program bank");
+    check(b.refusal.valid && d.cpu.stopped==DSP56300::core::fault::bootstrap && d.program[0]==0x0c0000 && d.program[0x400]==0x123456,"invalid bootstrap page preserves full program bank");
     b.reset();
 }

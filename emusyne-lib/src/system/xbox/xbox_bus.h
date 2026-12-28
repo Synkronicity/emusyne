@@ -518,6 +518,7 @@ struct core final : jsm_system {
     void set_frame_rate(u32 hz);
     void encoder_written(u8 reg);
     stop_record stopped{};
+    stop_record refusal{}; // the first access or request refused (fail), a stop's too, since it was last cleared
     void fail(access_kind kind, u32 address, u32 value, u8 width);
     struct { physical_io_device chassis{}, display{}, audio{}, optical_drive{}, hard_disk{}, rtc{}; } pios;
 #if XBOX_BOOT_DIAG

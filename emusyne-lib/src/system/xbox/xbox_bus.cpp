@@ -5,25 +5,35 @@
 #include <algorithm>
 
 namespace XBOX {
+// Nothing on a console stops for an access that no chip answers or a request one refuses: a read takes what the bus holds,
+// a write is lost, and the program goes on. It is said once in the log and the machine goes on too. What the machine cannot
+// go on from stops it, and the log says so: from then on no frame ends.
 void core::fail(access_kind kind, u32 address, u32 value, u8 width) {
-    if (stopped.valid) return;
-    stopped = {.valid = true, .kind = kind, .address = address, .value = value,
+    stop_record record{.valid = true, .kind = kind, .address = address, .value = value,
         .eip = cpu.regs.EIP, .cr0 = cpu.regs.CR0, .cr3 = cpu.regs.CR3, .cr4 = cpu.regs.CR4,
         .cs = cpu.regs.CS, .width = width};
-    cpu_slice.stop(cpu_clock, cpu.cpu_clock());
-    next_deadline = 0;
-    cpu.refresh_scheduler_deadline();
-    dynamic_stop_now();
-    cpu.virtual_end() = true;
 #if XBOX_BOOT_DIAG
     if (kind == access_kind::device_transfer || kind == access_kind::smc_boot || kind == access_kind::dsp_execution) {
         diagnostics.capture.append({.cycle = master_cycles, .eip = cpu.regs.EIP, .address = address,
             .value = value, .cs = cpu.regs.CS, .width = width, .kind = event_kind::unsupported});
     } else {
-        stopped.eip = cpu.diagnostic_instruction_eip();
+        record.eip = cpu.diagnostic_instruction_eip();
         diagnostics.record(event_kind::unsupported, address, value, width);
     }
 #endif
+    if (!refusal.valid) refusal = record;
+    if (refused(kind)) {
+        diagnostics.report_refused(record);
+        return;
+    }
+    if (stopped.valid) return;
+    diagnostics.report_stop(record);
+    stopped = record;
+    cpu_slice.stop(cpu_clock, cpu.cpu_clock());
+    next_deadline = 0;
+    cpu.refresh_scheduler_deadline();
+    dynamic_stop_now();
+    cpu.virtual_end() = true;
 }
 
 // BAR1 aliases RAM.

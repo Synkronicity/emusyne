@@ -209,13 +209,11 @@ void SMBUS::complete(u64 now) {
             return;
         }
     }
-    // These components exist on this board.
-    if (slave == smc_address || slave == thermal_address || slave == eeprom_address) {
-        bus->fail(access_kind::device_transfer, request.port, 8 | request.type, 1);
-        return;
-    }
+    // A command one of the board's own chips does not take here is said, and not acknowledged, as by a chip that is absent.
+    if (slave == smc_address || slave == thermal_address || slave == eeprom_address)
+        bus->fail(access_kind::device_transfer, static_cast<u32>(request.address) << 8 | request.command, request.data, 1);
     io.pending = false;
-    io.status = (io.status & ~8u) | 4; // absent slave: no ACK
+    io.status = (io.status & ~8u) | 4;
     io.completed_at = now;
     ++io.transactions;
     update_interrupt();

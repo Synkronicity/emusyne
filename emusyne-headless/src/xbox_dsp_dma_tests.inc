@@ -253,12 +253,12 @@ template<class Check> void dsp_dma_board_tests(XBOX::core &b,Check check) {
     // EP reads at instruction 1; GP writes at instruction 3. Whole-GP-first
     // catch-up would incorrectly let EP observe data from the future.
     b.advance_apu(4000);
-    check(!b.stopped.valid && ep.x[0x100]==0x654321 && ep.x[0x101]==0xfedcba && gp.dma.words==2 && ep.dma.words==2,"GP and EP DMA follow chronological instruction time");
+    check(!b.refusal.valid && ep.x[0x100]==0x654321 && ep.x[0x101]==0xfedcba && gp.dma.words==2 && ep.dma.words==2,"GP and EP DMA follow chronological instruction time");
     check(b.read_memory(0x8ffc,4)==0x123456 && b.read_memory(0xa000,4)==0xabcdef,"DSP scratch DMA crosses discontiguous SGE pages");
     b.reset();setup(gp,true);gp.x[0x100]=0x123456;
-    b.advance_apu(1000);check(gp.dma.pending && !gp.dma.words && !b.stopped.valid,"DSP DMA waits for PCI bus mastering");
+    b.advance_apu(1000);check(gp.dma.pending && !gp.dma.words && !b.refusal.valid,"DSP DMA waits for PCI bus mastering");
     b.apu_pci.command=6;b.advance_apu(2000);
-    check(!gp.dma.pending && gp.dma.words==2 && !b.stopped.valid,"a waiting chain moves once the APU may master the bus");
+    check(!gp.dma.pending && gp.dma.words==2 && !b.refusal.valid,"a waiting chain moves once the APU may master the bus");
     // The recompiled GP armed a chain with its DMA frozen and stopped, then looped: each run stopped
     // for the chain before running anything once the budget left was short of a pass, and the board
     // had nothing to move, so the catch-up never ended. A block starts while budget is left and runs
@@ -269,7 +269,7 @@ template<class Check> void dsp_dma_board_tests(XBOX::core &b,Check check) {
     gp.program[4]=0x08f494;gp.program[5]=0x25;                                     // NEXT
     for(u32 pc=6;pc<13;++pc)gp.program[pc]=0;gp.program[13]=0x0c0006;            // an 8-instruction loop
     b.advance_apu(2001*XBOX::core::timing_hz/160'000'000); // 1000.5 instructions of board time
-    check(!b.stopped.valid && gp.cpu.instructions>=1000 && gp.cpu.instructions<1008 &&
+    check(!b.refusal.valid && gp.cpu.instructions>=1000 && gp.cpu.instructions<1008 &&
           gp.budget_debt==gp.cpu.instructions-1000 && gp.dma.pending && !gp.dma.words,
           "a recompiled core runs its whole budget past a chain its DMA cannot run");
     // Slices of 10 instructions against 8-instruction passes: kept, the overshoot would add up to

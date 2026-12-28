@@ -569,15 +569,15 @@ void dump(const XBOX::core &b) {
             std::printf("  %06x=%08x\n", b.gpu.pfb_boot_offsets[n], b.gpu.pfb.controls[n]);
     }
     if (b.gpu.straps.overridden) std::printf("PROVISIONAL strap effects: override=%08x (readback only; reset straps unknown)\n", b.gpu.straps.value);
-    if (b.stopped.valid && (b.stopped.kind == XBOX::access_kind::memory_read || b.stopped.kind == XBOX::access_kind::memory_write)) {
+    if (b.refusal.valid && (b.refusal.kind == XBOX::access_kind::memory_read || b.refusal.kind == XBOX::access_kind::memory_write)) {
         u32 offset;
-        if (b.gpu_memory_offset(b.stopped.address, b.stopped.width, false, offset))
+        if (b.gpu_memory_offset(b.refusal.address, b.refusal.width, false, offset))
             std::printf("GPU MMIO offset=%08x (register behavior not implemented)\n", offset);
     }
-    if (b.stopped.valid && b.stopped.address >= 0xcfc && b.stopped.address <= 0xcff)
+    if (b.refusal.valid && b.refusal.address >= 0xcfc && b.refusal.address <= 0xcff)
         std::printf("PCI selector=%08x bus=%u device=%u function=%u register=%02x\n", b.pci_address,
             (b.pci_address >> 16) & 255, (b.pci_address >> 11) & 31, (b.pci_address >> 8) & 7, b.pci_address & 252);
-    if (b.stopped.valid) {
+    if (b.refusal.valid) {
         const auto &s = b.stopped;
         std::printf("STOP kind=%u address=%08x width=%u value=%08x CS:EIP=%04x:%08x CR0=%08x CR3=%08x CR4=%08x\n",
             static_cast<u32>(s.kind), s.address, s.width, s.value, s.cs, s.eip, s.cr0, s.cr3, s.cr4);
@@ -744,78 +744,78 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 3, 2);
     if (b.read_io(0xcfc, 2) != 3) return false;
     b.write_io(0xcfc, 0, 1);
-    if (b.read_io(0xcfc, 2) != 0 || b.stopped.valid) return false;
+    if (b.read_io(0xcfc, 2) != 0 || b.refusal.valid) return false;
     select(0x00000810);
     b.write_io(0xcfc, 0, 4);
-    if (b.read_io(0xcfc, 4) != 0xffffffff || b.read_io(0xcff, 1) != 0xff || b.stopped.valid) return false;
+    if (b.read_io(0xcfc, 4) != 0xffffffff || b.read_io(0xcff, 1) != 0xff || b.refusal.valid) return false;
     select(0x80000810);
     if (b.read_io(0xcfc, 4) != 0x9201) return false;
     // 84h shows the power management base too, as a later console reads it.
     select(0x80000884);
-    if (b.read_io(0xcfc, 4) != 0x9201 || b.stopped.valid) return false;
+    if (b.read_io(0xcfc, 4) != 0x9201 || b.refusal.valid) return false;
     b.reset();
     select(0x8000088c);
     (void)b.read_io(0xcfc, 4);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     select(0x8000088c);
     b.write_io(0xcff, 0x40, 1);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     select(0x8000088c);
     b.write_io(0xcfc, 0x40000000, 4);
-    if (b.stopped.valid || b.read_io(0xcfc, 4) != 0x40000000) return false;
+    if (b.refusal.valid || b.read_io(0xcfc, 4) != 0x40000000) return false;
     b.write_io(0xcff, 0x48, 1); // later Cromwell update, preserving other lanes
-    if (b.stopped.valid || b.read_io(0xcfc, 4) != 0x48000000 || b.read_io(0xcfe, 2) != 0x4800) return false;
+    if (b.refusal.valid || b.read_io(0xcfc, 4) != 0x48000000 || b.read_io(0xcfe, 2) != 0x4800) return false;
     select(0x80000890);
     (void)b.read_io(0xcfc, 4);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     // The selector alone does not hide ROM. All low-lane access widths do.
     for (u8 width : {1, 2, 4}) {
         b.reset();
         select(0x80000880);
         if (!b.mcpx_visible) return false;
         b.write_io(0xcfc, 0, width);
-        if (!b.mcpx_visible || b.stopped.valid) return false;
+        if (!b.mcpx_visible || b.refusal.valid) return false;
         b.write_io(0xcfc, 2, width);
-        if (b.mcpx_visible || b.stopped.valid) return false;
+        if (b.mcpx_visible || b.refusal.valid) return false;
         b.write_io(0xcfc, 2, width);
-        if (b.mcpx_visible || b.stopped.valid) return false;
+        if (b.mcpx_visible || b.refusal.valid) return false;
     }
     b.reset();
     select(0x00000880);
     b.write_io(0xcfc, 2, 1);
-    if (!b.mcpx_visible || b.stopped.valid) return false;
+    if (!b.mcpx_visible || b.refusal.valid) return false;
     select(0x80000880);
     b.write_io(0xcfd, 2, 1);
-    if (!b.stopped.valid || !b.mcpx_visible) return false;
+    if (!b.refusal.valid || !b.mcpx_visible) return false;
     // Byte81 control is separate from ROM hide.
     b.reset();
     select(0x80000880);
-    if (b.read_io(0xcfd, 1) != 0 || b.stopped.valid) return false;
+    if (b.read_io(0xcfd, 1) != 0 || b.refusal.valid) return false;
     b.write_io(0xcfd, b.read_io(0xcfd, 1) | 8, 1);
-    if (b.read_io(0xcfd, 1) != 8 || !b.mcpx_visible || b.stopped.valid) return false;
+    if (b.read_io(0xcfd, 1) != 8 || !b.mcpx_visible || b.refusal.valid) return false;
     b.write_io(0xcfc, 2, 1);
-    if (b.mcpx_visible || b.read_io(0xcfd, 1) != 8 || b.stopped.valid) return false;
+    if (b.mcpx_visible || b.read_io(0xcfd, 1) != 8 || b.refusal.valid) return false;
     b.write_io(0xcfd, 0, 1);
-    if (b.mcpx_visible || b.read_io(0xcfd, 1) != 0 || b.stopped.valid) return false;
+    if (b.mcpx_visible || b.read_io(0xcfd, 1) != 0 || b.refusal.valid) return false;
     b.write_io(0xcfd, 8, 1);
     b.write_io(0xcfc, 0, 2);
-    if (!b.stopped.valid || b.mcpx_visible || b.lpc.control81.value != 8) return false;
+    if (!b.refusal.valid || b.mcpx_visible || b.lpc.control81.value != 8) return false;
     for (u8 lane : {0, 2, 3}) {
-        b.stopped = {};
+        b.stopped = b.refusal = {};
         (void)b.read_io(0xcfc + lane, 1);
-        if (!b.stopped.valid) return false;
+        if (!b.refusal.valid) return false;
     }
-    b.stopped = {};
+    b.stopped = b.refusal = {};
     (void)b.read_io(0xcfc, 4);
-    if (!b.stopped.valid) return false;
-    b.stopped = {};
+    if (!b.refusal.valid) return false;
+    b.stopped = b.refusal = {};
     (void)b.read_io(0xcfc, 2);
-    if (!b.stopped.valid) return false;
-    b.stopped = {};
+    if (!b.refusal.valid) return false;
+    b.stopped = b.refusal = {};
     b.write_io(0xcfd, 0x18, 1);
-    if (!b.stopped.valid || b.lpc.control81.value != 8) return false;
+    if (!b.refusal.valid || b.lpc.control81.value != 8) return false;
     b.reset();
     select(0x80000880);
     if (b.read_io(0xcfd, 1) != 0 || b.lpc.control81.written || !b.mcpx_visible) return false;
@@ -844,15 +844,15 @@ bool pci_test(XBOX::core &b) {
     }
     select(0x80004804);
     b.write_io(0xcfc, 5, 2);
-    if (b.read_io(0xcfc, 2) != 5 || b.stopped.valid) return false;
+    if (b.read_io(0xcfc, 2) != 5 || b.refusal.valid) return false;
     b.write_io(0xcfc, 2, 1);
-    if (!b.stopped.valid || b.ide_pci.command != 5) return false;
-    b.stopped = {};
+    if (!b.refusal.valid || b.ide_pci.command != 5) return false;
+    b.stopped = b.refusal = {};
     b.write_io(0xcfc, 0, 2);
-    if (b.read_io(0xcfc, 2) != 0 || b.stopped.valid) return false;
+    if (b.read_io(0xcfc, 2) != 0 || b.refusal.valid) return false;
     if (b.read_io(0xcfe, 2) != 0x00b0) return false;
     b.write_io(0xcfc, 0xffff0005, 4);
-    if (b.read_io(0xcfc, 4) != 0x00b00005 || b.stopped.valid) return false;
+    if (b.read_io(0xcfc, 4) != 0x00b00005 || b.refusal.valid) return false;
     select(0x80004834);
     if (b.read_io(0xcfc, 4) != 0x44) return false;
     b.write_io(0xcfc, 0, 4);
@@ -863,12 +863,12 @@ bool pci_test(XBOX::core &b) {
     b.reset();
     select(0x80004808);
     b.write_io(0xcfd, 0x8b, 1);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     select(0x80004820);
     if (b.read_io(0xcfc, 4) != 1 || b.ide_pci.command) return false;
     (void)b.read_io(0x1f7, 1);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     select(0x80004844);
     if (b.read_io(0xcfc, 4) != 0x00020001) return false;
@@ -878,8 +878,8 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 3, 1);
     if (b.read_io(0xcfc, 4) != 3) return false;
     b.write_io(0xcfd, 1, 1);
-    if (!b.stopped.valid || b.ide_pci.channels != 3) return false;
-    b.stopped = {};
+    if (!b.refusal.valid || b.ide_pci.channels != 3) return false;
+    b.stopped = b.refusal = {};
     select(0x80004858);
     b.write_io(0xcfc, 0x20202020, 4);
     b.write_io(0xcff, 0x31, 1);
@@ -888,29 +888,29 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 0xffff00ff, 4);
     if (b.read_io(0xcfc, 4) != 0xffff00ff) return false;
     b.write_io(0xcfd, 1, 1);
-    if (!b.stopped.valid || b.ide_pci.command_timing != 0xffff00ff) return false;
-    b.stopped = {};
+    if (!b.refusal.valid || b.ide_pci.command_timing != 0xffff00ff) return false;
+    b.stopped = b.refusal = {};
     select(0x80004860);
     b.write_io(0xcfc, 0xc0c0c0c0, 4);
     b.write_io(0xcff, 0xc5, 1);
     if (b.read_io(0xcfc, 4) != 0xc5c0c0c0) return false;
     b.write_io(0xcfc, 0x08, 1);
-    if (!b.stopped.valid || b.ide_pci.udma_timing != 0xc5c0c0c0) return false;
-    b.stopped = {};
+    if (!b.refusal.valid || b.ide_pci.udma_timing != 0xc5c0c0c0) return false;
+    b.stopped = b.refusal = {};
     select(0x80004848);
     b.write_io(0xcfc, 3, 2);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     for (u32 offset = 0; offset < 0x100; offset += 4) {
         select(0x80004800 | offset);
         const u32 value = b.read_io(0xcfc, 4);
         b.write_io(0xcfc, value, 4);
     }
-    if (b.stopped.valid || !b.ide_pci.profile_read || b.ide_pci.channels ||
+    if (b.refusal.valid || !b.ide_pci.profile_read || b.ide_pci.channels ||
        b.ide_pci.data_timing || b.ide_pci.command_timing || b.ide_pci.udma_timing) return false;
     select(0x80004864);
     b.write_io(0xcfc, 1, 4);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     select(0x80002000);
     if (b.read_io(0xcfc, 4) != 0x01c310de) return false;
@@ -930,8 +930,8 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 0x00b00007, 4);
     if (b.read_io(0xcfc, 4) != 0x00b00007) return false;
     b.write_io(0xcfc, 8, 1);
-    if (!b.stopped.valid || b.net_pci.command != 7) return false;
-    b.stopped = {};
+    if (!b.refusal.valid || b.net_pci.command != 7) return false;
+    b.stopped = b.refusal = {};
     select(0x8000203c);
     b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0x140101ff || b.lpc.irq_routes.internal) return false;
@@ -941,11 +941,11 @@ bool pci_test(XBOX::core &b) {
         const u32 value = b.read_io(0xcfc, 4);
         b.write_io(0xcfc, value, 4);
     }
-    if (b.stopped.valid || !b.net_pci.profile_read || b.net_pci.memory_bar ||
+    if (b.refusal.valid || !b.net_pci.profile_read || b.net_pci.memory_bar ||
        b.net_pci.io_bar != 1 || b.net_pci.command || b.net_pci.interrupt_line) return false;
     select(0x80002048);
     b.write_io(0xcfc, 0x100, 2);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     // The controller's registers decode once memory space is on. No cable is attached: an MII read
     // of the PHY's status completes at once with the link down, and the DMA engines read idle.
     b.reset();
@@ -953,12 +953,12 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 0xfef00000, 4);
     select(0x80002004);
     b.write_io(0xcfc, 7, 2);
-    if (b.read_memory(0xfef00000, 4) || b.stopped.valid) return false; // no interrupt pending
+    if (b.read_memory(0xfef00000, 4) || b.refusal.valid) return false; // no interrupt pending
     b.write_memory(0xfef00190, (1u << 5) | 1, 4);
     if ((b.read_memory(0xfef00190, 4) & 0x8000) || (b.read_memory(0xfef00194, 4) & 4)) return false;
-    if (!(b.read_memory(0xfef00144, 4) & 8) || b.stopped.valid) return false;
+    if (!(b.read_memory(0xfef00144, 4) & 8) || b.refusal.valid) return false;
     (void)b.read_memory(0xfef00400, 4); // past the 1 KiB BAR: nothing decodes it
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     for (u8 unit = 0; unit < 2; ++unit) {
         const u32 device = unit ? 0x80001800 : 0x80001000;
@@ -984,20 +984,20 @@ bool pci_test(XBOX::core &b) {
             b.write_io(0xcfc, value, 4);
         }
         usb_select(0x3c);
-        if (b.read_io(0xcfc, 4) != (0x01030100u | (unit ? 0x5au : 0xa5u)) || b.stopped.valid) return false;
+        if (b.read_io(0xcfc, 4) != (0x01030100u | (unit ? 0x5au : 0xa5u)) || b.refusal.valid) return false;
         usb_select(0x50);
         b.write_io(0xcfc, unit ? 0x0f : 0x30, 4);
-        if (!b.stopped.valid || b.usb_pci[unit].boot_control50 != (unit ? 0x30u : 0x0fu)) return false;
-        b.stopped = {};
+        if (!b.refusal.valid || b.usb_pci[unit].boot_control50 != (unit ? 0x30u : 0x0fu)) return false;
+        b.stopped = b.refusal = {};
         usb_select(0x48);
         b.write_io(0xcfc, 3, 2);
-        if (!b.stopped.valid) return false;
-        b.stopped = {};
+        if (!b.refusal.valid) return false;
+        b.stopped = b.refusal = {};
         // USB0 has four root ports and USB1 two, always powered. USB0's first carries the
         // console's internal hub: connected, its connect change latched.
         if (b.read_memory(base, 4) != 0x10 || b.read_memory(base + 0x34, 4) != 0x27782edf ||
            b.read_memory(base + 0x48, 4) != (unit ? 0x202u : 0x204u) ||
-           b.read_memory(base + 0x54, 4) != (unit ? 0x100u : 0x10101u) || b.stopped.valid) return false;
+           b.read_memory(base + 0x54, 4) != (unit ? 0x100u : 0x10101u) || b.refusal.valid) return false;
         b.write_memory(base + 0x18, 0x12345678, 4);
         b.write_memory(base + 0x20, 0x0012345f, 4);
         if (b.read_memory(base + 0x18, 4) != 0x12345600 || b.read_memory(base + 0x20, 4) != 0x00123450) return false;
@@ -1018,7 +1018,7 @@ bool pci_test(XBOX::core &b) {
             const u32 value = b.read_io(0xcfc, 4);
             b.write_io(0xcfc, value, 4);
         }
-        if (b.stopped.valid) return false;
+        if (b.refusal.valid) return false;
     }
     select(0x80003000);
     if (b.read_io(0xcfc, 4) != 0x01b110de) return false;
@@ -1041,8 +1041,8 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 0x107, 4);
     if (b.read_io(0xcfc, 4) != 0x107) return false;
     b.write_io(0xcfc, 0xffffffff, 4);
-    if (!b.stopped.valid || b.aci_pci.control4c != 0x107) return false;
-    b.stopped = {};
+    if (!b.refusal.valid || b.aci_pci.control4c != 0x107) return false;
+    b.stopped = b.refusal = {};
     select(0x80002810);
     b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0xfff80000) return false;
@@ -1051,8 +1051,8 @@ bool pci_test(XBOX::core &b) {
     select(0x800028fc);
     if (b.read_io(0xcfc, 4) != 0x20001) return false;
     b.write_io(0xcfc, 0, 4);
-    if (!b.stopped.valid) return false;
-    b.stopped = {};
+    if (!b.refusal.valid) return false;
+    b.stopped = b.refusal = {};
     select(0x80003004);
     b.write_io(0xcfc, 7, 2);
     if (b.read_io(0xcfc, 4) != 0x00b00007) return false;
@@ -1065,9 +1065,9 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 5, 1);
     if (b.lpc.irq_routes.internal || b.aci_pci.interrupt_line != 6 || b.apu_pci.interrupt_line != 5) return false;
     for (u32 address : {0xfec00000u, 0xfe800000u}) {
-        b.stopped = {};
+        b.stopped = b.refusal = {};
         (void)b.read_memory(address, 4);
-        if (!b.stopped.valid) return false;
+        if (!b.refusal.valid) return false;
     }
     b.reset();
     if (b.aci_pci.bars != std::array<u32, 3>{1, 1, 0} || b.aci_pci.command ||
@@ -1076,11 +1076,11 @@ bool pci_test(XBOX::core &b) {
     b.reset();
     select(0x80000890);
     b.write_io(0xcfc, 2, 4);
-    if (!b.stopped.valid || !b.mcpx_visible) return false;
+    if (!b.refusal.valid || !b.mcpx_visible) return false;
     b.reset();
     select(0x80000a00);
     (void)b.read_io(0xcfc, 4);
-    if (!b.stopped.valid) return false;
+    if (!b.refusal.valid) return false;
     b.reset();
     return true;
 }
@@ -1119,9 +1119,9 @@ i32 northbridge_test() {
     // HT control/config: immutable capability, masked writes and W1C errors.
     for (u32 selector : {0x80000064u, 0x80000854u}) {
         auto &link = selector == 0x80000064 ? b.host_link : b.lpc_link;
-        if (!check(read(selector) == 0x00880020 && !b.stopped.valid)) return 1;
+        if (!check(read(selector) == 0x00880020 && !b.refusal.valid)) return 1;
         write(selector, read(selector) | 0x88000000);
-        if (!check(read(selector) == 0x88880020 && !b.stopped.valid)) return 1;
+        if (!check(read(selector) == 0x88880020 && !b.refusal.valid)) return 1;
         b.write_io(0xcff, 8, 1); // keep input enable, clear output enable
         if (!check(read(selector) == 0x08880020)) return 1;
         b.write_io(0xcfe, 0xff, 1); // low config byte is entirely read-only
@@ -1140,36 +1140,36 @@ i32 northbridge_test() {
         if (!check(read(selector) == 0x88880020)) return 1;
         for (u32 invalid : {0x01000000u, 0x10000000u, 0x80u, 0x40u, 8u, 4u, 2u, 0x1000u}) {
             write(selector, invalid);
-            if (!check(b.stopped.valid && link.read() == 0x88880020)) return 1;
-            b.stopped = {};
+            if (!check(b.refusal.valid && link.read() == 0x88880020)) return 1;
+            b.stopped = b.refusal = {};
         }
     }
     write(0x80000064, 0);
     if (!check(read(0x80000854) == 0x88880020 && read(0x80000064) == 0x00880020)) return 1;
     b.reset();
     if (!check(read(0x80000854) == 0x00880020 && read(0x80000064) == 0x00880020)) return 1;
-    if (!check(read(0x8000006c) == 0 && !b.stopped.valid)) return 1;
+    if (!check(read(0x8000006c) == 0 && !b.refusal.valid)) return 1;
     write(0x8000006c, 0x0f0f0f21);
     write(0x8000006c, read(0x8000006c) & ~1u);
-    if (!check(read(0x8000006c) == 0x0f0f0f20 && !b.stopped.valid)) return 1;
+    if (!check(read(0x8000006c) == 0x0f0f0f20 && !b.refusal.valid)) return 1;
     b.write_io(0xcfc, 0x21, 1);
     if (!check(read(0x8000006c) == 0x0f0f0f21)) return 1;
     (void)read(0x80000080);
-    if (!check(b.stopped.valid)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid)) return 1;
+    b.stopped = b.refusal = {};
     b.write_io(0xcfd, 1, 1);
-    if (!check(b.stopped.valid && !(b.host_boot.written & 2))) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && !(b.host_boot.written & 2))) return 1;
+    b.stopped = b.refusal = {};
     write(0x80000080, 0x100);
-    if (!check(read(0x80000080) == 0x100 && b.host_boot.written == 3 && !b.stopped.valid)) return 1;
+    if (!check(read(0x80000080) == 0x100 && b.host_boot.written == 3 && !b.refusal.valid)) return 1;
     write(0x80000080, 0x101);
-    if (!check(b.stopped.valid && b.host_boot.aperture_control == 0x100)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.host_boot.aperture_control == 0x100)) return 1;
+    b.stopped = b.refusal = {};
     b.write_io(0xcfd, 0, 1);
-    if (!check(read(0x80000080) == 0 && !b.stopped.valid)) return 1;
+    if (!check(read(0x80000080) == 0 && !b.refusal.valid)) return 1;
     write(0x80000080, 0x100);
     (void)b.read_memory(0x40000000, 4);
-    if (!check(b.stopped.valid && b.stopped.address == 0x40000000)) return 1;
+    if (!check(b.refusal.valid && b.refusal.address == 0x40000000)) return 1;
     b.reset();
     if (!check(!b.host_boot.written && !b.host_boot.control_6c && !b.host_boot.aperture_control)) return 1;
     // A retail board has no development Super I/O to latch a configuration sequence.
@@ -1177,34 +1177,34 @@ i32 northbridge_test() {
         b.write_io(0x2e, 0x55, 1);
         b.write_io(0x2e, index, 1);
         b.write_io(0x2f, 0x42, 1);
-        if (!check(b.read_io(0x2e, 1) == 0xff && b.read_io(0x2f, 1) == 0xff && !b.stopped.valid)) return 1;
+        if (!check(b.read_io(0x2e, 1) == 0xff && b.read_io(0x2f, 1) == 0xff && !b.refusal.valid)) return 1;
         b.write_io(0x2e, 0xaa, 1);
     }
     b.write_io(0x2e, 0x55, 2);
-    if (!check(b.stopped.valid)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid)) return 1;
+    b.stopped = b.refusal = {};
     (void)b.read_io(0x2d, 1);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     b.reset();
     // NMI controls are masks/acknowledgements, not ordinary writable status.
     b.lpc.legacy_nmi.status = 0xc0;
     b.write_io(0x61, 8, 1);
-    if (!check(!b.stopped.valid && b.lpc.legacy_nmi.disable == 8 && b.lpc.legacy_nmi.status == 0x80)) return 1;
+    if (!check(!b.refusal.valid && b.lpc.legacy_nmi.disable == 8 && b.lpc.legacy_nmi.status == 0x80)) return 1;
     b.write_io(0x61, 0xc0, 1);
-    if (!check(!b.stopped.valid && !b.lpc.legacy_nmi.disable && b.lpc.legacy_nmi.status == 0x80)) return 1;
+    if (!check(!b.refusal.valid && !b.lpc.legacy_nmi.disable && b.lpc.legacy_nmi.status == 0x80)) return 1;
     b.write_io(0x61, 4, 1);
-    if (!check(!b.stopped.valid && b.lpc.legacy_nmi.disable == 4 && !b.lpc.legacy_nmi.status)) return 1;
+    if (!check(!b.refusal.valid && b.lpc.legacy_nmi.disable == 4 && !b.lpc.legacy_nmi.status)) return 1;
     b.lpc.legacy_nmi.status = 0xc0;
     b.write_io(0x61, 12, 1);
     if (!check(b.lpc.legacy_nmi.disable == 12 && !b.lpc.legacy_nmi.status)) return 1;
     for (u8 width : {1, 2, 4}) {
-        b.stopped = {};
+        b.stopped = b.refusal = {};
         b.write_io(0x61, width == 1 ? 3 : 0, width);
-        if (!check(b.stopped.valid && b.lpc.legacy_nmi.disable == 12)) return 1;
+        if (!check(b.refusal.valid && b.lpc.legacy_nmi.disable == 12)) return 1;
     }
-    b.stopped = {};
+    b.stopped = b.refusal = {};
     (void)b.read_io(0x61, 1);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     b.reset();
     if (!check(!b.lpc.legacy_nmi.disable && !b.lpc.legacy_nmi.status)) return 1;
     {
@@ -1241,20 +1241,20 @@ i32 northbridge_test() {
     for (u8 width : {1, 2, 4}) for (u32 address : {0x04000000u, 0x04555548u, 0x06555548u, 0x07fffffcu}) {
         b.write_memory(address, 0x5a5a5a5a, width);
         const u32 expected = width == 4 ? 0xffffffff : (1u << (8 * width)) - 1;
-        if (!check(b.read_memory(address, width) == expected && b.read_memory(0x00555548, 4) == 0x12345678 && !b.stopped.valid)) return 1;
+        if (!check(b.read_memory(address, width) == expected && b.read_memory(0x00555548, 4) == 0x12345678 && !b.refusal.valid)) return 1;
     }
     b.write_memory(0x03fffffe, 0x1234abcd, 4);
-    if (!check(b.read_memory(0x03fffffe, 4) == 0xffffabcd && !b.stopped.valid && b.ram.size() == 0x04000000)) return 1;
+    if (!check(b.read_memory(0x03fffffe, 4) == 0xffffabcd && !b.refusal.valid && b.ram.size() == 0x04000000)) return 1;
     (void)b.read_memory(0x08000000, 4);
-    if (!check(b.stopped.valid && b.stopped.address == 0x08000000)) return 1;
+    if (!check(b.refusal.valid && b.refusal.address == 0x08000000)) return 1;
     b.reset();
     b.write_memory(0x08000000, 0, 4);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     b.reset();
-    if (!check(read(0x80000860) == 0 && read(0x800008b4) == 0 && !b.stopped.valid)) return 1;
+    if (!check(read(0x80000860) == 0 && read(0x800008b4) == 0 && !b.refusal.valid)) return 1;
     (void)read(0x8000084c);
-    if (!check(b.stopped.valid && !b.lpc_boot.written)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && !b.lpc_boot.written)) return 1;
+    b.stopped = b.refusal = {};
     write(0x80000860, read(0x80000860) | 0x400);
     write(0x800008b4, (read(0x800008b4) & 0xfffff0ff) | 0xf00);
     write(0x8000084c, 0xfdde);
@@ -1264,16 +1264,16 @@ i32 northbridge_test() {
     b.write_io(0xcf8, 0x800008b4, 4);
     b.write_io(0xcfc, 0x12, 1);
     b.write_io(0xcfe, 1, 2);
-    if (!check(read(0x800008b4) == 0x00010f12 && read(0x80000860) == 0x400 && !b.stopped.valid)) return 1;
+    if (!check(read(0x800008b4) == 0x00010f12 && read(0x80000860) == 0x400 && !b.refusal.valid)) return 1;
     if (!check(read(0x80000300) == 0x02a610de && read(0x80000308) == 0x050000a1 && read(0x8000030c) == 0x00800000)) return 1;
     write(0x80000300, 0xffffffff);
     if (!check(read(0x80000300) == 0x02a610de)) return 1;
     (void)read(0x80000340);
-    if (!check(b.stopped.valid && !b.dram_pci.written)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && !b.dram_pci.written)) return 1;
+    b.stopped = b.refusal = {};
     b.write_io(0xcfc, 0xff, 1);
-    if (!check(b.stopped.valid && !b.dram_pci.written)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && !b.dram_pci.written)) return 1;
+    b.stopped = b.refusal = {};
     write(0x80000340, 0xf0f0c0c0);
     write(0x80000344, 0x00c00000);
     write(0x8000035c, 0x04070000);
@@ -1291,18 +1291,18 @@ i32 northbridge_test() {
         b.write_io(0xcfe, 0, 2);
         if (!check(b.read_io(0xcfc, 4) == 0x010301ff)) return 1;
         b.write_io(0xcfc, 0x35, 1);
-        if (!check(read(selector + 0x3c) == 0x01030135 && !b.stopped.valid)) return 1;
+        if (!check(read(selector + 0x3c) == 0x01030135 && !b.refusal.valid)) return 1;
     }
     write(0x8000103c, 0xa5);
     if (!check(read(0x8000103c) == 0x010301a5 && read(0x8000183c) == 0x01030135)) return 1;
     for (u32 selector : {0x80000870u, 0x80000368u, 0x80000100u, 0x80000200u, 0x80001110u, 0x80001904u}) {
-        b.stopped = {};
+        b.stopped = b.refusal = {};
         (void)read(selector);
-        if (!check(b.stopped.valid)) return 1;
+        if (!check(b.refusal.valid)) return 1;
     }
     b.reset();
     if (!check(!b.lpc_boot.written && !b.dram_pci.written && read(0x80000860) == 0 && read(0x800008b4) == 0 &&
-              read(0x8000103c) == 0x01030100 && read(0x8000183c) == 0x01030100 && !b.stopped.valid)) return 1;
+              read(0x8000103c) == 0x01030100 && read(0x8000183c) == 0x01030100 && !b.refusal.valid)) return 1;
     if (!check(read(0x80000900) == 0x01b410de && read(0x80000908) == 0x0c0500b1 &&
               read(0x80000904) == 0 && read(0x8000090c) == 0x00800000)) return 1;
     for (u32 n = 0; n < 3; ++n) {
@@ -1312,7 +1312,7 @@ i32 northbridge_test() {
     write(0x80000914, 0xc001);
     write(0x80000918, 0xc201);
     write(0x80000904, 1);
-    if (!check(read(0x80000914) == 0xc001 && read(0x80000918) == 0xc201 && read(0x80000904) == 1 && !b.stopped.valid)) return 1;
+    if (!check(read(0x80000914) == 0xc001 && read(0x80000918) == 0xc201 && read(0x80000904) == 1 && !b.refusal.valid)) return 1;
     write(0x80000914, 0x1234c00f);
     if (!check(read(0x80000914) == 0x1234c001 && read(0x80000918) == 0xc201)) return 1;
     b.write_io(0xcf8, 0x80000914, 4);
@@ -1323,11 +1323,11 @@ i32 northbridge_test() {
     if (!check(read(0x80000000) == 0x02a510de && read(0x8000f000) == 0x01b710de &&
               read(0x8000f008) == 0x060400a1 && (read(0x8000f00c) & 0xff0000) == 0x10000)) return 1;
     for (u32 reg = 0; reg < 256; reg += 4) write(0x8000f000 | reg, read(0x8000f000 | reg));
-    if (!check(!b.stopped.valid && read(0x8000f004) == 0x02200000 &&
+    if (!check(!b.refusal.valid && read(0x8000f004) == 0x02200000 &&
               read(0x8000f01c) == 0x02a000f0 && read(0x8000f034) == 0)) return 1;
     for (u32 reg : {0x10u, 0x14u, 0x28u, 0x2cu, 0x30u, 0x38u}) {
         write(0x8000f000 | reg, 0xffffffff);
-        if (!check(read(0x8000f000 | reg) == 0 && !b.stopped.valid)) return 1;
+        if (!check(read(0x8000f000 | reg) == 0 && !b.refusal.valid)) return 1;
     }
     write(0x8000f00c, 0xffffffff);
     if (!check(read(0x8000f00c) == 0x0001ffff)) return 1;
@@ -1338,15 +1338,15 @@ i32 northbridge_test() {
     write(0x8000f03c, 0x00800006);
     if (!check(read(0x8000f03c) == 0x00800006)) return 1;
     write(0x8000f03c, 0x00400009);
-    if (!check(b.stopped.valid && b.agp.bridge_control == 0x80 && b.agp.interrupt_line == 6)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.agp.bridge_control == 0x80 && b.agp.interrupt_line == 6)) return 1;
+    b.stopped = b.refusal = {};
     write(0x8000f044, 0);
-    if (!check(b.stopped.valid && read(0x8000f044) == 0x80000000)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && read(0x8000f044) == 0x80000000)) return 1;
+    b.stopped = b.refusal = {};
     write(0x8000f004, 0xffff0007);
-    if (!check(!b.stopped.valid && read(0x8000f004) == 0x02200007)) return 1;
+    if (!check(!b.refusal.valid && read(0x8000f004) == 0x02200007)) return 1;
     write(0x8000f004, 0x100);
-    if (!check(b.stopped.valid && b.agp.command == 7)) return 1;
+    if (!check(b.refusal.valid && b.agp.command == 7)) return 1;
     b.reset();
     if (!check(read(0x8000f00c) == 0x10000 && read(0x8000f01c) == 0x02a000f0 &&
               read(0x8000f03c) == 0 && !b.agp.profile_read)) return 1;
@@ -1355,7 +1355,7 @@ i32 northbridge_test() {
     write(0x8000f018, 0x00010100);
     if (!check(read(0x80010000) == 0x02a010de && read(0x80010010) == 0 && read(0x80010100) == 0xffffffff)) return 1;
     for (u32 reg = 0; reg < 256; reg += 4) write(0x80010000 | reg, read(0x80010000 | reg));
-    if (!check(!b.stopped.valid && read(0x80010004) == 0x02b00000 &&
+    if (!check(!b.refusal.valid && read(0x80010004) == 0x02b00000 &&
               read(0x80010034) == 0x60 && read(0x80010060) == 0x24401)) return 1;
     write(0x80010018, 0xffffffff);
     if (!check(read(0x80010018) == 0xfff80008)) return 1;
@@ -1373,21 +1373,21 @@ i32 northbridge_test() {
     write(0x80010054, 0);
     if (!check(read(0x80010054) == 0)) return 1;
     write(0x80010054, 2);
-    if (!check(b.stopped.valid && b.gpu_port.pci.legacy_decode == 0)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu_port.pci.legacy_decode == 0)) return 1;
+    b.stopped = b.refusal = {};
     write(0x80010054, 1);
     write(0x80010064, 3);
-    if (!check(b.stopped.valid && read(0x80010064) == 0)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && read(0x80010064) == 0)) return 1;
+    b.stopped = b.refusal = {};
     write(0x80010058, 0);
-    if (!check(b.stopped.valid && read(0x80010058) == 0x23d6ce)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && read(0x80010058) == 0x23d6ce)) return 1;
+    b.stopped = b.refusal = {};
     write(0x80010004, 0xffff0007);
-    if (!check(!b.stopped.valid && read(0x80010004) == 0x02b00007)) return 1;
+    if (!check(!b.refusal.valid && read(0x80010004) == 0x02b00007)) return 1;
     write(0x8000f004, 2);
     write(0x8000f020, 0xfc00fc00);
     (void)b.read_memory(0xfc000000, 4);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     b.reset();
     write(0x8000f018, 0x10100);
     if (!check(read(0x80010018) == 8 && read(0x80010004) == 0x02b00000 &&
@@ -1402,23 +1402,23 @@ i32 northbridge_test() {
     for (u32 rate : {1u, 2u, 4u}) {
         write(0x80000048, 0x110 | rate);
         write(0x8001004c, 0x1f000110 | rate);
-        if (!check(!b.stopped.valid && read(0x80000048) == (0x110 | rate) &&
+        if (!check(!b.refusal.valid && read(0x80000048) == (0x110 | rate) &&
                   read(0x8001004c) == (0x1f000110 | rate))) return 1;
     }
     b.write_io(0xcff, 7, 1); // GPU request depth byte, independent of host
     if (!check(b.read_io(0xcfc, 4) == 0x07000114 && b.host_agp.command == 0x114)) return 1;
     write(0x80000048, 0xfffffdfc); // reserved bits and target request depth ignore writes
-    if (!check(read(0x80000048) == 0x114 && !b.stopped.valid)) return 1;
+    if (!check(read(0x80000048) == 0x114 && !b.refusal.valid)) return 1;
     write(0x8001004c, 0x07000334); // unsupported SBA/64-bit fields stay zero
     if (!check(read(0x8001004c) == 0x07000114)) return 1;
     for (u32 bad : {0x100u, 0x113u, 0x20000114u}) {
         write(0x8001004c, bad);
-        if (!check(b.stopped.valid && b.gpu_port.agp.command == 0x07000114)) return 1;
-        b.stopped = {};
+        if (!check(b.refusal.valid && b.gpu_port.agp.command == 0x07000114)) return 1;
+        b.stopped = b.refusal = {};
     }
     write(0x8001004c, 0x07000014);
     write(0x80000048, 0x14);
-    if (!check(!b.stopped.valid && read(0x80000048) == 0x14 && read(0x8001004c) == 0x07000014)) return 1;
+    if (!check(!b.refusal.valid && read(0x80000048) == 0x14 && read(0x8001004c) == 0x07000014)) return 1;
     write(0x80000048, 0x314);
     if (!check(read(0x80000048) == 0x314 && b.gpu_port.agp.command == 0x07000014)) return 1;
     write(0x80000048, 0x14);
@@ -1426,7 +1426,7 @@ i32 northbridge_test() {
     write(0x80000084, 0x07ffffff);
     if (!check(read(0x8000f04c) == 1 && read(0x80000084) == 0x07ffffff && b.provisional_pci == 3)) return 1;
     write(0x80000084, 0x03ffffff);
-    if (!check(read(0x80000084) == 0x03ffffff && b.ram.size() == 64 * 1024 * 1024 && !b.stopped.valid)) return 1;
+    if (!check(read(0x80000084) == 0x03ffffff && b.ram.size() == 64 * 1024 * 1024 && !b.refusal.valid)) return 1;
     write(0x80010010, 0xffffffff);
     write(0x80010014, 0xffffffff);
     if (!check(read(0x80010010) == 0xff000000 && read(0x80010014) == 0xfc000008)) return 1;
@@ -1441,9 +1441,9 @@ i32 northbridge_test() {
     write(0x8000f004, 7);
     if (!check(b.gpu_memory_offset(0x0f0010b0, 4, false, offset) && offset == 0x10b0)) return 1;
     if (!check(b.read_memory(0x0f000000, 4) == 0x02a000a3 && b.read_memory(0x0f000000, 1) == 0xa3 &&
-              b.read_memory(0x0f000002, 2) == 0x02a0 && !b.stopped.valid)) return 1;
+              b.read_memory(0x0f000002, 2) == 0x02a0 && !b.refusal.valid)) return 1;
     b.write_memory(0x0f000000, 0xffffffff, 4);
-    if (!check(b.read_memory(0x0f000000, 4) == 0x02a000a3 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0x0f000000, 4) == 0x02a000a3 && !b.refusal.valid)) return 1;
     if (!check(b.gpu_memory_offset(0x0fffffff, 1, false, offset) && offset == 0xffffff &&
               !b.gpu_memory_offset(0x0fffffff, 2, false, offset) && !b.gpu_memory_offset(0x10000000, 1, false, offset))) return 1;
     if (!check(b.gpu_memory_offset(0xf3fffffc, 4, true, offset) && offset == 0x3fffffc &&
@@ -1464,138 +1464,138 @@ i32 northbridge_test() {
     b.write_io(0xcff, 0xfe, 1);
     if (!check(b.read_io(0xcfc, 4) == 0xfe000000)) return 1;
     write(0x8000f018, 0x00010200);
-    if (!check(read(0x80020000) == 0xffffffff && !b.stopped.valid)) return 1;
+    if (!check(read(0x80020000) == 0xffffffff && !b.refusal.valid)) return 1;
     b.reset();
     write(0x8000f04c, 2);
-    if (!check(b.stopped.valid && b.agp.boot_control_4c == 0 && !b.provisional_pci)) return 1;
+    if (!check(b.refusal.valid && b.agp.boot_control_4c == 0 && !b.provisional_pci)) return 1;
     b.reset();
     write(0x80000084, 0xffffffff);
-    if (!check(b.stopped.valid && b.host_dram_84 == 0 && !b.provisional_pci)) return 1;
+    if (!check(b.refusal.valid && b.host_dram_84 == 0 && !b.provisional_pci)) return 1;
     b.reset();
     if (!check(read(0x8000f018) == 0 && read(0x8000f020) == 0xfff0 && read(0x8000f024) == 0xfff0 &&
-              !b.provisional_pci && !b.stopped.valid && !b.host_agp.command && !b.gpu_port.agp.command)) return 1;
+              !b.provisional_pci && !b.refusal.valid && !b.host_agp.command && !b.gpu_port.agp.command)) return 1;
     write(0x8000f018, 0x00010100);
     write(0x80010010, 0xfd000000);
     write(0x80010004, 2);
     write(0x8000f004, 2);
     write(0x8000f020, 0xfdf0fd00);
-    if (!check(b.read_memory(0xfd000000, 4) == 0x02a000a3 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0xfd000000, 4) == 0x02a000a3 && !b.refusal.valid)) return 1;
     (void)b.read_memory(0xfd0010b0, 4);
-    if (!check(b.stopped.valid && !b.gpu.pbus.written)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && !b.gpu.pbus.written)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd0010b0, 0x07633461, 4);
     b.write_memory(0xfd0010cc, 0x66660000, 4);
     if (!check(b.read_memory(0xfd0010b0, 4) == 0x07633461 && b.read_memory(0xfd0010cc, 4) == 0x66660000 &&
-              b.gpu.pbus.written == 3 && !b.stopped.valid)) return 1;
+              b.gpu.pbus.written == 3 && !b.refusal.valid)) return 1;
     b.write_memory(0xfd0010b0, 0x01000010, 4);
     if (!check(b.read_memory(0xfd0010b0, 4) == 0x01000010 && b.read_memory(0xfd0010cc, 4) == 0x66660000)) return 1;
     b.write_memory(0xfd0010b0, 0xff, 1);
-    if (!check(b.stopped.valid && b.gpu.pbus.controls[0] == 0x01000010)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.pbus.controls[0] == 0x01000010)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd0010c0, 0, 4);
-    if (!check(b.stopped.valid && b.gpu.pbus.written == 3)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.pbus.written == 3)) return 1;
+    b.stopped = b.refusal = {};
     constexpr u32 more_controls[]{0x10b8, 0x10d4, 0x10b4, 0x10bc, 0x10c4, 0x10c8, 0x10d8, 0x10dc, 0x10e8, 0x1220, 0x1228, 0x1264, 0x1210, 0x1214, 0x122c, 0x1230, 0x1234, 0x1238, 0x123c, 0x1240, 0x1244, 0x1248, 0x124c, 0x1250, 0x1218};
     for (u32 offset : more_controls) {
         (void)b.read_memory(0xfd000000 + offset, 4);
-        if (!check(b.stopped.valid)) return 1;
-        b.stopped = {};
+        if (!check(b.refusal.valid)) return 1;
+        b.stopped = b.refusal = {};
         b.write_memory(0xfd000000 + offset, offset ^ 0x5a5a1234, 4);
     }
     for (u32 offset : more_controls)
-        if (!check(b.read_memory(0xfd000000 + offset, 4) == (offset ^ 0x5a5a1234) && !b.stopped.valid)) return 1;
+        if (!check(b.read_memory(0xfd000000 + offset, 4) == (offset ^ 0x5a5a1234) && !b.refusal.valid)) return 1;
     if (!check(b.gpu.pbus.written == 0x7ffffff && b.read_memory(0xfd0010b0, 4) == 0x01000010 &&
               b.read_memory(0xfd0010cc, 4) == 0x66660000)) return 1;
     b.write_memory(0xfd001220, 0xf0f0f, 4);
     b.write_memory(0xfd001228, 0x40004, 4);
-    if (!check(b.read_memory(0xfd00121c, 4) == 93 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0xfd00121c, 4) == 93 && !b.refusal.valid)) return 1;
     b.write_memory(0xfd001228, 0x40000, 4);
-    if (!check(b.read_memory(0xfd00121c, 4) == 74 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0xfd00121c, 4) == 74 && !b.refusal.valid)) return 1;
     constexpr u32 pfb_controls[]{0x100200, 0x100330, 0x10032c, 0x100328, 0x100338, 0x1002d4, 0x1002c4, 0x1002cc, 0x1002c0, 0x1002c8, 0x1002d0, 0x100210, 0x100228, 0x100204};
     for (u32 offset : pfb_controls) {
         (void)b.read_memory(0xfd000000 + offset, 4);
-        if (!check(b.stopped.valid)) return 1;
-        b.stopped = {};
+        if (!check(b.refusal.valid)) return 1;
+        b.stopped = b.refusal = {};
         b.write_memory(0xfd000000 + offset, offset ^ 0x5a5a1234, 4);
     }
     for (u32 offset : pfb_controls)
-        if (!check(b.read_memory(0xfd000000 + offset, 4) == (offset ^ 0x5a5a1234) && !b.stopped.valid)) return 1;
+        if (!check(b.read_memory(0xfd000000 + offset, 4) == (offset ^ 0x5a5a1234) && !b.refusal.valid)) return 1;
     if (!check(b.gpu.pfb.written == 16383 && b.read_memory(0xfd10020c, 4) == 0x04000000)) return 1;
-    b.stopped = {};
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd100410, 0x18000, 4);
-    if (!check(!b.stopped.valid && b.read_memory(0xfd100410, 4) == 0)) return 1;
+    if (!check(!b.refusal.valid && b.read_memory(0xfd100410, 4) == 0)) return 1;
     // USER is PFIFO's channel-control aperture, not generic storage. Channel
     // zero becomes a DMA channel only after MODE and CACHE1 select it.
-    b.stopped = {};
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd800040, 0x03880000, 4);
-    if (!check(b.stopped.valid && !b.gpu.pfifo.cache.dma_put)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && !b.gpu.pfifo.cache.dma_put)) return 1;
+    b.stopped = b.refusal = {};
     b.gpu.pfifo.cache.channel_mode = 1;
     b.gpu.pfifo.cache.push1 = 0x100;
     b.write_memory(0xfd800040, 0x03880000, 4);
-    if (!check(!b.stopped.valid && b.gpu.pfifo.cache.dma_put == 0x03880000 &&
+    if (!check(!b.refusal.valid && b.gpu.pfifo.cache.dma_put == 0x03880000 &&
               b.read_memory(0xfd800040, 4) == 0x03880000)) return 1;
     b.write_memory(0xfd800043, 0x5a, 1);
-    if (!check(b.stopped.valid && b.gpu.pfifo.cache.dma_put == 0x03880000)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.pfifo.cache.dma_put == 0x03880000)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfda00040, 4, 4); // stride 32: channel 0 again, by the channel's low 5 bits
-    if (!check(!b.stopped.valid && b.gpu.pfifo.cache.dma_put == 4)) return 1;
-    b.stopped = {};
+    if (!check(!b.refusal.valid && b.gpu.pfifo.cache.dma_put == 4)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd10020c, 0x08000000, 4);
 
-    if (!check(b.read_memory(0xfd10020c, 4) == 0x04000000 && b.ram.size() == 0x04000000 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0xfd10020c, 4) == 0x04000000 && b.ram.size() == 0x04000000 && !b.refusal.valid)) return 1;
     b.write_memory(0xfd100200, 0, 1);
-    if (!check(b.stopped.valid && b.gpu.pfb.controls[0] == (0x100200 ^ 0x5a5a1234))) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.pfb.controls[0] == (0x100200 ^ 0x5a5a1234))) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd100380, 0, 4);
-    if (!check(b.stopped.valid && b.gpu.pfb.written == 16383)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.pfb.written == 16383)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd100334, 0x1234, 4);
-    if (!check(!b.stopped.valid && b.read_memory(0xfd100334, 4) == 0x1234 && b.gpu.pfb.written == 16383)) return 1;
-    b.stopped = {};
-    if (!check(b.read_memory(0xfd101000, 4) == 0 && !b.stopped.valid && !b.gpu.straps.overridden)) return 1;
-    b.stopped = {};
+    if (!check(!b.refusal.valid && b.read_memory(0xfd100334, 4) == 0x1234 && b.gpu.pfb.written == 16383)) return 1;
+    b.stopped = b.refusal = {};
+    if (!check(b.read_memory(0xfd101000, 4) == 0 && !b.refusal.valid && !b.gpu.straps.overridden)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd101000, 0x803d4401, 4);
-    if (!check(b.read_memory(0xfd101000, 4) == 0x803d4401 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0xfd101000, 4) == 0x803d4401 && !b.refusal.valid)) return 1;
     b.write_memory(0xfd101000, 0x80004000, 4);
-    if (!check(b.read_memory(0xfd101000, 4) == 0x80004000 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0xfd101000, 4) == 0x80004000 && !b.refusal.valid)) return 1;
     b.write_memory(0xfd101000, 0, 4);
-    if (!check(!b.stopped.valid && !b.gpu.straps.overridden && b.read_memory(0xfd101000, 4) == 0)) return 1;
-    b.stopped = {};
+    if (!check(!b.refusal.valid && !b.gpu.straps.overridden && b.read_memory(0xfd101000, 4) == 0)) return 1;
+    b.stopped = b.refusal = {};
     if (!check(b.gpu.core_clock_hz() == 0)) return 1;
     (void)b.read_memory(0xfd680500, 4);
-    if (!check(b.stopped.valid && !b.gpu.nvpll.coefficient_written)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && !b.gpu.nvpll.coefficient_written)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd680500, 0x00011c01, 4);
     if (!check(b.read_memory(0xfd680500, 4) == 0x00011c01 && b.gpu.core_clock_hz() == 0)) return 1;
     b.write_memory(0xfd68050c, 0x000a0400, 4);
-    if (!check(b.read_memory(0xfd68050c, 4) == 0x000a0400 && b.gpu.core_clock_hz() == 233333333 && !b.stopped.valid)) return 1;
+    if (!check(b.read_memory(0xfd68050c, 4) == 0x000a0400 && b.gpu.core_clock_hz() == 233333333 && !b.refusal.valid)) return 1;
     b.write_memory(0xfd680500, 0x00021802, 4);
     if (!check(b.gpu.core_clock_hz() == 50000000)) return 1;
     b.write_memory(0xfd68050c, 0x000a0000, 4);
     if (!check(b.gpu.core_clock_hz() == 0)) return 1;
     b.write_memory(0xfd68050c, 0x400, 4);
     b.write_memory(0xfd680500, 0x1c00, 4);
-    if (!check(b.gpu.core_clock_hz() == 0 && !b.stopped.valid)) return 1;
+    if (!check(b.gpu.core_clock_hz() == 0 && !b.refusal.valid)) return 1;
     b.write_memory(0xfd680500, 0x00011c01, 4);
     b.write_memory(0xfd680500, 0x80011c01, 4);
-    if (!check(b.stopped.valid && b.gpu.nvpll.coefficient == 0x00011c01)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.nvpll.coefficient == 0x00011c01)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd68050c, 0x200, 4);
-    if (!check(b.stopped.valid && b.gpu.nvpll.select == 0x400)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.nvpll.select == 0x400)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd680503, 0, 2);
-    if (!check(b.stopped.valid && b.gpu.nvpll.coefficient == 0x00011c01)) return 1;
-    b.stopped = {};
+    if (!check(b.refusal.valid && b.gpu.nvpll.coefficient == 0x00011c01)) return 1;
+    b.stopped = b.refusal = {};
     b.write_memory(0xfd680510, 0, 4);
-    if (!check(!b.stopped.valid && b.read_memory(0xfd680510, 4) == 0 && b.gpu.core_clock_hz() == 233333333)) return 1;
-    b.stopped = {};
+    if (!check(!b.refusal.valid && b.read_memory(0xfd680510, 4) == 0 && b.gpu.core_clock_hz() == 233333333)) return 1;
+    b.stopped = b.refusal = {};
     (void)b.read_memory(0xfd000003, 2);
-    if (!check(b.stopped.valid && b.stopped.address == 0xfd000003)) return 1;
+    if (!check(b.refusal.valid && b.refusal.address == 0xfd000003)) return 1;
     for (u32 address : {0xfd00120cu, 0xfd10120cu, 0xfd681500u, 0xfd000fffu, 0xfd100fffu}) {
-        b.stopped = {};
+        b.stopped = b.refusal = {};
         (void)b.read_memory(address, (address & 1) ? 2 : 4);
-        if (!check(b.stopped.valid && b.stopped.address == address)) return 1;
+        if (!check(b.refusal.valid && b.refusal.address == address)) return 1;
     }
     if (!check(b.gpu.pbus.controls[0] == 0x01000010 && b.gpu.core_clock_hz() == 233333333)) return 1;
     b.reset();
@@ -1695,7 +1695,7 @@ i32 nic_test() {
     put32(tx_ring, frame_at);
     put32(tx_ring + 4, mac::tx_valid | mac::tx_lastpacket | static_cast<u32>(f.size() - 1));
     b.write_memory(nic + 0x144, mac::txrx_kick, 4);
-    if (!check(!(get32(tx_ring + 4) & mac::tx_valid) && (b.read_memory(nic, 4) & mac::irq_tx_ok) && !b.stopped.valid)) return 1;
+    if (!check(!(get32(tx_ring + 4) & mac::tx_valid) && (b.read_memory(nic, 4) & mac::irq_tx_ok) && !b.refusal.valid)) return 1;
     b.write_memory(nic, mac::irq_tx_ok, 4);
     for (i32 tries = 0; tries < 200 && (get32(rx_ring + 4) & mac::rx_avail); ++tries) {
         b.advance_devices(1);
@@ -1733,7 +1733,7 @@ i32 nic_test() {
     b.reset();
     pci(0x10, nic);
     pci(4, 7);
-    if (!check(b.nic_link.plugged && b.nic_link.dns_server == 0x2e6540af && (mii(1) & 4) && !b.stopped.valid)) return 1;
+    if (!check(b.nic_link.plugged && b.nic_link.dns_server == 0x2e6540af && (mii(1) & 4) && !b.refusal.valid)) return 1;
     std::printf("Xbox NIC checks=%u PASS\n", checks);
     return 0;
 }
@@ -1759,22 +1759,22 @@ i32 smbus_test() {
     };
     setup();
     b.write_io(0xc200, 0x70, 1);
-    if (!check(b.read_io(0xc200, 1) == 0x70 && b.smbus.io.bar2_written && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0xc200, 1) == 0x70 && b.smbus.io.bar2_written && !b.refusal.valid)) return 1;
     pci(0x18, 0xd201);
     b.write_io(0xc200, 0x70, 1);
-    if (!check(b.stopped.valid)) return 1;
-    b.stopped = {};
-    if (!check(b.read_io(0xd200, 1) == 0x70 && !b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
+    b.stopped = b.refusal = {};
+    if (!check(b.read_io(0xd200, 1) == 0x70 && !b.refusal.valid)) return 1;
     pci(0x18, 0x1000d201);
     (void)b.read_io(0xd200, 1);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     setup();
     b.write_io(0xc200, 0x71, 1);
-    if (!check(b.stopped.valid && !b.smbus.io.bar2_written)) return 1;
+    if (!check(b.refusal.valid && !b.smbus.io.bar2_written)) return 1;
     setup();
     pci(4, 0);
     (void)b.read_io(0xc000, 1);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     for (u8 type = 0; type < 4; ++type) for (bool read : {false, true}) {
         setup();
         b.write_io(0xc004, 0xcc | read, 1);
@@ -1799,7 +1799,7 @@ i32 smbus_test() {
         b.advance_devices(due - 1);
         if (!check(b.read_io(0xc000, 1) == 8 && !b.smbus.io.transactions)) return 1;
         b.advance_devices(due);
-        if (!check(!b.smbus.io.pending && b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1 && !b.stopped.valid)) return 1;
+        if (!check(!b.smbus.io.pending && b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1 && !b.refusal.valid)) return 1;
         b.advance_devices(due + 100);
         b.write_io(0xc000, 0x10, 1);
         if (!check(b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1)) return 1;
@@ -1817,26 +1817,26 @@ i32 smbus_test() {
     if (!check(b.read_io(0xc000, 2) == 0)) return 1;
     setup();
     b.write_io(0xc002, 0x4a, 1);
-    if (!check(b.stopped.valid && !b.smbus.io.pending)) return 1;
+    if (!check(b.refusal.valid && !b.smbus.io.pending)) return 1;
     setup();
     b.write_io(0xc004, 0x8a, 1);
     b.write_io(0xc008, 0xba, 1);
     b.write_io(0xc006, 0x3f, 1);
     b.write_io(0xc002, 0xa, 1);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.transactions == 1 &&
+    if (!check(!b.refusal.valid && !b.smbus.io.pending && b.smbus.io.transactions == 1 &&
               b.read_io(0xc000, 1) == 0x10 && b.smbus.encoder.registers[0xba] == 0x3f)) return 1;
     b.write_io(0xc000, 0x10, 1);
     b.write_io(0xc004, 0x8b, 1);
     b.write_io(0xc006, 0xab00, 2);
     b.write_io(0xc002, 0xa, 1);
     b.advance_devices(b.smbus.io.due);
-    if (!check(b.read_io(0xc006, 2) == 0xab3f && b.smbus.io.transactions == 2 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0xc006, 2) == 0xab3f && b.smbus.io.transactions == 2 && !b.refusal.valid)) return 1;
     b.write_io(0xc004, 0x8a, 1);
     b.write_io(0xc006, 0x80, 1);
     b.write_io(0xc002, 0xa, 1);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.transactions == 3 &&
+    if (!check(!b.refusal.valid && !b.smbus.io.pending && b.smbus.io.transactions == 3 &&
               b.smbus.encoder.registers[0xba] == 0x80)) return 1;
     b.reset();
     if (!check(!b.smbus.io.pending && !b.smbus.io.bar2_written && !b.smbus.io.status)) return 1;
@@ -1854,13 +1854,13 @@ i32 smbus_test() {
         b.advance_devices(b.smbus.io.due - 1);
         if (!check(b.smbus.smc.version_index == index && b.read_io(0xc006, 2) == 0xab00)) return 1;
         b.advance_devices(b.smbus.io.due);
-        if (!check(!b.stopped.valid && b.read_io(0xc000, 1) == 0x10 && b.read_io(0xc006, 2) == (0xab00 | expected))) return 1;
+        if (!check(!b.refusal.valid && b.read_io(0xc000, 1) == 0x10 && b.read_io(0xc006, 2) == (0xab00 | expected))) return 1;
     }
     version_start(false);
     b.advance_devices(b.smbus.io.due - 1);
     if (!check(b.smbus.smc.version_index == 2)) return 1;
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.version_index == 0 && b.smbus.io.transactions == 6)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.version_index == 0 && b.smbus.io.transactions == 6)) return 1;
     version_start(true);
     b.write_io(0xc002, 0x20, 1);
     b.advance_devices(b.smbus.io.due);
@@ -1870,11 +1870,11 @@ i32 smbus_test() {
     if (!check(b.read_io(0xc006, 2) == 0xab50 && b.smbus.smc.version_index == 1)) return 1;
     version_start(false, 1);
     b.advance_devices(b.smbus.io.due);
-    if (!check(b.stopped.valid && b.smbus.smc.version_index == 1 && b.smbus.io.transactions == 7)) return 1;
+    if (!check(b.refusal.valid && !b.smbus.io.pending && b.read_io(0xc000, 1) == 4 && b.smbus.smc.version_index == 1 && b.smbus.io.transactions == 8)) return 1; // not acknowledged
     setup();
     version_start(true, 0, 3);
     b.advance_devices(b.smbus.io.due);
-    if (!check(b.stopped.valid && b.smbus.smc.version_index == 0 && !b.smbus.io.transactions)) return 1;
+    if (!check(b.refusal.valid && b.smbus.smc.version_index == 0 && b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1)) return 1;
     b.reset();
     if (!check(b.smbus.smc.version_index == 0)) return 1;
     // Tray state: closed on an empty drive, and closed on a disc once one is in.
@@ -1886,7 +1886,7 @@ i32 smbus_test() {
         b.write_io(0xc008, 3, 1);
         b.write_io(0xc002, 0xa, 1);
         b.advance_devices(b.smbus.io.due);
-        if (!check(!b.stopped.valid && b.smbus.io.transactions == 1 && b.read_io(0xc000, 1) == 0x10 &&
+        if (!check(!b.refusal.valid && b.smbus.io.transactions == 1 && b.read_io(0xc000, 1) == 0x10 &&
                   (b.read_io(0xc006, 2) & 255) == (disc ? 0x60 : 0x40))) return 1;
     }
     b.ata.optical.close();
@@ -1907,7 +1907,7 @@ i32 smbus_test() {
         b.advance_devices(b.smbus.io.due - 1);
         if (!check(!b.smbus.smc.population_written && !b.smbus.smc.ram_report_submitted)) return 1;
         b.advance_devices(b.smbus.io.due);
-        if (!check(b.smbus.smc.population_written && b.smbus.smc.ram_population == c.population && !b.smbus.smc.ram_report_submitted && !b.stopped.valid)) return 1;
+        if (!check(b.smbus.smc.population_written && b.smbus.smc.ram_population == c.population && !b.smbus.smc.ram_report_submitted && !b.refusal.valid)) return 1;
         report_start(false, 0x12, c.failures);
         // Host register changes must not replace the latched report.
         b.write_io(0xc006, c.failures ^ 0xff, 1);
@@ -1915,36 +1915,36 @@ i32 smbus_test() {
         b.advance_devices(b.smbus.io.due - 1);
         if (!check(!b.smbus.smc.ram_report_submitted)) return 1;
         b.advance_devices(b.smbus.io.due);
-        if (!check(b.smbus.smc.ram_report_submitted && b.smbus.smc.ram_report_passed == c.passed && b.smbus.smc.ram_failures == c.failures && !b.stopped.valid)) return 1;
+        if (!check(b.smbus.smc.ram_report_submitted && b.smbus.smc.ram_report_passed == c.passed && b.smbus.smc.ram_failures == c.failures && !b.refusal.valid)) return 1;
         report_start(true, 0x14, 0);
         b.advance_devices(b.smbus.io.due);
-        if (!check(b.read_io(0xc006, 2) == (0xab00 | c.failures) && !b.stopped.valid)) return 1;
+        if (!check(b.read_io(0xc006, 2) == (0xab00 | c.failures) && !b.refusal.valid)) return 1;
         report_start(true, 0x15, 0);
         b.advance_devices(b.smbus.io.due);
-        if (!check(b.read_io(0xc006, 2) == (0xab00 | c.population) && !b.stopped.valid)) return 1;
+        if (!check(b.read_io(0xc006, 2) == (0xab00 | c.population) && !b.refusal.valid)) return 1;
     }
     setup();
     report_start(false, 0x19, 0x00);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.reset_on_eject == 0 && b.smbus.io.transactions == 1)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.reset_on_eject == 0 && b.smbus.io.transactions == 1)) return 1;
     report_start(false, 0x19, 0x01);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.reset_on_eject == 1)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.reset_on_eject == 1)) return 1;
     report_start(false, 0x1a, 0x01);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.interrupt_enable == 1)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.interrupt_enable == 1)) return 1;
     report_start(false, 0x05, 0x02);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.fan_mode == 2)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.fan_mode == 2)) return 1;
     b.smbus.smc.interrupt_reasons = 0x08;
     report_start(false, 0x0d, 0x08);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.interrupt_reasons == 0)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.interrupt_reasons == 0)) return 1;
     report_start(false, 0x0e, 0x5a);
     b.advance_devices(b.smbus.io.due);
     report_start(true, 0x0f, 0);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && (b.read_io(0xc006, 2) & 255) == 0x5a)) return 1;
+    if (!check(!b.refusal.valid && (b.read_io(0xc006, 2) & 255) == 0x5a)) return 1;
     setup();
     report_start(false, 0x13, 0x0f);
     b.advance_devices(b.smbus.io.due);
@@ -1956,12 +1956,12 @@ i32 smbus_test() {
         setup();
         report_start(true, command, 0);
         b.advance_devices(b.smbus.io.due);
-        if (!check(b.stopped.valid && b.smbus.io.transactions == 0)) return 1;
+        if (!check(b.refusal.valid && b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1)) return 1;
     }
     setup();
     report_start(true, 0x14, 0);
     b.advance_devices(b.smbus.io.due);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     b.reset();
     if (!check(!b.smbus.smc.failures_written && !b.smbus.smc.population_written && !b.smbus.smc.ram_report_submitted && !b.smbus.smc.ram_report_passed)) return 1;
     // Fixed arithmetic vectors traced through retail P01 0BF6..0C32.
@@ -2013,9 +2013,9 @@ i32 smbus_test() {
     b.advance_devices(b.smbus.io.due - 1);
     if (!check(!b.smbus.smc.response_submitted)) return 1;
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::passed)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::passed)) return 1;
     b.advance_devices(b.smbus.smc.challenge_due);
-    if (!check(!b.stopped.valid)) return 1;
+    if (!check(!b.refusal.valid)) return 1;
     for (bool timely : {false, true}) {
         setup();
         b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true;
@@ -2025,7 +2025,7 @@ i32 smbus_test() {
         report_start(false, 0x21, 0x7d);
         b.smbus.smc.challenge_due = timely ? b.smbus.io.due + 1 : b.smbus.io.due - 1;
         b.advance_devices(b.smbus.io.due + 100);
-        if (!check(b.stopped.valid == !timely && b.smbus.smc.boot == (timely ?
+        if (!check(b.refusal.valid == !timely && b.smbus.smc.boot == (timely ?
             XBOX::SMC::core::boot_state::passed : XBOX::SMC::core::boot_state::timed_out))) return 1;
     }
     setup();
@@ -2033,9 +2033,9 @@ i32 smbus_test() {
     b.advance_devices(1000);
     const u64 deadline = b.smbus.smc.challenge_due;
     b.advance_devices(deadline - 1);
-    if (!check(!b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
     b.advance_devices(deadline);
-    if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::smc_boot && b.smbus.smc.boot == XBOX::SMC::core::boot_state::timed_out)) return 1;
+    if (!check(b.refusal.valid && b.refusal.kind == XBOX::access_kind::smc_boot && b.smbus.smc.boot == XBOX::SMC::core::boot_state::timed_out)) return 1;
     setup();
     b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true;
     b.advance_devices(0);
@@ -2043,7 +2043,7 @@ i32 smbus_test() {
     b.advance_devices(b.smbus.io.due);
     report_start(false, 0x21, 0x7d);
     b.advance_devices(b.smbus.io.due);
-    if (!check(b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::failed && !b.smbus.io.pending)) return 1;
+    if (!check(b.refusal.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::failed && !b.smbus.io.pending)) return 1;
     b.reset();
     if (!check(b.smbus.smc.boot == XBOX::SMC::core::boot_state::waiting_ram && !b.smbus.smc.response_submitted)) return 1;
     // IRQ11 is a routed level, separate from SCI; W1C deasserts only the host source.
@@ -2069,7 +2069,7 @@ i32 smbus_test() {
     b.write_io(0xc008, 1, 1);
     b.write_io(0xc002, 0x1a, 1);
     const auto irq_due = b.smbus.io.due;
-    if (!check(b.smbus.io.pending && b.read_io(0xc002, 1) == 0x12 && !irq() && !b.stopped.valid)) return 1;
+    if (!check(b.smbus.io.pending && b.read_io(0xc002, 1) == 0x12 && !irq() && !b.refusal.valid)) return 1;
     b.advance_devices(irq_due - 1);
     if (!check(b.read_io(0xc000, 1) == 8 && !irq())) return 1;
     b.advance_devices(irq_due);
@@ -2150,7 +2150,7 @@ i32 smbus_test() {
     b.advance_devices(av_due - 1);
     if (!check(b.smbus.io.pending && b.smbus.io.data == 0xabcd && !irq())) return 1;
     b.advance_devices(av_due);
-    if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.data == 0xab06 &&
+    if (!check(!b.refusal.valid && !b.smbus.io.pending && b.smbus.io.data == 0xab06 &&
               b.smbus.io.status == 0x10 && irq())) return 1;
     b.reset();
     if (!check(b.smbus.smc.av_pins == 6)) return 1;
@@ -2198,7 +2198,7 @@ i32 smbus_test() {
     b.write_io(0xc000, 0x37, 1);
     b.write_io(0xc002, 0xa, 1);
     b.advance_devices(b.smbus.io.due);
-    if (!check(b.smbus.smc.scratch == 0xa5 && !b.stopped.valid)) return 1;
+    if (!check(b.smbus.smc.scratch == 0xa5 && !b.refusal.valid)) return 1;
     b.reset();
     if (!check(!b.smbus.smc.scratch && !b.smbus.smc.interrupt_reasons)) return 1;
     // Retail P01 tests only bit0 of command0B. The request is committed at
@@ -2222,7 +2222,7 @@ i32 smbus_test() {
     b.write_io(0xc000, 0x37, 1);
     b.write_io(0xc002, 0x1a, 1);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.smbus.smc.audio_clamp_requested && irq() && !b.stopped.valid)) return 1;
+    if (!check(!b.smbus.smc.audio_clamp_requested && irq() && !b.refusal.valid)) return 1;
     b.reset();
     if (!check(b.smbus.smc.audio_clamp_requested)) return 1;
     // Command 02h takes a value, not a bitfield: 01h reset, 40h power cycle, 80h power off.
@@ -2239,7 +2239,7 @@ i32 smbus_test() {
         b.advance_devices(b.smbus.io.due);
         report_start(false, 0x02, request);
         b.advance_devices(b.smbus.io.due);
-        if (!check(!b.stopped.valid && b.smbus.smc.power_request == request && b.smbus.io.transactions == 2)) return 1;
+        if (!check(!b.refusal.valid && b.smbus.smc.power_request == request && b.smbus.io.transactions == 2)) return 1;
         b.apply_power_request();
         framevars vars;
         b.get_framevars(vars);
@@ -2284,11 +2284,11 @@ i32 smbus_test() {
     b.advance_devices(b.smbus.io.due);
     b.master_cycles = b.smbus.io.due;
     b.move_tray(true);
-    if (!check(!b.stopped.valid && b.smbus.smc.tray_open && b.smbus.smc.eject_reset_held &&
+    if (!check(!b.refusal.valid && b.smbus.smc.tray_open && b.smbus.smc.eject_reset_held &&
               (b.smbus.smc.interrupt_reasons & XBOX::SMC::core::reason_tray_opening))) return 1;
     report_start(false, 0x0d, 0x08);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.power_request == XBOX::SMC::core::power_reset)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.power_request == XBOX::SMC::core::power_reset)) return 1;
     b.apply_power_request();
     if (!check(!b.master_cycles && !b.smbus.io.transactions && b.smbus.smc.tray_open && b.ata.optical.tray_open &&
               b.smbus.smc.scratch == 4 && !b.smbus.smc.eject_reset_held && !b.smbus.smc.power_request)) return 1;
@@ -2301,7 +2301,7 @@ i32 smbus_test() {
     b.move_tray(true);
     report_start(false, 0x0d, 0x08);
     b.advance_devices(b.smbus.io.due);
-    if (!check(!b.stopped.valid && b.smbus.smc.tray_open && !b.smbus.smc.eject_reset_held && !b.smbus.smc.power_request)) return 1;
+    if (!check(!b.refusal.valid && b.smbus.smc.tray_open && !b.smbus.smc.eject_reset_held && !b.smbus.smc.power_request)) return 1;
     // Port CF9: the kernel's reboot writes 0Eh after the SMC's 02h 01h; the kind bits read back,
     // and RST_CPU restarts the board, keeping the SMC's scratch register.
     setup();
@@ -2309,11 +2309,11 @@ i32 smbus_test() {
     b.advance_devices(b.smbus.io.due);
     b.master_cycles = b.smbus.io.due;
     b.write_io(0xcf9, 0x0a, 1);
-    if (!check(!b.stopped.valid && b.read_io(0xcf9, 1) == 0x0a && b.master_cycles)) return 1;
+    if (!check(!b.refusal.valid && b.read_io(0xcf9, 1) == 0x0a && b.master_cycles)) return 1;
     b.apply_power_request();
     if (!check(b.master_cycles)) return 1; // the kind bits alone start nothing
     b.write_io(0xcf9, 0x0e, 1);
-    if (!check(!b.stopped.valid)) return 1;
+    if (!check(!b.refusal.valid)) return 1;
     b.apply_power_request();
     if (!check(!b.master_cycles && b.smbus.smc.scratch == 5 && !b.read_io(0xcf9, 1))) return 1;
     b.master_cycles = 1;
@@ -2343,24 +2343,24 @@ i32 pm_test() {
         return good;
     };
     configure();
-    if (!check(b.read_io(0x8048, 2) == 0 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x8048, 2) == 0 && !b.refusal.valid)) return 1;
     b.write_io(0x8049, 8, 1);
     b.write_io(0x8048, 0, 1); // low-byte write preserves high-byte halt
-    if (!check(halted(0x8000) && !b.stopped.valid)) return 1;
+    if (!check(halted(0x8000) && !b.refusal.valid)) return 1;
     configure(0x9201);
     b.write_io(0x9248, 0x800, 2);
-    if (!check(halted(0x9200) && !b.stopped.valid)) return 1;
+    if (!check(halted(0x9200) && !b.refusal.valid)) return 1;
     b.write_io(0x8049, 8, 1);
-    if (!check(b.stopped.valid && b.stopped.address == 0x8049 && halted(0x9200))) return 1;
+    if (!check(b.refusal.valid && b.refusal.address == 0x8049 && halted(0x9200))) return 1;
     for (u32 bar : {0x8001u, 0x18001u, 0xffffffffu}) {
         configure(bar, bar == 0x8001 ? 0 : 1);
         b.write_io(bar == 0xffffffff ? 0xff49 : 0x8049, 8, 1);
-        if (!check(b.stopped.valid)) return 1;
+        if (!check(b.refusal.valid)) return 1;
     }
     for (u16 base : {0x8000, 0xff00}) {
         configure(base | 1);
         b.write_io(base + 0x49, 8, 1);
-        if (!check(halted(base) && !b.stopped.valid)) return 1;
+        if (!check(halted(base) && !b.refusal.valid)) return 1;
     }
     struct access { u16 port; u32 value; u8 width; };
     for (auto a : {access{0x8049, 0, 1}, {0x8049, 9, 1}, {0x8049, 10, 1},
@@ -2369,17 +2369,17 @@ i32 pm_test() {
         configure();
         b.write_io(0x8049, 8, 1);
         b.write_io(a.port, a.value, a.width);
-        if (!check(b.stopped.valid && b.stopped.address == a.port && halted(0x8000))) return 1;
+        if (!check(b.refusal.valid && b.refusal.address == a.port && halted(0x8000))) return 1;
     }
     for (auto a : {access{0x8047, 0, 1}, {0x804a, 0, 1}, {0x8048, 0, 4}, {0x8049, 0, 2}}) {
         configure();
         (void)b.read_io(a.port, a.width);
-        if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::io_read)) return 1;
+        if (!check(b.refusal.valid && b.refusal.kind == XBOX::access_kind::io_read)) return 1;
     }
     configure();
-    if (!check(b.read_io(0x8048, 2) == 0 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x8048, 2) == 0 && !b.refusal.valid)) return 1;
     // Resume-enable byte lanes and reserved fields.
-    if (!check(b.read_io(0x8004, 2) == 0 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x8004, 2) == 0 && !b.refusal.valid)) return 1;
     b.write_io(0x8004, 1, 1);
     b.write_io(0x8005, 0x1c, 1);
     if (!check(b.read_io(0x8004, 2) == 0x1c01 && b.read_io(0x8004, 1) == 1 &&
@@ -2388,27 +2388,27 @@ i32 pm_test() {
     if (!check(b.read_io(0x8004, 2) == 0x1c03)) return 1;
     for (u32 bad : {0x2001u, 0x1c07u, 0x8000u}) {
         b.write_io(0x8004, bad, 2);
-        if (!check(b.stopped.valid && b.read_io(0x8004, 2) == 0x1c03)) return 1;
-        b.stopped = {};
+        if (!check(b.refusal.valid && b.read_io(0x8004, 2) == 0x1c03)) return 1;
+        b.stopped = b.refusal = {};
     }
     b.write_io(0x8004, 0, 2);
-    if (!check(b.read_io(0x8004, 2) == 0 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x8004, 2) == 0 && !b.refusal.valid)) return 1;
     configure(0x9201);
     b.write_io(0x9204, 1, 2);
-    if (!check(b.read_io(0x9204, 2) == 1 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x9204, 2) == 1 && !b.refusal.valid)) return 1;
     configure();
-    if (!check(b.read_io(0x8004, 2) == 0 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x8004, 2) == 0 && !b.refusal.valid)) return 1;
     if (!check(b.read_io(0x8026, 2) == 0x2200)) return 1;
     b.write_io(0x8026, 1, 1);
-    if (!check(b.read_io(0x8026, 2) == 0x2201 && b.read_io(0x8027, 1) == 0x22 && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x8026, 2) == 0x2201 && b.read_io(0x8027, 1) == 0x22 && !b.refusal.valid)) return 1;
     b.write_io(0x8027, 0x7f, 1);
     b.write_io(0x8026, 0xf, 1);
-    if (!check(b.read_io(0x8026, 2) == 0x7f0f && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0x8026, 2) == 0x7f0f && !b.refusal.valid)) return 1;
     b.write_io(0x8026, 0x80, 1);
-    if (!check(b.stopped.valid && b.read_io(0x8026, 2) == 0x7f0f)) return 1;
+    if (!check(b.refusal.valid && b.read_io(0x8026, 2) == 0x7f0f)) return 1;
     configure();
     b.write_io(0x8026, 0, 2);
-    if (!check(!b.stopped.valid && b.read_io(0x8026, 2) == 0)) return 1;
+    if (!check(!b.refusal.valid && b.read_io(0x8026, 2) == 0)) return 1;
     for (u8 pin = 0; pin < 26; ++pin) {
         configure();
         const u16 port = 0x80c0 + pin;
@@ -2416,7 +2416,7 @@ i32 pm_test() {
         b.acpi.set_gpio_input(pin, true);
         b.write_io(port, 0, 1);
         if (!check(b.read_io(port, 1) == 0x20 && b.acpi.gpio_output(pin) == -1 &&
-                   b.acpi.gpio_input_active(pin, active) && !active && !b.stopped.valid)) return 1;
+                   b.acpi.gpio_input_active(pin, active) && !active && !b.refusal.valid)) return 1;
         b.acpi.set_gpio_input(pin, false);
         if (!check(b.read_io(port, 1) == 0x40 && b.acpi.gpio_input_active(pin, active) && active)) return 1;
         b.write_io(port, 0x42, 1); // select latch, W1C while level remains active
@@ -2430,10 +2430,10 @@ i32 pm_test() {
         b.write_io(port, 0x44, 1);
         if (!check(b.read_io(port, 1) == 4 && b.acpi.gpio_output(pin) == 0)) return 1;
         b.write_io(port, 0x45, 1);
-        if (!check(b.read_io(port, 1) == 0x25 && b.acpi.gpio_output(pin) == 1 && !b.stopped.valid)) return 1;
+        if (!check(b.read_io(port, 1) == 0x25 && b.acpi.gpio_output(pin) == 1 && !b.refusal.valid)) return 1;
         b.acpi.set_gpio_input(pin, false);
         b.write_io(port, 0x41, 1); // release output
-        if (!check(b.read_io(port, 1) == 1 && b.acpi.gpio_output(pin) == -1 && !b.stopped.valid)) return 1;
+        if (!check(b.read_io(port, 1) == 1 && b.acpi.gpio_output(pin) == -1 && !b.refusal.valid)) return 1;
     }
     // Alternate selection releases the GPIO driver.
     for (u8 pin = 0; pin < 26; ++pin) for (u8 mode = 8; mode < 16; ++mode) {
@@ -2444,34 +2444,34 @@ i32 pm_test() {
         b.write_io(port, 0x45, 1);
         const auto deadline = b.next_deadline;
         b.write_io(port, mode | 0x40, 1);
-        if (!check(!b.stopped.valid && b.acpi.gpio_control(pin) == mode &&
+        if (!check(!b.refusal.valid && b.acpi.gpio_control(pin) == mode &&
                   b.acpi.gpio_output(pin) == -1 &&
                   b.next_deadline == deadline && !b.acpi.gpio_input_active(pin, active))) return 1;
         b.acpi.set_gpio_input(pin, true);
         b.acpi.set_gpio_input(pin, false);
         (void)b.read_io(port, 1);
-        if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::io_read)) return 1;
-        b.stopped = {};
+        if (!check(b.refusal.valid && b.refusal.kind == XBOX::access_kind::io_read)) return 1;
+        b.stopped = b.refusal = {};
         b.write_io(port, 1, 1); // preserve latch
-        if (!check(b.read_io(port, 1) == 1 && !b.stopped.valid && b.acpi.gpio_output(pin) == -1 &&
+        if (!check(b.read_io(port, 1) == 1 && !b.refusal.valid && b.acpi.gpio_output(pin) == -1 &&
                   b.acpi.gpio_input_active(pin, active) && !active)) return 1;
     }
     for (u8 value : {6, 7, 16, 24, 128, 136}) {
         configure();
         b.acpi.set_gpio_input(25, true);
         b.write_io(0x80d9, value, 1);
-        if (!check(b.stopped.valid && b.read_io(0x80d9, 1) == 0x20 && b.acpi.gpio_output(25) == -1)) return 1;
+        if (!check(b.refusal.valid && b.read_io(0x80d9, 1) == 0x20 && b.acpi.gpio_output(25) == -1)) return 1;
     }
     configure();
     (void)b.read_io(0x80d9, 1);
-    if (!check(b.stopped.valid)) return 1;
+    if (!check(b.refusal.valid)) return 1;
     configure();
     b.write_io(0x80d9, 0, 1);
-    if (!check(!b.stopped.valid)) return 1;
+    if (!check(!b.refusal.valid)) return 1;
     configure(0x9201);
     b.write_io(0x92d9, 5, 1);
     b.write_io(0x9226, 1, 1);
-    if (!check(!b.stopped.valid && (b.read_io(0x92d9, 1) & 0x3f) == 0x25 && b.read_io(0x9226, 2) == 0x2201)) return 1;
+    if (!check(!b.refusal.valid && (b.read_io(0x92d9, 1) & 0x3f) == 0x25 && b.read_io(0x9226, 2) == 0x2201)) return 1;
     configure();
     if (!check(b.read_io(0x8026, 2) == 0x2200 && b.acpi.gpio_output(25) == -1)) return 1;
     std::printf("Xbox PM/GPIO checks=%u PASS\n", checks);
@@ -2507,7 +2507,7 @@ i32 imul_payload(void *p) {
             std::memcpy(&actual, b.ram_data() + 0x310000, 4);
             std::memcpy(&actual_flags, b.ram_data() + 0x310004, 4);
             ++t.checks;
-            if (b.stopped.valid || actual != (word ? (left & 0xffff0000) | low : low) ||
+            if (b.refusal.valid || actual != (word ? (left & 0xffff0000) | low : low) ||
                (actual_flags & 0x8d5) != ((flags | (overflow ? 0x801 : 0)) & 0x8d5)) {
                 ++t.failures;
                 return 1;
@@ -2545,7 +2545,7 @@ i32 imul_payload(void *p) {
             u32 actual[3]{};
             std::memcpy(actual, b.ram_data() + 0x310000, sizeof actual);
             ++t.checks;
-            if (b.stopped.valid || actual[0] != expected_ax || actual[2] != expected_dx ||
+            if (b.refusal.valid || actual[0] != expected_ax || actual[2] != expected_dx ||
                 (actual[1] & 0x8d5) != ((flags | (overflow ? 0x801 : 0)) & 0x8d5)) {
                 ++t.failures;
                 return 1;
@@ -2606,7 +2606,7 @@ i32 tsc_payload(void *p) {
         b.cpu.regs.EIP = 0x10000;
         b.cpu.native_mask_refresh();
         b.run_cycles(10'000'000);
-        if (b.stopped.valid) return 1;
+        if (b.refusal.valid) return 1;
     }
     return 0;
 }
@@ -2705,7 +2705,7 @@ i32 io_clock_test(bool native) {
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
         board.run_cycles(10'000'000);
-        return board.stopped.valid?1:0;
+        return board.refusal.valid?1:0;
     }, &t);
     const u64 due = b->smbus.io.due, transactions = b->smbus.io.transactions;
     const auto entries = cpu.native_debug().entries_native;
@@ -2740,7 +2740,7 @@ i32 device_write_payload(void *p) {
     b.run_cycles(100'000);
     t.second[0] = get(0x50000);
     t.second[1] = get(0x50004);
-    return b.stopped.valid ? 1 : 0;
+    return b.refusal.valid ? 1 : 0;
 }
 
 i32 device_write_test(bool native) {
@@ -2853,7 +2853,7 @@ i32 mmio_clock_test(bool native) {
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
         board.run_cycles(10'000'000);
-        return board.stopped.valid?1:0;
+        return board.refusal.valid?1:0;
     }, &t);
     u32 times[3];
     std::memcpy(times, b->ram_data() + 0xa0000, sizeof times);
@@ -2909,7 +2909,7 @@ i32 rep_map_test(bool native) {
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
         board.run_cycles(10'000'000);
-        return board.stopped.valid?1:0;
+        return board.refusal.valid?1:0;
     }, &t);
     u32 tsc;
     std::memcpy(&tsc, b->ram_data() + 0x310000, 4);
@@ -3000,7 +3000,7 @@ i32 deadline_test(bool native) {
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
         board.run_cycles(100'000'000);
-        return board.stopped.valid?1:0;
+        return board.refusal.valid?1:0;
     }, &t);
     u32 counts[2];
     std::memcpy(counts, b->ram_data() + 0x310000, sizeof counts);
@@ -3203,7 +3203,7 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
     u32 first_low{}, first_high{};
     std::memcpy(&first_low, b->ram_data() + 0xa0000, 4);
     std::memcpy(&first_high, b->ram_data() + 0x110000, 4);
-    const bool first_good = !status && !b->stopped.valid && first_low == 10000 && first_high == 10000;
+    const bool first_good = !status && !b->refusal.valid && first_low == 10000 && first_high == 10000;
     if (first_good) {
         cpu.regs.EIP = 0x10000;
         status = el1::enter(payload, &c);
@@ -3213,7 +3213,7 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
     std::memcpy(&low, b->ram_data() + 0xa0000, 4);
     std::memcpy(&high, b->ram_data() + 0x110000, 4);
     const auto *flags = X86::host_mmu::mapping_flags();
-    bool good = first_good && !status && !b->stopped.valid && low == 10000 && high == 10000 &&
+    bool good = first_good && !status && !b->refusal.valid && low == 10000 && high == 10000 &&
         (flags[0xa0] & 2) && (flags[0x110] & 2) && (!native || debug.entries_native > 0) &&
         (!smbus || (!b->smbus.io.pending && b->smbus.io.status == 4 && b->smbus.io.transactions == 1 &&
                     b->smbus.io.completed_at >= b->smbus.io.due && b->smbus.io.completed_at - b->smbus.io.due < 5000));
@@ -3227,7 +3227,7 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
         const u64 due = b->smbus.smc.challenge_due = b->master_cycles + 10'000;
         c.budget = 100'000;
         const i32 timeout_status = el1::enter(payload, &c);
-        good = !timeout_status && b->stopped.valid && b->stopped.kind == XBOX::access_kind::smc_boot &&
+        good = !timeout_status && b->refusal.valid && b->refusal.kind == XBOX::access_kind::smc_boot &&
             b->smbus.smc.boot == XBOX::SMC::core::boot_state::timed_out &&
             b->master_cycles >= due && b->master_cycles - due < 5000;
         std::printf("Xbox non-polling SMC watchdog native=%u lateness=%llu %s\n", native,
@@ -3269,7 +3269,7 @@ i32 io_stop_payload(void *p) {
             d.pl = 0;
         }
         cpu.native_mask_refresh();
-        b.stopped = {};
+        b.stopped = b.refusal = {};
         const u64 before = b.cpu_ticks;
         b.run_cycles(100000);
         u32 suffix{};
@@ -3277,16 +3277,13 @@ i32 io_stop_payload(void *p) {
         const u32 width = (op & 1) ? (word ? 2 : 4) : 1;
         const u32 mask = width == 4 ? 0xffffffff : (1u << (width * 8)) - 1;
         const u32 eax = (0x12345678 & ~mask) | mask;
-        const bool good = b.stopped.valid &&
-            b.stopped.address == (op < 0xec ? 0x23 : 0xf123) && b.stopped.width == width &&
-            cpu.regs.EIP == next && suffix == 0 &&
-            b.cpu_ticks - before == (2u + (op < 0xec ? 10u : 8u)) * 105 && cpu.cpu_clock() == b.cpu_ticks &&
-            b.master_cycles == b.cpu_clock.board_at(b.cpu_ticks) &&
-            ((op & 2) ? b.stopped.value == (0x12345678 & mask) : cpu.regs.EAX == eax)
+        // No port answers: it is noted, a read is all ones, and the program goes on to the INC and its spin.
+        const bool good = b.refusal.valid && !b.stopped.valid &&
+            b.refusal.address == (op < 0xec ? 0x23 : 0xf123) && b.refusal.width == width &&
+            cpu.regs.EIP == next + 6 && suffix == t.checks + 1 && b.cpu_ticks - before >= 100000 &&
+            ((op & 2) ? b.refusal.value == (0x12345678 & mask) : cpu.regs.EAX == eax)
 #if XBOX_BOOT_DIAG
-            && b.stopped.eip == instruction && b.diagnostics.capture.size >= 2 &&
-            b.diagnostics.capture.at(b.diagnostics.capture.size - 1).eip == instruction &&
-            b.diagnostics.capture.at(b.diagnostics.capture.size - 1).cycle == before + 210
+            && b.refusal.eip == instruction
 #endif
             ;
         ++t.checks;
@@ -3344,7 +3341,7 @@ i32 self_test(bool chain, bool native) {
             const auto rom = test_rom();
             if (!b->load_firmware(flash, rom) || !pci_test(*b)) return 1;
             b->write_io(0xcf8, 0xffffffff, 4);
-            if (b->read_io(0xcf8, 4) != 0x80fffffc || b->stopped.valid) return 1;
+            if (b->read_io(0xcf8, 4) != 0x80fffffc || b->refusal.valid) return 1;
             b->reset();
             b->run_cycles(1000);
             if (!b->chain_unavailable || b->master_cycles) return 1;
@@ -3358,8 +3355,8 @@ i32 self_test(bool chain, bool native) {
             u32 l2 = 0, leaf1_ebx = 0;
             std::memcpy(&l2, b->ram_data() + 0x1004, 4);
             std::memcpy(&leaf1_ebx, b->ram_data() + 0x1008, 4);
-            bool good = l2 == 0x0c040841 && leaf1_ebx == 0 && !status && b->stopped.valid && b->stopped.address == 0xf123 &&
-                b->stopped.value == 0x5a && b->uart.divisor == 1;
+            bool good = l2 == 0x0c040841 && leaf1_ebx == 0 && !status && b->refusal.valid && b->refusal.address == 0xf123 &&
+                b->refusal.value == 0x5a && b->uart.divisor == 1;
             for (u32 i = 0; i < 100; ++i) good &= b->ram_data()[0x2000 + i] == 0xa5;
             good &= b->ram_data()[0x2064] == 0;
 #if XBOX_BOOT_DIAG
@@ -3368,7 +3365,7 @@ i32 self_test(bool chain, bool native) {
 #endif
             good &= tsc == 183 * (100 + percent) / 100 && tsc_after == 396 * (100 + percent) / 100 &&
                 b->master_cycles == 438 * (100 + percent) && b->cpu.cpu_clock() == b->master_cycles &&
-                b->cpu.regs.EIP == b->stopped.eip + 1;
+                b->cpu.regs.EIP == b->refusal.eip + 1;
             std::printf("Xbox synthetic percent=%u adapter=%s ticks=%llu tsc=%u after=%u cpu=%llu %s\n", percent,
                 steps ? "step" : "chain", static_cast<unsigned long long>(b->master_cycles), tsc, tsc_after, static_cast<unsigned long long>(b->cpu.cpu_clock()), good ? "PASS" : "FAIL");
             if (!good) {
