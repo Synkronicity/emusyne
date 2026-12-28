@@ -2,6 +2,7 @@
 
 #ifdef JSM_VULKAN
 #include <array>
+#include <bitset>
 #include <bit>
 #include <algorithm>
 #include <atomic>
@@ -214,9 +215,16 @@ private:
         // A depth target's format as its last draw had it (RB_DEPTH_INFO bit 16: 1 the 20e4 float).
         u32 depth_format{};
         // A depth target that took its depth from EDRAM's words (a colour target's bits, edram_sync): 24-bit depths, where the
-        // host's own draws leave 32-bit floats. The pixels that did; none again once a clear covers them. (depth_rounds)
-        i32 words_x0{}, words_y0{}, words_x1{}, words_y1{};
-        bool words() const { return words_x1 > words_x0; }
+        // host's own draws leave 32-bit floats. The EDRAM tiles that did, for as long as they are this target's and nothing else is
+        // written there whole: a clear, or a tile that comes back from elsewhere without words. (depth_rounds. One rectangle, ended
+        // only by a clear of all of it through this very target, had stood for whole scenes: Rise of the Tomb Raider's two views of
+        // one depth handed it to each other, and its menu's depth was rounded with none of it from words.)
+        std::bitset<2048> words_tile;
+        u32 words_tiles{};
+        bool words() const { return words_tiles != 0; }
+        void word_tile(u32 tile, bool is) {
+            if (words_tile[tile] != is) words_tile[tile] = is, words_tiles += is ? 1u : ~0u;
+        }
         // The batch in which a draw last tested for equality among such depths here (0: none has): what writes depth among them is
         // rounded too, for as many batches after it as some fifty pictures take. (By batches, not by how often words come: Rise of
         // the Tomb Raider's save menu brings them more than eight times a picture, which had forgotten each picture's test before
@@ -471,6 +479,7 @@ private:
     // its own unrounded since those came (target::unrounded_at).
     bool depth_rounds(const XBOX360::XENOS::render_command &c, const target *zt) const;
     u64 rounded_draws{};
+    void words_cleared(target &t, i32 x0, i32 y0, i32 x1, i32 y1); // its tiles in there, whole, hold no words now
     u64 words_clock{1}; // draws among such depths, and their comings
     VkPipeline pipeline_there(const XBOX360::XENOS::render_command &c) const;
     u64 ahead_queued{};

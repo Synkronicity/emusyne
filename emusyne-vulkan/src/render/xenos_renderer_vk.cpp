@@ -2220,6 +2220,9 @@ void xenos_renderer::teardown() {
         zpd_left_out += r[2], zpd_left_zero += r[3];
         free_buffer(zpd_running);
     }
+    if (rounded_draws)
+        std::fprintf(stderr, "[xenos renderer] draws whose depth was rounded as EDRAM's words are: %llu\n", static_cast<unsigned long long>(rounded_draws));
+    rounded_draws = 0;
     if (zpd_left_out)
         std::fprintf(stderr, "[xenos renderer] occlusion results not written, their blocks changed since the event: %llu, %llu of them all zero\n",
                      static_cast<unsigned long long>(zpd_left_out), static_cast<unsigned long long>(zpd_left_zero));
@@ -2807,14 +2810,17 @@ void xenos_renderer::fill_tiles(const target &t, const pixel_rect &area, const e
     const u32 tw = tile_width(t.msaa, wide_target(t.depth, t.format)), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
     const u32 x1 = std::min(static_cast<u32>(area.x1), t.width), y1 = std::min(static_cast<u32>(area.y1), t.height);
     u64 marked = 0;
+    target *loser = nullptr;
     for (u32 ty = static_cast<u32>(area.y0) / th; ty * th < y1; ++ty)
         for (u32 tx = static_cast<u32>(area.x0) / tw; tx * tw < x1 && tx < per_row; ++tx) {
             const u32 k = (t.base + ty * per_row + tx) % EDRAM_TILES;
             const u64 from = edram_owner[k];
             if (from && from != FILLED && from != marked) {
-                if (const auto lost = targets.find(from); lost != targets.end()) lost->second.synced_at = 0;
+                if (const auto lost = targets.find(from); lost != targets.end()) lost->second.synced_at = 0, loser = &lost->second;
+                else loser = nullptr;
                 marked = from;
             }
+            if (loser && from == marked && loser->words_tiles) loser->word_tile(k, false);
             edram_owner[k] = FILLED;
             edram_fills[k] = f;
             forget_owed(k);
@@ -3195,6 +3201,7 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             const u64 from = edram_owner[k];
             if (from == t.key) continue;
             edram_owner[k] = t.key;
+            if (t.words_tiles) t.word_tile(k, false);
             if (!from) continue;
             if (from == FILLED) {
                 if (static_cast<i32>(tx * tw) >= over.x0 && static_cast<i32>(ty * th) >= over.y0 &&
@@ -3228,6 +3235,8 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
             }
             const auto found = targets.find(from);
             if (found == targets.end()) continue;
+            const bool words_there = found->second.words_tile[k];
+            if (words_there) found->second.word_tile(k, false); // (another's now)
             const target &u = found->second;
             // A depth target's samples into an 8:8:8:8 colour target: their bits, by drawing (Direct3D
             // clears a colour target by writing depth and stencil over its EDRAM: BioShock Infinite's
@@ -3309,12 +3318,9 @@ void xenos_renderer::edram_sync(VkCommandBuffer cb, target &t, i32 x0, i32 y0, i
                 if (!r.extent.width || !r.extent.height) continue;
             }
             if (tiles_log) ++tile_counts[from].first;
-            if (t.depth && (colour_bits || u.words())) {
+            if (t.depth && (colour_bits || words_there)) {
                 t.words_at = ++words_clock;
-                const i32 ex = static_cast<i32>(dx + std::min(tw, t.width - dx)), ey = static_cast<i32>(dy + std::min(th, t.height - dy));
-                if (!t.words()) t.words_x0 = static_cast<i32>(dx), t.words_y0 = static_cast<i32>(dy), t.words_x1 = ex, t.words_y1 = ey;
-                t.words_x0 = std::min(t.words_x0, static_cast<i32>(dx)), t.words_y0 = std::min(t.words_y0, static_cast<i32>(dy));
-                t.words_x1 = std::max(t.words_x1, ex), t.words_y1 = std::max(t.words_y1, ey);
+                t.word_tile(k, true);
             }
             // Joined to the region before where both continue it along a row (the source's place
             // less the destination's the same).
@@ -3830,6 +3836,14 @@ void xenos_renderer::draw_inputs(const X::render_command &c, u32 &interpolators,
     interpolators = std::min(16u, ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 8) & 0x3f) + 1);
     // The generated parameters' register (SQ_CONTEXT_MISC bits 8-15) where SQ_PROGRAM_CNTL asks for them.
     param_gen = ((c.reg(CTX::SQ_PROGRAM_CNTL) >> 18) & 1) ? (c.reg(CTX::SQ_CONTEXT_MISC) >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN;
+}
+
+void xenos_renderer::words_cleared(target &t, i32 x0, i32 y0, i32 x1, i32 y1) {
+    const i32 tw = static_cast<i32>(tile_width(t.msaa, false)), th = static_cast<i32>(tile_height(t.msaa)), per_row = (static_cast<i32>(t.pitch) + tw - 1) / tw;
+    const i32 w = static_cast<i32>(t.width), h = static_cast<i32>(t.height);
+    for (i32 ty = std::max(0, (y0 + th - 1) / th); ty * th < h && std::min(ty * th + th, h) <= y1; ++ty)
+        for (i32 tx = std::max(0, (x0 + tw - 1) / tw); tx < per_row && tx * tw < w && std::min(tx * tw + tw, w) <= x1; ++tx)
+            t.word_tile((t.base + static_cast<u32>(ty * per_row + tx)) % EDRAM_TILES, false);
 }
 
 bool xenos_renderer::depth_rounds(const X::render_command &c, const target *zt) const {
@@ -9095,7 +9109,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (view_of) ++(view_picture ? views_pictured : through ? views_through : mirrored ? views_mirrored : views_copied);
                 sync_cause = c.copy && !t ? 3 : 4;
                 if (c.clear_depth || (c.copy && !t)) edram_sync(cb, *zt, rx0, ry0, rx1, ry1, [] {}, c.copy && !t ? pixel_rect{} : cleared);
-                if (c.clear_depth && zt->words() && rx0 <= zt->words_x0 && ry0 <= zt->words_y0 && rx1 >= zt->words_x1 && ry1 >= zt->words_y1) zt->words_x1 = zt->words_x0;
+                if (c.clear_depth && zt->words()) words_cleared(*zt, rx0, ry0, rx1, ry1);
             }
             if (!c.copy) goto clears;
             if (!t) {
@@ -10040,9 +10054,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             static const bool fills_on = !(std::getenv("XBOX360_FILLS") && std::getenv("XBOX360_FILLS")[0] == '0') && !std::getenv("XBOX360_DUMP");
             const u32 z_op = (dc >> 14) & 7;
             zt->drawn |= !c.flat;
-            if (zt->words() && (dc & 6) == 6 && (c.flat & X::render_command::FLAT_DEPTH) && covered.x0 <= zt->words_x0 && covered.y0 <= zt->words_y0 &&
-                covered.x1 >= zt->words_x1 && covered.y1 >= zt->words_y1)
-                zt->words_x1 = zt->words_x0; // cleared
+            if (zt->words() && (dc & 6) == 6 && (c.flat & X::render_command::FLAT_DEPTH)) words_cleared(*zt, covered.x0, covered.y0, covered.x1, covered.y1);
             const bool writes_z = (dc & 6) == 6, stencils = dc & 1,
                        z_fills = writes_z && stencils && (z_op == 1 || z_op == 2) && ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (c.flat & X::render_command::FLAT_DEPTH);
             // XBOX360_FILL_LOG=n (a debugging aid): the first n single rectangles drawn all the same, with what they are.
