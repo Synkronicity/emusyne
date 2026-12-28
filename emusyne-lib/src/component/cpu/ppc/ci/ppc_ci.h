@@ -612,6 +612,7 @@ struct engine {
         // And the linear pages it runs on into, each with the physical page (and 1) it was read from (jit::trace::mappings_followed).
         std::vector<std::pair<u32, u32>> mappings;
         std::vector<std::pair<u32, u32>> made_of; // XBOX360_JIT_CODE_CHECK's: every word it reads, by its physical address
+        u32 row{~0u};                             // (jobs_told's)
     };
     struct compile_done {
         u64 serial{}, store_key{};
@@ -620,7 +621,22 @@ struct engine {
         std::vector<std::pair<u32, u64>> pages;
         std::vector<std::pair<u32, u32>> mappings;
         std::vector<std::pair<u32, u32>> made_of;
+        u32 row{~0u};
     };
+    // XBOX360_JIT_JOBS=path (a test's): each trace's way from hot to native, in ns of the steady clock: asked for (and what of it the
+    // guest's thread spent on reading it), begun, made, attached, published; the entries its block had in the CI meanwhile; the jobs
+    // before it. Written where the native map is.
+    struct job_row {
+        u64 ea{}, asked{}, read{}, begun{}, made{}, attached{}, published{};
+        u32 instructions{}, entries{}, before{};
+    };
+    static bool jobs_told() {
+        static const bool on = std::getenv("XBOX360_JIT_JOBS") != nullptr;
+        return on;
+    }
+    std::vector<job_row> job_rows; // (jobs_lock's)
+    std::unordered_map<u64, u32> job_row_of;
+    void write_jobs();
     // The path a hot block's trace takes (jit::trace), read from RAM through c's translation.
     jit::trace build_trace(core &c, const block &b);
     // The constant addresses a trace leaves to: the sides of its branches it does not follow (sorted, each once).
