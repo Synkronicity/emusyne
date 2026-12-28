@@ -2559,7 +2559,7 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
     restore_site(c, *at, gprs, simd);
     // The loop's count so far (a direct block's; the round it leaves at was not yet counted).
     if (jit::cycle_tally && !nb->mir) reinterpret_cast<run_state *>(gprs[HOST_RS_REG])->count += static_cast<i64>(gprs[HOST_BUDGET_REG]);
-    c.regs.pc = (nb->keyed ? key_of(&c) : 0) | nb->ea;
+    c.regs.pc = (nb->keyed ? key_of(&c) : 0) | (nb->region ? nb->segments[at->segment].ea : nb->ea);
     ++stats.back_edge_events;
 }
 
@@ -2638,6 +2638,7 @@ block *engine::build_native(core &c, u64 ea, u32 physical, bool sf) {
         const u32 op = load_be32(ram + at), primary = op >> 26, xo = (op >> 1) & 0x3ff;
         g.words.push_back(op);
         g.io.push_back(io_page(at) && io_instructions.contains(at) && io_capable(op));
+        if (primary == 18 && (op & 3) == 1) called.insert(static_cast<u32>(ea + 4 * (g.words.size() - 1)) + static_cast<u32>(static_cast<i32>((op & 0x03fffffc) << 6) >> 6));
         if (primary == 18 || primary == 16 || primary == 17 || (primary == 19 && (xo == 16 || xo == 528)) || !((at += 4) & 0xfff)) break;
     }
     auto b = std::make_unique<block>();
@@ -2974,6 +2975,121 @@ jit::trace engine::build_trace(core &c, const block &b) {
     return t;
 }
 
+// XBOX360_JIT_REGIONS=1[,instructions,blocks,after_calls,callee_instructions]: regions made, and their limits.
+static const jit::region::limits &region_limits() {
+    static const jit::region::limits most = [] {
+        jit::region::limits l;
+        u32 after_calls = 1;
+        l.callee_instructions = 24;
+        if (const char *v = std::getenv("XBOX360_JIT_REGIONS")) std::sscanf(v, "%*u,%u,%u,%u,%u", &l.instructions, &l.blocks, &after_calls, &l.callee_instructions);
+        l.after_calls = after_calls;
+        return l;
+    }();
+    return most;
+}
+
+static bool regions_on() {
+    static const bool on = std::getenv("XBOX360_JIT_REGIONS") && std::getenv("XBOX360_JIT_REGIONS")[0] == '1' && jit::x64_tier();
+    return on;
+}
+
+u64 engine::function_start(core &c, u64 ea) {
+    const u8 *const ram = m.ram(m.opaque);
+    u64 page = ~0ull;
+    u32 physical = 0;
+    const auto word = [&](u64 at, u32 &op) {
+        if (at >> 12 != page) {
+            page = at >> 12;
+            if (!m.code_page(m.opaque, c, at & ~0xfffull, physical)) return page = ~0ull, false;
+        }
+        op = load_be32(ram + (physical | static_cast<u32>(at & 0xfff)));
+        return true;
+    };
+    constexpr u32 FAR = 1024, MFLR_R12 = 0x7d8802a6u; // (as functions that call begin; between two there may be a word of zeros)
+    u32 op = 0;
+    for (u64 at = ea, end = ea - 4ull * FAR; at > end && at > 4; at -= 4) {
+        if (called.contains(static_cast<u32>(at)) || (word(at, op) && op == MFLR_R12)) return at;
+        if (!word(at - 4, op) || !op) return at;
+    }
+    return ea;
+}
+
+jit::region::found engine::look_region(core &c, const block &b, u64 enter) {
+    const u8 *ram = m.ram(m.opaque);
+    if (!ram || b.keyed || b.sf) return {};
+    const auto block_at = [&](u64 ea, u32 physical) -> const block * {
+        const auto it = blocks.find((static_cast<u64>(static_cast<u32>(ea)) << 32) | physical);
+        return it == blocks.end() ? nullptr : it->second.get();
+    };
+    u64 page = ~0ull;
+    u32 page_physical = 0;
+    bool page_there = false;
+    const auto translate = [&](u64 ea, u32 &physical) {
+        if (ea >> 12 != page) {
+            page = ea >> 12, page_there = m.code_page(m.opaque, c, ea & ~0xfffull, page_physical);
+            if (page_there) note_built(page_physical >> 12), note_traced(page_physical >> 12); // before its words are read
+        }
+        physical = page_physical | static_cast<u32>(ea & 0xfff);
+        return page_there;
+    };
+    // (A device's access, and what is the CI's, end it.)
+    const auto read = [&](u64 ea, u32 &op, u32 &physical) {
+        if (ea >> 32 || (ea != b.ea && charged(ea)) || !translate(ea, physical)) return false;
+        op = load_be32(ram + physical);
+        return !(io_page(physical) && io_instructions.contains(physical) && io_capable(op));
+    };
+    const auto ran = [&](u64 ea) -> u64 {
+        u32 physical{};
+        if (ea >> 32 || !translate(ea, physical)) return 0;
+        const block *const x = block_at(ea, physical);
+        if (!x) return 0;
+        if (!free_layouts()) return x->native || x->native_tried ? static_cast<u64>(HOT) + 2 : x->cells ? static_cast<u64>(x->cells[0].p.entry.unused) + 1 : 0;
+        if (!x->native) return 0;
+        return x->native->first && !x->wanted ? static_cast<u64>(std::max(first_runs - x->runs, 0)) + 1 : static_cast<u64>(first_runs) + 1;
+    };
+    jit::region::found f = jit::region::look(b.ea, region_limits(), read, [&](u64 ea) { return called.contains(static_cast<u32>(ea)); }, ran);
+    // Where it has a loop, or ways that meet; one way through is a trace's, which follows calls too.
+    if (!f.joined) return {};
+    if (enter != ~0ull) {
+        const auto at = std::ranges::find(f.places, enter, &jit::region::code::place::ea);
+        if (at == f.places.end()) return {};
+        at->entry = true;
+    }
+    return f;
+}
+
+jit::trace engine::make_region(const jit::region::found &f, const jit::trace &t, u32 *left_out) {
+    const jit::region::unit u = jit::region::build(f, region_limits());
+    if (left_out) *left_out = u.left_out;
+    bool loop = false, meets = false;
+    std::vector<u8> ways(u.blocks.size());
+    for (const auto &x : u.blocks) {
+        loop |= x.head;
+        for (const i32 to : {x.next, x.taken})
+            if (to >= 0) meets |= ++ways[static_cast<size_t>(to)] > 1;
+    }
+    if (u.blocks.size() < 2 || (!loop && !meets) || (t.loops && !loop)) return {};
+    jit::trace r = jit::region::as_trace(u);
+    for (auto &seg : r.segments) seg.io.assign(seg.words.size(), false);
+    // XBOX360_JIT_REGIONS_KEEP=file (a test): each region as the compiler gets it, for ppc-xenia-tests --regions-from.
+    static std::FILE *const keep = std::getenv("XBOX360_JIT_REGIONS_KEEP") ? std::fopen(std::getenv("XBOX360_JIT_REGIONS_KEEP"), "wb") : nullptr;
+    if (keep) {
+        static std::mutex one;
+        const std::lock_guard held(one);
+        const auto put = [&](const auto &v) { std::fwrite(&v, sizeof v, 1, keep); };
+        put(static_cast<u32>(r.segments.size()));
+        for (size_t i = 0; i < r.segments.size(); ++i) {
+            const auto &g = r.segments[i];
+            const auto &x = r.flow[i];
+            put(g.ea), put(g.physical), put(static_cast<u32>(g.words.size()));
+            std::fwrite(g.words.data(), 4, g.words.size(), keep);
+            put(x.taken), put(x.next), put(static_cast<u32>(x.depth | x.head << 8 | x.entry << 16)), put(x.live);
+        }
+        std::fflush(keep);
+    }
+    return r;
+}
+
 void engine::check_code() {
     const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     if (now - code_checked_at < 1000 || !m.ram) return;
@@ -3003,25 +3119,42 @@ void engine::check_code() {
     }
 }
 
-void engine::enqueue(core &c, block *b, u64 store_key) {
+void engine::enqueue(core &c, block *b, u64 store_key, jit::region::found around, bool region, u64 enter) {
     note_traced(b->physical >> 12);
     const u64 asked = jobs_told() ? steady_ns() : 0;
     compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
     if (traces) {
+        const u64 looked = steady_ns();
         job.t = build_trace(c, *b);
+        const u64 traced = steady_ns();
+        stats.trace_look_ns += traced - looked;
         job.traced = !job.t.segments.empty();
+        if (regions_on() && region && job.traced) {
+            if (!around.runs.empty())
+                for (const auto &place : around.places)
+                    if (place.entry && place.ea != around.start && place.ea == enter) job.enter = enter;
+            job.region = around.runs.empty() ? look_region(c, *b) : std::move(around);
+            if (job.t.loops && !job.region.back) job.region = {};
+            const u64 took = steady_ns() - traced;
+            ++stats.region_looks, stats.region_look_ns += took, stats.region_look_most = std::max(stats.region_look_most, took);
+        }
     }
     if (b->keyed && !job.traced) { // (only a trace says it is keyed)
         job.t.keyed = job.traced = true;
         job.t.segments.push_back({b->ea, b->physical, b->jit_words, b->jit_io});
     }
     if (traces) {
-        for (const auto &seg : job.t.segments)
-            if (const u32 page = seg.physical >> 12; page != (b->physical >> 12)) {
-                bool listed = false;
-                for (const auto &[p, g] : job.pages) listed |= p == page;
-                if (!listed) job.pages.push_back({page, page_generation[page]});
-            }
+        const auto reads = [&](u32 page) {
+            if (page != (b->physical >> 12) && std::ranges::find(job.pages, page, &std::pair<u32, u64>::first) == job.pages.end()) job.pages.push_back({page, page_generation[page]});
+        };
+        for (const auto &seg : job.t.segments) reads(seg.physical >> 12);
+        // (Each run of a region's code, its callees' too, with the words it is one of.)
+        const auto runs_of = [&](auto &&with) {
+            for (const auto &run : job.region.runs) with(run, job.region.words);
+            for (const auto &callee : job.region.callees)
+                for (const auto &run : callee.runs) with(run, callee.words);
+        };
+        runs_of([&](const auto &run, const auto &) { reads(run.physical >> 12); });
         job.t.mappings_followed = job.traced && m.follows_mappings && m.follows_mappings(m.opaque, c, b->sf);
         // The pages it runs on into and those it leaves to by a constant address: the first as copied, the second to link to.
         std::vector<std::pair<u64, u32>> leads;
@@ -3031,13 +3164,25 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
             if (job.t.return_to != ~0ull) exits.push_back(job.t.return_to);
             for (const u64 ea : exits)
                 if (u32 physical{}; ea >> 12 != b->ea >> 12 && m.code_page(m.opaque, c, ea, physical)) job.t.far_exits.push_back({ea, physical});
+            // (A region's: where each run of its code goes on, and its branch goes.)
+            runs_of([&](const auto &run, const auto &words) {
+                const u64 last = run.ea + 4ull * (run.count - 1);
+                const auto end = jit::region::detail::ends(words[run.first + run.count - 1], last);
+                for (const u64 ea : {last + 4, end.taken})
+                    if (u32 physical{}; !(ea >> 32) && ea >> 12 != b->ea >> 12 && m.code_page(m.opaque, c, ea, physical)) job.region_exits.push_back({ea, physical});
+            });
             for (const auto &seg : job.t.segments) leads.push_back({seg.ea, seg.physical});
+            runs_of([&](const auto &run, const auto &) { leads.push_back({run.ea, run.physical}); });
+            leads.insert(leads.end(), job.region_exits.begin(), job.region_exits.end());
             leads.insert(leads.end(), job.t.far_exits.begin(), job.t.far_exits.end());
         }
+        // (Its own page's mapping is that it was entered by; not where a region has a way in on another page.)
+        bool elsewhere = false;
+        for (const auto &place : job.region.places) elsewhere |= place.entry && place.ea >> 12 != b->ea >> 12;
         if (job.t.mappings_followed)
             for (const auto &[ea, physical] : leads) {
                 const u32 page = static_cast<u32>(ea) >> 12, holds = (physical >> 12) + 1;
-                if (page == static_cast<u32>(b->ea) >> 12) continue;
+                if (page == static_cast<u32>(b->ea) >> 12 && !elsewhere) continue;
                 // (Built from another page there before: no change told of it. Those go now.)
                 if (const u32 was = mapping_of(page); was && was != holds) ++stats.mappings_missed, mapping_gone(page, 1);
                 run_into_count += !run_into[page].exchange(holds, std::memory_order_seq_cst);
@@ -3051,7 +3196,7 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
             u32 now{};
             job.t.mappings_followed = m.code_page(m.opaque, c, ea, now) && now == physical;
         }
-        if (!job.t.mappings_followed) job.mappings.clear(), job.t.far_exits.clear();
+        if (!job.t.mappings_followed) job.mappings.clear(), job.t.far_exits.clear(), job.region_exits.clear();
     }
     {
         // Its instructions covered while it waits (the engine's lock is held: the hot exit's).
@@ -3063,6 +3208,13 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
         if (job.traced)
             for (const auto &seg : job.t.segments) cover(seg.physical, seg.words.size());
         else cover(b->physical, b->jit_words.size());
+        // (A region's: where its blocks begin.)
+        for (size_t r = 0, k = 0; k < job.region.places.size() && r < job.region.runs.size();) {
+            const auto &run = job.region.runs[r];
+            const u64 ea = job.region.places[k].ea;
+            if (ea >= run.ea + 4ull * run.count) ++r;
+            else if (++k; ea >= run.ea) cover(run.physical + static_cast<u32>(ea - run.ea), 1);
+        }
     }
     if (code_check()) {
         const auto of = [&](u32 physical, const std::vector<u32> &words) {
@@ -3109,13 +3261,31 @@ bool engine::work_one() {
     const u64 begun = job.row != ~0u ? steady_ns() : 0;
     u32 ended_at = 0;
     std::unique_ptr<jit::native_block> nb;
+    u32 region_blocks = 0, region_instructions = 0, left_out = 0;
     {
         const compile_timer timed{compile_ns};
         // XBOX360_JIT_SLOW_MS=n (a test switch): each compile that took that long, told.
         static const char *slow_env = std::getenv("XBOX360_JIT_SLOW_MS");
         const auto slow_from = slow_env ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
-                        : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
+        if (!job.region.runs.empty())
+            if (jit::trace r = make_region(job.region, job.t, &left_out); !r.segments.empty()) {
+                if (left_out) regions_cut.fetch_add(1, std::memory_order_relaxed), regions_left_out.fetch_add(left_out, std::memory_order_relaxed);
+                if (job.enter != ~0ull && std::ranges::none_of(r.segments, [&](const auto &g) { return g.ea == job.enter; })) regions_past.fetch_add(1, std::memory_order_relaxed);
+                r.mappings_followed = job.t.mappings_followed, r.far_exits = std::move(job.region_exits);
+                nb = jit::compile_trace_x64(jit_layout, r, job.sf, &ended_at, job.free_layout);
+                if (nb) {
+                    region_blocks = static_cast<u32>(r.segments.size());
+                    for (const auto &seg : r.segments) region_instructions += static_cast<u32>(seg.words.size());
+                    if (code_check()) {
+                        job.made_of.clear();
+                        for (const auto &seg : r.segments)
+                            for (size_t i = 0; i < seg.words.size(); ++i) job.made_of.push_back({seg.physical + 4 * static_cast<u32>(i), seg.words[i]});
+                    }
+                } else regions_refused.fetch_add(1, std::memory_order_relaxed);
+            }
+        if (!nb)
+            nb = job.traced ? jit::compile_trace(jit_layout, job.t, job.sf, &ended_at, job.free_layout)
+                            : jit::compile(jit_layout, job.words, job.io, job.ea, job.physical, job.sf, &ended_at, job.free_layout);
         if (slow_env) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - slow_from).count();
             size_t words = job.words.size();
@@ -3133,7 +3303,7 @@ bool engine::work_one() {
     }
     {
         const std::lock_guard held(jobs_lock);
-        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings), std::move(job.made_of), job.row});
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings), std::move(job.made_of), job.row, region_blocks, region_instructions});
         if (begun) job_rows[job.row].begun = begun, job_rows[job.row].made = steady_ns();
     }
     any_done.store(true, std::memory_order_release);
@@ -3179,9 +3349,44 @@ void engine::adopt() {
         if (d.nb)
             for (const auto &[page, generation] : d.pages) trace_cover[page].insert(d.store_key);
         if (d.nb)
-            for (const auto &[page, holds] : d.mappings) runs_into[page].insert(d.store_key);
+            for (const auto &[page, holds] : d.mappings)
+                if (page != static_cast<u32>(b->ea) >> 12) runs_into[page].insert(d.store_key);
         const bool made = d.nb != nullptr;
+        if (d.region_blocks) {
+            ++stats.regions, stats.region_blocks += d.region_blocks, stats.region_instructions += d.region_instructions;
+            // Its blocks' own first code counts from anew: what comes there now comes from outside of it.
+            for (const auto &g : d.nb->segments) {
+                if (g.n) region_places[g.physical] = d.store_key;
+                if (const auto at = blocks.find((static_cast<u64>(static_cast<u32>(g.ea)) << 32) | g.physical); at != blocks.end() && at->second->native && at->second->native->first && !at->second->wanted)
+                    at->second->runs = first_runs;
+            }
+        }
+        auto ways_in = made ? std::move(d.nb->ways_in) : std::vector<std::unique_ptr<jit::native_block>>{};
         note_compiled(b, std::move(d.nb), d.ended_at);
+        // Where a region's calls return: its way in there the block's code, in place of the first compile's. It goes with the
+        // region, so with each of its pages.
+        for (auto &way : ways_in) {
+            const u64 key = (static_cast<u64>(static_cast<u32>(way->ea)) << 32) | way->physical;
+            const auto at = blocks.find(key);
+            if (at == blocks.end() || (at->second->native && !at->second->native->first)) continue;
+            block *const x = at->second.get();
+            trace_cover[b->physical >> 12].insert(key);
+            for (const auto &[page, generation] : d.pages) trace_cover[page].insert(key);
+            for (const auto &[page, holds] : d.mappings) runs_into[page].insert(key);
+            x->native_tried = x->wanted = true, x->runs = std::numeric_limits<i32>::max();
+            jit::set_cells(*way, x->cells.get());
+            if (x->native) {
+                for (const auto &[from, offset] : x->linked) jit::link(*from, offset, *way);
+                x->linked = {};
+                jit::lead_on(*x->native, *way, true);
+                x->led = std::move(x->native);
+            }
+            x->native = std::move(way);
+            link_native(x);
+            if (x->cells) x->cells[0].p.entry.unused = HOT - 1; // (its next entry by the CI's cells publishes it)
+            b->native->ways_at.push_back(key);
+            ++stats.region_ways_in;
+        }
         if (made) b->made_of = std::move(d.made_of), b->differed = 0; // (refused: its first code stays, of the words it was made of)
         if (d.row != ~0u && made) {
             const std::lock_guard rows(jobs_lock);
@@ -3649,8 +3854,35 @@ u64 engine::run(core &c, u64 budget) {
                                              position == ~size_t{0} ? "being compiled or done, not adopted" : ("queued at " + std::to_string(position)).c_str(), length);
                             }
                         } else {
-                            b->native_tried = b->wanted = true, b->runs = std::numeric_limits<i32>::max();
-                            if (!charged(b->ea)) enqueue(c, b, store_key), queued_here = true;
+                            // Past its function's start: the region is made from there, once, with a way in here. Where a
+                            // region has the place already, its trace leads into that. (One too far on in a long function for the
+                            // region from its start gets hot once more, and one of its own.)
+                            block *whole = nullptr;
+                            u64 whole_key = 0;
+                            jit::region::found around;
+                            const bool region = !regions_on() || !in_region(physical);
+                            if (!region) ++stats.region_had;
+                            else if (regions_on() && (!b->native || b->native->first) && !b->keyed && !sf && !charged(b->ea))
+                                if (const u64 start = function_start(c, b->ea); start != b->ea) {
+                                    if (u32 there{}; m.code_page(m.opaque, c, start, there)) {
+                                        whole_key = (static_cast<u64>(static_cast<u32>(start)) << 32) | there;
+                                        if (const auto f = blocks.find(whole_key); f != blocks.end()) {
+                                            block *const x = f->second.get();
+                                            if ((x->native ? x->native->first : !x->native_tried) && !x->wanted && !charged(x->ea))
+                                                if (around = look_region(c, *x, b->ea); !around.runs.empty()) whole = x;
+                                        }
+                                    }
+                                }
+                            if (whole) {
+                                whole->native_tried = whole->wanted = true, whole->runs = std::numeric_limits<i32>::max();
+                                b->runs = first_runs;
+                                if (b->cells) b->cells[0].p.entry.unused = 0;
+                                ++stats.region_from_start;
+                                enqueue(c, whole, whole_key, std::move(around), true, b->ea), queued_here = true;
+                            } else {
+                                b->native_tried = b->wanted = true, b->runs = std::numeric_limits<i32>::max();
+                                if (!charged(b->ea)) enqueue(c, b, store_key, {}, region), queued_here = true;
+                            }
                         }
                     } else b->runs = std::numeric_limits<i32>::max(); // (its trace refused, or not made yet: on as it is)
                 }
@@ -3810,7 +4042,13 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
     if (found == by_page.end()) return;
     note_gone(physical_page, found->second.size(), why);
     bool native_went = false;
+    std::vector<u32> with; // the pages of the ways into regions that go here
+    u32 marks = ~0u;
     for (block *b : found->second) {
+        if (const u32 page = static_cast<u32>(b->ea) >> 12; changed && word == ~0u && page != marks) called.pages.erase(marks = page);
+        if (b->native)
+            for (const u64 key : b->native->ways_at)
+                if (static_cast<u32>(key) >> 12 != physical_page) with.push_back(static_cast<u32>(key) >> 12);
         const u64 store_key =
             (static_cast<u64>(static_cast<u32>(b->ea)) << 32) | b->physical | (b->sf ? 1ull << 31 : 0);
         if (auto it = blocks.find(store_key); it != blocks.end()) {
@@ -3824,6 +4062,12 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
     }
     by_page.erase(found);
     if (native_went) forget_returns();
+    std::sort(with.begin(), with.end());
+    with.erase(std::unique(with.begin(), with.end()), with.end());
+    for (const u32 page : with) {
+        invalidate_page(page, gone::COVER);
+        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
+    }
 }
 
 void engine::forget_returns() {
@@ -3878,6 +4122,7 @@ void engine::invalidate_all() {
     by_page.clear();
     trace_cover.clear();
     runs_into.clear();
+    region_places.clear();
     for (u32 page = 0; page < LINEAR_CODE_PAGES; ++page) run_into[page].store(0, std::memory_order_relaxed);
     run_into_count = 0;
     forget_returns();
@@ -4434,6 +4679,17 @@ void engine::print_stats() const {
             ++traces, instructions += nb->n, bytes += nb->code_bytes;
             for (const auto &sg : nb->segments)
                 for (u32 i = 0; i < sg.n; ++i) different.insert(sg.physical + 4 * i);
+        }
+        if (s.regions) {
+            std::fprintf(stderr, "[ppc-jit] looking for regions, on the guest's threads under the engine's lock: %llu times, %.1f us each, the longest %.0f us; for traces %.1f us; "
+                                 "made from a function's start for a place past it: %llu; places in a region already: %llu; regions without the place they were made for: %llu; cut by the limits %llu, %llu blocks left out\n",
+                         static_cast<unsigned long long>(s.region_looks), static_cast<double>(s.region_look_ns) / 1e3 / static_cast<double>(std::max<u64>(s.region_looks, 1)),
+                         static_cast<double>(s.region_look_most) / 1e3, static_cast<double>(s.trace_look_ns) / 1e3 / static_cast<double>(std::max<u64>(s.region_looks, 1)),
+                         static_cast<unsigned long long>(s.region_from_start), static_cast<unsigned long long>(s.region_had), static_cast<unsigned long long>(regions_past.load()),
+                         static_cast<unsigned long long>(regions_cut.load()), static_cast<unsigned long long>(regions_left_out.load()));
+            std::fprintf(stderr, "[ppc-jit] regions made %llu, %.1f blocks and %.0f instructions each, %llu ways in where calls return; %llu refused, their traces instead\n", static_cast<unsigned long long>(s.regions),
+                         static_cast<double>(s.region_blocks) / static_cast<double>(s.regions), static_cast<double>(s.region_instructions) / static_cast<double>(s.regions), static_cast<unsigned long long>(s.region_ways_in),
+                         static_cast<unsigned long long>(regions_refused.load(std::memory_order_relaxed)));
         }
         std::fprintf(stderr, "[ppc-jit] traces there now: %llu of %llu instructions, %zu different ones, %llu bytes of code\n",
                      static_cast<unsigned long long>(traces), static_cast<unsigned long long>(instructions), different.size(), static_cast<unsigned long long>(bytes));
