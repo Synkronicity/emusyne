@@ -7,6 +7,8 @@
 #include "host_profile.h"
 
 #include <atomic>
+#include <chrono>
+#include <thread>
 
 #if defined(__APPLE__)
 #include <IOKit/IOMessage.h>
@@ -18,7 +20,6 @@
 #elif defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <thread>
 #include <unistd.h>
 #endif
 
@@ -194,3 +195,12 @@ bool watch_host_sleep(void (*prepare)(void *), void *opaque)
 bool host_asleep() { return asleep.load(); }
 
 u32 host_sleeps() { return sleeps.load(); }
+
+void stand_in_host_sleep(double seconds)
+{
+    std::thread([seconds] {
+        will_sleep();
+        std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+        did_wake();
+    }).detach();
+}

@@ -35,3 +35,6 @@ u32 audio_output_generation();
 bool watch_host_sleep(void (*prepare)(void *), void *opaque);
 bool host_asleep();
 u32 host_sleeps();
+// A stand-in for a sleep of the host (a UI script's `sleep`): its notice now, its wake `seconds` after the machine has stopped.
+// The host itself runs on, its clocks with it.
+void stand_in_host_sleep(double seconds);

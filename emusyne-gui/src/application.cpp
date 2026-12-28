@@ -19519,11 +19519,16 @@ bool imgui_emusyne_app::gun_over_picture() const { return g_gun_over_picture; }
 void imgui_emusyne_app::tell_core_running(bool running)
 {
     jsm_system *sys = fsys ? fsys->sys : nullptr;
-    if (sys != core_told || host_sleeps() != core_told_sleeps) {
-        // A machine not told yet has not been run: its first run is a play(). After a host sleep, the first run
-        // is a play() too, though the GUI may not have run between the sleep's notice and the sleep.
+    if (sys != core_told) {
+        // A machine not told yet has not been run: its first run is a play().
         core_told = sys;
-        core_told_sleeps = host_sleeps();
+        core_told_running = false;
+    }
+    if (const u32 sleeps = host_sleeps(); sleeps != core_told_sleeps) {
+        // The host goes to sleep, or has slept with no iteration of the GUI between the notice and the sleep: the
+        // machine is paused all the same, so that the first run after it is a play().
+        core_told_sleeps = sleeps;
+        if (sys && core_told_running) sys->pause();
         core_told_running = false;
     }
     if (!sys || running == core_told_running) return;
