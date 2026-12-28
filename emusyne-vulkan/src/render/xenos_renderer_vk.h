@@ -217,10 +217,13 @@ private:
         // host's own draws leave 32-bit floats. The pixels that did; none again once a clear covers them. (depth_rounds)
         i32 words_x0{}, words_y0{}, words_x1{}, words_y1{};
         bool words() const { return words_x1 > words_x0; }
-        // A draw has tested for equality among such depths here: what writes depth among them is rounded too, until words have
-        // come this many times without another such draw (once or a few times a picture).
-        static constexpr u32 WORDS_EQUAL_LASTS = 8;
-        u32 words_equal{};
+        // The batch in which a draw last tested for equality among such depths here (0: none has): what writes depth among them is
+        // rounded too, for as many batches after it as some fifty pictures take. (By batches, not by how often words come: Rise of
+        // the Tomb Raider's save menu brings them more than eight times a picture, which had forgotten each picture's test before
+        // the next one's first pass wrote.) The writes before a target's very first such test are not rounded: one picture.
+        static constexpr u64 WORDS_EQUAL_LASTS = 1000;
+        u64 words_equal_at{};
+        bool words_equal(u64 batch) const { return words_equal_at && batch - words_equal_at <= WORDS_EQUAL_LASTS; }
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
