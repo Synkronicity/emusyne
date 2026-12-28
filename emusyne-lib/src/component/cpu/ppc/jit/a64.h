@@ -300,6 +300,7 @@ struct buffer {
     void fcmeq_4s(u32 vd, u32 vn, u32 vm) { put(0x4E20E400u | vm << 16 | vn << 5 | vd); }
     void fcmge_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20E400u | vm << 16 | vn << 5 | vd); }
     void fcmgt_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA0E400u | vm << 16 | vn << 5 | vd); }
+    void facgt_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA0EC00u | vm << 16 | vn << 5 | vd); } // |vn| > |vm|
     void fsqrt_4s(u32 vd, u32 vn) { put(0x6EA1F800u | vn << 5 | vd); }
     // Floats to integer (or fixed-point, fbits 1-32) words toward zero, saturating, NaN to 0.
     void fcvtz_4s(u32 vd, u32 vn, bool sign, u32 fbits) {
@@ -348,6 +349,7 @@ struct buffer {
     // casal: compare [xn] with ws (which gets the old value); where equal, store wt (or x).
     void casal(u32 rs, u32 rt, u32 rn, bool x) { put((x ? 0xC8E0FC00u : 0x88E0FC00u) | rs << 16 | rn << 5 | rt); }
     // ins vd.s[3], wn.
+    void ins_4s(u32 vd, u32 to, u32 vn, u32 from) { put(0x6E000400u | ((to & 3) << 3 | 4) << 16 | (from & 3) << 13 | vn << 5 | vd); } // vd.s[to] = vn.s[from]
     void ins_s3(u32 vd, u32 wn) { put(0x4E1C1C00u | wn << 5 | vd); }
     // ins vd.d[1], xn.
     void ins_d1(u32 vd, u32 xn) { put(0x4E181C00u | xn << 5 | vd); }
@@ -360,6 +362,26 @@ struct buffer {
     // movi vd.4s, #imm8, lsl #shift (0, 8, 16, 24).
     void movi_4s(u32 vd, u32 imm8, u32 shift) {
         put(0x4F000400u | (imm8 >> 5 & 7) << 16 | (shift / 8 * 2) << 12 | (imm8 & 31) << 5 | vd);
+    }
+    void movi_16b(u32 vd, u32 imm8) { put(0x4F00E400u | (imm8 >> 5 & 7) << 16 | (imm8 & 31) << 5 | vd); }
+    // ldr qt, from a constant after the code (literals()).
+    struct literal { u32 at; u64 lo, hi; };
+    std::vector<literal> literal_q;
+    void ldr_q_literal(u32 qt, u64 lo, u64 hi) { literal_q.push_back({pos(), lo, hi}), put(0x9C000000u | qt); }
+    void literals() {
+        std::vector<std::pair<std::pair<u64, u64>, u32>> placed;
+        for (const literal &l : literal_q) {
+            u32 at = ~0u;
+            for (const auto &[value, where] : placed)
+                if (value == std::pair{l.lo, l.hi}) at = where;
+            if (at == ~0u) {
+                at = pos();
+                placed.push_back({{l.lo, l.hi}, at});
+                for (u64 v : {l.lo, l.hi}) put(static_cast<u32>(v)), put(static_cast<u32>(v >> 32));
+            }
+            patch(l.at, w[l.at] | ((at - l.at) & 0x7ffff) << 5);
+        }
+        literal_q.clear();
     }
     // fmov vd.4s, #imm8 (the FP immediate's encoding: 0x70 1.0, 0x08 3.0).
     void fmov_4s_imm(u32 vd, u32 imm8) { put(0x4F00F400u | (imm8 >> 5 & 7) << 16 | (imm8 & 31) << 5 | vd); }
@@ -376,6 +398,7 @@ struct buffer {
     void frintz_4s(u32 vd, u32 vn) { put(0x4EA19800u | vn << 5 | vd); }
     // mrs xt, fpcr; msr fpcr, xt.
     void mrs_fpcr(u32 xt) { put(0xD53B4400u | xt); }
+    void msr_nzcv(u32 xt) { put(0xD51B4200u | xt); }
     void mrs_nzcv(u32 xt) { put(0xD53B4200u | xt); }
     void msr_fpcr(u32 xt) { put(0xD51B4400u | xt); }
     // umov xd, vn.d[1].

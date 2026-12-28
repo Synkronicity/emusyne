@@ -388,8 +388,8 @@ struct native_block {
     u16 specialized{};
     // Its conditional branches by how they decide (the census): on NZCV, on a CR bit, on a register.
     u16 flag_branches{}, bit_branches{}, reg_branches{};
-    // Hard links (rule 6): each static exit to a block in its own page, a `b` slot (an instruction
-    // index into the code) that branches to the dispatch after it until linked to the target's
+    // Hard links (rule 6): each static exit to a block in its own page or in one the engine follows, a `b` slot (an
+    // instruction index into the code) that branches to the dispatch (way_out) until linked to the target's
     // native entry; the target's address and RAM offset. A MIR block's: `offset` indexes its link
     // words, each 0 until linked, then the target's native entry its exit jumps to.
     struct link {
@@ -401,6 +401,8 @@ struct native_block {
         u32 physical{};
     };
     std::vector<link> links;
+    // The direct tier's: where in its code (an instruction) every link slot not linked goes.
+    u32 way_out{};
     std::unique_ptr<u64[]> link_words;
     // The code: in the code pool, behind a 16-byte header (the guest address, this record).
     u8 *code{};
