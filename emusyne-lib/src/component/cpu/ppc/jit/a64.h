@@ -349,7 +349,6 @@ struct buffer {
     // casal: compare [xn] with ws (which gets the old value); where equal, store wt (or x).
     void casal(u32 rs, u32 rt, u32 rn, bool x) { put((x ? 0xC8E0FC00u : 0x88E0FC00u) | rs << 16 | rn << 5 | rt); }
     // ins vd.s[3], wn.
-    void ins_4s(u32 vd, u32 to, u32 vn, u32 from) { put(0x6E000400u | ((to & 3) << 3 | 4) << 16 | (from & 3) << 13 | vn << 5 | vd); } // vd.s[to] = vn.s[from]
     void ins_s3(u32 vd, u32 wn) { put(0x4E1C1C00u | wn << 5 | vd); }
     // ins vd.d[1], xn.
     void ins_d1(u32 vd, u32 xn) { put(0x4E181C00u | xn << 5 | vd); }

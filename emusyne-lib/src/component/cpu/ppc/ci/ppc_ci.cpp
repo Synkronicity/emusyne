@@ -1435,6 +1435,7 @@ inline u32 load_be32(const u8 *p) {
     return std::byteswap(v);
 }
 
+static u64 steady_ns() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 // A compile's host time, added to engine::compile_ns when it ends. By the processor's own counter: the steady clock leaves the
 // VM for the host on every read (Apple's: two a build, ~5,700 a second in Mirror's Edge, most of the VM's exits there besides
 // throws' unwinding; in a WHP guest 5 us a read, two for a build of 3).
@@ -2933,6 +2934,7 @@ void engine::check_code() {
 
 void engine::enqueue(core &c, block *b, u64 store_key) {
     note_traced(b->physical >> 12);
+    const u64 asked = jobs_told() ? steady_ns() : 0;
     compile_job job{b->serial, store_key, b->ea, b->physical, b->sf, free_layouts(), b->jit_words, b->jit_io};
     if (traces) {
         job.t = build_trace(c, *b);
@@ -3001,6 +3003,13 @@ void engine::enqueue(core &c, block *b, u64 store_key) {
     }
     {
         const std::lock_guard held(jobs_lock);
+        if (asked) {
+            job.row = static_cast<u32>(job_rows.size()), job_row_of[store_key] = job.row;
+            job_row row{b->ea, asked, steady_ns() - asked};
+            for (const auto &seg : job.t.segments) row.instructions += static_cast<u32>(seg.words.size());
+            row.before = static_cast<u32>(jobs.size());
+            job_rows.push_back(row);
+        }
         jobs.push_back(std::move(job));
     }
     const u64 now_queued = queued.fetch_add(1, std::memory_order_release) + 1;
@@ -3026,6 +3035,7 @@ bool engine::work_one() {
         }
     }
     queued.fetch_sub(1, std::memory_order_acq_rel);
+    const u64 begun = job.row != ~0u ? steady_ns() : 0;
     u32 ended_at = 0;
     std::unique_ptr<jit::native_block> nb;
     {
@@ -3052,7 +3062,8 @@ bool engine::work_one() {
     }
     {
         const std::lock_guard held(jobs_lock);
-        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings), std::move(job.made_of)});
+        done.push_back({job.serial, job.store_key, std::move(nb), ended_at, std::move(job.pages), std::move(job.mappings), std::move(job.made_of), job.row});
+        if (begun) job_rows[job.row].begun = begun, job_rows[job.row].made = steady_ns();
     }
     any_done.store(true, std::memory_order_release);
     return true;
@@ -3101,7 +3112,23 @@ void engine::adopt() {
         const bool made = d.nb != nullptr;
         note_compiled(b, std::move(d.nb), d.ended_at);
         if (made) b->made_of = std::move(d.made_of), b->differed = 0; // (refused: its first code stays, of the words it was made of)
+        if (d.row != ~0u && made) {
+            const std::lock_guard rows(jobs_lock);
+            job_rows[d.row].attached = steady_ns(), job_rows[d.row].entries = b->cells ? b->cells[0].p.entry.unused - HOT : 0;
+        }
         if (b->native && b->cells) b->cells[0].p.entry.unused = HOT - 1;
+    }
+}
+
+void engine::write_jobs() {
+    const std::lock_guard rows(jobs_lock);
+    if (FILE *f = std::fopen(std::getenv("XBOX360_JIT_JOBS"), "w")) {
+        for (const job_row &j : job_rows)
+            std::fprintf(f, "%llx %llu %llu %llu %llu %llu %llu %u %u %u\n", static_cast<unsigned long long>(j.ea), static_cast<unsigned long long>(j.asked), static_cast<unsigned long long>(j.read),
+                         static_cast<unsigned long long>(j.begun), static_cast<unsigned long long>(j.made), static_cast<unsigned long long>(j.attached), static_cast<unsigned long long>(j.published),
+                         j.instructions, j.entries, j.before);
+        std::fclose(f);
+        std::fprintf(stderr, "[ppc ci] %zu traces' ways told\n", job_rows.size());
     }
 }
 
@@ -3521,6 +3548,10 @@ u64 engine::run(core &c, u64 budget) {
                     if (b->native && !b->native->first) {
                         m.publish(m.opaque, static_cast<u32>(at), physical, b->native->P());
                         ++stats.native_published;
+                        if (jobs_told()) {
+                            const std::lock_guard rows(jobs_lock);
+                            if (auto j = job_row_of.find(store_key); j != job_row_of.end() && !job_rows[j->second].published) job_rows[j->second].published = steady_ns();
+                        }
                         if (b->led) jit::lead_on(*b->led, *b->native, false);
                         // Another context may still hold the CI's P: its next entry leaves once too.
                         if (b->cells) b->cells[0].p.entry.unused = HOT - 1;
@@ -4106,6 +4137,7 @@ void engine::note_mode_exit(u32 word) {
 }
 
 void engine::dump_native_map(const char *path) {
+    if (jobs_told()) write_jobs();
     FILE *f = std::fopen(path, "w");
     if (!f) {
         std::fprintf(stderr, "[ppc ci] could not write the native map %s\n", path);
@@ -4117,8 +4149,12 @@ void engine::dump_native_map(const char *path) {
     const std::lock_guard held(lock);
     FILE *all = nullptr;
     if (code_of && !std::strcmp(code_of, "all")) all = std::fopen((std::string(path) + ".code.bin").c_str(), "wb");
+    // XBOX360_JIT_MAP_SEGMENTS=1: every block's segments (address, place in RAM, instructions) as path.segments, to count copies.
+    FILE *segments = std::getenv("XBOX360_JIT_MAP_SEGMENTS") ? std::fopen((std::string(path) + ".segments").c_str(), "w") : nullptr;
     for (const auto &[code, nb] : by_code) {
         if (all) std::fwrite(nb->code, 1, nb->code_bytes, all);
+        if (segments)
+            for (const auto &g : nb->segments) std::fprintf(segments, "%llx %llx %x %u\n", static_cast<unsigned long long>(code), static_cast<unsigned long long>(g.ea), g.physical, g.n);
         std::fprintf(f, "%llx %x %llx %x %u\n", static_cast<unsigned long long>(code), nb->code_bytes,
                      static_cast<unsigned long long>(nb->ea), nb->physical, nb->n);
         char ea[24];
@@ -4134,6 +4170,7 @@ void engine::dump_native_map(const char *path) {
     }
     std::fclose(f);
     if (all) std::fclose(all);
+    if (segments) std::fclose(segments);
     std::fprintf(stderr, "[ppc ci] %zu native blocks mapped to %s\n", by_code.size(), path);
 }
 

@@ -140,6 +140,15 @@ bool looks_at_pages() {
     static const bool on = std::getenv("XBOX360_JIT_LOOK_AT_PAGES") != nullptr;
     return on;
 }
+// (Test switches, looked up once: the environment has a lock of its own on macOS, and a trace asks some of them for each segment.)
+bool no_links() {
+    static const bool on = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
+    return on;
+}
+bool no_vmx_calls() {
+    static const bool on = std::getenv("XBOX360_JIT_NO_VMX_CALLS") != nullptr;
+    return on;
+}
 // The guest GPRs' host registers, in order of assignment.
 constexpr u32 POOL[] = {19, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 8};
 constexpr u32 POOL_SIZE = sizeof POOL / sizeof POOL[0];
@@ -984,9 +993,9 @@ struct compiler {
     u32 pieces_words{};
     template<class Exit> void aside(u32 from, Exit &&exit) {
         const u32 begin = a.pos();
-        const size_t l = links.size(), t = tail_jumps.size(), others = refunds.size() + sites.size() + calls.size();
+        const size_t l = links.size(), t = tail_jumps.size(), others = refunds.size() + sites.size() + calls.size() + a.literal_q.size();
         exit();
-        if (refunds.size() + sites.size() + calls.size() != others) __builtin_trap(); // (an exit has none: their positions would not follow)
+        if (refunds.size() + sites.size() + calls.size() + a.literal_q.size() != others) __builtin_trap(); // (an exit has none: their positions would not follow)
         piece p{from, {a.w.begin() + begin, a.w.end()}, {links.begin() + static_cast<long>(l), links.end()}, {tail_jumps.begin() + static_cast<long>(t), tail_jumps.end()}};
         for (auto &x : p.links) x.offset -= begin;
         for (auto &x : p.tail_jumps) x.first -= begin;
@@ -3883,7 +3892,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             else {
                 a.orr_16b(2, y, y);
                 for (u32 i = 0; i < 4; ++i)
-                    if (word(i) != i) a.ins_4s(2, i, y, word(i));
+                    if (word(i) != i) a.ins_s_lane(2, i, y, word(i));
                 vst(2, d);
             }
             if (flat) vset_flat(d);
@@ -4336,7 +4345,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             else {
                 vld(0, d);
                 for (u32 i = 0; i < 4; ++i)
-                    if (mask >> (3 - i) & 1) a.ins_4s(0, i, y, (i + z) & 3);
+                    if (mask >> (3 - i) & 1) a.ins_s_lane(0, i, y, (i + z) & 3);
                 vst(0, d);
             }
             if (flat) vset_flat(d);
@@ -4384,7 +4393,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     // instead of leaving native code for it (rule 1: a call, not an exit).
     if (pure_vmx(name)) {
         const op_entry *e = PPC::decode(op);
-        if (!e || !e->exec || std::getenv("XBOX360_JIT_NO_VMX_CALLS")) return result::end_before;
+        if (!e || !e->exec || no_vmx_calls()) return result::end_before;
         uses_vec = true;
         return call_interpreter(op, e);
     }
@@ -4393,7 +4402,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
 
 compiler::result compiler::d3d_call(u32 op, bool known) {
     const op_entry *e = PPC::decode(op);
-    if (!known || !e || !e->exec || std::getenv("XBOX360_JIT_NO_VMX_CALLS")) return result::end_before;
+    if (!known || !e || !e->exec || no_vmx_calls()) return result::end_before;
     uses_vec = true;
     return call_interpreter(op, e);
 }
@@ -4656,6 +4665,9 @@ void put_before_code(native_block &b, u8 *mem) {
 }
 
 void set_cells(native_block &b, const void *cells) {
+    // (A word of data before the code. Where code memory is writable as it is, the VM's, nothing more: made executable again it had the
+    // whole block's instruction cache invalidated a second time, under the engine's lock.)
+    if (can_link()) return __atomic_store_n(&b.rec->cells, cells, __ATOMIC_RELEASE);
     MIR_code_alloc *alloc = jsm::mir_code::allocator();
     if (alloc && alloc->mem_protect) alloc->mem_protect(b.allocation, b.allocation_bytes, PROT_WRITE_EXEC, alloc->user_data);
     b.rec->cells = cells;
@@ -5077,7 +5089,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         c.has_follow = s + 1 < t.segments.size();
         c.follow_ea = c.has_follow ? t.segments[s + 1].ea : 0;
         c.loop_back = t.loops && !c.has_follow;
-        c.link_ok = can_link() && !std::getenv("XBOX360_JIT_NO_LINKS");
+        c.link_ok = can_link() && !no_links();
         cia = ts.ea;
         segs.push_back({ts.ea, ts.physical, 0});
         c.d1_vbase = false; // the page check below takes D1
@@ -5183,7 +5195,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
                 c.seg = s;
                 c.has_follow = c.loop_back = false;
                 c.follow_ea = 0;
-                c.link_ok = can_link() && !std::getenv("XBOX360_JIT_NO_LINKS");
+                c.link_ok = can_link() && !no_links();
                 segs.push_back({tl.ea, tl.physical, 0});
                 if (!free_layout) {
                     seg_charges.push_back({a.pos(), s});
