@@ -992,6 +992,9 @@ struct present_request {
     u64 flips{}, flip_at{};
     // When it is to be seen (steady clock, ns): flip_catcher's.
     u64 due{};
+    // None of the surface's pages is a kept resolve's any more (the CPU or a device had them back, and may have written them
+    // since): its bytes are RAM's, whatever copy of them the renderer still has.
+    bool in_ram{};
     // A number of the machine's own for a picture composed before its flip (hold: kept back until renderer_port::show).
     u64 ticket{};
     bool hold{};

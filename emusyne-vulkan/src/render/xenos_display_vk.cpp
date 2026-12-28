@@ -288,7 +288,9 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     VkBuffer source = VK_NULL_HANDLE;
     u64 offset = 0, limit = 0;
     for (auto &[base, m] : memories)
-        if (base <= r.address && u64{r.address} + need <= base + m.size) {
+        // (Not a kept copy of what is RAM's again: Dragon's Dogma's first front buffer was the dashboard's, cleared since, and
+        // shown for 24 refreshes with the dashboard's last picture in it, read as 2:10:10:10.)
+        if (base <= r.address && u64{r.address} + need <= base + m.size && !(r.in_ram && m.kept)) {
             // The put-off encodes of its bytes first (the front buffer's resolve); the copy's others stay put off.
             if (!flush_encodes(cb, slot.pool, made, m, false, r.address, u64{r.address} + need)) {
                 vkEndCommandBuffer(cb);
