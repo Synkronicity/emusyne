@@ -107,7 +107,7 @@ int ata_test() {
     b.write_io(0xff60,9,1);
     check(b.read_io(0xff62,1)==0 && b.ide_done_at && !b.ata.drives[0].dma_pending,"completion interrupt waits past the store that started the transfer");
     done();
-    check(!b.stopped.valid && b.read_io(0xff62,1)==4 && b.ata.irq() && !b.ata.drives[0].dma_pending,"exact PRD completion status and IRQ");
+    check(!b.refusal.valid && b.read_io(0xff62,1)==4 && b.ata.irq() && !b.ata.drives[0].dma_pending,"exact PRD completion status and IRQ");
     check(!std::memcmp(b.ram_data()+0x300f00,dma_source.data(),600) &&
           !std::memcmp(b.ram_data()+0x301f00,dma_source.data()+600,424),"scatter read spans page boundaries");
     b.write_io(0xff62,4,1);check(b.read_io(0xff62,1)==0 && b.ata.irq(),"BM W1C does not acknowledge device");
@@ -132,7 +132,7 @@ int ata_test() {
     setup();prd(0,0x30ff00,1024,true);command(0xc8);b.write_io(0xff60,9,1);
     check(b.read_io(0xff62,1)==2 && b.ram_data()[0x30ff00]==0xa5,"64KiB region crossing rejected before data mutation");
     setup();prd(0,XBOX::core::ram_size-512,1024,true);command(0xc8);b.write_io(0xff60,9,1);
-    check(b.read_io(0xff62,1)==2 && !b.stopped.valid,"unmapped DMA target becomes controller bus error");
+    check(b.read_io(0xff62,1)==2 && !b.refusal.valid,"unmapped DMA target becomes controller bus error");
     setup();prd(0,0x300000,1024,true);pci(4,1);command(0xc8);b.write_io(0xff60,9,1);
     check(b.read_io(0xff62,1)==1 && b.ram_data()[0x300000]==0xa5,"PCI bus-master enable gates transfers");
     pci(4,5);done();check(b.read_io(0xff62,1)==4,"enabling bus master releases waiting transfer");
@@ -141,7 +141,7 @@ int ata_test() {
     b.write_io(0xff60,9,1);check(b.read_io(0xff62,1)==1,"START can precede packet data request");
     for(unsigned n=0;n<12;n+=2)b.write_io(0x1f0,cdb[n]|(u16(cdb[n+1])<<8),2);
     done();
-    check(!b.stopped.valid && b.read_io(0xff62,1)==4 && b.ata.drives[1].sec_count==3 && b.ram_data()[0x300000]==0x6a && b.ram_data()[0x3007ff]==0x6a,"ATAPI READ10 packet DMA completes with data and reason");
+    check(!b.refusal.valid && b.read_io(0xff62,1)==4 && b.ata.drives[1].sec_count==3 && b.ram_data()[0x300000]==0x6a && b.ram_data()[0x3007ff]==0x6a,"ATAPI READ10 packet DMA completes with data and reason");
     // Drive timing (option xbox_drive_timing): instant completes inside the store that started the
     // transfer; realistic waits as long as the drive would have (a first read seeks and turns).
     b.option_changed("xbox_drive_timing",0);
@@ -287,7 +287,7 @@ int ata_cpu_payload(void *pointer) {
     cpu.regs.F.unpack(2);cpu.regs.CR0|=0x10000;cpu.regs.EIP=0x18000;cpu.native_mask_refresh();
     const auto before=cpu.native_debug().entries_native;
     b.run_cycles(2'000'000);
-    if(!check(get(0x310000)==0x11111111 && !b.stopped.valid))return 1;
+    if(!check(get(0x310000)==0x11111111 && !b.refusal.valid))return 1;
     if(!check(!t.native || cpu.native_debug().entries_native>before))return 1;
     const auto pci=[&](u32 reg,u32 value){b.write_io(0xcf8,0x80004800|reg,4);b.write_io(0xcfc,value,4);};
     pci(0x20,0xff61);pci(0x50,2);pci(4,5);
@@ -296,20 +296,20 @@ int ata_cpu_payload(void *pointer) {
     b.write_io(0x1f4,0,1);b.write_io(0x1f5,0,1);b.write_io(0x1f7,0xc8,1);
     check(b.ata.drives[0].dma_pending && get(0x18001)==0x11111111);
     cpu.regs.EIP=0x19000;cpu.native_mask_refresh();b.run_cycles(2'000'000);
-    check(!b.stopped.valid && !cpu.shutdown && get(0x18001)==0x22222222 && get(0x310000)==0x22222222);
+    check(!b.refusal.valid && !cpu.shutdown && get(0x18001)==0x22222222 && get(0x310000)==0x22222222);
     check(b.read_io(0xff62,1)==4 && !b.ata.drives[0].dma_pending && b.ata.irq());
     b.read_io(0x1f7,1);b.write_io(0xff62,4,1);b.write_io(0xff60,0,1);
     // Read the modified code back into the resident disk, allocating its first
     // private cluster inside EL1. No host file call is available here.
     b.write_io(0x1f2,1,1);b.write_io(0x1f3,0,1);b.write_io(0x1f7,0xca,1);b.write_io(0xff60,1,1);
     std::array<u8,512> data{};b.ata.hdd.read(0,data);
-    check(!b.stopped.valid && b.ata.hdd.dirty_clusters()==1 && !std::memcmp(data.data(),b.ram_data()+0x18000,512));
+    check(!b.refusal.valid && b.ata.hdd.dirty_clusters()==1 && !std::memcmp(data.data(),b.ram_data()+0x18000,512));
     b.read_io(0x1f7,1);b.write_io(0xff62,4,1);b.write_io(0xff60,0,1);
     cpu.regs.EIP=0x1a000;cpu.native_mask_refresh();b.run_cycles(2'000'000);
     check(get(0x310000)==0x33333333);
     data.fill(0);const u32 replacement_pte=0x201007;std::memcpy(data.data(),&replacement_pte,4);b.ata.hdd.write(0,data);
     put(0x8000,0x3000);b.write_io(0x1f2,1,1);b.write_io(0x1f3,0,1);b.write_io(0x1f7,0xc8,1);b.write_io(0xff60,9,1);
     cpu.regs.EIP=0x1b000;cpu.native_mask_refresh();b.run_cycles(2'000'000);
-    check(!b.stopped.valid && !cpu.shutdown && get(0x310000)==0x44444444);
+    check(!b.refusal.valid && !cpu.shutdown && get(0x310000)==0x44444444);
     return t.failures?1:0;
 }

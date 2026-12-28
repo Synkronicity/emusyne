@@ -9,9 +9,9 @@ template<class Check> void voice_context_tests(XBOX::core &b,Check check) {
     write(0x202f8,5);write(0x202fc,1);write(0x20304,0x11223344);write(0x2037c,0x98760000);
     check(fe.count==4 && read(0x1110)==0 && !fe.voices.locked.any() && b.read_memory(0x10284,4)==0x12345678,"halted FE queues voice selection and writes without early effects");
     write(0x1100,0x100f);
-    check(!b.stopped.valid && fe.count==2 && read(0x1110)==5 && fe.voices.locked[5] && !fe.voices.writes,"voice memory commands wait for bus mastering after ordered selection");
+    check(!b.refusal.valid && fe.count==2 && read(0x1110)==5 && fe.voices.locked[5] && !fe.voices.writes,"voice memory commands wait for bus mastering after ordered selection");
     pci(4,6);
-    check(!b.stopped.valid && !fe.count && fe.voices.writes==2 && b.read_memory(0x10284,4)==0x11223344 && b.read_memory(0x102fc,4)==0x98764321,"voice configuration targets selected record and pitch preserves next link");
+    check(!b.refusal.valid && !fe.count && fe.voices.writes==2 && b.read_memory(0x10284,4)==0x11223344 && b.read_memory(0x102fc,4)==0x98764321,"voice configuration targets selected record and pitch preserves next link");
     write(0x202f8,7);write(0x20300,0x89abcdef);write(0x202f8,5);write(0x202fc,0);
     check(b.read_memory(0x10380,4)==0x89abcdef && !fe.voices.locked.any() && read(0x1110)==5,"voice selection and locks remain per voice");
     struct field {u32 method,offset,mask;};
@@ -32,11 +32,11 @@ template<class Check> void voice_context_tests(XBOX::core &b,Check check) {
             good=good && b.read_memory(base+offset,4)==expected;
         }
     }
-    check(good && !b.stopped.valid,"voice255 field writes preserve every unrelated word and masked bit");
+    check(good && !b.refusal.valid,"voice255 field writes preserve every unrelated word and masked bit");
     const u64 writes=fe.voices.writes;
-    write(0x202f8,256);check(b.stopped.valid && read(0x1110)==255 && !fe.count,"out-of-range voice does not change selection");b.stopped={};
-    write(0x20380,0);check(b.stopped.valid && !fe.count && fe.voices.writes==writes,"voice field hole remains unsupported");b.stopped={};
+    write(0x202f8,256);check(b.refusal.valid && read(0x1110)==255 && !fe.count,"out-of-range voice does not change selection");b.stopped=b.refusal={};
+    write(0x20380,0);check(b.refusal.valid && !fe.count && fe.voices.writes==writes,"voice field hole remains unsupported");b.stopped=b.refusal={};
     write(0x202c,0xffffff80);write(0x20300,0xdeadbeef);
-    check(b.stopped.valid && fe.count==1 && fe.voices.writes==writes && b.read_memory(base,4)==old,"wide voice table address cannot wrap to RAM or retire a failed write");
+    check(b.refusal.valid && !fe.count && fe.voices.writes==writes && b.read_memory(base,4)==old,"wide voice table address cannot wrap to RAM, and the failed write leaves the queue");
     b.reset();check(!fe.voices.writes && !fe.voices.locked.any() && fe.voices.selected==0,"board reset clears voice command state");
 }

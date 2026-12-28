@@ -161,7 +161,7 @@ void core::advance_aci_streams(u64 now) {
             // of stopping like an Intel ICH software-owned descriptor queue.
             if (!stream.consume(count, &context, memory_read, output_words, true)) {
                 apu_fail(access_kind::device_transfer, stream.buffer_address, stream.remaining, 2);
-                return;
+                break;
             }
             words -= count;
         }

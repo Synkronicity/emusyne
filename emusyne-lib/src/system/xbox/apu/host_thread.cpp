@@ -774,7 +774,7 @@ void core::apu_irq_changed() {
 }
 
 void core::apu_fail(access_kind kind, u32 address, u32 value, u8 width) {
-    if (!on_apu_thread()) {
+    if (refused(kind) || !on_apu_thread()) {
         fail(kind, address, value, width);
         return;
     }

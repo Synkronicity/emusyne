@@ -373,7 +373,7 @@ void core::reset() {
         dynamic.clock.anchor(dynamic.host.counter(), 0);
         dynamic_refresh_tsc();
     }
-    stopped = {};
+    stopped = refusal = {};
     guest_power_off = false;
     adopt_pending_user_patches();
     if (network_held_by_patch) { // the patched game is gone: the cable goes back as it was asked for

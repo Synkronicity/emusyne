@@ -7,7 +7,7 @@ template<class Check> bool pbus_pci_tests(XBOX::core &b,Check check) {
     write(0x8000f004,2);write(0x80010004,6);
     b.write_io(0xcf8,0x80000800,4);
     if(!check(b.read_memory(0xfd001800,4)==0x02a010de && b.read_memory(0xfd001804,4)==0x02b00006 &&
-              b.read_memory(0xfd001808,4)==0x030000a1 && b.pci_address==0x80000800 && !b.stopped.valid))return false;
+              b.read_memory(0xfd001808,4)==0x030000a1 && b.pci_address==0x80000800 && !b.refusal.valid))return false;
     if(!check(b.read_memory(0xfd001800,2)==0x10de && b.read_memory(0xfd001802,2)==0x02a0 &&
               b.read_memory(0xfd001807,1)==2))return false;
     b.write_memory(0xfd001800,0,4);b.write_memory(0xfd001808,0,4);
@@ -22,18 +22,18 @@ template<class Check> bool pbus_pci_tests(XBOX::core &b,Check check) {
     if(!check(read(0x80010014)==0xf4000008 && b.ram_backing_address(0xf4300000)==0x300000 && b.ram_backing_address(0xf0300000)==0xf0300000))return false;
     b.write_memory(0xfd001810,0xfc000000,4);
     if(!check(read(0x80010010)==0xfc000000 && b.read_memory(0xfc001800,4)==0x02a010de))return false;
-    b.read_memory(0xfd001800,4);if(!check(b.stopped.valid))return false;b.stopped={};
+    b.read_memory(0xfd001800,4);if(!check(b.refusal.valid))return false;b.stopped=b.refusal={};
     b.write_memory(0xfc001804,4,1);
     if(!check(read(0x80010004)==0x02b00004))return false;
-    b.read_memory(0xfc001804,4);if(!check(b.stopped.valid))return false;b.stopped={};
+    b.read_memory(0xfc001804,4);if(!check(b.refusal.valid))return false;b.stopped=b.refusal={};
     write(0x80010004,6);b.write_memory(0xfc001806,0xffff,2);
-    if(!check(b.read_memory(0xfc001804,4)==0x02b00006 && !b.stopped.valid))return false;
+    if(!check(b.read_memory(0xfc001804,4)==0x02b00006 && !b.refusal.valid))return false;
     b.write_memory(0xfc001804,0x100,2);
-    if(!check(b.stopped.valid && b.gpu_port.pci.command==6))return false;b.stopped={};
+    if(!check(b.refusal.valid && b.gpu_port.pci.command==6))return false;b.stopped=b.refusal={};
     for(u32 address:{0xfc0017ffu,0xfc001803u,0xfc0018ffu,0xfc001900u}) {
-        b.read_memory(address,2);if(!check(b.stopped.valid && b.stopped.address==address))return false;b.stopped={};
+        b.read_memory(address,2);if(!check(b.refusal.valid && b.refusal.address==address))return false;b.stopped=b.refusal={};
     }
     b.write_memory(0xfc001803,0,2);
-    if(!check(b.stopped.valid && b.gpu_port.pci.command==6))return false;
+    if(!check(b.refusal.valid && b.gpu_port.pci.command==6))return false;
     b.reset();return true;
 }

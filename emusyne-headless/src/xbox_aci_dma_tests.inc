@@ -50,7 +50,7 @@ template<class Check> void aci_dma_board_tests(XBOX::core &b,Check check) {
     auto ring=std::make_unique<audio_output_ring>();ring->init(16);b.set_audio_ring(ring.get());
     write(0x110,0x7000);write(0x11b,0x1d,1);
     auto &s=b.aci.streams[XBOX::ACI::core::pcm_out];
-    check(!s.loaded && !b.stopped.valid,"board DMA waits for bus mastering");
+    check(!s.loaded && !b.refusal.valid,"board DMA waits for bus mastering");
     pci(4,6);check(s.loaded && s.remaining==4 && !s.finished,"PCI enable primes real descriptor");
     const u64 first=(XBOX::core::timing_hz+95999)/96000;
     const u64 end=(4*XBOX::core::timing_hz+95999)/96000;

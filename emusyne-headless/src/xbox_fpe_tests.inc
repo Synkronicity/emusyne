@@ -225,7 +225,7 @@ int fpe_payload(void *ptr) {
             cpu.mxcsr,lane0,probe);
         ++t.checks;
         const bool raised=c.vector!=0;
-        bool good=!b.stopped.valid && vector==c.vector && saved==(raised?at:0) && cpu.regs.EBP==(raised?8u:9u);
+        bool good=!b.refusal.valid && vector==c.vector && saved==(raised?at:0) && cpu.regs.EBP==(raised?8u:9u);
         if(c.x87) {
             // FDIVP's ZE: pending (ES) when unmasked, reported at the next waiting instruction;
             // FIP/FCS/FOP name the FDIVP, which neither stored nor popped (TOP 6). Masked, it
@@ -274,7 +274,7 @@ int fpe_payload(void *ptr) {
         u32 saved{},vector{};
         std::memcpy(&saved,b.ram_data()+fpe::report,4);std::memcpy(&vector,b.ram_data()+fpe::report+4,4);
         ++t.checks;
-        bool good=!b.stopped.valid && vector==c.vector && saved==(c.vector?entry:0) && cpu.regs.EBP==c.ebp &&
+        bool good=!b.refusal.valid && vector==c.vector && saved==(c.vector?entry:0) && cpu.regs.EBP==c.ebp &&
                   (!c.mxcsr || cpu.mxcsr==c.mxcsr);
         for(const auto &r:c.expect(entry))
             for(size_t k=0;k<r.bytes.size();++k)

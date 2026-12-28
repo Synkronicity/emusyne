@@ -54,7 +54,7 @@ int eeprom_test() {
     const u64 read_due=b.smbus.io.due;
     b.advance_devices(read_due-1);check(b.smbus.io.pending && b.smbus.io.data==0x1234,"host cannot read before bus completion");
     b.advance_devices(read_due);
-    check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.status==0x10 &&
+    check(!b.refusal.valid && !b.smbus.io.pending && b.smbus.io.status==0x10 &&
           b.smbus.io.data==(image[255]|(u16(image[0])<<8)) &&
           (b.lpc.device_irqs.IF&(1u<<unsigned(XBOX::irq_source::smbus))),"EEPROM word completion drives host IRQ");
     setup();transfer(false,3,7,0x1234);const u64 abort_due=b.smbus.io.due;
@@ -64,13 +64,13 @@ int eeprom_test() {
     const u64 write_due=b.smbus.eeprom.program.due;
     check(b.smbus.io.status==0x10 && b.smbus.eeprom.program.count==2 && b.smbus.eeprom.bytes==image,"host completes before EEPROM finishes programming");
     transfer(true,3,7,0x4321);b.master_cycles=b.smbus.io.due;b.advance_devices(b.master_cycles);
-    check(b.smbus.io.status==4 && b.smbus.io.data==0x4321 && !b.stopped.valid,"busy EEPROM NACK becomes host protocol error");
+    check(b.smbus.io.status==4 && b.smbus.io.data==0x4321 && !b.refusal.valid,"busy EEPROM NACK becomes host protocol error");
     b.master_cycles=write_due;transfer(true,3,7,0);b.master_cycles=b.smbus.io.due;b.advance_devices(b.master_cycles);
     check(b.smbus.io.status==0x10 && b.smbus.io.data==(0x34|(u16(image[8])<<8)) && b.smbus.eeprom.bytes[0]==0x12,
           "ready read increments across page despite write page wrap");
     b.reset();check(b.smbus.eeprom.loaded && b.smbus.eeprom.bytes[7]==0x34 && b.smbus.eeprom.bytes[0]==0x12,"board reset preserves programmed contents");
     setup();b.smbus.eeprom={};transfer(true,3,0,0);b.advance_devices(b.smbus.io.due);
-    check(b.stopped.valid && b.stopped.kind==XBOX::access_kind::device_transfer && !(b.smbus.io.status&0x10),"missing image stops without false completion");
+    check(b.refusal.valid && b.refusal.kind==XBOX::access_kind::device_transfer && !(b.smbus.io.status&0x10),"missing image stops without false completion");
 
     // The dashboard's console settings (XBOX::apply_console_settings), where the 4034 dashboard
     // writes them, the user section's checksum kept.

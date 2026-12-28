@@ -40,7 +40,7 @@ int cpl0_payload(void *ptr) {
             const bool fault=!(flags&1) || (user && !(flags&4)) ||
                 (write && !(flags&2) && (user || wp));
             const u32 error=((flags&1)?1:0)|(write?2:0)|(user?4:0);
-            bool good=!b.stopped.valid && !cpu.halted && !cpu.shutdown;
+            bool good=!b.refusal.valid && !cpu.halted && !cpu.shutdown;
             if(fault)good &= cpu.regs.CR2==0x40000000 && get(0x310000)==(write?0x18000u:0x19000u) &&
                            get(0x310004)==error && get(0x300000)==0x11223344;
             else good &= get(0x310000)==0xffffffff &&
@@ -72,7 +72,7 @@ int cpl0_payload(void *ptr) {
     state(false,true,0x1f000);cpu.regs.ESI=0x40000000;cpu.regs.EDX=0x80;
     b.run_cycles(500'000);
     check(cpu.regs.EAX==0x12345678 && cpu.regs.ECX==0 && cpu.regs.ESI==0x40000080 &&
-          !b.stopped.valid,"cold CPL0 REP OUTSB callout retirement");
+          !b.refusal.valid,"cold CPL0 REP OUTSB callout retirement");
     check(!t.native || cpu.native_checked_memory_bails==reflects,
           "whole-cell RAM callout does not reflect");
     // A write fault on a decoded code page installs an exact-CI retry alias.
@@ -85,7 +85,7 @@ int cpl0_payload(void *ptr) {
           "code-page retry alias established");
     put(0x320000,0x88776655);
     state(false,true,0x20000);b.run_cycles(100'000);
-    check(get(0x1a000)==0x11223344 && get(0x320000)==0x55667788 && !b.stopped.valid,
+    check(get(0x1a000)==0x11223344 && get(0x320000)==0x55667788 && !b.refusal.valid,
           "code-page retry alias follows PTE edit and CR3 reload");
     // The same POPFD owner can select different IOPL values on later entries.
     // A warmed successor must keep the correct mode and exact fault owner when
@@ -94,11 +94,11 @@ int cpl0_payload(void *ptr) {
     put(0x1400,0x3007);put(0x3000,0xf0300007);put(0x3004,0xfd000003);
     cpu.physical_decode_changed();put(0x300000,0x11223344);
     state(false,true,0x21000);cpu.regs.EDX=2;b.run_cycles(100'000);
-    check(cpu.regs.EBX==0x11223344 && cpu.regs.F.IOPL==0 && !b.stopped.valid,
+    check(cpu.regs.EBX==0x11223344 && cpu.regs.F.IOPL==0 && !b.refusal.valid,
           "warm POPFD successor at IOPL0");
     state(false,true,0x21000);cpu.regs.EDX=0x3002;cpu.regs.ESI=0x40001000;
     b.run_cycles(100'000);
-    check(cpu.regs.EBX==0x02a000a3 && cpu.regs.F.IOPL==3 && !b.stopped.valid,
+    check(cpu.regs.EBX==0x02a000a3 && cpu.regs.F.IOPL==3 && !b.refusal.valid,
           "changed IOPL successor retains MMIO fault owner");
     // Populate SLOW with a native target reached through an ordinary branch.
     // Re-enter the same CS/address space at another IOPL, then first touch MMIO
@@ -106,13 +106,13 @@ int cpl0_payload(void *ptr) {
     state(false,true,0x22007);cpu.regs.ECX=100;cpu.regs.F.IOPL=3;
     cpu.native_mask_refresh();b.run_cycles(100'000);
     state(false,true,0x22007);cpu.regs.ECX=100;b.run_cycles(100'000);
-    check(cpu.regs.EBX==0x11223344 && cpu.regs.EAX==0x76543210 && !b.stopped.valid,
+    check(cpu.regs.EBX==0x11223344 && cpu.regs.EAX==0x76543210 && !b.refusal.valid,
           "warm SLOW directory at IOPL0");
     state(false,true,0x22007);cpu.regs.ECX=100;cpu.regs.F.IOPL=3;
     cpu.regs.ESI=0x40001000;cpu.native_mask_refresh();
     b.run_cycles(100'000);
     check(cpu.regs.EBX==0x02a000a3 && cpu.regs.F.IOPL==3 && cpu.regs.EAX==0x76543210 &&
-          !b.stopped.valid,"SLOW directory distinguishes IOPL MMIO fault owner");
+          !b.refusal.valid,"SLOW directory distinguishes IOPL MMIO fault owner");
     // Real MOV CR0 must change the view before the immediately following store.
     // Source code and output remain user R/W; target is supervisor read-only.
     put(0x3000,0xf0300001);cpu.physical_decode_changed();
@@ -153,7 +153,7 @@ int cpl0_payload(void *ptr) {
     check(cpu.regs.CS==0x1b && cpu.regs.EBX==0x55667788 && cpu.regs.ECX==0x12345678 &&
           get(0x300000)==0x12345678 && get(0x310000)==0xffffffff,
           "INT TSS stack and IRETD return select permission views");
-    check(!b.stopped.valid,"no board stop");
+    check(!b.refusal.valid,"no board stop");
     return 0;
 }
 
