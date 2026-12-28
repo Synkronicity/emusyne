@@ -133,6 +133,13 @@ bool keeps_cr_unit(std::string_view name, u32 op) {
     if (name[0] == 'v') return !name.starts_with("vcmp");
     return name[0] == 'f' && !name.starts_with("fcmp") && !(op & 1);
 }
+// XBOX360_JIT_LOOK_AT_PAGES=1 (a test's): into another page, by a link or along a trace, only where the aperture has code for the
+// address now. A page whose TLB entry was evicted has none until the miss is taken, which code the engine follows passes by: the one
+// thing in which it differs from the cached interpreter's on the fixed clock (Far Cry 3 to 80 G cycles: with this nothing does).
+bool looks_at_pages() {
+    static const bool on = std::getenv("XBOX360_JIT_LOOK_AT_PAGES") != nullptr;
+    return on;
+}
 // The guest GPRs' host registers, in order of assignment.
 constexpr u32 POOL[] = {19, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 8};
 constexpr u32 POOL_SIZE = sizeof POOL / sizeof POOL[0];
@@ -939,6 +946,15 @@ struct compiler {
             else
                 for (const auto &[ea, there] : whole->far_exits)
                     if (ea == target) physical = there;
+            if (looks_at_pages() && physical != ~0u && (target >> 12) != (whole->segments[0].ea >> 12)) {
+                a.add_uxtw(D1, AP, D0, 1);
+                a.ldr_off(D1, D1, 0, 8);
+                a.ldr_off(T0, D1, 0, 8); // (code_tag; the miss record's 0)
+                const u32 none = a.cbz(T0, 0, true);
+                links.push_back({a.b(), target, physical});
+                a.bind(none, a.pos());
+                return dispatch_tail();
+            }
             if (physical != ~0u) {
                 links.push_back({a.b(), target, physical}); // (its target: way_out, at the end)
                 return;
@@ -5065,7 +5081,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         cia = ts.ea;
         segs.push_back({ts.ea, ts.physical, 0});
         c.d1_vbase = false; // the page check below takes D1
-        if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12) && !t.mappings_followed) {
+        if (s > 0 && (ts.ea >> 12) != (t.segments[s - 1].ea >> 12) && (!t.mappings_followed || looks_at_pages())) {
             // Into another page: on only where this context's slot there holds the code the trace
             // was built from (code_tag); else out through the dispatch, which takes the miss, the
             // TLB's fault or another block as the CI would.
