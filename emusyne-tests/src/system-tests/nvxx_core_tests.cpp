@@ -59,6 +59,9 @@ struct board {
             return true;
         };
         gpu.reset();
+        // Every title sets a surface clip; reset leaves it empty, through which nothing is drawn.
+        gpu.pgraph.surface.clip_w = 640;
+        gpu.pgraph.surface.clip_h = 480;
     }
 
     void instance32(u32 offset, u32 value) {
@@ -1271,6 +1274,18 @@ void visibility_reports(const NVxx::chip &model) {
             "draws count while the z-pass pixel count is on, and only then");
     require(clear && get && clear->serial == 0 && get->serial == 2, model.name,
             "CLEAR_REPORT_VALUE and GET_REPORT recorded in order with the draws, the report by serial");
+
+    // A clip of 1 by 0 pixels, as Doom 3: Resurrection of Evil sets for draws nothing is to be seen of, lets nothing through.
+    const auto recorded = [&](u32 horizontal, u32 vertical) {
+        const size_t before = commands.size();
+        b.gpu.pgraph_method(0, 0x0200, horizontal);
+        b.gpu.pgraph_method(0, 0x0204, vertical);
+        triangle();
+        b.gpu.pgraph_method(0, 0x1d94, 0xf3);
+        return commands.size() - before;
+    };
+    require(!recorded(1u << 16, 186) && !recorded(5, 4u << 16) && recorded(1u << 16, 1u << 16 | 186) == 2, model.name,
+            "a draw and a clear with an empty surface clip record nothing, with one pixel both");
 
     // A renderer drawing on its own thread: the report waits for the batch holding it, then takes
     // the count the renderer published for it.
