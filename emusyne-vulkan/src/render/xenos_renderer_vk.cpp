@@ -23,6 +23,7 @@
 #include "helpers/report_unmodelled.h"
 #include "render/vk_context.h"
 #include "render/xenos_shader_interp.h"
+#include "render/xenos_zpd_reuse.h"
 #include "system/xbox360/xenos_cp.h"
 #include "system/xbox360/xenos_texture.h"
 #include "system/xbox360/xenos_tiling.h"
@@ -2266,6 +2267,7 @@ void xenos_renderer::teardown() {
                              "theirs in %llu\n",
                      static_cast<unsigned long long>(zpd_early_again), static_cast<unsigned long long>(zpd_early_changed));
     zpd_early_again = zpd_early_changed = 0;
+    zpd_reuse.reset();
     if (zpd_left_out)
         std::fprintf(stderr, "[xenos renderer] occlusion results not written, their blocks changed since the event: %llu, %llu of them all zero\n",
                      static_cast<unsigned long long>(zpd_left_out), static_cast<unsigned long long>(zpd_left_zero));
@@ -6084,8 +6086,26 @@ void xenos_renderer::release_ram_import() {
 void xenos_renderer::settle_samples(in_flight &slot) {
     const bool gpu = slot.zpd_on_gpu;
     slot.zpd_on_gpu = false;
+    // The GPU's endian swap of a word for the block (the CP's gpu_swap).
+    const auto swapped = [](u32 v, u32 mode) {
+        switch (mode & 3) {
+            case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+            case 2: return std::byteswap(v);
+            case 3: return (v << 16) | (v >> 16);
+            default: return v;
+        }
+    };
     if (gpu && !zpd_verify) {
         // Written by the GPU at the batch's end (draw: its count pass).
+        if (zpd_reuse) {
+            vmaInvalidateAllocation(vk->allocator, slot.zpd_results.allocation, 0, VK_WHOLE_SIZE);
+            const u64 *count = static_cast<const u64 *>(slot.zpd_results.mapped) + std::max<u32>(slot.zpd_queries, 1);
+            for (const auto &s : slot.zpd) {
+                if (!s.write || s.query == ~0u) continue;
+                const u32 v = swapped(static_cast<u32>(*count++), s.endian);
+                if (s.reused) zpd_reuse->check(*s.reused, {v, 0, 0, 0, v, 0, 0, 0});
+            }
+        }
         slot.zpd.clear();
         return;
     }
@@ -6100,15 +6120,6 @@ void xenos_renderer::settle_samples(in_flight &slot) {
         if (!lost) report_unmodelled("xenos renderer", "an occlusion query's results could not be read: its draws counted 1,000 samples each (visible)");
         std::fill(samples.begin(), samples.end(), 1000);
     }
-    // The GPU's endian swap of a word for the block (the CP's gpu_swap).
-    const auto swapped = [](u32 v, u32 mode) {
-        switch (mode & 3) {
-            case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
-            case 2: return std::byteswap(v);
-            case 3: return (v << 16) | (v >> 16);
-            default: return v;
-        }
-    };
     // XBOX360_ZPD_COUNTS=n[,frame]: the first n blocks written (-1 all; from that frame on), with the
     // samples since the one before (CPU path: not with XBOX360_ZPD_ON_GPU=1).
     static long shown = std::getenv("XBOX360_ZPD_COUNTS") ? std::atol(std::getenv("XBOX360_ZPD_COUNTS")) : 0;
@@ -6177,6 +6188,7 @@ void xenos_renderer::settle_samples(in_flight &slot) {
         if (!s.compare || !memory || !memory->ram || u64{s.at} + 32 > memory->ram_size) {
             write_count_block(s.at, out, nullptr);
         } else {
+            if (s.reused) zpd_reuse->at(*s.reused, zpd_reuse_test::BEFORE_LOOK);
             for (u32 n = 0; n < 8; ++n) now[n] = std::atomic_ref<u32>(*reinterpret_cast<u32 *>(memory->ram + s.at + 4 * n)).load(std::memory_order_acquire);
             const auto earlier = s.earlier ? zpd_results_written.find(s.at) : zpd_results_written.end();
             bool changed = false;
@@ -6187,9 +6199,10 @@ void xenos_renderer::settle_samples(in_flight &slot) {
             if (changed) {
                 zpd_left_zero += std::all_of(now.begin(), now.end(), [](u32 w) { return !w; });
                 if (zpd_left_out++ < ZPD_CASES) say_left_out(s.at, s.was.data(), now.data(), s.earlier);
-            } else if (!write_count_block(s.at, out, &now) && ++zpd_overtaken <= ZPD_CASES) {
+            } else if (!write_count_block(s.at, out, &now, s.reused.get()) && ++zpd_overtaken <= ZPD_CASES) {
                 std::fprintf(stderr, "[xenos zpd] block %08x written by the game as its result was: the game's words stand\n", s.at);
             }
+            if (s.reused) zpd_reuse->check(*s.reused, out);
         }
         std::ranges::copy(out, zpd_results_written[s.at].begin());
     }
@@ -6205,9 +6218,9 @@ void xenos_renderer::settle_samples(in_flight &slot) {
 // whose renderer runs further behind). So: the words nobody waits on first; then, released, the
 // pass counts as one 64-bit store; then word 7. XBOX360_ZPD_WORDWISE=1 (a test's): a word at a
 // time in order, as before 2026-12-10. XBOX360_ZPD_DELAY_US=n (a test's): n microseconds between
-// the stores, to widen the window a reader could fall into. With `seen`, the block as just read: each store only where those
+// the stores, and before the first where the block was looked at, to widen the window a reader or a writer could fall into. With `seen`, the block as just read: each store only where those
 // words still stand; false, and the rest left, at the first that do not.
-bool xenos_renderer::write_count_block(u32 at, const u32 (&w)[8], const std::array<u32, 8> *seen) {
+bool xenos_renderer::write_count_block(u32 at, const u32 (&w)[8], const std::array<u32, 8> *seen, zpd_reused *reused) {
     static const bool wordwise = std::getenv("XBOX360_ZPD_WORDWISE") != nullptr;
     static const long delay_us = std::getenv("XBOX360_ZPD_DELAY_US") ? std::atol(std::getenv("XBOX360_ZPD_DELAY_US")) : 0;
     const auto pause = [] {
@@ -6243,10 +6256,15 @@ bool xenos_renderer::write_count_block(u32 at, const u32 (&w)[8], const std::arr
             pause();
         }
     } else {
+        const auto test = [&](zpd_reuse_test::place here) {
+            pause();
+            if (reused) zpd_reuse->at(*reused, here);
+        };
+        if (seen) test(zpd_reuse_test::BEFORE_STORES);
         put(0, u64{}), put(2, u64{}), put(6, u32{});
-        pause();
+        test(zpd_reuse_test::BEFORE_COUNTS);
         put(4, u64{});
-        pause();
+        test(zpd_reuse_test::BEFORE_LAST);
         put(7, u32{});
     }
     jsm::g_ram_write_log.note(p, 32);
@@ -10989,6 +11007,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         for (auto &z : slot.zpd)
             for (const later_write &w : later_writes)
                 if (z.write && z.query != ~0u && w.at >= z.at && w.at < z.at + 32) z.marks.emplace_back((w.at - z.at) >> 2, w.stored);
+    static const char *const reuse = std::getenv("XBOX360_ZPD_REUSE"); // (xenos_zpd_reuse.h: a test's)
+    if (reuse && !slot.zpd.empty() && memory && memory->ram) {
+        if (!zpd_reuse) {
+            char *end = nullptr;
+            const u32 every = static_cast<u32>(std::strtoul(reuse, &end, 10));
+            zpd_reuse = std::make_shared<zpd_reuse_test>(every, *end == ',' ? static_cast<u32>(std::strtoul(end + 1, nullptr, 10)) : 0u, ZPD_MARK);
+        }
+        for (auto &z : slot.zpd)
+            if (z.write && z.query != ~0u && z.compare && u64{z.at} + 32 <= memory->ram_size) z.reused = zpd_reuse->queue(memory->ram + z.at, z.was);
+    }
     // (Once on, every batch with steps: the running count is the GPU's alone.)
     if (counts_on_gpu && !slot.zpd.empty() && import_ram()) {
         u32 queries = 0, blocks = 0;
