@@ -363,6 +363,26 @@ struct buffer {
     void movi_4s(u32 vd, u32 imm8, u32 shift) {
         put(0x4F000400u | (imm8 >> 5 & 7) << 16 | (shift / 8 * 2) << 12 | (imm8 & 31) << 5 | vd);
     }
+    void movi_16b(u32 vd, u32 imm8) { put(0x4F00E400u | (imm8 >> 5 & 7) << 16 | (imm8 & 31) << 5 | vd); }
+    // ldr qt, from a constant after the code (literals()).
+    struct literal { u32 at; u64 lo, hi; };
+    std::vector<literal> literal_q;
+    void ldr_q_literal(u32 qt, u64 lo, u64 hi) { literal_q.push_back({pos(), lo, hi}), put(0x9C000000u | qt); }
+    void literals() {
+        std::vector<std::pair<std::pair<u64, u64>, u32>> placed;
+        for (const literal &l : literal_q) {
+            u32 at = ~0u;
+            for (const auto &[value, where] : placed)
+                if (value == std::pair{l.lo, l.hi}) at = where;
+            if (at == ~0u) {
+                at = pos();
+                placed.push_back({{l.lo, l.hi}, at});
+                for (u64 v : {l.lo, l.hi}) put(static_cast<u32>(v)), put(static_cast<u32>(v >> 32));
+            }
+            patch(l.at, w[l.at] | ((at - l.at) & 0x7ffff) << 5);
+        }
+        literal_q.clear();
+    }
     // fmov vd.4s, #imm8 (the FP immediate's encoding: 0x70 1.0, 0x08 3.0).
     void fmov_4s_imm(u32 vd, u32 imm8) { put(0x4F00F400u | (imm8 >> 5 & 7) << 16 | (imm8 & 31) << 5 | vd); }
     // Widen without sign: the high half's halfwords to words.
@@ -378,6 +398,7 @@ struct buffer {
     void frintz_4s(u32 vd, u32 vn) { put(0x4EA19800u | vn << 5 | vd); }
     // mrs xt, fpcr; msr fpcr, xt.
     void mrs_fpcr(u32 xt) { put(0xD53B4400u | xt); }
+    void msr_nzcv(u32 xt) { put(0xD51B4200u | xt); }
     void mrs_nzcv(u32 xt) { put(0xD53B4200u | xt); }
     void msr_fpcr(u32 xt) { put(0xD51B4400u | xt); }
     // umov xd, vn.d[1].
