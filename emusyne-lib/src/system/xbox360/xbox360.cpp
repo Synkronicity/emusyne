@@ -6116,8 +6116,10 @@ void core::profile_end() {
             all[pc] += n;
         }
         std::sort(blocks.rbegin(), blocks.rend());
-        for (size_t i = 0; i < blocks.size() && i < 40; ++i)
-            std::fprintf(stderr, "[xbox360 profile]   %08x %6.2f%%\n", blocks[i].second, 100.0 * blocks[i].first / total);
+        // XBOX360_GUEST_PROFILE_TOP=n: as many of them (40), to be summed by function outside.
+        static const size_t top = test_env("XBOX360_GUEST_PROFILE_TOP") ? std::strtoull(test_env("XBOX360_GUEST_PROFILE_TOP"), nullptr, 0) : 40;
+        for (size_t i = 0; i < blocks.size() && i < top; ++i)
+            std::fprintf(stderr, top > 40 ? "[xbox360 profile]   %08x %8.4f%%\n" : "[xbox360 profile]   %08x %6.2f%%\n", blocks[i].second, 100.0 * blocks[i].first / total);
     }
     if (guest_all)
         std::fprintf(stderr, "[xbox360 profile] the hypervisor: %.1f%% of the guest's samples over every thread, %.2f host cores' worth\n",
