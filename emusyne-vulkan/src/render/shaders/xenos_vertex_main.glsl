@@ -30,7 +30,12 @@ xenos_vertex xenos_run(const float index) {
 // position, and w.
 vec4 xenos_window(const vec4 pos) {
     const uint vte = xenos_draw.control.x;
-    const float w = (vte & 0x400u) != 0u ? pos.w : 1.0 / pos.w;
+    // A w of exactly 0 is a direction, no point: divided by here and multiplied by again below it was not a number, and every
+    // primitive with the vertex was dropped. A w next to 0 instead, given back as well: the offset times it is nothing, the
+    // position the viewport's scale alone. Just Cause 2's sky is a dome of 32 triangles about one such vertex, straight up,
+    // wherever the camera looks level: black for seconds, and there again as it tilts. (Not smaller: x / w times the scale
+    // stays a float for any x to some 1e15. The snap below asks the program's own w.)
+    const float w = (vte & 0x400u) != 0u ? (pos.w == 0.0 ? 1e-20 : pos.w) : 1.0 / pos.w;
     vec3 p = pos.xyz;
     if ((vte & 0x100u) == 0u) p.xy /= w;
     if ((vte & 0x200u) == 0u) p.z /= w;
