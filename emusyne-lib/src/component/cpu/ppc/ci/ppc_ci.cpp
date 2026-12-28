@@ -621,6 +621,13 @@ u32 jit_io_access(core *cpu, run_state *rs, u64 shape) {
     return 1;
 }
 
+// The same for the direct tier, which goes on in the run state it is given (jit::called_out).
+u64 jit_io_access_on(core *cpu, run_state *rs, u64 shape) {
+    jit::call_out();
+    const bool done = jit_io_access(cpu, rs, shape);
+    return jit::called_out(rs, done);
+}
+
 // ---- Special registers ----
 
 template<bool UPPER> PPC_CI_CC void h_mftb(CI_ARGS) {
@@ -2070,9 +2077,11 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
     er->native = 0;
     for (u32 k = 0; k < 4; ++k)
         tls.hot.native_calls[k] += er->calls[k], tls.hot.calls_by_thread[thread_index][k] += er->calls[k], er->calls[k] = 0;
-    // A kick moved the chain to the exit context: what native code counted there.
+    // The chain was moved to the exit context (a kick, called_out): how it ended, and what native code counted there. (A block that got
+    // hot as it left says so there: unseen, it stayed in the CI for another 65536 entries.)
     if (tls.exited) {
         tls.exited = false;
+        er->exit = contexts[EXIT_CONTEXT]->exit;
         tls.hot.native_run += contexts[EXIT_CONTEXT]->native;
         contexts[EXIT_CONTEXT]->native = 0;
         for (u32 k = 0; k < 4; ++k)
@@ -2320,6 +2329,17 @@ void engine::link_fill(cell *link, void *const *p) {
     ++e->ci_links;
 }
 
+// The chain's run state copied to the exit context, for its native code to go on in: every guard there leaves for the loop. What was
+// counted so far stays the first one's (enter adds up both).
+static run_state *to_exit_context(engine_thread_state &t) {
+    run_state *const exit_context = contexts[EXIT_CONTEXT];
+    std::memcpy(static_cast<void *>(exit_context), t.active, sizeof(run_state));
+    exit_context->count = 0, exit_context->native = 0;
+    for (auto &calls : exit_context->calls) calls = 0;
+    t.exited = true;
+    return exit_context;
+}
+
 u64 engine::kick_budget(u64 live, bool native, u64 x22) {
     engine_thread_state &t = tls;
     t.kicked = true;
@@ -2341,10 +2361,8 @@ u64 engine::kick_budget(u64 live, bool native, u64 x22) {
     // block's entry or a back edge) leaves for the loop. Anywhere else in the chain (a cell, a
     // helper native code called, whose x22 may be its own): the chain's context's pages armed.
     if (native && x22 == reinterpret_cast<u64>(t.active) && guards_attached) {
-        std::memcpy(static_cast<void *>(exit_context), t.active, sizeof(run_state));
-        t.exited = true;
         ++t.self->stats.exit_context_kicks;
-        return reinterpret_cast<u64>(exit_context) | 1;
+        return reinterpret_cast<u64>(to_exit_context(t)) | 1;
     }
     t.armed = true;
     return reinterpret_cast<u64>(t.active);
@@ -2359,8 +2377,31 @@ void engine::leave_soon() {
     t.active->budget = 0;
     if (t.free && jit::word_kicks) return jit::ask_leave(*t.running);
     if (!t.free || !g_jit_guards.protect) return;
+    if (t.handing) return void(t.asked = true);
     for (unsigned i = 0; i < g_jit_guards.event_count; ++i) g_jit_guards.protect(g_jit_guards.event_first + i);
     t.armed = true;
+}
+
+// Around a call from native code that takes the run state to go on in from its result (the direct tier's). leave_soon was asked for
+// in there a million times in three minutes of Red Dead's town, each by five guard pages protected and freed again, in the page tables
+// with their TLB invalidations: 0.05 of a host core. Now the thread is given the exit context instead. XBOX360_JIT_LEAVE_PAGES=1 (a
+// test's): by the pages, as before.
+static void call_out() {
+    static const bool pages = std::getenv("XBOX360_JIT_LEAVE_PAGES") != nullptr;
+    engine_thread_state &t = engine::thread_state();
+    t.handing = !pages && t.free && t.in_chain, t.asked = false;
+}
+static u64 called_out(void *state, bool done) {
+    engine_thread_state &t = engine::thread_state();
+    t.handing = false;
+    if (!done) return 0; // (native code leaves for the loop by itself)
+    if (!std::exchange(t.asked, false) || state == contexts[EXIT_CONTEXT]) return 1;
+    if (state == t.active && guards_attached) {
+        ++t.self->stats.handed_exits;
+        return reinterpret_cast<u64>(to_exit_context(t));
+    }
+    t.self->leave_soon(); // (another state than the chain's: by the pages)
+    return 1;
 }
 
 // The pages a kick armed (free running) writable again, the chain out.
@@ -3229,6 +3270,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.exit_event = static_cast<u8>(exit_kind::yield);
     L.exit_mode = static_cast<u8>(exit_kind::mode);
     L.io_access = reinterpret_cast<void *>(&jit_io_access);
+    L.io_access_on = reinterpret_cast<void *>(&jit_io_access_on);
     L.read_tb = reinterpret_cast<void *>(&jit_read_tb);
     // Every field within the unsigned-offset reach of its access, and the code pool there.
     const bool reach = L.gpr + 256 < 32768 && L.pc < 32768 && L.lr < 32768 && L.ctr < 32768 && L.crf + 8 < 4096 &&
@@ -4334,11 +4376,11 @@ void engine::print_stats() const {
                  static_cast<unsigned long long>(s.context_entries[2]), static_cast<unsigned long long>(s.context_entries[3]),
                  static_cast<unsigned long long>(s.rn_entries));
     if (s.forced_slow) std::fprintf(stderr, "[ppc-jit] rule 4's test: %llu native faults sent the slow way\n", static_cast<unsigned long long>(s.forced_slow));
-    if (s.armed_kicks || s.exit_context_kicks) {
+    if (s.armed_kicks || s.exit_context_kicks || s.handed_exits) {
         const double us = s.armed_kicks ? 1e6 / static_cast<double>(host_tick_hz()) / static_cast<double>(s.armed_kicks) : 0;
-        std::fprintf(stderr, "[ppc-jit] kicks in a chain: %llu to the exit context, %llu arming pages (%.2f us disarming on average)\n",
+        std::fprintf(stderr, "[ppc-jit] kicks in a chain: %llu to the exit context, %llu arming pages (%.2f us disarming on average); the exit context given by a call: %llu\n",
                      static_cast<unsigned long long>(s.exit_context_kicks), static_cast<unsigned long long>(s.armed_kicks),
-                     static_cast<double>(s.disarm_ticks) * us);
+                     static_cast<double>(s.disarm_ticks) * us, static_cast<unsigned long long>(s.handed_exits));
     }
     if (s.unit_traps) std::fprintf(stderr, "[ppc-jit] units' guards inside blocks, their interrupts raised there: %llu\n", static_cast<unsigned long long>(s.unit_traps));
     std::fprintf(stderr, "[ppc-jit] guard exits where: MSR[FP] clear %llu, FPSCR[RN] not nearest %llu, FPSCR[NI] %llu, MSR[VEC] clear %llu, VSCR[NJ] clear %llu\n",
@@ -4493,3 +4535,6 @@ void engine::print_stats() const {
 }
 
 } // namespace PPC::ci
+
+void PPC::jit::call_out() { PPC::ci::call_out(); }
+u64 PPC::jit::called_out(void *state, bool done) { return PPC::ci::called_out(state, done); }

@@ -210,14 +210,14 @@ bool access_of(op_id id, access &k) {
 
 // hostcall from native code (compiler::emit): the machine's call, its cycles off the budget, as the
 // CI's h_hostcall. 1 where it ran (the PC is where it goes on), 0 where the machine has none.
-static u64 host_call_from_native(core *c, u64 op, u64 cia, i64 *budget) {
+static u64 host_call_from_native(core *c, u64 op, u64 cia, i64 *budget, void *state) {
     u64 cycles;
+    call_out();
     native_host_call = true;
     const bool ran = run_host_call(*c, static_cast<u32>(op), cia, cycles);
     native_host_call = false;
-    if (!ran) return 0;
-    *budget -= static_cast<i64>(cycles);
-    return 1;
+    if (ran) *budget -= static_cast<i64>(cycles);
+    return called_out(state, ran);
 }
 
 bool describe_access(u32 op, access_desc &d) {
@@ -582,6 +582,13 @@ struct compiler {
     // A call into C (blr D0, its arguments set), counted by kind under the census in the run state's
     // calls (0 a device's access, 1 the time base, 2 the interpreter's handler, 3 a host call). T4
     // is free here: scratch, and the call clobbers it.
+    // After a call that gave the run state to go on in, or 1 (called_out): x22 written only for another, as a kick between the
+    // call's return and here may have moved it itself.
+    void go_on_in() {
+        const u32 same = a.tbnz(0, 0);
+        a.mov(RS, 0);
+        a.bind(same, a.pos());
+    }
     void call_c(u32 kind) {
         if (L.census) {
             a.ldr_off(T4, RS, L.rs_calls + 8 * kind, 8);
@@ -1373,7 +1380,7 @@ struct compiler {
         a.mov(0, CPU);
         a.mov(1, RS);
         a.mov_imm(2, io_shape(op, {k.size, k.sign, k.rev, k.store, k.ds, k.indexed, k.update}, sf));
-        a.mov_imm(D0, reinterpret_cast<u64>(L.io_access));
+        a.mov_imm(D0, reinterpret_cast<u64>(L.io_access_on));
         budget_out();
         call_c(0);
         budget_in();
@@ -1381,13 +1388,14 @@ struct compiler {
         d1_vbase = false;
         a.ldr_off(30, SP, 0, 8);
         a.add_imm(SP, SP, 16);
-        const u32 completed = a.cbnz(0);
+        const u32 completed = a.cbnz(0, 0, true);
         refund(index - 1); // this instruction and everything after it
         store_pc(T0, cia);
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
         a.bind(completed, a.pos());
+        go_on_in();
         if (spec_done != ~0u) a.bind(spec_done, a.pos());
         return result::done;
     }
@@ -2584,6 +2592,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.mov_imm(1, op);
         a.mov_imm(2, cia);
         a.add_imm(3, RS, L.rs_budget);
+        a.mov(4, RS);
         a.mov_imm(D0, reinterpret_cast<u64>(&host_call_from_native));
         budget_out();
         call_c(3);
@@ -2594,12 +2603,13 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         a.add_imm(SP, SP, 16);
         vforget();
         d1_vbase = false;
-        const u32 ran = a.cbnz(0);
+        const u32 ran = a.cbnz(0, 0, true);
         refund(index - 1); // the hostcall, for the interpreter
         a.mov_imm(T0, L.exit_interp);
         a.str_off(T0, RS, L.rs_exit, 1);
         leave();
         a.bind(ran, a.pos());
+        go_on_in();
         a.ldr_off(D0, CPU, L.pc, 8);
         dispatch_reg(sf);
         return result::end_after;
