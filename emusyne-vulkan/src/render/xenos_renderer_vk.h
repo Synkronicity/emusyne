@@ -31,6 +31,9 @@
 #include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_dump.h"
 
+struct zpd_reused;    // (xenos_zpd_reuse.h: a test's)
+class zpd_reuse_test;
+
 struct vk_context;
 namespace XBOX360::XENOS {
 struct cp_port;
@@ -179,7 +182,8 @@ private:
     // blocks of 32 MB in the large one. XBOX360_IMAGES_LARGE_HEAP=0: anywhere.
     VmaPool sampled_memory{};
     // Query results not written, their blocks changed since the event: by the CPU path (the GPU's count is in zpd_running).
-    u64 zpd_left_out{}, zpd_left_zero{};
+    std::shared_ptr<zpd_reuse_test> zpd_reuse; // (a test's: xenos_zpd_reuse.h)
+    u64 zpd_left_out{}, zpd_left_zero{}, zpd_overtaken{}, zpd_early_again{}, zpd_early_changed{};
     void drain_pools();
     // What no job has asked for in POOL_IDLE batches given back, POOL_TRIM_MOST at a time, every POOL_TRIM_EVERY batches: a
     // streaming game's textures leave images of sizes nobody asks for again. XBOX360_POOL_IDLE=batches (0: kept to the bound).
@@ -1056,8 +1060,8 @@ private:
     VkPipeline resolve_pipeline{}, untile_pipeline{};
     // Occlusion query blocks written by the GPU (shaders/xenos_zpd.comp, at a batch's end): guest
     // RAM imported as a buffer (VK_EXT_external_memory_host), the running Z pass count kept in a
-    // buffer of its own. Without the import (or with XBOX360_ZPD_ON_CPU=1), settle_samples writes
-    // them at retirement.
+    // buffer of its own. Only with XBOX360_ZPD_ON_GPU=1 since 2026-12-27: what the CPU stores between the GPU's look at a
+    // block and its write is lost, and Far Cry 3 frees such blocks early (settle_samples writes them, exactly).
     VkDescriptorSetLayout zpd_set_layout{};
     VkPipelineLayout zpd_layout{};
     VkPipeline zpd_pipeline{};
@@ -1276,8 +1280,10 @@ private:
         struct zpd_step {
             bool write{}; // a query block written (else a draw's samples added)
             u32 query{}, at{}, endian{}, extra{}, frame{}; // (extra: samples added with it; of a draw, those its query should give, or 0, and in endian its kind)
-            bool compare{}; // (render_command::zpd_compare)
+            bool compare{}, earlier{}; // (render_command::zpd_compare, zpd_earlier)
             std::array<u32, 8> was{};
+            std::vector<std::pair<u32, u32>> marks; // the CP's own words still to be written there first (later_writes): word, value
+            std::shared_ptr<zpd_reused> reused{}; // XBOX360_ZPD_REUSE's (a test's)
         };
         std::vector<zpd_step> zpd;
         // Its blocks written by the GPU at the batch's end (draw's count pass): nothing left for
@@ -1390,7 +1396,9 @@ private:
     u64 zpd_marks_early{};
     void write_now(u32 at, u32 stored);
     // A query's eight-word count block, its pass counts last and whole (xenos_renderer_vk.cpp).
-    void write_count_block(u32 at, const u32 (&w)[8]);
+    bool write_count_block(u32 at, const u32 (&w)[8], const std::array<u32, 8> *seen, zpd_reused *reused = nullptr);
+    // By block, the result last written there by the CPU (zpd_step::earlier).
+    std::unordered_map<u32, std::array<u32, 8>> zpd_results_written;
     std::array<in_flight, IN_FLIGHT> slots{};
     // The kept copies (memories) by 4 KB page, for take_back: changed by the render worker under the lock. A page's
     // newest resolve, the submission after which its bytes are in the copy (NOT_READY: an encode put off), and whether the

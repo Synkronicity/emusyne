@@ -1575,8 +1575,8 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     // XBOX360_ZPD_COMPARE=0: written whatever stands there.
                     static const bool compare = !(test_env("XBOX360_ZPD_COMPARE") && test_env("XBOX360_ZPD_COMPARE")[0] == '0');
                     std::erase_if(zpd_waiting, [&](const zpd_wait &w) { return w.job && (!renderer.finished || renderer.finished(renderer.context, w.job)); });
-                    z.zpd_compare = compare && u64{at} + 32 <= port.ram_size &&
-                                    std::none_of(zpd_waiting.begin(), zpd_waiting.end(), [&](const zpd_wait &w) { return w.at < at + 32 && at < w.at + 32; });
+                    z.zpd_compare = compare && u64{at} + 32 <= port.ram_size;
+                    z.zpd_earlier = std::any_of(zpd_waiting.begin(), zpd_waiting.end(), [&](const zpd_wait &w) { return w.at < at + 32 && at < w.at + 32; });
                     if (z.zpd_compare) {
                         // (Read as the CP reads: what a kept resolve still owes these bytes is in RAM then.)
                         for (u32 n = 0, v = 0; n < 8; ++n)
