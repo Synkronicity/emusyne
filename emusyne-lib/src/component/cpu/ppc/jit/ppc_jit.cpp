@@ -1319,7 +1319,31 @@ struct compiler {
     bool d1_vbase{};
     bool any_vdirty() const { return vr_dirty[0] | vr_dirty[1] | vr_dirty[2]; }
     bool vdirty(u32 k) const { return vr_dirty[k >> 6] >> (k & 63) & 1; }
+    // The VRs known to hold no denormal (keys 0-127): what an arithmetic instruction gave, flushed as every result is, and what
+    // moves, splats and merges made of those. As operands they need no flush. A property of the value, wherever it is held: every
+    // write takes it back (vset_dirty, vst's), and whoever knows better says so after it.
+    u64 vr_flat[2]{};
+    static bool no_flat() {
+        static const bool off = std::getenv("XBOX360_JIT_VMX_AS_WAS") != nullptr; // (a test's: every flush, and the permutes, as before 2026-12-28)
+        return off;
+    }
+    bool vflat(u32 k) const { return vr_flat[k >> 6] >> (k & 63) & 1; }
+    void vset_flat(u32 k, bool on = true) {
+        if (on && !no_flat()) vr_flat[k >> 6] |= 1ull << (k & 63);
+    }
+    // q's denormal lanes made zeros of their sign (v29 scratch), v30 and v31 as flush_constants leaves them: the smallest normal
+    // number, and the sign bit. A lane below it in magnitude (a zero, a denormal; not a NaN) loses its low 31 bits.
+    void flush_constants() {
+        a.movi_4s(30, 0x80, 16);
+        a.movi_4s(31, 0x80, 24);
+    }
+    void flush_lanes(u32 q) {
+        a.facgt_4s(29, 30, q);
+        a.bic_16b(29, 29, 31);
+        a.bic_16b(q, q, 29);
+    }
     void vset_dirty(u32 k, bool on) {
+        if (on && k < FKEY) vr_flat[k >> 6] &= ~(1ull << (k & 63));
         if (on) vr_dirty[k >> 6] |= 1ull << (k & 63);
         else vr_dirty[k >> 6] &= ~(1ull << (k & 63));
     }
@@ -1402,6 +1426,7 @@ struct compiler {
     void vforget() {
         std::memset(vr_host, 0xff, sizeof vr_host);
         std::memset(vh_vr, 0xff, sizeof vh_vr);
+        vr_flat[0] = vr_flat[1] = 0; // (the call may have written any)
     }
     // VMX arithmetic rounds to nearest whatever FPSCR[RN] says; a chain in another RN runs the host's
     // FPCR in that mode (ci::engine::enter): around a VMX op that rounds, nearest where it is not
@@ -3148,7 +3173,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         else if (bid == op_id::vor) a.orr_16b(0, 0, 1);
         else if (bid == op_id::vxor) a.eor_16b(0, 0, 1);
         else a.orr_16b(0, 0, 1), a.not_16b(0, 0);
+        const bool flat = va == vb && (bid == op_id::vxor || (bid == op_id::vor && vflat(va))); // zeros; a move
         vst(0, d);
+        if (flat) vset_flat(d);
         return result::done;
     }
     // vspltw: vB's word UIMM (Book I: the vA field; VMX128: bits 16-20) in every word.
@@ -3158,7 +3185,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         const u32 element = ((op >> 16) & 31) % 4;
         vld(0, vb);
         a.dup_4s_lane(0, 0, element);
+        const bool flat = vflat(vb);
         vst(0, d);
+        if (flat) vset_flat(d);
         return result::done;
     }
     // vspltisw: SIMM (the same field, sign-extended) in every word.
@@ -3167,17 +3196,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     if (bid == op_id::vcmpeqfp || bid == op_id::vcmpgefp || bid == op_id::vcmpgtfp) {
         uses_vec = true;
         vbase();
-        a.mov_imm(T0, 0x7f800000u);
-        a.dup_4s_w(30, T0);
-        a.mov_imm(T0, 0x80000000u);
-        a.dup_4s_w(31, T0);
+        flush_constants();
         for (u32 r = 0; r < 2; ++r) {
-            vld(r, r == 0 ? va : vb);
-            a.and_16b(29, r, 30);
-            a.cmeq0_4s(29, 29);
-            a.and_16b(28, r, 31);
-            a.bsl_16b(29, 28, r);
-            a.orr_16b(r, 29, 29);
+            const u32 from = r == 0 ? va : vb;
+            vld(r, from);
+            if (!vflat(from)) flush_lanes(r);
         }
         if (bid == op_id::vcmpeqfp) a.fcmeq_4s(2, 0, 1);
         else if (bid == op_id::vcmpgefp) a.fcmge_4s(2, 0, 1);
@@ -3205,17 +3228,11 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
     if (bid == op_id::vcmpbfp) {
         uses_vec = true;
         vbase();
-        a.mov_imm(T0, 0x7f800000u);
-        a.dup_4s_w(30, T0);
-        a.mov_imm(T0, 0x80000000u);
-        a.dup_4s_w(31, T0);
+        flush_constants();
         for (u32 r = 0; r < 2; ++r) {
-            vld(r, r == 0 ? va : vb);
-            a.and_16b(29, r, 30);
-            a.cmeq0_4s(29, 29);
-            a.and_16b(28, r, 31);
-            a.bsl_16b(29, 28, r);
-            a.orr_16b(r, 29, 29);
+            const u32 from = r == 0 ? va : vb;
+            vld(r, from);
+            if (!vflat(from)) flush_lanes(r);
         }
         a.fcmge_4s(2, 1, 0);    // a <= b
         a.fneg_4s(28, 1);       // -b
@@ -3350,6 +3367,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         a.cvtf_4s(1, 0, id == op_id::vcfsx || id == op_id::vcsxwfp128, (op >> 16) & 31);
         vmx_nearest_end();
         vst(1, d);
+        vset_flat(d);
         return result::done;
     }
     // Element-order ops (rule 2). A VR's halfword element i is NEON lane i ^ 1 and byte element i
@@ -3498,13 +3516,15 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         a.mov_imm(T0, static_cast<u64>(static_cast<i64>(imm)));
         a.dup_4s_w(0, T0);
         vst(0, d);
+        if (imm <= 0) vset_flat(d); // (zeros, or NaNs; 1 to 15 are denormals)
         return result::done;
     }
     // Floating point (ppc_vmx.cpp's fp2/fp3 and the dot products), in non-Java mode: a denormal
     // input or result a zero of its sign (VSCR[NJ] is part of the VEC context's condition, so
     // native code always flushes). The flush is lane masks, not the host's FZ mode, so where a
-    // result is tiny is decided after rounding, as the C code decides it. The multiply-adds round
-    // the product to single before adding.
+    // result is tiny is decided after rounding, as the C code decides it (and an FPCR write pair costs an M4 16 ns, a flush
+    // under one: only a long loop would win by it). The multiply-adds round the product to single, flushed as any result
+    // is, before adding.
     {
         enum { none, ADD, SUB, MUL, MADD, NMSUB, MSUM3, MSUM4, RECIP, RSQRT } k = none;
         // The operands: x, y, z for madd(x, y, z) = x * y + z.
@@ -3526,23 +3546,14 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         if (k != none) {
             uses_vec = true;
             vbase();
-            // v30: the exponent mask, v31: the sign mask.
-            a.mov_imm(T0, 0x7f800000u);
-            a.dup_4s_w(30, T0);
-            a.mov_imm(T0, 0x80000000u);
-            a.dup_4s_w(31, T0);
-            // v(r) = flush(v(r)), with v29 as scratch.
-            const auto flush = [&](u32 r) {
-                a.and_16b(29, r, 30);
-                a.cmeq0_4s(29, 29);
-                a.and_16b(28, r, 31);
-                a.bsl_16b(29, 28, r);
-                a.orr_16b(r, 29, 29);
+            flush_constants();
+            // An operand into v(q), flushed where it may need it.
+            const auto operand = [&](u32 q, u32 from) {
+                vld(q, from);
+                if (!vflat(from)) flush_lanes(q);
             };
-            vld(0, x);
-            vld(1, y);
-            flush(0);
-            flush(1);
+            operand(0, x);
+            operand(1, y);
             vmx_nearest_begin();
             if (k == RECIP || k == RSQRT) {
                 if (k == RSQRT) a.fsqrt_4s(0, 0);
@@ -3552,23 +3563,24 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             else if (k == SUB) a.fsub_4s(2, 0, 1);
             else if (k == MUL) a.fmul_4s(2, 0, 1);
             else if (k == MADD || k == NMSUB) {
-                vld(3, z);
-                flush(3);
+                operand(3, z);
                 a.fmul_4s(2, 0, 1);
+                flush_lanes(2);
                 if (k == MADD) a.fadd_4s(2, 2, 3);
                 else a.fneg_4s(3, 3), a.fadd_4s(2, 2, 3), a.fneg_4s(2, 2);
             } else {
                 // Each product flushed, a three-term sum's fourth +0; (p0 + p1) + (p2 + p3) splatted.
                 a.fmul_4s(2, 0, 1);
-                flush(2);
+                flush_lanes(2);
                 if (k == MSUM3) a.ins_s3(2, ZR);
                 a.faddp_4s(2, 2, 2);
                 a.faddp_4s(2, 2, 2);
                 a.dup_4s_lane(2, 2, 0);
             }
             vmx_nearest_end();
-            flush(2);
+            flush_lanes(2);
             vst(2, d);
+            vset_flat(d);
             return result::done;
         }
     }
@@ -3583,15 +3595,6 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             a.mov_imm(T0, value);
             a.dup_4s_w(v, T0);
         };
-        const auto flush = [&](u32 r) { // a denormal lane to a zero of its sign (v29-v31 scratch)
-            splat(30, 0x7f800000u);
-            splat(31, 0x80000000u);
-            a.and_16b(29, r, 30);
-            a.cmeq0_4s(29, 29);
-            a.and_16b(28, r, 31);
-            a.bsl_16b(29, 28, r);
-            a.orr_16b(r, 29, 29);
-        };
         // Horner's steps from v(q) with t in v(t), each coefficient splatted into v(c): q = q*t + c.
         const auto horner = [&](u32 q, u32 t, u32 c, std::initializer_list<u32> coefficients) {
             for (u32 k : coefficients) {
@@ -3602,8 +3605,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             return q;
         };
         const auto fbits = [](float f) { return std::bit_cast<u32>(f); };
+        flush_constants();
         vld(0, vb);
-        flush(0);
+        if (!vflat(vb)) flush_lanes(0);
         vmx_nearest_begin();
         u32 r;
         if (bid == op_id::vexptefp) {
@@ -3677,8 +3681,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         a.orr_16b(7, 0, 7);
         a.bsl_16b(6, r, 7);
         vmx_nearest_end();
-        flush(6);
+        flush_lanes(6);
         vst(6, d);
+        vset_flat(d);
         return result::done;
     }
     // lvlx/lvrx: the quadword's bytes from the address on, at the left (lvlx), or those before it,
@@ -3772,7 +3777,9 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
             if (bid == op_id::vsraw) a.sshl_4s(0, 0, 1);
             else a.ushl_4s(0, 0, 1);
         }
+        const bool flat = (bid == op_id::vmrghw || bid == op_id::vmrglw) && vflat(va) && vflat(vb);
         vst(0, d);
+        if (flat) vset_flat(d);
         return result::done;
     }
     // vpermwi128: word i of vD is word (PERM >> (6 - 2i)) & 3 of vB, PERM's low five bits in 16-20,
@@ -3781,6 +3788,21 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         uses_vec = true;
         vbase();
         const u32 perm = ((op >> 16) & 31) | (((op >> 6) & 7) << 5);
+        const bool flat = vflat(vb);
+        if (!no_flat()) { // a splat, a rotation, or the words that move one by one
+            const auto word = [&](u32 i) { return (perm >> (6 - 2 * i)) & 3; };
+            vld(0, vb);
+            if (word(0) == word(1) && word(0) == word(2) && word(0) == word(3)) a.dup_4s_lane(2, 0, word(0));
+            else if (word(1) == ((word(0) + 1) & 3) && word(2) == ((word(0) + 2) & 3) && word(3) == ((word(0) + 3) & 3)) a.ext_16b(2, 0, 0, 4 * word(0));
+            else {
+                a.orr_16b(2, 0, 0);
+                for (u32 i = 0; i < 4; ++i)
+                    if (word(i) != i) a.ins_4s(2, i, 0, word(i));
+            }
+            vst(2, d);
+            if (flat) vset_flat(d);
+            return result::done;
+        }
         u64 half[2] = {0, 0};
         for (u32 i = 0; i < 4; ++i) {
             const u32 w = (perm >> (6 - 2 * i)) & 3;
@@ -4240,6 +4262,14 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         const u32 mask = (op >> 16) & 15, z = (op >> 6) & 3;
         vld(0, d);
         vld(1, vb);
+        if (!no_flat()) { // word by word
+            const bool flat = (vflat(d) || mask == 15) && (vflat(vb) || !mask);
+            for (u32 i = 0; i < 4; ++i)
+                if (mask >> (3 - i) & 1) a.ins_4s(0, i, 1, (i + z) & 3);
+            vst(0, d);
+            if (flat) vset_flat(d);
+            return result::done;
+        }
         if (z) a.ext_16b(1, 1, 1, 4 * z);
         u64 lo = 0, hi = 0;
         if (mask & 8) lo |= 0xffffffffull;
@@ -4261,6 +4291,13 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         const u32 sh = (op >> 6) & 15;
         vld(0, va);
         vld(1, vb);
+        if (!(sh & 3) && !no_flat()) { // whole words: as they lie
+            const bool flat = vflat(va) && vflat(vb);
+            a.ext_16b(0, 0, 1, sh);
+            vst(0, d);
+            if (flat) vset_flat(d);
+            return result::done;
+        }
         a.rev32_16b(0, 0);
         a.rev32_16b(1, 1);
         a.ext_16b(0, 0, 1, sh);

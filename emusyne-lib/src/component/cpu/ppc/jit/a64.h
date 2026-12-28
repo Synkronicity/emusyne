@@ -300,6 +300,7 @@ struct buffer {
     void fcmeq_4s(u32 vd, u32 vn, u32 vm) { put(0x4E20E400u | vm << 16 | vn << 5 | vd); }
     void fcmge_4s(u32 vd, u32 vn, u32 vm) { put(0x6E20E400u | vm << 16 | vn << 5 | vd); }
     void fcmgt_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA0E400u | vm << 16 | vn << 5 | vd); }
+    void facgt_4s(u32 vd, u32 vn, u32 vm) { put(0x6EA0EC00u | vm << 16 | vn << 5 | vd); } // |vn| > |vm|
     void fsqrt_4s(u32 vd, u32 vn) { put(0x6EA1F800u | vn << 5 | vd); }
     // Floats to integer (or fixed-point, fbits 1-32) words toward zero, saturating, NaN to 0.
     void fcvtz_4s(u32 vd, u32 vn, bool sign, u32 fbits) {
@@ -348,6 +349,7 @@ struct buffer {
     // casal: compare [xn] with ws (which gets the old value); where equal, store wt (or x).
     void casal(u32 rs, u32 rt, u32 rn, bool x) { put((x ? 0xC8E0FC00u : 0x88E0FC00u) | rs << 16 | rn << 5 | rt); }
     // ins vd.s[3], wn.
+    void ins_4s(u32 vd, u32 to, u32 vn, u32 from) { put(0x6E000400u | ((to & 3) << 3 | 4) << 16 | (from & 3) << 13 | vn << 5 | vd); } // vd.s[to] = vn.s[from]
     void ins_s3(u32 vd, u32 wn) { put(0x4E1C1C00u | wn << 5 | vd); }
     // ins vd.d[1], xn.
     void ins_d1(u32 vd, u32 xn) { put(0x4E181C00u | xn << 5 | vd); }
