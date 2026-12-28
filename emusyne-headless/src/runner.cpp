@@ -938,6 +938,17 @@ i32 run_game(const run_config &input_config)
     if (cfg.interactive) {
         const i32 rc = run_interactive(cfg, *machine.cataloged, sys, live_devices, pad, disps, ring, rgba);
         if (cfg.el1) {
+#if EMUSYNE_HAS_CORE(xbox360)
+            // The 360's CPU workers leave the VM (from inside it), and their threads are joined, before it closes: left to
+            // the machine's teardown, the wait for them slept in a WFI outside the VM (SIGILL).
+            if (cfg.kind == jsm::XBOX360) {
+                el1::enter([](void *) -> int {
+                    el1::leave_x360_workers();
+                    return 0;
+                }, nullptr);
+                el1::stop_x360_workers();
+            }
+#endif
             const bool ok = el1::shutdown();
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
             if (el1_pc_memory) el1::remove_pc_memory();
