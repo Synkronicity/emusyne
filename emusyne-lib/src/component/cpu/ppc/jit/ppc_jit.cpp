@@ -915,10 +915,30 @@ struct compiler {
         dispatch_tail();
     }
 
-    // The effective address of an access into T0 (the whole 64 bits), its window offset into T1.
-    void effective(u32 op, const access &k) {
+    // The effective address of an access into T0 (the whole 64 bits), its window offset into T1. `whole` false: T0 not wanted
+    // after it (no update, nothing looks at the address's own bits), so that a 32-bit program's comes in one instruction, the
+    // 32-bit forms leaving the upper half zero, and not two.
+    void effective(u32 op, const access &k, bool whole = true) {
         const u32 ra = f_ra(op), rb = f_rb(op);
         const bool zero = !k.update && ra == 0;
+        static const bool two = std::getenv("XBOX360_JIT_WHOLE_EA") != nullptr; // (a test's: as before 2026-12-28)
+        if (!sf && !whole && !two) {
+            if (k.indexed) {
+                if (zero) a.uxtw(T1, R(rb));
+                else a.add(T1, R(ra), R(rb), false);
+                return;
+            }
+            const i64 d = k.ds ? static_cast<i16>(op & 0xfffc) : f_simm(op);
+            if (zero) a.mov_imm(T1, static_cast<u32>(d));
+            else if (!d) a.uxtw(T1, R(ra));
+            else if (d > 0 && d < 4096) a.add_imm(T1, R(ra), static_cast<u32>(d), false);
+            else if (d < 0 && d > -4096) a.sub_imm(T1, R(ra), static_cast<u32>(-d), false);
+            else {
+                a.mov_imm(T4, static_cast<u32>(d));
+                a.add(T1, R(ra), T4, false);
+            }
+            return;
+        }
         if (k.indexed) {
             const u32 b = R(rb);
             if (zero) a.mov(T0, b);
@@ -1807,7 +1827,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         access k{};
         k.size = size;
         k.indexed = true;
-        effective(op, k);
+        effective(op, k, sf);
         const u32 key = sf ? T0 : T1; // ea_mode(ea)
         if (name[0] == 'l') {
             note_site(index);
@@ -2358,7 +2378,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
     }
     if (access k; access_of(id, k)) {
         if (k.indexed ? !room({rd, ra, rb}) : !room({rd, ra})) return result::end_before;
-        effective(op, k);
+        effective(op, k, k.update);
         if (k.store) {
             const u32 v = R(rd);
             u32 src = v;
@@ -2374,15 +2394,17 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
         } else {
             note_site(index);
             a.ldr_reg(T2, WIN, T1, k.size);
-            if (!k.rev && k.size > 1) {
-                if (k.size == 2) a.rev16(T2, T2);
-                else if (k.size == 4) a.rev32(T2, T2);
-                else a.rev64(T2, T2);
+            // The bytes turned straight into the register, but where a sign is still to come.
+            const u32 d = W(rd), to = k.sign ? T2 : d;
+            const bool turned = !k.rev && k.size > 1;
+            if (turned) {
+                if (k.size == 2) a.rev16(to, T2);
+                else if (k.size == 4) a.rev32(to, T2);
+                else a.rev64(to, T2);
             }
-            const u32 d = W(rd);
             if (k.sign && k.size == 2) a.sxth(d, T2);
             else if (k.sign && k.size == 4) a.sxtw(d, T2);
-            else a.mov(d, T2);
+            else if (!turned) a.mov(d, T2);
         }
         if (k.update) a.mov(W(ra), T0);
         return result::done;
@@ -2707,7 +2729,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
         k.size = f.single ? 4 : 8;
         k.indexed = f.indexed;
         k.update = f.update;
-        effective(op, k);
+        effective(op, k, f.update);
         uses_fp = true;
         if (f.store) {
             if (f.single) {
@@ -2745,7 +2767,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
         access k{};
         k.size = 4;
         k.indexed = true;
-        effective(op, k);
+        effective(op, k, false);
         uses_fp = true;
         fld(0, ft);
         a.fmov_w_s(T2, 0); // its low word
@@ -2974,7 +2996,7 @@ compiler::result compiler::emit_vmx(u32 op, std::string_view name, op_id id, u32
         access k{};
         k.size = 16;
         k.indexed = true;
-        effective(op, k);
+        effective(op, k, false);
         a.and_imm(T1, T1, ~15ull);
     };
     // Loads (lvebx, lvehx and lvewx load the whole aligned quadword: Xenia's choice, as ppc_vmx.cpp).
