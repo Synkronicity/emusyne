@@ -382,6 +382,9 @@ struct native_block {
     // A first compile's in their place, a site being 224 bytes and few ever asked for: what it was made from, to make them again
     // (site_at). The instructions' count, they themselves, a bit for each that is a device's.
     std::unique_ptr<u32[]> source;
+    // A trace's from the x86-64 tier, packed the same way until one is asked for (site_at): packed_sites.
+    std::unique_ptr<u8[]> packed;
+    u32 packed_bytes{};
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
     std::vector<u32> calls;
@@ -524,5 +527,7 @@ constexpr u32 VR = 32, FPR = 160, CR = 192, LR = 200, CTR = 201, XER = 202, COUN
 // The site at a host pc in b, or null.
 const site *site_at(native_block &b, u64 pc); // (under the engine's lock)
 void first_sites(native_block &b);
+// The x86-64 tier's traces: b.packed made into b.sites.
+void unpack_sites(native_block &b);
 
 } // namespace PPC::jit

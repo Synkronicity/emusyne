@@ -4821,6 +4821,7 @@ const site *site_at(native_block &b, u64 pc) {
     const u64 start = reinterpret_cast<u64>(b.code);
     if (pc < start || pc >= start + b.code_bytes) return nullptr;
     if (b.source) first_sites(b);
+    if (b.packed) unpack_sites(b);
     const u32 off = static_cast<u32>(pc - start);
     for (const site &s : b.sites)
         if (s.code_offset == off) return &s;
