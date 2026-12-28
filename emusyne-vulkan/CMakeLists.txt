@@ -393,10 +393,13 @@ endforeach()
 # Xenos's shader interpreter (xenos_interp.glsl): a draw's shaders run from their steps while its own
 # pipeline is built. Unoptimised, as the skeletons: -O inlines the interpreter into each of a
 # rectangle's three vertex runs (1.1 MB of SPIR-V); the driver optimises it.
-foreach(_variant vert frag frag_depth)
+foreach(_variant vert frag frag_depth frag_rounded)
     if(_variant STREQUAL "frag_depth")
         set(_src "xenos_interp.frag")
         set(_def "-DXENOS_DEPTH")
+    elseif(_variant STREQUAL "frag_rounded")
+        set(_src "xenos_interp.frag")
+        set(_def "-DXENOS_DEPTH" "-DXENOS_ROUNDED")
     else()
         set(_src "xenos_interp.${_variant}")
         set(_def "")

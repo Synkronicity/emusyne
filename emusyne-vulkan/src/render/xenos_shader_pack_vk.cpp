@@ -539,7 +539,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         }
         if (j.interp) {
             // (Metal's own cache keeps what it compiled: none of ours there.)
-            p = renderer.make_pipeline(j.r, renderer.interp_vs, j.r.depth_export & 3 ? renderer.interp_fs_depth : renderer.interp_fs, j.pass,
+            p = renderer.make_pipeline(j.r, renderer.interp_vs, renderer.interp_pixel(j.r), j.pass,
                                        j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which),
                                        renderer.interp_layout);
         } else {
