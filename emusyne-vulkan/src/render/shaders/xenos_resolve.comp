@@ -1,5 +1,6 @@
 #version 450
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
 
 spirv_execution_mode(capabilities = [4466], 4461, 32); // SignedZeroInfNanPreserve, 32-bit floats
 
@@ -15,6 +16,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // SOURCE (the build's): 0 those buffers; else the target itself, no copy of it made first: 1 a colour target, 2 a
 // multisampled one (one sample, or their average), 3 a depth target and its stencil, 4 a multisampled one (one sample).
 // 5, 6 and 7: as 0, 3 and 4, a depth resolve's picture written too (DEPTH_PICTURE).
+// 10 and 11: as 1 and 2, the texel a texture of the destination's bytes reads written into that texture's image in place of the copy
+// (a texture that was decoded from the last resolve there: xenos_renderer_vk.cpp's by_resolve). 12 and 13: as 6 and 7, so too.
 // 8 and 9: as 1 and 2, the pixel written into the destination's picture (an image) in place of the copy: the value its
 // word holds, so the word made from the picture later is the one made here.
 #ifndef SOURCE
@@ -40,6 +43,24 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #undef SOURCE
 #define SOURCE 2
 #define PICTURE 1
+#elif SOURCE == 10
+#undef SOURCE
+#define SOURCE 1
+#define TEXTURE 1
+#elif SOURCE == 11
+#undef SOURCE
+#define SOURCE 2
+#define TEXTURE 1
+#elif SOURCE == 12
+#undef SOURCE
+#define SOURCE 3
+#define TEXTURE 1
+#define DEPTH_PICTURE 1
+#elif SOURCE == 13
+#undef SOURCE
+#define SOURCE 4
+#define TEXTURE 1
+#define DEPTH_PICTURE 1
 #endif
 #if SOURCE == 0
 layout(set = 0, binding = 0) readonly buffer Pixels { uint pixels[]; };
@@ -57,6 +78,13 @@ layout(set = 0, binding = 1) uniform usampler2DMS target_stencil;
 #endif
 #ifdef PICTURE
 layout(set = 0, binding = 1) uniform writeonly image2D picture;
+#elif defined(TEXTURE)
+#ifdef DEPTH_PICTURE
+layout(set = 0, binding = 2) uniform writeonly image2D texture_image;
+#else
+layout(set = 0, binding = 1) uniform writeonly image2D texture_image;
+#endif
+#include "xenos_texel.glsl"
 #else
 // The copy holding the destination (from dest_offset).
 layout(set = 0, binding = 2) buffer Memory { uint memory[]; };
@@ -92,9 +120,18 @@ layout(push_constant) uniform Push {
     // SOURCE 1-2, bit 24: `target` is not the surface resolved but the colour target that wrote its EDRAM last, of another
     // MSAA mode or format over the same tiles; the surface's samples are read from it where EDRAM holds them. Bits 12-13 the
     // surface's samples a pixel across and down, less one, 14-15 the target's; 16-19 the target's kind of word and 20-23 the
-    // surface's (xenos_edram_copy.frag's kinds; 0: the same format, the value as it is).
+    // surface's (xenos_edram_copy.frag's kinds; 0: the same format, the value as it is; both 2: 7e3 rounded to its word).
     uint source;
+    // Where the destination's origin lies in the picture that is read (a colour picture as `target`) or written: x, y << 16.
+    uint picture_at;
+#ifdef TEXTURE
+    // The texture's decode (xenos_untile.comp's push constants of these names), and where the destination's origin lies in it: x, y << 16.
+    uint texture_kind, texture_signs, texture_format;
+    float texture_scale;
+    uint texture_at;
+#endif
 } p;
+ivec2 in_picture() { return ivec2(p.picture_at & 0xffffu, p.picture_at >> 16); }
 
 #if SOURCE == 1 || SOURCE == 2
 // A sample's place in EDRAM and a colour's word there: xenos_edram_copy.frag's, the same arithmetic (a surface read from the
@@ -160,8 +197,10 @@ vec4 through(ivec2 at, int s) {
     const ivec2 pixel = clamp(here / owner_scale, ivec2(0), textureSize(target) - 1);
     vec4 v = texelFetch(target, pixel, index_of(here - pixel * owner_scale, owner_scale));
 #endif
-    const int from = int((p.source >> 16) & 15u);
-    if (from != 0) v = colour_of(word_of(v, from), int((p.source >> 20) & 15u));
+    const int from = int((p.source >> 16) & 15u), to = int((p.source >> 20) & 15u);
+    if (from != 0) v = colour_of(word_of(v, from), to);
+    // (The surface's own kind of word, 7e3: the value after its trip through EDRAM, as the surface's half floats hold it.)
+    if (from != 0 && from == to) v = vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
     return v;
 }
 #endif
@@ -177,7 +216,11 @@ uvec4 pixel_words;
 uint pixel(uint words, uint k) { return pixel_words[k]; }
 uint pixel_stencil() { return pixel_words.y; }
 void load_pixel(uint x, uint y) {
+#ifdef DEPTH_PICTURE
     const ivec2 at = ivec2(p.rect_x + x, p.rect_y + y);
+#else
+    const ivec2 at = ivec2(p.rect_x + x, p.rect_y + y) + in_picture();
+#endif
     const int one = int((p.source >> 8) & 15u);
 #if SOURCE == 3
     pixel_words = uvec4(floatBitsToUint(texelFetch(target, at, 0).r), texelFetch(target_stencil, at, 0).r & 0xffu, 0u, 0u);
@@ -290,7 +333,7 @@ uint float_to_20e4(float f) {
 
 float half_value(uint word, uint which) { return (which == 0u ? unpackHalf2x16(word).x : unpackHalf2x16(word).y) * p.scale; }
 
-#ifdef DEPTH_PICTURE
+#if defined(DEPTH_PICTURE) && !defined(TEXTURE)
 // As xenos_untile.comp reads a 20e4 depth.
 float from_20e4(uint v) {
     const uint e = (v >> 20) & 15u, m = v & 0xfffffu;
@@ -376,14 +419,32 @@ void main() {
         c *= 0.25;
         f = uvec4(unorm8_of(c.x), unorm8_of(c.y), unorm8_of(c.z), unorm8_of(c.w));
     }
-    imageStore(picture, at, (p.source & 15u) == 0u ? vec4(f) / 255.0 : vec4(f) / vec4(1023.0, 1023.0, 1023.0, 3.0));
+    imageStore(picture, at + in_picture(), (p.source & 15u) == 0u ? vec4(f) / 255.0 : vec4(f) / vec4(1023.0, 1023.0, 1023.0, 3.0));
 }
 #else
+// The destination's texel of 32 or 64 bits: into the copy at its tiled place, its words swapped by the endian mode, or as its texture
+// reads it into that texture's image (the same endian mode: the two swaps undo each other).
+#ifdef TEXTURE
+void store_texel(uint gx, uint gy, uint texel_log2, uvec2 words) {
+    const texel_form t = texel_form(p.texture_kind, texel_log2, p.texture_signs, p.texture_format, p.texture_scale);
+    imageStore(texture_image, ivec2(gx + (p.texture_at & 0xffffu), gy + (p.texture_at >> 16)), image_texel(texel_of(uvec4(words, 0u, 0u), t), p.texture_format));
+}
+#else
+void store_texel(uint gx, uint gy, uint texel_log2, uvec2 words) {
+    const uint at = tiled_offset_2d(gx, gy, p.pitch, texel_log2) << texel_log2;
+    if (at + (1u << texel_log2) > p.memory_bytes) return;
+    const uint w = (p.dest_offset + at) >> 2;
+    memory[w] = swap_word(words.x, p.mode);
+    if (texel_log2 == 3u) memory[w + 1u] = swap_word(words.y, p.mode);
+}
+#endif
+
 void main() {
     const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
     if (x >= p.rect_w || y >= p.rect_h) return;
     const uint gx = p.rect_x + x, gy = p.rect_y + y;
     load_pixel(x, y);
+#ifndef TEXTURE
     if (p.kind == 6u) {
         const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
         if ((at & ~3u) + 4u > p.memory_bytes) return;
@@ -399,16 +460,10 @@ void main() {
         // flags bits 8-13.
         const uint f = (p.flags >> 8) & 63u, r = pixel(2u, 0u), g = pixel(2u, 1u);
         if (f == 37u) {
-            const uint at = 8u * tiled_offset_2d(gx, gy, p.pitch, 3u);
-            if (at + 8u > p.memory_bytes) return;
-            const uint w = (p.dest_offset + at) >> 2;
-            memory[w] = swap_word(r, p.mode);
-            memory[w + 1u] = swap_word(g, p.mode);
+            store_texel(gx, gy, 3u, uvec2(r, g));
             return;
         }
-        const uint word = f == 36u ? r : float_to_half(uintBitsToFloat(r)) | float_to_half(uintBitsToFloat(g)) << 16;
-        const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
-        if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(word, p.mode);
+        store_texel(gx, gy, 2u, uvec2(f == 36u ? r : float_to_half(uintBitsToFloat(r)) | float_to_half(uintBitsToFloat(g)) << 16, 0u));
         return;
     }
     if (p.kind == 13u) {
@@ -428,9 +483,7 @@ void main() {
         const uint f = (p.flags >> 8) & 63u, cr = v & 0xffu, cg = (v >> 8) & 0xffu, cb = (v >> 16) & 0xffu, ca = v >> 24;
         if (f == 7u) {
             // Or 2:10:10:10: red, green and blue widened to 10 bits, alpha narrowed to 2; one word a texel.
-            const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
-            if (at + 4u <= p.memory_bytes)
-                memory[(p.dest_offset + at) >> 2] = swap_word(bits(cr, 10u) | bits(cg, 10u) << 10 | bits(cb, 10u) << 20 | bits(ca, 2u) << 30, p.mode);
+            store_texel(gx, gy, 2u, uvec2(bits(cr, 10u) | bits(cg, 10u) << 10 | bits(cb, 10u) << 20 | bits(ca, 2u) << 30, 0u));
             return;
         }
         const uint h = f == 15u ? bits(cr, 4u) | bits(cg, 4u) << 4 | bits(cb, 4u) << 8 | bits(ca, 4u) << 12
@@ -445,6 +498,7 @@ void main() {
         atomicOr(memory[w], swap_word(h << shift, p.mode));
         return;
     }
+#endif
     if (p.kind == 0u || p.kind == 5u) {
         uint v = pixel(1u, 0u);
         if (p.kind == 5u) {
@@ -458,12 +512,16 @@ void main() {
 #ifdef DEPTH_PICTURE
         // The word as a 24:8 texture reads it: 20e4 where the guest's depth is, else 24-bit unsigned normalised.
         if (p.kind == 5u)
-            imageStore(depth_picture, ivec2(gx, gy), vec4((p.flags & 4u) != 0u ? from_20e4(v >> 8) : float(v >> 8) / 16777215.0, 0.0, 0.0, 1.0));
+            imageStore(depth_picture, ivec2(gx, gy) + in_picture(), vec4((p.flags & 4u) != 0u ? from_20e4(v >> 8) : float(v >> 8) / 16777215.0, 0.0, 0.0, 1.0));
 #endif
+#ifdef TEXTURE
+        store_texel(gx, gy, 2u, uvec2(v, 0u));
+#else
         // Into a 3D texture's slice (flags bit 16, the slice in its group in bits 14-15): the 3D layout.
         const uint z3 = ((p.flags >> 14) & 3u) | ((p.flags >> 15) & 4u); // the slice in its eight (bit 17 its group's parity)
         const uint at = 4u * ((p.flags & 0x10000u) != 0u ? tiled_offset_3d_32(gx, gy, z3) - (z3 >> 2) * 4096u : tiled_offset_2d(gx, gy, p.pitch, 2u));
         if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(v, p.mode);
+#endif
         return;
     }
     // The pixel's four values, each times 2^bias.
@@ -480,6 +538,7 @@ void main() {
         v = vec4(half_value(lo, 0u), half_value(lo, 1u), half_value(hi, 0u), half_value(hi, 1u));
     }
     if ((p.flags & 1u) != 0u) v = v.zyxw;
+#ifndef TEXTURE
     if ((p.flags & 32u) != 0u) {
         const uint at = 2u * tiled_offset_2d(gx, gy, p.pitch, 1u);
         if ((at & ~3u) + 4u > p.memory_bytes) return;
@@ -489,32 +548,26 @@ void main() {
         atomicOr(memory[w], swap_word(h16 << shift, p.mode));
         return;
     }
+#endif
     if (p.kind >= 7u && p.kind <= 9u) {
         // 8:8:8:8 (7), 10:11:11 (8) or 11:11:10 (9) unsigned normalised: one word a texel, x from bit 0 up.
         const uint word = p.kind == 7u ? unorm(v.x, 255.0) | unorm(v.y, 255.0) << 8 | unorm(v.z, 255.0) << 16 | unorm(v.w, 255.0) << 24
                         : p.kind == 8u ? unorm(v.x, 2047.0) | unorm(v.y, 2047.0) << 11 | unorm(v.z, 1023.0) << 22
                                        : unorm(v.x, 1023.0) | unorm(v.y, 2047.0) << 10 | unorm(v.z, 2047.0) << 21;
-        const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
-        if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(word, p.mode);
+        store_texel(gx, gy, 2u, uvec2(word, 0u));
         return;
     }
     if (p.kind == 4u) {
         // A 10:10:10:2 target's own word where no bias scales it.
         const uint word = packed && p.scale == 1.0 && (p.flags & 1u) == 0u ? pixel(1u, 0u)
                                                    : unorm(v.x, 1023.0) | unorm(v.y, 1023.0) << 10 | unorm(v.z, 1023.0) << 20 | unorm(v.w, 3.0) << 30;
-        const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
-        if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(word, p.mode);
+        store_texel(gx, gy, 2u, uvec2(word, 0u));
         return;
     }
     if ((p.flags & 16u) != 0u) {
-        const uint at = 4u * tiled_offset_2d(gx, gy, p.pitch, 2u);
-        if (at + 4u <= p.memory_bytes) memory[(p.dest_offset + at) >> 2] = swap_word(component16(v.x) | component16(v.y) << 16, p.mode);
+        store_texel(gx, gy, 2u, uvec2(component16(v.x) | component16(v.y) << 16, 0u));
         return;
     }
-    const uint at = 8u * tiled_offset_2d(gx, gy, p.pitch, 3u);
-    if (at + 8u > p.memory_bytes) return;
-    const uint w = (p.dest_offset + at) >> 2;
-    memory[w] = swap_word(component16(v.x) | component16(v.y) << 16, p.mode);
-    memory[w + 1u] = swap_word(component16(v.z) | component16(v.w) << 16, p.mode);
+    store_texel(gx, gy, 3u, uvec2(component16(v.x) | component16(v.y) << 16, component16(v.z) | component16(v.w) << 16));
 }
 #endif

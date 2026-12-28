@@ -4,6 +4,8 @@
 #include <chrono>
 #include <ctime>
 #include <algorithm>
+#include <functional>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
@@ -159,10 +161,107 @@ u64 replay_retired(void *context) {
     return g_live_retired.count == ~0ull ? own : g_live_retired.base + g_live_retired.count;
 }
 
+// Which pages of RAM are older than a resolve kept on the GPU, as the machine has them for its command processor
+// (XBOX360::core::mark_kept, take_back): nothing is trapped here, as no CPU runs; the replay asks before it writes one.
+struct kept_record {
+    X::core &cp;
+    std::vector<std::atomic<u64>> bits{std::vector<std::atomic<u64>>((RAM_BYTES >> 12) / 64)}, serials{std::vector<std::atomic<u64>>(RAM_BYTES >> 12)};
+    std::vector<u64> taken = std::vector<u64>((RAM_BYTES >> 12) / 64);
+    std::function<void(u32 address, u32 bytes)> give;
+    u64 left{}, put{}; // the dump's pages left to the GPU's copy, and those put over it
+    explicit kept_record(X::core &c) : cp(c) {
+        cp.port.context = this;
+        cp.port.kept_bits = bits.data(), cp.port.kept_serials = serials.data();
+        X::set_kept_bits(bits.data());
+        cp.port.kept_page = [](void *me, u32 physical) { return static_cast<kept_record *>(me)->kept(physical >> 12); };
+        cp.port.kept_pages = [](void *me, u32 begin, u32 end, bool on) { static_cast<kept_record *>(me)->mark(begin, end, on, 0, nullptr); };
+        cp.port.keep_pages = [](void *me, u32 begin, u32 end, u64 serial, std::vector<u32> *pages) {
+            static_cast<kept_record *>(me)->mark(begin, end, true, serial, pages);
+        };
+        cp.port.take_back = [](void *me, u32 begin, u32 end) { return static_cast<kept_record *>(me)->take_back(begin, end); };
+    }
+    ~kept_record() { X::set_kept_bits(nullptr); }
+    kept_record(const kept_record &) = delete;
+    kept_record &operator=(const kept_record &) = delete;
+    [[nodiscard]] bool kept(u32 page) const { return (bits[page >> 6].load(std::memory_order_acquire) >> (page & 63)) & 1; }
+    [[nodiscard]] bool any(u32 begin, u32 bytes) const {
+        for (u32 page = begin >> 12; page <= (begin + bytes - 1) >> 12; ++page)
+            if (kept(page)) return true;
+        return false;
+    }
+    void mark(u32 begin, u32 end, bool on, u64 serial, std::vector<u32> *pages) {
+        if (end <= begin || begin >= RAM_BYTES) return;
+        for (u32 page = begin >> 12; page <= static_cast<u32>(std::min<u64>(u64{end} - 1, RAM_BYTES - 1) >> 12); ++page) {
+            const u64 bit = u64{1} << (page & 63);
+            if (taken[page >> 6] & bit) {
+                taken[page >> 6] &= ~bit;
+                if (on && pages) pages->push_back(page);
+            }
+            if (on && serial) serials[page].store(serial, std::memory_order_relaxed);
+            if (on) bits[page >> 6].fetch_or(bit, std::memory_order_acq_rel);
+            else bits[page >> 6].fetch_and(~bit, std::memory_order_acq_rel);
+        }
+    }
+    // The pages alone where the renderer can, waited for as the machine waits (the batch being recorded handed over, a
+    // conversion put off asked for): false where the whole copies must go into RAM.
+    bool take_back(u32 begin, u32 end) {
+        const auto &r = cp.renderer;
+        const u32 first = begin >> 12, last = static_cast<u32>(std::min<u64>(u64{end} - 1, RAM_BYTES - 1) >> 12);
+        if (!r.take_back || !r.wait_finished || end <= begin || last - first >= 256) return false;
+        bool handed = false, asked = false;
+        for (u32 round = 0; round < 4000; ++round) {
+            std::array<u32, 256> pages;
+            std::array<u64, 256> newest;
+            std::array<bool, 256> done{};
+            u32 n = 0;
+            for (u32 page = first; page <= last; ++page)
+                if (kept(page)) pages[n] = page << 12, newest[n++] = serials[page].load(std::memory_order_relaxed);
+            if (!n) return true;
+            for (u32 i = 0; give && i < n; ++i) give(pages[i], 0x1000);
+            u64 wait_for = 0;
+            r.take_back(r.context, cp.port.ram, pages.data(), newest.data(), n, done.data(), &wait_for);
+            bool all = true;
+            for (u32 i = 0; i < n; ++i) {
+                all &= done[i];
+                if (!done[i]) continue;
+                const u32 page = pages[i] >> 12;
+                taken[page >> 6] |= u64{1} << (page & 63);
+                bits[page >> 6].fetch_and(~(u64{1} << (page & 63)), std::memory_order_acq_rel);
+            }
+            if (all) return true;
+            if (!wait_for) return false;
+            const bool put_off = wait_for == X::renderer_port::TAKE_PUT_OFF;
+            if (put_off || wait_for == X::renderer_port::TAKE_UNRECORDED) {
+                if (bool &once = put_off ? asked : handed; !once) once = true, cp.hand_kept(begin, end, put_off);
+                else r.wait_finished(r.context, ~0ull - 2, 50);
+            } else r.wait_finished(r.context, wait_for, 1000);
+        }
+        return false;
+    }
+};
+
 } // namespace
 
 int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summary, std::string &error) {
     summary = {};
+    // XBOX360_REPLAY_KEEP=1: resolves kept on the GPU, as the live machine keeps them when no dump is made: the paths only they
+    // take. In two passes. A dump is made with none kept, so an event's reads hold what its earlier resolves had put into RAM,
+    // and what the CPU wrote over them: the first pass, none kept, finds which pages are the CPU's (cpu_pages); the second
+    // puts those alone over the GPU's copies.
+    std::map<size_t, std::vector<u32>> cpu_pages;
+    const bool keep = !o.cpu_pages && !o.sync && std::getenv("XBOX360_REPLAY_KEEP") && std::getenv("XBOX360_REPLAY_KEEP")[0] == '1';
+    if (keep) {
+        xenos_replay_options looks = o;
+        looks.results = nullptr, looks.frame_done = nullptr, looks.resolve_done = nullptr, looks.resolve_bytes = nullptr;
+        looks.show.clear(), looks.resolve_trace = looks.draw_trace = false;
+        looks.cpu_pages = &cpu_pages;
+        if (const int status = xenos_replay_run(looks, summary, error); status == 1) return status;
+        size_t pages = 0;
+        for (const auto &[event, list] : cpu_pages) pages += list.size();
+        std::fprintf(stderr, "xenos-replay: the second pass, resolves kept on the GPU: %zu pages of %zu events' reads are the CPU's, written over a resolve\n", pages,
+                     cpu_pages.size());
+        summary = {};
+    }
     X::dump_file dump;
     if (!dump.load(o.dump, error)) return 1;
     if (dump.register_count != X::REG::REGISTER_COUNT) {
@@ -202,12 +301,11 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     if (o.wireframe) renderer.set_wireframe(true);
     cp->async_resolves.store(!o.sync, std::memory_order_relaxed);
-    // None kept on the GPU, as none were while the dump was made (core::keep_paused).
-    // XBOX360_REPLAY_KEEP=1: kept, as the live machine keeps them when no dump is made (the paths only they take, compared
-    // one way against another; what a frame reads of the dump's own RAM may differ).
-    cp->keep_resolves = std::getenv("XBOX360_REPLAY_KEEP") && std::getenv("XBOX360_REPLAY_KEEP")[0] == '1';
-    // (Memory exports too, core::keep_export: they ask for the machine's trap, and no CPU runs here to be trapped.)
-    if (cp->keep_resolves && !cp->port.keep_pages) cp->port.keep_pages = [](void *, u32, u32, u64, std::vector<u32> *) {};
+    // None kept on the GPU but in a replay's second pass, as none were while the dump was made (core::keep_paused).
+    cp->keep_resolves = keep;
+    cp->read_keep_budget();
+    std::unique_ptr<kept_record> record;
+    if (keep) record = std::make_unique<kept_record>(*cp);
     std::fprintf(stderr, "xenos-replay: resolves %s\n", o.sync ? "waited for (XBOX360_REPLAY_SYNC=1)" : "handed over as the machine's are (real time)");
     // The live run's pending resolves (dump_event::retired), where the dump records them and resolves are handed
     // over (XBOX360_REPLAY_LIVE_PENDING=0: the replay's renderer's own).
@@ -220,9 +318,9 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     // bytes lie over the replay's, or its GPU copy: one build drew two pictures of BioShock Infinite's title.
     const bool says_pending = std::any_of(dump.events.begin(), dump.events.end(), [](const X::dump_event &e) { return e.retired != ~0ull; });
     const char *const held = std::getenv("XBOX360_REPLAY_HOLD_PENDING");
-    const u64 hold_pending = o.sync ? 0 : held ? std::strtoull(held, nullptr, 10) : says_pending ? 0 : 64;
+    const u64 hold_pending = o.sync || keep ? 0 : held ? std::strtoull(held, nullptr, 10) : says_pending ? 0 : 64;
     if (hold_pending) std::fprintf(stderr, "xenos-replay: the last %llu resolves held pending (XBOX360_REPLAY_HOLD_PENDING)\n", static_cast<unsigned long long>(hold_pending));
-    const bool live_pending = !hold_pending && !o.sync && [&] {
+    const bool live_pending = !hold_pending && !o.sync && !keep && [&] {
         const char *v = std::getenv("XBOX360_REPLAY_LIVE_PENDING");
         return (!v || v[0] != '0') && says_pending;
     }();
@@ -290,6 +388,14 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 guard->known[i] = 1;
             }
     };
+    if (record) record->give = give;
+    // A range's bytes in RAM, where a resolve kept on the GPU has newer ones.
+    const auto land = [&](u32 address, u64 bytes) {
+        char land_why[512] = {};
+        if (record && bytes && address < RAM_BYTES && record->any(address, static_cast<u32>(std::min<u64>(bytes, RAM_BYTES - address))) &&
+            !cp->release_kept(address & ~0xfffu, static_cast<u32>(std::min<u64>((u64{address} + bytes + 0xfff) & ~u64{0xfff}, RAM_BYTES)), land_why, sizeof land_why))
+            std::fprintf(stderr, "xenos-replay: %s\n", land_why);
+    };
     std::unordered_map<u64, std::shared_ptr<const X::shader>> shaders;
     const auto shader = [&](u64 blob, bool pixel) -> std::shared_ptr<const X::shader> {
         if (!blob) return nullptr;
@@ -328,6 +434,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
             for (u64 a = shown.address; a < u64{shown.address} + bytes && a < RAM_BYTES; a += guard->page)
                 if (!guard->known[a / guard->page]) return;
         }
+        if (o.frame_done && shown.pitch) land(shown.address, u64{(shown.pitch + 31) & ~31u} * ((shown.height + 31) & ~31u) * 4);
         if (o.frame_done && shown.pitch && front_picture(ram, shown.address, shown.pitch, shown.height, rgba))
             o.frame_done(frame, shown.pitch, shown.height, rgba);
     };
@@ -436,8 +543,34 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 ++summary.own_reads;
                 summary.own_bytes += r.bytes;
                 for (size_t i = 0; i < r.bytes; ++i) summary.own_differ += ram[r.address + i] != found->second[i];
+                // (A page of which an eighth or more differs: the CPU's. Fewer: this renderer's last bits against the live one's.)
+                if (o.cpu_pages)
+                    for (u64 at = r.address; at < u64{r.address} + r.bytes;) {
+                        const u64 end = std::min<u64>((at | 0xfff) + 1, u64{r.address} + r.bytes);
+                        u32 differ = 0;
+                        for (u64 i = at; i < end; ++i) differ += ram[i] != found->second[i - r.address];
+                        if (differ * 8 >= end - at) (*o.cpu_pages)[n].push_back(static_cast<u32>(at >> 12));
+                        at = end;
+                    }
             }
             if (own && o.own_resolves) continue;
+            if (record && r.bytes && record->any(r.address, r.bytes)) {
+                // Page by page: one kept stays the GPU's, unless the CPU wrote it since; then its other bytes come first.
+                const auto cpus = cpu_pages.find(n);
+                for (u64 at = r.address; at < u64{r.address} + r.bytes;) {
+                    const u64 end = std::min<u64>((at | 0xfff) + 1, u64{r.address} + r.bytes);
+                    const u32 page = static_cast<u32>(at >> 12);
+                    const bool gpus = record->kept(page);
+                    if (gpus && (cpus == cpu_pages.end() || std::ranges::find(cpus->second, page) == cpus->second.end())) ++record->left;
+                    else {
+                        if (gpus) ++record->put, land(static_cast<u32>(at), end - at);
+                        give(static_cast<u32>(at), static_cast<u32>(end - at));
+                        std::memcpy(ram + at, found->second.data() + (at - r.address), end - at);
+                    }
+                    at = end;
+                }
+                continue;
+            }
             give(r.address, r.bytes);
             std::memcpy(ram + r.address, found->second.data(), r.bytes);
         }
@@ -566,6 +699,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 char settle_why[512] = {};
                 settled = cp->finish_commands(settle_why, sizeof settle_why);
                 if (!settled) std::fprintf(stderr, "xenos-replay: %s\n", settle_why);
+                land(at, bytes);
             }
             const u64 hash = settled && u64{at} + bytes <= RAM_BYTES ? XXH3_64bits(ram + at, bytes) : 0;
             if (o.results)
@@ -604,6 +738,16 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     say_draw_time(repeat - 1);
     frame_done();
+    if (record)
+        std::fprintf(stderr, "xenos-replay: the dump's pages over kept resolves: %llu left to the GPU's copies, %llu the CPU's put over them\n",
+                     static_cast<unsigned long long>(record->left), static_cast<unsigned long long>(record->put));
+    if (record) {
+        const auto &k = cp->kept_release_causes;
+        const auto n = [&](u32 i) { return static_cast<unsigned long long>(k[i].load(std::memory_order_relaxed)); };
+        std::fprintf(stderr, "xenos-replay: kept resolves put into RAM %llu times: %llu for a shown picture or the CPU's pages, %llu draws, %llu memory exports, "
+                             "%llu budget, %llu CP writes, %llu polls\n",
+                     n(0) + n(1) + n(2) + n(3) + n(4) + n(5), n(0), n(1), n(2), n(3), n(4), n(5));
+    }
     if (cp->keep_resolves)
         std::fprintf(stderr, "xenos-replay: memory exports kept on the GPU: %llu, %llu of them into a copy that held their old bytes; %llu put into RAM after all\n",
                      static_cast<unsigned long long>(cp->exports_kept), static_cast<unsigned long long>(cp->exports_in_place),

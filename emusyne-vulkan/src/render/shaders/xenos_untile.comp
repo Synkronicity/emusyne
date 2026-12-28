@@ -1,5 +1,6 @@
 #version 450
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_GOOGLE_include_directive : require
 
 spirv_execution_mode(capabilities = [4466], 4461, 32); // SignedZeroInfNanPreserve, 32-bit floats
 
@@ -38,6 +39,8 @@ layout(push_constant) uniform Push {
     uint image_format, origin_x, origin_y;
 } p;
 
+#include "xenos_texel.glsl"
+
 // The texel's word k of `words`.
 #if TO_IMAGE == 0
 uint texel_index;
@@ -45,16 +48,6 @@ void put(uint words, uint k, uint v) { texels[texel_index * words + k] = v; }
 #else
 uvec4 texel_words = uvec4(0u);
 void put(uint words, uint k, uint v) { texel_words[k] = v; }
-vec4 image_texel() {
-    const uvec4 w = texel_words;
-    if (p.image_format == 0u) return unpackUnorm4x8(w.x);
-    if (p.image_format == 1u) return vec4(uintBitsToFloat(w.x), 0.0, 0.0, 1.0);
-    if (p.image_format == 2u) return vec4(uintBitsToFloat(w.xy), 0.0, 1.0);
-    if (p.image_format == 3u) return uintBitsToFloat(w);
-    if (p.image_format == 4u) return vec4(unpackHalf2x16(w.x), 0.0, 1.0);
-    if (p.image_format == 5u) return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
-    return vec4(unpackUnorm2x16(w.x), unpackUnorm2x16(w.y));
-}
 #endif
 
 uint tiled_offset_2d(uint x, uint y, uint pitch, uint log2b) {
@@ -88,24 +81,6 @@ uint word_at(uint at) { return at + 4u <= p.memory_bytes ? swap_word(memory[at >
 uint widen5(uint c) { return (c << 3) | (c >> 2); }
 uint widen6(uint c) { return (c << 2) | (c >> 4); }
 
-float from_20e4(uint v) {
-    const uint e = (v >> 20) & 15u, m = v & 0xfffffu;
-    return e != 0u ? ldexp(1.0 + float(m) / 1048576.0, int(e) - 15) : ldexp(float(m), -34);
-}
-
-// A component by its sign (the fetch constant's dword 0 bits 2-9): unsigned, signed or biased.
-float by_sign(uint v, uint bits, uint k) {
-    const uint s = (p.signs >> (2u + 2u * k)) & 3u, max_value = (1u << bits) - 1u;
-    // The integer number format (p.signs bit 0, the fetch constant's dword 3 bit 0): unscaled.
-    if ((p.signs & 1u) != 0u) return s == 1u ? float(int(v << (32u - bits)) >> (32u - bits)) : float(v);
-    if (s == 1u) {
-        const int as_signed = int(v << (32u - bits)) >> (32u - bits);
-        return max(-1.0, float(as_signed) / float(max_value >> 1));
-    }
-    if (s == 2u) return float(v) / float(max_value) * 2.0 - 1.0;
-    return float(v) / float(max_value);
-}
-
 void decode(uint x, uint y, uint face) {
     // tiled 2: a 3D texture of 32-bit texels in 32x32 slices, by the 3D layout (each face a slice; no stride).
     const uint texel = (p.tiled == 2u ? tiled_offset_3d_32(x, y, face)
@@ -125,13 +100,6 @@ void decode(uint x, uint y, uint face) {
             put(2u, 0u, packHalf2x16(c.xy / 255.0));
             put(2u, 1u, packHalf2x16(c.zw / 255.0));
         }
-        return;
-    }
-    if (p.kind == 0u || p.kind == 1u || p.kind == 2u) {
-        const uint w = word_at(at);
-        put(1u, 0u, p.kind == 0u ? w
-                          : p.kind == 1u ? floatBitsToUint(float(w >> 8) / 16777215.0)
-                                         : floatBitsToUint(from_20e4(w >> 8)));
         return;
     }
     if (p.kind == 15u) {
@@ -158,7 +126,7 @@ void decode(uint x, uint y, uint face) {
     }
     if (p.kind == 3u && p.texel_log2 == 1u) {
         // 16-bit normalised, one component: its two bytes within the swapped word, by its sign.
-        put(1u, 0u, floatBitsToUint(by_sign((word_at(at & ~3u) >> (8u * (at & 2u))) & 0xffffu, 16u, 0u) * p.scale));
+        put(1u, 0u, floatBitsToUint(by_sign((word_at(at & ~3u) >> (8u * (at & 2u))) & 0xffffu, 16u, 0u, p.signs) * p.scale));
         return;
     }
     if (p.kind == 4u && p.texel_log2 == 1u) {
@@ -166,33 +134,13 @@ void decode(uint x, uint y, uint face) {
         put(1u, 0u, floatBitsToUint(unpackHalf2x16(word_at(at & ~3u) >> (8u * (at & 2u))).x));
         return;
     }
-    if (p.kind == 4u) {
-        const uint words = 1u << (p.texel_log2 - 2u);
-        for (uint k = 0u; k < words; ++k) put(words, k, word_at(at + 4u * k));
-        return;
-    }
-    if (p.kind >= 5u && p.kind <= 7u) {
-        // 2:10:10:10 (5), 10:11:11 (6: x 11, y 11, z 10) or 11:11:10 (7: x 10, y 11, z 11; w 1 for both).
-        const uint w = word_at(at);
-        uint shift = 0u;
-        for (uint k = 0u; k < 4u; ++k) {
-            const uint bits = p.kind == 5u ? (k == 3u ? 2u : 10u) : k == 3u ? 0u : p.kind == 6u ? (k == 2u ? 10u : 11u) : (k == 0u ? 10u : 11u);
-            if (bits == 0u) {
-                put(4u, k, floatBitsToUint(1.0));
-                continue;
-            }
-            put(4u, k, floatBitsToUint(by_sign((w >> shift) & ((1u << bits) - 1u), bits, k) * p.scale));
-            shift += bits;
-        }
-        return;
-    }
-    // 16-bit normalised: two components a word, x the low half of the first.
-    const uint words = 1u << (p.texel_log2 - 2u), count = 2u * words;
-    for (uint k = 0u; k < words; ++k) {
-        const uint w = word_at(at + 4u * k);
-        for (uint h = 0u; h < 2u; ++h)
-            put(count, 2u * k + h, floatBitsToUint(by_sign((w >> (16u * h)) & 0xffffu, 16u, 2u * k + h) * p.scale));
-    }
+    // 32 bits or more: xenos_texel.glsl.
+    const texel_form t = texel_form(p.kind, p.texel_log2, p.signs, p.image_format, p.scale);
+    const uint words = p.texel_log2 > 2u ? 1u << (p.texel_log2 - 2u) : 1u, count = host_words(t);
+    uvec4 w = uvec4(0u);
+    for (uint k = 0u; k < words; ++k) w[k] = word_at(at + 4u * k);
+    const uvec4 o = texel_of(w, t);
+    for (uint k = 0u; k < count; ++k) put(count, k, o[k]);
 }
 
 void main() {
@@ -203,6 +151,6 @@ void main() {
     decode(x, y, face);
 #else
     decode(x, y, face);
-    imageStore(texture_image, ivec2(x, face * p.height + y), image_texel());
+    imageStore(texture_image, ivec2(x, face * p.height + y), image_texel(texel_words, p.image_format));
 #endif
 }

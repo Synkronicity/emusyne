@@ -1086,18 +1086,54 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
 const u32 *capture_file = nullptr;
 u32 capture_dma_base = 0, capture_dma_size = 0;
 
+// Whether no sample of any pixel lies within 1/16 of a pixel of an upright edge at `at`.
+bool clear_of_samples(const render_command &out, float at) {
+    const float centre = out.reg(CTX::PA_SU_VTX_CNTL) & 1 ? 0.5f : 0.0f, reach = (out.reg(CTX::RB_SURFACE_INFO) >> 16) & 3 ? 0.375f : 0.0f;
+    for (const float r : {-reach, reach})
+        if (std::ceil(at - centre + r - 0.0625f) != std::ceil(at - centre + r + 0.0625f)) return false;
+    return true;
+}
+
+// A corner of a rectangle in clip space (W 1) on the screen, off the rasteriser's 1/16-pixel steps or outside the clip volume:
+// taken where no sample lies near its edge. A game whose pixels have their centres at whole numbers (PA_SU_VTX_CNTL bit 0)
+// draws its full-screen passes half a pixel up and to the left, edges between the pixels: -0.5 to 639.5. The renderer moves
+// such a draw by the half pixel, so its own clip volume holds the corner. No sample within 1/16 of the edge: neither the snap to
+// the grid nor a last bit's difference in the GPU's sums moves the edge across one. (Not on a coarser grid: QUANT_MODE 1-4.)
+bool between_samples(const render_command &out, float at, float scale, float offset) {
+    const u32 grid = (out.reg(CTX::PA_SU_VTX_CNTL) >> 3) & 7;
+    if (grid >= 1 && grid <= 4) return false;
+    const bool half = !(out.reg(CTX::PA_SU_VTX_CNTL) & 1);
+    const float lo = offset - std::fabs(scale), hi = offset + std::fabs(scale), moved = half ? at + 0.5f : at;
+    if (lo != std::floor(lo) || hi != std::floor(hi) || !(moved >= lo - 0.0625f && moved <= hi + 0.0625f)) return false;
+    return clear_of_samples(out, at);
+}
+
+// A list of 2 to 64 rectangles that may write every pixel it reaches: no colour masked or blended, no depth compared. (Only
+// such a one is looked at: its corners are made on the CPU.)
+bool rectangle_columns(const render_command &out) {
+    const u32 n = out.initiator >> 16, depth = out.reg(CTX::RB_DEPTHCONTROL);
+    return (out.initiator & 0x3f) == 8 && n >= 6 && n <= 192 && n % 3 == 0 && (!(depth & 2) || ((depth >> 4) & 7) == 7) && (out.reg(CTX::RB_MODECONTROL) & 7) == 4 &&
+           (out.reg(CTX::RB_COLOR_MASK) & 0xf) == 0xf && (out.reg(CTX::blend_control(0)) & 0x1fff1fff) == 0x00010001;
+}
+
 // A single rectangle in clip space whose vertex shader makes its position by arithmetic (from the vertex's index and
 // constants: a game's own full-screen passes without a vertex buffer): the shader run on the CPU for its three vertices
 // (xenos_export.h), where the position is made by operations a CPU and a GPU give the same result for (sums, products,
 // comparisons, picks, rounding to whole numbers; no division, root, power or dot product) from constants, fetched vertex
 // data and the index alone: nothing a texture fetch brings in, no predicate, loop or relative address. Only a rectangle
-// whose corners are the viewport's own (x and y each -1 or 1, W 1, z within 0 to 1): a last bit's difference in the GPU's
-// sums moves no edge across a sample.
+// whose corners are the viewport's own (x and y each -1 or 1, W 1, z within 0 to 1), or within a pixel of them and between the
+// samples (between_samples): a last bit's difference in the GPU's sums moves no edge across a sample.
+// Or several side by side (rectangle_columns) that make one such rectangle: a depth put back into EDRAM as a colour is drawn
+// as columns 40 pixels wide, each EDRAM tile's halves being the other way round for depth. Their outer edges as a single
+// one's. An inner edge is two rectangles' own, and may lie on samples: on the 1/16-pixel grid (PA_SU_VTX_CNTL's), to which every vertex is snapped
+// (xenos_vertex_main.glsl's xenos_window), both come to one point, or to two with no sample between them, whatever the last bit
+// of each one's sum on the GPU. Off the grid it must be clear of the samples.
 bool computed_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys) {
     static const bool off = test_env("XBOX360_COVER_RUN") && test_env("XBOX360_COVER_RUN")[0] == '0';
     const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL);
-    if (off || !capture_file || !s.parsed || s.program.pixel || (vte & 0x100) || (vte & 0xf) != 0xf || (out.initiator & 0x3f) != 8 || (out.initiator >> 16) != 3 ||
-        out.indices >= 0 || out.index_key)
+    const u32 vertices_n = out.initiator >> 16;
+    if (off || !capture_file || !s.parsed || s.program.pixel || (vte & 0x100) || (vte & 0xf) != 0xf || (out.initiator & 0x3f) != 8 ||
+        (vertices_n != 3 && !rectangle_columns(out)) || out.indices >= 0 || out.index_key)
         return false;
     const auto &steps = s.program.steps;
     // What the position rests on, from the program's end back: each register's lanes, and the previous scalar result.
@@ -1135,7 +1171,10 @@ bool computed_positions(const shader &s, u64 met, const render_command &out, con
                 const auto &a = st.op;
                 if (UCODE::sets_address(a.vector_op, a.scalar_op)) return false;
                 bool vector_used = false, scalar_used = false;
-                const u8 scalar_lanes = static_cast<u8>(a.scalar_mask & 0xf), vector_lanes = static_cast<u8>(a.vector_mask & 0xf & ~scalar_lanes);
+                // (An export's component in both masks is the constant 1, neither operation's: Far Cry 3's full-screen passes
+                // give their W so.)
+                const u8 scalar_lanes = static_cast<u8>(a.scalar_mask & 0xf & (a.exporting ? ~a.vector_mask : ~0u)),
+                         vector_lanes = static_cast<u8>(a.vector_mask & 0xf & ~a.scalar_mask);
                 if (a.exporting) {
                     if (a.vector_dest == 63) return false; // a point size
                     if (a.vector_dest == 62) vector_used = vector_lanes != 0, scalar_used = scalar_lanes != 0, exported = true;
@@ -1181,19 +1220,53 @@ bool computed_positions(const shader &s, u64 met, const render_command &out, con
     er.dma_size = capture_dma_size;
     std::vector<std::array<float, 4>> positions;
     er.probe = &positions;
-    er.probe_most = 3;
+    er.probe_most = vertices_n;
     er.no_textures = true;
     std::vector<std::pair<u32, u32>> written;
     u64 vertices = 0;
     char failed[160] = {};
-    if (!run_memory_exports(er, written, vertices, failed, sizeof failed) || positions.size() != 3) return false;
+    if (!run_memory_exports(er, written, vertices, failed, sizeof failed) || positions.size() != vertices_n) return false;
     const float x_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE)), x_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 1));
     const float y_scale = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 2)), y_offset = std::bit_cast<float>(out.reg(CTX::PA_CL_VPORT_XSCALE + 3));
+    if (vertices_n != 3) {
+        // The columns as one rectangle's three corners.
+        std::vector<std::pair<float, float>> spans;
+        float top = 0.0f, bottom = 0.0f;
+        for (size_t i = 0; i < positions.size(); i += 3) {
+            const auto &a = positions[i], &b = positions[i + 1], &c = positions[i + 2];
+            for (const auto *p : {&a, &b, &c})
+                if (!((*p)[2] == positions[0][2] && (*p)[3] == 1.0f)) return false;
+            const auto right_angle = [](const auto &k, const auto &l, const auto &m) {
+                return (k[0] == l[0] && k[1] == m[1]) || (k[0] == m[0] && k[1] == l[1]);
+            };
+            if (!right_angle(a, b, c) && !right_angle(b, a, c) && !right_angle(c, a, b)) return false;
+            const auto [x0, x1] = std::minmax({a[0], b[0], c[0]});
+            const auto [y0, y1] = std::minmax({a[1], b[1], c[1]});
+            if (!(x0 < x1 && y0 < y1) || (i && (y0 != top || y1 != bottom))) return false;
+            top = y0, bottom = y1;
+            spans.emplace_back(x0, x1);
+        }
+        std::sort(spans.begin(), spans.end());
+        const u32 grid = (out.reg(CTX::PA_SU_VTX_CNTL) >> 3) & 7; // QUANT_MODE: 1/16 pixel, 1/8 to 1; 5-7 finer
+        const float steps = grid <= 4 ? static_cast<float>(16u >> grid) : 16.0f;
+        for (size_t i = 1; i < spans.size(); ++i) {
+            const float edge = spans[i].first * x_scale + x_offset;
+            const bool on_grid = edge * steps == std::floor(edge * steps);
+            if (spans[i].first != spans[i - 1].second || (!on_grid && (steps != 16.0f || !clear_of_samples(out, edge)))) return false;
+        }
+        const float z = positions[0][2];
+        positions = {{spans.front().first, top, z, 1.0f}, {spans.back().second, top, z, 1.0f}, {spans.front().first, bottom, z, 1.0f}};
+    }
     for (const auto &p : positions) {
-        if (!((p[0] == -1.0f || p[0] == 1.0f) && (p[1] == -1.0f || p[1] == 1.0f) && p[2] >= 0.0f && p[2] <= 1.0f && p[3] == 1.0f)) return false;
+        if (!(p[2] >= 0.0f && p[2] <= 1.0f && p[3] == 1.0f)) return false;
         const float sx = p[0] * x_scale, sy = p[1] * y_scale;
         const float x = sx + x_offset, y = sy + y_offset;
-        if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f) || x * 16.0f != std::floor(x * 16.0f) || y * 16.0f != std::floor(y * 16.0f)) return false;
+        if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f)) return false;
+        const auto own = [](float v, float at) { return (v == -1.0f || v == 1.0f) && at * 16.0f == std::floor(at * 16.0f); };
+        const auto near_own = [&](float v, float at, float scale, float offset) {
+            return std::fabs(std::fabs(v * scale) - std::fabs(scale)) <= 1.0f && between_samples(out, at, scale, offset);
+        };
+        if (!(own(p[0], x) || near_own(p[0], x, x_scale, x_offset)) || !(own(p[1], y) || near_own(p[1], y, y_scale, y_offset))) return false;
         xs.push_back(x);
         ys.push_back(y);
     }
@@ -1206,13 +1279,13 @@ bool computed_positions(const shader &s, u64 met, const render_command &out, con
 // (a game's own full-screen passes), where the shader hands on a fetched x, y and z with a W of 1: their screen
 // positions by that transform. Only those the clip volume holds whole (x and y within -1 to 1, z within 0 to 1:
 // nothing clipped away under either convention for z) and that fall on the rasteriser's 1/16-pixel steps (none
-// rounded onto another pixel's side).
+// rounded onto another pixel's side), or that lie between the samples (between_samples).
 bool fetched_positions(const shader &s, u64 met, const render_command &out, const u8 *ram, u64 ram_size, std::vector<float> &xs, std::vector<float> &ys,
                        bool &clip_space) {
     const u32 vte = out.reg(CTX::PA_CL_VTE_CNTL);
     const u32 prim = out.initiator & 0x3f;
     clip_space = !(vte & 0x100);
-    if (clip_space ? (vte & 0xf) != 0xf || prim != 8 || (out.initiator >> 16) != 3 : (vte & 0x3f) != 0) return false;
+    if (clip_space ? (vte & 0xf) != 0xf || prim != 8 || (out.initiator >> 16) != 3 : (vte & 0x3f) != 0) return false; // (columns: computed_positions)
     if (prim == 1 || !s.parsed || !fetches_by_vertex_index(s.program, met)) return false;
     const auto &steps = s.program.steps;
     size_t at = steps.size();
@@ -1290,10 +1363,13 @@ bool fetched_positions(const shader &s, u64 met, const render_command &out, cons
             u32 zw;
             std::memcpy(&zw, bytes.data() + 4 * (w - skip) + 8, 4);
             const float z = std::bit_cast<float>(swap(zw, endian));
-            if (!(x >= -1.0f && x <= 1.0f && y >= -1.0f && y <= 1.0f && z >= 0.0f && z <= 1.0f)) return false;
+            if (!(z >= 0.0f && z <= 1.0f)) return false;
+            const bool x_within = x >= -1.0f && x <= 1.0f, y_within = y >= -1.0f && y <= 1.0f;
             const float sx = x * x_scale, sy = y * y_scale;
             x = sx + x_offset, y = sy + y_offset;
-            if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f) || x * 16.0f != std::floor(x * 16.0f) || y * 16.0f != std::floor(y * 16.0f)) return false;
+            if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f)) return false;
+            if (!(x_within && x * 16.0f == std::floor(x * 16.0f)) && !between_samples(out, x, x_scale, x_offset)) return false;
+            if (!(y_within && y * 16.0f == std::floor(y * 16.0f)) && !between_samples(out, y, y_scale, y_offset)) return false;
         }
         if (!(x > -16384.0f && x < 16384.0f && y > -16384.0f && y < 16384.0f)) return false;
         xs.push_back(x);
@@ -1783,6 +1859,11 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 for (size_t i = 0; i < pending.size(); ++i)
                     if (pending[i].begin == address && links(unsettled[i])) link = &unsettled[i];
             }
+            // A strip read by itself: decoded from its bytes now, with a picture of its own from its next resolve on.
+            for (u32 k = 0; k < here.starts_n && !link; ++k)
+                if (const pending_surface &p = unsettled[here.starts[k]]; p.spared && pictured_as(p) && dimension == 1 && !stacked && tiled && pitch == p.pitch &&
+                                                                          width <= p.pitch && height <= p.height && ((c[1] >> 6) & 3) == p.endian)
+                    out.strip_wanted = address + 1;
             // Composed (XBOX360_COMPOSED_LINKS=0: none): the newest resolve into this address holds a picture of the whole
             // surface, and the rectangles it stands for cover the texture's texels from the origin (the same pitch, tiled,
             // 2D); its bytes in the same order of 32, or an 8:8:8:8 texture's in the other (8in32 against none).
@@ -2148,8 +2229,9 @@ bool capture_draw(const u8 *ram, u64 ram_size, render_command &out, bool &record
     if (!out.needs_settle) {
         static const bool off = test_env("XBOX360_NO_SCREEN_EXTENT") != nullptr;
         u32 x1 = 0, y1 = 0;
-        // (Read only for the draws that use them: an unbounded scissor's, and single rectangles.)
-        const bool unbounded = ((out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff) >= 8192, single = prim == 8 && (out.initiator >> 16) == 3;
+        // (Read only for the draws that use them: an unbounded scissor's, single rectangles, and those that may be one in columns.)
+        const bool unbounded = ((out.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff) >= 8192;
+        const bool single = prim == 8 && ((out.initiator >> 16) == 3 || (!(out.reg(CTX::PA_CL_VTE_CNTL) & 0x100) && rectangle_columns(out)));
         std::vector<float> xs, ys;
         bool clip_space = false;
         // XBOX360_CLIP_COVER=0 (a test switch): no cover for rectangles in clip space.
@@ -2640,7 +2722,7 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         // only where the rectangle lies within it and the surface is no larger than 2560x2560.
         static const bool depth_pictures = !(test_env("XBOX360_DEPTH_PICTURES") && test_env("XBOX360_DEPTH_PICTURES")[0] == '0');
         const bool depth_picture = depth_source && depth_pictures && out.gpu_memory && !(out.reg(CTX::RB_COPY_DEST_INFO) & 8);
-        out.strip_of = 0;
+        out.strip_of = 0, out.strip_only = false;
         out.keep_picture = (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
                            out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }

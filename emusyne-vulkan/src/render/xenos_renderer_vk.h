@@ -217,10 +217,13 @@ private:
         // host's own draws leave 32-bit floats. The pixels that did; none again once a clear covers them. (depth_rounds)
         i32 words_x0{}, words_y0{}, words_x1{}, words_y1{};
         bool words() const { return words_x1 > words_x0; }
-        // A draw has tested for equality among such depths here: what writes depth among them is rounded too, until words have
-        // come this many times without another such draw (once or a few times a picture).
-        static constexpr u32 WORDS_EQUAL_LASTS = 8;
-        u32 words_equal{};
+        // The batch in which a draw last tested for equality among such depths here (0: none has): what writes depth among them is
+        // rounded too, for as many batches after it as some fifty pictures take. (By batches, not by how often words come: Rise of
+        // the Tomb Raider's save menu brings them more than eight times a picture, which had forgotten each picture's test before
+        // the next one's first pass wrote.) The writes before a target's very first such test are not rounded: one picture.
+        static constexpr u64 WORDS_EQUAL_LASTS = 1000;
+        u64 words_equal_at{};
+        bool words_equal(u64 batch) const { return words_equal_at && batch - words_equal_at <= WORDS_EQUAL_LASTS; }
         // Where it sits in EDRAM: its key in `targets`, its base (in tiles), pitch and MSAA mode.
         u64 key{};
         u32 base{}, pitch{}, msaa{};
@@ -706,6 +709,20 @@ private:
         u32 begin{}, end{}; // the texture's bytes
         u64 looked{};       // range_writes_ever when last compared with the writes
         bool stale{};       // written over since: decoded again in part (parts_written) when next read
+        // How it is decoded (untile_push), and whether it is a tiled 2D texture of one face whose image a compute pass may write:
+        // a resolve of the same surface may then write it itself (by_resolve).
+        struct {
+            u32 width{}, height{}, pitch{}, endian{}, kind{}, texel_log2{}, signs{}, image_format{};
+            float scale{1.0f};
+            bool flat{};
+        } form;
+        bool read{}; // by a draw, since a resolve last wrote it so
+        // Being written by resolves of one strip each (a depth surface too large for EDRAM, read as 8:8:8:8): the rectangle they have
+        // written of it from its origin, the range_version after the last of them (0: none), and how often that was begun and not
+        // finished since a draw's decode.
+        VkRect2D filled{};
+        u64 filled_at{};
+        u32 begun{};
     };
     // The GPU copies' writes as the batches' walks meet them (a resolve's destination range, or a whole copy made or
     // joined), newest last, with their write serials: a texture's bytes are as they were while no write since overlaps
@@ -913,6 +930,13 @@ private:
     // links), remade where its size, format or red and blue swap change.
     // `storage`: a depth resolve's, written by its conversion (xenos_resolve.comp's DEPTH_PICTURE).
     bool picture_for(u32 dest, u32 width, u32 height, VkFormat format, bool swap, batch_resources &made, bool storage = false, bool by_view = false);
+    void let_go_picture(const picture &gone, batch_resources &made);
+    // The same of a decoded texture's image (decode_cache): an encode put off may read it (by_resolve).
+    void let_go_decoded(const image &gone, batch_resources &made) {
+        picture p;
+        p.img = gone;
+        let_go_picture(p, made);
+    }
     // A view of `img` with its components as a linked texture reads them: red and blue swapped (`swap`), then reversed
     // (`reverse`); null where it could not be made.
     VkImageView picture_view(VkImage img, VkFormat format, bool swap, bool reverse);
@@ -938,9 +962,10 @@ private:
         // Or its pixels the destination's picture's (pictures: the same pixels at the same place, until the next resolve
         // into it): read by the direct pass, no buffer held.
         VkImageView picture{};
-        std::array<u8, 48> push{};
+        std::array<u8, 52> push{};
         u32 groups_x{}, groups_y{};
         u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
+        u32 picture_x{}, picture_y{}; // where the destination's origin lies in the picture (a strip's, in its surface's)
         u32 extent{}; // the bytes it writes: [dest, dest + extent)
     };
     struct gpu_memory {
@@ -958,7 +983,7 @@ private:
         u64 writer{};
     };
     bool lazy_encodes = true;
-    u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{};
+    u64 encodes_deferred{}, encodes_dropped{}, encodes_flushed{}, resolves_dead{};
     // Of those put off, and of those run at once: from the destination's picture.
     u64 encodes_pictured{}, encodes_pictured_now{};
     // Depth resolves whose conversion wrote their picture too.
@@ -977,7 +1002,7 @@ private:
     bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo = 0, u64 hi = ~0ull);
     // Every copy with a put-off encode reading this picture: its put-off encodes run (before the picture is remade, or
     // written by a resolve whose bytes are not kept).
-    bool flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture);
+    bool flush_picture_readers(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, VkImageView picture, u32 x, u32 y, u32 w, u32 h);
     // Whether an encode put off reads that picture's image.
     [[nodiscard]] bool picture_read(VkImageView picture) const;
     // XBOX360_PICTURE_ENCODES (test switches): 0 a pictured resolve's bytes made at once from the target; 2 made at once
@@ -1073,6 +1098,21 @@ private:
     // multisampled one; SOURCE 5: from the readback buffers): the same bindings and the picture, a storage image.
     VkDescriptorSetLayout resolve_picture_set_layout{}, resolve_buffers_picture_set_layout{};
     VkPipelineLayout resolve_picture_layout{}, resolve_buffers_picture_layout{};
+    // A resolve that writes the image of the texture its destination was last decoded for (cached_decode), from the target,
+    // no copy's bytes between (xenos_resolve.comp SOURCE 10, 11: a target, a multisampled one; 12, 13: a depth target, a multisampled
+    // one, its words as an 8:8:8:8 texture has them, and its picture). XBOX360_DECODED_RESOLVES=0: none.
+    VkDescriptorSetLayout resolve_texture_set_layout{};
+    VkPipelineLayout resolve_texture_layout{};
+    std::array<VkPipeline, 2> resolve_texture_pipelines{};
+    VkDescriptorSetLayout depth_texture_set_layout{};
+    VkPipelineLayout depth_texture_layout{};
+    std::array<VkPipeline, 2> depth_texture_pipelines{};
+    bool decoded_resolves{};
+    // XBOX360_DECODED_RESOLVES=2, a test's: each such resolve's bytes made from the target at once, then again from the texture where
+    // they would be put off, and the texture decoded again from those bytes: the words and the texels that differ, counted.
+    bool decoded_check{};
+    u64 checked_words{}, checked_words_wrong{}, checked_texels{}, checked_texels_wrong{};
+    u64 textures_by_resolve{}, textures_by_resolve_put_off{}, textures_by_resolve_left{}, textures_twice{};
     std::array<VkPipeline, 2> resolve_picture_pipelines{};
     VkPipeline resolve_buffers_picture_pipeline{};
     VkPipeline untile_direct_pipeline{};
@@ -1095,7 +1135,7 @@ private:
     std::array<VkPipeline, 2> view_picture_pipelines{};
     bool view_pictures{};
     u64 view_pictures_made{}, view_pictures_same{};
-    u64 strips_joined{};
+    u64 strips_joined{}, strips_alone{}, strips_unplaced{}; // copied on into their surface's picture; into that alone; with none there
     u32 unpack_family{VK_QUEUE_FAMILY_IGNORED}; // the queue family 2x depth is handed to before it is read (target_barrier)
     bool direct_resolves{}, direct_decodes{};
     // Whether a texture's image of this format can be written so, and xenos_untile.comp's image_format for it.
@@ -1219,7 +1259,7 @@ private:
         u32 samples_capacity{};
         struct zpd_step {
             bool write{}; // a query block written (else a draw's samples added)
-            u32 query{}, at{}, endian{}, extra{}, frame{};
+            u32 query{}, at{}, endian{}, extra{}, frame{}; // (extra: samples added with it; of a draw, those its query should give, or 0, and in endian its kind)
             bool compare{}, earlier{}; // (render_command::zpd_compare, zpd_earlier)
             std::array<u32, 8> was{};
             std::vector<std::pair<u32, u32>> marks; // the CP's own words still to be written there first (later_writes): word, value
@@ -1480,7 +1520,7 @@ private:
     // image (Apple's GPUs), and most pictures are only copied into and sampled. The resolve that finds its picture
     // without the usage is carried as one with no picture pass, once.
     std::unordered_set<u32> view_dests;
-    u64 owed_marked{}, owed_settled{}, owed_carried{}, owed_written_over{}, owed_not_viewed{};
+    u64 owed_marked{}, owed_settled{}, owed_carried{}, owed_written_over{}, owed_not_viewed{}, views_rounded{};
     bool finer_than_edram(const target &t) { return word_kind(t) == 2 || word_kind(t) == 6; }
     void forget_owed(u32 k) {
         if (edram_owed[k]) edram_owed[k] = 0, --edram_owed_tiles;
@@ -1511,7 +1551,8 @@ private:
     bool fill_value(const target &t, const edram_fill &f, VkClearValue &value) const;
     bool colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const;
     bool clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills);
-    u64 flat_draws{}, fill_clears{}, fill_clears_whole{}, stencil_fills{};
+    u64 flat_draws{}, fill_clears{}, fill_clears_whole{}, stencil_fills{}, fills_counted{};
+    std::array<u64, 8> fills_checked{}, fills_wrong{}; // by MSAA mode, and from 4 those a scissor cut
     // Bumped where every tile's owner is forgotten (target::synced_at).
     u64 edram_generation = 1;
     // EDRAM copies by drawing (edram_sync's with many regions): the destination's regions drawn in one

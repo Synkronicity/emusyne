@@ -58,6 +58,11 @@ bool constant_base(u32 type, u32 &base) {
 
 } // namespace
 
+// (A replay's command processor is never reset: it asks for this itself.)
+void core::read_keep_budget() {
+    keep_budget = u64{test_env("XBOX360_KEEP_MB") ? static_cast<u64>(std::strtoull(test_env("XBOX360_KEEP_MB"), nullptr, 10)) : 256} << 20;
+}
+
 void core::reset() {
     file.fill(0);
     rb_base = rb_cntl = rb_rptr_addr = rb_wptr_delay = rptr = wptr = rb_rptr_wr = 0;
@@ -88,7 +93,7 @@ void core::reset() {
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     keep_resolves = !(test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '1');
     keep_paused = false;
-    keep_budget = u64{test_env("XBOX360_KEEP_MB") ? static_cast<u64>(std::strtoull(test_env("XBOX360_KEEP_MB"), nullptr, 10)) : 256} << 20;
+    read_keep_budget();
     keep_over_budget = false;
     draw_trace = resolve_trace && (test_env("XBOX360_RESOLVE_TRACE")[0] == '2' || test_env("XBOX360_RESOLVE_TRACE")[0] == '3');
     waiting = false;
@@ -2742,9 +2747,11 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     // (A resolve captured below is kept where these hold and it is a copy into the renderer's memory: c.keep.)
     resolves_will_be_kept(keep_resolves && !keep_paused && async_resolves.load(std::memory_order_relaxed) && port.keep_pages != nullptr);
     texture_census_now.store(census_on(frame.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+    c.strip_wanted = 0;
     if (!capture(file.data(), port.ram, port.ram_size, loaded[0], loaded[1], initiator, dma_base, dma_size, c, recorded, why,
                  why_size, &pending, &textures))
         return stopping();
+    if (c.strip_wanted && strips_wanted.size() < 1024) strips_wanted.insert(c.strip_wanted - 1);
     if constexpr (CAPTURE_TIMES) {
         capture_ticks.fetch_add(emu_rdtsc() - t0, std::memory_order_relaxed);
         u64 bytes = 0;
@@ -3069,6 +3076,10 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
                 const u32 msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3, select = (c.reg(CTX::RB_COPY_CONTROL) >> 4) & 7;
                 p.unlike = p.picture && !c.depth_resolve() && msaa && (select == 6 || (msaa == 1 && select == 4)) && !(c.keep && !c.encode_now) && !from_picture;
             }
+            // XBOX360_STRIP_OWN=1: each strip a picture of its own too, as before 2026-12-27. 2 (a test's): every other resolve.
+            static const char strips_own = test_env("XBOX360_STRIP_OWN") ? test_env("XBOX360_STRIP_OWN")[0] : '0';
+            c.strip_only = strip.of && strips_own != '1' && !strips_wanted.contains(p.begin) && !(strips_own == '2' && (resolve_serial & 1));
+            if (c.strip_only) p.picture = false, p.spared = true, ++strips_spared;
             if (c.recorded_tick && !c.keep && u64{p.end} <= port.ram_size) c.ram_then.assign(port.ram + p.begin, port.ram + p.end);
         }
         // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a

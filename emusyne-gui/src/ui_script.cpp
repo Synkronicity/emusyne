@@ -11,6 +11,7 @@
 
 #include "imgui.h"
 #include "console_ui.h"
+#include "host_profile.h"
 
 namespace {
 
@@ -241,6 +242,10 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         std::getline(words, rest);
         if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
         if (rest.empty() || !load_game || !load_game(rest)) bad();
+    } else if (verb == "sleep") {
+        double seconds = 0;
+        if (words >> seconds && seconds > 0) stand_in_host_sleep(seconds);
+        else bad();
     } else if (verb == "shot") {
         words >> shot_path;
         if (shot_path.empty()) bad();
