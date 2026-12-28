@@ -25,7 +25,41 @@ constexpr u32 NOP = 0x60000000;
 // and the update has them there alone.)
 constexpr u32 jc2_note_was[] = {0x576B063E, 0x2B0B0000, 0x409A003C}, jc2_note_now[] = {0x576B063E, 0x2B0B0000, NOP};
 constexpr code_site jc2_sites[] = {{0x8222DD1C, jc2_note_was, jc2_note_now}};
-constexpr title_fix jc2_fixes[] = {{"a near move waits for the last far move's pieces of the world", jc2_sites}};
+
+// Just Cause 2: its sound library opens and reads files through four calls of the game's (open 826805D0, close 8267A278, read
+// 826808D0, seek 82680A18). A bank of sounds lies in an archive (its handle is an object of the archive's, and the file's user data is
+// the archive's hash) or on the disc (the handle is the game's file object, with no user data). Which of the two is one byte for the
+// whole game (83032F5E), set around the making of a sound (82670488, 82670500) with no lock, while two of the game's threads make
+// sounds and the library's own thread opens the streams of speech. Two things go wrong:
+// - One thread has made its sound and clears the byte while another is still reading its archive: that one's next call takes the
+//   archive's object for a file object, and the word at its start (its virtual table) for the C library's FILE. The game stops with
+//   kernel bug check 1E, a write to 8208C8E8 in RtlEnterCriticalSection, at the first loading picture. Seen in 2 of 42 starts; the
+//   byte held at 0 for seek stopped a start the same way.
+// - The library's thread opens Dialog_Mission Specific_eng.fsb, which lies on the disc, while the byte is set for another thread's
+//   bank: it is looked for in the archives alone and not found. In 3 of 6 starts, one or two of its three streams.
+// How often a console does either is not measured. The fix leaves the byte unread: open looks in the archives, then on the disc as
+// the library does with the byte clear (the name kept in a word of open's frame that nothing uses; 8261A020 asked for a file, not for
+// one of the .arc files), and sets the user data to 0 for a file of the disc's, in place of a store to a string it has done with;
+// close, read and seek go by the user data. Addresses of the plain disc (media 57290BAA, version 1).
+constexpr u32 jc2_kind_was[] = {0x894B2F5E}; // lbz r10,0x2F5E(r11)
+constexpr u32 jc2_open_name_was[] = {0x3D608303}, jc2_open_name_now[] = {0x9061009C};                             // stw r3,156(r1)
+constexpr u32 jc2_open_kind_was[] = {0x894B2F5E, 0x2B0A0000, 0x419A0218}, jc2_open_kind_now[] = {NOP, NOP, NOP};  // the branch to the disc's
+constexpr u32 jc2_open_miss_was[] = {0x38600017, 0x38210120}, jc2_open_miss_now[] = {0x8081009C, 0x48000008};     // lwz r4,156(r1); b 82680810
+constexpr u32 jc2_open_disc_was[] = {0x38C00001}, jc2_open_disc_now[] = {0x38C00000};                             // li r6,1 -> li r6,0
+constexpr u32 jc2_open_data_was[] = {0x93210074}, jc2_open_data_now[] = {0x933C0000};                             // stw r25,0(r28), r25 being 0
+constexpr u32 jc2_close_now[] = {0x7C8A2378}, jc2_read_now[] = {0x7CEA3B78}, jc2_seek_now[] = {0x7CAA2B78};       // mr r10 from r4, r7, r5
+constexpr code_site jc2_close_sites[] = {{0x8267A294, jc2_kind_was, jc2_close_now}};
+constexpr code_site jc2_file_sites[] = {
+    {0x826805DC, jc2_open_name_was, jc2_open_name_now}, {0x826805F0, jc2_open_kind_was, jc2_open_kind_now},
+    {0x82680804, jc2_open_miss_was, jc2_open_miss_now}, {0x82680848, jc2_open_data_was, jc2_open_data_now},
+    {0x82680860, jc2_open_disc_was, jc2_open_disc_now}, {0x826808F0, jc2_kind_was, jc2_read_now},
+    {0x82680A30, jc2_kind_was, jc2_seek_now},
+};
+constexpr title_fix jc2_fixes[] = {
+    {"a near move waits for the last far move's pieces of the world", jc2_sites},
+    {"a sound file is closed as the kind another thread's is", jc2_close_sites},
+    {"a sound file is opened and read as the kind another thread's is", jc2_file_sites},
+};
 
 struct title_entry {
     u32 id;
