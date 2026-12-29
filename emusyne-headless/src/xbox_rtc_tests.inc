@@ -162,14 +162,16 @@ int rtc_payload(void *ptr) {
         bw(10,0x23);bw(11,0x42);cpu.regs.F.IF=1;
         const u64 start=b.rtc.clock.epoch;
         const auto due=[&](u32 n){return start+u64((static_cast<unsigned __int128>(4*n)*XBOX::core::timing_hz+32767)/32768);};
-        const u64 target=due(4)+1'400; // the fourth handler's run, under one period
+        const u64 target=due(4)+1'400+2*960; // the fourth handler's run with its two RTC port accesses, under one period
+        // The accesses above were charged to the CPU (960 ns a legacy port's byte) with the machine at rest: its clock is ahead by them.
+        const u64 ahead=cpu.timestamp_cycles(cpu.cycles)*1000/733-b.master_cycles;
         b.run_cycles(target-b.master_cycles);
         u32 data[5];std::memcpy(data,b.ram_data()+0x310000,sizeof data);
         const u64 last_tsc=u64(data[1])|(u64(data[2])<<32);
         // Deadline quantization is bounded by a short real guest owner/handler;
         // expected wall-clock period comes directly from 32768/4 = 8192 Hz.
         // The TSC (733 MHz) as board time (ns), from the shared start at reset; about 100 cycles.
-        const u64 last=last_tsc*1000/733;
+        const u64 last=last_tsc*1000/733-ahead;
         if(data[0]!=4 || last<due(4) || last-due(4)>=137)
             std::printf("RTC CPU halted=%u irqs=%u last=%llu due=%llu late=%lld\n",halted,data[0],
                 (unsigned long long)last,(unsigned long long)due(4),(long long)(last-due(4)));

@@ -11,6 +11,7 @@
 #include "el1_host.h"
 #include "pc_el1.h"
 #include "raw_disc_source.h"
+#include <source_location>
 #include <cstdio>
 #include <charconv>
 #include <cstring>
@@ -1102,9 +1103,9 @@ i32 northbridge_test() {
     auto &b = *board;
     if (!pci_test(b)) return 1;
     u32 checks = 0;
-    const auto check = [&](bool good) {
+    const auto check = [&](bool good, const std::source_location &at = std::source_location::current()) {
         ++checks;
-        if (!good) std::printf("Xbox PCI check %u FAIL\n", checks);
+        if (!good) std::printf("Xbox PCI check %u FAIL (%s:%u)\n", checks, at.file_name(), static_cast<unsigned>(at.line()));
         return good;
     };
 
@@ -2799,7 +2800,9 @@ i32 device_write_test(bool native) {
     return good ? 0 : 1;
 }
 
-constexpr u32 mmio_clock_test_times[3] = {0xc0, 0x1a0, 0x2a0};
+// PTIMER counts at 233 MHz from bit 5 on: the loop's own cycles, and 70 counts for each read's 300 ns on the bus (xbox_bus.cpp).
+constexpr u32 mmio_clock_read = 70 << 5;
+constexpr u32 mmio_clock_test_times[3] = {0xc0 + mmio_clock_read, 0x1a0 + 2 * mmio_clock_read, 0x2a0 + 3 * mmio_clock_read};
 i32 mmio_clock_test(bool native) {
     system_config config{};
     config.pc_execution.native = native;

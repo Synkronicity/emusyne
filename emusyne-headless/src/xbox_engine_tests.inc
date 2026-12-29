@@ -14,7 +14,7 @@ template<class Check> bool gpu_engine_tests(XBOX::core &b,Check check) {
     b.gpu.pcrtc.pending=1;write(PCRTC_INTR_ENABLE,1);
     write(PMC_ENABLE,engine_mask&~engine_timer);
     if(!check(!b.gpu.ptimer.counter && !b.gpu.ptimer.pending && !b.gpu.ptimer.divisor && !b.gpu.ptimer.alarm_written &&
-              b.gpu_deadline()==u64(XBOX::core::timing_hz/60) && b.gpu.irq() && read(PMC_INTR)==pmc_pcrtc))return false;
+              b.gpu_deadline()==u64(XBOX::core::timing_hz*1001/60000) && b.gpu.irq() && read(PMC_INTR)==pmc_pcrtc))return false;
     if(!check(b.gpu.core_clock_hz()==233333333 && b.gpu.timer_clock_hz()==0 && read(PCRTC_INTR)==1))return false;
     read(0x9400);if(!check(b.refusal.valid))return false;b.stopped=b.refusal={}; // no timer clock: TIME_0 is refused
     write(0x9200,3);if(!check(b.refusal.valid && !b.gpu.ptimer.divisor))return false;b.stopped=b.refusal={};
