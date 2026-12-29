@@ -100,6 +100,7 @@ struct runtime {
     std::array<std::atomic<uint64_t>, 16> service_ticks{}, service_calls{}; // by VP
     std::atomic<uint64_t> remote_invalidations{}, remote_invalidations_alone{}; // alone: no other VP awake to stop
     std::atomic<uint64_t> flushed_inside{}, flushes_sent{}; // edits every VP saw by its flush vector; the vectors sent
+    std::atomic<uint64_t> edits_of_windows{}, edits_of_all{}; // edits that concern a window's users alone; every VP
     std::atomic<uint64_t> entry_flushes{};
     uint64_t service_flushes{};
 } state;
@@ -133,9 +134,13 @@ struct vp_slot {
     std::atomic<uint64_t> in_service{}, service_word{};
 };
 // The tables' generation each VP's TLB was last flushed at, by the VP itself or its thread's run loop (whp_flush_interrupt
-// writes it: a line of 64 bytes each).
+// writes it: a line of 64 bytes each), and the newest one it must have: an edit of a window that only some VPs use concerns
+// those (window_used).
 }
-struct alignas(64) flush_line { std::atomic<uint64_t> seen{}; };
+struct alignas(64) flush_line {
+    std::atomic<uint64_t> seen{}, needed{};
+    bool behind() const { return needed.load(std::memory_order_seq_cst) > seen.load(std::memory_order_seq_cst); }
+};
 static_assert(sizeof(flush_line) == 64);
 extern "C" {
 flush_line whp_flush_lines[max_vps];
@@ -582,13 +587,14 @@ bool holds_older(unsigned vp, uint64_t generation) {
     return s.running.load(std::memory_order_seq_cst) && whp_flush_lines[vp].seen.load(std::memory_order_seq_cst) < generation &&
            !s.sleeps_at_hlt.load(std::memory_order_seq_cst);
 }
+struct edit { uint64_t generation; uint32_t vps; };
 int host_remote_invalidate(void *opaque) {
-    const uint64_t generation = *static_cast<const uint64_t *>(opaque);
+    const auto [generation, vps] = *static_cast<const edit *>(opaque);
     const unsigned self = tl_vp;
     for (unsigned round = 0;; ++round) {
         bool waiting = false;
         for (unsigned v = 0; v < max_vps; ++v) {
-            if (v == self || !holds_older(v, generation)) continue;
+            if (v == self || !(vps >> v & 1) || !holds_older(v, generation)) continue;
             waiting = true;
             if (round % 64 == 0) WHvCancelRunVirtualProcessor(state.partition, v, 0);
         }
@@ -617,22 +623,20 @@ inline void flush_this_tlb() {
 }
 // This VP waits for the tables' lock, its interrupts off: it flushes itself for the holder's edit.
 void flush_while_waiting() {
-    if (tl_vp == ~0u) return;
-    std::atomic<uint64_t> &seen = whp_flush_lines[tl_vp].seen;
-    const uint64_t generation = state.tables.generation();
-    if (generation == seen.load(std::memory_order_relaxed)) return;
+    if (tl_vp == ~0u || !whp_flush_lines[tl_vp].behind()) return;
+    const uint64_t generation = state.tables.generation(); // (read before the flush: an edit after it asks again)
     flush_this_tlb();
-    seen.store(generation, std::memory_order_seq_cst);
+    whp_flush_lines[tl_vp].seen.store(generation, std::memory_order_seq_cst);
 }
 // The flush vector to each VP that may hold an older translation: whether all have flushed in time.
-bool flush_inside(uint64_t generation) {
+bool flush_inside(uint64_t generation, uint32_t vps) {
     // WHP_FLUSH_BY_STOP=1 (a test switch): every VP stopped, as before 2026-12-24.
     static const bool by_stop = test_env("WHP_FLUSH_BY_STOP") != nullptr;
     const bool inside = resident();
     if (by_stop || !apic.regs || !dynamic.hz || (inside && (tl_vp == ~0u || !vp_apics[tl_vp].configured))) return false;
     bool all = true;
     for (unsigned v = 0; v < max_vps; ++v) {
-        if (v == tl_vp || !holds_older(v, generation)) continue;
+        if (v == tl_vp || !(vps >> v & 1) || !holds_older(v, generation)) continue;
         if (!vp_apics[v].configured) { all = false; continue; }
         if (inside) send_vector(v, apic_flush_vector);
         else {
@@ -649,7 +653,7 @@ bool flush_inside(uint64_t generation) {
     if (!all) return false;
     for (const uint64_t since = __rdtsc(), patience = dynamic.hz / 50000;;) {
         bool waiting = false;
-        for (unsigned v = 0; v < max_vps && !waiting; ++v) waiting = v != tl_vp && holds_older(v, generation);
+        for (unsigned v = 0; v < max_vps && !waiting; ++v) waiting = v != tl_vp && (vps >> v & 1) && holds_older(v, generation);
         if (!waiting) break;
         if (__rdtsc() - since > patience) return false;
         YieldProcessor();
@@ -658,23 +662,47 @@ bool flush_inside(uint64_t generation) {
     return true;
 }
 
-void remote_invalidate(uint64_t generation, uint64_t steps) {
-    // An editor inside invalidated its own as it went: up to date again where it was before.
-    if (tl_vp != ~0u && resident())
-        if (std::atomic<uint64_t> &seen = whp_flush_lines[tl_vp].seen; seen.load(std::memory_order_relaxed) == generation - steps)
-            seen.store(generation, std::memory_order_seq_cst);
+// The guest's windows and the VPs that have used each (window_used), under the tables' lock. A guest thread's window is its own
+// VP's alone; with none named, a range is every VP's.
+constexpr uint32_t every_vp = ~0u;
+struct window_users {
+    uint64_t begin{}, end{};
+    uint32_t vps{};
+};
+std::array<window_users, 72> windows{};
+unsigned windows_known{}, windows_last{};
+std::array<uint32_t, 32> window_user_vps{}; // the VP of each user that has called
+uint32_t vps_using(uint64_t va, size_t bytes) {
+    const auto holds = [&](const window_users &w) { return va >= w.begin && va + bytes <= w.end; };
+    if (windows_last < windows_known && holds(windows[windows_last])) return windows[windows_last].vps;
+    for (unsigned i = 0; i < windows_known; ++i)
+        if (holds(windows[i])) return windows_last = i, windows[i].vps;
+    return every_vp;
+}
+
+void remote_invalidate(uint64_t generation, uint32_t vps) {
+    ++(vps == every_vp ? state.edits_of_all : state.edits_of_windows);
+    // Each VP it concerns told first what it must have: one asleep, or outside its run, looks at that as it wakes or enters. An
+    // editor inside invalidated its own as it went.
+    for (unsigned v = 0; v < max_vps; ++v) {
+        if (!(vps >> v & 1) || (v == tl_vp && resident())) continue;
+        auto &needed = whp_flush_lines[v].needed;
+        for (uint64_t was = needed.load(std::memory_order_relaxed); was < generation && !needed.compare_exchange_weak(was, generation, std::memory_order_seq_cst);) {}
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     // Only this VP (or none) running: nothing else holds a translation.
     const unsigned running = vps_running.load(std::memory_order_seq_cst);
     if (!running || (running == 1 && tl_vp != ~0u && vp_slots[tl_vp].running.load(std::memory_order_relaxed))) return;
     unsigned awake = 0;
-    for (unsigned v = 0; v < max_vps; ++v) awake += v != tl_vp && holds_older(v, generation);
+    for (unsigned v = 0; v < max_vps; ++v) awake += v != tl_vp && (vps >> v & 1) && holds_older(v, generation);
     if (!awake) {
         ++state.remote_invalidations_alone;
         return;
     }
-    if (flush_inside(generation)) return;
-    if (resident()) run_on_host(&host_remote_invalidate, &generation);
-    else host_remote_invalidate(&generation);
+    if (flush_inside(generation, vps)) return;
+    edit made{generation, vps};
+    if (resident()) run_on_host(&host_remote_invalidate, &made);
+    else host_remote_invalidate(&made);
 }
 
 // A VP's sleep: on its event until a wake or its deadline (the counter's, 0 none), on the host (a service from the VM).
@@ -1033,11 +1061,7 @@ inline void wake_translations() {
     vp_slot &s = vp_slots[tl_vp];
     if (!s.sleeps_at_hlt.load(std::memory_order_relaxed)) return;
     s.sleeps_at_hlt.store(false, std::memory_order_seq_cst);
-    const uint64_t generation = state.tables.generation();
-    std::atomic<uint64_t> &seen = whp_flush_lines[tl_vp].seen;
-    if (generation == seen.load(std::memory_order_relaxed)) return;
-    flush_this_tlb();
-    seen.store(generation, std::memory_order_seq_cst);
+    flush_while_waiting(); // (where another VP's edit it must see came meanwhile)
 }
 
 // What an interrupt does first: the translations of a VP it wakes, and a flush put off at a hlt (the run loop's).
@@ -2107,6 +2131,9 @@ bool initialize() {
         !add_memory(state.pool, pool_bytes, true) || !add_memory(state.arena, arena_bytes, true) ||
         !add_module(reinterpret_cast<void *>(&initialize))) { shutdown(); return false; }
     state.tables.remote_invalidate = &remote_invalidate;
+    // WHP_WINDOW_FLUSHES=0 (a test switch): an edit of a window flushes every VP.
+    const char *const by_window = test_env("WHP_WINDOW_FLUSHES");
+    if (!by_window || by_window[0] != '0') state.tables.users = &vps_using;
     state.tables.while_waiting = &flush_while_waiting;
     state.tables.after_release = &after_tables_release;
 
@@ -2687,10 +2714,9 @@ int enter(int (*fn)(void *), void *arg) {
         // Another VP, or the host, changed a present entry since this VP last ran: its TLB flushed (a CR3 write).
         // Marked running first: an edit after this look sees it running and waits for the next (remote_invalidate).
         // One asleep at its hlt looks at the generation itself as it wakes (wake_translations).
-        const uint64_t generation = state.tables.generation();
         if (vp_slots[vp].sleeps_at_hlt.load(std::memory_order_acquire)) {
             if (vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) vp_slots[vp].flush_on_wake.store(true, std::memory_order_release);
-        } else if (generation != whp_flush_lines[vp].seen.load(std::memory_order_relaxed) || vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) {
+        } else if (whp_flush_lines[vp].behind() || vp_slots[vp].flush_requested.exchange(false, std::memory_order_acq_rel)) {
             // Through the flush stub, inside: the VP's RIP pushed on its stack (its own memory, mapped).
             WHV_REGISTER_NAME names[]{WHvX64RegisterRip, WHvX64RegisterRsp};
             WHV_REGISTER_VALUE values[2]{};
@@ -2708,7 +2734,7 @@ int enter(int (*fn)(void *), void *arg) {
                 if (!ok(WHvSetVirtualProcessorRegisters(state.partition, vp, names, 2, values), "redirect VP to a TLB flush"))
                     return -1;
             }
-            whp_flush_lines[vp].seen.store(generation, std::memory_order_seq_cst);
+            whp_flush_lines[vp].seen.store(state.tables.generation(), std::memory_order_seq_cst); // (what is edited till here, the flush sees)
             ++state.entry_flushes;
         }
         vp_slots[vp].host_at.store(__LINE__);
@@ -2962,6 +2988,30 @@ int enter(int (*fn)(void *), void *arg) {
 }
 
 void hold_edits(bool on) { state.tables.hold(on); }
+void window_used(const void *address, size_t bytes, uint32_t users, uint32_t me) {
+    state.tables.hold(true);
+    const auto begin = reinterpret_cast<uintptr_t>(address);
+    window_user_vps[me & 31] = tl_vp == ~0u ? every_vp : 1u << tl_vp;
+    uint32_t vps = 0;
+    for (unsigned n = 0; n < 32; ++n)
+        if (users >> n & 1) vps |= window_user_vps[n];
+    unsigned i = 0;
+    while (i < windows_known && windows[i].begin != begin) ++i;
+    if (i < windows.size()) { // (else not known: every VP's)
+        if (i == windows_known) {
+            for (window_users &w : windows) // (one that was there before it, let go since)
+                if (w.begin < begin + bytes && begin < w.end) w = {};
+            windows[i] = {begin, begin + bytes, 0}, ++windows_known;
+        }
+        windows[i].vps = vps;
+        // What this VP's TLB holds of the window from before (only a walk ahead of its code can have put it there) goes.
+        if (users >> (me & 31) & 1) {
+            if (resident()) flush_this_tlb();
+            else if (tl_vp != ~0u) vp_slots[tl_vp].flush_requested.store(true, std::memory_order_release);
+        }
+    }
+    state.tables.hold(false);
+}
 vp_stats get_vp_stats() {
     return {state.flushed_inside.load(), state.remote_invalidations_alone.load(), state.remote_invalidations.load(), state.flushes_sent.load(), state.entry_flushes.load(), 0};
 }
@@ -3082,6 +3132,7 @@ bool shutdown() {
             (unsigned long long)state.fill_bytes, (unsigned long long)state.flushed_inside.load(), (unsigned long long)state.flushes_sent.load(),
             (unsigned long long)state.remote_invalidations.load(),
             (unsigned long long)state.remote_invalidations_alone.load());
+        std::fprintf(stderr, "[whp] edits flushed for: %llu a window's users, %llu every VP\n", (unsigned long long)state.edits_of_windows.load(), (unsigned long long)state.edits_of_all.load());
         std::fprintf(stderr, "[whp] large-leaf-installs=%llu large-leaf-splits=%llu\n",
             (unsigned long long)state.tables.large_leaf_installs(), (unsigned long long)state.tables.large_leaf_splits());
         for (size_t i = 0, n = lazy_count.load(std::memory_order_acquire); i != n; ++i) {
@@ -3094,6 +3145,9 @@ bool shutdown() {
         }
     }
     profile.close();
+    // The next VM's generations start anew, and it has no windows yet.
+    for (flush_line &l : whp_flush_lines) l.seen.store(0), l.needed.store(0);
+    windows_known = windows_last = 0;
     // Made again in place: the tables' lock and generation are atomics, which do not assign.
     state.~runtime();
     new (&state) runtime{};

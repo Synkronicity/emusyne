@@ -47,18 +47,16 @@ constexpr uint64_t nx = 1ull << 63;
 constexpr uint64_t accessed_dirty = (1ull << 5) | (1ull << 6);
 constexpr uint64_t large_page = 1ull << 7, large_bytes = 1ull << 21;
 
+}
 class tlb_updates {
-    bool resident_, full_, changed_{};
-    uint64_t steps_{};
-    bool &host_pending_;
-    std::atomic<uint64_t> &generation_;
-    void (*remote_invalidate_)(uint64_t, uint64_t);
-    uint64_t *held_steps_; // where a hold adds them up (null: none under way)
+    stage1_tables &tables_;
+    const uint64_t va_;
+    const size_t bytes_;
+    const bool resident_, full_, remote_;
+    bool changed_{}, lost_{};
 public:
-    tlb_updates(size_t bytes, bool resident, bool &host_pending, std::atomic<uint64_t> &generation,
-                void (*remote_invalidate)(uint64_t, uint64_t), uint64_t *held_steps)
-        : resident_(resident), full_(bytes > 16 * 4096), host_pending_(host_pending), generation_(generation),
-          remote_invalidate_(remote_invalidate), held_steps_(held_steps) {}
+    tlb_updates(stage1_tables &tables, uint64_t va, size_t bytes, bool resident, bool remote = true)
+        : tables_(tables), va_(va), bytes_(bytes), resident_(resident), full_(bytes > 16 * 4096), remote_(remote && tables.remote_invalidate) {}
     void replace(uint64_t &entry, uint64_t value, uint64_t va) {
         const uint64_t old = entry;
         const bool was_present = (old & 1) != 0;
@@ -69,12 +67,12 @@ public:
         // each VP flushes as it next enters (the generation). A right added needs neither (a stale entry's fault is
         // spurious and invalidates it); nor does an edit made with no remote invalidation (a VP's own guard page,
         // whose VP the caller flushes).
-        if (remote_invalidate_ && (!(value & 1) || ((old & 2) && !(value & 2)) || (!(old & nx) && (value & nx)) ||
+        if (remote_ && (!(value & 1) || ((old & 2) && !(value & 2)) || (!(old & nx) && (value & nx)) ||
                                    ((old ^ value) & (address_mask | large_page)))) {
-            ++steps_;
-            generation_.fetch_add(1, std::memory_order_acq_rel);
+            lost_ = true;
+            tables_.generation_.fetch_add(1, std::memory_order_acq_rel);
         }
-        if (!resident_) { host_pending_ = true; return; }
+        if (!resident_) { tables_.host_invalidation_pending_ = true; return; }
         if (full_) changed_ = true;
         else asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     }
@@ -84,11 +82,12 @@ public:
             uint64_t root;
             asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "=&r"(root) : : "memory");
         }
-        if (steps_ && held_steps_) *held_steps_ += steps_;
-        else if (steps_ && remote_invalidate_) remote_invalidate_(generation_.load(std::memory_order_acquire), steps_);
+        if (!lost_) return;
+        const uint32_t vps = tables_.users ? tables_.users(va_, bytes_) : ~0u;
+        if (tables_.held_) tables_.held_vps_ |= vps;
+        else tables_.remote_invalidate(tables_.generation_.load(std::memory_order_acquire), vps);
     }
 };
-}
 
 bool stage1_tables::valid_range(uint64_t va, size_t bytes) {
     return bytes && !((va | bytes) & 4095) && va < (1ull << 47) && bytes <= (1ull << 47) - va;
@@ -164,7 +163,7 @@ bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, b
                        bool resident, bool large_backing) {
     if (!valid_range(va, bytes) || (pa & 4095) || pa >= (1ull << 48) || bytes > (1ull << 48) - pa) return false;
     const stage1_lock held(*this);
-    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate, held_ ? &held_steps_ : nullptr);
+    tlb_updates updates(*this, va, bytes, resident);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, true, range_end);
@@ -203,7 +202,7 @@ bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, b
 bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident, bool remote) {
     if (!valid_range(va, bytes) || (writable && !readable)) return false;
     const stage1_lock held(*this);
-    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote ? remote_invalidate : nullptr, held_ ? &held_steps_ : nullptr);
+    tlb_updates updates(*this, va, bytes, resident, remote);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, false, range_end);
@@ -236,7 +235,7 @@ bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writa
 bool stage1_tables::unmap(uint64_t va, size_t bytes, bool resident) {
     if (!valid_range(va, bytes)) return false;
     const stage1_lock held(*this);
-    tlb_updates updates(bytes, resident, host_invalidation_pending_, generation_, remote_invalidate, held_ ? &held_steps_ : nullptr);
+    tlb_updates updates(*this, va, bytes, resident);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         auto *directory = directory_entry(address, false, range_end);
@@ -264,7 +263,7 @@ void stage1_tables::hold(bool on) {
     if (on) {
         stage1_lock held(*this);
         if (held.nested) return; // (one inside another ends with the first hold(false))
-        held_ = true, held_steps_ = 0, held_flags_ = held.flags;
+        held_ = true, held_vps_ = 0, held_flags_ = held.flags;
         held.keep();
         return;
     }
@@ -273,7 +272,7 @@ void stage1_tables::hold(bool on) {
     if (lock_.load(std::memory_order_relaxed) != teb || !held_) return;
     const stage1_lock held(*this, held_flags_, stage1_lock::adopt{});
     held_ = false;
-    if (const uint64_t steps = held_steps_; steps && remote_invalidate) remote_invalidate(generation_.load(std::memory_order_acquire), steps);
+    if (const uint32_t vps = held_vps_; vps && remote_invalidate) remote_invalidate(generation_.load(std::memory_order_acquire), vps);
 }
 
 bool stage1_tables::translate(uint64_t va, uint64_t &pa, uint64_t &flags) const {
