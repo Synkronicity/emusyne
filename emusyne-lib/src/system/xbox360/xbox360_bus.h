@@ -1344,10 +1344,14 @@ struct core final : jsm_system {
     // XBOX360_RT_STATS=N: every N frames, the wall time and machine time since the last line and the
     // share spent waiting idle.
     u64 rt_stats_every{}, rt_stats_counter{}, rt_stats_machine{}, rt_stats_wait{}, rt_stats_flips{}, rt_stats_fronts{}, rt_stats_shown{};
-    // XBOX360_HITCH_MS (real time; 100 by default, 0 off): each gap between the game's pictures (flips
-    // and resolves into the front buffer) that long or longer, logged as the next picture comes with the
-    // wall clock's time and what the machine did in it (the first 2000; rt_hitch).
-    u64 hitch_ns{100'000'000}, hitch_counter{}, hitch_pictures{}, hitch_machine{}, hitch_wait{}, hitch_lines{}, hitch_still{};
+    // XBOX360_HITCH_MS (real time; 100 by default, 0 off): each gap between the game's pictures that long or longer, logged at the
+    // end of the frame the next one comes in with the wall clock's time and what the machine did (the first 2000; rt_hitch). A gap
+    // runs from switch to switch by the host's clock (note_flip); in a game that makes none, from one frame's end with a resolve
+    // into the surface shown to the next's.
+    u64 hitch_ns{100'000'000}, hitch_counter{}, hitch_machine{}, hitch_wait{}, hitch_lines{}, hitch_still{};
+    std::atomic<u64> switch_at{}, switch_gap{};      // the last switch, and the longest gap between two since rt_hitch took it (ticks)
+    u64 hitch_at{}, hitch_switch{}, hitch_fronts{}; // the last picture's time, the last switch and the resolves seen
+    bool hitch_by_front{};                          // ... that picture was a resolve
     u64 hitch_render_busy{}, hitch_render_jobs{}, hitch_render_queue{}, hitch_holds{};
     u64 hitch_gpu{}, hitch_ring{}, hitch_ring_wait{}; // ... the host GPU's time, the ring's and its waits for the renderer
     std::array<u64, THREADS> hitch_run{}, hitch_cycles{};

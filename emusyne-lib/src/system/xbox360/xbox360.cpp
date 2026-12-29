@@ -504,7 +504,9 @@ void core::reset() {
     rt_stats_every = test_env("XBOX360_RT_STATS") ? std::strtoull(test_env("XBOX360_RT_STATS"), nullptr, 0) : 0;
     rt_stats_counter = rt_stats_machine = rt_stats_wait = 0;
     if (const char *hitch = test_env("XBOX360_HITCH_MS")) hitch_ns = std::strtoull(hitch, nullptr, 0) * 1'000'000ull;
-    hitch_counter = hitch_lines = 0;
+    hitch_counter = hitch_lines = hitch_at = hitch_switch = hitch_fronts = 0;
+    hitch_by_front = false;
+    switch_at.store(0, std::memory_order_relaxed), switch_gap.store(0, std::memory_order_relaxed);
     rt_suspended = false;
     if (real_time) real_time_start();
     quantum = test_env("XBOX360_QUANTUM") ? std::max<u64>(1024, std::strtoull(test_env("XBOX360_QUANTUM"), nullptr, 0)) : 65536;
@@ -3193,7 +3195,10 @@ void core::end_hold() {
     free_hold.store(false, std::memory_order_seq_cst);
     for (u32 t = 1; t < THREADS; ++t) free_wake(t);
     // The pause is not a gap between pictures.
-    if (hitch_counter) hitch_counter += static_cast<u64>(seconds * static_cast<double>(host_clock.counter_hz));
+    const u64 paused = static_cast<u64>(seconds * static_cast<double>(host_clock.counter_hz));
+    if (hitch_counter) hitch_counter += paused, hitch_at += paused;
+    if (hitch_switch) hitch_switch += paused;
+    if (switch_at.load(std::memory_order_relaxed)) switch_at.fetch_add(paused, std::memory_order_relaxed);
     hitch_still = 0;
     std::fprintf(stderr, "[xbox360] play after %.1f s paused at frame %llu\n", seconds, static_cast<unsigned long long>(hold_frame));
     for (u32 t = 1; t < THREADS; ++t) {
@@ -3744,6 +3749,12 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
         std::fprintf(stderr, "[flip] frame %llu: %s %08x%s by %s%d, %.2f ms after the vertical blank\n", static_cast<unsigned long long>(frames),
                      resolve ? "a resolve into the surface shown" : "surface", address, changed || resolve ? "" : " (the same)", tls_cpu ? "thread " : "the GPU ",
                      tls_cpu ? static_cast<int>(tls_cpu->regs.pir) : 0, (static_cast<double>(now) - static_cast<double>(blank)) / 3.2e6);
+    }
+    // The gap from the switch before, for rt_hitch (which looks at the display's frame ends alone).
+    if ((changed || resolve) && real_time && hitch_ns) {
+        const u64 at = host_clock.counter(), before = switch_at.exchange(at, std::memory_order_acq_rel);
+        if (before && at > before)
+            for (u64 had = switch_gap.load(std::memory_order_relaxed); had < at - before && !switch_gap.compare_exchange_weak(had, at - before, std::memory_order_relaxed);) {}
     }
     // XBOX360_FLIP_TIMES=1: each picture's flip by the host's counter (the vCPU sampler's clock, mach_absolute_time on macOS).
     static const bool flip_times = test_env("XBOX360_FLIP_TIMES") != nullptr;
@@ -6317,16 +6328,21 @@ void core::stall_stop() {
     }, this);
 }
 
-// A gap between the game's pictures of XBOX360_HITCH_MS or more, logged as the next comes (the scan-out's
-// frame ends, so to a 60th of a second): its wall-clock time and length, the machine's time in it, each
-// thread's share of it running guest code and its speed (cycles emulated, asleep at 3.2 GHz), the time
-// waiting idle or dropped behind the clock, and the render worker's time drawing, jobs, and hand-overs'
-// waits for room in its queue.
+// A gap between the game's pictures of XBOX360_HITCH_MS or more, logged at the end of the display's frame the next came in: its
+// wall-clock time and its length, from switch to switch by the host's clock. (Not from frame end to frame end: a game that
+// switches just after the vertical blank would seem to come a refresh late, then a refresh early, with no picture late.) Then what
+// was done from the frame's end after the picture before to this one's, whole refreshes: the machine's time, each thread's share of
+// it running guest code and its speed (cycles emulated, asleep at 3.2 GHz), the time waiting idle or dropped behind the clock, and
+// the render worker's time drawing, jobs, and hand-overs' waits for room in its queue.
 void core::rt_hitch(u64 now) {
-    const u64 pictures = perf_flips.load(std::memory_order_relaxed) + xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
-    if (pictures == hitch_pictures && hitch_counter) {
+    const u64 at = switch_at.load(std::memory_order_acquire);
+    const u64 fronts = xenos_gpu.cp.front_resolves.load(std::memory_order_relaxed);
+    const bool switched = at != hitch_switch;
+    // A resolve into the surface shown is a picture only where no switch has come for a second.
+    const bool resolved = !switched && fronts != hitch_fronts && (!at || (now > at && now - at > host_clock.counter_hz));
+    if (!switched && !resolved) {
         // A stall that goes on: said every 5 s, so a hang shows before (or without) the next picture.
-        const u64 seconds = (now - hitch_counter) / host_clock.counter_hz;
+        const u64 seconds = hitch_counter && now > hitch_at ? (now - hitch_at) / host_clock.counter_hz : 0;
         if (seconds >= 5 && seconds / 5 > hitch_still && hitch_lines < 2000) {
             hitch_still = seconds / 5;
             ++hitch_lines;
@@ -6344,7 +6360,11 @@ void core::rt_hitch(u64 now) {
     const u64 gpu = xenos_gpu.cp.renderer.gpu_busy ? xenos_gpu.cp.renderer.gpu_busy(xenos_gpu.cp.renderer.context) : 0;
     const u64 ring = xenos_gpu.cp.run_ticks.load(std::memory_order_relaxed), ring_wait = xenos_gpu.cp.renderer_ticks.load(std::memory_order_relaxed);
     const double hz = static_cast<double>(host_clock.counter_hz);
-    const u64 gap = hitch_counter ? static_cast<u64>(static_cast<double>(now - hitch_counter) / hz * 1e9) : 0;
+    const u64 came = switched ? at : now;
+    // (Taken only with its switch: one that comes between the two reads is said a frame later, not lost.)
+    const u64 longest = switch_gap.exchange(0, std::memory_order_relaxed);
+    const u64 ticks = switched && !hitch_by_front ? longest : came > hitch_at ? came - hitch_at : 0;
+    const u64 gap = hitch_counter ? static_cast<u64>(static_cast<double>(ticks) / hz * 1e9) : 0;
     // XBOX360_HITCH_FROM=frame: none before it, and 20,000 lines in place of 2,000.
     static const u64 hitch_from = test_env("XBOX360_HITCH_FROM") ? std::strtoull(test_env("XBOX360_HITCH_FROM"), nullptr, 0) : 0;
     if (hitch_counter && gap >= hitch_ns && frames >= hitch_from && hitch_lines < (hitch_from ? 20000u : 2000u)) {
@@ -6352,9 +6372,9 @@ void core::rt_hitch(u64 now) {
         char stamp[16];
         wall_stamp(stamp);
         const double wall = static_cast<double>(now - hitch_counter) / hz;
-        std::fprintf(stderr, "[xbox360 hitch] %s frame %llu: no picture for %.0f ms; machine %.0f ms, idle %.0f ms; render %.0f ms "
+        std::fprintf(stderr, "[xbox360 hitch] %s frame %llu: no picture for %.0f ms%s; in the %.0f ms of whole frames: machine %.0f ms, idle %.0f ms; render %.0f ms "
                              "busy, %llu jobs, %.0f ms queue waits, ring put off %llu times; threads busy/GHz",
-                     stamp, static_cast<unsigned long long>(frames), wall * 1e3, static_cast<double>(machine_cycles - hitch_machine) / 3.2e6,
+                     stamp, static_cast<unsigned long long>(frames), static_cast<double>(gap) / 1e6, switched ? "" : " (by the frames' ends)", wall * 1e3, static_cast<double>(machine_cycles - hitch_machine) / 3.2e6,
                      static_cast<double>(rt_wait_ticks - hitch_wait) / hz * 1e3,
                      static_cast<double>(busy - hitch_render_busy) / 1e6, static_cast<unsigned long long>(jobs - hitch_render_jobs),
                      static_cast<double>(queue - hitch_render_queue) / 1e6,
@@ -6370,7 +6390,10 @@ void core::rt_hitch(u64 now) {
     hitch_ring = ring;
     hitch_ring_wait = ring_wait;
     hitch_counter = now;
-    hitch_pictures = pictures;
+    hitch_at = came;
+    hitch_switch = at;
+    hitch_fronts = fronts;
+    hitch_by_front = !switched;
     hitch_machine = machine_cycles;
     hitch_wait = rt_wait_ticks;
     hitch_render_busy = busy;
