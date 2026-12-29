@@ -8,6 +8,7 @@
 #include <deque>
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -84,6 +85,10 @@ struct core {
     std::string shader_pack_folder;
     // Draws whose pipelines are not built yet are left out until they are, nothing waiting ("xbox360_unready_draws").
     std::atomic<bool> leave_out_unready{false};
+    // Bytes the machine's drives have put into RAM since power-on: a game that loads (the host renderer's look for programs,
+    // xenos_shader_scan.h). ram_moves: held while RAM is made anew, and by a host thread that reads it on its own account.
+    std::atomic<u64> drives_read{0};
+    std::mutex ram_moves;
     // For a frontend's metrics, read from its own thread: draws and resolves recorded, and the
     // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
     // machine at each frame's scan-out): the guest's frames, as its Present lands there.

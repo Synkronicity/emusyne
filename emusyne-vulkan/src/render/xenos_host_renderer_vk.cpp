@@ -1,8 +1,23 @@
 #include "render/xenos_host_renderer_vk.h"
 
 #ifdef JSM_VULKAN
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <cstdio>
@@ -72,7 +87,71 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         present_sequence = published_sequence = 0;
         flips_wanted.clear();
     }
+    if (const char *scan = test_env("XBOX360_SHADER_SCAN"); !scan || scan[0] != '0') program_watcher.start(core, worker->settled_renderer());
     return true;
+}
+
+void xenos_host_renderer::program_watch::start(X::core &cp, xenos_renderer &renderer) {
+    quit = false;
+    thread = std::thread([this, &cp, &renderer] {
+#if defined(__APPLE__)
+        pthread_setname_np("xenos-programs");
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#elif defined(__linux__)
+        pthread_setname_np(pthread_self(), "xenos-programs");
+        setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#elif defined(_WIN32)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        using clock = std::chrono::steady_clock;
+        constexpr u64 PIECE = 4u << 20, ENOUGH = 256u << 10; // bytes looked at in one go; bytes read that make a pass worth while
+        constexpr auto LEAST = std::chrono::seconds(2), MOST = std::chrono::seconds(60), REST = std::chrono::seconds(5);
+        X::shader_scan scan;
+        u64 scanned_at = 0, last_read = 0;
+        auto next = clock::now(), read_at = next;
+        clock::duration interval = LEAST;
+        for (;;) {
+            {
+                std::unique_lock guard(lock);
+                if (wake.wait_for(guard, std::chrono::milliseconds(250), [this] { return quit; })) return;
+            }
+            const auto now = clock::now();
+            const u64 read = cp.drives_read.load(std::memory_order_relaxed);
+            if (read != last_read) {
+                if (now - read_at > REST) interval = LEAST, next = std::min(next, now + LEAST);
+                last_read = read, read_at = now;
+            }
+            if (read - scanned_at < ENOUGH || now < next) continue;
+            scanned_at = read;
+            std::vector<X::found_program> found;
+            clock::duration busy{};
+            for (bool done = false; !done;) {
+                const auto from = clock::now();
+                {
+                    const std::lock_guard still(cp.ram_moves);
+                    if (!cp.port.ram) break;
+                    done = scan.step(cp.port.ram, cp.port.ram_size, PIECE, found);
+                }
+                busy += clock::now() - from;
+                std::unique_lock guard(lock);
+                if (wake.wait_for(guard, std::chrono::milliseconds(2), [this] { return quit; })) return;
+            }
+            const bool any = !found.empty();
+            renderer.programs_found(std::move(found), static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(busy).count()));
+            interval = any ? clock::duration(LEAST) : std::min<clock::duration>(interval * 2, MOST);
+            next = clock::now() + interval;
+        }
+    });
+}
+
+void xenos_host_renderer::program_watch::stop() {
+    if (!thread.joinable()) return;
+    {
+        const std::lock_guard guard(lock);
+        quit = true;
+    }
+    wake.notify_all();
+    thread.join();
 }
 
 void xenos_host_renderer::flip_stats::print(const char *when) {
@@ -556,6 +635,7 @@ void xenos_host_renderer::detach() {
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(presented_from_gpu.load(std::memory_order_relaxed)));
     film_end();
     flip_times.print(" (at the end)");
+    program_watcher.stop();
     if (cp) cp->renderer = {};
     cp = nullptr;
     worker.reset();

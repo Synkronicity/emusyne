@@ -423,6 +423,7 @@ set(SOURCE_LIST
         "src/system/xbox360/xenos_edram.cpp"
         "src/system/xbox360/xenos_ucode.cpp"
         "src/system/xbox360/xenos_draw.cpp"
+        "src/system/xbox360/xenos_shader_scan.cpp"
         "src/system/xbox360/xenos_dump.cpp"
         "src/system/xbox360/xenos_export.cpp"
         "src/system/xbox360/xenos_texture.cpp"

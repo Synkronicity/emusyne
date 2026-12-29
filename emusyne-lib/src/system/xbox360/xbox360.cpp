@@ -325,7 +325,7 @@ void core::reset() {
         std::memset(ram, 0, RAM_SIZE);
         PPC::host_mmu::invalidate_all();
         PPC::host_mmu::invalidate_all_code();
-    } else if (!take_ram_into_layer()) {
+    } else if (const std::lock_guard moved(xenos_gpu.cp.ram_moves); !take_ram_into_layer()) {
         ram_owned.reset(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
         ram = ram_owned.get();
     }
