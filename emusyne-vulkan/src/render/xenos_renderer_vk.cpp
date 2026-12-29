@@ -4740,10 +4740,11 @@ void xenos_renderer::say_links() {
     if (link_draws != link_said_draws) {
         char stamp[16];
         wall_stamp(stamp);
-        std::fprintf(stderr, "[xenos] %s the last minute's draws on linked pipelines: %llu, of %llu commands\n", stamp,
-                     static_cast<unsigned long long>(link_draws - link_said_draws), static_cast<unsigned long long>(link_commands - link_said_commands));
+        std::fprintf(stderr, "[xenos] %s the last minute's draws on linked pipelines: %llu, %llu of them on open ones, of %llu commands\n", stamp,
+                     static_cast<unsigned long long>(link_draws - link_said_draws), static_cast<unsigned long long>(open_draws - open_said_draws),
+                     static_cast<unsigned long long>(link_commands - link_said_commands));
     }
-    link_said = now, link_said_draws = link_draws, link_said_commands = link_commands;
+    link_said = now, link_said_draws = link_draws, open_said_draws = open_draws, link_said_commands = link_commands;
 }
 
 bool xenos_renderer::filterable(VkFormat format) {

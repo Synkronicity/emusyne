@@ -83,7 +83,8 @@ private:
     // The game's shader programs looked for in its memory while it loads (xenos_shader_scan.h), on a low-priority thread of its
     // own, and handed to the renderer (xenos_renderer::programs_found) before the game draws with them. A pass over RAM follows
     // what the drives read, never the clock alone: the next one 2 s later at the earliest, twice as long after each that
-    // found nothing, a minute at most; and 2 s again once the drives have rested. XBOX360_SHADER_SCAN=0: off.
+    // found nothing, a minute at most; and 2 s again once the drives have rested. Only where the renderer builds what is found
+    // (wants_programs). XBOX360_SHADER_SCAN=0: off; 1: wherever, to count them.
     struct program_watch {
         std::thread thread;
         std::mutex lock;

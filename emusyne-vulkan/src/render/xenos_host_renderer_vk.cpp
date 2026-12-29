@@ -87,7 +87,8 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         present_sequence = published_sequence = 0;
         flips_wanted.clear();
     }
-    if (const char *scan = test_env("XBOX360_SHADER_SCAN"); !scan || scan[0] != '0') program_watcher.start(core, worker->settled_renderer());
+    if (const char *scan = test_env("XBOX360_SHADER_SCAN"); scan ? scan[0] != '0' : worker->settled_renderer().wants_programs())
+        program_watcher.start(core, worker->settled_renderer());
     return true;
 }
 

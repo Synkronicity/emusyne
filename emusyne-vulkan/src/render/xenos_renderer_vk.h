@@ -24,6 +24,7 @@
 #include <vulkan/vulkan.h>
 
 #include "helpers/int.h"
+#include "helpers/test_env.h"
 #include "render/fence_watch.h"
 #include "render/render_worker.h"
 #include "render/xenos_recorder_vk.h"
@@ -467,7 +468,7 @@ private:
     u64 batch_builds{}; // pack_builds() as the batch began: a whole pipeline takes a linked one's place at a batch's first draw with it, not later
     u64 links_made{}, link_ns{}, link_draws{}, link_plain_draws{}, links_without{};
     // A line a minute while draws use linked pipelines: how many did, of how many commands (the batches' sizes: no count at a draw).
-    u64 link_commands{}, link_said_draws{}, link_said_commands{};
+    u64 link_commands{}, link_said_draws{}, open_said_draws{}, link_said_commands{};
     std::chrono::steady_clock::time_point link_said{};
     void say_links();
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
@@ -1563,6 +1564,12 @@ public:
     // `busy_ns` the pass's own time. Known until now for the report alone: how many of the programs whose pipelines a draw asked
     // for first were found before it, and how long before.
     void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, u64 busy_ns);
+    // Whether it builds any of them: their open halves with open_states (XBOX360_SHADERS_AHEAD=0: not), the long ones' general
+    // variants without (=1 alone). Looking for them reads all of RAM again and again while a game loads.
+    [[nodiscard]] bool wants_programs() const {
+        const char *e = test_env("XBOX360_SHADERS_AHEAD");
+        return e ? *e != '0' : open_states != 0;
+    }
     // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
     bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;

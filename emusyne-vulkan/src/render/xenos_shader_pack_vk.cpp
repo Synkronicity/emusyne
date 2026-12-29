@@ -1428,11 +1428,8 @@ void xenos_renderer::build_open_ahead() {
 
 void xenos_renderer::build_ahead() {
     if (!early.fresh.load(std::memory_order_acquire) || !pack) return;
-    static const bool on = [] {
-        const char *e = test_env("XBOX360_SHADERS_AHEAD");
-        return e ? *e != '0' : false;
-    }();
-    if (open_states && (on || !test_env("XBOX360_SHADERS_AHEAD"))) return build_open_ahead();
+    static const bool on = wants_programs();
+    if (open_states && on) return build_open_ahead();
     shader_pack &p = *pack;
     std::vector<decltype(early.to_build)::value_type> some;
     {
