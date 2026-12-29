@@ -401,6 +401,20 @@ private:
     bool open_given{};
     recipe open_state;
     u64 open_draws{};
+    // An open pixel half linked with the interpreter's vertex half (open_mixed): a vertex program not built yet, of a pixel program
+    // that is, runs its few vertices from its steps while every pixel is compiled code's. Direct3D writes the vertices' layout into
+    // a vertex program as it binds it, so none of them can be built from the game's memory before its draw as the pixel programs
+    // are (build_open_ahead). The recipe's vertex program is 0. XBOX360_MIXED=0 (tests'): none.
+    bool open_mixed{};
+    bool mixed_given{}; // beside open_given
+    u64 mixed_draws{};
+    [[nodiscard]] static recipe mixed_of(recipe open) {
+        open.vs = 0;
+        if (open.prim == 8) open.prim = 4; // (a push constant tells the interpreter's of a rectangle list)
+        return open;
+    }
+    // The open halves' layout is the interpreter's: the draw's own sets, its steps' and the longer push constants.
+    [[nodiscard]] VkPipelineLayout open_layout() const { return interp_layout ? interp_layout : layout; }
     // For a draw past the interpreter's bound, which has to wait: its own or the general one, whichever is there first. Null
     // where the general one is no sooner to be had than its own. Metal keeps what it compiled of a shader: the general one in one
     // more state is a few ms there, its own with a new module 100-200.
@@ -572,9 +586,13 @@ private:
         struct program {
             std::shared_ptr<XBOX360::XENOS::shader> ps;
             u32 interpolators{}, param_gen{};
-            bool several{}; // colour outputs
+            u32 outputs{}; // its colour outputs' number, one at least (what an unwritten target takes)
+            [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
+        // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
+        std::array<std::vector<program>, 5> all;
+        std::array<bool, 5> again{};
         std::atomic<bool> fresh{};
         u64 queued{}, taken{};
         std::unordered_set<u64> keys; // their pipelines'
@@ -585,6 +603,18 @@ private:
         u64 best{};
     } long_states_of[2];
     void note_long_state(const recipe &r);
+    // What targets the game draws into, by their number: their formats and samples, the likeliest first. A program found in memory
+    // is built as its open variant (open_of), which needs no more of a draw than that, for the first SETS_AHEAD of them: by eleven
+    // games' lists 91 in a hundred of a game's pixel programs draw into one of those three (Fable II: 84), 44 to 95 into the first.
+    struct target_set {
+        u32 msaa{};
+        std::array<u32, 4> color{};
+        u32 times{};
+    };
+    std::array<std::vector<target_set>, 5> target_sets;
+    static constexpr size_t SETS_AHEAD = 3;
+    void note_targets(const recipe &r);
+    void build_open_ahead();
     // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
     // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
     // has the driver's own cache of its code. Not in the pack: they are found again.
@@ -662,6 +692,13 @@ private:
     // Nor does a draw wait longer than the interpreter would take over it (its cost at INTERP_UNIT_NS a unit): it is interpreted
     // then. With the driver's cache empty a half takes up to 1.3 s there, and waiting for every one lost 6.5 s of a first start.
     static constexpr u64 INTERP_BATCH_LINKED = 16'000'000, INTERP_UNIT_NS = 3;
+    // That is a rule for what fills its scissor, a quad or two, as the cost supposes. An object of a scene (more vertices) covers a
+    // small part of it and never waits: a slow draw is better than none (the owner). Counted in full, single objects waited 100-300 ms
+    // for their halves, most to be interpreted after all: a first visit to Rise of the Tomb Raider's ridge on a Steam Deck lost
+    // 7.6 s of pictures with a sixteenth of the cost counted, 3.2 s with no object waiting, and the GPU was never behind. Its full
+    // cost still divides a batch into parts, and past INTERP_OBJECT_PART times the bound of one draw alone it waits as before, a
+    // whole screen's worth of the longest shaders: the driver resets a GPU that is held for 10 s.
+    static constexpr u32 INTERP_OBJECT_VERTICES = 12, INTERP_OBJECT_PART = 4;
     u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();

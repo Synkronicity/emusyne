@@ -1406,6 +1406,10 @@ bool xenos_renderer::setup(vk_context *context) {
         interp_teardown();
         interp_mode = 0;
     }
+    open_mixed = open_states == 1 && interp_mode == 1 && interp_layout && interp_vs && [] {
+        const char *e = test_env("XBOX360_MIXED");
+        return !e || *e != '0';
+    }();
     // The compute passes over resolve destinations' GPU copies: storage buffers only.
     const auto compute = [&](const u32 *code, size_t code_bytes, u32 buffers, u32 push_bytes, VkDescriptorSetLayout &set_out,
                              VkPipelineLayout &layout_out, VkPipeline &pipeline_out) {
@@ -2099,8 +2103,9 @@ void xenos_renderer::teardown() {
                              "variant, %llu draws with one\n", static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(stand_in_asked),
                      static_cast<unsigned long long>(stand_in_draws));
     if (open_draws)
-        std::fprintf(stderr, "[xenos renderer] open variants, one a program with its state set at the draw: %llu halves queued as the pack opened, %llu draws with one\n",
-                     static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(open_draws));
+        std::fprintf(stderr, "[xenos renderer] open variants, one a program with its state set at the draw: %llu halves queued as the pack opened, %llu draws with one, "
+                             "%llu of them with their vertices interpreted\n",
+                     static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(open_draws), static_cast<unsigned long long>(mixed_draws));
     print_early();
     if (!device) return;
     submit_stop();
@@ -4018,13 +4023,12 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass, rounds);
     const u64 key = r.key();
     pipeline_not_ready = false;
-    open_given = false;
+    open_given = mixed_given = false;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     // Built ahead by the shader pack's threads (from an earlier run's pack, or this batch's lookahead,
     // whose recipe the pack keeps now).
     const bool async = pipeline_async && async_pipelines && pack && !r.wire;
     bool not_ready = false;
-    if (!r.wire) program_asked(*c.vs), program_asked(*c.ps);
     if (fast_linking && async) {
         const auto at = linked.find(key);
         if (fast_linking == 1 && (at == linked.end() || at->second.seen != batch_builds)) {
@@ -4039,6 +4043,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
             if (at->second.open) ++open_draws, open_given = true, open_state = r;
             return at->second.p;
         }
+        program_asked(*c.vs), program_asked(*c.ps);
         pack_ahead(c, in_pass, rounds); // the whole one queued where the pack does not know it, its halves in front of everything
         pack_note(r, *c.vs, *c.ps);
         if (open_states) {
@@ -4049,6 +4054,16 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
                 open_given = true, open_state = r;
                 linked[key] = {p, batch_builds, true};
                 return p;
+            }
+            // Its pixel half alone is there: the interpreter runs its vertices until the other is.
+            if (open_mixed) {
+                const recipe mixed = mixed_of(open);
+                u32 first, count, weight;
+                if (const VkPipeline p = linked_pipeline(mixed, mixed.key(), true); p && interp_program(*c.vs, first, count, weight)) {
+                    ++link_draws, ++open_draws, ++mixed_draws;
+                    open_given = mixed_given = true, open_state = r;
+                    return p;
+                }
             }
             ++links_without;
             pipeline_not_ready = true;
@@ -4084,6 +4099,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         pipeline_not_ready = true;
         return VK_NULL_HANDLE;
     }
+    if (!r.wire) program_asked(*c.vs), program_asked(*c.ps);
     // Its tests early: the pipeline without them draws the same pixels (the tests after the shader). Where that one is at
     // hand (a pack of before the early tests holds it) it draws until its own is built, with no moment's wait for that.
     VkPipeline plain_pipeline = VK_NULL_HANDLE;
@@ -4670,7 +4686,7 @@ VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule
         case EXPORT: return VK_NULL_HANDLE;
     }
     if (module) gi.stageCount = 1, gi.pStages = &stage;
-    if (which != VERTEX_INPUT) gi.layout = layout, gi.renderPass = pass;
+    if (which != VERTEX_INPUT) gi.layout = r.depth_export & OPEN_STATE ? open_layout() : layout, gi.renderPass = pass;
     VkPipeline p{};
     return vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
 }
@@ -4709,7 +4725,7 @@ VkPipeline xenos_renderer::link_halves(const recipe &r, VkRenderPass pass, u32 u
     if (!parts[0] || !parts[3]) return VK_NULL_HANDLE;
     VkPipelineLibraryCreateInfoKHR from{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, nullptr, 4, parts};
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &from};
-    gi.layout = layout;
+    gi.layout = r.depth_export & OPEN_STATE ? open_layout() : layout;
     VkPipeline p{};
     if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS || !p) return VK_NULL_HANDLE;
     ++links_made;
@@ -6722,11 +6738,14 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, u64 b
         if (early.known.emplace(X::shader_hash(p.pixel, p.words), now).second) {
             early.pixel += p.pixel;
             // (Three words an instruction, about: only those that may be long are parsed.)
-            if (!p.pixel || !general_mode() || p.words.size() < 2 * GENERAL_STEPS) continue;
+            // With open_states every program's.
+            if (!p.pixel || !general_mode() || (!open_states && p.words.size() < 2 * GENERAL_STEPS)) continue;
             const auto ps = X::parse_shader(true, p.words);
-            if (!ps->parsed || !has_general(*ps)) continue;
+            if (!ps->parsed || (!open_states && !has_general(*ps))) continue;
             early.to_build.push_back({ps, std::min(16u, ((p.program_control >> 8) & 0x3f) + 1),
-                                      (p.program_control >> 18) & 1 ? (p.context_misc >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN, (p.outputs & (p.outputs - 1)) != 0});
+                                      (p.program_control >> 18) & 1 ? (p.context_misc >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN,
+                                      std::clamp<u32>(static_cast<u32>(std::popcount(p.outputs)), 1, 4)});
+            if (open_states) early.all[early.to_build.back().outputs].push_back(early.to_build.back());
             early.fresh.store(true, std::memory_order_release);
         }
 }
@@ -6753,7 +6772,10 @@ void xenos_renderer::print_early() {
                  static_cast<double>(early.busy_ns) / 1e6 / static_cast<double>(early.passes), static_cast<double>(early.most_ns) / 1e6,
                  static_cast<unsigned long long>(early.asked_pixel), a.size(), at(.5), at(.1), static_cast<unsigned long long>(early.asked_vertex),
                  static_cast<unsigned long long>(early.known_vertex));
-    if (early.queued)
+    if (early.queued && open_states)
+        std::fprintf(stderr, "[xenos] found programs' open halves queued before a draw asked for them: %llu, for the %zu likeliest target sets of their number of outputs\n",
+                     static_cast<unsigned long long>(early.queued), SETS_AHEAD);
+    else if (early.queued)
         std::fprintf(stderr, "[xenos] long programs built before a draw asked for them: %llu asked for, %zu waiting for a state to be drawn in, %llu taken by a draw as they were\n",
                      static_cast<unsigned long long>(early.queued), early.to_build.size(), static_cast<unsigned long long>(early.taken));
 }
@@ -6934,7 +6956,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     bool batch_done = false;
     // Its further parts submitted so far (INTERP_BOUND); its interpreted draws' cost, in the part being recorded and in all.
     u32 parts = 0;
-    u64 interp_cost = 0, interp_cost_all = 0;
+    u64 interp_cost = 0, interp_cost_all = 0, interp_cost_quads = 0;
+    // XBOX360_OBJECTS_WAIT=1 (tests'): an object past the batch's bound waits for its halves like a quad.
+    static const bool objects_wait = test_env("XBOX360_OBJECTS_WAIT") != nullptr;
     // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
     u32 left_wait_ms = left_out_wait_ms;
     std::vector<u8> may_leave;
@@ -10299,7 +10323,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         pipeline_async = true;
         pipeline_not_ready = false;
         leaving_out = !may_leave.empty() && may_leave[n];
-        open_given = false; // (pipeline() says so of what it gives; not of `ahead`'s)
+        open_given = mixed_given = false; // (pipeline() says so of what it gives; not of `ahead`'s)
         bool rounds = depth_rounds(c, zt);
         VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] && !rounds ? ahead[n] : pipeline(c, interpolators, param_gen, error, nullptr, rounds);
         pipeline_async = false;
@@ -10330,6 +10354,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u64 across = std::min<u64>((br & 0x7fff) > (tl & 0x7fff) ? (br & 0x7fff) - (tl & 0x7fff) : 0, c.reg(CTX::RB_SURFACE_INFO) & 0x3fff);
                 const u64 down = ((br >> 16) & 0x7fff) > ((tl >> 16) & 0x7fff) ? ((br >> 16) & 0x7fff) - ((tl >> 16) & 0x7fff) : 0;
                 const u64 cost = std::min<u64>(across * down, 2621440) * interp_weights[1] + u64{c.initiator >> 16} * interp_weights[0];
+                const bool object = fast_linking && (c.initiator & 0x3f) != 8 && (c.initiator >> 16) > INTERP_OBJECT_VERTICES && !objects_wait;
                 static const u64 bound = [] {
                     const char *e = std::getenv("XBOX360_INTERP_BOUND");
                     return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
@@ -10339,13 +10364,13 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     interpreted = false;
                     own_pipeline = VK_NULL_HANDLE;
                     pipeline_not_ready = true;
-                } else if (const VkPipeline linked_now = fast_linking && interp_mode == 1 && interp_cost_all + cost > INTERP_BATCH_LINKED
+                } else if (const VkPipeline linked_now = !object && fast_linking && interp_mode == 1 && interp_cost_quads + cost > INTERP_BATCH_LINKED
                                                              ? linked_waited(c, interpolators, param_gen, nullptr, rounds, std::max<u64>(cost * INTERP_UNIT_NS, 1))
                                                              : VK_NULL_HANDLE) {
                     interpreted = false;
                     own_pipeline = linked_now;
                     waited_linked = true;
-                } else if (bound && cost > 4 * bound) {
+                } else if (bound && cost > 4 * bound * (object ? INTERP_OBJECT_PART : 1)) {
                     // Alone four times the bound: not the interpreter's. Its own pipeline is built here, or waited for where a
                     // compile thread has begun it.
                     const auto from = std::chrono::steady_clock::now();
@@ -10395,6 +10420,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         ++job_now.parts;
                     }
                     interp_cost += cost, interp_cost_all += cost;
+                    if (!object) interp_cost_quads += cost;
                 }
             }
         }
@@ -10908,10 +10934,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // one is at hand; else this once as it is.
         if (!rounds && !interpreted && depth_rounds(c, zt)) {
             pipeline_async = true;
-            const bool open = open_given;
+            const bool open = open_given, mixed = mixed_given;
             const recipe state = open ? open_state : recipe{};
             if (const VkPipeline q = pipeline(c, interpolators, param_gen, error, nullptr, true)) p = own_pipeline = q, rounds = true;
-            else if (open) open_given = true, open_state = state;
+            else if (open) open_given = true, mixed_given = mixed, open_state = state;
             pipeline_async = false;
         } else if (!rounds && interpreted && depth_rounds(c, zt)) {
             bool waiting = false;
@@ -10960,6 +10986,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // The interpreter's layout: the draw's two sets, the steps (set 2).
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 0, 2, sets, 1, &constants_offset);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);
+        } else if (open_given) {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, open_layout(), 0, 2, sets, 1, &constants_offset);
+            if (mixed_given) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);
         } else {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 1, &constants_offset);
         }
@@ -11043,6 +11072,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             ip.inputs[0] = interpolators;
             ip.inputs[1] = param_gen;
             ip.inputs[2] = kills_here ? 1u : 0u;
+            vkCmdPushConstants(cb, interp_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ip, &ip);
+        } else if (open_given && interp_layout) {
+            interp_push_block ip{};
+            ip.draw = push;
+            u32 weight;
+            if (mixed_given) interp_program(*c.vs, ip.program[0], ip.program[1], weight);
             vkCmdPushConstants(cb, interp_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ip, &ip);
         } else {
             vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof push, &push);
