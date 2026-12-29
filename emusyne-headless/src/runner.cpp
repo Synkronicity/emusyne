@@ -352,6 +352,37 @@ i32 run_game(const run_config &input_config)
     headless_machine_owner machine = construct_headless_machine(cfg);
     jsm_system *sys = machine.system(); // also calls describe_io()
     if (!sys) { printf("new_system failed\n"); return 1; }
+#if EMUSYNE_HAS_CORE(xbox)
+    // XBOX_CODE_LIST=file: the title's code list (X86::look_ahead), read before the machine runs and written back once it has.
+    struct xbox_code_list {
+        XBOX::core *board{};
+        std::string path;
+        ~xbox_code_list() {
+            if (!board) return;
+            const auto &a = board->cpu.ahead;
+            std::fprintf(stderr, "[xbox] code list: %zu places given, %llu units made ahead in %.1f ms, %llu known, %zu left, %zu without their "
+                                 "bytes, gone through again %u times; %zu made in play\n", a.given.size(), static_cast<unsigned long long>(a.made), static_cast<f64>(a.ns) / 1e6,
+                         static_cast<unsigned long long>(a.known), a.list.size() - a.at, a.later.size(), a.passes, a.met.size());
+            const std::vector<u8> bytes = board->code_list();
+            if (bytes.empty()) return;
+            if (std::FILE *f = std::fopen(path.c_str(), "wb")) {
+                std::fwrite(bytes.data(), 1, bytes.size(), f);
+                std::fclose(f);
+            }
+        }
+    } code_list;
+    if (const char *path = test_env("XBOX_CODE_LIST"); path && *path && cfg.kind == jsm::XBOX) {
+        code_list.board = static_cast<XBOX::core *>(sys);
+        code_list.path = path;
+        std::vector<u8> bytes;
+        if (std::FILE *f = std::fopen(path, "rb")) {
+            u8 part[4096];
+            while (const size_t n = std::fread(part, 1, sizeof part, f)) bytes.insert(bytes.end(), part, part + n);
+            std::fclose(f);
+        }
+        code_list.board->use_code_list(bytes.data(), bytes.size());
+    }
+#endif
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
     // Xenos's renderer: after the machine, so that it detaches before the machine goes.
     std::unique_ptr<xenos_host_renderer> xenos_live;
