@@ -3,7 +3,7 @@
 // the run fails where no token has moved for two seconds.
 // With no tokens (0) each VP takes the right to write from a page of its own and writes it, over and over: its fault gives the right
 // back and resumes through resume_fault_context, while every edit stops the other VPs wherever they are, in that resume too. Each
-// checks its registers across the fault. A VP whose state another's stop wrote over leaves the VM by a fault nobody claims. All write
+// checks its registers across the fault, on KVM every second time the YMM registers. A VP whose state another's stop wrote over leaves the VM by a fault nobody claims. All write
 // one shared page too, which VP 0 closes and opens: once closed (its edit returned) no write may reach it, or a VP ran on a
 // translation from before. Each pair of VPs has a window of its own too (window_used), whose edits flush only those two:
 // the even one closes and opens it as VP 0 does the shared page, and wakes the odd one, which sleeps now and then.
@@ -17,6 +17,7 @@
 namespace rt = whp;
 #define VPS_SMOKE "whp-vps-smoke"
 #else
+#include <cpuid.h>
 #include "../kvm/kvm_runtime.h"
 namespace rt = kvm;
 #define VPS_SMOKE "kvm-vps-smoke"
@@ -26,6 +27,7 @@ namespace rt = kvm;
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -119,6 +121,41 @@ bool pair_turn(unsigned self, uint64_t n) {
     open.store(true, std::memory_order_release);
     return opened;
 }
+#if !defined(_WIN32)
+// The write to the closed page with all sixteen YMM registers loaded, their upper halves by turns all zero, all full, or one of them
+// full. None may change across the fault. And zero ones come back unused (XGETBV of 1, bit 2): where they are written, even with
+// zeros, every SSE instruction among AVX code waits for them until the next VZEROUPPER.
+std::atomic<unsigned> vectors_changed{}, halves_in_use{};
+bool can_check_vectors() {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __builtin_cpu_supports("avx") && __get_cpuid_count(0xd, 1, &a, &b, &c, &d) && (a & 4);
+}
+const bool check_vectors = can_check_vectors();
+void write_with_vectors(unsigned char *page, uint64_t value, uint64_t n) {
+    uint64_t in[16][4], out[16][4];
+    const unsigned kind = n / 2 % 3, alone = n / 6 % 16;
+    for (unsigned r = 0; r < 16; ++r) {
+        const bool full = kind == 1 || (kind == 2 && r == alone);
+        in[r][0] = n * 17 + r, in[r][1] = ~(n * 19 + r);
+        in[r][2] = full ? n * 23 + r + 1 : 0, in[r][3] = full ? ~(n * 29 + r) : 0;
+    }
+    uint32_t used = 0;
+    asm volatile(".irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
+                 "vmovdqu 32*\\r(%[in]), %%ymm\\r\n"
+                 ".endr\n"
+                 "movq %[value], (%[page])\n"
+                 "xgetbv\n"
+                 ".irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n"
+                 "vmovdqu %%ymm\\r, 32*\\r(%[out])\n"
+                 ".endr\n"
+                 "vzeroupper"
+                 : "=a"(used) : [in] "r"(in), [out] "r"(out), [page] "r"(page), [value] "r"(value), "c"(1)
+                 : "memory", "cc", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12",
+                   "xmm13", "xmm14", "xmm15");
+    if (std::memcmp(in, out, sizeof in)) vectors_changed.fetch_add(1);
+    if (!kind && (used & 4)) halves_in_use.fetch_add(1);
+}
+#endif
 int edit(void *) {
     const unsigned self = rt::current_vp();
     rt::prepare_resident_vp();
@@ -131,6 +168,10 @@ int edit(void *) {
     for (uint64_t n = 1; !stop.load(std::memory_order_acquire); ++n) {
         if (!rt::protect_memory(reinterpret_cast<uint64_t>(page), PAGE, true, false)) return 1;
         uint64_t a = n * 3, b = n * 5, c = n * 7, d = ~n;
+#if !defined(_WIN32)
+        if (check_vectors && (n & 1)) write_with_vectors(page, a, n);
+        else
+#endif
         asm volatile("movq %0, (%4)" : "+r"(a), "+r"(b), "+r"(c), "+r"(d) : "r"(page) : "memory", "cc");
         if (a != n * 3 || b != n * 5 || c != n * 7 || d != ~n || *reinterpret_cast<uint64_t *>(page) != n * 3) wrong.fetch_add(1);
         counters[self].moves.fetch_add(1, std::memory_order_relaxed);
@@ -241,5 +282,12 @@ int main(int argc, char **argv) {
         std::printf(VPS_SMOKE ": %u VPs, %llu edits and faults in %.0f s, %u wrong, %u late writes, %u late in a pair's window; %llu flushes at an entry, %llu of them KVM's\n", vps, done,
                     seconds, wrong.load(), late.load(), pair_late.load(), static_cast<unsigned long long>(n.entry_flushes), static_cast<unsigned long long>(n.host_flushes));
     }
+#if !defined(_WIN32)
+    if (!tokens && check_vectors) {
+        std::printf(VPS_SMOKE ": %u times a YMM register changed across a fault, %u times zero upper halves came back in use\n", vectors_changed.load(),
+                    halves_in_use.load());
+        if (vectors_changed.load() || halves_in_use.load()) return 1;
+    }
+#endif
     return wrong.load() || late.load() || pair_late.load() ? 1 : 0;
 }
