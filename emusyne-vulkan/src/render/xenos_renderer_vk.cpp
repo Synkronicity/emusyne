@@ -1323,6 +1323,8 @@ bool xenos_renderer::setup(vk_context *context) {
         // that its pictures are the same, has been seen on RADV only. XBOX360_FAST_LINK=1: wherever the driver has it.
         const char *link = std::getenv("XBOX360_FAST_LINK");
         fast_linking = !vk->fast_link || (link ? link[0] == '0' : driver.driverID != VK_DRIVER_ID_MESA_RADV) ? 0 : link && link[0] == 'o' ? 2 : 1;
+        const char *open = test_env("XBOX360_OPEN");
+        open_states = fast_linking == 1 && general_mode() == 1 && vk->dynamic_topology ? static_cast<u8>(open && *open ? std::atoi(open) : 1) : 0;
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
         // A view's picture of four 8:8:8:8 samples averaged is written as the host's own resolve averages them (xenos_resolve.comp):
@@ -2096,6 +2098,9 @@ void xenos_renderer::teardown() {
         std::fprintf(stderr, "[xenos renderer] general variants of the other programs, as halves (stands_in): %llu halves queued as the pack opened, %llu pairs asked for at their second "
                              "variant, %llu draws with one\n", static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(stand_in_asked),
                      static_cast<unsigned long long>(stand_in_draws));
+    if (open_draws)
+        std::fprintf(stderr, "[xenos renderer] open variants, one a program with its state set at the draw: %llu halves queued as the pack opened, %llu draws with one\n",
+                     static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(open_draws));
     if (!device) return;
     submit_stop();
     complete(true);
@@ -2201,7 +2206,8 @@ void xenos_renderer::teardown() {
     view_dests.clear();
     ++edram_generation;
     for (auto &[key, p] : pipelines) vkDestroyPipeline(device, p, nullptr);
-    for (auto &[key, one] : linked) vkDestroyPipeline(device, one.p, nullptr);
+    for (auto &[key, one] : linked)
+        if (!one.open) vkDestroyPipeline(device, one.p, nullptr);
     for (auto &[key, p] : small_parts) vkDestroyPipeline(device, p, nullptr);
     for (const VkPipeline half : own_halves) vkDestroyPipeline(device, half, nullptr);
     own_halves.clear();
@@ -4011,6 +4017,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass, rounds);
     const u64 key = r.key();
     pipeline_not_ready = false;
+    open_given = false;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     // Built ahead by the shader pack's threads (from an earlier run's pack, or this batch's lookahead,
     // whose recipe the pack keeps now).
@@ -4027,10 +4034,24 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         }
         if (at != linked.end()) {
             ++link_draws;
+            if (at->second.open) ++open_draws, open_given = true, open_state = r;
             return at->second.p;
         }
         pack_ahead(c, in_pass, rounds); // the whole one queued where the pack does not know it, its halves in front of everything
         pack_note(r, *c.vs, *c.ps);
+        if (open_states) {
+            // Its program's open one until its own whole one is built.
+            const recipe open = open_of(r);
+            if (const VkPipeline p = linked_pipeline(open, open.key(), true)) {
+                ++link_draws, ++open_draws;
+                open_given = true, open_state = r;
+                linked[key] = {p, batch_builds, true};
+                return p;
+            }
+            ++links_without;
+            pipeline_not_ready = true;
+            return VK_NULL_HANDLE;
+        }
         const bool longer = has_general(*c.ps);
         const recipe any = longer || stands_in() ? general_of(r) : recipe{};
         if (!longer && stands_in()) stand_in_met(r, key, any);
@@ -4481,6 +4502,24 @@ void xenos_renderer::make_state(const vk_context *vk, VkCommandBuffer cb, const 
     vk->CmdSetColorWriteMask(cb, 0, s.attachment_count, masks);
 }
 
+// What a pipeline leaves to the draw; `open`: all of make_state's too.
+std::vector<VkDynamicState> xenos_renderer::dynamic_states(bool open, bool colour) const {
+    std::vector<VkDynamicState> states = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                          VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                          VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
+    if (!open) return states;
+    states.insert(states.end(),
+                  {VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT, VK_DYNAMIC_STATE_POLYGON_MODE_EXT,
+                   VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_FRONT_FACE_EXT, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT,
+                   VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT,
+                   VK_DYNAMIC_STATE_STENCIL_OP_EXT});
+    if (vk->depth_clamp) states.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+    if (colour)
+        states.insert(states.end(), {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+                                     VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT});
+    return states;
+}
+
 VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
                                          VkPipelineCache cache, VkPipelineLayout with) const {
     const bool of_interpreter = with && with == interp_layout;
@@ -4499,23 +4538,10 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = fixed.attachment_count;
     blending.pAttachments = fixed.attachments.data();
-    std::vector<VkDynamicState> dynamic_states = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                                  VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                                  VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
-    if (of_interpreter && interp_dynamic) {
-        dynamic_states.insert(dynamic_states.end(),
-                              {VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT, VK_DYNAMIC_STATE_POLYGON_MODE_EXT,
-                               VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_FRONT_FACE_EXT, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT,
-                               VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT,
-                               VK_DYNAMIC_STATE_STENCIL_OP_EXT});
-        if (vk->depth_clamp) dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
-        if (fixed.attachment_count)
-            dynamic_states.insert(dynamic_states.end(), {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
-                                                         VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT});
-    }
+    const std::vector<VkDynamicState> states = dynamic_states(of_interpreter && interp_dynamic, fixed.attachment_count != 0);
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = static_cast<u32>(dynamic_states.size());
-    dynamic.pDynamicStates = dynamic_states.data();
+    dynamic.dynamicStateCount = static_cast<u32>(states.size());
+    dynamic.pDynamicStates = states.data();
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     // The shader interpreter's draw for moments, until the draws' own pipelines are built, and are the longest to build by far:
     // not optimized where the driver does its own compiling (AMD's on Windows: its first 8 s, from 20). XBOX360_INTERP_UNOPTIMIZED.
@@ -4570,6 +4596,7 @@ u64 xenos_renderer::part_key(const recipe &r, part which) {
     const auto add = [&](std::initializer_list<u64> values) {
         for (const u64 v : values) h = (h ^ v) * 0x100000001b3ull, h ^= h >> 31;
     };
+    if (r.depth_export & OPEN_STATE) add({OPEN_STATE});
     if (which == VERTEX_INPUT) {
         add({r.prim, r.restart});
         return h;
@@ -4608,12 +4635,10 @@ VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule
     blending.attachmentCount = fixed.attachment_count;
     blending.pAttachments = fixed.attachments.data();
     // (make_pipeline's.)
-    static constexpr VkDynamicState STATES[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                                VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                                VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
+    const std::vector<VkDynamicState> states = dynamic_states((r.depth_export & OPEN_STATE) != 0, fixed.attachment_count != 0);
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = static_cast<u32>(std::size(STATES));
-    dynamic.pDynamicStates = STATES;
+    dynamic.dynamicStateCount = static_cast<u32>(states.size());
+    dynamic.pDynamicStates = states.data();
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &library};
     gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
     gi.pDynamicState = &dynamic;
@@ -10227,6 +10252,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         pipeline_async = true;
         pipeline_not_ready = false;
         leaving_out = !may_leave.empty() && may_leave[n];
+        open_given = false; // (pipeline() says so of what it gives; not of `ahead`'s)
         bool rounds = depth_rounds(c, zt);
         VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] && !rounds ? ahead[n] : pipeline(c, interpolators, param_gen, error, nullptr, rounds);
         pipeline_async = false;
@@ -10835,7 +10861,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // one is at hand; else this once as it is.
         if (!rounds && !interpreted && depth_rounds(c, zt)) {
             pipeline_async = true;
+            const bool open = open_given;
+            const recipe state = open ? open_state : recipe{};
             if (const VkPipeline q = pipeline(c, interpolators, param_gen, error, nullptr, true)) p = own_pipeline = q, rounds = true;
+            else if (open) open_given = true, open_state = state;
             pipeline_async = false;
         } else if (!rounds && interpreted && depth_rounds(c, zt)) {
             bool waiting = false;
@@ -10878,6 +10907,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        if (open_given && !interpreted) set_state(cb, open_state);
         if (interpreted) {
             if (interp_dynamic) set_state(cb, interp_state);
             // The interpreter's layout: the draw's two sets, the steps (set 2).

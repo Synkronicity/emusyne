@@ -311,6 +311,8 @@ private:
     static constexpr u32 EARLY_TESTS = 64;
     // In a pixel shader's: its depth, its own or the rasterised one, rounded to the 24 bits EDRAM holds (depth_rounds).
     static constexpr u32 ROUNDS_DEPTH = 128;
+    // In a half's recipe: its drawing state set while drawing, not built in (open_of). Never in a module's.
+    static constexpr u32 OPEN_STATE = 256;
     static void early_tests(std::vector<u32> &code); // a fragment module's words given that mode
     // What of that a recipe says by itself: no depth of the shader's own, no kill that discards, no alpha to mask (its
     // mode's bit 3). The alpha test (RB_COLORCONTROL bit 3) is the draw's to add.
@@ -377,6 +379,27 @@ private:
     std::unordered_map<u64, u64> stand_ins; // the pairs met, by stand_in_key: the one variant known, 0 once there were two (the worker's)
     void stand_in_met(const recipe &r, u64 key, const recipe &general);
     u64 stand_in_opening{}, stand_in_asked{}, stand_in_draws{};
+    // Where the device can leave a pipeline's drawing state to the draw (interp_dynamic's states) a program's general variant is
+    // more general yet: its tests, blending, culling, masks and primitives' class are the draw's, so one stands in for the
+    // program in every state it is drawn with; what is left in it are the inputs it takes, the sample count and the targets'
+    // formats. By Rise of the Tomb Raider's list of 8,432 recipes: 592 pixel and 289 vertex halves, where the general ones of
+    // each state are 1,312 and 1,070 and every recipe's own 4,350 and 1,490. Of the last 628 recipes met, 461 found no half of
+    // their own there, 154 none of the general ones, 99 none of these, each a program's first draw. A draw that finds neither its
+    // own nor this asks for this alone, its own whole one built behind the game. XBOX360_OPEN=0 (tests'): none; 2: nothing but these.
+    u8 open_states{};
+    [[nodiscard]] recipe open_of(const recipe &from) const {
+        recipe r = general_of(from);
+        r.prim = r.prim == 8 ? 8 : r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
+        r.mode &= 8;
+        r.depth = r.mask = r.restart = r.wire = 0;
+        r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
+        r.depth_export |= OPEN_STATE;
+        return r;
+    }
+    // The last pipeline that pipeline() or linked_waited() gave is an open one: the state to set with it (set_state).
+    bool open_given{};
+    recipe open_state;
+    u64 open_draws{};
     // For a draw past the interpreter's bound, which has to wait: its own or the general one, whichever is there first. Null
     // where the general one is no sooner to be had than its own. Metal keeps what it compiled of a shader: the general one in one
     // more state is a few ms there, its own with a new module 100-200.
@@ -399,6 +422,7 @@ private:
         u32 attachment_count{};
     };
     static fixed_state fixed_state_of(const recipe &r, u32 unblended);
+    [[nodiscard]] std::vector<VkDynamicState> dynamic_states(bool open, bool colour) const;
     void set_state(VkCommandBuffer cb, const recipe &r);
     static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
@@ -420,6 +444,7 @@ private:
     struct linked_one {
         VkPipeline p{};
         u64 seen{};   // batch_builds when its whole pipeline was last looked for
+        bool open{};  // its program's open one (open_of), under that one's key too
     };
     std::unordered_map<u64, linked_one> linked;
     std::unordered_map<u64, VkPipeline> small_parts;
