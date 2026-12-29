@@ -513,7 +513,12 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             continue;
         }
-        std::ifstream in(cmd_path); std::stringstream ss; ss << in.rdbuf(); in.close();
+        std::ifstream in(cmd_path);
+        if (!in) { // held by another program for a moment (a virus scanner looks at each new file): it was removed unread
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            continue;
+        }
+        std::stringstream ss; ss << in.rdbuf(); in.close();
         bool quit = false;
         std::istringstream lines(ss.str()); std::string line;
         while (std::getline(lines, line)) {
