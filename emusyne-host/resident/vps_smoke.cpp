@@ -119,7 +119,6 @@ bool pair_turn(unsigned self, uint64_t n) {
     open.store(true, std::memory_order_release);
     return opened;
 }
-#endif
 int edit(void *) {
     const unsigned self = rt::current_vp();
     rt::prepare_resident_vp();
