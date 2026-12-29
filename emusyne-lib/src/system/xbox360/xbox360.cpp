@@ -4235,7 +4235,7 @@ void core::print_generation_causes(const std::array<u64, GEN_CAUSES> *from, doub
     if (any) std::fprintf(stderr, "%s\n", line);
     if (!from) {
         std::fprintf(stderr, "[xbox360] TLB entry changes taken page by page: %llu; %llu mappings refused as the core's other thread had changed their translation\n",
-                     static_cast<unsigned long long>(precise_tlb_changes), static_cast<unsigned long long>(translations_overtaken.load()));
+                     static_cast<unsigned long long>(precise_tlb_changes.load()), static_cast<unsigned long long>(translations_overtaken.load()));
         static constexpr const char *regs[3] = {"LPCR", "LPIDR", "HID6"};
         for (u32 r = 0; r < 3; ++r)
             if (const u64 same = context_writes[r][0].load(), changed = context_writes[r][1].load(); same || changed)

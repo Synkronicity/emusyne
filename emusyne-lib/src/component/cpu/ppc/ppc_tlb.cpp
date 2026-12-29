@@ -689,19 +689,19 @@ void core::tlb_invalidate_held(u64 rb, bool large) {
     const u64 mask = (1ull << (42 - shift)) - 1;
     const u64 want = (rb >> shift) & mask;
     const u8 lpid = shared->lpidr & 31;
+    // The page's class: its offset within the segment and the VSID's low bits are in RB. Every entry sits in its own page's class
+    // (tlb_commit checks it), so those four are all that can match.
+    const u32 cls = tlb_class(want >> (28 - shift), static_cast<u32>(want & ((1ull << (28 - shift)) - 1)), shift);
     if (victims_on) {
-        // The page's class: its offset within the segment and the VSID's low bits are in RB.
-        const u32 cls = tlb_class(want >> (28 - shift), static_cast<u32>(want & ((1ull << (28 - shift)) - 1)), shift);
         for (u32 i = 0; i < core_shared::TLB_VICTIMS; ++i) {
             const tlb_entry &v = shared->tlb_victim[cls][i];
             if (!v.valid() || v.shift != shift || v.lpid != lpid) continue;
             if ((((v.vsid << (28 - shift)) | v.offset_page) & mask) == want) tlb_victim_drop(cls, i);
         }
     }
-    for (u32 i = shared->tlb_valid_count; i-- > 0;) {
-        const u32 slot = shared->tlb_valid[i];
+    for (u32 slot = cls * TLB_WAYS; slot < (cls + 1) * TLB_WAYS; ++slot) {
         const tlb_entry &e = shared->tlb[slot];
-        if (e.shift != shift || e.lpid != lpid) continue;
+        if (!e.valid() || e.shift != shift || e.lpid != lpid) continue;
         const u64 va_page = (e.vsid << (28 - shift)) | e.offset_page;
         if ((va_page & mask) == want) tlb_drop(slot);
     }

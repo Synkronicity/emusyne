@@ -1537,7 +1537,8 @@ private:
     void note_spec_page(PPC::core &c, u64 ea);
     // Whether a specialized page `ea` (reached from thread t's SLB) maps elsewhere now.
     bool spec_page_moved(u32 t, u64 ea);
-    bool precise_tlb_change(const PPC::mapping_change &change);
+    bool precise_tlb_change(const PPC::mapping_change &change, u8 &cause);
+    void specs_changed(const PPC::mapping_change &change);
     // New generations by cause (the profile and the stop report print them): a change of a segment,
     // of every segment, of HRMOR or of the translation context (by mapping_change::kind), or a TLB
     // entry's that could not be taken page by page: no host layer (or XBOX360_PRECISE_TLB=0), a VSID-0
@@ -1550,10 +1551,9 @@ private:
     // writer's PC (machine lock).
     std::array<std::array<std::atomic<u64>, 2>, 3> context_writes{};
     std::map<u64, u64> context_change_pcs;
-    u8 generation_cause_now{};
     void print_generation_causes(const std::array<u64, GEN_CAUSES> *from, double secs);
     // TLB entry changes taken page by page, not as a new generation (precise_tlb_change).
-    u64 precise_tlb_changes{};
+    std::atomic<u64> precise_tlb_changes{};
     void ctrl_written(PPC::core &who, u32 value);
     // Resumes a suspended thread at its system reset vector with SRR1's reason code.
     void wake_thread(u32 t, u32 reason);
