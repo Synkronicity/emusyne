@@ -15,7 +15,7 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
     auto data = std::make_unique<decoded_region>(std::move(region));
     const auto &graph = data->graph;
     const u32 entry_pc = graph.blocks.front().pc;
-    std::map<u32, std::pair<u32, u8>> source_bytes;
+    std::vector<u32> by_address(graph.nodes.size()); // the instructions in their addresses' order
     std::map<u32, u32> source_pages;
     u64 hash = code_hashing::seed;
     u32 extent = 0;
@@ -24,22 +24,36 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
         if (node.pc < entry_pc || static_cast<u64>(node.pc) + node.length - entry_pc > UINT16_MAX)
             return false;
         extent = std::max(extent, node.pc + node.length - entry_pc);
+        u32 last_page = ~0u;
         for (u32 b = 0; b < node.length; ++b) {
             const u32 linear = segd[SEG_CS].base + node.pc + b;
             const u32 physical = data->instructions[n].physical_bytes[b];
             if ((linear & 4095u) != (physical & 4095u)) return false;
+            if (last_page == physical >> 12 && (linear & 4095u)) continue; // the byte before's page
             const auto [page, added] = source_pages.emplace(linear & ~4095u, physical >> 12);
             if (!added && page->second != physical >> 12) return false;
-            if (!source_bytes.emplace(node.pc + b,
-                    std::pair{physical, data->instructions[n].code_bytes[b]}) .second) return false;
+            last_page = physical >> 12;
         }
+        by_address[n] = n;
     }
+    std::sort(by_address.begin(), by_address.end(), [&](u32 a, u32 b) { return graph.nodes[a].insn.pc < graph.nodes[b].insn.pc; });
+    for (size_t n = 1; n < by_address.size(); ++n) { // no byte in two instructions
+        const auto &before = graph.nodes[by_address[n - 1]].insn;
+        if (graph.nodes[by_address[n]].insn.pc < before.pc + before.length) return false;
+    }
+    const auto own_byte = [&](u32 pc) {
+        const auto after = std::upper_bound(by_address.begin(), by_address.end(), pc,
+                                            [&](u32 at, u32 n) { return at < graph.nodes[n].insn.pc; });
+        if (after == by_address.begin()) return false;
+        const auto &node = graph.nodes[*std::prev(after)].insn;
+        return pc < node.pc + node.length;
+    };
     // What a wait's closing edge depends on follows the unit's own code.
     std::map<u32, std::pair<u32, u8>> wait_bytes;
     std::map<u32, u32> wait_pages;
     for (const auto &byte : data->wait_bytes) {
         const u32 linear = segd[SEG_CS].base + byte.pc;
-        if (source_bytes.contains(byte.pc)) continue;
+        if (own_byte(byte.pc)) continue;
         if ((linear & 4095u) != (byte.physical & 4095u)) return false;
         if (const auto own = source_pages.find(linear & ~4095u); own != source_pages.end()) {
             if (own->second != byte.physical >> 12) return false;
@@ -53,7 +67,7 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
     data->sources.clear();
     data->page_offsets.clear();
     std::vector<u8> identity_bytes;
-    identity_bytes.reserve(source_bytes.size());
+    identity_bytes.reserve(extent + wait_bytes.size());
     const auto append_source = [&](u32 pc, u32 physical, u8 value) {
         const u32 offset = pc - entry_pc;
         auto *last = data->sources.empty() ? nullptr : &data->sources.back();
@@ -63,7 +77,11 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
         else data->sources.push_back({offset, physical, 1});
         identity_bytes.push_back(value);
     };
-    for (const auto &[pc, byte] : source_bytes) append_source(pc, byte.first, byte.second);
+    for (const u32 n : by_address) {
+        const auto &instruction = data->instructions[n];
+        for (u32 b = 0; b < graph.nodes[n].insn.length; ++b)
+            append_source(graph.nodes[n].insn.pc + b, instruction.physical_bytes[b], instruction.code_bytes[b]);
+    }
     for (const auto &[pc, byte] : wait_bytes) append_source(pc, byte.first, byte.second);
     hash = code_hashing::append(hash, identity_bytes.data(), identity_bytes.size());
     const u32 terminal = static_cast<u32>(graph.nodes.size() + graph.blocks.size());
@@ -127,7 +145,7 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
     if (!block.extra_sources)
         block.extra_sources = std::make_unique<typename decoded_block::cold_owner_data>();
     block.start_linear = segd[SEG_CS].base + entry_pc;
-    block.physical_start = source_bytes.begin()->second.first;
+    block.physical_start = data->instructions[by_address.front()].physical_bytes[0];
     block.byte_span = static_cast<u16>(extent);
     block.code_hash = hash;
     block.page_count = 0;
@@ -219,6 +237,7 @@ bool core<V>::compile_cached_block(
                 deferred_source |= edge.reason == region::stop::unavailable;
         const bool covered = !deferred_source && graph.graph.blocks.size() > 1 &&
             native_region_supported(graph);
+        if (covered) note_wait_calls(graph, para_regions); // (what it notes is the unit's alone)
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (compile_diagnostics && compile_diagnostics->matches(start_linear,
                 graph.graph.nodes.size(), [&](size_t n) {
