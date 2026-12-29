@@ -87,14 +87,21 @@ struct core {
     u64 rtc_power_on_ms{}, elapsed_ms{};
 
     // The SMI (message) interrupt: +0x5C its enable (bits 0xC on), +0x50 its status (0x10000000
-    // pending), +0x58 its acknowledge. A reply queued while enabled sets the status and raises the
-    // SMC's line (routing slot 3, vector 0x14, PRIO_SMM): Linux's routing table and the Xenon
+    // pending), +0x58 its acknowledge. A reply first in line while enabled sets the status and raises
+    // the SMC's line (routing slot 3, vector 0x14, PRIO_SMM): Linux's routing table and the Xenon
     // emulator's SMC (SMI_INT_*). That an acknowledge clears the status is inferred, and reported.
     static constexpr u32 SMI_ENABLED = 0xc, SMI_PENDING = 0x10000000;
     u32 smi_enable{}, smi_status{}, smi_ack{};
     bool smi_enable_written{};
     // Set where a reply raised the SMI interrupt; the machine routes it and clears this.
     bool smi_raise{};
+    // One reply is shown at a time, each with an interrupt of its own: the next one's comes as the one before is done with (+0x94
+    // written 0). The 17559 kernel takes one a time (its interrupt, 0x80067DB8, acknowledges and queues a DPC; that, 0x80068C40,
+    // reads one message) and has two questions out at once where a 90h meets another thread's: with the second reply's interrupt
+    // raised as it was queued, a DPC still queued for the first was the only one, and the second reply stayed here, its thread and
+    // those after it waiting for good (Far Cry 3's start: no picture, every processor idle; 2 of 50 starts on a Steam Deck).
+    void show_reply();
+    u64 replies_behind{}; // those that waited behind another
 
     // To the SMC: +0x84 bit 2 opens a message, +0x80 takes its words, +0x84 = 0 sends it.
     bool sending{};
