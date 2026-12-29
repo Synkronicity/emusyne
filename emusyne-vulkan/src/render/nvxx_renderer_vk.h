@@ -1014,6 +1014,7 @@ private:
         }
     };
     gpu_surface *get_surface(const NVxx::graphics::surface_t &state);
+    void lay_out(gpu_surface &surface, u32 type);
     // The last surface get_surface found for a key and the state's size: each command asks for its target twice,
     // nearly always the one before's. Forgotten whenever surfaces or surface_extents change.
     surface_key last_surface_key{};

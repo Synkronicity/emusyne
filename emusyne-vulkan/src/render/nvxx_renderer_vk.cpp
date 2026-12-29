@@ -3768,6 +3768,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto &command = std::get<NVxx::graphics::draw_capture_t>(recorded);
         if (next_draw >= draws.size() || draws[next_draw].command != &command) continue;
         prepared_draw &draw = draws[next_draw++];
+        if (target->type != surface.type) [[unlikely]] lay_out(*target, surface.type);
         struct state_swap {
             prepared_draw &draw;
             const decltype(prepared_draw::state_index) own;
