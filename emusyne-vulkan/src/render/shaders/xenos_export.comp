@@ -7,6 +7,10 @@
 // each the program wrote since the last end, which packs and stores them into the destination's
 // copy: the RAM range the CP found from the stream's descriptor (base, count and element size).
 #define XENOS_VERTEX 1
+// Point-sampled reads moved a hair on, on every GPU (xenos_renderer_vk.cpp fetch_nudge): a program that copies a small surface
+// texel by texel into a table asks exactly between two texels, as 14 * (1 / 40) comes out below 14 / 40, and AMD's GPUs take the
+// earlier one, where the CPU's path rounds to the later.
+#define XENOS_NUDGED 1
 layout(local_size_x = 64) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint words[]; } xenos_vertex_memory;

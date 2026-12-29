@@ -318,9 +318,12 @@ u16 fetch_bound(const u32 *w) {
 // the later, a Quadro T2000 and an Intel UHD the earlier (Rise of the Tomb Raider's lights a texel off, dark lines along its
 // edges). With this they take the later. The distance and the way are from Xenia's notes (Halo 3's lighting and an arcade game's
 // logo blocky on NVIDIA's Pascal without it), less than the 1/256 of a texel a GPU's coordinates come in; what the console's chip
-// does there has not been measured. Not on every GPU: an addition a fetch, 0.3 percent of Rise's GPU time on a Steam Deck, and
-// nothing wrong there. (The interpreter's skeletons have no such move, nor have the vertex shaders': on these GPUs a draw
-// interpreted while its pipeline is built reads the other texel for that moment.)
+// does there has not been measured. The pixel shaders' not on every GPU: an addition a fetch, 0.3 percent of Rise's GPU time on a
+// Steam Deck, and nothing wrong there. The memory exports' on every GPU: Rise works out each object's ambient light as a dot of a
+// 40x40 surface and copies the dots into its table of constants so, and on AMD's GPUs the objects of columns 7, 14, 19, 23, 28, 33
+// and 38 had their neighbours' light, others in each picture as the game's list changed: rocks and snow flickered between a few
+// lights. (The interpreter's skeletons have no such move, nor have the vertex shaders': on the GPUs whose pixel shaders have it a
+// draw interpreted while its pipeline is built reads the other texel for that moment.)
 float fetch_nudge(const u32 *w) {
     if (((w[3] >> 19) & 3) || ((w[3] >> 21) & 3)) return 0.0f;
     const u32 dimension = (w[5] >> 9) & 3;
@@ -9096,7 +9099,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         std::memset(k, 0, CONSTANT_BYTES);
         c.put_constants(k);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
-        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0), nudged_reads);
+        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0), true); // (its skeleton moves them on every GPU)
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         std::memcpy(k + TEXTURE_BINDING_AT, sampled.binding.data(), 32 * 4);
         const u32 met[2] = {static_cast<u32>(c.vs_met), 0}, met_hi[2] = {static_cast<u32>(c.vs_met >> 32), 0};
