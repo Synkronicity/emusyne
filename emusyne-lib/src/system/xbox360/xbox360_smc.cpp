@@ -30,6 +30,7 @@ void core::reset() {
     outgoing = {};
     outgoing_words = reply_words = 0;
     replies.clear();
+    replies_behind = 0;
     gpio = {};
     gpio_written = {};
     clock_enable = clock_status = 0;
@@ -50,6 +51,11 @@ void core::reset() {
 
 void core::queue_reply(const message &reply) {
     replies.push_back(reply);
+    if (replies.size() == 1) show_reply();
+    else ++replies_behind;
+}
+
+void core::show_reply() {
     if (smi_enable & SMI_ENABLED) {
         smi_status = SMI_PENDING;
         smi_raise = true;
@@ -410,7 +416,8 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
         case 0x5c:
             if (value & ~SMI_ENABLED)
                 report_unmodelled("xbox360 SMC", "SMI interrupt enable (+0x5C) written with bits besides 0xC: kept", value);
-            smi_enable = value;
+            // Turned on with a reply there (inferred): its interrupt now, or none would come for it nor for those behind it.
+            if (const bool was = smi_enable & SMI_ENABLED; smi_enable = value, !was && !replies.empty()) show_reply();
             smi_enable_written = true;
             return true;
         case 0x64:
@@ -488,6 +495,7 @@ bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
                 // A reply is done with when it is closed, read in full or not.
                 receiving = false;
                 replies.pop_front();
+                if (!replies.empty()) show_reply();
                 return true;
             }
             break;

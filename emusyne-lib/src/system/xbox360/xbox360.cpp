@@ -1955,6 +1955,9 @@ void core::free_stop() {
     std::fprintf(stderr, "[xbox360] clock interrupts: %llu milliseconds passed, %llu of their interrupts made up after a late step, %llu still owed\n",
                  static_cast<unsigned long long>(smc.elapsed_ms), static_cast<unsigned long long>(smc.clock_made_up),
                  static_cast<unsigned long long>(smc.clock_owed));
+    if (smc.replies_behind || !smc.replies.empty())
+        std::fprintf(stderr, "[xbox360] SMC replies that waited behind another: %llu; not taken yet: %zu\n",
+                     static_cast<unsigned long long>(smc.replies_behind), smc.replies.size());
     for (const auto &[what, l] : {std::pair{"milliseconds", late_ms}, std::pair{"vertical blanks", late_blank},
                                   std::pair{"thread, awake for a millisecond", late_rise}, std::pair{"waits for the machine's lock", late_lock}})
         if (l.count)
