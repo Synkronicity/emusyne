@@ -319,6 +319,7 @@ void core<V>::reset() {
 #include "decode/wait_calls.inc"
 
 #include "ci/compiler.inc"
+#include "ci/look_ahead.inc"
 
 #include "memory/access.inc"
 
