@@ -5,7 +5,7 @@
 // back and resumes through resume_fault_context, while every edit stops the other VPs wherever they are, in that resume too. Each
 // checks its registers across the fault. A VP whose state another's stop wrote over leaves the VM by a fault nobody claims. All write
 // one shared page too, which VP 0 closes and opens: once closed (its edit returned) no write may reach it, or a VP ran on a
-// translation from before. On KVM each pair of VPs has a window of its own too (window_used), whose edits flush only those two:
+// translation from before. Each pair of VPs has a window of its own too (window_used), whose edits flush only those two:
 // the even one closes and opens it as VP 0 does the shared page, and wakes the odd one, which sleeps now and then.
 //
 // usage: kvm-vps-smoke or whp-vps-smoke [seconds, 10] [VPs, 9] [tokens, 3; 0: edits]
@@ -98,7 +98,6 @@ bool on_fault(void *, rt::fault_context &context) {
     });
     return true;
 }
-#if !defined(_WIN32)
 // One turn at the pair's window.
 bool pair_turn(unsigned self, uint64_t n) {
     unsigned char *const page = pair_pages + 2 * PAGE * (self / 2);
@@ -124,11 +123,9 @@ bool pair_turn(unsigned self, uint64_t n) {
 int edit(void *) {
     const unsigned self = rt::current_vp();
     rt::prepare_resident_vp();
-#if !defined(_WIN32)
     const bool paired = (self ^ 1) < vps;
     // (Each says so before it writes there; first by itself, then both named by the later: here both at once, the numbers their own.)
     if (paired) rt::window_used(pair_pages + 2 * PAGE * (self / 2), PAGE, 3u << (self & ~1u), self);
-#endif
     inside.fetch_add(1);
     while (inside.load() < vps) __builtin_ia32_pause();
     unsigned char *const page = pages + 2 * PAGE * self;
@@ -138,9 +135,7 @@ int edit(void *) {
         asm volatile("movq %0, (%4)" : "+r"(a), "+r"(b), "+r"(c), "+r"(d) : "r"(page) : "memory", "cc");
         if (a != n * 3 || b != n * 5 || c != n * 7 || d != ~n || *reinterpret_cast<uint64_t *>(page) != n * 3) wrong.fetch_add(1);
         counters[self].moves.fetch_add(1, std::memory_order_relaxed);
-#if !defined(_WIN32)
         if (paired && !pair_turn(self, n)) return 1;
-#endif
         auto *const word = reinterpret_cast<std::atomic<uint64_t> *>(shared_page + 64 * self);
         if (self) for (unsigned k = 0; k < 50; ++k) word->store(n * 50 + k, std::memory_order_relaxed);
         else {

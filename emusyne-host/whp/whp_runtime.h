@@ -90,6 +90,9 @@ memory_stats get_memory_stats();
 // Page-table edits between hold_edits(true) and hold_edits(false), by one thread, reach the other VPs together, before the second
 // returns: one flush asked of each and waited for. The tables' lock is held between them, interrupts off inside the VM: briefly.
 void hold_edits(bool on);
+// From now on these users (the caller's own numbers, a bit each; `me` the calling VP's) are the only ones of a window of guest
+// memory: an edit of its pages flushes their VPs alone. Each says so before it first uses the window.
+void window_used(const void *address, size_t bytes, uint32_t users, uint32_t me);
 // Edits the other VPs saw by their flush vectors (and the vectors sent) and by being stopped, those with no other awake, and the
 // flushes at an entry (host_flushes: KVM's runtime alone has them).
 struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, flushes_sent{}, entry_flushes{}, host_flushes{}; };
