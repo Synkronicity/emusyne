@@ -795,7 +795,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "usage: %s DIR\n", argv[0]);
         return 2;
     }
-    const fs::path work = fs::path(argv[1]);
+    const fs::path work = fs::absolute(argv[1]); // (a settings file's relative paths are from its own folder)
     std::error_code ignored;
     fs::create_directories(work, ignored);
     finds_eeproms(work);

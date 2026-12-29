@@ -51,6 +51,9 @@ if(TARGET emusyne-x64-entry)
     target_link_libraries(x64-mir-bridge-tests PRIVATE emusyne-mir emusyne-x64-entry)
     target_include_directories(x64-mir-bridge-tests PRIVATE
         ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir ${EMUSYNE_GENERATED_DIR})
+    add_test(NAME x64-pinned-mir COMMAND x64-pinned-mir-tests)
+    add_test(NAME x64-mir-bridge COMMAND x64-mir-bridge-tests)
+    set_tests_properties(x64-pinned-mir x64-mir-bridge PROPERTIES LABELS "x86;offline" TIMEOUT 120)
 endif()
 
 set(SOURCE_LIST
@@ -802,6 +805,8 @@ if(BUILD_TESTING)
     set_tests_properties(qcow2-fault-io qcow2-unit qcow2-oracle qcow2-hostile qcow2-write qcow2-write-oracle
         qcow2-frontend PROPERTIES
         LABELS "storage;offline;qcow2" TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # 20 s on an M4, 105 on a Ryzen 4650U under Windows.
+    set_tests_properties(qcow2-frontend PROPERTIES TIMEOUT 300)
     # An address-sanitizer build stops at any allocation over 64 MB.
     set_tests_properties(qcow2-hostile PROPERTIES ENVIRONMENT "ASAN_OPTIONS=max_allocation_size_mb=64")
     add_test(NAME qcow2-oracle-long COMMAND qcow2-tests oracle-long ${CMAKE_CURRENT_BINARY_DIR}/qcow2-oracle-long
