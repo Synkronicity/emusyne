@@ -817,6 +817,12 @@ void xenos_renderer::poison(const image &i, u32 levels) {
     end_oneshot(cb);
 }
 
+// The use of a buffer the host writes once, in order, and never reads (the draws' constants): memory it writes through its
+// write-combining buffers where there is such. In cached memory each line is first read, to be written over: writing them had
+// been 10 % of the host threads' time in Far Cry 3 on a Steam Deck, 8 % so. Nothing may read one back: such reads are very
+// slow. (A use no other buffer has: the pool keeps them apart by it.)
+static constexpr VkBufferUsageFlags WRITTEN_ONCE = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+
 bool xenos_renderer::make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, buffer &out) {
     if (!make_buffer_as_it_is(size, usage, out)) return false;
     if (poison_of()) {
@@ -848,7 +854,7 @@ bool xenos_renderer::make_buffer_as_it_is(VkDeviceSize size, VkBufferUsageFlags 
     bi.usage = usage;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
-    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    aci.flags = (usage == WRITTEN_ONCE ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT : VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT) | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo info{};
     VkResult r = vmaCreateBuffer(vk->allocator, &bi, &aci, &out.handle, &out.allocation, &info);
     if (r != VK_SUCCESS) {
@@ -10485,7 +10491,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             constants_at = b->second.at;
         } else {
             if (chunk_used == chunk_blocks) {
-                if (!make_buffer(VkDeviceSize{BLOCK_STRIDE} * chunk_blocks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, constants_chunk))
+                if (!make_buffer(VkDeviceSize{BLOCK_STRIDE} * chunk_blocks, WRITTEN_ONCE, constants_chunk))
                     return fail("xenos renderer: a buffer of draws' constants could not be made");
                 made.buffers.push_back(constants_chunk);
                 chunk_used = 0;
