@@ -56,8 +56,18 @@ struct alignas(4096) bridge_case {
     void *direct;
     u64 seed;
     unsigned faults;
+    fx_image ambient_before, ambient_after;
     alignas(4096) unsigned char page[4096];
 };
+
+// Entered with the caller's own x87 and SSE state noted on both sides.
+static int enter_noted(void *opaque) {
+    auto &c=*static_cast<bridge_case*>(opaque);
+    save_fx(c.ambient_before);
+    X86::x64::emusyne_x64_enter(&c.state,c.direct);
+    save_fx(c.ambient_after);
+    return 0;
+}
 #ifdef X64_BRIDGE_WHP
 static constexpr u64 fault_alias=0x900000000ull;
 static bool fault(void *opaque,whp::fault_context &context) {
@@ -195,15 +205,18 @@ int main() {
             auto &state=test->state;state={};state.cpu=test->anchors.data();state.flags=2;
             const long double one=1.0L,increment=0x1p-60L;
             prepare_x87_image(state.fp,control,one,increment);
-            fx_image ambient_before{},ambient_after{};
-            save_fx(ambient_before);
-            X86::x64::emusyne_x64_enter(&state,x87_direct);
-            save_fx(ambient_after);
+            test->direct=x87_direct;
+#ifdef X64_BRIDGE_WHP
+            // Its callback reads fault_alias, which is memory in the VM alone.
+            if(whp::enter(enter_noted,test)!=0)return 3;
+#else
+            enter_noted(test);
+#endif
             const long double result=read_x87_st0(state.fp);
             const bool extended=(control&0x0300)==0x0300;
             checks+=3;
             if((extended ? result!=one+0x1p-59L : result!=one) ||
-               std::memcmp(ambient_before.bytes,ambient_after.bytes,24)!=0 ||
+               std::memcmp(test->ambient_before.bytes,test->ambient_after.bytes,24)!=0 ||
                state.remaining!=-7) {
                 ++failures;
                 std::printf("FAIL x87 host width level=%u cw=%04x extended=%u remaining=%lld\n",
