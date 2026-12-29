@@ -2621,9 +2621,9 @@ static bool code_check() {
     return on;
 }
 
-// Whether hot code is compiled by regions (XBOX360_JIT_REGIONS=1).
+// Whether hot code is compiled by regions: where the x86-64 tier runs (XBOX360_JIT_REGIONS=0: by traces alone).
 static bool regions_on() {
-    static const bool on = std::getenv("XBOX360_JIT_REGIONS") && std::getenv("XBOX360_JIT_REGIONS")[0] == '1' && jit::x64_tier();
+    static const bool on = !(std::getenv("XBOX360_JIT_REGIONS") && std::getenv("XBOX360_JIT_REGIONS")[0] == '0') && jit::x64_tier();
     return on;
 }
 
@@ -2981,7 +2981,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
     return t;
 }
 
-// XBOX360_JIT_REGIONS=1[,instructions,blocks,after_calls,callee_instructions]: regions made, and their limits.
+// XBOX360_JIT_REGIONS=1[,instructions,blocks,after_calls,callee_instructions]: the limits of the regions made.
 static const jit::region::limits &region_limits() {
     static const jit::region::limits most = [] {
         jit::region::limits l;
