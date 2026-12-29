@@ -16,13 +16,14 @@ void digital_gamepad::latch_buttons()
         buttons[0] = 0;
         buttons[1] = 0;
         // buttons are 0=pressed
+        // button_num: its place in attach()'s names.
 #define B_GET(button_num, byte_num, bit_num) buttons[byte_num] |= button_inputs.at(button_num)->state << bit_num
         B_GET(0, 0, 0); // select
         B_GET(1, 0, 3); // start
         B_GET(2, 0, 4); // up
-        B_GET(3, 0, 5); // down
-        B_GET(4, 0, 6); // left
-        B_GET(5, 0, 7); // right
+        B_GET(5, 0, 5); // right
+        B_GET(3, 0, 6); // down
+        B_GET(4, 0, 7); // left
         B_GET(6, 1, 0); // L2
         B_GET(7, 1, 1); // R2
         B_GET(8, 1, 2); // L1
@@ -255,7 +256,6 @@ void initialize_gamepad_pio(physical_io_device &pio, u32 num, const char *name)
 
     JSM_CONTROLLER *cnt = &pio.controller;
 
-    // up down left right a b start select. in that order
     pio_new_button(cnt, "select", DBCID_co_select);
     pio_new_button(cnt, "start", DBCID_co_start);
     pio_new_button(cnt, "up", DBCID_co_up);
