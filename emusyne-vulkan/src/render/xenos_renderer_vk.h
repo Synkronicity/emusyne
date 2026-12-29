@@ -388,6 +388,9 @@ private:
     // each state are 1,312 and 1,070 and every recipe's own 4,350 and 1,490. Of the last 628 recipes met, 461 found no half of
     // their own there, 154 none of the general ones, 99 none of these, each a program's first draw. A draw that finds neither its
     // own nor this asks for this alone, its own whole one built behind the game. XBOX360_OPEN=0 (tests'): none; 2: nothing but these.
+    // Its pictures are not its program's own to the last bit: 51 of 921,600 pixels by 1 or 2 of 255 in a recording of that game on
+    // RADV (at most 116 in another picture of it), where its own halves linked are the same as its own whole pipeline to the pixel.
+    // Its own takes the draws over as it is built: some minutes after a first visit no draw was left on an open one.
     u8 open_states{};
     [[nodiscard]] recipe open_of(const recipe &from) const {
         recipe r = general_of(from);
