@@ -173,11 +173,13 @@ int pit_payload(void *ptr) {
         const auto due=[&](u32 n){return u64((static_cast<unsigned __int128>(load_clock+n*count)*
             XBOX::core::timing_hz+XBOX::PIT::hz-1)/XBOX::PIT::hz);};
         cpu.regs.F.IF=1;
+        // The accesses above were charged to the CPU (960 ns a legacy port's byte) with the machine at rest: its clock is ahead by them.
+        const u64 ahead=cpu.timestamp_cycles(cpu.cycles)*1000/733-b.master_cycles;
         b.run_cycles(due(4)+1'400-b.master_cycles); // the fourth handler's run, under one period
         u32 data[5];std::memcpy(data,b.ram_data()+0x310000,sizeof data);
         // The handler's TSC (733 MHz) as board time (ns): the CPU's clock and board time start
         // together at reset. The latency bound is about 100 cycles.
-        const u64 last=(u64(data[1])|(u64(data[2])<<32))*1000/733;
+        const u64 last=(u64(data[1])|(u64(data[2])<<32))*1000/733-ahead;
         if(data[0]!=4 || last<due(4) || last-due(4)>=137)
             std::printf("PIT CPU mode=%u halted=%u irqs=%u last=%llu due=%llu late=%lld\n",mode,halted,data[0],
                 (unsigned long long)last,(unsigned long long)due(4),(long long)(last-due(4)));
