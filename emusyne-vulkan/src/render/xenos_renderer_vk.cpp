@@ -8284,8 +8284,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         kept_copy k;
         k.size = size;
         k.bytes = m.bytes;
-        k.pages.resize(((u64{base} + size - 1) >> 12) - (base >> 12) + 1);
+        const size_t pages = ((u64{base} + size - 1) >> 12) - (base >> 12) + 1;
         const bool in_place = joined.size() == 1 && joined[0].second.bytes.handle == m.bytes.handle;
+        // Written where it lay, over the same range: its record stands but for the written range's pages (made anew, page by
+        // page, for each resolve into a large copy: 4% of the render worker's time in Far Cry 3 on a Steam Deck).
+        if (const auto was = in_place && joined[0].first == base ? kept_copies.find(base) : kept_copies.end(); was != kept_copies.end() && was->second.pages.size() == pages) {
+            k.pages = std::move(was->second.pages);
+            kept_copies.erase(was);
+        }
+        k.pages.resize(pages);
         for (const auto &[b, old] : joined)
             if (const auto was = kept_copies.find(b); was != kept_copies.end()) {
                 for (size_t i = 0; i < was->second.pages.size(); ++i) {
