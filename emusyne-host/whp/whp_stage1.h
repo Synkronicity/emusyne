@@ -29,9 +29,11 @@ public:
     uint64_t generation() const { return generation_.load(std::memory_order_acquire); }
     const std::atomic<uint64_t> *generation_at() const { return &generation_; }
     // Other VPs' TLBs after an edit that took a right away or moved a page (x86 has no broadcast invalidation): called
-    // with the edit's generation and how many of its steps are the edit's own, under the tables' lock, before the edit
+    // with the edit's generation and the VPs it concerns (`users`, a bit each), under the tables' lock, before the edit
     // returns. A right added needs nothing: a stale entry's fault is spurious, and the fault invalidates it.
-    void (*remote_invalidate)(uint64_t generation, uint64_t steps){};
+    void (*remote_invalidate)(uint64_t generation, uint32_t vps){};
+    // Which VPs may hold translations of a range (null: every one).
+    uint32_t (*users)(uint64_t va, size_t bytes){};
     // Called over and over inside the VM while the lock is another's: its holder may wait for this VP to flush, whose
     // interrupts are off here.
     void (*while_waiting)(){};
@@ -49,9 +51,11 @@ public:
 private:
     std::atomic<uint64_t> generation_{0};
     friend struct stage1_lock;
-    // hold's (the lock's holder's): under way, the edits' steps so far, the interrupt flag as it found it.
+    // hold's (the lock's holder's): under way, the VPs its edits concern so far, the interrupt flag as it found it.
     bool held_{};
-    uint64_t held_steps_{}, held_flags_{};
+    uint32_t held_vps_{};
+    uint64_t held_flags_{};
+    friend class tlb_updates;
     uint64_t *pool_{};
     uint64_t physical_{};
     size_t capacity_{}, used_{};

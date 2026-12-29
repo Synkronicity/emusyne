@@ -1127,7 +1127,7 @@ bool install_x360_memory(jsm_system &machine) {
         const auto used_verb = +[](void *, void *window, size_t bytes, uint32_t users, uint32_t me) { kvm::window_used(window, bytes, users, me); };
 #elif defined(EMUSYNE_HAS_WHP)
         const auto hold_verb = +[](void *, bool on) { whp::hold_edits(on); };
-        constexpr void (*used_verb)(void *, void *, size_t, uint32_t, uint32_t) = nullptr;
+        const auto used_verb = +[](void *, void *window, size_t bytes, uint32_t users, uint32_t me) { whp::window_used(window, bytes, users, me); };
 #else
         constexpr void (*hold_verb)(void *, bool) = nullptr;
         constexpr void (*used_verb)(void *, void *, size_t, uint32_t, uint32_t) = nullptr;
