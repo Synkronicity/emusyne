@@ -133,26 +133,28 @@ struct state {
 // The ways out taken (tier::count_exit).
 struct exit_counts {
     enum kind_t : u32 { START, AHEAD, BEHIND, NEAR, FAR, DYNAMIC, NOTED, ENTRIES, KINDS };
-    struct one { u64 trace{}, target{}, taken{}; u32 kind{}; };
+    struct one { u64 trace{}, target{}, taken{}; u32 kind{}; u64 before{}; }; // (before: the window's start)
     std::deque<one> all;
     std::mutex lock;
-    ~exit_counts() {
+    ~exit_counts() { tell("in all"); }
+    // (The counts go on being taken meanwhile: a report.)
+    void tell(const char *when) const {
         if (all.empty()) return;
         static constexpr const char *names[KINDS] = {"back to the trace's start", "ahead in the trace itself", "behind in it", "another block of its page",
                                                      "another page", "through a register (returns, calls)", "of them returns by a note", "entries"};
         u64 by[KINDS]{}, sum = 0;
-        for (const one &e : all) by[e.kind] += e.taken, sum += e.kind != ENTRIES && e.kind != NOTED ? e.taken : 0;
-        std::fprintf(stderr, "[ppc-x64 exits] %llu taken of %zu;", static_cast<unsigned long long>(sum), all.size());
+        for (const one &e : all) by[e.kind] += e.taken - e.before, sum += e.kind != ENTRIES && e.kind != NOTED ? e.taken - e.before : 0;
+        std::fprintf(stderr, "[ppc-x64 exits] %s: %llu taken of %zu;", when, static_cast<unsigned long long>(sum), all.size());
         for (u32 k = 0; k < KINDS; ++k)
             std::fprintf(stderr, " %s %llu (%.1f%%);", names[k], static_cast<unsigned long long>(by[k]), sum ? 100.0 * static_cast<double>(by[k]) / static_cast<double>(sum) : 0.0);
         std::fprintf(stderr, "\n");
         std::vector<const one *> v;
         for (const one &e : all)
-            if (e.taken && e.kind != ENTRIES) v.push_back(&e);
-        std::sort(v.begin(), v.end(), [](const one *x, const one *y) { return x->taken > y->taken; });
+            if (e.taken != e.before && e.kind != ENTRIES) v.push_back(&e);
+        std::sort(v.begin(), v.end(), [](const one *x, const one *y) { return x->taken - x->before > y->taken - y->before; });
         for (size_t i = 0; i < v.size() && i < 60; ++i)
             std::fprintf(stderr, "[ppc-x64 exits]   %08llx -> %08llx %s: %llu\n", static_cast<unsigned long long>(v[i]->trace), static_cast<unsigned long long>(v[i]->target),
-                         names[v[i]->kind], static_cast<unsigned long long>(v[i]->taken));
+                         names[v[i]->kind], static_cast<unsigned long long>(v[i]->taken - v[i]->before));
     }
 };
 exit_counts g_exits;
@@ -370,6 +372,13 @@ const void *by_table_stub() {
     }();
     return stub;
 }
+void exit_window(bool begins) {
+    if (!exit_census()) return;
+    const std::lock_guard held(g_exits.lock);
+    if (begins)
+        for (auto &e : g_exits.all) e.before = e.taken;
+    else g_exits.tell("in the profile's window");
+}
 namespace {
 
 // What a slow path's code is made by, once the trace's own is: a small lambda, kept in place.
@@ -399,6 +408,18 @@ struct chunks {
     [[nodiscard]] size_t size() const { return n; }
     void clear() { n = 0; }
 };
+// A place several ways come to, a trace's repeating round or a region's block: the state each way brings there, and what an
+// earlier pass found that not all of them hold. (Of a region's block with one way in: the state that way has.)
+struct join {
+    label at;
+    bool made{}, laid{};
+    u8 units{}; // the units' guards every way there has stored (tier::units_on)
+    u8 units_off{};
+    u64 known_off{}, upper_off{}, dirty_on{}, vdirty_on[3]{};
+    u32 cr_off{};
+    state st;
+    void forget() { units_off = 0, known_off = upper_off = dirty_on = vdirty_on[0] = vdirty_on[1] = vdirty_on[2] = 0, cr_off = 0; }
+};
 struct cold {
     label from;
     state st;
@@ -418,7 +439,11 @@ struct workspace {
     std::vector<u32> at;
     std::array<u32, KEYS + VKEYS + 1> from;
     std::array<u32, KEYS + VKEYS> last, look;
-    state head;
+    std::vector<u8> sites; // packed_sites
+    join loop;                // a trace's repeating round
+    chunks<join, 16> joins;   // a region's blocks
+    std::vector<u32> weights; // each key's, for a place (tier::weigh)
+    std::vector<u8> depths;   // each instruction's block's (block_flow::depth)
     cold unkept; // for passes that are not the last one
     label spent; // (trace::first)
 };
@@ -443,6 +468,48 @@ struct held_workspace {
     held_workspace &operator=(const held_workspace &) = delete;
 };
 
+// The fault sites of one compile as bytes, one after the other: few are ever asked for (native_block::packed), and a `site` is
+// 224 bytes and up to three lists. Each: `head`; the host register of each dirty general key, in the keys' order (or
+// site::CONSTANT); the values of those that are constants; the compares; the fcmps; the vector registers' keys, then theirs.
+struct packed_sites {
+    struct head {
+        u64 dirty; // (the general keys; the CR fields' are the compares')
+        u32 code_offset;
+        u16 instruction, segment;
+        u8 constants, compares, fp_compares, vectors;
+    };
+    std::vector<u8> &to;
+    template<class T> void put(const T &v) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        const size_t at = to.size();
+        to.resize(at + sizeof(T));
+        std::memcpy(to.data() + at, &v, sizeof(T));
+    }
+    static void unpack(const u8 *from, const u8 *end, std::vector<site> &out) {
+        const auto take = [&](auto &v) { std::memcpy(&v, from, sizeof v), from += sizeof v; };
+        while (from < end) {
+            head h;
+            take(h);
+            site &x = out.emplace_back();
+            x.code_offset = h.code_offset, x.instruction = h.instruction, x.segment = h.segment, x.dirty = h.dirty;
+            std::memset(x.host, site::NONE, sizeof x.host);
+            for (u64 left = h.dirty; left; left &= left - 1) take(x.host[std::countr_zero(left)]);
+            if (h.constants)
+                for (u64 left = h.dirty; left; left &= left - 1)
+                    if (const u32 k = static_cast<u32>(std::countr_zero(left)); x.host[k] == site::CONSTANT) take(x.constants.emplace_back(static_cast<u8>(k), 0).second);
+            for (u32 i = 0; i < h.compares; ++i) {
+                site::compare &c = x.compares.emplace_back();
+                take(c);
+                x.host[c.key] = site::COMPARE, x.dirty |= bit(c.key);
+            }
+            for (u32 i = 0; i < h.fp_compares; ++i) take(x.fp_compares.emplace_back());
+            x.vcount = h.vectors;
+            for (u32 i = 0; i < h.vectors; ++i) take(x.vkey[i]);
+            for (u32 i = 0; i < h.vectors; ++i) take(x.vhost[i]);
+        }
+    }
+};
+
 struct tier {
     enum class result { done, end_before, end_after, follow, back };
 
@@ -457,20 +524,25 @@ struct tier {
 
     // From the passes before: each segment's instructions, where each key is used (workspace::at), the guard page.
     std::vector<u32> counts;
-    u32 sites_met{};
     bool have_uses{}, uses_fp{}, uses_vec{}, fp_used{}, vec_used{}, went_back{}, final{}, peel{};
     u32 length{};
     guard page{G_EVENT};
     bool unit_guards{}, fp_on{}, vec_on{}, vec_moves{}; // the units' guards before their first instruction (UNIT_GUARD), those stored so far
     bool guarded{};
 
-    // The loop's repeating round: the state at its head, and what an earlier pass found does not hold round after round.
+    // The loop's repeating round: the state at its head (w.loop).
     int round{};
-    state &head = w.head;
     label head_at;
     bool again{}, weaken_all{};
-    u64 known_off{}, upper_off{}, dirty_on{}, vdirty_on[3]{};
-    u32 cr_off{};
+
+    // A region's (trace::flow): its blocks' states, how many ways come to each, their first instructions; whether the code just
+    // made runs into the next block.
+    const bool region;
+    chunks<join, 16> &joins = w.joins;
+    std::vector<u16> ways;
+    std::vector<u32> starts;
+    bool falls{};
+    std::vector<std::pair<u32, u32>> ways_in; // the ways in where calls return: their blocks, and where their code is
 
     // Where it is.
     u32 seg{}, now{}, ended_at{};
@@ -480,7 +552,7 @@ struct tier {
     io_spec cur_spec{};
     std::vector<native_block::segment> segs;
     u32 n{};
-    std::vector<site> sites;
+    std::vector<u8> &sites = w.sites;
     std::vector<native_block::link> links;
     bool linking{};
 
@@ -497,8 +569,18 @@ struct tier {
     const u8 segment;
 
     tier(const layout &l, const trace &tr, bool mode64, bool free_layout)
-        : L(l), t(tr), sf(mode64), free(free_layout), wakes(tr.sites_into ? tr.wakes : PPC::store_wake_mask != nullptr), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {
+        : L(l), t(tr), sf(mode64), free(free_layout), wakes(tr.sites_into ? tr.wakes : PPC::store_wake_mask != nullptr), region(!tr.flow.empty()), segment(mode64 || tr.keyed ? u8{0} : static_cast<u8>(g_window_segment)) {
         if (!t.first) w.met.clear(), w.last.fill(0);
+        w.loop.forget();
+        if (!region) return;
+        ways.assign(t.flow.size(), 0), ways[0] = 1;
+        joins.clear(), w.depths.clear();
+        for (const block_flow &f : t.flow) {
+            joins.add().forget();
+            for (const i32 to : {f.taken, f.next})
+                if (to >= 0) ++ways[static_cast<size_t>(to)];
+        }
+        for (size_t i = 1; i < t.flow.size(); ++i) ways[i] += t.flow[i].entry;
     }
 
     // ---- Registers ----
@@ -883,18 +965,17 @@ struct tier {
     // ---- Fault sites ----
     // Before an access's instruction: where each dirty piece of guest state is.
     void note_site(u32 instruction) {
-        if (!final) return ++sites_met, void();
-        if (t.first && !t.sites_into) return;
-        site x;
-        x.code_offset = a.pos();
-        x.instruction = static_cast<u16>(instruction), x.segment = static_cast<u16>(seg);
-        std::memset(x.host, 0xff, sizeof x.host);
-        x.dirty = s.dirty;
+        if (!final || (t.first && !t.sites_into)) return;
+        packed_sites into{sites};
+        const size_t start = sites.size();
+        const u64 constants = s.dirty & s.known;
+        into.put(packed_sites::head{s.dirty, a.pos(), static_cast<u16>(instruction), static_cast<u16>(seg), static_cast<u8>(std::popcount(constants)), 0, 0, 0});
         for (u64 left = s.dirty; left; left &= left - 1) {
             const u32 k = static_cast<u32>(std::countr_zero(left));
-            if (s.known & bit(k)) x.host[k] = site::CONSTANT, x.constants.push_back({static_cast<u8>(k), s.value[k]});
-            else x.host[k] = s.host[k];
+            into.put(constants & bit(k) ? site::CONSTANT : s.host[k]);
         }
+        for (u64 left = constants; left; left &= left - 1) into.put(s.value[std::countr_zero(left)]);
+        u8 compares = 0, fp_compares = 0, vectors = 0;
         struct place { u8 where, base; i32 disp; u64 v; };
         const auto resolve = [&](const ref &r) -> place {
             const auto home = [](const mem &m) { return place{site::HOME, m.base, m.disp, 0}; };
@@ -906,12 +987,8 @@ struct tier {
         };
         for (u32 f = 0; f < 9; ++f) {
             const field &c = s.cr[f];
-            if (c.kind == field::MEM) continue;
+            if (c.kind == field::MEM || c.kind == field::FCMP) continue;
             const place p = resolve(c.a), q = resolve(c.b);
-            if (c.kind == field::FCMP) {
-                x.fp_compares.push_back({static_cast<u8>(f), p.where, q.where, p.base, q.base, p.disp, q.disp});
-                continue;
-            }
             site::compare y;
             y.key = static_cast<u8>(site::KEY_CR + f);
             if (c.kind == field::VAL) y.a = y.b = site::CONSTANT, y.is_signed = true, y.ka = c.val == 4, y.kb = c.val == 8;
@@ -919,13 +996,22 @@ struct tier {
                 y.a = p.where, y.b = q.where, y.is_signed = c.sign, y.word = c.word, y.ka = p.v, y.kb = q.v;
                 y.base_a = p.base, y.base_b = q.base, y.disp_a = p.disp, y.disp_b = q.disp;
             }
-            x.host[y.key] = site::COMPARE;
-            x.dirty |= bit(y.key);
-            x.compares.push_back(y);
+            into.put(y), ++compares;
         }
+        for (u32 f = 0; f < 9; ++f) {
+            const field &c = s.cr[f];
+            if (c.kind != field::FCMP) continue;
+            const place p = resolve(c.a), q = resolve(c.b);
+            into.put(site::fp_compare{static_cast<u8>(f), p.where, q.where, p.base, q.base, p.disp, q.disp}), ++fp_compares;
+        }
+        u8 held[16];
         for (u8 r = 0; r < 16; ++r)
-            if (const u8 k = s.vkey_of[r]; k != NOREG && s.vis_dirty(k)) x.vkey[x.vcount] = k, x.vhost[x.vcount++] = r;
-        sites.push_back(std::move(x));
+            if (const u8 k = s.vkey_of[r]; k != NOREG && s.vis_dirty(k)) into.put(k), held[vectors++] = r;
+        for (u8 i = 0; i < vectors; ++i) into.put(held[i]);
+        packed_sites::head h;
+        std::memcpy(&h, &sites[start], sizeof h);
+        h.compares = compares, h.fp_compares = fp_compares, h.vectors = vectors;
+        std::memcpy(&sites[start], &h, sizeof h);
     }
 
     // ---- Ways out ----
@@ -2074,6 +2160,7 @@ struct tier {
         }
         if (kind == B) {
             if (lk) set_link(next);
+            if (region) return go_on(t.flow[seg].taken, target), result::end_after;
             if (lk && target != next) called(next);
             if (back) return result::back;
             if (has_follow) return result::follow;
@@ -2091,9 +2178,12 @@ struct tier {
             (void)c;
         }
         if (conditional) ready(s.cr[bi >> 2]);
+        // A return of a callee folded into the region: to the block after its call, whatever LR says (nothing there writes it).
+        const i32 back_to = region && kind == BCLR && !lk ? there(t.flow[seg].taken) : -1;
         // The address a bclr or bcctr goes to, into rdx (before LK writes LR); known where LR is a constant.
         bool constant_target = false;
-        if (kind == BCLR || kind == BCCTR) {
+        if (back_to >= 0) target = t.segments[static_cast<size_t>(back_to)].ea, constant_target = true;
+        else if (kind == BCLR || kind == BCCTR) {
             const u32 k = kind == BCLR ? LR : CTR;
             if (is_known(k)) {
                 touch(k);
@@ -2105,7 +2195,7 @@ struct tier {
         } else constant_target = true;
         if (lk) set_link(next);
         // (One that calls only where its condition holds: not noted.)
-        if (lk && !use_ctr && !conditional && !(constant_target && target == next)) called(next);
+        if (lk && !use_ctr && !conditional && !(constant_target && target == next) && !region) called(next);
         const bool returns = kind == BCLR && !lk;
         if (returns && constant_target) came_back(target);
 
@@ -2136,7 +2226,8 @@ struct tier {
             if (use_ctr || !conditional || (bi & 3) == 3 || taken != want_set) return;
             if (c.kind == field::CMP) c = {field::VAL, static_cast<u8>(8 >> (bi & 3))};
         };
-        const auto go = [this, returns](bool is_constant, u64 to) {
+        const bool expected = returns && !use_ctr && !conditional && !has_follow && t.return_to != ~0ull;
+        const auto go = [this, returns, expected](bool is_constant, u64 to) {
             write_back();
             if (is_constant) return dispatch(to);
             if (returns && s.calls_n) {
@@ -2147,8 +2238,54 @@ struct tier {
                 a.jcc(CC_NE, later([this] { dispatch_dynamic(); }).from);
                 return dispatch(caller);
             }
+            if (expected) {
+                a.mov_imm(RAX, t.return_to), a.alu(CMP, true, RDX, RAX);
+                a.jcc(CC_NE, later([this] { dispatch_dynamic(); }).from);
+                return dispatch(t.return_to);
+            }
             dispatch_dynamic(returns);
         };
+        if (region) {
+            const block_flow &f = t.flow[seg];
+            if (!use_ctr && !conditional) {
+                if (kind == BC || back_to >= 0) go_on(f.taken, target);
+                else falls = false, go(constant_target, target);
+                return result::end_after;
+            }
+            // The side that is not laid out next by a jump, the other by going on.
+            const i32 taken = kind == BC ? there(f.taken) : back_to, on = there(f.next);
+            const bool turned = taken >= 0 && static_cast<u32>(taken) == seg + 1;
+            const bool side = !turned;
+            if (const i32 to = turned ? on : taken; to < 0) {
+                cold &c = turned ? later([this, next] { exit_to(next); }) : later([go, constant_target, target] { go(constant_target, target); });
+                jump_if(side, c.from);
+                learn(c.st, side);
+            } else {
+                const u32 block = static_cast<u32>(to);
+                join &j = joins[block];
+                const bool behind = block <= seg;
+                state &was = kept.add();
+                was = s;
+                learn(s, side);
+                if (!met(block)) hand_on(block, s);
+                else if (!j.made && !behind) make_place(block);
+                const bool straight = !met(block) || (!behind && stands(j));
+                s = was;
+                if (straight) jump_if(side, j.at);
+                else {
+                    cold &c = later([this, block, behind, units = units_on()] {
+                        set_units(units);
+                        arrive(block, behind);
+                        a.jmp(joins[block].at);
+                    });
+                    jump_if(side, c.from);
+                    learn(c.st, side);
+                }
+            }
+            learn(s, !side);
+            go_on(turned ? taken : on, turned ? target : next);
+            return result::end_after;
+        }
         if (back && kind == BCLR) {
             if (!(constant_target && target == trace_start)) {
                 if (constant_target) a.mov_imm(RDX, target);
@@ -3672,10 +3809,18 @@ struct tier {
 
     // The state the repeating round starts from: what the first round left, less what does not hold each round, the keys
     // the loop uses most in registers.
-    void make_head() {
+    //
+    // A region's block `at`: for a place in a loop the keys that loop uses most; for one only passed those of them in registers
+    // as the first way comes, the others brought there where they are used.
+    void make_head(join &j, u32 at = NO_BLOCK) {
         s.calls_n = 0; // (each round's own: a note is not made as the loop goes round)
+        state &head = j.st;
         head = s;
-        if (weaken_all) known_off = upper_off = dirty_on = ~0ull, cr_off = 0x1ff, vdirty_on[0] = vdirty_on[1] = vdirty_on[2] = ~0ull;
+        if (weaken_all) j.known_off = j.upper_off = j.dirty_on = ~0ull, j.cr_off = 0x1ff, j.vdirty_on[0] = j.vdirty_on[1] = j.vdirty_on[2] = ~0ull;
+        const auto &[known_off, upper_off, dirty_on, vdirty_on, cr_off] = std::tie(j.known_off, j.upper_off, j.dirty_on, j.vdirty_on, j.cr_off);
+        const bool passed = at != NO_BLOCK && !(t.flow[at].head && have_uses);
+        if (at != NO_BLOCK) weigh(at);
+        const auto weight = [&](u32 k) { return at != NO_BLOCK ? w.weights[k] : use_count(k); };
         head.known &= ~known_off;
         head.upper_zero &= ~upper_off;
         for (u32 f = 0; f < 9; ++f)
@@ -3683,13 +3828,14 @@ struct tier {
         const auto most_used = [&](u32 first, u32 count, u32 limit, auto &&skip) {
             std::vector<u32> keys;
             for (u32 k = 0; k < count; ++k)
-                if (use_count(first + k) && !skip(k)) keys.push_back(k);
-            std::stable_sort(keys.begin(), keys.end(), [&](u32 x, u32 y) { return use_count(first + x) > use_count(first + y); });
+                if (weight(first + k) && !skip(k)) keys.push_back(k);
+            std::stable_sort(keys.begin(), keys.end(), [&](u32 x, u32 y) { return weight(first + x) > weight(first + y); });
             if (keys.size() > limit) keys.resize(limit);
             return keys;
         };
         const u16 pool = gpr_pool();
-        const auto keys = most_used(0, KEYS, static_cast<u32>(std::popcount(pool)) - 2, [&](u32 k) { return is_in(head.known, k); });
+        const auto keys = most_used(0, KEYS, static_cast<u32>(std::popcount(pool)) - (passed ? 1 : 2),
+                                    [&](u32 k) { return is_in(head.known, k) || (passed && s.host[k] == NOREG); });
         std::memset(head.host, NOREG, sizeof head.host), std::memset(head.key_of, NOREG, sizeof head.key_of);
         u16 taken = 0;
         for (u32 k : keys)
@@ -3705,7 +3851,7 @@ struct tier {
             held |= bit(k);
         }
         head.dirty = (s.dirty | dirty_on) & (head.known | held);
-        const auto vkeys = most_used(KEYS, VKEYS, 9, [](u32) { return false; });
+        const auto vkeys = most_used(KEYS, VKEYS, passed ? 11 : 9, [&](u32 k) { return passed && s.vhost[k] == NOREG; });
         std::memset(head.vhost, NOREG, sizeof head.vhost), std::memset(head.vkey_of, NOREG, sizeof head.vkey_of);
         head.vdirty[0] = head.vdirty[1] = head.vdirty[2] = 0;
         u16 vtaken = 0;
@@ -3724,18 +3870,22 @@ struct tier {
     static bool is_in(u64 set, u32 k) { return set >> k & 1; }
 
     // The state here made the head's; false (and what to give up noted) where it cannot be.
-    bool reach_head() {
+    bool reach_head(join &j) {
+        const state &head = j.st;
+        const auto &[known_off, upper_off, dirty_on, vdirty_on, cr_off] = std::tie(j.known_off, j.upper_off, j.dirty_on, j.vdirty_on, j.cr_off);
+        bool off = false;
         for (u32 k = 0; k < KEYS; ++k) {
-            if (is_in(head.known, k) && !(is_known(k) && s.value[k] == head.value[k])) known_off |= bit(k), again = true;
-            if (is_in(head.known, k) && is_in(s.dirty, k) && !is_in(head.dirty, k)) dirty_on |= bit(k), again = true;
-            if (is_in(head.upper_zero, k) && !upper(k)) upper_off |= bit(k), again = true;
-            if (head.host[k] != NOREG && is_in(s.dirty, k) && !is_in(head.dirty, k)) dirty_on |= bit(k), again = true;
+            if (is_in(head.known, k) && !(is_known(k) && s.value[k] == head.value[k])) known_off |= bit(k), off = true;
+            if (is_in(head.known, k) && is_in(s.dirty, k) && !is_in(head.dirty, k)) dirty_on |= bit(k), off = true;
+            if (is_in(head.upper_zero, k) && !upper(k)) upper_off |= bit(k), off = true;
+            if (head.host[k] != NOREG && is_in(s.dirty, k) && !is_in(head.dirty, k)) dirty_on |= bit(k), off = true;
         }
         for (u32 f = 0; f < 9; ++f)
-            if (head.cr[f].kind != field::MEM && !(head.cr[f] == s.cr[f])) cr_off |= 1u << f, again = true;
+            if (head.cr[f].kind != field::MEM && !(head.cr[f] == s.cr[f])) cr_off |= 1u << f, off = true;
         for (u32 k = 0; k < VKEYS; ++k)
-            if (head.vhost[k] != NOREG && s.vis_dirty(k) && !head.vis_dirty(k)) vdirty_on[k / 64] |= bit(k % 64), again = true;
-        if (again) return false;
+            if (head.vhost[k] != NOREG && s.vis_dirty(k) && !head.vis_dirty(k)) vdirty_on[k / 64] |= bit(k % 64), off = true;
+        again |= off;
+        if (off) return false;
 
         u32 pending = 0;
         for (u32 f = 0; f < 9; ++f)
@@ -3759,6 +3909,8 @@ struct tier {
         move_all(head.vkey_of, s.vhost, 0, [&](u8 d, u8 x) { a.vcopy(d, x); }, [&](u32 k, u8 d) { vload_key(k, d); });
         if (head.vmx_mode) vector_mode();
         else scalar_mode();
+        // (One of a region's ways may never have needed the host's MXCSR kept, as another has.)
+        if (head.mxcsr_saved && !s.mxcsr_saved) a.vstmxcsr(slot(MXCSR_SLOT));
         s = head;
         return true;
     }
@@ -3803,7 +3955,7 @@ struct tier {
     // the fixed clock the head's charge.
     void go_round() {
         if (free && waits) hand_over(trace_start);
-        if (!reach_head()) return;
+        if (!reach_head(w.loop)) return;
         if (free) {
             a.mov(true, RAX, at(CPU, L.leave));
             note_site(0);
@@ -3811,6 +3963,149 @@ struct tier {
         }
         a.jmp(head_at);
     }
+    // ---- Regions (trace::flow) ----
+    static constexpr u32 NO_BLOCK = ~0u;
+    // The units' guards stored on the way here, as a word (join::units).
+    u8 units_on() const { return static_cast<u8>(fp_on | vec_on << 1 | vec_moves << 2); }
+    void set_units(u8 u) { fp_on = u & 1, vec_on = u >> 1 & 1, vec_moves = u >> 2 & 1; }
+    // Whether more than one way comes to a block: its state is then the same by each.
+    bool met(u32 block) const { return ways[block] > 1; }
+    // How much each key is used from a block on (w.weights): in its innermost loop, the deeper the more; past that, a little.
+    void weigh(u32 at) {
+        w.weights.assign(KEYS + VKEYS, 0);
+        if (!have_uses) {
+            for (u32 k = 0; k < KEYS; ++k) w.weights[k] = s.host[k] != NOREG;
+            for (u32 k = 0; k < VKEYS; ++k) w.weights[KEYS + k] = s.vhost[k] != NOREG;
+            return;
+        }
+        const u32 count = static_cast<u32>(t.flow.size()), depth = t.flow[at].depth;
+        u32 first = at, last = at + 1;
+        if (depth)
+            while (first && !(t.flow[first].head && t.flow[first].depth == depth) && t.flow[first - 1].depth >= depth) --first;
+        while (last < count && t.flow[last].depth >= depth) ++last;
+        const u32 from = starts[first], to = last < count ? starts[last] : length;
+        for (u32 k = 0; k < KEYS + VKEYS; ++k) {
+            if (k < KEYS && !is_in(t.flow[at].live, k)) continue;
+            for (u32 i = w.from[k]; i < w.from[k + 1]; ++i) {
+                const u32 use = w.at[i];
+                if (use >= from && use < w.depths.size()) w.weights[k] += use < to ? 16u << 2 * std::min<u32>(w.depths[use] - depth, 3) : 1;
+            }
+        }
+    }
+    // Whether the state here is a place's as it is: nothing to move, store or load on the way.
+    bool stands(const join &j) const {
+        const state &h = j.st;
+        if (s.dirty & ~h.dirty || s.vmx_mode != h.vmx_mode || (h.mxcsr_saved && !s.mxcsr_saved) || h.known & ~s.known || h.upper_zero & ~s.upper_zero || j.units & ~units_on()) return false;
+        for (u32 k = 0; k < KEYS; ++k) {
+            if (h.host[k] != NOREG && s.host[k] != h.host[k]) return false;
+            if (is_in(h.known, k) && s.value[k] != h.value[k]) return false;
+            if (is_in(s.dirty, k) && h.host[k] == NOREG && !is_in(h.known, k)) return false;
+        }
+        for (u32 f = 0; f < 9; ++f)
+            if (!(s.cr[f] == h.cr[f])) return false;
+        for (u32 k = 0; k < VKEYS; ++k)
+            if (s.vis_dirty(k) ? !h.vis_dirty(k) || h.vhost[k] != s.vhost[k] : h.vhost[k] != NOREG && h.vhost[k] != s.vhost[k]) return false;
+        return true;
+    }
+    // Whether the way back to a block from here is round a loop that only waits: its blocks, laid out together, a trace of their own.
+    bool round_waits(u32 block) const {
+        trace round;
+        round.loops = true;
+        round.segments.assign(t.segments.begin() + block, t.segments.begin() + seg + 1);
+        return trace_waits_only(round);
+    }
+    void make_place(u32 block) {
+        join &j = joins[block];
+        make_head(j, block);
+        j.units = units_on() & ~j.units_off, j.made = true;
+    }
+    // The state here made that of a place ways meet at; back to one laid out already, by the guard a loop's round has.
+    void arrive(u32 block, bool back) {
+        join &j = joins[block];
+        locked = vlocked = 0;
+        if (back && free && round_waits(block)) hand_over(t.segments[block].ea);
+        if (!j.made) make_place(block);
+        if (const u8 missing = j.units & ~units_on()) j.units_off |= missing, again = true;
+        if (!reach_head(j)) s = j.st; // (not to be: on, to find what else does not hold)
+        set_units(j.units);
+        if (!back || !free) return; // (on the fixed clock each block's charge lets the thread out)
+        a.mov(true, RAX, at(CPU, L.leave));
+        const u32 here = std::exchange(seg, block);
+        note_site(0);
+        seg = here;
+        a.store(true, at(RS, RAX, 0, static_cast<i32>(4096 * (1 + page) + 8)), RAX);
+    }
+    // The state here is a block's that nothing else comes to.
+    void hand_on(u32 block, const state &st) {
+        join &j = joins[block];
+        j.st = st, j.units = units_on(), j.made = true;
+    }
+    // A way back to a block that was not laid out (the ways there before it ended early): out of the region.
+    i32 there(i32 to) { return to >= 0 && to <= static_cast<i32>(seg) && !joins[static_cast<size_t>(to)].laid ? -1 : to; }
+    // On from here, to a block or out to `ea`.
+    void go_on(i32 to, u64 ea) {
+        falls = false;
+        to = there(to);
+        if (to < 0) return exit_to(ea);
+        const u32 block = static_cast<u32>(to);
+        if (block == seg + 1) return falls = true, void();
+        if (met(block)) arrive(block, block <= seg);
+        else hand_on(block, s);
+        a.jmp(joins[block].at);
+    }
+    // One pass over a region.
+    result region_body() {
+        n = 0, now = 0;
+        segs.clear();
+        for (size_t i = 0; i < joins.size(); ++i) joins[i].made = joins[i].laid = false, joins[i].at.reset();
+        has_follow = loop_back = false;
+        falls = true;
+        if (!have_uses) starts.clear(), w.depths.clear();
+        for (u32 i = 0; i < t.segments.size(); ++i) {
+            const trace_segment &ts = t.segments[i];
+            seg = i, cia = ts.ea;
+            segs.push_back({ts.ea, ts.physical, 0});
+            if (!have_uses) starts.push_back(now);
+            join &j = joins[i];
+            if (falls && met(i)) arrive(i, false);
+            else if (!falls) {
+                if (!j.made && !(i && t.flow[i].entry)) continue; // (nothing comes to it: what did ended before)
+                if (!j.made) s = {}, set_units(0), make_place(i); // (a call's return alone)
+                s = j.st, set_units(j.units);
+            }
+            if (met(i) || !falls) a.bind(j.at);
+            falls = false, j.laid = true;
+            locked = vlocked = 0;
+            if (!free) charge(i, ts.ea);
+            else count_block(i);
+            if (L.profile) a.store_imm(false, at(CPU, L.profile_pc), static_cast<i32>(ts.ea));
+            if (!i && final && exit_census()) {
+                a.mov_imm(RAX, reinterpret_cast<u64>(exits_taken(trace_start, trace_start, exit_counts::ENTRIES)));
+                a.alui(ADD, true, at(RAX, 0), 1);
+            }
+            result r = result::done;
+            for (u32 k = 0; k < ts.words.size(); ++k) {
+                const bool io = k < ts.io.size() && ts.io[k];
+                cur_spec = io && k < ts.specs.size() ? ts.specs[k] : io_spec{};
+                locked = vlocked = 0;
+                if (unit_guards) unit_guard(ts.words[k], k);
+                r = io ? device(ts.words[k], k) : emit(ts.words[k], k);
+                if (r == result::end_before) {
+                    if (!ended_at) ended_at = ts.words[k];
+                    if (n) exit_to(cia);
+                    break;
+                }
+                ++n, ++segs[i].n, ++now;
+                if (!have_uses) w.depths.push_back(t.flow[i].depth);
+                if (r == result::end_after) break;
+                cia = next_address();
+            }
+            if (!n) return result::end_before;
+            if (r == result::done) go_on(t.flow[i].next, cia);
+        }
+        return result::end_after;
+    }
+
     bool waits{};
     std::vector<u32> handled; // the instructions left to the interpreter's handlers (for the report)
 
@@ -3824,23 +4119,42 @@ struct tier {
         if (L.profile) a.store_imm(false, at(CPU, L.profile_pc), static_cast<i32>(trace_start));
     }
 
+    // The MIR tier's bytes (link() enters past either part): the budget's load, the guard's store.
+    void prologue() {
+        if (!free) a.put8(0x49), a.put8(0x8b), a.put8(0x9e), a.put32(L.rs_budget);
+        if (guarded && free) {
+            a.put8(0x49), a.put8(0x8b), a.put8(0x84), a.put8(0x24), a.put32(L.leave);
+            a.put8(0x49), a.put8(0xc7), a.put8(0x84), a.put8(0x06), a.put32(4096u * (1 + page)), a.put32(0);
+        } else if (guarded) a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + page)), a.put32(0);
+    }
+    // A region's ways in where its calls return, after all else, each behind room for a header (put_before_code).
+    void make_ways_in() {
+        ways_in.clear();
+        for (u32 i = 1; i < t.flow.size(); ++i) {
+            // (One that ended before its first instruction goes to its own address: round to itself for ever, were its way in there.)
+            if (!t.flow[i].entry || !joins[i].laid || !segs[i].n) continue;
+            a.nops((0u - a.pos()) & 15);
+            for (u32 k = 0; k < BEFORE_CODE / 4; ++k) a.put32(0);
+            ways_in.push_back({i, a.pos()});
+            prologue();
+            if (!segment) a.mov(true, WIN, at(RS, L.rs_window));
+            s = {}, set_units(0), seg = i, cia = t.segments[i].ea;
+            arrive(i, false);
+            a.jmp(joins[i].at);
+        }
+    }
+
     // One pass over the whole block.
     result run() {
         a.reset(!final);
         s = {};
-        if (final && sites.capacity() < sites_met) sites.reserve(peel ? 2 * sites_met : sites_met);
         colds.clear(), labels.clear(), kept.clear(), sites.clear(), links.clear(), handled.clear();
         head_at = {};
         again = false;
         uses_fp = uses_vec = fp_on = vec_on = vec_moves = false;
         seg = 0;
         trace_start = t.segments[0].ea;
-        // The prologue, the MIR tier's bytes (link() enters past either part): the budget's load, the guard's store.
-        if (!free) a.put8(0x49), a.put8(0x8b), a.put8(0x9e), a.put32(L.rs_budget);
-        if (guarded && free) {
-            a.put8(0x49), a.put8(0x8b), a.put8(0x84), a.put8(0x24), a.put32(L.leave);
-            a.put8(0x49), a.put8(0xc7), a.put8(0x84), a.put8(0x06), a.put32(4096u * (1 + page)), a.put32(0);
-        } else if (guarded) a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + page)), a.put32(0);
+        prologue();
         if (t.first) {
             a.put8(0x0f), a.put8(0x1f), a.put8(0x40), a.put8(0);                          // (the next instruction on 8 bytes: lead_on)
             a.put8(0x48), a.put8(0xb8), a.put64(reinterpret_cast<u64>(t.first)); // rax, whatever the address 10 bytes
@@ -3850,14 +4164,14 @@ struct tier {
         }
         if (!segment) a.mov(true, WIN, at(RS, L.rs_window)); // (r13 arrives holding the CI's cells)
         round = 0;
-        if (t.loops && !peel) head = s, a.bind(head_at);
-        begin_round();
-        result r = body();
+        if (t.loops && !peel) w.loop.st = s, a.bind(head_at);
+        if (!region) begin_round();
+        result r = region ? region_body() : body();
         if (r == result::back) {
             if (!have_uses) went_back = true;
             if (peel) {
-                make_head();
-                if (!reach_head()) return r;
+                make_head(w.loop);
+                if (!reach_head(w.loop)) return r;
                 a.bind(head_at);
                 round = 1;
                 begin_round();
@@ -3875,6 +4189,7 @@ struct tier {
             a.bind(c.from);
             c.f();
         }
+        if (region) make_ways_in();
         a.finish();
         return r;
     }
@@ -3964,6 +4279,11 @@ void first_sites(native_block &b) {
     }
 }
 
+void unpack_sites(native_block &b) {
+    packed_sites::unpack(b.packed.get(), b.packed.get() + b.packed_bytes, b.sites);
+    b.packed.reset();
+}
+
 std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout) {
     struct timed {
         const u64 start = emu_rdtsc();
@@ -4008,6 +4328,15 @@ std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t,
             }
 kept:
 
+    // A region: its blocks in one page or followed as the MMU changes, its flow within it.
+    if (!t.flow.empty()) {
+        if (t.keyed || t.loops || t.first || t.flow.size() != t.segments.size()) return nullptr;
+        for (size_t i = 0; i < t.flow.size(); ++i) {
+            if (t.segments[i].words.empty() || (!t.mappings_followed && t.segments[i].ea >> 12 != t.segments[0].ea >> 12)) return nullptr;
+            for (const i32 to : {t.flow[i].taken, t.flow[i].next})
+                if (to >= static_cast<i32>(t.flow.size())) return nullptr;
+        }
+    }
     tier c(L, t, sf, free_layout);
     // Where native code ends, each segment's count and where each key is used.
     c.guarded = free_layout || !g_jit_guards.kick_budget;
@@ -4019,13 +4348,13 @@ kept:
         c.final = c.unit_guards = true;
         r = c.run();
         if (t.sites_into) {
-            *t.sites_into = std::move(c.sites), *ends_at_op = c.a.pos();
+            packed_sites::unpack(c.sites.data(), c.sites.data() + c.sites.size(), *t.sites_into), *ends_at_op = c.a.pos();
             return nullptr;
         }
         if (r == tier::result::end_before && c.ended_at) tally(&tallies::ends, c.ended_at);
         if (!c.n) return nullptr;
     } else {
-        c.waits = trace_waits_only(t);
+        c.waits = t.flow.empty() && trace_waits_only(t);
         if (c.run() == tier::result::end_before && c.ended_at) tally(&tallies::ends, c.ended_at);
         if (!c.n) {
             if (ends_at_op) *ends_at_op = c.ended_at;
@@ -4048,13 +4377,15 @@ kept:
         // A loop's repeating round apart from its first, where it is not too long to have twice.
         constexpr u32 PEEL_MAX = 300;
         c.peel = c.went_back && c.length <= PEEL_MAX;
+        for (size_t i = 0; i < t.flow.size(); ++i) // (next_use: a region's loops go round to their first uses)
+            c.went_back |= (t.flow[i].taken >= 0 && t.flow[i].taken <= static_cast<i32>(i)) || (t.flow[i].next >= 0 && t.flow[i].next <= static_cast<i32>(i));
         for (u32 tries = 0; tries < 8; ++tries) {
             c.weaken_all = tries >= 5;
             r = c.run();
             if (!c.again) break;
         }
     }
-    if (c.unit_guards && ((c.uses_fp && !c.fp_on) || (c.uses_vec && !c.vec_on && !c.vec_moves))) {
+    if (c.unit_guards && !c.region && ((c.uses_fp && !c.fp_on) || (c.uses_vec && !c.vec_on && !c.vec_moves))) {
         std::fprintf(stderr, "[ppc-x64] the trace at %08llx uses a unit no guard names: left to the cached interpreter\n",
                      static_cast<unsigned long long>(t.segments[0].ea));
         return nullptr;
@@ -4077,7 +4408,12 @@ kept:
     b.guarded = c.guarded;
     b.free_layout = free_layout;
     b.mir = b.x64 = true;
-    b.sites = std::move(c.sites);
+    b.region = c.region;
+    if (!c.sites.empty()) {
+        b.packed_bytes = static_cast<u32>(c.sites.size());
+        b.packed = std::make_unique_for_overwrite<u8[]>(c.sites.size());
+        std::memcpy(b.packed.get(), c.sites.data(), c.sites.size());
+    }
     if (t.first) {
         const trace_segment &g = t.segments[0];
         const u32 count = static_cast<u32>(g.words.size());
@@ -4104,8 +4440,8 @@ kept:
         std::string text;
         char hex[4];
         for (u8 v : c.a.b) std::snprintf(hex, sizeof hex, "%02x", v), text += hex;
-        std::fprintf(stderr, "[ppc-x64] %#llx: %u instructions, %zu bytes, %zu sites%s; segments", static_cast<unsigned long long>(b.ea), b.n, c.a.b.size(),
-                     b.sites.size(), t.loops ? ", loops" : "");
+        std::fprintf(stderr, "[ppc-x64] %#llx: %u instructions, %zu bytes, %u of its fault sites%s; segments", static_cast<unsigned long long>(b.ea), b.n, c.a.b.size(),
+                     b.packed_bytes, t.loops ? ", loops" : "");
         for (const auto &sg : b.segments) std::fprintf(stderr, " %llx+%u", static_cast<unsigned long long>(sg.ea), sg.n);
         std::fprintf(stderr, "\n");
         for (size_t k = 0; k < b.segments.size() && k < t.segments.size(); ++k)
@@ -4118,6 +4454,15 @@ kept:
         std::fprintf(stderr, "[ppc-x64-code] %s\n", text.c_str());
     }
     if (!place_code(b, c.a.b.data(), c.a.b.size())) return nullptr;
+    for (const auto &[block, offset] : c.ways_in) {
+        auto way = std::make_unique<native_block>();
+        way->ea = t.segments[block].ea, way->physical = t.segments[block].physical, way->sf = sf;
+        way->n = b.segments[block].n, way->segments = b.segments; // (all of it: gone where any of it is written)
+        way->page = b.page, way->guarded = b.guarded, way->free_layout = b.free_layout, way->mir = way->x64 = way->region = true;
+        way->code = b.code + offset;
+        g_jit_guards.code_writable ? put_before_code(*way, b.code + offset - BEFORE_CODE) : way.reset();
+        if (way) b.ways_in.push_back(std::move(way));
+    }
     for (const auto &l : b.links)
         if (l.offset & native_block::link::NOTE) unlink(b, l.offset); // (by_table_stub's place from here)
     if (ends_at_op) *ends_at_op = r == tier::result::end_before ? c.ended_at : 0;
@@ -4130,10 +4475,12 @@ kept:
 
 #else
 bool x64_tier() { return false; }
+void exit_window(bool) {}
 u64 note_checks[7]{};
 const void *by_table_stub() { return nullptr; }
 std::unique_ptr<native_block> compile_trace_x64(const layout &, const trace &, bool, u32 *, bool) { return nullptr; }
 void first_sites(native_block &) {}
+void unpack_sites(native_block &) {}
 #endif
 
 } // namespace PPC::jit

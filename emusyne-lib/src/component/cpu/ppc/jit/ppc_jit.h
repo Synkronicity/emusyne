@@ -4,6 +4,7 @@
 // a handler (clang's preserve_none: x20 the CPU, x21 the cell, x22 the run state), and every exit
 // to another block is the CI's own dispatch through the aperture. Native code covers the block's
 // instructions from its start to the first it has no emitter for, and leaves there.
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -299,8 +300,25 @@ struct side_tail {
     u32 physical{};
     std::vector<u32> words;
 };
+// How one segment of a region goes on (trace::flow): a region is a function's hot blocks compiled as one piece, the branches
+// between them jumps inside it, where a trace is one way through. Its segments are its blocks, in the order they are laid out:
+// the start first, a loop's together, the likely side next. A block ends at each branch, where another branch comes in, and at
+// a page's end.
+struct block_flow {
+    i32 taken{-1}, next{-1}; // the segments its branch goes to, and the one after it (-1: out of the region)
+    u8 depth{};              // how many loops it lies in
+    bool head{};             // a loop's first block
+    bool entry{};            // a way in: the start, and where a call from the region returns
+    // By site's keys (GPRs 0-31, LR 40, CTR 41, XER 42, CA 43): what is read from here on, in the region, before it is written, and
+    // what the block writes. (Live said where it cannot be told: too much costs a load, too little is wrong.)
+    u64 live{~0ull}, written{};
+    u8 live_cr{0xff}, written_cr{};
+    u32 live_fpr{~0u}, written_fpr{};
+    std::array<u64, 2> live_vr{~0ull, ~0ull}, written_vr{};
+};
 struct trace {
     std::vector<trace_segment> segments;
+    std::vector<block_flow> flow; // beside the segments (empty: a trace, one way through)
     // The last segment's branch back to the first: a loop.
     bool loops{};
     // The hypervisor's real mode, its addresses without the key the memory controller takes from their bits 32-39 (the
@@ -313,6 +331,9 @@ struct trace {
     // own page are, the engine cutting the link when the code there goes.
     std::vector<std::pair<u64, u32>> far_exits;
     std::vector<side_tail> tails;
+    // Where the unconditional blr it ends with most likely goes, back to a call the trace followed: a trace starts there (~0: not
+    // known). The x86-64 tier links to it behind a compare.
+    u64 return_to{~0ull};
     // A block compiled as it first runs, alone and in one pass (x86-64, free running): the entries it counts down, and how it
     // leaves for the loop once they are spent.
     i32 *first{};
@@ -377,10 +398,18 @@ struct native_block {
     // Made by the x86-64 tier (ppc_x64.cpp): a MIR block's prologue, its exits linked in place, each `offset` the byte
     // offset of a jmp's 4-byte displacement (aligned, so written whole while other threads run it).
     bool x64{};
+    bool region{}; // (of trace::flow: a back edge's site is the block it goes to)
+    // A region's ways in where its calls return, each to be the native code of the block there: code of this block's, behind its
+    // own header, that brings what the place it goes on at has in registers. They go when it does (engine::adopt).
+    std::vector<std::unique_ptr<native_block>> ways_in;
+    std::vector<u64> ways_at; // where those are now, as the engine keys its blocks: they run this one's code, and go with it
     std::vector<site> sites;
     // A first compile's in their place, a site being 224 bytes and few ever asked for: what it was made from, to make them again
     // (site_at). The instructions' count, they themselves, a bit for each that is a device's.
     std::unique_ptr<u32[]> source;
+    // A trace's from the x86-64 tier, packed the same way until one is asked for (site_at): packed_sites.
+    std::unique_ptr<u8[]> packed;
+    u32 packed_bytes{};
     // The instructions it calls C for (a device's access, a VMX op without an inline form), for the
     // census: what keeps native code calling out.
     std::vector<u32> calls;
@@ -445,6 +474,7 @@ int mir_tier_mode();
 // host, no x86-64-v3, a trace it cannot start). XBOX360_JIT_X64=0: off.
 std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t, bool sf, u32 *ends_at_op, bool free_layout);
 bool x64_tier();
+void exit_window(bool begins); // XBOX360_JIT_X64_EXITS's counts: from here, or told since then
 // What native code calls in C (ppc_mir.cpp): hostcall, and a pure VMX instruction's interpreter handler, each with the host
 // rounding to nearest around it. trace_waits_only: a loop that only waits for another thread's store.
 u64 native_run_host_call(core *c, u64 op, u64 cia, i64 *budget);
@@ -458,6 +488,8 @@ u32 mir_prologue_guard_offset(bool free_layout);
 // A native block's code into the pool behind its 16-byte header, its P record filled (the MIR
 // tier's copy of MIR's code).
 bool place_code(native_block &b, const void *code, size_t bytes);
+// That header, and the record, written before code that is there already.
+void put_before_code(native_block &b, u8 *mem);
 // The code pool: false where none is available (the JIT then stays off).
 bool code_pool_ready();
 // Allocations of code memory reused, and native blocks freed.
@@ -526,5 +558,7 @@ constexpr u32 VR = 32, FPR = 160, CR = 192, LR = 200, CTR = 201, XER = 202, COUN
 // The site at a host pc in b, or null.
 const site *site_at(native_block &b, u64 pc); // (under the engine's lock)
 void first_sites(native_block &b);
+// The x86-64 tier's traces: b.packed made into b.sites.
+void unpack_sites(native_block &b);
 
 } // namespace PPC::jit

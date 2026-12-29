@@ -21,9 +21,11 @@
 #include <unordered_set>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 #include "component/cpu/ppc/ppc.h"
 #include "component/cpu/ppc/jit/ppc_jit.h"
+#include "component/cpu/ppc/jit/ppc_region.h"
 
 #if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 21
 #define PPC_CI_CC [[clang::preserve_none]]
@@ -155,6 +157,7 @@ struct machine {
     void (*code_page_first)(void *opaque, u32 physical_page){};
 };
 
+inline bool tell_chains{}; // (a debugging aid: each chain's way out told)
 struct block {
     // The P record: [cells][entry][P]. The CI never jumps to P; a JIT's code would live there.
     struct alignas(16) p_record {
@@ -235,7 +238,7 @@ struct hot_counters {
 struct counters : hot_counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses_found{}, misses_built{}, misses_unpublished{}, invalidated_blocks{}, window_maps{},
         slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{}, native_blocks{},
-        native_instructions_compiled{}, native_refused{}, native_window_maps{}, native_slow{}, native_faults_taken{}, native_queued{},
+        native_instructions_compiled{}, native_refused{}, regions{}, region_blocks{}, region_instructions{}, region_ways_in{}, region_from_start{}, region_had{}, region_looks{}, region_look_ns{}, region_look_most{}, trace_look_ns{}, native_window_maps{}, native_slow{}, native_faults_taken{}, native_queued{},
         native_stale{}, native_published{}, first_built{};
     // Rule 4's test: native faults sent the slow way on purpose.
     u64 forced_slow{};
@@ -469,6 +472,7 @@ struct engine {
     // One queued compile, on the calling thread: false where the queue is empty.
     bool work_one();
     bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0; }
+    u32 queue_length() const { return queued.load(std::memory_order_relaxed); }
     // A CI link's first fill (a static branch's target in its own page): the target's P into the
     // link cell, the cell noted on the target block. From a cell, on the chain's thread.
     static void link_fill(cell *link, void *const *p);
@@ -611,6 +615,9 @@ struct engine {
         // A trace instead, and the other pages it reads with their generations then.
         bool traced{};
         jit::trace t;
+        jit::region::found region; // the function's code around it, where a region may come of it (sooner than the trace)
+        std::vector<std::pair<u64, u32>> region_exits; // (its jit::trace::far_exits)
+        u64 enter{~0ull}; // the place in it that got hot, where that is not its start
         std::vector<std::pair<u32, u64>> pages;
         // And the linear pages it runs on into, each with the physical page (and 1) it was read from (jit::trace::mappings_followed).
         std::vector<std::pair<u32, u32>> mappings;
@@ -625,6 +632,7 @@ struct engine {
         std::vector<std::pair<u32, u32>> mappings;
         std::vector<std::pair<u32, u32>> made_of;
         u32 row{~0u};
+        u32 region_blocks{}, region_instructions{}; // (0: not one)
     };
     // XBOX360_JIT_JOBS=path (a test's): each trace's way from hot to native, in ns of the steady clock: asked for (and what of it the
     // guest's thread spent on reading it), begun, made, attached, published; the entries its block had in the CI meanwhile; the jobs
@@ -642,6 +650,29 @@ struct engine {
     void write_jobs();
     // The path a hot block's trace takes (jit::trace), read from RAM through c's translation.
     jit::trace build_trace(core &c, const block &b);
+    // The code a region may be made of, by the engine's blocks and the guest's translation; and the region of it, asking neither.
+    jit::region::found look_region(core &c, const block &b, u64 enter = ~0ull);
+    static jit::trace make_region(const jit::region::found &f, const jit::trace &t, u32 *left_out = nullptr);
+    // Where a bl goes: functions' starts, a bit an instruction by its page. A page written over loses its marks: other code may be there.
+    struct starts {
+        std::unordered_map<u32, std::array<u64, 16>> pages;
+        void insert(u32 ea) { pages[ea >> 12][ea >> 8 & 15] |= 1ull << (ea >> 2 & 63); }
+        bool contains(u32 ea) const {
+            const auto at = pages.find(ea >> 12);
+            return at != pages.end() && at->second[ea >> 8 & 15] >> (ea >> 2 & 63) & 1;
+        }
+    } called;
+    // Where the regions' blocks begin, in RAM, each with the region's own block (its key): asked whether a place is in one still.
+    std::unordered_map<u32, u64> region_places;
+    bool in_region(u32 physical) const {
+        const auto at = region_places.find(physical);
+        if (at == region_places.end()) return false;
+        const auto b = blocks.find(at->second);
+        return b != blocks.end() && b->second->native && b->second->native->region &&
+               std::ranges::any_of(b->second->native->segments, [&](const auto &g) { return g.physical == physical && g.n; });
+    }
+    std::atomic<u64> regions_refused{};
+    std::atomic<u64> regions_past{}, regions_cut{}, regions_left_out{}; // those without the place that got hot; those cut by their limits, the blocks left out
     // The constant addresses a trace leaves to: the sides of its branches it does not follow (sorted, each once).
     static std::vector<u64> static_exits(const jit::trace &t, bool sf);
     // Each page's invalidations so far (a trace compiled from a page since changed is dropped),
@@ -665,7 +696,10 @@ struct engine {
     std::vector<compile_done> done;
     std::atomic<u32> queued{0};
     std::atomic<bool> any_done{false};
-    void enqueue(core &c, block *b, u64 store_key);
+    // `around`: the region's code, already looked at (of a function got hot past its start); `region`: whether one may be made.
+    void enqueue(core &c, block *b, u64 store_key, jit::region::found around = {}, bool region = true, u64 enter = ~0ull);
+    // Where the function that holds `ea` starts, as far as that shows in the code before it; `ea` where it does not.
+    u64 function_start(core &c, u64 ea);
     void rearm_hot(core &c);
     void adopt();
     void note_compiled(block *b, std::unique_ptr<jit::native_block> nb, u32 ended_at);
