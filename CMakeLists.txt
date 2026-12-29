@@ -269,4 +269,21 @@ else()
     # Both front ends link it; after emusyne-gui, which adds libchdr when it is built.
     add_subdirectory(emusyne-frontend)
     add_subdirectory(emusyne-headless)
+
+    # The test programs that neither the default build nor ctest has (most need a VM or a machine of their own): built by one
+    # name, or they stop compiling with nobody the wiser.
+    set(_unlisted_tests)
+    foreach(_directory emusyne-host emusyne-headless)
+        get_property(_targets DIRECTORY ${_directory} PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(_target IN LISTS _targets)
+            get_target_property(_type ${_target} TYPE)
+            get_target_property(_excluded ${_target} EXCLUDE_FROM_ALL)
+            if(_type STREQUAL "EXECUTABLE" AND _excluded)
+                list(APPEND _unlisted_tests ${_target})
+            endif()
+        endforeach()
+    endforeach()
+    if(_unlisted_tests)
+        add_custom_target(unlisted-tests DEPENDS ${_unlisted_tests})
+    endif()
 endif()

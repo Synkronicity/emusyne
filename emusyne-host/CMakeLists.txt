@@ -274,31 +274,39 @@ int main() {
         if(EMUSYNE_X86_MACHINES)
             target_link_libraries(emusyne-pc-el1 PUBLIC emusyne-pc-whp)
         endif()
-        add_executable(whp-pc-smoke EXCLUDE_FROM_ALL
-            whp/whp_pc_smoke.cpp whp/whp_new_delete.cpp whp/whp_malloc.cpp)
-        target_link_libraries(whp-pc-smoke PRIVATE emusyne-pc-whp)
-        target_include_directories(whp-pc-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
-        # libc++ static, as in the frontends (emusyne_enable_el1): from its DLL a std::thread's state
-        # (allocated here, by the override) went back to the CRT's heap at the thread's exit.
-        target_link_options(whp-pc-smoke PRIVATE -static-libstdc++ -static-libgcc "-Wl,-Map,whp-pc-smoke.map")
+        emusyne_core_selected(_whp_pc pc)
+        if(_whp_pc)
+            add_executable(whp-pc-smoke EXCLUDE_FROM_ALL
+                whp/whp_pc_smoke.cpp whp/whp_new_delete.cpp whp/whp_malloc.cpp)
+            target_link_libraries(whp-pc-smoke PRIVATE emusyne-pc-whp)
+            target_include_directories(whp-pc-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+            # libc++ static, as in the frontends (emusyne_enable_el1): from its DLL a std::thread's state
+            # (allocated here, by the override) went back to the CRT's heap at the thread's exit.
+            target_link_options(whp-pc-smoke PRIVATE -static-libstdc++ -static-libgcc "-Wl,-Map,whp-pc-smoke.map")
+        endif()
         add_executable(whp-arena-smoke EXCLUDE_FROM_ALL whp/whp_arena_smoke.cpp)
         target_link_libraries(whp-arena-smoke PRIVATE emusyne-whp-heap)
+        emusyne_enable_el1(whp-arena-smoke)
         add_executable(whp-crt-smoke EXCLUDE_FROM_ALL whp/whp_crt_smoke.cpp)
         target_link_libraries(whp-crt-smoke PRIVATE emusyne-whp-runtime)
+        emusyne_enable_el1(whp-crt-smoke)
         add_executable(whp-ci-fault-smoke EXCLUDE_FROM_ALL whp/whp_ci_fault_smoke.cpp)
         target_link_libraries(whp-ci-fault-smoke PRIVATE emusyne-whp-runtime)
         target_include_directories(whp-ci-fault-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
         target_link_options(whp-ci-fault-smoke PRIVATE -static-libstdc++ -static-libgcc -Wl,--gc-sections)
+        emusyne_enable_el1(whp-ci-fault-smoke)
         add_executable(whp-x64-bank-smoke EXCLUDE_FROM_ALL
             whp/whp_x64_bank_smoke.cpp whp/whp_x64_bank_smoke.S)
         target_link_libraries(whp-x64-bank-smoke PRIVATE emusyne-whp-code-memory emusyne-x64-entry)
         target_include_directories(whp-x64-bank-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+        emusyne_enable_el1(whp-x64-bank-smoke)
         add_executable(whp-x64-mir-bridge-tests EXCLUDE_FROM_ALL
             ${CMAKE_SOURCE_DIR}/emusyne-tests/src/cpu-tests/x64_mir_bridge_tests.cpp)
         target_compile_definitions(whp-x64-mir-bridge-tests PRIVATE X64_BRIDGE_WHP=1)
         target_link_libraries(whp-x64-mir-bridge-tests PRIVATE
             emusyne-mir emusyne-x64-entry emusyne-whp-code-memory)
-        target_include_directories(whp-x64-mir-bridge-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+        target_include_directories(whp-x64-mir-bridge-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})
+        emusyne_enable_el1(whp-x64-mir-bridge-tests)
         add_executable(whp-workpool-smoke EXCLUDE_FROM_ALL
             whp/whp_workpool_smoke.cpp ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/work_pool.cpp)
         target_link_libraries(whp-workpool-smoke PRIVATE emusyne-whp-code-memory emusyne-whp-heap)
@@ -306,8 +314,10 @@ int main() {
         emusyne_enable_el1(whp-workpool-smoke)
         add_executable(whp-code-smoke EXCLUDE_FROM_ALL whp/whp_code_smoke.cpp)
         target_link_libraries(whp-code-smoke PRIVATE emusyne-whp-code-memory emusyne-mir)
+        emusyne_enable_el1(whp-code-smoke)
         add_executable(whp-profile-stack-tests EXCLUDE_FROM_ALL whp/whp_profile_stack_tests.cpp)
         target_link_libraries(whp-profile-stack-tests PRIVATE emusyne-whp-runtime)
+        emusyne_enable_el1(whp-profile-stack-tests)
         add_executable(whp-runtime-smoke EXCLUDE_FROM_ALL whp/whp_runtime_smoke.cpp)
         target_link_libraries(whp-runtime-smoke PRIVATE emusyne-whp-runtime)
         emusyne_enable_el1(whp-runtime-smoke)
@@ -328,6 +338,7 @@ int main() {
         add_executable(whp-heap-smoke EXCLUDE_FROM_ALL whp/whp_heap_smoke.cpp)
         target_link_libraries(whp-heap-smoke PRIVATE emusyne-whp-runtime emusyne-whp-allocator)
         target_link_options(whp-heap-smoke PRIVATE "-Wl,-Map,whp-heap-smoke.map")
+        emusyne_enable_el1(whp-heap-smoke)
     elseif(EMUSYNE_X86_MACHINES)
         if(NOT _whp_sdk_versions)
             set(_whp_sdk_versions "none")
