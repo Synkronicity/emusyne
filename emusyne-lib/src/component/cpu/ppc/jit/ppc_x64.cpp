@@ -2,7 +2,7 @@
 // (its prologue, pins, exits and fault sites), so the engine enters, links, faults and frees it alike. The semantics are
 // the interpreter's (ppc_ops.cpp, ppc_fpu.cpp, ppc_vmx.cpp), instruction for instruction.
 //
-// Pins: r12 the CPU, r13 the window, r14 the run state, r15 the aperture, and on the fixed clock rbx the budget. rax, rcx,
+// Pins: r12 the window, r13 the CPU, r14 the run state, r15 the aperture, and on the fixed clock rbx the budget. rax, rcx,
 // rdx and xmm0-3 are scratch; the other registers cache guest state, dirty until an exit, a call or an eviction:
 // - GPRs, LR, CTR and XER[CA] in general registers, or as a constant known at compile time;
 // - FPRs (the low doubleword) and VRs in xmm4-15. A VR lies as the register file keeps it: words in element order, each
@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 
+#include "component/cpu/ppc/ci/ppc_ci.h"
 #include "component/cpu/ppc/ppc.h"
 #include "helpers/jit_guards.h"
 #include "helpers/report_unmodelled.h"
@@ -71,7 +72,10 @@ template<int Which, typename R, typename... A> const void *c_entry(R (*f)(A...))
 const void *io_access_entry(const layout &L) { return c_entry<IO_ACCESS>(reinterpret_cast<u32 (*)(core *, ci::run_state *, u64)>(L.io_access)); }
 const void *read_tb_entry(const layout &L) { return c_entry<READ_TB>(reinterpret_cast<u64 (*)(core *)>(L.read_tb)); }
 
-constexpr u8 CPU = R12, WIN = R13, RS = R14, AP = R15, BUD = RBX;
+constexpr u8 WIN = R12, CPU = R13, RS = R14, AP = R15, BUD = RBX;
+// Places by the core's own offsets: its register is past it (ci::CPU_BIAS).
+constexpr mem at(u8 base, u32 disp = 0) { return place(base, base == CPU ? disp - static_cast<u32>(ci::CPU_BIAS) : disp); }
+constexpr mem at(u8 base, u8 index, u8 scale, i32 disp) { return place(base, index, scale, base == CPU ? disp - ci::CPU_BIAS : disp); }
 // Guest state in general registers, by the fault sites' keys.
 constexpr u32 LR = site::KEY_LR, CTR = site::KEY_CTR, CA = site::KEY_CA, KEYS = site::KEYS;
 // Guest state in vector registers: VRs 0-127, FPRs from here.
@@ -1521,7 +1525,7 @@ struct tier {
                           (spec.count == 1 || std::has_single_bit(spec.ea_stride));
         const auto call_machine = [this, op, k, index] {
             write_back();
-            a.mov(true, RCX, CPU), a.mov(true, RDX, RS), a.mov_imm(R8, io_shape(op, k, sf));
+            a.lea(true, RCX, at(CPU)), a.mov(true, RDX, RS), a.mov_imm(R8, io_shape(op, k, sf));
             call(io_access_entry(L));
             a.test(false, RAX, RAX);
             a.jcc(CC_E, later([this, index] { refund(index), leave_with(L.exit_interp, cia); }).from);
@@ -2514,7 +2518,7 @@ struct tier {
                 if (has_follow) return result::end_before;
                 write_back();
                 forget(false);
-                a.mov(true, RCX, CPU), a.mov_imm(RDX, op), full_pc(R8, cia), a.lea(true, R9, at(RS, L.rs_budget));
+                a.lea(true, RCX, at(CPU)), a.mov_imm(RDX, op), full_pc(R8, cia), a.lea(true, R9, at(RS, L.rs_budget));
                 call(c_entry<HOST_CALL>(&native_run_host_call));
                 a.test(true, RAX, RAX);
                 a.jcc(CC_E, later([this, index] { out(L.exit_interp, cia, index); }).from);
@@ -2525,7 +2529,7 @@ struct tier {
             case op_id::mftb: {
                 const u32 spr = ra | rb << 5;
                 if ((spr != 268 && spr != 269) || (live_time_base && (!free || !L.read_tb))) return result::end_before;
-                if (live_time_base) a.mov(true, RCX, CPU), call_keeping(read_tb_entry(L));
+                if (live_time_base) a.lea(true, RCX, at(CPU)), call_keeping(read_tb_entry(L));
                 else a.mov(true, RAX, at(CPU, L.shared)), a.mov(true, RAX, at(RAX, L.tb));
                 if (spr == 269) a.shi(SHR, true, RAX, 32);
                 a.mov(true, def(rd, spr == 269), RAX);
@@ -3705,7 +3709,7 @@ struct tier {
         if (name[0] != 'v' || name.starts_with("vpkd") || name.starts_with("vupkd") || !e->exec) return result::end_before;
         uses_vec = true;
         write_back();
-        a.mov(true, RCX, CPU), a.mov_imm(RDX, op), a.mov_imm(R8, reinterpret_cast<u64>(e->exec));
+        a.lea(true, RCX, at(CPU)), a.mov_imm(RDX, op), a.mov_imm(R8, reinterpret_cast<u64>(e->exec));
         if (final) handled.push_back(op);
         call(c_entry<HANDLER>(&native_run_handler));
         forget(true);
@@ -4123,7 +4127,8 @@ struct tier {
     void prologue() {
         if (!free) a.put8(0x49), a.put8(0x8b), a.put8(0x9e), a.put32(L.rs_budget);
         if (guarded && free) {
-            a.put8(0x49), a.put8(0x8b), a.put8(0x84), a.put8(0x24), a.put32(L.leave);
+            // (By a SIB byte it needs not: 8 bytes, as a first compile's first instruction is to be, lead_on.)
+            a.put8(0x49), a.put8(0x8b), a.put8(0x84), a.put8(0x25), a.put32(L.leave - static_cast<u32>(ci::CPU_BIAS));
             a.put8(0x49), a.put8(0xc7), a.put8(0x84), a.put8(0x06), a.put32(4096u * (1 + page)), a.put32(0);
         } else if (guarded) a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + page)), a.put32(0);
     }
@@ -4162,7 +4167,7 @@ struct tier {
             w.spent.reset();
             a.jcc(CC_S, w.spent);
         }
-        if (!segment) a.mov(true, WIN, at(RS, L.rs_window)); // (r13 arrives holding the CI's cells)
+        if (!segment) a.mov(true, WIN, at(RS, L.rs_window)); // (r12 arrives holding the CI's cells)
         round = 0;
         if (t.loops && !peel) w.loop.st = s, a.bind(head_at);
         if (!region) begin_round();

@@ -4613,7 +4613,7 @@ void *pool_keep(const void *code, size_t bytes) {
 }
 
 #if defined(__x86_64__)
-// x86-64 (preserve-none: the CPU in r12, the cell r13, the run state r14, the aperture r15, the handler rdi): the
+// x86-64 (preserve-none: the cell in r12, the CPU r13, the run state r14, the aperture r15, the handler rdi): the
 // caller's rbp pushed, the chain's rsp (the return address of the call below on top) and rbp kept in the run state,
 // the handler called; back (its own return, or the unwind stub's), the caller's rbp popped. Whatever the chain left in
 // rbp, or a stale run state's restored (the run loop read its locals through a wrong rbp: a write to 0x41, 2026-12-21),

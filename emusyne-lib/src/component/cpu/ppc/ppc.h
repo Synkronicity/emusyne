@@ -300,12 +300,14 @@ struct vr128 {
 
 // A hardware thread's own registers. What the core's two threads share is in core_shared.
 struct regs_t {
+    // (In this order: what compiled code uses most within one byte's displacement of the pointer it has, ci::CPU_BIAS.)
     u64 gpr[32]{};
-    u64 pc{}, lr{}, ctr{}, msr{};
+    u64 lr{};
     // CR as eight fields, a byte each (LT GT EQ SO in its low four bits), field 0 first: a compare
     // writes one byte. cr_value and set_cr_value are the 32-bit register mfcr and mtcrf see.
     std::array<u8, 8> crf{};
     u32 xer{};
+    u64 pc{}, ctr{}, msr{};
     // The floating-point registers, as their 64-bit images, and the FPSCR (ppc_fpu.cpp).
     u64 fpr[32]{};
     u32 fpscr{};
