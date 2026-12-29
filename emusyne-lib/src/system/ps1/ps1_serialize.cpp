@@ -10,6 +10,9 @@ enum SS_kinds {
     SS_scheduler,
 };
 
+// The console section holds its parts as they lie in memory: any change of their layout is another version.
+static constexpr u32 console_version = 2;
+
 #define S(x) Sadd (state, &(x), sizeof(x))
 #define L(x) Sload(state, &(x), sizeof(x))
 
@@ -18,7 +21,7 @@ void core::save_state(serialized_state &state)
     state.version = save_state_version();
     state.opt.len = 0;
 
-    state.new_section("console", SS_console, 1);
+    state.new_section("console", SS_console, console_version);
     S(clock); S(IRQ_multiplexer); S(io); S(audio);
     S(already_scheduled); S(cycles_left);
     S(timers); S(sio0); S(sio1);
@@ -41,6 +44,13 @@ void core::load_state(serialized_state &state, deserialize_ret &ret)
     have_sched_section = false;
     u32 sched_off = 0;
     u32 sched_version = 0;
+
+    for (const auto &sec : state.sections)
+        if (sec.kind == SS_console && sec.version != console_version) {
+            ret.success = 0;
+            snprintf(ret.reason, sizeof(ret.reason), "made by an older version of the PlayStation");
+            return;
+        }
 
     for (auto &sec : state.sections) {
         state.iter.offset = sec.offset;

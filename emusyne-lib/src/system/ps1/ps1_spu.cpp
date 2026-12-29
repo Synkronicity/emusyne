@@ -610,11 +610,11 @@ void core::write_control_regs(u32 addr, u8 sz, u32 val) {
             return;
         case 0x1F801DB8:
             printf("\n(SPU) WARN SET CUR VOL L");
-            io.cur_vol_L = val;
+            io.vol_main_L.sweep.output = static_cast<i16>(val);
             return;
         case 0x1F801DBA:
             printf("\n(SPU) WARN SET CUR VOL R");
-            io.cur_vol_R = val;
+            io.vol_main_R.sweep.output = static_cast<i16>(val);
             return;
     }
     printf("\n(SPU) Unhandled CTRL write %08x(%d): %08x", addr, sz, val);
@@ -674,17 +674,17 @@ u32 core::read_control_regs(u32 addr, u8 sz) {
         case 0x1F801DAE: // SPUSTAT
             return io.SPUSTAT.u;
         case 0x1F801DB0:
-            return io.vol_CD_L;
+            return static_cast<u16>(io.vol_CD_L);
         case 0x1F801DB2:
-            return io.vol_CD_R;
+            return static_cast<u16>(io.vol_CD_R);
         case 0x1F801DB4:
-            return io.vol_ext_L;
+            return static_cast<u16>(io.vol_ext_L);
         case 0x1F801DB6:
-            return io.vol_ext_R;
+            return static_cast<u16>(io.vol_ext_R);
         case 0x1F801DB8:
-            return io.cur_vol_L;
+            return static_cast<u16>(io.vol_main_L.sweep.output);
         case 0x1F801DBA:
-            return io.cur_vol_R;
+            return static_cast<u16>(io.vol_main_R.sweep.output);
     }
     printf("\n(SPU) Unhandled CTRL read %08x(%d)", addr, sz);
     return 0xFFFF;
@@ -970,7 +970,7 @@ void core::cycle() {
         reverb.in_l = 0;
         reverb.in_r = 0;
     }
-    if (io.SPUCNT.cd_audio_reverb) {
+    if (io.SPUCNT.cd_audio_enable && io.SPUCNT.cd_audio_reverb) {
         reverb.in_l += capture.sample.cd_l;
         reverb.in_r += capture.sample.cd_r;
     }
@@ -978,16 +978,18 @@ void core::cycle() {
     reverb.in_r = CLAMP(reverb.in_r, -0x8000, 0x7FFF);
     process_reverb();
 
-    l += capture.sample.cd_l;
-    r += capture.sample.cd_r;
+    if (io.SPUCNT.cd_audio_enable) {
+        l += capture.sample.cd_l;
+        r += capture.sample.cd_r;
+    }
     l += reverb.sample_l;
     r += reverb.sample_r;
 
-    l = VOL(l, io.vol_L);
-    r = VOL(r, io.vol_R);
-
-    l = CLAMP(l, -0x8000, 0x7FFF);
-    r = CLAMP(r, -0x8000, 0x7FFF);
+    // The sum is held to 16 bits before the main volume, whose product then fits as it is.
+    if (io.vol_main_L.mode) io.vol_main_L.cycle();
+    if (io.vol_main_R.mode) io.vol_main_R.cycle();
+    l = VOL(CLAMP(l, -0x8000, 0x7FFF), io.vol_main_L.sweep.output);
+    r = VOL(CLAMP(r, -0x8000, 0x7FFF), io.vol_main_R.sweep.output);
 
     // TODO: test DMA IRQs
     sample_l = static_cast<i16>(l);
@@ -1067,8 +1069,8 @@ void core::mainbus_write(u32 addr, u8 sz, u32 val)
             }
             io.pmon_hi = val;
             return;
-        case 0x1F801D80: io.vol_L = val; return;
-        case 0x1F801D82: io.vol_R = val; return;
+        case 0x1F801D80: io.vol_main_L.write(val); return;
+        case 0x1F801D82: io.vol_main_R.write(val); return;
         case 0x1F801D88:
             for (u16 i = 0; i < 16; i++) {
                 if ((val >> i) & 1) voices[i].keyon();
@@ -1301,9 +1303,9 @@ u32 core::snooped_mainbus_read(u32 addr, u8 sz) {
         case 0x1F801D90: return io.pmon_lo;
         case 0x1F801D92: return io.pmon_hi;
         case 0x1F801D80:
-            return io.vol_L;
+            return io.vol_main_L.read();
         case 0x1F801D82:
-            return io.vol_R;
+            return io.vol_main_R.read();
         case 0x1F801D9C:
             v = 0;
             for (u32 i = 0; i < 16; i++) {

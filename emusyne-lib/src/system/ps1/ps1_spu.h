@@ -232,8 +232,8 @@ struct core {
         u32 RAM_transfer_addr{};
         u32 IRQ_level{};
         u32 IRQ_addr{};
-        u16 vol_L{}, vol_R{}, vol_CD_L{}, vol_CD_R{}, vol_ext_L{}, vol_ext_R{};
-        i16 cur_vol_L{}, cur_vol_R{};
+        VOICE_VOL vol_main_L{}, vol_main_R{}; // as a voice's: half the volume, or a sweep
+        i16 vol_CD_L{}, vol_CD_R{}, vol_ext_L{}, vol_ext_R{};
         u16 keyon_lo{}, keyon_hi{};
         u16 keyoff_lo{}, keyoff_hi{};
         u16 non_lo{}, non_hi{};
