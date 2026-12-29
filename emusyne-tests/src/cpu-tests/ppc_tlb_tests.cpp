@@ -1,7 +1,9 @@
 // The PPE's software-loaded TLB and its SLB on the Xbox 360's CPU core, loaded the way the second
 // boot stage (CD) loads them: the entries below are its own (TLB_Index, TLB_RPN, TLB_VPN), with
 // HID6's large page sizes 64 KB (LP=0) and 16 MB (LP=1).
+#include <array>
 #include <cstdio>
+#include <vector>
 
 #include "component/cpu/ppc/ppc.h"
 
@@ -72,6 +74,44 @@ int main() {
     check(c.tlb_translate(0, 0x280000, 16, false, hit), "a class invalidate leaves other classes");
     c.tlb_invalidate(0xC00 | (0x28ull << 12), false, true);
     check(!c.tlb_translate(0, 0x280000, 16, false, hit), "a class invalidate drops its class");
+
+    // Many pages of every size, and tlbies among them: each drops every page its bits name (the VSID's low 14 and the page's),
+    // wherever it lies, and no other.
+    {
+        struct page_of { u64 vsid, ea; u32 shift; };
+        fresh(c);
+        std::vector<page_of> known;
+        u64 random = 0x9e3779b97f4a7c15ull;
+        const auto next = [&](u64 below) { random ^= random << 13, random ^= random >> 7, random ^= random << 17; return (random >> 20) % below; };
+        const auto found = [&](const page_of &p) { return c.tlb_translate(p.vsid, p.ea, p.shift, false, hit); };
+        u32 wrong_kept = 0, wrong_gone = 0, dropped = 0;
+        for (u32 round = 0; round < 400; ++round) {
+            for (u32 i = 0; i < 40; ++i) {
+                const u32 shift = std::array<u32, 3>{12, 16, 24}[next(3)];
+                const u64 vsid = next(6) + (next(3) << 14), page = next(shift == 12 ? 0x10000 : shift == 16 ? 0x1000 : 16), ea = page << shift;
+                c.tlb_miss_hint(vsid, ea, shift);
+                const u64 lvpn = shift == 12 ? page >> 8 & 7 : shift == 16 ? page >> 4 & 7 : 0;
+                load_entry(c, lvpn << 45 | c.regs.tlb_access[0], (0x200ull << 32) | (shift == 24 ? 0x1196 : 0x196),
+                           vsid << 12 | (ea >> 23 & 0x1f) << 7 | (shift == 12 ? 0 : 4) | 1);
+                known.push_back({vsid, ea, shift});
+            }
+            const page_of gone = known[next(known.size())];
+            const auto named = [&](const page_of &p) { return p.shift == gone.shift && p.ea == gone.ea && !((p.vsid ^ gone.vsid) & 0x3fff); };
+            std::vector<page_of> kept;
+            for (const page_of &p : known)
+                if (found(p)) kept.push_back(p);
+            c.tlb_invalidate((gone.vsid & 0x3fff) << 28 | gone.ea | (gone.shift == 24 ? 0x1000 : 0), gone.shift != 12, round & 1);
+            known.clear();
+            for (const page_of &p : kept) {
+                const bool still = found(p);
+                wrong_kept += still && named(p), wrong_gone += !still && !named(p), dropped += !still;
+                if (still) known.push_back(p);
+            }
+        }
+        check(!c.stopped, "many entries at their hashed classes are accepted");
+        check(dropped > 200 && !wrong_kept, "a tlbie drops every page it names");
+        check(!wrong_gone, "a tlbie leaves every other page");
+    }
 
     // A miss's index hint: the class by the hash and the lowest invalid way, else the pseudo-LRU's.
     fresh(c);

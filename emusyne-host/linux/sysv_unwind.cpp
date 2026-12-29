@@ -249,7 +249,7 @@ bool step(uint64_t (&regs)[17], bool pc_is_return, uint64_t stack_lo, uint64_t s
     entry e{};
     if (!find_entry(pc_is_return ? pc - 1 : pc, e)) {
         const uint64_t sp = regs[4];
-        if (sp < stack_lo || sp + 8 > stack_hi || (sp & 7)) return false;
+        if (sp < stack_lo || sp > stack_hi - 8 || (sp & 7)) return false;
         regs[16] = load<uint64_t>(reinterpret_cast<const uint8_t *>(sp));
         regs[4] = sp + 8;
         return true;
@@ -271,7 +271,7 @@ bool step(uint64_t (&regs)[17], bool pc_is_return, uint64_t stack_lo, uint64_t s
             case undefined: if (d == 16) return false; break;
             case offset: {
                 const uint64_t at = cfa + static_cast<uint64_t>(r.value);
-                if (at < stack_lo || at + 8 > stack_hi) return false;
+                if (at < stack_lo || at > stack_hi - 8) return false;
                 next[x] = load<uint64_t>(reinterpret_cast<const uint8_t *>(at));
                 break;
             }

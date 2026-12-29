@@ -242,6 +242,37 @@ void core::code_mapping_changed(const PPC::mapping_change &c) {
     }
 }
 
+// The specialized device cells a mapping change reaches (atomics only: no lock).
+void core::specs_changed(const PPC::mapping_change &c) {
+    // A specialized device cell's address may reach elsewhere now. A TLB entry's change reaches
+    // only the EAs the changing core's two threads' SLBs give its VSID (as precise_tlb_change finds
+    // them; real mode's below 256 MB for VSID 0): the cells' pages are compared with those, not
+    // with every segment's offset (the hypervisor reloads thousands of entries a second in a game,
+    // and the CI's own test, past its list's pages, forgot every cell at each; 2026-12-08).
+    static const bool coarse = test_env("XBOX360_COARSE_SPECS") != nullptr;
+    if (const u32 n = ci.spec_ea_count.load(std::memory_order_acquire); !coarse && c.kind == PPC::mapping_change::tlb_entry && n && n <= ci.spec_eas.size()) {
+        bool hit = false;
+        const u32 first = cpu().regs.pir & ~1u;
+        for (u32 t = first; t < first + 2 && t < THREADS && !hit; ++t) {
+            u64 esids[8];
+            const u32 k = threads[t].esids_for_vsid(c.vsid, esids, 8);
+            if (k == 8) hit = true; // more than it lists
+            for (u32 i = 0; i < k && !hit; ++i)
+                for (u32 j = 0; j < n && !hit; ++j) {
+                    const u64 ea = ci.spec_eas[j].load(std::memory_order_relaxed), at = (esids[i] << 28) + c.begin;
+                    // Reached, and mapped elsewhere now (not the same entry loaded again, nor gone:
+                    // a page reloaded later is looked at then).
+                    hit = ea + 0x1000 > at && ea < at + (c.end - c.begin) && spec_page_moved(t, ea);
+                }
+        }
+        for (u32 j = 0; j < n && !c.vsid && !hit; ++j) {
+            const u64 ea = ci.spec_eas[j].load(std::memory_order_relaxed);
+            hit = ea + 0x1000 > c.begin && ea < c.end;
+        }
+        if (hit) ci.io_specs_hit();
+    } else ci.io_specs_stale(c);
+}
+
 // What the CPU's mapping changes invalidate: the threads' translation caches (xlat_epoch), the CI's
 // specialized device cells, and the host layer's contexts. A TLB entry's change (the hypervisor
 // reloads the TLB in software, hundreds of times a second in a game) revokes only the pages it
@@ -275,47 +306,34 @@ void core::mapping_changed(const PPC::mapping_change &c) {
         const machine_guard guard(*this);
         if (context_change_pcs.size() < 64 || context_change_pcs.contains(cpu().regs.pc)) ++context_change_pcs[cpu().regs.pc];
     }
-    const machine_guard guard(*this);
-    // A specialized device cell's address may reach elsewhere now. A TLB entry's change reaches
-    // only the EAs the changing core's two threads' SLBs give its VSID (as precise_tlb_change finds
-    // them; real mode's below 256 MB for VSID 0): the cells' pages are compared with those, not
-    // with every segment's offset (the hypervisor reloads thousands of entries a second in a game,
-    // and the CI's own test, past its list's pages, forgot every cell at each; 2026-12-08).
-    static const bool coarse = test_env("XBOX360_COARSE_SPECS") != nullptr;
-    if (const u32 n = ci.spec_ea_count.load(std::memory_order_acquire); !coarse && c.kind == PPC::mapping_change::tlb_entry && n && n <= ci.spec_eas.size()) {
-        bool hit = false;
-        const u32 first = cpu().regs.pir & ~1u;
-        for (u32 t = first; t < first + 2 && t < THREADS && !hit; ++t) {
-            u64 esids[8];
-            const u32 k = threads[t].esids_for_vsid(c.vsid, esids, 8);
-            if (k == 8) hit = true; // more than it lists
-            for (u32 i = 0; i < k && !hit; ++i)
-                for (u32 j = 0; j < n && !hit; ++j) {
-                    const u64 ea = ci.spec_eas[j].load(std::memory_order_relaxed), at = (esids[i] << 28) + c.begin;
-                    // Reached, and mapped elsewhere now (not the same entry loaded again, nor gone:
-                    // a page reloaded later is looked at then).
-                    hit = ea + 0x1000 > at && ea < at + (c.end - c.begin) && spec_page_moved(t, ea);
-                }
-        }
-        for (u32 j = 0; j < n && !c.vsid && !hit; ++j) {
-            const u64 ea = ci.spec_eas[j].load(std::memory_order_relaxed);
-            hit = ea + 0x1000 > c.begin && ea < c.end;
-        }
-        if (hit) ci.io_specs_hit();
-    } else ci.io_specs_stale(c);
-    xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // (after the TLB's write, before the revokes: translation_stands)
     // The kernel runs (kernel_seen): every context begun again, real mode no longer through the TLB from here on.
-    const bool begins = real_mode_tlb() != REAL_MODE_TLB_ALWAYS && kernel_seen.load(std::memory_order_relaxed) && !kernel_runs.exchange(true, std::memory_order_relaxed);
+    const auto begins_now = [&] { return real_mode_tlb() != REAL_MODE_TLB_ALWAYS && kernel_seen.load(std::memory_order_relaxed) && !kernel_runs.load(std::memory_order_relaxed); };
+    // A TLB entry's change that goes page by page touches nothing of the machine's own: without its lock. (A game's threads make
+    // a hundred or so of them a picture, and stood in line for it: 3 ms of Far Cry 3's 165.) The generation read after the step: one
+    // begun since has only translations made since the TLB's write.
+    if (c.kind == PPC::mapping_change::tlb_entry && !begins_now() && !mmu_trace) {
+        specs_changed(c);
+        xlat_epoch.fetch_add(1, std::memory_order_seq_cst); // (as below)
+        u8 cause;
+        if (precise_tlb_change(c, cause)) return;
+        const machine_guard guard(*this);
+        ++mapping_changes, ++generation_causes[cause];
+        return;
+    }
+    const machine_guard guard(*this);
+    specs_changed(c);
+    xlat_epoch.fetch_add(1, std::memory_order_acq_rel); // (after the TLB's write, before the revokes: translation_stands)
+    const bool begins = begins_now() && !kernel_runs.exchange(true, std::memory_order_relaxed);
+    u8 cause = GEN_TLB_VSID0;
     if (begins) {
-        generation_cause_now = GEN_TLB_VSID0;
         std::fprintf(stderr, "[xbox360] real mode no longer goes through TLB entries of VSID 0, the boot loaders' way: thread %u's access to %016llx from %016llx "
                              "was the first translated one outside hypervisor state (cycle %llu; entries held by the cores: %u %u %u)\n",
                      kernel_seen_thread, static_cast<unsigned long long>(kernel_seen_at), static_cast<unsigned long long>(kernel_seen_pc),
                      static_cast<unsigned long long>(machine_cycles), cores[0].tlb_vsid0, cores[1].tlb_vsid0, cores[2].tlb_vsid0);
     }
-    if (begins || !precise_tlb_change(c)) {
+    if (begins || !precise_tlb_change(c, cause)) {
         ++mapping_changes;
-        ++generation_causes[c.kind == PPC::mapping_change::tlb_entry ? generation_cause_now : c.kind];
+        ++generation_causes[c.kind == PPC::mapping_change::tlb_entry ? cause : c.kind];
     }
     // HRMOR and HID6 are taken as one register each for the chip: a core's committed write reaches
     // every core. Only the boot loaders write them (CB and CD, on core 0: HRMOR at 0x30036A4,
@@ -355,17 +373,17 @@ void core::mapping_changed(const PPC::mapping_change &c) {
 // core's real-mode contexts too. A key-folded context is made only while its core has no VSID-0
 // entry (the fold gate, tlb_vsid0), so the first one's arrival starts a new generation, as does the
 // last one's going.
-bool core::precise_tlb_change(const PPC::mapping_change &c) {
+bool core::precise_tlb_change(const PPC::mapping_change &c, u8 &cause) {
     static const bool off = [] {
         const char *v = test_env("XBOX360_PRECISE_TLB");
         return v && v[0] == '0';
     }();
     if (c.kind != PPC::mapping_change::tlb_entry) return false;
-    generation_cause_now = off || !ram_in_layer || !PPC::host_mmu::active() ? GEN_TLB_NO_LAYER
+    cause = off || !ram_in_layer || !PPC::host_mmu::active() ? GEN_TLB_NO_LAYER
                            : !c.vsid && c.vsid0_edge && (!kernel_runs.load(std::memory_order_relaxed) || real_mode_tlb() == REAL_MODE_TLB_CHECK) ? GEN_TLB_VSID0
                            : c.end > (1ull << 28) || c.begin >= c.end        ? GEN_TLB_PAST_SEGMENT
                                                                               : 0;
-    if (generation_cause_now) return false;
+    if (cause) return false;
     const u32 first_thread = cpu().regs.pir & ~1u;
     struct match_arg {
         u64 generation;
@@ -376,15 +394,15 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
         // A VSID-0 entry gone to the victims: its segments' translations stand, real mode's go.
         const u32 n = c.real_mode_only ? 0 : threads[t].esids_for_vsid(c.vsid, esids, 8);
         if (n == 8) { // more than it lists: a new generation instead
-            generation_cause_now = GEN_TLB_MANY_EAS;
+            cause = GEN_TLB_MANY_EAS;
             return false;
         }
-        match_arg arg{mapping_changes, t};
+        match_arg arg{std::atomic_ref(mapping_changes).load(std::memory_order_acquire), t};
         for (u32 i = 0; i < n; ++i) {
             const u64 ea = (esids[i] << 28) + c.begin;
             // The layer's linear space is the low 32 bits of a translated EA (translate: t.linear).
             if ((ea >> 32) != ((ea + (c.end - c.begin) - 1) >> 32)) {
-                generation_cause_now = GEN_TLB_4GB;
+                cause = GEN_TLB_4GB;
                 return false;
             }
             PPC::host_mmu::invalidate_matching(static_cast<u32>(ea), static_cast<u32>((c.end - c.begin + 0xfff) >> 12),
@@ -404,7 +422,7 @@ bool core::precise_tlb_change(const PPC::mapping_change &c) {
                                                },
                                                &arg);
     }
-    ++precise_tlb_changes;
+    precise_tlb_changes.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

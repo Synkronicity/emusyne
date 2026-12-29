@@ -222,6 +222,31 @@ struct own_contexts {
 static thread_local own_contexts t_contexts;
 static void contexts_gone() { contexts_moved.fetch_add(1, std::memory_order_seq_cst); }
 
+// The backend told which host threads use a context's window (mapping_backend::used), each before it first does, under the layer's
+// lock. A context is one guest thread's, and that thread's place changes: at first one host thread runs all six, later each its
+// own, and the first is then no user of the others' any more. So one that takes up a context others have used leaves them out, but
+// for any that has it current; and every context with several such users is gone through the same way. (contexts_moved stepped: one
+// left out comes by here before it uses the context again.)
+static void tell_users(window_context *context, u32 users, u32 me) {
+    context->used_by = users;
+    g_backing.backend.used(g_backing.backend.opaque, context->pool, static_cast<size_t>(g_geometry.window_pool_bytes), users, me);
+}
+static void note_window_used(window_context *context) {
+    const u32 me = static_cast<u32>(&vcpu() - g_vcpus);
+    if (!g_backing.backend.used || (context->used_by >> me & 1)) return;
+    const auto having = [](const window_context *c) {
+        u32 users = 0;
+        for (u32 i = 0; i < VCPUS; ++i)
+            if (std::atomic_ref<window_context *>(g_vcpus[i].current).load(std::memory_order_seq_cst) == c) users |= 1u << i;
+        return users;
+    };
+    if (!context->used_by) return tell_users(context, 1u << me, me);
+    contexts_gone();
+    for (window_context *c : g_context_set.all)
+        if (c != context && std::popcount(c->used_by) > 1) tell_users(c, having(c), me);
+    tell_users(context, having(context) | 1u << me, me);
+}
+
 bool select_context(u64 key) {
     if (!g_backing.machine) return false;
     if (vcpu().current && vcpu().current->key == key) return true;
@@ -241,6 +266,7 @@ bool select_context(u64 key) {
     [[maybe_unused]] const layer_guard held_layer;
     for (window_context *context : g_context_set.all)
         if (context->key == key) {
+            note_window_used(context);
             activate_context(context);
             own.keep(mode, key, context);
             return true;
@@ -263,10 +289,12 @@ bool select_context(u64 key) {
                 context = candidate;
         if (!context) return false;
         invalidate_context(context);
+        if (context->used_by) tell_users(context, 0, static_cast<u32>(&vcpu() - g_vcpus));
         context->key = key;
         g_context_evictions.fetch_add(1, std::memory_order_relaxed);
         ++g_context_keys[key];
     }
+    note_window_used(context);
     activate_context(context);
     return true;
 }

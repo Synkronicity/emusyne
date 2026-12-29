@@ -62,13 +62,16 @@ extern "C" void kvm_flush_resume_end();
 extern "C" unsigned char kvm_flush_frames[];
 extern "C" void kvm_flush_interrupt();
 // What the flush vector's entry reads and writes: the tables' generation, moved by an edit another VP's TLB may not outlive (while
-// several VPs exist), and each VP's line: the generation its TLB was last flushed at, and its paravirtual EOI flag
+// several VPs exist), and each VP's line: the generation its TLB was last flushed at, the newest one it must have (an edit of a
+// window only some VPs use concerns those: window_used), and its paravirtual EOI flag
 // (KVM_FEATURE_PV_EOI: KVM sets bit 0 when it injects an interrupt whose EOI can be skipped; the handler then clears it instead of
 // writing the EOI MSR).
 struct alignas(64) flush_line {
     std::atomic<uint64_t> seen{};
     volatile uint32_t eoi_flag{};
     bool eoi_enabled{};
+    std::atomic<uint64_t> needed{};
+    bool behind() const { return needed.load(std::memory_order_seq_cst) > seen.load(std::memory_order_seq_cst); }
 };
 static_assert(sizeof(flush_line) == 64);
 extern "C" {
@@ -226,6 +229,7 @@ struct vp_apic_state {
 std::array<vp_apic_state, max_vps> vp_apics{};
 inline vp_apic_state &my_apic() { return vp_apics[vp_index()]; }
 uint64_t pending_generation{}; // under the lock
+uint32_t pending_vps{};        // the VPs its edits concern
 // The lock: one editor at a time, the same thread again (nested edits, a fill inside an edit's fault), interrupts off
 // inside the VM while it is held (no interrupt on the holder's VP takes it again).
 std::atomic<uintptr_t> tables_owner{};
@@ -234,7 +238,7 @@ uint64_t tables_flags{};
 thread_local char tl_identity;
 inline uintptr_t this_thread_identity() { return reinterpret_cast<uintptr_t>(&tl_identity); }
 struct vp_counts_state {
-    std::atomic<uint64_t> remote_invalidations{}, remote_alone{}, remote_kicks{}, entry_flushes{}, guard_faults{}, guard_arms{}, host_flushes{}, flush_ipis{};
+    std::atomic<uint64_t> remote_invalidations{}, remote_alone{}, remote_kicks{}, entry_flushes{}, guard_faults{}, guard_arms{}, host_flushes{}, flush_ipis{}, window_edits{}, other_edits{};
 } vp_counts;
 std::atomic<uint64_t> progress_marks{};
 pid_t process_id{};
@@ -245,6 +249,7 @@ struct {
     bool flush_by_stop{};   // KVM_FLUSH_BY_STOP=1: other VPs flushed by stopping them, as at first
     bool exact_timers{};    // KVM_EXACT_TIMERS=1: the APIC written at every arm
     bool syscall_trace{};   // KVM_SYSCALL_TRACE=1: every forwarded call and its result
+    bool all_windows{};     // KVM_WINDOW_FLUSHES=0: an edit of a window flushes every VP, as before 2026-12-28
 } switches;
 void (*vp_kick_fn)(void *, uint64_t){};
 void *vp_kick_opaque{};
@@ -281,14 +286,30 @@ struct tables_guard {
         __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED);
     }
 };
-void remote_invalidate(uint64_t generation);
-// A present entry changed: with several VPs, the tables' generation moved and every other VP's TLB flushed before the
-// outermost edit returns (at once where no edit holds the lock).
-void note_changed_present() {
+constexpr uint32_t every_vp = ~0u;
+void remote_invalidate(uint64_t generation, uint32_t vps);
+// A present entry changed: with several VPs, the tables' generation moved and the TLB of every other VP it concerns flushed before
+// the outermost edit returns (at once where no edit holds the lock).
+void note_changed_present(uint32_t vps = every_vp) {
     if (!many_vps.load(std::memory_order_relaxed)) return;
     const uint64_t generation = kvm_tables_generation.fetch_add(1, std::memory_order_seq_cst) + 1;
-    if (tables_owner.load(std::memory_order_relaxed) == this_thread_identity()) pending_generation = generation;
-    else remote_invalidate(generation);
+    if (tables_owner.load(std::memory_order_relaxed) == this_thread_identity()) pending_generation = generation, pending_vps |= vps;
+    else remote_invalidate(generation, vps);
+}
+// The guest windows and the VPs that have used each (window_used), under the tables' lock. A guest thread's window is its own VP's
+// alone: Far Cry 3 takes some 5000 pages a second out of its threads' windows, and each had flushed every running VP.
+struct window_users {
+    uint64_t begin{}, end{};
+    uint32_t vps{};
+};
+std::array<window_users, 72> windows{};
+unsigned windows_known{}, windows_last{};
+std::array<uint32_t, 32> window_user_vps{}; // the VP of each user that has called
+uint32_t vps_using(uint64_t begin, uint64_t end) {
+    if (windows_last < windows_known && begin >= windows[windows_last].begin && end <= windows[windows_last].end) return windows[windows_last].vps;
+    for (unsigned i = 0; i < windows_known; ++i)
+        if (begin >= windows[i].begin && end <= windows[i].end) return windows_last = i, windows[i].vps;
+    return every_vp;
 }
 // KVM_RUN returns at once: immediate_exit, then a signal to the vCPU thread.
 constexpr unsigned dynamic_service = host_memory::service_id::dynamic;
@@ -388,8 +409,9 @@ void invalidate(uint64_t va, size_t pages, bool changed = false) {
 class tlb_updates {
     const bool resident_ = resident(), full_;
     bool changed_{}, noted_{};
+    const uint64_t begin_, end_;
 public:
-    explicit tlb_updates(size_t bytes) : full_(bytes > 16 * page) {}
+    tlb_updates(uint64_t va, size_t bytes) : full_(bytes > 16 * page), begin_(va), end_(va + bytes) {}
     void replace(uint64_t &entry, uint64_t value, uint64_t va) {
         const uint64_t was = entry;
         entry = value;
@@ -397,7 +419,7 @@ public:
         // Another VP's older translation matters only where the entry lost something. Given the right to write, that VP
         // faults at its next write there and is sent back (stale_write_fault).
         const bool lost = !(value & pte_present) || ((was ^ value) & (pte_address | pte_large)) || (was & ~value & pte_writable) || (~was & value & pte_nx);
-        if (lost && !noted_) noted_ = true, note_changed_present();
+        if (lost && !noted_) noted_ = true, note_changed_present(vps_using(begin_, end_));
         if (!resident_) { if (!many_vps.load(std::memory_order_relaxed)) state.tables_dirty = true; }
         else if (full_) changed_ = true;
         else invlpg(va);
@@ -848,9 +870,9 @@ inline void wake_translations() {
     vp_slot &s = vp_slots[vp_index()];
     if (!s.sleeps_at_hlt.load(std::memory_order_relaxed)) return;
     s.sleeps_at_hlt.store(false, std::memory_order_seq_cst);
-    const uint64_t generation = kvm_tables_generation.load(std::memory_order_seq_cst);
     flush_line &line = kvm_flush_lines[vp_index()];
-    if (generation == line.seen.load(std::memory_order_relaxed)) return;
+    if (!line.behind()) return;
+    const uint64_t generation = kvm_tables_generation.load(std::memory_order_seq_cst);
     reload_cr3();
     line.seen.store(generation, std::memory_order_seq_cst);
 }
@@ -1136,7 +1158,7 @@ bool map_memory(uint64_t va, const void *backing, size_t bytes, bool writable) {
     tables_guard busy;
     if ((va | bytes) & (page - 1)) return false;
     const auto host = reinterpret_cast<uintptr_t>(backing);
-    tlb_updates updates(bytes);
+    tlb_updates updates(va, bytes);
     const region *r = nullptr;
     const uint64_t flags = pte_present | (writable ? pte_writable : 0) | pte_nx;
     for (uint64_t address = va; address < va + bytes;) {
@@ -1170,7 +1192,7 @@ bool protect_memory(uint64_t va, size_t bytes, bool readable, bool writable) {
         const uint64_t keep = entry & (pte_address | pte_nx | pte_large);
         return readable ? keep | pte_present | (writable ? pte_writable : 0) : keep | pte_parked;
     };
-    tlb_updates updates(bytes);
+    tlb_updates updates(va, bytes);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         uint64_t *directory = directory_entry(address, false, range_end);
@@ -1203,7 +1225,7 @@ bool protect_memory(uint64_t va, size_t bytes, bool readable, bool writable) {
 bool unmap_memory(uint64_t va, size_t bytes) {
     tables_guard busy;
     if ((va | bytes) & (page - 1)) return false;
-    tlb_updates updates(bytes);
+    tlb_updates updates(va, bytes);
     for (uint64_t address = va; address < va + bytes;) {
         uint64_t range_end;
         uint64_t *directory = directory_entry(address, false, range_end);
@@ -1409,6 +1431,7 @@ bool initialize() {
     switches.flush_by_stop = test_env("KVM_FLUSH_BY_STOP") != nullptr;
     switches.exact_timers = test_env("KVM_EXACT_TIMERS") != nullptr;
     switches.syscall_trace = test_env("KVM_SYSCALL_TRACE") != nullptr;
+    switches.all_windows = test_env("KVM_WINDOW_FLUSHES") && test_env("KVM_WINDOW_FLUSHES")[0] == '0';
 
     if (!set_host_service(fill_service, {nullptr, sizeof(fill_request), &host_fill}) ||
         !set_host_service(commit_service, {nullptr, 0, &host_commit}) ||
@@ -1512,9 +1535,9 @@ void before_entry(vp_slot &s, kvm_run &run, unsigned vp, bool first) {
         return;
     }
     if (s.sleeps_at_hlt.load(std::memory_order_seq_cst)) return;
-    const uint64_t generation = kvm_tables_generation.load(std::memory_order_seq_cst);
-    if (generation != kvm_flush_lines[vp].seen.load(std::memory_order_relaxed) || s.flush_requested.load(std::memory_order_acquire)) {
+    if (kvm_flush_lines[vp].behind() || s.flush_requested.load(std::memory_order_acquire)) {
         s.flush_requested.store(false, std::memory_order_release);
+        const uint64_t generation = kvm_tables_generation.load(std::memory_order_seq_cst);
         // An event under way is the interrupted code's: delivered on the stub it would hand its handler the stub's RIP and RSP,
         // and a fault's handler goes on in C below that RSP, over the other VPs' slots. Its flush is KVM's then.
         if (switches.flush_from_host || event_under_way(s)) flush_from_host(s), ++vp_counts.host_flushes;
@@ -1947,6 +1970,9 @@ bool shutdown() {
                      (unsigned long long)state.exits.forwarded_syscalls, (unsigned long long)state.exits.host_services, (unsigned long long)state.exits.fills,
                      n(vp_counts.remote_invalidations), n(vp_counts.remote_alone), n(vp_counts.flush_ipis), n(vp_counts.remote_kicks), n(vp_counts.entry_flushes),
                      n(vp_counts.host_flushes));
+        std::fprintf(stderr, "[kvm-vp] edits flushed for: %llu of one window's users, %llu of every VP; the windows' users:", n(vp_counts.window_edits), n(vp_counts.other_edits));
+        for (unsigned i = 0; i < windows_known; ++i) std::fprintf(stderr, " %x", windows[i].vps);
+        std::fprintf(stderr, "\n");
         std::fprintf(stderr, "[kvm-vp] timers: %llu written, %llu left as armed, %llu the same; %llu interrupts (%llu early, %llu unwanted); %llu halts, %llu wakes "
                              "(%llu sent), kicks %llu in the VM, %llu by a stop, %llu joined\n",
                      (unsigned long long)t.arms, (unsigned long long)t.lazy_arms, (unsigned long long)t.same_arms, (unsigned long long)t.interrupts,
@@ -1996,6 +2022,8 @@ bool shutdown() {
     tables_owner.store(0);
     tables_depth = 0;
     pending_generation = 0;
+    pending_vps = 0;
+    windows_known = windows_last = 0;
     if (state.run && state.run != MAP_FAILED) munmap(state.run, state.run_bytes);
     if (state.vcpu >= 0) close(state.vcpu);
     if (state.vm >= 0) close(state.vm);
@@ -2526,24 +2554,34 @@ void after_tables_release() {
 void tables_unlock() {
     if (--tables_depth) return;
     const uint64_t generation = std::exchange(pending_generation, 0);
+    const uint32_t vps = std::exchange(pending_vps, 0);
     const uint64_t flags = tables_flags;
     tables_owner.store(0, std::memory_order_release);
     if (flags & 0x200) asm volatile("sti" ::: "memory");
-    if (generation) remote_invalidate(generation);
+    if (generation) remote_invalidate(generation, vps);
     after_tables_release();
 }
 
 // Other VPs' TLBs after an edit that took something away: each running VP flushes at the flush vector, inside the VM, and notes
 // the generation. One that has its interrupts off for long, or no APIC on yet, is stopped after some 20 us (a signal: out of the VM
 // whatever it runs, flushed as it enters again). An editor waiting here flushes itself for another's edit, interrupts off or not:
-// two editors never wait for each other.
+// two editors never wait for each other. Each VP it concerns is told first what it needs (one asleep, or outside the VM, looks at
+// that as it wakes or enters), then looked at.
 void send_vector(unsigned vp, unsigned vector);
-void remote_invalidate(uint64_t generation) {
+void remote_invalidate(uint64_t generation, uint32_t vps) {
     const unsigned self = tl_vp;
     const bool inside = resident();
+    ++(vps == every_vp ? vp_counts.other_edits : vp_counts.window_edits);
+    if (switches.all_windows) vps = every_vp;
+    for (unsigned v = 0; v < max_vps; ++v) {
+        if (!(vps >> v & 1) || (v == self && inside)) continue; // (its own INVLPG or CR3 reload has been)
+        auto &needed = kvm_flush_lines[v].needed;
+        for (uint64_t was = needed.load(std::memory_order_relaxed); was < generation && !needed.compare_exchange_weak(was, generation, std::memory_order_seq_cst);) {}
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     bool waited = false;
     for (unsigned v = 0; v < max_vps; ++v) {
-        if (v == self || !vp_slots[v].created || !holds_older(v, generation)) continue;
+        if (v == self || !(vps >> v & 1) || !vp_slots[v].created || !holds_older(v, generation)) continue;
         waited = true;
         if (switches.flush_by_stop || !vp_apics[v].configured) stop_vp(v), ++vp_counts.remote_kicks;
         else send_vector(v, apic_flush_vector), ++vp_counts.flush_ipis;
@@ -2556,18 +2594,16 @@ void remote_invalidate(uint64_t generation) {
         bool waiting = false;
         const bool late = __rdtsc() - since > patience;
         for (unsigned v = 0; v < max_vps; ++v) {
-            if (v == self || !vp_slots[v].created || !holds_older(v, generation)) continue;
+            if (v == self || !(vps >> v & 1) || !vp_slots[v].created || !holds_older(v, generation)) continue;
             waiting = true;
             if (late) stop_vp(v), ++vp_counts.remote_kicks;
         }
         if (!waiting) return;
         if (late) since = __rdtsc();
-        if (inside && self != ~0u) {
+        if (inside && self != ~0u && kvm_flush_lines[self].behind()) {
             const uint64_t now = kvm_tables_generation.load(std::memory_order_seq_cst);
-            if (kvm_flush_lines[self].seen.load(std::memory_order_relaxed) != now) {
-                reload_cr3();
-                kvm_flush_lines[self].seen.store(now, std::memory_order_seq_cst);
-            }
+            reload_cr3();
+            kvm_flush_lines[self].seen.store(now, std::memory_order_seq_cst);
         }
         _mm_pause();
     }
@@ -2860,6 +2896,28 @@ void hold_edits(bool on) {
     }
     if (tables_owner.load(std::memory_order_relaxed) == this_thread_identity()) tables_unlock();
     __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED);
+}
+
+void window_used(const void *address, size_t bytes, uint32_t users, uint32_t me) {
+    tables_guard busy;
+    const auto begin = reinterpret_cast<uintptr_t>(address);
+    window_user_vps[me & 31] = tl_vp == ~0u ? every_vp : 1u << tl_vp;
+    uint32_t vps = 0;
+    for (unsigned n = 0; n < 32; ++n)
+        if (users >> n & 1) vps |= window_user_vps[n];
+    unsigned i = 0;
+    while (i < windows_known && windows[i].begin != begin) ++i;
+    if (i == windows.size()) return; // (not known: every VP's)
+    if (i == windows_known) {
+        for (window_users &w : windows) // (one that was there before it, let go since)
+            if (w.begin < begin + bytes && begin < w.end) w = {};
+        windows[i] = {begin, begin + bytes, 0}, ++windows_known;
+    }
+    windows[i].vps = vps;
+    // What this VP's TLB holds of the window from before (only a walk ahead of its code can have put it there) goes.
+    if (!(users >> (me & 31) & 1)) return;
+    if (resident()) reload_cr3();
+    else if (tl_vp != ~0u) vp_slots[tl_vp].flush_requested.store(true, std::memory_order_release);
 }
 
 vp_stats get_vp_stats() {

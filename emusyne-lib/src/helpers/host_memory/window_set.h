@@ -83,6 +83,7 @@ struct window_context : policy_context {
     u32 *alias_head{}, *alias_next{}, *alias_prev{}, *alias_listed{};
     u32 mapped_linear_pages{};
     u64 last_use{};
+    u32 used_by{}; // the vCPU records that may use it, a bit each (a guest's own, that tells the backend: mapping_backend::used)
     u8 *dispatch{};
     std::unordered_map<u32, u32> dispatch_pages;
     struct dispatch_alias_page {

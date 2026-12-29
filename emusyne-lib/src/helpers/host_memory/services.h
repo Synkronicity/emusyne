@@ -52,6 +52,10 @@ struct mapping_backend {
     // returns, where each would else ask every one of them and wait (KVM's several VPs). Held briefly: another CPU's
     // edits wait for it.
     void (*hold)(void *, bool){};
+    // Optional: the guest's CPUs that use this window of guest memory from now on, a bit each by the guest's own numbers; `me` the
+    // calling one's, called before it first uses the window, or after it left some CPU out that no longer does. An edit of a
+    // window's pages need reach only the CPUs that use it.
+    void (*used)(void *, void *address, size_t bytes, uint32_t users, uint32_t me){};
 };
 
 // A fault in memory a guest owns, as every host hands it over: the host address that faulted, which

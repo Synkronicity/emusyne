@@ -708,8 +708,8 @@ struct core final : jsm_system {
     // `me`: the calling host thread's index (DEVICE, or GPUT where the GPU has its own), for its profile state.
     bool device_turn(u32 me);
     // A held ring's poll on the device thread every this many host counter ticks
-    // (XBOX360_DEVICE_POLL_US, default 20); due at device_poll_at.
-    u64 device_poll_ticks{}, device_poll_at{};
+    // (XBOX360_DEVICE_POLL_US, default 20), later up to five times that (device_turn); due at device_poll_at.
+    u64 device_poll_ticks{}, device_poll_at{}, device_held_at{}, device_held_since{};
     // For the profiler's report: the device thread's runs of the ring, polls and steps.
     std::atomic<u64> device_runs{0}, device_polls{0}, device_steps{0};
     // The workers started (once per run): for quanta, and for the JIT's compiles in either mode.
@@ -1537,7 +1537,8 @@ private:
     void note_spec_page(PPC::core &c, u64 ea);
     // Whether a specialized page `ea` (reached from thread t's SLB) maps elsewhere now.
     bool spec_page_moved(u32 t, u64 ea);
-    bool precise_tlb_change(const PPC::mapping_change &change);
+    bool precise_tlb_change(const PPC::mapping_change &change, u8 &cause);
+    void specs_changed(const PPC::mapping_change &change);
     // New generations by cause (the profile and the stop report print them): a change of a segment,
     // of every segment, of HRMOR or of the translation context (by mapping_change::kind), or a TLB
     // entry's that could not be taken page by page: no host layer (or XBOX360_PRECISE_TLB=0), a VSID-0
@@ -1550,10 +1551,9 @@ private:
     // writer's PC (machine lock).
     std::array<std::array<std::atomic<u64>, 2>, 3> context_writes{};
     std::map<u64, u64> context_change_pcs;
-    u8 generation_cause_now{};
     void print_generation_causes(const std::array<u64, GEN_CAUSES> *from, double secs);
     // TLB entry changes taken page by page, not as a new generation (precise_tlb_change).
-    u64 precise_tlb_changes{};
+    std::atomic<u64> precise_tlb_changes{};
     void ctrl_written(PPC::core &who, u32 value);
     // Resumes a suspended thread at its system reset vector with SRR1's reason code.
     void wake_thread(u32 t, u32 reason);
