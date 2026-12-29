@@ -825,6 +825,17 @@ i32 run_game(const run_config &input_config)
         });
     }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (cfg.kind == jsm::XBOX360) {
+#if defined(JSM_VULKAN)
+        const bool renderer = xenos_live != nullptr;
+#else
+        constexpr bool renderer = false;
+#endif
+        if (!renderer) std::fprintf(stderr, "[xbox360] no renderer (--no-render, or a build without Vulkan): the kernel's EDRAM check "
+                                            "fails without one, and it halts at its error screen, E 74\n");
+    }
+#endif
 
     if (cfg.testbench) {
         for (u64 frame = 0; frame < cfg.test_warmup_frames; ++frame)
