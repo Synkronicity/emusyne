@@ -1584,7 +1584,9 @@ private:
     bool io_write(u32 io, u32 size, u64 value);
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);
     bool sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value);
-    void sata_move(SATA::port &port);
+    // `driver`: called inside a guest thread's access to the port.
+    void sata_move(SATA::port &port, bool driver = false);
+    void sata_answer(u32 n);
     bool sata_paced(SATA::port &port);
     void sata_transfer(SATA::port &port);
     // XBOX360_SATA_DELAY_US: each port's started transfer, held until its machine time (DVD, disk).
@@ -1593,6 +1595,15 @@ private:
         bool released{};
     };
     std::array<sata_delay, 2> sata_delays{};
+    // Each port's interrupt between its rise in the drive and its line (DVD, disk; sata_answer): the machine time it is
+    // due and the one it rose at, and the thread that accessed the port last. Counted for the end of the run: interrupts,
+    // the machine time they took in all and at most, times one was put off, those whose cause was read away before.
+    struct sata_line {
+        u64 due{}, rose{};
+        u32 driver{};
+        u64 raised{}, cycles{}, worst{}, put_off{}, taken_back{};
+    };
+    std::array<sata_line, 2> sata_lines{};
     // How long each port's transfers held the guest thread that started them (sata_move runs the copy in
     // place, the disc image's pages faulted in as it reads): moves, host nanoseconds in all and at most,
     // and those over 1 ms and 5 ms. Printed at the end of a run (DVD, disk). (To 2026-12-16 every register access was

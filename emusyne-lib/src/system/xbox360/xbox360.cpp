@@ -262,6 +262,8 @@ void core::reset() {
     iic.reset();
     sata_dvd.reset();
     sata_hdd.reset();
+    sata_delays = {};
+    sata_lines = {};
     for (auto &e : ehci) e.reset();
     ehci_irq = {};
     for (u32 i = 0; i < ohci.size(); ++i) {
@@ -2170,6 +2172,12 @@ void core::free_stop() {
                              n ? sata_hdd.name : sata_dvd.name, static_cast<unsigned long long>(h.moves.load()), h.ns.load() / 1e6,
                              h.worst_ns.load() / 1e6, static_cast<unsigned long long>(h.over_1ms.load()),
                              static_cast<unsigned long long>(h.over_5ms.load()));
+        for (u32 n = 0; n < 2; ++n)
+            if (const sata_line &l = sata_lines[n]; l.raised)
+                std::fprintf(stderr, "[xbox360] SATA %s interrupts: %llu, %.0f us after their rise (worst %.0f us), put off %llu times for the "
+                                     "driver's thread, cause read away before %llu\n",
+                             n ? sata_hdd.name : sata_dvd.name, static_cast<unsigned long long>(l.raised), l.cycles / 3200.0 / l.raised, l.worst / 3200.0,
+                             static_cast<unsigned long long>(l.put_off), static_cast<unsigned long long>(l.taken_back));
         for (const SATA::port *p : {&sata_dvd, &sata_hdd})
             std::fprintf(stderr, "[xbox360] SATA %s: status %02x error %02x command count %02x, interrupt %d (seen %d, nIEN %d); "
                                  "bus master command %02x status %02x\n",
@@ -3016,6 +3024,8 @@ u64 core::next_event() const {
         if (at > machine_cycles) next = std::min(next, at);
     for (const sata_delay &d : sata_delays)
         if (d.due > machine_cycles && !d.released) next = std::min(next, d.due);
+    for (const sata_line &l : sata_lines)
+        if (l.due > machine_cycles) next = std::min(next, l.due);
     return next;
 }
 
@@ -4041,6 +4051,8 @@ bool core::advance_machine(u64 step) {
             d.released = true;
             sata_move(n ? sata_hdd : sata_dvd);
         }
+    for (u32 n = 0; n < 2; ++n)
+        if (const u64 due = sata_lines[n].due; due && machine_cycles >= due) sata_answer(n);
     // The SMC's clock interrupt, each millisecond of machine time (smc.h).
     if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
         // XBOX360_CLOCK_OWED=0: the milliseconds of a late step lost but one, as before 2026-12-15.
@@ -6267,11 +6279,13 @@ void core::stall_report(u64 now) {
         u32 asked = 0, done = 0;
         if (!n) disc_reads.counts(asked, done);
         std::fprintf(stderr, "[xbox360 hitch]   %s: status %02x late %u, dma pending %d at %zu of %zu, irq %d taken %d seen %d; bus master command %02x "
-                             "status %02x; hold due %lld us released %d; reader asked %u done %u\n",
+                             "status %02x; hold due %lld us released %d; interrupt due %lld us; reader asked %u done %u\n",
                      p.name, d.status, static_cast<u32>(d.late), d.dma_pending, d.dma_position, d.dma_data.size(), d.irq, d.irq_taken, p.irq_seen,
                      p.dma.command, p.dma.status,
                      sata_delays[n].due ? static_cast<long long>((static_cast<i64>(sata_delays[n].due) - static_cast<i64>(machine_cycles)) / 3200) : -1,
-                     sata_delays[n].released, asked, done);
+                     sata_delays[n].released,
+                     sata_lines[n].due ? static_cast<long long>((static_cast<i64>(sata_lines[n].due) - static_cast<i64>(machine_cycles)) / 3200) : -1,
+                     asked, done);
     }
     // The waits that end a turn or a sleep, as microseconds from now (-1: none): each core's timer and slice end, each
     // thread's decrementer and park; the timeline against the frame's end; the device and GPU threads' places.
