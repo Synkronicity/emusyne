@@ -86,7 +86,7 @@ if(BUILD_TESTING)
         add_executable(x86-native-ci-stencil-tests src/x86_native_ci_stencil_tests.cpp)
         target_link_libraries(x86-native-ci-stencil-tests PRIVATE emusyne-mir)
         target_include_directories(x86-native-ci-stencil-tests PRIVATE
-            ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})
         target_include_directories(x86-native-ci-stencil-tests SYSTEM PRIVATE
             ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
         set_property(TARGET x86-native-ci-stencil-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
