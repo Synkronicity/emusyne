@@ -42,7 +42,26 @@ struct run_state;
 struct machine;
 // A handler: preserve-none, so its arguments are x20 (the CPU), x21 (the cell), x22 (the run state)
 // and x23 (the context's aperture, pinned for the chain: the dispatch needs no load of it).
-typedef void (*handler)(core *cpu, const cell *c, run_state *rs, u8 *ap) PPC_CI_CC;
+// A chain's registers: preserve-none hands a handler's four arguments in x20-x23, on x86-64 in r12-r15. There the cell comes first:
+// r12 is the window's base once native code runs ([r12 + index] is without a displacement, [r13 + index] cannot be), and the CPU's r13
+// (r12 as a base takes one more byte in every instruction). And the pointer is CPU_BIAS past the core: the GPRs from r3 on, LR, CR
+// and XER are within a byte's displacement of it, most of what compiled code reads and writes. (One x86-64 host's threads waited
+// for code almost half their time in Far Cry 3; this is a seventh of the bytes they run through.)
+#if defined(__x86_64__)
+inline constexpr i32 CPU_BIAS = 0x98;
+struct cpu_at {
+    u8 *biased;
+    cpu_at(core *c) : biased(reinterpret_cast<u8 *>(c) + CPU_BIAS) {}
+    operator core *() const { return reinterpret_cast<core *>(biased - CPU_BIAS); }
+    core *operator->() const { return *this; }
+    core &operator*() const { return *static_cast<core *>(*this); }
+};
+#define PPC_CI_ORDER(cpu, c, rs, ap) c, cpu, rs, ap
+#else
+using cpu_at = core *;
+#define PPC_CI_ORDER(cpu, c, rs, ap) cpu, c, rs, ap
+#endif
+typedef void (*handler)(PPC_CI_ORDER(cpu_at cpu, const cell *c, run_state *rs, u8 *ap)) PPC_CI_CC;
 
 // 16 bytes: the handler and 8 bytes of operands, a layout per form. Four to a 64-byte line.
 struct alignas(16) cell {

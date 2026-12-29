@@ -44,10 +44,10 @@ namespace {
 #else
 #define CI_TAIL return
 #endif
-#define CI_ARGS core *cpu, const cell *c, run_state *rs, u8 *ap
+#define CI_ARGS PPC_CI_ORDER(cpu_at cpu, const cell *c, run_state *rs, u8 *ap)
 // On to the next cell, or the one after an extension cell.
-#define CI_NEXT CI_TAIL c[1].fn(cpu, c + 1, rs, ap)
-#define CI_NEXT2 CI_TAIL c[2].fn(cpu, c + 2, rs, ap)
+#define CI_NEXT CI_TAIL c[1].fn(PPC_CI_ORDER(cpu, c + 1, rs, ap))
+#define CI_NEXT2 CI_TAIL c[2].fn(PPC_CI_ORDER(cpu, c + 2, rs, ap))
 
 // Key folding (the owner's choice, 2026-12-07: the key travels with the PC). The hypervisor runs
 // in real mode through RAM's hashed view, whose EA bits 32-39 are a key the memory controller takes
@@ -86,7 +86,7 @@ inline u64 key_of(const core *cpu) { return cpu->regs.pc & ~0xffffffffull; }
 PPC_CI_CC void h_go_pc64(CI_ARGS);
 const cell *guarded_miss();
 // On in place from engine::go_on's answer.
-#define CI_GO_ON(on) CI_TAIL reinterpret_cast<handler>((on).p[-1])(cpu, reinterpret_cast<const cell *>((on).p[-2]), (on).rs, (on).ap)
+#define CI_GO_ON(on) CI_TAIL reinterpret_cast<handler>((on).p[-1])(PPC_CI_ORDER(cpu, reinterpret_cast<const cell *>((on).p[-2]), (on).rs, (on).ap))
 // Through the aperture to the block at `next`, by its low word (its upper word checked first when
 // CHECK, a runtime target in 64-bit mode: a key folded, anything else out to the interpreter).
 #define CI_DISPATCH(next_value, CHECK)                                                                     \
@@ -95,11 +95,11 @@ const cell *guarded_miss();
         cpu->regs.pc = next_;                                                                              \
         if constexpr (CHECK) {                                                                             \
             if ((next_ >> 32) && !folds(next_, cpu->regs.msr, MSR_IR, rs)) [[unlikely]]                    \
-                CI_TAIL h_go_pc64(cpu, c, rs, ap);                                                         \
+                CI_TAIL h_go_pc64(PPC_CI_ORDER(cpu, c, rs, ap));                                                         \
         }                                                                                                  \
         void *const *p_ = *reinterpret_cast<void *const *const *>(ap +                                   \
                                                                    (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
-        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap);    \
+        CI_TAIL reinterpret_cast<handler>(p_[-1])(PPC_CI_ORDER(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap));    \
     } while (0)
 
 // As CI_DISPATCH, through a static branch's link cell (rule 7: the CI links its blocks as the JIT
@@ -117,7 +117,7 @@ const cell *guarded_miss();
             p_ = *reinterpret_cast<void *const *const *>(ap + (static_cast<u64>(static_cast<u32>(next_)) << 1)); \
             if (!linked_) [[unlikely]] engine::link_fill(l_, p_);                                         \
         }                                                                                                  \
-        CI_TAIL reinterpret_cast<handler>(p_[-1])(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap);    \
+        CI_TAIL reinterpret_cast<handler>(p_[-1])(PPC_CI_ORDER(cpu, reinterpret_cast<const cell *>(p_[-2]), rs, ap));    \
     } while (0)
 
 inline u64 &gpr(core *cpu, u32 r) { return cpu->regs.gpr[r]; }
@@ -167,7 +167,7 @@ PPC_CI_CC void h_entry_hot(CI_ARGS) {
         rs->exit = exit_kind::hot;
         return;
     }
-    CI_TAIL h_entry(cpu, c, rs, ap);
+    CI_TAIL h_entry(PPC_CI_ORDER(cpu, c, rs, ap));
 }
 
 // XBOX360_KEY_STATS=1: a keyed block's entry, its first key kept in the cell after (key + 1; bit 63
@@ -274,7 +274,7 @@ PPC_CI_CC void h_guarded(CI_ARGS) {
         return;
     }
     engine::note_guarded();
-    CI_TAIL h_entry(cpu, cells, rs, ap);
+    CI_TAIL h_entry(PPC_CI_ORDER(cpu, cells, rs, ap));
 }
 
 // ---- Integer ----
@@ -560,7 +560,7 @@ inline void charge_device(run_state *rs) {
 template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_load(CI_ARGS) {
     const u64 ea = effective<F>(cpu, c);
     u64 raw;
-    if (!io_read_nearest(rs, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
+    if (!io_read_nearest(rs, *cpu, access_address<SF>(ea), SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(PPC_CI_ORDER(cpu, c, rs, ap));
     if (cpu->stopped) [[unlikely]] {
         // The machine refused the access: the instruction did not complete, as the interpreter has it.
         rs->budget += c[1].p.exit.refund;
@@ -579,7 +579,7 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS)
     const u64 v = gpr(cpu, c->p.r.rd);
     // As the interpreter hands it over: the whole register (the machine writes its low bytes).
     const u64 value = REV ? swap<SIZE>(v) : v;
-    if (!io_write_nearest(rs, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs, ap);
+    if (!io_write_nearest(rs, *cpu, access_address<SF>(ea), SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(PPC_CI_ORDER(cpu, c, rs, ap));
     if (cpu->stopped) [[unlikely]] {
         rs->budget += c[1].p.exit.refund;
         cpu->regs.pc = c[1].p.exit.next | key_of(cpu);
@@ -755,7 +755,7 @@ PPC_CI_CC void h_exec(CI_ARGS) {
 }
 // A load or store of the FPU's or VMX's: with the unit off its unavailable interrupt, else the interpreter's (h_interp).
 template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_memory(CI_ARGS) {
-    if ((cpu->regs.msr & UNIT) || rs->budget <= 0 || !engine::in_place()) CI_TAIL h_interp(cpu, c, rs, ap);
+    if ((cpu->regs.msr & UNIT) || rs->budget <= 0 || !engine::in_place()) CI_TAIL h_interp(PPC_CI_ORDER(cpu, c, rs, ap));
     const u64 here = c->p.exit.next | key_of(cpu);
     cpu->cia = here;
     cpu->regs.pc = cpu->next_address(here + 4);
@@ -848,7 +848,7 @@ block::p_record miss_record{&miss_cell, &h_miss, {0, 0}};
 const cell *guarded_miss() { return &miss_cell; }
 // Native code stopped at a guard because its thread was asked to leave (jit::ask_leave), its registers the core's and nothing
 // of the block at the pc run: its interrupts taken in place where that is all, else out for the loop's caller.
-PPC_CI_CC void h_asked(core *cpu, const cell *, run_state *rs, u8 *) {
+PPC_CI_CC void h_asked(PPC_CI_ORDER(cpu_at cpu, const cell *, run_state *rs, u8 *)) {
     engine::chain_fpcr_back(); // (a loop's guard may stop in VMX's MXCSR)
     if (rs->budget > 0 && cpu->mem.asked_in_place && cpu->mem.asked_in_place(cpu->mem.ctx, *cpu)) {
         if (const auto on = engine::go_on(*cpu, rs, exit_kind::event); on.p) CI_GO_ON(on);
@@ -859,7 +859,7 @@ PPC_CI_CC void h_asked(core *cpu, const cell *, run_state *rs, u8 *) {
 }
 // A trace stopped at its guard before the first instruction of a unit (on_guard; the registers are the core's, the pc its): the
 // unit's unavailable interrupt. With the unit on (FPSCR[NI], VSCR[NJ]) the loop's guard case runs it.
-template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_off(core *cpu, const cell *, run_state *rs, u8 *) {
+template<u64 UNIT, u32 VECTOR> PPC_CI_CC void h_unit_off(PPC_CI_ORDER(cpu_at cpu, const cell *, run_state *rs, u8 *)) {
     engine::chain_fpcr_back(); // (VMX's traces run in an MXCSR of their own)
     rs->at = nullptr;
     if ((cpu->regs.msr & UNIT) || rs->budget <= 0) {
@@ -1819,7 +1819,7 @@ constexpr unsigned EXIT_CONTEXT = 4;
 static_assert(offsetof(run_state, entry_sp) == jit::RS_ENTRY_SP && offsetof(run_state, entry_lr) == jit::RS_ENTRY_LR,
               "the entry stub's words");
 // jit::entry_stub: the handler's arguments, then the handler (x24).
-typedef void (*entry_fn)(core *cpu, const cell *c, run_state *rs, u8 *ap, handler h) PPC_CI_CC;
+typedef void (*entry_fn)(PPC_CI_ORDER(cpu_at cpu, const cell *c, run_state *rs, u8 *ap), handler h) PPC_CI_CC;
 constexpr u8 ARMED[5] = {0, 0b1010, 0b1100, 0b1110, 0b1111};
 thread_local run_state *contexts[5]{};
 // AArch64: a unit's guard inside a block fired with that unit off (on_guard, which restored the registers there): 1 FP, 2 VMX;
@@ -1836,9 +1836,11 @@ thread_local std::unique_ptr<mode_table> t_modes;
 // Native code's pinned registers in a fault context's GPRs (ppc_mir.cpp's pins): AArch64 x20 the CPU,
 // x22 the run state, x15 the budget; x86-64 r12, r14 and rbx (encoding order, MIR's hard registers).
 #if defined(__x86_64__)
-constexpr unsigned HOST_CPU_REG = 12, HOST_RS_REG = 14, HOST_BUDGET_REG = 3;
+constexpr unsigned HOST_CPU_REG = 13, HOST_RS_REG = 14, HOST_BUDGET_REG = 3;
+constexpr u64 HOST_CPU_PAST = CPU_BIAS;
 #else
 constexpr unsigned HOST_CPU_REG = 20, HOST_RS_REG = 22, HOST_BUDGET_REG = 15;
+constexpr u64 HOST_CPU_PAST = 0;
 #endif
 
 bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
@@ -1859,7 +1861,7 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     // unit's unavailable interrupt there (or, a kick's, takes the kick there). VMX's loads, stores and moves go on where
     // MSR[VEC] is set (VSCR[NJ] armed the page): the store passed over.
     if (const u64 off = address & 4095; (off == jit::UNIT_GUARD || off == jit::MOVE_GUARD) && t.self) {
-        const core &cpu = *reinterpret_cast<const core *>(context.gpr[HOST_CPU_REG]);
+        const core &cpu = *reinterpret_cast<const core *>(context.gpr[HOST_CPU_REG] - HOST_CPU_PAST);
         if (rs->exit == exit_kind::guard && off == jit::MOVE_GUARD && (cpu.regs.msr & MSR_VEC)) {
             rs->exit = exit_kind::none;
             context.pc += 4;
@@ -1890,7 +1892,7 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
     if (!(address & 4095)) {
         const u64 code = context.pc - jit::mir_prologue_guard_offset(t.free);
         const u64 ea = *reinterpret_cast<const u64 *>(code - jit::BEFORE_CODE);
-        u64 &pc = reinterpret_cast<core *>(context.gpr[HOST_CPU_REG])->regs.pc;
+        u64 &pc = reinterpret_cast<core *>(context.gpr[HOST_CPU_REG] - HOST_CPU_PAST)->regs.pc;
         if (static_cast<u32>(pc) != static_cast<u32>(ea)) pc = ea;
     }
     // On in place by a handler of the CI's, on the chain's own stack: a MIR block has a frame of its own under it here, which its
@@ -1902,7 +1904,7 @@ bool on_guard(void *, u64 address, host_memory::host_fault_context &context) {
         context.pc = reinterpret_cast<u64>(handler);
     };
     if (rs->exit == exit_kind::guard && (address & 4095) == jit::MOVE_GUARD &&
-        (reinterpret_cast<const core *>(context.gpr[HOST_CPU_REG])->regs.msr & MSR_VEC)) {
+        (reinterpret_cast<const core *>(context.gpr[HOST_CPU_REG] - HOST_CPU_PAST)->regs.msr & MSR_VEC)) {
         rs->exit = exit_kind::none;
         context.pc += jit::UNIT_GUARD_BYTES;
         return true;
@@ -2047,10 +2049,10 @@ void engine::enter(core &c, run_state &home, handler h, const cell *cells) {
 #if defined(__aarch64__) || defined(__x86_64__)
             // Through the entry stub where there is one: sp and x30 (x86-64: rsp, rbp) kept for a guard's resumption.
             static const entry_fn through = reinterpret_cast<entry_fn>(jit::entry_stub());
-            if (through) through(&c, cells, er, er->aperture, h);
+            if (through) through(PPC_CI_ORDER(&c, cells, er, er->aperture), h);
             else
 #endif
-                h(&c, cells, er, er->aperture);
+                h(PPC_CI_ORDER(&c, cells, er, er->aperture));
         }
     }
     std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -2555,7 +2557,7 @@ void engine::back_edge_event(const u64 *gprs, const u64 *simd, u64 pc) {
         std::fprintf(stderr, "[ppc-jit] a back edge's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
         std::abort();
     }
-    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG]);
+    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG] - HOST_CPU_PAST);
     restore_site(c, *at, gprs, simd);
     // The loop's count so far (a direct block's; the round it leaves at was not yet counted).
     if (jit::cycle_tally && !nb->mir) reinterpret_cast<run_state *>(gprs[HOST_RS_REG])->count += static_cast<i64>(gprs[HOST_BUDGET_REG]);
@@ -2595,7 +2597,7 @@ void engine::unit_guard(const u64 *gprs, const u64 *simd, u64 pc) {
         std::fprintf(stderr, "[ppc-jit] a unit's guard at %#llx has no site\n", static_cast<unsigned long long>(pc));
         std::abort();
     }
-    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG]);
+    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG] - HOST_CPU_PAST);
     auto *const rs = reinterpret_cast<run_state *>(gprs[HOST_RS_REG]);
     restore_site(c, *at, gprs, simd);
     const jit::native_block::segment sg =
@@ -4311,7 +4313,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         lock.unlock();
         return false;
     }
-    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG]);
+    core &c = *reinterpret_cast<core *>(gprs[HOST_CPU_REG] - HOST_CPU_PAST);
     // Rule 4's test (XBOX360_JIT_FAULT_SLOW_EVERY=n): every nth native fault takes the slow path
     // (the interpreter runs the instruction from its start), as a device's would: where an emitter
     // changed guest state before its access, the run leaves the CI's.

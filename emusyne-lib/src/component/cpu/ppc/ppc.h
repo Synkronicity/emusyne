@@ -300,12 +300,14 @@ struct vr128 {
 
 // A hardware thread's own registers. What the core's two threads share is in core_shared.
 struct regs_t {
+    // (In this order: what compiled code uses most within one byte's displacement of the pointer it has, ci::CPU_BIAS.)
     u64 gpr[32]{};
-    u64 pc{}, lr{}, ctr{}, msr{};
+    u64 lr{};
     // CR as eight fields, a byte each (LT GT EQ SO in its low four bits), field 0 first: a compare
     // writes one byte. cr_value and set_cr_value are the 32-bit register mfcr and mtcrf see.
     std::array<u8, 8> crf{};
     u32 xer{};
+    u64 pc{}, ctr{}, msr{};
     // The floating-point registers, as their 64-bit images, and the FPSCR (ppc_fpu.cpp).
     u64 fpr[32]{};
     u32 fpscr{};
@@ -441,10 +443,10 @@ struct core {
     // machine's census of how long threads run at each (noted only with its real-time report on); nothing is
     // scheduled by it.
     u8 smt_priority{2};
-    // What native code adds to its guard stores' address (free running, jit::word_kicks): 0, or jit::LEAVE_SHIFT, which
-    // any thread may set (jit::ask_leave) to have this one leave its chain at its next block entry or back edge; the
-    // loop clears it before it looks at what it was asked for.
-    u64 leave_ask{};
+    // How far past its run state native code's guard stores go (free running, jit::word_kicks): to the first of its guard's pages
+    // (jit::GUARDS_AT), or by jit::LEAVE_SHIFT more, which any thread may set (jit::ask_leave) to have this one leave its chain at
+    // its next block entry or back edge; the loop puts it back before it looks at what it was asked for.
+    u64 leave_ask{4096};
     // Native code's calls out of a trace, the newest at note_at (a byte offset, round and round), for the returns: where the caller
     // goes on, as its place in the dispatch aperture then in effect (the address and the translation context in one), and the host
     // code there. A return that finds its own place in the newest note jumps to it, two waits for memory fewer than by the
@@ -656,14 +658,14 @@ inline constexpr bool word_kicks = true;
 #else
 inline constexpr bool word_kicks = false;
 #endif
-inline constexpr u64 LEAVE_SHIFT = 5 * 5 * 4096;
-inline void ask_leave(core &c) { std::atomic_ref<u64>(c.leave_ask).store(LEAVE_SHIFT, std::memory_order_release); }
+inline constexpr u64 LEAVE_SHIFT = 5 * 5 * 4096, GUARDS_AT = 4096;
+inline void ask_leave(core &c) { std::atomic_ref<u64>(c.leave_ask).store(GUARDS_AT + LEAVE_SHIFT, std::memory_order_release); }
 // Whether it is asked, left so.
-inline bool leave_waits(core &c) { return std::atomic_ref<u64>(c.leave_ask).load(std::memory_order_acquire) != 0; }
+inline bool leave_waits(core &c) { return std::atomic_ref<u64>(c.leave_ask).load(std::memory_order_acquire) != GUARDS_AT; }
 // Whether it was asked, the word cleared: a full barrier where it was, so what the asker wrote before is seen after.
 inline bool leave_asked(core &c) {
     std::atomic_ref<u64> word(c.leave_ask);
-    return word.load(std::memory_order_relaxed) && word.exchange(0, std::memory_order_seq_cst);
+    return word.load(std::memory_order_relaxed) != GUARDS_AT && word.exchange(GUARDS_AT, std::memory_order_seq_cst) != GUARDS_AT;
 }
 } // namespace jit
 

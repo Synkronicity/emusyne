@@ -645,8 +645,8 @@ result run_native(const test_case &t, PPC::core &cpu, u8 *window, tally &n) {
             }
             in_native = 1;
             // Through the entry stub, as engine::enter: the exit stub takes sp and x30 back from it.
-            typedef void (*entry_fn)(PPC::core *, const PPC::ci::cell *, PPC::ci::run_state *, u8 *, PPC::ci::handler) PPC_CI_CC;
-            reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(&cpu, nullptr, e.rs, e.aperture, reinterpret_cast<PPC::ci::handler>(nb->code));
+            typedef void (*entry_fn)(PPC_CI_ORDER(PPC::ci::cpu_at, const PPC::ci::cell *, PPC::ci::run_state *, u8 *), PPC::ci::handler) PPC_CI_CC;
+            reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(PPC_CI_ORDER(&cpu, nullptr, e.rs, e.aperture), reinterpret_cast<PPC::ci::handler>(nb->code));
             in_native = 0;
             rounding.restore();
             const u64 ran = static_cast<u64>(BUDGET - e.rs->budget);
@@ -1393,6 +1393,7 @@ struct fuzzer {
 #if defined(__x86_64__)
     static void link_exits(PPC::jit::native_block &nb, bool cut, u32 pc_at) {
         static std::vector<std::unique_ptr<PPC::jit::native_block>> stops;
+        const u32 pc_from = pc_at - static_cast<u32>(PPC::ci::CPU_BIAS);
         constexpr u32 ROOM = 40;
         g_jit_guards.code_writable = true;
         size_t n = 0;
@@ -1401,9 +1402,9 @@ struct fuzzer {
                 auto stop = std::make_unique<PPC::jit::native_block>();
                 u8 code[ROOM + 32];
                 std::memset(code, 0x90, sizeof code);
-                const u8 store[] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x89, 0x84, 0x24}, jump[6] = {0xff, 0x25}; // mov rax, ea; mov [r12 + pc], rax; jmp [rip]
+                const u8 store[] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x89, 0x84, 0x25}, jump[6] = {0xff, 0x25}; // mov rax, ea; mov [r13 + pc], rax; jmp [rip]
                 const u64 to = reinterpret_cast<u64>(PPC::jit::ret_stub());
-                std::memcpy(code + ROOM, store, sizeof store), std::memcpy(code + ROOM + 14, &pc_at, 4);
+                std::memcpy(code + ROOM, store, sizeof store), std::memcpy(code + ROOM + 14, &pc_from, 4);
                 std::memcpy(code + ROOM + 18, jump, 6), std::memcpy(code + ROOM + 24, &to, 8);
                 stop->free_layout = stop->guarded = stop->mir = stop->x64 = true;
                 if (!PPC::jit::place_code(*stop, code, sizeof code)) return;
@@ -1500,8 +1501,8 @@ struct fuzzer {
         leave_word = reinterpret_cast<u64 *>(reinterpret_cast<u8 *>(&cpu) + e.L.leave);
         ++entries;
         in_native = 1;
-        typedef void (*entry_fn)(PPC::core *, const PPC::ci::cell *, PPC::ci::run_state *, u8 *, PPC::ci::handler) PPC_CI_CC;
-        reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(&cpu, nullptr, e.rs, e.aperture, reinterpret_cast<PPC::ci::handler>(nb.code));
+        typedef void (*entry_fn)(PPC_CI_ORDER(PPC::ci::cpu_at, const PPC::ci::cell *, PPC::ci::run_state *, u8 *), PPC::ci::handler) PPC_CI_CC;
+        reinterpret_cast<entry_fn>(PPC::jit::entry_stub())(PPC_CI_ORDER(&cpu, nullptr, e.rs, e.aperture), reinterpret_cast<PPC::ci::handler>(nb.code));
         in_native = 0;
         return true;
     }

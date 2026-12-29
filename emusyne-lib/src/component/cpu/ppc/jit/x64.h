@@ -22,8 +22,8 @@ struct mem {
     i32 disp{}, pool{-1};
     u8 seg{}; // a segment's prefix byte: the address the 32-bit sum of the rest, from that segment's base
 };
-constexpr mem at(u8 base, u32 disp = 0) { return {base, NOREG, 0, static_cast<i32>(disp)}; }
-constexpr mem at(u8 base, u8 index, u8 scale, i32 disp) { return {base, index, scale, disp}; }
+constexpr mem place(u8 base, u32 disp = 0) { return {base, NOREG, 0, static_cast<i32>(disp)}; }
+constexpr mem place(u8 base, u8 index, u8 scale, i32 disp) { return {base, index, scale, disp}; }
 
 // A register or memory operand.
 struct opnd {
@@ -230,7 +230,7 @@ struct assembler {
     void lock_alu(alu_op n, bool w, const mem &m, u8 s) { put8(0xf0), alu_mem(n, w, m, s); }
     // FS's or GS's base from a register (WRFSBASE, WRGSBASE).
     void write_base(bool gs, u8 from) { op(2, 1, 0xae, true, gs ? 3 : 2, from); }
-    void full_barrier() { put8(0xf0), alui(OR, false, x64::at(RSP), 0); }
+    void full_barrier() { put8(0xf0), alui(OR, false, place(RSP), 0); }
     void push(u8 r) {
         if (r >= 8) put8(0x41);
         put8(0x50 | (r & 7));
