@@ -112,8 +112,30 @@ whp_unhandled:
 
 /* A context's FXSAVE state and, with AVX, its YMM upper halves back, from the context at \base. */
 .macro RESTORE_VECTORS base, avx
-    fxrstor64 [\base+160]
 .if \avx
+    /* Upper halves all zero, as they nearly always are, are not written but cleared: written, even with zeros, they are in
+       use, and SSE code among AVX code then pays for every change between the two (some 70 cycles on AMD's Zen) until the
+       next VZEROUPPER. */
+    vmovdqa xmm0, [\base+672]
+    vpor xmm0, xmm0, [\base+688]
+    vpor xmm0, xmm0, [\base+704]
+    vpor xmm0, xmm0, [\base+720]
+    vpor xmm0, xmm0, [\base+736]
+    vpor xmm0, xmm0, [\base+752]
+    vpor xmm0, xmm0, [\base+768]
+    vpor xmm0, xmm0, [\base+784]
+    vpor xmm0, xmm0, [\base+800]
+    vpor xmm0, xmm0, [\base+816]
+    vpor xmm0, xmm0, [\base+832]
+    vpor xmm0, xmm0, [\base+848]
+    vpor xmm0, xmm0, [\base+864]
+    vpor xmm0, xmm0, [\base+880]
+    vpor xmm0, xmm0, [\base+896]
+    vpor xmm0, xmm0, [\base+912]
+    vptest xmm0, xmm0
+    vzeroupper
+    fxrstor64 [\base+160]
+    jz .Lvectors_back\@
     vinsertf128 ymm0, ymm0, [\base+672], 1
     vinsertf128 ymm1, ymm1, [\base+688], 1
     vinsertf128 ymm2, ymm2, [\base+704], 1
@@ -130,6 +152,9 @@ whp_unhandled:
     vinsertf128 ymm13, ymm13, [\base+880], 1
     vinsertf128 ymm14, ymm14, [\base+896], 1
     vinsertf128 ymm15, ymm15, [\base+912], 1
+.Lvectors_back\@:
+.else
+    fxrstor64 [\base+160]
 .endif
 .endm
 
