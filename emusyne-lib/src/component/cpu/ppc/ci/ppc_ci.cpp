@@ -2463,10 +2463,7 @@ void engine::forget_io_specs() {
     const u64 before = stats.invalidated_blocks;
     std::unordered_set<u32> pages;
     pages.swap(spec_pages);
-    for (u32 page : pages) {
-        invalidate_page(page, gone::SPECS);
-        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
-    }
+    for (u32 page : pages) invalidate_page(page, gone::SPECS);
     ++stats.io_specs_forgotten;
     stats.io_specs_blocks += stats.invalidated_blocks - before;
 }
@@ -3587,7 +3584,6 @@ u64 engine::run(core &c, u64 budget) {
             const std::lock_guard held(lock);
             if (rebuild_page != ~0u) {
                 invalidate_page(rebuild_page, gone::REBUILD);
-                if (m.invalidate_code) m.invalidate_code(m.opaque, rebuild_page);
                 rebuild_page = ~0u;
                 ++stats.io_rebuilds;
             }
@@ -3723,7 +3719,6 @@ u64 engine::run(core &c, u64 budget) {
                     // (Native from its first run: the CI's in its place, to be entered by hand.)
                     const std::lock_guard held(lock);
                     invalidate_page(physical >> 12, gone::REBUILD);
-                    if (m.invalidate_code) m.invalidate_code(m.opaque, physical >> 12);
                     b = build(c, at, physical, sf);
                 }
                 if (!published) {
@@ -4041,10 +4036,7 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
         std::sort(pages.begin(), pages.end());
         pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
         stats.cover_pages += pages.size();
-        for (const u32 page : pages) {
-            invalidate_page(page, gone::COVER);
-            if (m.invalidate_code) m.invalidate_code(m.opaque, page);
-        }
+        for (const u32 page : pages) invalidate_page(page, gone::COVER);
     }
     else if (changed) none_through();
     // Links waiting for a block in this page: their sources are in it too (links stay in a page).
@@ -4053,6 +4045,11 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
     if (auto page = far_exits.find(physical_page); page != far_exits.end())
         for (const auto &[key, exits] : page->second)
             for (const far_exit &e : exits) jit::unlink(*e.from, e.offset), ++far_links_cut;
+    // The page's aperture slots, here under the lock and not by the caller after it: who counts the dropped blocks to free them
+    // (dropped, under the lock too) and notes which threads are inside then must find no way left into them. A thread that came
+    // in by a slot not cleared yet, after that count, was not waited for: its block was freed while it ran there, and its next
+    // guard was in no block's code (Far Cry 3's boot, 1 start in 100; with 2 ms between the two, the first).
+    if (m.invalidate_code) m.invalidate_code(m.opaque, physical_page);
     auto found = by_page.find(physical_page);
     if (found == by_page.end()) return;
     note_gone(physical_page, found->second.size(), why);
@@ -4079,10 +4076,7 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
     if (native_went) forget_returns();
     std::sort(with.begin(), with.end());
     with.erase(std::unique(with.begin(), with.end()), with.end());
-    for (const u32 page : with) {
-        invalidate_page(page, gone::COVER);
-        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
-    }
+    for (const u32 page : with) invalidate_page(page, gone::COVER);
 }
 
 void engine::forget_returns() {
@@ -4108,10 +4102,7 @@ void engine::mapping_gone(u32 first, u32 count) {
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     stats.mapping_pages += pages.size();
-    for (const u32 page : pages) {
-        invalidate_page(page, gone::MAPPING);
-        if (m.invalidate_code) m.invalidate_code(m.opaque, page);
-    }
+    for (const u32 page : pages) invalidate_page(page, gone::MAPPING);
 }
 void engine::mappings_gone() {
     if (!run_into_count.load(std::memory_order_acquire)) return; // (a whole TLB is cleared by 256 of these and more)

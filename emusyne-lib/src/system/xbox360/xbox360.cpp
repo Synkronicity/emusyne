@@ -145,7 +145,6 @@ core::core() {
             if (!m->ci.holds_code(page)) return;
             const machine_guard guard(*m);
             m->ci.invalidate_page(page, PPC::ci::engine::gone::ICBI);
-            if (m->ram_in_layer) PPC::host_mmu::invalidate_code(page);
         };
     for (u32 t = 0; t < THREADS; ++t) iic.hints[t] = &threads[t].irq_hint;
     setup_ci();
@@ -4469,7 +4468,6 @@ void core::apply_guest_patches() {
                 for (u32 i = 0; i < 4; ++i) ram[a + i] = static_cast<u8>(value >> (24 - 8 * i));
             for (const auto &[a, value] : at.write) {
                 ci.invalidate_page(a >> 12);
-                if (ram_in_layer) PPC::host_mmu::invalidate_code(a >> 12);
             }
             guest_patched |= u64{1} << n;
             report_unmodelled(p.component, p.report);
@@ -4500,7 +4498,6 @@ void core::apply_guest_patches() {
                 if (at >> 12 == last) continue;
                 last = at >> 12;
                 ci.invalidate_page(last);
-                if (ram_in_layer) PPC::host_mmu::invalidate_code(last);
             }
         }
         guest_patched |= u64{1} << n;
@@ -4989,7 +4986,6 @@ u32 core::wait_site_install(const wait_loop &w) {
     if (n == count) wait_site_count.store(count + 1, std::memory_order_release);
     __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(PPC::HOST_CALL | (WAIT_CALL_BASE + n)), __ATOMIC_RELEASE);
     ci.invalidate_word(static_cast<u32>(w.site.physical));
-    if (ram_in_layer) PPC::host_mmu::invalidate_code(w.site.physical >> 12);
     char text[64];
     PPC::disassemble(s.displaced, s.ea, text, sizeof text);
     if (n < 24)
@@ -5008,7 +5004,6 @@ void core::wait_site_retire(u32 n) {
     if ((u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3]) == (PPC::HOST_CALL | (WAIT_CALL_BASE + n))) {
         __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(s.displaced), __ATOMIC_RELEASE);
         ci.invalidate_word(static_cast<u32>(s.physical));
-        if (ram_in_layer) PPC::host_mmu::invalidate_code(s.physical >> 12);
     }
     std::fprintf(stderr, "[xbox360] waiting loop %u at %08llx taken out: met %llu times, parked %llu times, %.0f ms\n", n, static_cast<unsigned long long>(s.ea),
                  static_cast<unsigned long long>(s.hits.load(std::memory_order_relaxed)), static_cast<unsigned long long>(s.parks.load(std::memory_order_relaxed)),
@@ -5309,7 +5304,6 @@ void core::poll_find(PPC::core &c) {
         const u32 call = PPC::HOST_CALL | (POLL_CALL_BASE + n);
         __atomic_store_n(reinterpret_cast<u32 *>(ram + t.physical), __builtin_bswap32(call), __ATOMIC_RELEASE);
         ci.invalidate_word(static_cast<u32>(t.physical));
-        if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
         char load[64], compare[64], branch[64];
         PPC::disassemble(w[1], ra, load, sizeof load);
         PPC::disassemble(w[2], ra + 4, compare, sizeof compare);
@@ -5509,7 +5503,6 @@ void core::arm_traps() {
         s.displaced = there;
         __atomic_store_n(reinterpret_cast<u32 *>(p), __builtin_bswap32(call), __ATOMIC_RELEASE);
         ci.invalidate_word(static_cast<u32>(t.physical));
-        if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
         s.armed = true;
         char text[64];
         PPC::disassemble(s.displaced, s.ea, text, sizeof text);
@@ -6474,7 +6467,6 @@ u32 core::finish_frame() {
             if (t.what == translation::kind::ram && t.physical + 4 <= RAM_SIZE) {
                 dropped = true;
                 ci.invalidate_word(static_cast<u32>(t.physical));
-                if (ram_in_layer) PPC::host_mmu::invalidate_code(static_cast<u32>(t.physical >> 12));
                 std::fprintf(stderr, "[xbox360] frame %llu: the native code of %s dropped (XBOX360_DROP_AT)\n", static_cast<unsigned long long>(frames), comma + 1);
             }
         }
