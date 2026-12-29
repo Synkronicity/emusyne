@@ -3,6 +3,7 @@
 //
 
 #pragma once
+#include <array>
 #include <vector>
 #include "helpers/cvec.h"
 #include "helpers/int.h"
@@ -126,6 +127,10 @@ struct core {
 
     void (core::*current_ins)(){};
     void new_frame();
+    // The command being taken in, for a save state: which handler runs at its end, and which takes the next word. command_set also
+    // picks its draw function again.
+    [[nodiscard]] std::array<u8, 2> command_kind() const;
+    void command_set(std::array<u8, 2> kind);
     u8 mmio_buffer[96]{};
     u32 IRQ_bit{};
 
@@ -250,6 +255,7 @@ struct core {
 
 
 private:
+    friend struct PS1::core; // (its save states)
     void recalc_display_area();
     void unready_recv_dma() { io.GPUSTAT.ready_recv_dma = 0; }
     void unready_vram_to_CPU() { io.GPUSTAT.ready_vram_to_cpu = 0; }

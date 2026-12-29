@@ -293,6 +293,7 @@ struct core {
     void commit_FIFO();
     void FIFO_instant_transfer(u16 val);
 private:
+    friend struct PS1::core; // (its save states)
     void write_control_regs(u32 addr, u8 sz, u32 val);
     u32 read_control_regs(u32 addr, u8 sz);
     void write_SPUCNT(u16 val);
