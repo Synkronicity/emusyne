@@ -1,3 +1,4 @@
+#include <algorithm>
 // TODO
 // 1. seek and read can conflict scheduling
 // 2. better CD loading/parsing
@@ -767,9 +768,14 @@ void core::get_CD_audio(i16 &left, i16 &right) {
         if (head.mode != HM_AUDIO) return;
         get_CD_audio_cdda(left, right);
     }
-    if (head.muted) {
+    if (head.muted || (io.MODE.xa_adpcm && io.latch.xa_muted)) {
         left = right = 0;
+        return;
     }
+    // The mixer, CD-DA's and XA-ADPCM's alike: 40h half, 80h full, FFh nearly double.
+    const i32 l = left, r = right;
+    left = static_cast<i16>(std::clamp((l * io.latch.L_L >> 7) + (r * io.latch.R_L >> 7), -0x8000, 0x7FFF));
+    right = static_cast<i16>(std::clamp((l * io.latch.L_R >> 7) + (r * io.latch.R_R >> 7), -0x8000, 0x7FFF));
 }
 
 u8 *core::xa_get_sector(u8 &CI) {
@@ -933,8 +939,8 @@ bool core::xa_decode_next_sector() {
                 xa.decoder.ringbuf.l[xa.decoder.ringbuf.pos] = xa.decoder.samples.l[s_index];
                 xa.decoder.ringbuf.l[xa.decoder.ringbuf.pos+1] = xa.decoder.samples.l[s_index];;
                 if (channels == XA::STEREO) {
-                    xa.decoder.ringbuf.r[xa.decoder.ringbuf.pos] = xa.decoder.samples.l[s_index];
-                    xa.decoder.ringbuf.r[xa.decoder.ringbuf.pos+1] = xa.decoder.samples.l[s_index];
+                    xa.decoder.ringbuf.r[xa.decoder.ringbuf.pos] = xa.decoder.samples.r[s_index];
+                    xa.decoder.ringbuf.r[xa.decoder.ringbuf.pos+1] = xa.decoder.samples.r[s_index];
                 }
                 s_index++;
             }
@@ -1047,24 +1053,8 @@ void core::get_CD_audio_cdda(i16 &left, i16 &right) {
         CD::lba_to_msf(LBA, mm, ss, ff);
     }
 
-    i32 l_o = left = 0;
-    i32 r_o = right = 0;
-    //if (head.muted) return;
-
-    // 0x40 = half
-    // 0x80 = full
-    // 0xFF = double
-    // so... multiply then >> 7?
-    l_o += (l * io.L_L) >> 7;
-    l_o += (r * io.R_L) >> 7;
-    r_o += (l * io.L_R) >> 7;
-    r_o += (r * io.R_R) >> 7;
-    if (l_o < -0x8000) l_o = -0x8000;
-    if (l_o > 0x7FFF) l_o = 0x7FFF;
-    if (r_o < -0x8000) r_o = -0x8000;
-    if (r_o > 0x7FFF) r_o = 0x7FFF;
-    left = static_cast<i16>(l_o);
-    right = static_cast<i16>(r_o);
+    left = static_cast<i16>(l);
+    right = static_cast<i16>(r);
 }
 
 void core::cmd_motor_on_finish() {
@@ -1558,9 +1548,7 @@ void core::write_03(u32 val, u8 sz) {
         case 3: // ADPCTL
             dbgloglog_bus(PS1D_CDROM_REGRW, DBGLS_INFO, "WRITE ADPCTL %02x", val);
 
-            if (val & 1) {
-                // TODO: mute XA-ADPCM!
-            }
+            io.latch.xa_muted = val & 1;
             if (val & 0x20) {
                 io.latch.L_L = io.L_L;
                 io.latch.L_R = io.L_R;

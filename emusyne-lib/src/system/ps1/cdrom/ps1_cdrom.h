@@ -32,9 +32,11 @@ struct IO {
     FIFO16 param{};
     FIFO16 response{};
 
-    i32 L_L{}, L_R{}, R_L{}, R_R{};
+    // ATV0-3 as written, and as ADPCTL's CHNGATV took them over: 80h is the disc's own level. ADPCTL's ADPMUTE beside them.
+    i32 L_L{0x80}, L_R{}, R_L{}, R_R{0x80};
     struct {
-        u8 L_L{}, L_R{}, R_L{}, R_R{};
+        u8 L_L{0x80}, L_R{}, R_L{}, R_R{0x80};
+        bool xa_muted{};
         u8 MODE_sector_size;
     } latch{};
 

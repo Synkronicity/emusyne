@@ -670,6 +670,15 @@ if(BUILD_TESTING)
     set_tests_properties(x86-disassembler PROPERTIES LABELS "x86;offline" TIMEOUT 30)
 endif()
 
+# The PlayStation pad's button bytes and the main volume's registers; runs no guest code.
+add_executable(ps1-pad-tests src/system-tests/ps1_pad_tests.cpp)
+target_link_libraries(ps1-pad-tests PRIVATE emusyne-lib)
+set_property(TARGET ps1-pad-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME ps1-pad COMMAND ps1-pad-tests)
+    set_tests_properties(ps1-pad PROPERTIES LABELS "ps1;offline" TIMEOUT 30)
+endif()
+
 # Deterministic disk mechanics/transfer model, independent of the guest CPU.
 add_executable(ata-timing-tests src/system-tests/ata_timing_tests.cpp)
 target_include_directories(ata-timing-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
@@ -1018,6 +1027,7 @@ function(emusyne_test_needs program test)
 endfunction()
 emusyne_test_needs(emusyne-tests "" genesis)
 emusyne_test_needs(ymf262-smoke ymf262-smoke pc)
+emusyne_test_needs(ps1-pad-tests ps1-pad ps1)
 emusyne_test_needs(nvxx-core-tests nvxx-core xbox pc)
 emusyne_test_needs(nvxx-inspect-tests nvxx-inspect xbox pc)
 emusyne_test_needs(pc-geforce3-tests pc-geforce3 pc)
