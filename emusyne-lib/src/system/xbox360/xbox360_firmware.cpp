@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "helpers/no_crash_dump.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/sha1.h"
 #include "xbox360_bus.h"
@@ -99,6 +100,7 @@ static u32 flash_kernel_build(const std::vector<u8> &flash) {
 // alone. Remapped bad blocks are read in file order.
 bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key) {
     firmware_ready = false;
+    jsm::no_crash_dump(); // the console's keys are in this process from here on
     if (key.size() != key_1bl.size()) {
         std::fprintf(stderr, "[xbox360] key_1bl.bin is %zu bytes, not 16\n", key.size());
         return false;
