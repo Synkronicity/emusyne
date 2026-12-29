@@ -5,7 +5,6 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -149,34 +148,66 @@ struct limits {
     uint32_t cycles{std::numeric_limits<uint32_t>::max()};
 };
 
+// What a build notes of the addresses it meets, in their order: some tens at most, most of them added at the end. One piece
+// of memory each, where a tree took one for every address: a new scene of NCAA Football 2005 builds some 700 units at once.
+template<class Value>
+class by_pc {
+    std::vector<std::pair<uint32_t, Value>> items_;
+    [[nodiscard]] auto at_or_after(uint32_t pc) {
+        if (items_.empty() || items_.back().first < pc) return items_.end();
+        return std::lower_bound(items_.begin(), items_.end(), pc, [](const auto &item, uint32_t at) { return item.first < at; });
+    }
+public:
+    explicit by_pc(size_t room) { items_.reserve(room); }
+    [[nodiscard]] auto begin() { return items_.begin(); }
+    [[nodiscard]] auto end() { return items_.end(); }
+    [[nodiscard]] size_t size() const { return items_.size(); }
+    [[nodiscard]] auto lower_bound(uint32_t pc) { return at_or_after(pc); }
+    [[nodiscard]] Value *find(uint32_t pc) {
+        const auto it = at_or_after(pc);
+        return it == items_.end() || it->first != pc ? nullptr : &it->second;
+    }
+    [[nodiscard]] bool contains(uint32_t pc) { return find(pc) != nullptr; }
+    // The value there, and whether it is this one: the first at an address stays.
+    std::pair<Value *, bool> add(uint32_t pc, Value value) {
+        const auto it = at_or_after(pc);
+        if (it != items_.end() && it->first == pc) return {&it->second, false};
+        return {&items_.emplace(it, pc, std::move(value))->second, true};
+    }
+    void set(uint32_t pc, Value value) {
+        if (const auto [at, added] = add(pc, value); !added) *at = std::move(value);
+    }
+};
+
 template<class Decode, class Admit>
 graph build(uint32_t entry, limits budget, Decode &&decode, Admit &&admit, uint16_t cycle_ticks = 1) {
     graph out;
-    std::map<uint32_t, uint32_t> decoded;
-    std::map<uint32_t, stop> failures;
-    std::set<uint32_t> leaders;
-    std::set<uint32_t> cycle_leaders;
-    std::deque<uint32_t> work;
+    constexpr size_t usual = 64;
+    out.nodes.reserve(std::min<size_t>(usual, budget.instructions));
+    by_pc<uint32_t> decoded(usual);
+    by_pc<stop> failures(16);
+    by_pc<char> leaders(16), cycle_leaders(0);
+    std::vector<uint32_t> work;
+    work.reserve(16);
     auto inside_instruction = [&](uint32_t pc) {
-        auto it = decoded.upper_bound(pc);
-        if (it == decoded.begin()) return false;
+        auto it = decoded.lower_bound(pc);
+        if ((it != decoded.end() && it->first == pc) || it == decoded.begin()) return false;
         --it;
-        return it->first != pc && static_cast<uint64_t>(it->first) + out.nodes[it->second].insn.length > pc;
+        return static_cast<uint64_t>(it->first) + out.nodes[it->second].insn.length > pc;
     };
     auto schedule = [&](uint32_t pc) {
         if (!admit(pc)) return stop::outside_policy;
         if (inside_instruction(pc)) return stop::overlap;
         if (leaders.contains(pc)) return stop::none;
         if (leaders.size() >= budget.blocks) return stop::block_limit;
-        leaders.insert(pc);
+        leaders.add(pc, 0);
         work.push_back(pc);
         return stop::none;
     };
     out.entry_failure = schedule(entry);
     if (out.entry_failure != stop::none) return out;
-    while (!work.empty()) {
-        uint32_t pc = work.front();
-        work.pop_front();
+    for (size_t next_work = 0; next_work < work.size(); ++next_work) {
+        uint32_t pc = work[next_work];
         uint64_t linear_cycles = 0;
         uint32_t linear_instructions = 0;
         for (;;) {
@@ -185,27 +216,27 @@ graph build(uint32_t entry, limits budget, Decode &&decode, Admit &&admit, uint1
             if (!admit(pc)) why = stop::outside_policy;
             else if (inside_instruction(pc)) why = stop::overlap;
             else if (out.nodes.size() >= budget.instructions) why = stop::instruction_limit;
-            if (why != stop::none) { failures[pc] = why; break; }
+            if (why != stop::none) { failures.set(pc, why); break; }
             std::optional<instruction> insn = decode(pc);
-            if (!insn) { failures[pc] = stop::unavailable; break; }
+            if (!insn) { failures.set(pc, stop::unavailable); break; }
             const uint64_t end = static_cast<uint64_t>(pc) + insn->length;
             if (insn->pc != pc || !insn->length || insn->length > 15 || end > (uint64_t{1} << 32)) {
-                failures[pc] = stop::invalid_decode;
+                failures.set(pc, stop::invalid_decode);
                 break;
             }
             auto following = decoded.lower_bound(pc);
             if (following != decoded.end() && following->first < end) {
-                failures[pc] = stop::overlap;
+                failures.set(pc, stop::overlap);
                 break;
             }
             if (linear_instructions && linear_cycles + insn->cycles > budget.cycles) {
                 const stop reason = schedule(pc);
-                if (reason != stop::none) failures[pc] = reason;
-                else cycle_leaders.insert(pc);
+                if (reason != stop::none) failures.set(pc, reason);
+                else cycle_leaders.add(pc, 0);
                 break;
             }
             const uint32_t index = static_cast<uint32_t>(out.nodes.size());
-            decoded.emplace(pc, index);
+            decoded.add(pc, index);
             out.nodes.push_back(node{.insn = *insn});
             linear_cycles += insn->cycles;
             ++linear_instructions;
@@ -235,24 +266,25 @@ graph build(uint32_t entry, limits budget, Decode &&decode, Admit &&admit, uint1
         }
     }
     if (!decoded.contains(entry)) {
-        out.entry_failure = failures.at(entry);
+        out.entry_failure = *failures.find(entry);
         return out;
     }
     for (node &n : out.nodes) {
         for (uint8_t i = 0; i < n.successor_count; ++i) {
             edge &e = n.successors[i];
             if (e.reason != stop::none) continue;
-            if (auto it = decoded.find(e.pc); it != decoded.end()) e.node = it->second;
-            else if (auto failure = failures.find(e.pc); failure != failures.end()) e.reason = failure->second;
+            if (const uint32_t *at = decoded.find(e.pc)) e.node = *at;
+            else if (const stop *failure = failures.find(e.pc)) e.reason = *failure;
             else e.reason = stop::unavailable;
         }
     }
     std::vector<uint32_t> ordered_leaders{entry};
-    for (uint32_t pc : leaders)
+    for (const auto &[pc, none] : leaders)
         if (pc != entry && decoded.contains(pc)) ordered_leaders.push_back(pc);
+    out.blocks.reserve(ordered_leaders.size());
     for (uint32_t pc : ordered_leaders) {
         basic_block b{.pc = pc};
-        uint32_t index = decoded.at(pc);
+        uint32_t index = *decoded.find(pc);
         for (;;) {
             node &n = out.nodes[index];
             n.block = static_cast<uint32_t>(out.blocks.size());
@@ -278,10 +310,11 @@ graph build(uint32_t entry, limits budget, Decode &&decode, Admit &&admit, uint1
                                         cycle_leaders.contains(e.pc)});
         }
     }
-    std::map<uint32_t, uint32_t> ordered_blocks;
+    by_pc<uint32_t> ordered_blocks(out.blocks.size());
     std::vector<uint64_t> distance;
+    distance.reserve(out.blocks.size());
     for (uint32_t b = 0; b < out.blocks.size(); ++b) {
-        ordered_blocks.emplace(out.blocks[b].pc, b);
+        ordered_blocks.add(out.blocks[b].pc, b);
         distance.push_back(out.blocks[b].raw_cycles);
     }
     for (const auto &[pc, b] : ordered_blocks) {

@@ -361,10 +361,14 @@ typename core<V>::decoded_region core<V>::discover_cached_region(
         result.graph.entry_failure = region::stop::outside_policy;
         return result;
     }
-    std::map<u32, decoded_region_instruction> decoded;
+    // The instructions as they are decoded, each once, and where the one at an address is.
+    std::vector<decoded_region_instruction> decoded;
+    struct place { u32 index{}; bool noted{}; };
+    region::by_pc<place> decoded_at(64);
+    decoded.reserve(std::min(budget.instructions, 32u));
     bool needs_shadow_pair = false;
     const bool para_owner = native_para_regions();
-    std::map<u32, bool> lowerable;
+    region::by_pc<bool> lowerable(para_owner ? 64 : 0);
     const auto admit = [&](u32 pc) {
         u8 byte; u32 physical;
         if (pc < start_eip || pc > segd[SEG_CS].limit ||
@@ -372,23 +376,30 @@ typename core<V>::decoded_region core<V>::discover_cached_region(
             std::binary_search(excluded.begin(), excluded.end(), pc))
             return false;
         if (!para_owner) return true;
-        auto [it, fresh] = lowerable.try_emplace(pc, true);
+        const auto [admits, fresh] = lowerable.add(pc, true);
         if (fresh) {
             decoded_region_instruction probe;
-            if (decode_region_instruction(pc, probe.cell, source, probe.physical_bytes,
-                                          probe.code_bytes))
-                it->second = native_region_admits_cell(probe.cell);
+            if (decode_region_instruction(pc, probe.cell, source, probe.physical_bytes, probe.code_bytes)) {
+                *admits = native_region_admits_cell(probe.cell);
+                decoded_at.add(pc, {static_cast<u32>(decoded.size())});
+                decoded.push_back(std::move(probe)); // (for the build, which asks for it next)
+            }
         }
-        return it->second;
+        return *admits;
     };
     result.graph = region::build(start_eip, budget,
         [&](u32 pc) -> std::optional<region::instruction> {
-            decoded_region_instruction instruction;
-            if (!decode_region_instruction(pc, instruction.cell, source,
-                    instruction.physical_bytes, instruction.code_bytes)) return std::nullopt;
-            auto &cell = instruction.cell;
+            place *at = decoded_at.find(pc);
+            if (!at) {
+                decoded_region_instruction instruction;
+                if (!decode_region_instruction(pc, instruction.cell, source,
+                        instruction.physical_bytes, instruction.code_bytes)) return std::nullopt;
+                at = decoded_at.add(pc, {static_cast<u32>(decoded.size())}).first;
+                decoded.push_back(std::move(instruction));
+            }
+            auto &cell = decoded[at->index].cell;
             needs_shadow_pair |= decoded_cell_starts_interrupt_shadow(cell);
-            note_native_hypercall(segd[SEG_CS].base + pc, cell);
+            if (!std::exchange(at->noted, true)) note_native_hypercall(segd[SEG_CS].base + pc, cell); // (it adds the call's cycles)
             const u8 op = cell.opcode, op2 = cell.opcode2;
             region::instruction node{pc, 0, cell.modeled_cycles, cell.length};
             const bool short_conditional = (op >= 0x70 && op <= 0x7F) ||
@@ -406,7 +417,6 @@ typename core<V>::decoded_region core<V>::discover_cached_region(
                            (cell.immediate0 & decoded_native_hypercall_interior) != 0)) {
                 node.kind = region::flow::exit;
             }
-            decoded.emplace(pc, std::move(instruction));
             return node;
         }, admit, instruction_ticks(1));
     if (needs_shadow_pair) {
@@ -415,7 +425,7 @@ typename core<V>::decoded_region core<V>::discover_cached_region(
     }
     result.instructions.reserve(result.graph.nodes.size());
     for (const auto &node : result.graph.nodes) {
-        auto &instruction = result.instructions.emplace_back(std::move(decoded.at(node.insn.pc)));
+        auto &instruction = result.instructions.emplace_back(std::move(decoded[decoded_at.find(node.insn.pc)->index]));
         instruction.cell.modeled_cycles = node.insn.cycles;
     }
     if (excluded.empty() && result.graph.entry_failure == region::stop::none) {
@@ -452,7 +462,6 @@ typename core<V>::decoded_region core<V>::discover_cached_region(
         }
         if (!kept.empty()) (void)native_region_wait_laps(result, kept, true);
     }
-    note_wait_calls(result, para_owner);
     return result;
 }
 
