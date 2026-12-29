@@ -387,6 +387,7 @@ struct native_block {
     // charges, so a kick still stops any loop).
     bool guarded{};
     bool free_layout{};
+    u8 guard_bytes{}; // (x86-64, free running: how long that store and its word's load are; a link past the guard enters after them)
     bool keyed{}; // (trace::keyed)
     // Free running: its entry has the guard store (4 bytes after the count's reset). A short block
     // of integer instructions that leaves through bclr or bcctr has none (its way out enters a block

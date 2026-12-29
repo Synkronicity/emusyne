@@ -65,12 +65,12 @@ constexpr bool X86_HOST = true;
 constexpr const char *PIN_WIN = "r12", *PIN_CPU = "r13", *PIN_RS = "r14", *PIN_AP = "r15", *PIN_BUD = "rbx";
 constexpr i64 CPU_PAST = ci::CPU_BIAS; // (how far past the core its register points)
 // The prologue's two instructions: mov rbx, [r14 + rs_budget] (7 bytes); mov qword [r14 + guard], 0 (11).
-constexpr u32 PROLOGUE_BUDGET_BYTES = 7, PROLOGUE_GUARD_BYTES = 11, PROLOGUE_WORD_GUARD_BYTES = 20;
+constexpr u32 PROLOGUE_BUDGET_BYTES = 7, PROLOGUE_GUARD_BYTES = 11, PROLOGUE_WORD_BYTES = 8;
 #else
 constexpr bool X86_HOST = false;
 constexpr const char *PIN_CPU = "r20", *PIN_WIN = "r21", *PIN_RS = "r22", *PIN_AP = "r23", *PIN_BUD = "r15";
 constexpr i64 CPU_PAST = 0;
-constexpr u32 PROLOGUE_BUDGET_BYTES = 4, PROLOGUE_GUARD_BYTES = 4, PROLOGUE_WORD_GUARD_BYTES = 4;
+constexpr u32 PROLOGUE_BUDGET_BYTES = 4, PROLOGUE_GUARD_BYTES = 4, PROLOGUE_WORD_BYTES = 0;
 #endif
 } // namespace
 
@@ -101,8 +101,8 @@ constexpr bool host_vmx_lowering() { return true; }
 #endif
 
 u32 mir_prologue_budget_bytes() { return PROLOGUE_BUDGET_BYTES; }
-u32 mir_prologue_guard_offset(bool free_layout) { return !free_layout ? PROLOGUE_BUDGET_BYTES : word_kicks ? PROLOGUE_WORD_GUARD_BYTES - 12 : 0; }
-u32 mir_prologue_guard_bytes(bool free_layout) { return word_kicks && free_layout ? PROLOGUE_WORD_GUARD_BYTES : PROLOGUE_GUARD_BYTES; }
+u32 mir_prologue_guard_offset(bool free_layout) { return !free_layout ? PROLOGUE_BUDGET_BYTES : word_kicks ? PROLOGUE_WORD_BYTES : 0; }
+u32 mir_prologue_guard_bytes(bool) { return PROLOGUE_GUARD_BYTES; } // (free running on x86-64: each block's own, native_block::guard_bytes)
 
 int mir_tier_mode() {
     static const int mode = [] {
@@ -941,7 +941,7 @@ void front::back_edge() {
         // Its address with core::leave_ask added (word_kicks).
         const MIR_reg_t ask = ld(MIR_T_I64, L.leave, cpu);
         const u32 id = site(0);
-        I2(MIR_MOV, marked(MIR_new_mem_op(ctx, MIR_T_I64, 4096 * (1 + page) + 8, rs, ask, 1), id), R(ask));
+        I2(MIR_MOV, marked(MIR_new_mem_op(ctx, MIR_T_I64, 4096 * page + 8, rs, ask, 1), id), R(ask));
         keep_alive(id);
         // Free running keeps no budget (bud is not loaded): round to the head, as below.
         jmp(head);
@@ -3269,12 +3269,13 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             };
             const bool prologue_guard = guarded || fp_used || vec_used;
             if (X86_HOST) {
-                // mov rbx, [r14 + rs_budget]; mov qword [r14 + 4096 * (1 + page)], 0; free running, mov rax, [r12 + leave];
-                // mov qword [r14 + rax + 4096 * (1 + page)], 0.
+                // mov rbx, [r14 + rs_budget]; mov qword [r14 + 4096 * (1 + page)], 0; free running, mov rax, [r13 + leave];
+                // mov [r14 + rax + 4096 * page], rax.
                 if (!free_layout) bytes.insert(bytes.end(), {0x49, 0x8B, 0x9E}), put32(static_cast<u32>(L.rs_budget));
                 if (prologue_guard && free_layout) {
                     bytes.insert(bytes.end(), {0x49, 0x8B, 0x84, 0x25}), put32(L.leave - static_cast<u32>(CPU_PAST));
-                    bytes.insert(bytes.end(), {0x49, 0xC7, 0x84, 0x06}), put32(4096u * (1 + c.page)), put32(0);
+                    bytes.insert(bytes.end(), {0x49, 0x89, 0x84, 0x06}), put32(4096u * c.page);
+                    b.guard_bytes = 16;
                 } else if (prologue_guard) bytes.insert(bytes.end(), {0x49, 0xC7, 0x86}), put32(4096u * (1 + c.page)), put32(0);
                 // MIR's code at a 16-byte boundary, as MIR laid it out: its constants' SSE operands are aligned ones
                 // (the pool's blocks are). The padding's NOPs run where the prologue does, and a link's entry past

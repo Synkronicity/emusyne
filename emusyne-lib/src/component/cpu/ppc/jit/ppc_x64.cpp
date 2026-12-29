@@ -3963,7 +3963,7 @@ struct tier {
         if (free) {
             a.mov(true, RAX, at(CPU, L.leave));
             note_site(0);
-            a.store(true, at(RS, RAX, 0, static_cast<i32>(4096 * (1 + page) + 8)), RAX);
+            a.store(true, at(RS, RAX, 0, static_cast<i32>(4096 * page + 8)), RAX);
         }
         a.jmp(head_at);
     }
@@ -4037,7 +4037,7 @@ struct tier {
         const u32 here = std::exchange(seg, block);
         note_site(0);
         seg = here;
-        a.store(true, at(RS, RAX, 0, static_cast<i32>(4096 * (1 + page) + 8)), RAX);
+        a.store(true, at(RS, RAX, 0, static_cast<i32>(4096 * page + 8)), RAX);
     }
     // The state here is a block's that nothing else comes to.
     void hand_on(u32 block, const state &st) {
@@ -4124,12 +4124,14 @@ struct tier {
     }
 
     // The MIR tier's bytes (link() enters past either part): the budget's load, the guard's store.
+    u8 guard_bytes{};
     void prologue() {
         if (!free) a.put8(0x49), a.put8(0x8b), a.put8(0x9e), a.put32(L.rs_budget);
         if (guarded && free) {
             // (By a SIB byte it needs not: 8 bytes, as a first compile's first instruction is to be, lead_on.)
             a.put8(0x49), a.put8(0x8b), a.put8(0x84), a.put8(0x25), a.put32(L.leave - static_cast<u32>(ci::CPU_BIAS));
-            a.put8(0x49), a.put8(0xc7), a.put8(0x84), a.put8(0x06), a.put32(4096u * (1 + page)), a.put32(0);
+            a.store(true, at(RS, RAX, 0, static_cast<i32>(4096 * page)), RAX);
+            guard_bytes = page ? 16 : 12;
         } else if (guarded) a.put8(0x49), a.put8(0xc7), a.put8(0x86), a.put32(4096u * (1 + page)), a.put32(0);
     }
     // A region's ways in where its calls return, after all else, each behind room for a header (put_before_code).
@@ -4161,7 +4163,7 @@ struct tier {
         trace_start = t.segments[0].ea;
         prologue();
         if (t.first) {
-            a.put8(0x0f), a.put8(0x1f), a.put8(0x40), a.put8(0);                          // (the next instruction on 8 bytes: lead_on)
+            a.nops((0u - a.pos()) & 7);                                          // (the next instruction on 8 bytes: lead_on)
             a.put8(0x48), a.put8(0xb8), a.put64(reinterpret_cast<u64>(t.first)); // rax, whatever the address 10 bytes
             a.alui(SUB, false, at(RAX), 1);
             w.spent.reset();
@@ -4409,7 +4411,7 @@ kept:
     b.sf = sf;
     b.n = c.n;
     b.segments = std::move(c.segs);
-    b.page = c.page;
+    b.page = c.page, b.guard_bytes = c.guard_bytes;
     b.guarded = c.guarded;
     b.free_layout = free_layout;
     b.mir = b.x64 = true;
@@ -4463,7 +4465,7 @@ kept:
         auto way = std::make_unique<native_block>();
         way->ea = t.segments[block].ea, way->physical = t.segments[block].physical, way->sf = sf;
         way->n = b.segments[block].n, way->segments = b.segments; // (all of it: gone where any of it is written)
-        way->page = b.page, way->guarded = b.guarded, way->free_layout = b.free_layout, way->mir = way->x64 = way->region = true;
+        way->page = b.page, way->guard_bytes = b.guard_bytes, way->guarded = b.guarded, way->free_layout = b.free_layout, way->mir = way->x64 = way->region = true;
         way->code = b.code + offset;
         g_jit_guards.code_writable ? put_before_code(*way, b.code + offset - BEFORE_CODE) : way.reset();
         if (way) b.ways_in.push_back(std::move(way));

@@ -4711,7 +4711,7 @@ bool place_code(native_block &b, const void *code, size_t bytes) {
 bool lead_on(native_block &from, const native_block &to, bool leave) {
     // At its start, and past the guard, where links enter: each an instruction of 8 bytes or more, on 8 bytes of its own, so that
     // a thread runs either it or the jump.
-    for (const u32 offset : {0u, 24u}) {
+    for (const u32 offset : {0u, 16u}) {
         u8 *const at = from.code + offset;
         const i64 distance = reinterpret_cast<i64>(leave && !offset ? from.code + from.spent : to.code) - reinterpret_cast<i64>(at + 5);
         if (distance != static_cast<i32>(distance) || reinterpret_cast<u64>(at) & 7) return false;
@@ -4742,7 +4742,7 @@ bool link(native_block &b, u32 offset, const native_block &to) {
     }
     const bool covered = (b.page & to.page) == to.page;
     // The prologue's sizes: AArch64's words; a MIR block's on x86-64 its own (mir_prologue_*).
-    const u32 budget_bytes = to.mir ? mir_prologue_budget_bytes() : 4, guard_bytes = to.mir ? mir_prologue_guard_bytes(to.free_layout) : 4;
+    const u32 budget_bytes = to.mir ? mir_prologue_budget_bytes() : 4, guard_bytes = to.mir ? word_kicks && to.free_layout ? to.guard_bytes : mir_prologue_guard_bytes(to.free_layout) : 4;
     u32 skip;
     if (!to.free_layout) skip = to.guarded && covered ? budget_bytes + guard_bytes : budget_bytes;
     else skip = (to.entry_guard && to.ea > b.ea && covered ? guard_bytes : 0) + (cycle_tally ? 4 : 0);
