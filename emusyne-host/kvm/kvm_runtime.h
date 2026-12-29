@@ -240,6 +240,9 @@ void resident_wake_vp(unsigned vp);
 // Page-table edits between hold_edits(true) and hold_edits(false), by one thread, reach the other VPs together, before the second
 // returns: one flush asked of each and waited for. The tables' lock is held between them, interrupts off inside the VM: briefly.
 void hold_edits(bool on);
+// A window of guest memory and its users from now on, a bit each by numbers of the caller's (under 32), `me` the calling VP's own:
+// each calls before it first uses the window. An edit of its pages flushes only their VPs. One never named here is every VP's.
+void window_used(const void *address, size_t bytes, uint32_t users, uint32_t me);
 struct vp_stats { uint64_t remote_invalidations{}, remote_alone{}, remote_kicks{}, entry_flushes{}, guard_faults{}, guard_arms{}, host_flushes{}; };
 vp_stats get_vp_stats();
 }

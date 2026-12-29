@@ -5,7 +5,8 @@
 // back and resumes through resume_fault_context, while every edit stops the other VPs wherever they are, in that resume too. Each
 // checks its registers across the fault. A VP whose state another's stop wrote over leaves the VM by a fault nobody claims. All write
 // one shared page too, which VP 0 closes and opens: once closed (its edit returned) no write may reach it, or a VP ran on a
-// translation from before.
+// translation from before. On KVM each pair of VPs has a window of its own too (window_used), whose edits flush only those two:
+// the even one closes and opens it as VP 0 does the shared page, and wakes the odd one, which sleeps now and then.
 //
 // usage: kvm-vps-smoke or whp-vps-smoke [seconds, 10] [VPs, 9] [tokens, 3; 0: edits]
 #if defined(_WIN32)
@@ -70,12 +71,21 @@ unsigned char *pages; // each VP's, a page apart
 std::atomic<unsigned> wrong{}, late{};
 unsigned char *shared_page;
 std::atomic<bool> shared_open{true};
+unsigned char *pair_pages; // each pair's window, a page apart
+struct alignas(64) gate { std::atomic<bool> open{true}; };
+std::array<gate, MOST> pair_open;
+std::atomic<unsigned> pair_late{};
 bool on_fault(void *, rt::fault_context &context) {
     static rt::fault_context kept[MOST];
     if (context.error >= 0x10000) return false;
     if (!(context.error & 1)) return rt::fill_memory(context.address);
     if (context.address - reinterpret_cast<uint64_t>(shared_page) < PAGE) { // closed: written again once it opens
         while (!shared_open.load(std::memory_order_acquire) && !stop.load()) __builtin_ia32_pause();
+        return true;
+    }
+    const auto pair_page = reinterpret_cast<uint64_t>(pair_pages) + 2 * PAGE * (rt::current_vp() / 2);
+    if (context.address - pair_page < PAGE) {
+        while (!pair_open[rt::current_vp() / 2].open.load(std::memory_order_acquire) && !stop.load()) __builtin_ia32_pause();
         return true;
     }
     const auto page = reinterpret_cast<uint64_t>(pages) + 2 * PAGE * rt::current_vp();
@@ -88,9 +98,37 @@ bool on_fault(void *, rt::fault_context &context) {
     });
     return true;
 }
+#if !defined(_WIN32)
+// One turn at the pair's window.
+bool pair_turn(unsigned self, uint64_t n) {
+    unsigned char *const page = pair_pages + 2 * PAGE * (self / 2);
+    auto *const word = reinterpret_cast<std::atomic<uint64_t> *>(page + 64 * (self & 1));
+    if (self & 1) {
+        for (unsigned k = 0; k < 50; ++k) word->store(n * 50 + k, std::memory_order_relaxed);
+        if (n % 16 == 0) rt::resident_idle_until_woken(), rt::resident_woke();
+        return true;
+    }
+    auto &open = pair_open[self / 2].open;
+    open.store(false);
+    if (!rt::protect_memory(reinterpret_cast<uint64_t>(page), PAGE, true, false)) return false;
+    const volatile uint64_t &theirs = *reinterpret_cast<const volatile uint64_t *>(page + 64);
+    const uint64_t was = theirs;
+    rt::resident_wake_vp(self + 1);
+    for (const uint64_t until = __builtin_ia32_rdtsc() + 5000; __builtin_ia32_rdtsc() < until;) {}
+    if (theirs != was) pair_late.fetch_add(1);
+    const bool opened = rt::protect_memory(reinterpret_cast<uint64_t>(page), PAGE, true, true);
+    open.store(true, std::memory_order_release);
+    return opened;
+}
+#endif
 int edit(void *) {
     const unsigned self = rt::current_vp();
     rt::prepare_resident_vp();
+#if !defined(_WIN32)
+    const bool paired = (self ^ 1) < vps;
+    // (Each says so before it writes there; first by itself, then both named by the later: here both at once, the numbers their own.)
+    if (paired) rt::window_used(pair_pages + 2 * PAGE * (self / 2), PAGE, 3u << (self & ~1u), self);
+#endif
     inside.fetch_add(1);
     while (inside.load() < vps) __builtin_ia32_pause();
     unsigned char *const page = pages + 2 * PAGE * self;
@@ -100,6 +138,9 @@ int edit(void *) {
         asm volatile("movq %0, (%4)" : "+r"(a), "+r"(b), "+r"(c), "+r"(d) : "r"(page) : "memory", "cc");
         if (a != n * 3 || b != n * 5 || c != n * 7 || d != ~n || *reinterpret_cast<uint64_t *>(page) != n * 3) wrong.fetch_add(1);
         counters[self].moves.fetch_add(1, std::memory_order_relaxed);
+#if !defined(_WIN32)
+        if (paired && !pair_turn(self, n)) return 1;
+#endif
         auto *const word = reinterpret_cast<std::atomic<uint64_t> *>(shared_page + 64 * self);
         if (self) for (unsigned k = 0; k < 50; ++k) word->store(n * 50 + k, std::memory_order_relaxed);
         else {
@@ -155,6 +196,8 @@ int main(int argc, char **argv) {
     if (!tokens) {
         pages = memory(2 * PAGE * MOST);
         for (size_t n = 0; n < 2 * PAGE * MOST; ++n) pages[n] = 0;
+        pair_pages = memory(2 * PAGE * MOST);
+        for (size_t n = 0; n < 2 * PAGE * MOST; ++n) pair_pages[n] = 0;
         shared_page = memory(PAGE);
         for (size_t n = 0; n < PAGE; ++n) shared_page[n] = 0;
         rt::set_fault_handler(nullptr, &on_fault);
@@ -201,8 +244,8 @@ int main(int argc, char **argv) {
     if (tokens) std::printf(VPS_SMOKE ": %u VPs, %u tokens, %llu moves in %.0f s, none lost\n", vps, tokens, done, seconds);
     else {
         const rt::vp_stats n = rt::get_vp_stats();
-        std::printf(VPS_SMOKE ": %u VPs, %llu edits and faults in %.0f s, %u wrong, %u late writes; %llu flushes at an entry, %llu of them KVM's\n", vps, done,
-                    seconds, wrong.load(), late.load(), static_cast<unsigned long long>(n.entry_flushes), static_cast<unsigned long long>(n.host_flushes));
+        std::printf(VPS_SMOKE ": %u VPs, %llu edits and faults in %.0f s, %u wrong, %u late writes, %u late in a pair's window; %llu flushes at an entry, %llu of them KVM's\n", vps, done,
+                    seconds, wrong.load(), late.load(), pair_late.load(), static_cast<unsigned long long>(n.entry_flushes), static_cast<unsigned long long>(n.host_flushes));
     }
-    return wrong.load() || late.load() ? 1 : 0;
+    return wrong.load() || late.load() || pair_late.load() ? 1 : 0;
 }
