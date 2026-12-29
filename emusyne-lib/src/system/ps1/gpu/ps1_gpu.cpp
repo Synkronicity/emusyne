@@ -630,6 +630,48 @@ void core::write_gp0(u32 cmd) {
     (this->*handle_gp0)(cmd);
 }
 
+namespace {
+// The handlers by number, as save states know them; each plain and for the inspector.
+using command_func = void (core::*)();
+}
+std::array<u8, 2> core::command_kind() const {
+    const command_func handlers[][2] = {{&core::do_draw_polygon<false>, &core::do_draw_polygon<true>},
+        {&core::do_draw_rectangle<false>, &core::do_draw_rectangle<true>}, {&core::do_draw_line<false>, &core::do_draw_line<true>},
+        {&core::cmd80_vram_copy<false>, &core::cmd80_vram_copy<true>}, {&core::gp0_VRAM_to_CPU_start, &core::gp0_VRAM_to_CPU_start},
+        {&core::gp0_CPU_to_VRAM_start<false>, &core::gp0_CPU_to_VRAM_start<true>}, {&core::cmd02_quick_rect<false>, &core::cmd02_quick_rect<true>}};
+    u8 kind = 0;
+    for (u8 n = 0; n < std::size(handlers); ++n)
+        if (current_ins && (current_ins == handlers[n][0] || current_ins == handlers[n][1])) kind = static_cast<u8>(n + 1);
+    const bool continues = handle_gp0 == &core::gp0_CPU_to_VRAM_continue<false> || handle_gp0 == &core::gp0_CPU_to_VRAM_continue<true>;
+    return {kind, static_cast<u8>(continues)};
+}
+
+void core::command_set(std::array<u8, 2> kind) {
+    const bool in = inspect_mode;
+    switch (kind[0]) {
+        case 1:
+            current_ins = in ? &core::do_draw_polygon<true> : &core::do_draw_polygon<false>;
+            parse.tri_func = tri_draw_funcs[in][(parse.draw.semi_transparent & 1) << 3 | (parse.draw.goraud & 1) << 2 | (parse.draw.textured & 1) << 1 |
+                                                io.GPUSTAT.dither];
+            break;
+        case 2:
+            current_ins = in ? &core::do_draw_rectangle<true> : &core::do_draw_rectangle<false>;
+            parse.rect_func = rect_draw_funcs[in][(parse.parse.semi_transparent & 1) << 2 | (parse.parse.textured & 1) << 1 | (parse.parse.modulated & 1)];
+            break;
+        case 3:
+            current_ins = in ? &core::do_draw_line<true> : &core::do_draw_line<false>;
+            parse.line_func = line_draw_funcs[in][(parse.parse.semi_transparent & 1) << 1 | (parse.parse.goraud & 1)];
+            break;
+        case 4: current_ins = in ? &core::cmd80_vram_copy<true> : &core::cmd80_vram_copy<false>; break;
+        case 5: current_ins = &core::gp0_VRAM_to_CPU_start; break;
+        case 6: current_ins = in ? &core::gp0_CPU_to_VRAM_start<true> : &core::gp0_CPU_to_VRAM_start<false>; break;
+        case 7: current_ins = in ? &core::cmd02_quick_rect<true> : &core::cmd02_quick_rect<false>; break;
+        default: current_ins = nullptr; break;
+    }
+    if (kind[1]) handle_gp0 = in ? &core::gp0_CPU_to_VRAM_continue<true> : &core::gp0_CPU_to_VRAM_continue<false>;
+    else set_gp0_command_handler();
+}
+
 void core::set_gp0_command_handler()
 {
     handle_gp0 = inspect_mode ? &core::gp0_cmd<true> : &core::gp0_cmd<false>;
