@@ -1234,10 +1234,19 @@ void xenos_renderer::trim_pools() {
     if (!images.empty() || !buffers.empty()) release(std::move(images), std::move(buffers));
 }
 
+// A slice's size, up to the next at which VMA's allocator begins a list of free blocks (a 32nd of a power of two, at the
+// most): any block of that list then fits, and the first is taken. With sizes between two, each slice asked for had the
+// lists of an arena's leftovers walked, block by block, where none was large enough: a tenth of the render worker's time in
+// Far Cry 3 on a Steam Deck. (All of them multiples of 16, so every free block begins at one.)
+static VkDeviceSize slice_size(u32 bytes) {
+    const u32 step = bytes < 1024 ? 16 : 1u << (std::bit_width(bytes) - 6);
+    return (std::max<u32>(bytes, 4) + step - 1) & ~(step - 1);
+}
+
 bool xenos_renderer::make_slice(u32 bytes, kept_buffer &k) {
     if (bytes > ARENA_LARGEST) return false;
     VmaVirtualAllocationCreateInfo ai{};
-    ai.size = bytes;
+    ai.size = slice_size(bytes);
     ai.alignment = 16;
     for (u32 pass = 0; pass < 2; ++pass) {
         for (u32 a = 0; a < vertex_arenas.size(); ++a) {
@@ -1269,7 +1278,7 @@ bool xenos_renderer::make_slice(u32 bytes, kept_buffer &k) {
 
 bool xenos_renderer::slice_in(u32 arena, u32 bytes, u32 &offset, VmaVirtualAllocation &slice) {
     VmaVirtualAllocationCreateInfo ai{};
-    ai.size = std::max<u32>(bytes, 4);
+    ai.size = slice_size(bytes);
     ai.alignment = 16;
     VkDeviceSize at = 0;
     if (vmaVirtualAllocate(vertex_arenas[arena].block, &ai, &slice, &at) != VK_SUCCESS) return false;
@@ -8275,8 +8284,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         kept_copy k;
         k.size = size;
         k.bytes = m.bytes;
-        k.pages.resize(((u64{base} + size - 1) >> 12) - (base >> 12) + 1);
+        const size_t pages = ((u64{base} + size - 1) >> 12) - (base >> 12) + 1;
         const bool in_place = joined.size() == 1 && joined[0].second.bytes.handle == m.bytes.handle;
+        // Written where it lay, over the same range: its record stands but for the written range's pages (made anew, page by
+        // page, for each resolve into a large copy: 4% of the render worker's time in Far Cry 3 on a Steam Deck).
+        if (const auto was = in_place && joined[0].first == base ? kept_copies.find(base) : kept_copies.end(); was != kept_copies.end() && was->second.pages.size() == pages) {
+            k.pages = std::move(was->second.pages);
+            kept_copies.erase(was);
+        }
+        k.pages.resize(pages);
         for (const auto &[b, old] : joined)
             if (const auto was = kept_copies.find(b); was != kept_copies.end()) {
                 for (size_t i = 0; i < was->second.pages.size(); ++i) {
