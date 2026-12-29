@@ -3971,7 +3971,13 @@ bool core::device_turn(u32 me) {
             device_polls.fetch_add(1, std::memory_order_relaxed);
             ok = xenos_gpu.poll(now, why, sizeof why);
         }
-        if (xenos_gpu.cp.held()) device_poll_at = host_clock.counter() + device_poll_ticks;
+        // A held ring's next look: after an eighth of the time it has been held, 20 us (device_poll_ticks) to 100. (Every 20 us, Far
+        // Cry 3's went to sleep and woke some 11000 times a second.)
+        if (xenos_gpu.cp.held()) {
+            const u64 at = host_clock.counter(), place = xenos_gpu.cp.held_at();
+            if (place != device_held_at || !device_held_since) device_held_at = place, device_held_since = at;
+            device_poll_at = at + std::clamp((at - device_held_since) / 8, device_poll_ticks, device_poll_ticks * 5);
+        } else device_held_since = 0;
     }
     if (!ok) {
         {

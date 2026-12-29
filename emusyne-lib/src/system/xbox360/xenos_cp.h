@@ -188,6 +188,8 @@ struct core {
     // and the scratch registers read, CP_CPU_INT_ACK written. True where `index` is one (taken).
     bool lock_free(u32 index, bool writing, u32 &value);
     [[nodiscard]] bool held() const { return waiting; }
+    // Where a held ring stands: another place, another wait.
+    [[nodiscard]] u64 held_at() const { return u64{rptr} << 32 | (ib_held ? held_ib.at + 1 : 0); }
     [[nodiscard]] bool idle() const { return (rptr == wptr && !ib_held && !run_owed && !posted.load(std::memory_order_acquire)) || halted(); }
     // Its state in a line, for a run that ends stuck (read without the lock: a debug view).
     void describe(char *out, size_t size) const {
