@@ -229,7 +229,7 @@ int main() {
         X86::x64::pinned_integer_artifact loop;
         loop.add_mem_neutral(15,0,7);
         loop.add_mem_neutral(15,8,3,false);
-        loop.mem(0x8d,13,13,-7,true);
+        loop.mem(0x8d,13,13,7,true); // the clock runs up to the deadline, 0
         const auto due=loop.deadline_neutral();
         loop.byte(0xe9);
         loop.imm32(static_cast<uint32_t>(-static_cast<int64_t>(loop.code.size()+4)));
@@ -248,7 +248,7 @@ int main() {
                 constexpr unsigned positions[]{0,2,4,6,7,10,11};
                 for(unsigned n=0;n<7;++n)if(flags&(1u<<n))state.flags|=1u<<positions[n];
                 const auto expected_flags=state.flags;
-                state.remaining=budget;state.cpu=&counters;
+                state.remaining=-budget;state.cpu=&counters;
                 X86::x64::emusyne_x64_enter(&state,local_loop);
                 const u64 iterations=(budget+6)/7;
                 ++checks;
@@ -258,7 +258,7 @@ int main() {
                    counters.cycles!=iterations*7 ||
                    counters.count!=uint32_t(0xfffffffeu+iterations*3) ||
                    counters.padding!=0xdeadbeef ||
-                   state.remaining!=budget-static_cast<int64_t>(iterations*7)) {
+                   state.remaining!=static_cast<int64_t>(iterations*7)-budget) {
                     ++failures;
                     printf("FAIL local backedge flags=%x budget=%d actual=%x cycles=%llu remaining=%lld\n",
                         expected_flags,budget,state.flags,(unsigned long long)counters.cycles,
