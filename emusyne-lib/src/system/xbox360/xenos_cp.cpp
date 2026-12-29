@@ -478,7 +478,9 @@ bool census_on(u64 f) {
 bool core::load_coming(u32 address, u32 first, u32 words) {
     static const bool off = test_env("XBOX360_EXPORT_READS") && test_env("XBOX360_EXPORT_READS")[0] == '0';
     const u64 b = address & 0x1ffffffcu, e = b + 4ull * words;
-    if (off || pending.empty() || !pending.any_exported() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
+    // (While a dump runs they are waited for: it writes each draw's constants as the register file has them, and its replay had
+    // drawn with older ones.)
+    if (off || dumper || pending.empty() || !pending.any_exported() || !words || first + words > 0x800 || e > port.ram_size || !pending.covers(b, e)) return false;
     const pending_surface *home = nullptr;
     const auto &slim = pending.slims();
     for (size_t n = slim.size(); n-- > 0 && !home;)
