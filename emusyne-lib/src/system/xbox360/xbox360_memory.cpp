@@ -900,7 +900,8 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             std::printf("[sata] %s packet data %0*llx\n", port.name, static_cast<int>(2 * size),
                         static_cast<unsigned long long>(swap_lanes(value, size)));
     }
-    if (!sata_paced(port)) sata_move(port);
+    sata_lines[&port == &sata_dvd ? 0 : 1].driver = static_cast<u32>(&cpu() - threads.data());
+    if (!sata_paced(port)) sata_move(port, true);
     return true;
 }
 
@@ -981,13 +982,66 @@ bool core::sata_paced(SATA::port &port) {
 // port's registers, ~16 a command, most with nothing to move; timed by the counter (the host's steady clock takes ~0.6 us
 // in the VM: Red Dead Redemption copies its disc to the hard disk by ~3,500 commands a second as it plays, and its busiest
 // thread spent 6% of its time asking the time here).
-void core::sata_move(SATA::port &port) {
+void core::sata_move(SATA::port &port, bool driver) {
     const bool moves = (port.dma.status & 1) && (port.dma.command & 1) && port.drive.dma_pending;
     if (moves) sata_transfer(port);
     if (port.irq_rose()) {
         if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
-        pci_interrupt(&port == &sata_dvd ? 1 : 2);
+        const u32 n = &port == &sata_dvd ? 0 : 1;
+        sata_line &l = sata_lines[n];
+        // 5 us: sata_answer's look at the driver decides, not the time, and at 30 the device thread woken here slept once
+        // more until it was over (Red Dead Redemption's installing, commands a second: 4,300-4,400 with the line rising
+        // in the access, 3,600-3,800 at 5 us, 2,700 at 30). XBOX360_SATA_ANSWER_US=n (a test switch; 0: in the access).
+        static const u64 answer = (test_env("XBOX360_SATA_ANSWER_US") ? std::strtoull(test_env("XBOX360_SATA_ANSWER_US"), nullptr, 0) : 5) * 3200;
+        if (!answer) {
+            pci_interrupt(n + 1);
+            return;
+        }
+        const bool free = device_thread && free_running.load(std::memory_order_acquire);
+        const u64 now = free ? std::max(machine_cycles, rt_machine_at(host_clock.counter())) : machine_cycles;
+        // (One still waiting keeps its time: sata_answer's limit counts from the first.)
+        if (!l.due) l.rose = now;
+        l.due = std::max<u64>(now + (driver ? answer : 0), 1);
+        if (driver && free) free_wake(DEVICE);
     }
+}
+
+// A port's interrupt reaches its line (advance_machine, when it is due). A drive answers a command some time after the store
+// that gives it; one that answers inside the store reaches orderings no console has. The kernel's drivers give their
+// commands with the interrupt object's lock held, at the interrupt's own level, and the interrupt goes to another
+// thread. Far Cry 3, starting: thread 2 calls every other thread (KeFlush*: an IPI of priority 0x78, sent at a low level)
+// and waits for all of them to come; thread 4 gives the DVD drive a packet command; the drive's interrupt lands on
+// thread 2, whose dispatcher (0x80076268) spins on the lock thread 4 holds; and thread 4 takes the call (0x80078694)
+// before it lets go of the lock. Every thread waits for another for good.
+// The time alone leaves that open to a host that stops the driver's thread for longer, so an interrupt that is due waits on
+// while that thread's task priority still masks it, as it does from the lock's taking to its release: a console's driver is
+// long out of there. Not for ever: 100 ms, reported.
+void core::sata_answer(u32 n) {
+    static constexpr u64 AGAIN = 30 * 3200, LIMIT = 100'000 * 3200;
+    sata_line &l = sata_lines[n];
+    // The driver read the drive's status before the line rose: INTRQ has fallen again, no interrupt. (A command that ends
+    // while the one before still waits here renews its time: one line, high for both.)
+    if (const ATA::core &d = (n ? sata_hdd : sata_dvd).drive; !d.irq || (d.devctl & 0x02)) {
+        l.due = 0;
+        ++l.taken_back;
+        return;
+    }
+    u32 route{};
+    if (pci_bridge.peek(0x10 + (n + 1) * 4, route) && IIC::priority(iic.blocks[l.driver]) >= ((route & 0x3f) << 2)) {
+        if (machine_cycles - l.rose < LIMIT) {
+            l.due = machine_cycles + AGAIN;
+            ++l.put_off;
+            return;
+        }
+        report_unmodelled("xbox360 SATA", "a drive's interrupt waited 100 ms for its driver's thread to lower its priority: raised (by port)", n);
+    }
+    l.due = 0;
+    const bool free = device_thread && free_running.load(std::memory_order_acquire);
+    const u64 now = free ? std::max(machine_cycles, rt_machine_at(host_clock.counter())) : machine_cycles, took = now - std::min(now, l.rose);
+    ++l.raised;
+    l.cycles += took;
+    l.worst = std::max(l.worst, took);
+    pci_interrupt(n + 1);
 }
 
 void core::sata_transfer(SATA::port &port) {
