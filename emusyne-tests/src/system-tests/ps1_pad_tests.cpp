@@ -1,12 +1,16 @@
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 #include "system/ps1/peripheral/ps1_digital_pad.h"
+#include "helpers/serialize/serialize.h"
 #include "system/ps1/ps1_bus.h"
 
 // The PlayStation pad's two button bytes, each host button held alone and in the pairs a direction pad gives, against the
 // order on the wire (0: held): Select, L3, R3, Start, Up, Right, Down, Left; L2, R2, L1, R1, Triangle, Circle, Cross, Square.
-// And the main volume's registers, which hold half the volume.
+// The main volume's registers, which hold half the volume. And a save state loaded by another console than made it, as after a restart
+// of the program: what it knows of its surroundings stays its own.
 namespace {
 int failures = 0;
 void require(bool valid, const char *what, unsigned got, unsigned wanted) {
@@ -60,6 +64,35 @@ int main() {
             require(held == v.written, "main volume as written", held, v.written);
             require(now == v.current, "current main volume", now, v.current);
         }
+    const auto maker = std::make_unique<PS1::core>(), other = std::make_unique<PS1::core>();
+    for (PS1::core *const one : {maker.get(), other.get()}) {
+        one->describe_io();
+        one->reset();
+    }
+    const auto pages = std::make_unique<std::array<u8, sizeof(other->mem.pages) + sizeof(other->mem.iopages)>>();
+    std::memcpy(pages->data(), other->mem.pages, sizeof other->mem.pages);
+    std::memcpy(pages->data() + sizeof other->mem.pages, other->mem.iopages, sizeof other->mem.iopages);
+    maker->mem.MRAM[0x1234] = 0x5a;
+    serialized_state state;
+    maker->save_state(state);
+    deserialize_ret loaded{};
+    other->load_state(state, loaded);
+    if (loaded.reason[0]) std::fprintf(stderr, "ps1-pad: %s\n", loaded.reason);
+    require(loaded.success == 1, "a state of this version loads", loaded.success, 1);
+    require(other->mem.MRAM[0x1234] == 0x5a, "the state's RAM", other->mem.MRAM[0x1234], 0x5a);
+    require(!std::memcmp(pages->data(), other->mem.pages, sizeof other->mem.pages) &&
+                !std::memcmp(pages->data() + sizeof other->mem.pages, other->mem.iopages, sizeof other->mem.iopages),
+            "its own memory handlers", 0, 1);
+    bool own = other->spu.bus == other.get() && other->gpu.bus == other.get() && other->cdrom.bus == other.get() && other->mdec.bus == other.get() &&
+               other->dma.bus == other.get() && other->sio0.bus == other.get();
+    for (const auto &v : other->spu.voices) own = own && v.bus != maker.get();
+    for (const auto &c : other->dma.channels) own = own && c.bus == other.get();
+    for (const auto &t : other->timers) own = own && t.bus != maker.get();
+    require(own, "its parts still belong to it", own, 1);
+    for (auto &section : state.sections) section.version = 1;
+    loaded = {};
+    other->load_state(state, loaded);
+    require(loaded.success == 0 && loaded.reason[0], "an older version is refused with a reason", loaded.success, 0);
     if (failures) return 1;
     std::puts("ps1-pad: pass");
 }

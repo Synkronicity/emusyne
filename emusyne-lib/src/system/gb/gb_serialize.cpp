@@ -401,6 +401,8 @@ void core::load_state(serialized_state &state, deserialize_ret &ret) {
             default: break;
         }
     }
+    ret.success = 1;
+    ret.reason[0] = 0;
 }
 
 }
