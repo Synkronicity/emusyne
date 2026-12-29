@@ -3,6 +3,7 @@
 #include "helpers/setbits.h"
 #include "helpers/minmax.h"
 #include "helpers/mir_code_allocator.h"
+#include "helpers/mir_error.h"
 #include "mir.h"
 #include "mir-gen.h"
 
@@ -155,6 +156,7 @@ void core::compile_dsp() {
     MIR_context_t ctx = static_cast<MIR_context_t>(dsp.mir_ctx);
     if (!ctx) {
         ctx = MIR_init2(nullptr, jsm::mir_code::sh4_allocator());
+        MIR_set_error_func(ctx, jsm::mir_code::end_on_error);
         MIR_gen_init(ctx);
         dsp.mir_ctx = ctx;
     }

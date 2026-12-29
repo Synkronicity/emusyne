@@ -1,5 +1,6 @@
 #include "jit.h"
 #include "helpers/mir_code_allocator.h"
+#include "helpers/mir_error.h"
 #include "mir.h"
 #include "mir-gen.h"
 #include <chrono>
@@ -4767,6 +4768,7 @@ struct background {
         auto &c = ctx[guest_code];
         if (!c) {
             c = MIR_init2(nullptr, guest_code ? jsm::mir_code::allocator() : nullptr);
+            MIR_set_error_func(c, jsm::mir_code::end_on_error);
             MIR_gen_init(c);
             MIR_gen_set_optimize_level(c, 2);
         }
@@ -4872,6 +4874,7 @@ bool flush_if_full(core &dsp, state &jit) {
 void prepare_context(core &dsp, state &jit) {
     if (jit.ctx) return;
     jit.ctx = MIR_init2(nullptr, jsm::mir_code::allocator_for_this_thread());
+    MIR_set_error_func(jit.ctx, jsm::mir_code::end_on_error);
     MIR_gen_init(jit.ctx);
     MIR_gen_set_optimize_level(jit.ctx, 2);
     build_driver(dsp, jit);

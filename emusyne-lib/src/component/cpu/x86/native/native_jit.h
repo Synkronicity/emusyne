@@ -29,6 +29,7 @@
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
+#include "helpers/mir_error.h"
 #include "helpers/work_pool.h"
 #include "mir.h"
 #include "common/code_allocator.h"

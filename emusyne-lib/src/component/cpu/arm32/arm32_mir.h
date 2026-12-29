@@ -14,6 +14,7 @@
 #include <vector>
 #include "helpers/int.h"
 #include "helpers/mir_code_allocator.h"
+#include "helpers/mir_error.h"
 #include "arm32.h"
 
 #include "mir.h"
@@ -94,7 +95,11 @@ struct arm32_mir {
         code_bits.assign(span_bytes / 4 / 64 + 1, 0ull);
         code_bits_data = code_bits.data();
         hot.entries = entries_data;
-        if (!ctx) { ctx = MIR_init2(nullptr, jsm::mir_code::sh4_allocator()); MIR_gen_init(ctx); }
+        if (!ctx) {
+            ctx = MIR_init2(nullptr, jsm::mir_code::sh4_allocator());
+            MIR_set_error_func(ctx, jsm::mir_code::end_on_error);
+            MIR_gen_init(ctx);
+        }
     }
 
     void term() {
