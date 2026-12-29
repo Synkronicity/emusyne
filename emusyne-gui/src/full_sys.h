@@ -570,6 +570,9 @@ public:
     bool is_machine_anchor(std::string_view path) const;
     bool is_machine_anchor_candidate(std::string_view path) const;
     void destroy_system();
+    std::filesystem::path code_list_path{};
+    void open_code_list(const std::filesystem::path &path);
+    void close_code_list();
     void save_state_to_slot(int slot);
 
     // Set by load_state_from_slot when the saved version != current version.

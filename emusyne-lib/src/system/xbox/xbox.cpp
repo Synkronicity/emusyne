@@ -521,6 +521,10 @@ void core::run_cycles(u64 count) {
                 if (apu_host.thread.enabled) apu_publish_horizon(dynamic.event_board);
                 const u64 asleep = dynamic.host.counter();
                 dynamic.pacing_wait = true;
+                if (cpu.ahead.waiting()) {
+                    dynamic.woken = false;
+                    look_ahead_waiting(counter_at(dynamic.event_board));
+                }
                 const jsm::stall::scope timed("halted (the CPU's HLT, the host waits for the event)");
                 dynamic.host.wait_until(counter_at(dynamic.event_board));
                 dynamic.pacing_wait = false;
@@ -681,8 +685,36 @@ void core::end_frame() {
         diagnostics.watch_kernel_launches();
         diagnostics.watch_stuck_guest();
     }
+    if (cpu.ahead.on) look_ahead_at_frame_end();
     break_on_flip();
     jsm::stall::left_frame();
+}
+
+void core::use_code_list(const u8 *bytes, size_t size) {
+    cpu.ahead.on = true;
+    if (size && !cpu.ahead.take(bytes, size)) std::fprintf(stderr, "[xbox] the title's code list is not one this build reads: a new one starts\n");
+}
+
+void core::look_ahead_at_frame_end() {
+    auto &a = cpu.ahead;
+    if (!a.noting) {
+        if (!title_loaded()) return;
+        a.noting = true;
+        title_first_frame = frames;
+    }
+    a.frame = static_cast<u32>(frames - title_first_frame);
+    if (!(a.frame % 15) || a.repeats) a.again();
+    if (dynamic.enabled || !a.waiting()) return;
+    // A frame that took nearly its whole time has none left.
+    static constexpr u64 most = 1'000'000, frame_most = 14'500'000;
+    const u64 now = frame_stats.host_ns();
+    if (now - frame_stats.run_start_ns >= frame_most) return;
+    struct limit { XBOX::core *board; u64 at; } until{this, now + most};
+    cpu.make_ahead([](void *context) {
+        const auto &l = *static_cast<limit *>(context);
+        return l.board->frame_stats.host_ns() >= l.at;
+    }, &until);
+    a.ns += frame_stats.host_ns() - now;
 }
 
 void core::break_on_flip() {

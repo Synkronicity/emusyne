@@ -687,6 +687,15 @@ if(BUILD_TESTING)
     set_tests_properties(ps1-pad PROPERTIES LABELS "ps1;offline" TIMEOUT 30)
 endif()
 
+# The list of a title's code kept between plays; executes no guest code.
+add_executable(x86-look-ahead-tests src/system-tests/x86_look_ahead_tests.cpp)
+target_include_directories(x86-look-ahead-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET x86-look-ahead-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME x86-look-ahead COMMAND x86-look-ahead-tests)
+    set_tests_properties(x86-look-ahead PROPERTIES LABELS "x86;offline" TIMEOUT 30)
+endif()
+
 # Deterministic disk mechanics/transfer model, independent of the guest CPU.
 add_executable(ata-timing-tests src/system-tests/ata_timing_tests.cpp)
 target_include_directories(ata-timing-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)

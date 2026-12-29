@@ -212,6 +212,20 @@ void park_lead_print(f64 counter_hz) {
                  static_cast<f64>(park_lead_late) * us / n, static_cast<f64>(park_lead_given) * us / n, static_cast<unsigned long long>(park_lead_missed), 100.0 * static_cast<f64>(park_lead_missed) / n);
 }
 
+// Units made ahead while the CPU waits, until shortly before the wait's end (one unit takes some 20 to 130 us, a long one more)
+// or the first wake. Called with pacing_wait set: a timer or a wake that lands here only sets `woken`.
+void core::look_ahead_waiting(u64 until) {
+    const u64 hz = dynamic.host.counter_hz, now = dynamic.host.counter(), margin = hz / 2500, most = hz / 1000;
+    if (until < now + 2 * margin) return;
+    struct limit { XBOX::core *board; u64 at; } stop{this, std::min(until - margin, now + most)};
+    cpu.make_ahead([](void *context) {
+        const auto &l = *static_cast<limit *>(context);
+        const volatile bool &woken = l.board->dynamic.woken;
+        return woken || l.board->dynamic.host.counter() >= l.at;
+    }, &stop);
+    cpu.ahead.ns += (dynamic.host.counter() - now) * 1'000'000 / (hz / 1000);
+}
+
 bool core::park_wait_loop() {
     // An interrupt window, sti ... cli, takes a pending INTR whatever IF says.
     const bool window = cpu.wait_parked == 2;
@@ -236,6 +250,7 @@ bool core::park_wait_loop() {
     if (apu_host.thread.enabled) apu_publish_horizon(dynamic.event_board);
     const u64 until = counter_at(dynamic.event_board);
     dynamic.pacing_wait = true;
+    if (cpu.ahead.waiting()) look_ahead_waiting(until);
     const volatile bool &woken = dynamic.woken;
     static const bool park_spin = test_env("XBOX_PARK_SPIN") != nullptr; // TEMP: a warm core, the upper bound of what a wake costs
     if (park_spin || until - std::min(until, counter) < dynamic.host.spin_limit()) {

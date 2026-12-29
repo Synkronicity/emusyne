@@ -1979,6 +1979,45 @@ u32 full_system::setup_system_from_path(
     return worked;
 }
 
+// The code an Xbox game ran in earlier plays (X86::look_ahead), kept beside its shader pack: read before the machine runs, made
+// again in its spare time, written with what is new as the game closes. Where new code costs the CPU thread enough to be felt:
+// x86-64 hosts (an M4 makes it in a seventh of the time, and gained nothing).
+void full_system::open_code_list(const std::filesystem::path &path)
+{
+    code_list_path.clear();
+#if EMUSYNE_HAS_CORE(xbox) && defined(EMUSYNE_X64_PARA)
+    code_list_path = path;
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<char> bytes{std::istreambuf_iterator<char>(in), {}};
+    static_cast<XBOX::core *>(sys)->use_code_list(reinterpret_cast<const u8 *>(bytes.data()), bytes.size());
+#else
+    (void)path;
+#endif
+}
+
+void full_system::close_code_list()
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (code_list_path.empty() || !sys || sys->kind != jsm::systems::XBOX) return;
+    const std::filesystem::path path = std::exchange(code_list_path, {});
+    const std::vector<u8> bytes = static_cast<XBOX::core *>(sys)->code_list();
+    if (bytes.empty()) return;
+    std::filesystem::path partial = path;
+    partial += ".part";
+    std::error_code failed;
+    std::filesystem::create_directories(path.parent_path(), failed);
+    std::ofstream out(partial, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    failed.clear();
+    if (out) std::filesystem::rename(partial, path, failed);
+    if (!out || failed) {
+        std::fprintf(stderr, "[xbox] the game's code list %s could not be written\n", path.string().c_str());
+        std::filesystem::remove(partial, failed);
+    }
+#endif
+}
+
 void full_system::finalize_system_load(AppSettings *settings)
 {
     if (sys && settings)
@@ -1996,6 +2035,7 @@ void full_system::finalize_system_load(AppSettings *settings)
     if (sys && settings && sys->kind == jsm::systems::XBOX) {
         const std::u8string folder = game_folder(std::filesystem::path(settings->ini_folder_path()) / "shaders").u8string();
         static_cast<XBOX::core *>(sys)->gpu.host.shader_pack_folder.assign(folder.begin(), folder.end());
+        open_code_list(std::filesystem::path(folder) / "code-list.bin");
     }
 #endif
     setup_audio(settings);
@@ -4887,6 +4927,7 @@ void full_system::destroy_system()
 {
     release_voices();
     if (sys == nullptr) return;
+    close_code_list();
     sys = nullptr;
     network.reset();
     machine.reset();

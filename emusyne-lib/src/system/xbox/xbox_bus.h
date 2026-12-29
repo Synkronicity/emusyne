@@ -675,6 +675,15 @@ struct core final : jsm_system {
     void get_framevars(framevars &out) override;
     u32 finish_frame() override;
     void end_frame();
+    // Units of the title's earlier plays made in time the CPU thread has left (X86::look_ahead): at a frame's end on the fixed
+    // clock, in the CPU's waits on the wall clock.
+    void look_ahead_at_frame_end();
+    void look_ahead_waiting(u64 until);
+    u64 title_first_frame{};
+    // The title's code list: given before the first frame (nothing where there is none yet), and as it stands at the end, empty
+    // where nothing is new. The frontend keeps the bytes.
+    void use_code_list(const u8 *bytes, size_t size);
+    [[nodiscard]] std::vector<u8> code_list() const { return cpu.ahead.give(); }
     u64 frame_end_scanout_starts{};
     void break_on_flip();
     void setup_debugger_interface(debugger_interface &dbgr) override;

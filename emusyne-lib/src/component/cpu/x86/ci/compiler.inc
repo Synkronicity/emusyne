@@ -787,6 +787,8 @@ void core<V>::compile_pending_cached_block() {
             (persistent_front_cache_size - 1)] = published;
         active_cached_block = published;
         native_publish_dispatch(*published);
+        if (ahead.noting && !ahead.making && (published->mode & 0x1fu) == 3)
+            ahead.met_in_play({published->start_linear, code_check_at(published->physical_start), ahead.frame});
 #if defined(PC_CI_RUNTIME_PROFILES)
         if (ci_profile) [[unlikely]] ci_profile->pending_block_successes++;
 #endif

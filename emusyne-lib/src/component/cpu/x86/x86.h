@@ -74,6 +74,7 @@
 
 #include "x86_host_abi.h"
 #include "x86_bus.h"
+#include "look_ahead.h"
 
 namespace X86 {
 struct cached_mov_leaf_observer_state {
@@ -4698,6 +4699,11 @@ private:
     void native_simd_exact(decoded_cell &cell, u32 prefix, u32 guest_eip, u64 operand,
                            u64 operand_high, u32 bytes);
     void native_note_entry(decoded_block &block);
+public:
+    look_ahead ahead{};
+    void make_ahead(bool (*stop)(void *), void *context);
+private:
+    [[nodiscard]] u32 code_check_at(u32 physical) const;
     void native_service_compilation();
     void native_reset_measurement_segment();
 #if defined(PC_CI_RUNTIME_PROFILES) || defined(PC_CI_NATIVE_CCALL_PROFILE) || (defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG)
