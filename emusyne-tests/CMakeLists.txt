@@ -46,11 +46,11 @@ if(TARGET emusyne-x64-entry)
     add_executable(x64-pinned-mir-tests src/cpu-tests/x64_pinned_mir_tests.cpp)
     target_link_libraries(x64-pinned-mir-tests PRIVATE emusyne-mir emusyne-x64-entry)
     target_include_directories(x64-pinned-mir-tests PRIVATE
-        ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir ${EMUSYNE_GENERATED_DIR})
     add_executable(x64-mir-bridge-tests src/cpu-tests/x64_mir_bridge_tests.cpp)
     target_link_libraries(x64-mir-bridge-tests PRIVATE emusyne-mir emusyne-x64-entry)
     target_include_directories(x64-mir-bridge-tests PRIVATE
-        ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir ${EMUSYNE_GENERATED_DIR})
 endif()
 
 set(SOURCE_LIST
@@ -987,7 +987,7 @@ if(BUILD_TESTING AND TARGET emusyne-gui AND NOT ANDROID)
         add_executable(${settings_test}-tests src/gui-tests/${_settings_test_file}_tests.cpp
                 ${_gui_dir}/src/app_settings.cpp ${_gui_dir}/src/bios_service.cpp ${_gui_dir}/src/host_profile.cpp
                 ${_gui_dir}/src/legacy_text.cpp ${_gui_dir}/src/input_layers.cpp ${_gui_dir}/src/keymap_translate.cpp
-                ${_gui_dir}/src/hotkey_input.cpp ${_gui_dir}/src/key_combination.cpp ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp
+                ${_gui_dir}/src/hotkey_input.cpp ${_gui_dir}/src/key_combination.cpp ${_gui_dir}/src/keybinding.cpp ${_gui_dir}/src/gamepad_input.cpp ${_gui_dir}/src/live_pads.cpp
                 ${_gui_dir}/vendor/myimgui/imgui.cpp ${_gui_dir}/vendor/myimgui/imgui_draw.cpp
                 ${_gui_dir}/vendor/myimgui/imgui_tables.cpp ${_gui_dir}/vendor/myimgui/imgui_widgets.cpp)
         target_include_directories(${settings_test}-tests PRIVATE ${_gui_dir}/src ${_gui_dir}/vendor/myimgui

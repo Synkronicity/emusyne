@@ -8,6 +8,9 @@
 #include "imgui.h"
 #include "keybinding.h"
 
+// gamepad_input.cpp lets go of the pads that the Linux front end reads live: none here, nor the settings they come with.
+namespace live_pads { void clear() {} }
+
 static int failures = 0;
 
 static void expect(bool ok, const char *what, const std::string &detail = {}) {
