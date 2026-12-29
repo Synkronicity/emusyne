@@ -150,6 +150,8 @@ bool fetched_extent(const u8 *ram, u64 ram_bytes, u32 words, u32 endian, u32 str
 // The machine's: parsed once, kept and shared (xenos_draw.cpp). parse_shader: a parse of one's own,
 // for a host thread (a shader pack's), whose blocks must not be freed in the VM.
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words);
+// shader::hash of a program's words.
+u64 shader_hash(bool pixel, std::span<const u32> words);
 std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words);
 
 // Context registers by dword index (Xenia's register names).

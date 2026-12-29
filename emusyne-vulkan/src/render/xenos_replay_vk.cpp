@@ -28,6 +28,7 @@
 #endif
 
 #include "render/vk_context.h"
+#include "helpers/test_env.h"
 #include "render/xenos_host_renderer_vk.h"
 #include "system/xbox360/xenos_cp.h"
 #include "system/xbox360/xenos_draw.h"
@@ -294,6 +295,11 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     cp->port.ram_size = RAM_BYTES;
     cp->resolve_trace = o.resolve_trace;
     cp->draw_trace = o.draw_trace;
+    // XBOX360_REPLAY_PACK=1: with the shader pack XBOX360_SHADER_PACK names, its draws' pipelines chosen as a machine's are (its own, a
+    // linked one, its program's open one, the interpreter's); without, each is built at its draw. With XBOX360_PACK_WAIT and
+    // XBOX360_OPEN=0 or 2 the exact variants' pictures against the open ones'.
+    if (test_env("XBOX360_REPLAY_PACK"))
+        if (const char *folder = test_env("XBOX360_SHADER_PACK")) cp->shader_pack_folder = folder;
     xenos_host_renderer renderer;
     if (!renderer.attach(*cp)) {
         error = "no renderer";

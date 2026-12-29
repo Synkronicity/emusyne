@@ -148,6 +148,7 @@ struct xenos_renderer::shader_pack {
         std::vector<u32> words;
     };
     std::unordered_map<u64, packed_shader> shaders;
+    std::unordered_map<u64, packed_shader> ahead_shaders; // of programs no draw has asked for (build_ahead): not the file's
     std::vector<u64> shader_order;
     std::vector<recipe> recipes;
     std::unordered_set<u64> known;
@@ -355,9 +356,9 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     {
         const std::lock_guard held(lock);
         if (const auto found = modules.find(key); found != modules.end()) return found->second;
-        const auto it = shaders.find(hash);
-        if (it == shaders.end()) return VK_NULL_HANDLE;
-        shader = it->second;
+        if (const auto it = shaders.find(hash); it != shaders.end()) shader = it->second;
+        else if (const auto early = ahead_shaders.find(hash); early != ahead_shaders.end()) shader = early->second;
+        else return VK_NULL_HANDLE;
     }
     // A parse of this thread's own, not load_shader's: what a host thread allocates must not be freed
     // in the VM, and the machine's cache drops its shaders there (xenos_draw.cpp). The game's own
@@ -519,11 +520,13 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         }
         if (j.which != WHOLE) {
             const bool vertex = j.which == VERTEX_HALF, shaded = vertex || renderer.draws_pixels(j.r, j.unblended);
-            const VkShaderModule m = vertex ? module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN,
+            const VkShaderModule m = vertex && !j.r.vs ? renderer.interp_vs // (mixed_of)
+                                     : vertex ? module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN,
                                                          (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards)
-                                     : shaded ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards)
+                                     : shaded ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export & ~OPEN_STATE, j.r.fetches, j.r.ps_guards)
                                               : VK_NULL_HANDLE;
-            if (m || !shaded) p = renderer.make_part(j.r, j.which, m, j.pass, j.unblended, cache_for(which));
+            if (m || !shaded)
+                p = renderer.make_part(j.r, j.which, m, j.pass, j.unblended, vertex && !j.r.vs && renderer.interp_cache ? renderer.interp_cache : cache_for(which));
             const auto end = clock_type::now();
             const std::lock_guard held(lock);
             building.erase(j.key);
@@ -873,7 +876,10 @@ void xenos_renderer::open_pack() {
             if (const auto parsed = X::parse_shader(true, s->second.words); parsed->parsed && has_general(*parsed)) at->second = true;
         return at->second;
     };
-    if (general_mode() == 1) {
+    for (const recipe &r : p.recipes)
+        if (open_states) note_targets(r);
+        else if (is_long(r.ps)) note_long_state(r);
+    if (general_mode() == 1 && !open_states) {
         std::unordered_map<u64, std::pair<recipe, u32>> variants;
         for (const recipe &r : p.recipes)
             if (!r.wire && is_long(r.ps)) {
@@ -903,7 +909,8 @@ void xenos_renderer::open_pack() {
         p.exports_opening += fast_linking != 0;
     }
     // Halves first (fast_linking), each once: with them every pipeline of the pack can be drawn with, the whole ones built behind the game.
-    if (fast_linking)
+    // (Not where a program's open one stands in: the bar waits for the whole ones, or the game starts with the open.)
+    if (fast_linking && !open_states)
         for (const bool twins : {false, true})
             for (const recipe *const one : order) {
                 const recipe &r = *one;
@@ -930,8 +937,8 @@ void xenos_renderer::open_pack() {
         std::unordered_map<u64, size_t> at;
         for (const recipe *const one : order) {
             const recipe &r = *one;
-            if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps) || is_long(r.ps)) continue;
-            const recipe any = general_of(r);
+            if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps) || (!open_states && is_long(r.ps))) continue;
+            const recipe any = open_states ? open_of(r) : general_of(r);
             const u64 pair = stand_in_key(any), key = r.key();
             const auto [found, fresh] = at.try_emplace(pair, general_ones.size());
             if (fresh) general_ones.push_back({any, 1});
@@ -942,7 +949,7 @@ void xenos_renderer::open_pack() {
     }
     const auto queue_general = [&](bool several) {
         for (const auto &[any, variants] : general_ones) {
-            if ((variants >= 2) != several) continue;
+            if ((open_states || variants >= 2) != several) continue;
             formats color{};
             for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(any.color[i]);
             const VkRenderPass pass = pass_for(color, any.msaa);
@@ -965,12 +972,21 @@ void xenos_renderer::open_pack() {
                 ++p.general_opening;
                 ++stand_in_opening;
             }
+            // And the interpreter's vertex half for what it draws into (a compile for the first alone, by the driver's cache).
+            if (open_mixed) {
+                const recipe mixed = mixed_of(any);
+                const u64 key = part_key(mixed, VERTEX_HALF);
+                if (!p.halves.try_emplace(key).second) continue;
+                p.pending.insert(key);
+                p.queue_of(key, false).push_back({mixed, key, pass, unblended_of(mixed), false, false, true, !several, VERTEX_HALF, true});
+                ++p.general_opening;
+            }
         }
     };
     queue_general(true);
     for (const recipe *const one : order) {
         const recipe &r = *one;
-        if (fast_linking == 2) break;
+        if (fast_linking == 2 || open_states == 2) break;
         // (A general variant only stands in for its program's own: linked from its halves, it needs no whole one.)
         if (fast_linking && general_mode() == 1 && names_none(r) && is_long(r.ps)) continue;
         if (r.wire || !p.shaders.count(r.vs) || !p.shaders.count(r.ps)) continue;
@@ -1248,6 +1264,8 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     shader_pack &p = *pack;
     const std::lock_guard held(p.lock);
     if (!p.known.insert(r.key()).second) return;
+    if (open_states) note_targets(r);
+    else if (has_general(ps)) note_long_state(r);
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
         if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
@@ -1270,7 +1288,7 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
                                           bool rounds, u64 most_ns) {
     if (!pack || !fast_linking) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
-    const recipe r = recipe_of(c, interpolators, param_gen, in_pass, rounds);
+    const recipe own = recipe_of(c, interpolators, param_gen, in_pass, rounds), r = open_states ? open_of(own) : own;
     const u64 halves[2] = {part_key(r, VERTEX_HALF), part_key(r, PIXEL_HALF)};
     const auto from = std::chrono::steady_clock::now();
     {
@@ -1293,6 +1311,7 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
     const u64 ns = nanoseconds(clock_type::now() - from);
     ++job_now.waited, job_now.waited_ns += ns;
     if (got) ++linked_waits, linked_waits_ns += ns, ++link_draws;
+    if (got && open_states) ++open_draws, open_given = true, mixed_given = false, open_state = own, linked[own.key()] = {got, batch_builds, true};
     return got;
 }
 
@@ -1306,6 +1325,10 @@ VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &
             const VkPipeline made = found->second;
             p.built.erase(found);
             ++pack_hits;
+            {
+                const std::lock_guard guard(early.lock);
+                early.taken += early.keys.erase(key);
+            }
             return made;
         }
         // (Not put in front where it waits: this draw's own is, and is the sooner built.)
@@ -1324,6 +1347,136 @@ VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &
     ++general_asked;
     p.changed.notify_all();
     return VK_NULL_HANDLE;
+}
+
+void xenos_renderer::note_long_state(const recipe &r) {
+    if (r.wire || !r.color[0]) return;
+    recipe state = general_of(r);
+    state.ps = state.vs = 0, state.interpolators = state.param_gen = 0, state.depth_export = 0;
+    long_states &of = long_states_of[r.color[1] != 0];
+    if (!of.best) early.fresh.store(true, std::memory_order_release); // (those that waited for one)
+    const u64 key = state.key();
+    auto &[times, like] = of.seen.try_emplace(key, 0u, r).first->second;
+    if (++times >= (of.seen.count(of.best) ? of.seen[of.best].first : 0)) of.best = key;
+}
+
+void xenos_renderer::note_targets(const recipe &r) {
+    if (r.wire || !r.color[0]) return;
+    const size_t n = static_cast<size_t>(std::count_if(r.color.begin(), r.color.end(), [](u32 format) { return format != 0; }));
+    std::vector<target_set> &sets = target_sets[n];
+    size_t at = 0;
+    while (at < sets.size() && (sets[at].msaa != r.msaa || sets[at].color != r.color)) ++at;
+    if (at == sets.size()) sets.push_back({r.msaa, r.color, 0});
+    const bool before = at < SETS_AHEAD && sets[at].times;
+    ++sets[at].times;
+    for (; at && sets[at].times > sets[at - 1].times; --at) std::swap(sets[at], sets[at - 1]);
+    if (before || at >= SETS_AHEAD) return;
+    const std::lock_guard guard(early.lock);
+    early.again[n] = true;
+    early.fresh.store(true, std::memory_order_release);
+}
+
+void xenos_renderer::build_open_ahead() {
+    shader_pack &p = *pack;
+    std::vector<early_programs::program> some;
+    {
+        const std::lock_guard guard(early.lock);
+        for (size_t n = 1; n < early.again.size(); ++n)
+            if (std::exchange(early.again[n], false)) early.to_build.insert(early.to_build.end(), early.all[n].begin(), early.all[n].end());
+        // (A few a batch.)
+        const size_t many = std::min<size_t>(early.to_build.size(), 32);
+        some.assign(early.to_build.end() - static_cast<std::ptrdiff_t>(many), early.to_build.end());
+        early.to_build.resize(early.to_build.size() - many);
+        early.fresh.store(!early.to_build.empty(), std::memory_order_relaxed);
+    }
+    u64 queued = 0;
+    for (const auto &program : some) {
+        const std::vector<target_set> &known = target_sets[program.outputs];
+        target_set usual{};
+        for (u32 i = 0; i < program.outputs; ++i) usual.color[i] = color_format(0);
+        for (size_t i = 0; i < std::max<size_t>(1, std::min(SETS_AHEAD, known.size())); ++i) {
+            const target_set &into = known.empty() ? usual : known[i];
+            recipe r{};
+            r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
+            r.prim = 4, r.msaa = into.msaa, r.color = into.color;
+            r.depth_export = program.ps->program.exports_depth ? 1 : 0;
+            r = open_of(r);
+            formats color{};
+            for (u32 k = 0; k < 4; ++k) color[k] = static_cast<VkFormat>(r.color[k]);
+            const VkRenderPass pass = pass_for(color, r.msaa);
+            if (!pass) continue;
+            const u32 unblended = unblended_of(r);
+            const u64 key = part_key(r, PIXEL_HALF);
+            const std::lock_guard held(p.lock);
+            if (p.queues.empty()) return;
+            if (!p.halves.try_emplace(key).second) continue;
+            p.pending.insert(key);
+            // (Its words where a draw that asks for the half looks for them: pack_half. Not in the pack's file, no draw had it.)
+            p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, program.ps->words});
+            // Behind what draws wait for, in front of the whole pipelines built behind the game.
+            auto &queue = p.queue_of(key, false);
+            queue.insert(std::find_if(queue.begin(), queue.end(), [](const shader_pack::job &j) { return j.spare && j.which == WHOLE; }),
+                         {r, key, pass, unblended, false, false, false, true, PIXEL_HALF});
+            ++queued;
+        }
+    }
+    if (!queued) return;
+    p.changed.notify_all();
+    const std::lock_guard guard(early.lock);
+    early.queued += queued;
+}
+
+void xenos_renderer::build_ahead() {
+    if (!early.fresh.load(std::memory_order_acquire) || !pack) return;
+    static const bool on = wants_programs();
+    if (open_states && on) return build_open_ahead();
+    shader_pack &p = *pack;
+    std::vector<decltype(early.to_build)::value_type> some;
+    {
+        const std::lock_guard guard(early.lock);
+        early.fresh.store(false, std::memory_order_relaxed);
+        if (!on) return early.to_build.clear();
+        // A few a batch, and without fast_linking only once a state they may be drawn in is known: a whole pipeline has it, and a
+        // vertex program beside.
+        std::erase_if(early.to_build, [&](const auto &program) {
+            if (some.size() >= 16 || (!fast_linking && !long_states_of[program.several()].best)) return false;
+            some.push_back(program);
+            return true;
+        });
+        if (some.size() >= 16) early.fresh.store(true, std::memory_order_relaxed);
+    }
+    for (const auto &program : some) {
+        const long_states &of = long_states_of[program.several()];
+        recipe r{};
+        if (of.best) r = of.seen.at(of.best).second;
+        else {
+            r.prim = 4, r.mode = 2, r.mask = program.several() ? 0xfff : 0xf, r.color[0] = color_format(program.several() ? 0 : 3);
+            if (program.several()) r.color[1] = r.color[2] = r.color[0];
+            r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
+        }
+        r = general_of(r);
+        r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
+        r.depth_export = program.ps->program.exports_depth ? 1 : 0;
+        formats color{};
+        for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+        const VkRenderPass pass = pass_for(color, r.msaa);
+        if (!pass) continue;
+        const u32 unblended = unblended_of(r);
+        const part which = fast_linking ? PIXEL_HALF : WHOLE;
+        const u64 key = fast_linking ? part_key(r, which) : r.key();
+        {
+            const std::lock_guard held(p.lock);
+            if (p.queues.empty() || p.known.count(r.key()) || p.building.count(key) || p.built.count(key)) continue;
+            if (fast_linking && !p.halves.try_emplace(key).second) continue;
+            if (!p.pending.insert(key).second) continue;
+            p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, program.ps->words});
+            p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true, which});
+        }
+        const std::lock_guard guard(early.lock);
+        ++early.queued;
+        early.keys.insert(key);
+    }
+    p.changed.notify_all();
 }
 
 void xenos_renderer::general_halves(const recipe &general, const X::shader &vs, const X::shader &ps) {
@@ -1452,6 +1605,17 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     const auto interp_ahead = [&] {
         if (interp_mode && !interp_pipelines.count(interp_recipe(r).key())) interp_queue(interp_recipe(r), true, where);
     };
+    // Its two halves, or with open_states its program's open ones, asked for: true where both are built.
+    const auto halves_ahead = [&] {
+        const recipe half = open_states ? open_of(r) : r;
+        formats color{};
+        for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(half.color[i]);
+        const VkRenderPass pass = pass_for(color, half.msaa);
+        if (!pass) return false;
+        const u32 unblended = unblended_of(half);
+        const VkPipeline vertex = pack_half(half, VERTEX_HALF, pass, unblended, true, where), pixel = pack_half(half, PIXEL_HALF, pass, unblended, true, where);
+        return vertex && pixel;
+    };
     bool theirs = false, built = false;
     {
         const std::lock_guard held(p.lock);
@@ -1461,15 +1625,8 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     }
     if (theirs || built) {
         // Its own queued or being built (not begun: the draw goes without it), so its state's too.
-        if (!built && fast_linking && !linked.count(key)) {
-            formats color{};
-            for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
-            if (const VkRenderPass pass = pass_for(color, r.msaa)) {
-                const u32 unblended = unblended_of(r);
-                const VkPipeline vertex = pack_half(r, VERTEX_HALF, pass, unblended, true, where), pixel = pack_half(r, PIXEL_HALF, pass, unblended, true, where);
-                if (vertex && pixel) return VK_NULL_HANDLE; // linked at its draw
-            }
-        }
+        if (!built && fast_linking && !linked.count(key))
+            if (halves_ahead()) return VK_NULL_HANDLE; // linked at its draw
         if (!built && !(fast_linking && linked.count(key))) interp_ahead();
         return VK_NULL_HANDLE;
     }
@@ -1486,17 +1643,14 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
         if (!fast_linking) {
             p.pending.insert(key);
             p.put(p.queue_of(key, false), {r, key, pass, unblended, true}, where);
-        } else if (fast_linking == 1) {
+        } else if (fast_linking == 1 && open_states != 2) {
             p.pending.insert(key);
             p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
         }
         ++ahead_queued;
         p.changed.notify_all();
     }
-    if (fast_linking) {
-        const VkPipeline vertex = pack_half(r, VERTEX_HALF, pass, unblended, true, where), pixel = pack_half(r, PIXEL_HALF, pass, unblended, true, where);
-        if (vertex && pixel) return VK_NULL_HANDLE; // linked at its draw
-    }
+    if (fast_linking && halves_ahead()) return VK_NULL_HANDLE; // linked at its draw
     interp_ahead();
     return VK_NULL_HANDLE;
 }
@@ -1525,7 +1679,7 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
     if (!ask) return VK_NULL_HANDLE;
     auto &queue = p.queue_of(key, false);
     if (found == p.halves.end()) {
-        if (!p.shaders.count(which == VERTEX_HALF ? r.vs : r.ps)) return VK_NULL_HANDLE;
+        if (const u64 of = which == VERTEX_HALF ? r.vs : r.ps; of && !p.shaders.count(of)) return VK_NULL_HANDLE; // (0: the interpreter's)
         p.halves.try_emplace(key);
         p.pending.insert(key);
         p.put(queue, {r, key, pass, unblended, true, false, false, false, which}, where);

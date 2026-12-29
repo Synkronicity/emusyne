@@ -24,10 +24,12 @@
 #include <vulkan/vulkan.h>
 
 #include "helpers/int.h"
+#include "helpers/test_env.h"
 #include "render/fence_watch.h"
 #include "render/render_worker.h"
 #include "render/xenos_recorder_vk.h"
 #include "render/xenos_shader_spirv.h"
+#include "system/xbox360/xenos_shader_scan.h"
 #include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_dump.h"
 
@@ -311,6 +313,8 @@ private:
     static constexpr u32 EARLY_TESTS = 64;
     // In a pixel shader's: its depth, its own or the rasterised one, rounded to the 24 bits EDRAM holds (depth_rounds).
     static constexpr u32 ROUNDS_DEPTH = 128;
+    // In a half's recipe: its drawing state set while drawing, not built in (open_of). Never in a module's.
+    static constexpr u32 OPEN_STATE = 256;
     static void early_tests(std::vector<u32> &code); // a fragment module's words given that mode
     // What of that a recipe says by itself: no depth of the shader's own, no kill that discards, no alpha to mask (its
     // mode's bit 3). The alpha test (RB_COLORCONTROL bit 3) is the draw's to add.
@@ -377,6 +381,44 @@ private:
     std::unordered_map<u64, u64> stand_ins; // the pairs met, by stand_in_key: the one variant known, 0 once there were two (the worker's)
     void stand_in_met(const recipe &r, u64 key, const recipe &general);
     u64 stand_in_opening{}, stand_in_asked{}, stand_in_draws{};
+    // Where the device can leave a pipeline's drawing state to the draw (interp_dynamic's states) a program's general variant is
+    // more general yet: its tests, blending, culling, masks and primitives' class are the draw's, so one stands in for the
+    // program in every state it is drawn with; what is left in it are the inputs it takes, the sample count and the targets'
+    // formats. By Rise of the Tomb Raider's list of 8,432 recipes: 592 pixel and 289 vertex halves, where the general ones of
+    // each state are 1,312 and 1,070 and every recipe's own 4,350 and 1,490. Of the last 628 recipes met, 461 found no half of
+    // their own there, 154 none of the general ones, 99 none of these, each a program's first draw. A draw that finds neither its
+    // own nor this asks for this alone, its own whole one built behind the game. XBOX360_OPEN=0 (tests'): none; 2: nothing but these.
+    // Its pictures are not its program's own to the last bit: 51 of 921,600 pixels by 1 or 2 of 255 in a recording of that game on
+    // RADV (at most 116 in another picture of it), where its own halves linked are the same as its own whole pipeline to the pixel.
+    // Its own takes the draws over as it is built: some minutes after a first visit no draw was left on an open one.
+    u8 open_states{};
+    [[nodiscard]] recipe open_of(const recipe &from) const {
+        recipe r = general_of(from);
+        r.prim = r.prim == 8 ? 8 : r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
+        r.mode &= 8;
+        r.depth = r.mask = r.restart = r.wire = 0;
+        r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
+        r.depth_export |= OPEN_STATE;
+        return r;
+    }
+    // The last pipeline that pipeline() or linked_waited() gave is an open one: the state to set with it (set_state).
+    bool open_given{};
+    recipe open_state;
+    u64 open_draws{};
+    // An open pixel half linked with the interpreter's vertex half (open_mixed): a vertex program not built yet, of a pixel program
+    // that is, runs its few vertices from its steps while every pixel is compiled code's. Direct3D writes the vertices' layout into
+    // a vertex program as it binds it, so none of them can be built from the game's memory before its draw as the pixel programs
+    // are (build_open_ahead). The recipe's vertex program is 0. XBOX360_MIXED=0 (tests'): none.
+    bool open_mixed{};
+    bool mixed_given{}; // beside open_given
+    u64 mixed_draws{};
+    [[nodiscard]] static recipe mixed_of(recipe open) {
+        open.vs = 0;
+        if (open.prim == 8) open.prim = 4; // (a push constant tells the interpreter's of a rectangle list)
+        return open;
+    }
+    // The open halves' layout is the interpreter's: the draw's own sets, its steps' and the longer push constants.
+    [[nodiscard]] VkPipelineLayout open_layout() const { return interp_layout ? interp_layout : layout; }
     // For a draw past the interpreter's bound, which has to wait: its own or the general one, whichever is there first. Null
     // where the general one is no sooner to be had than its own. Metal keeps what it compiled of a shader: the general one in one
     // more state is a few ms there, its own with a new module 100-200.
@@ -399,6 +441,7 @@ private:
         u32 attachment_count{};
     };
     static fixed_state fixed_state_of(const recipe &r, u32 unblended);
+    [[nodiscard]] std::vector<VkDynamicState> dynamic_states(bool open, bool colour) const;
     void set_state(VkCommandBuffer cb, const recipe &r);
     static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
@@ -420,6 +463,7 @@ private:
     struct linked_one {
         VkPipeline p{};
         u64 seen{};   // batch_builds when its whole pipeline was last looked for
+        bool open{};  // its program's open one (open_of), under that one's key too
     };
     std::unordered_map<u64, linked_one> linked;
     std::unordered_map<u64, VkPipeline> small_parts;
@@ -427,7 +471,7 @@ private:
     u64 batch_builds{}; // pack_builds() as the batch began: a whole pipeline takes a linked one's place at a batch's first draw with it, not later
     u64 links_made{}, link_ns{}, link_draws{}, link_plain_draws{}, links_without{};
     // A line a minute while draws use linked pipelines: how many did, of how many commands (the batches' sizes: no count at a draw).
-    u64 link_commands{}, link_said_draws{}, link_said_commands{};
+    u64 link_commands{}, link_said_draws{}, open_said_draws{}, link_said_commands{};
     std::chrono::steady_clock::time_point link_said{};
     void say_links();
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
@@ -536,6 +580,53 @@ private:
     // hung, one boot in 8 to 16. And only draws into what is made again all the time (unready_plan): what is missing from
     // a map made once would be missing for good. `leaving_out`: so for this draw.
     bool leaving_out{};
+    struct early_programs {
+        std::mutex lock;
+        std::unordered_map<u64, std::chrono::steady_clock::time_point> known; // by shader::hash
+        std::unordered_set<u64> asked;                                       // those a draw's pipeline was made with here
+        std::vector<float> ahead_s;                                          // of the pixel programs among them, found before
+        u64 passes{}, busy_ns{}, most_ns{}, pixel{}, asked_pixel{}, asked_vertex{}, known_vertex{};
+        // Its long pixel programs (has_general) to be built before a draw asks for them (build_ahead).
+        struct program {
+            std::shared_ptr<XBOX360::XENOS::shader> ps;
+            u32 interpolators{}, param_gen{};
+            u32 outputs{}; // its colour outputs' number, one at least (what an unwritten target takes)
+            [[nodiscard]] bool several() const { return outputs > 1; }
+        };
+        std::vector<program> to_build;
+        // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
+        std::array<std::vector<program>, 5> all;
+        std::array<bool, 5> again{};
+        std::atomic<bool> fresh{};
+        u64 queued{}, taken{};
+        std::unordered_set<u64> keys; // their pipelines'
+    } early;
+    // The states long pixel programs were drawn in, by one colour target or several: the likeliest for one not drawn yet.
+    struct long_states {
+        std::unordered_map<u64, std::pair<u32, recipe>> seen;
+        u64 best{};
+    } long_states_of[2];
+    void note_long_state(const recipe &r);
+    // What targets the game draws into, by their number: their formats and samples, the likeliest first. A program found in memory
+    // is built as its open variant (open_of), which needs no more of a draw than that, for the first SETS_AHEAD of them: by eleven
+    // games' lists 91 in a hundred of a game's pixel programs draw into one of those three (Fable II: 84), 44 to 95 into the first.
+    struct target_set {
+        u32 msaa{};
+        std::array<u32, 4> color{};
+        u32 times{};
+    };
+    std::array<std::vector<target_set>, 5> target_sets;
+    static constexpr size_t SETS_AHEAD = 3;
+    void note_targets(const recipe &r);
+    void build_open_ahead();
+    // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
+    // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
+    // has the driver's own cache of its code. Not in the pack: they are found again.
+    // XBOX360_SHADERS_AHEAD=1: so. Off until it gains somewhere: beside the loading of Far Cry 3 on Metal it cost more than it gave.
+    void build_ahead();
+    // A pipeline asked for the first time: its programs, where they are new.
+    void program_asked(const XBOX360::XENOS::shader &s);
+    void print_early();
     u64 batches_drawn{};
     static constexpr u64 LEAVE_OUT_AFTER = 300, INTERP_BOUND_UNREADY = 8'000'000;
     // The surfaces resolved to: how often, and in which batch last. One is made again all the time once it was written
@@ -605,6 +696,13 @@ private:
     // Nor does a draw wait longer than the interpreter would take over it (its cost at INTERP_UNIT_NS a unit): it is interpreted
     // then. With the driver's cache empty a half takes up to 1.3 s there, and waiting for every one lost 6.5 s of a first start.
     static constexpr u64 INTERP_BATCH_LINKED = 16'000'000, INTERP_UNIT_NS = 3;
+    // That is a rule for what fills its scissor, a quad or two, as the cost supposes. An object of a scene (more vertices) covers a
+    // small part of it and never waits: a slow draw is better than none (the owner). Counted in full, single objects waited 100-300 ms
+    // for their halves, most to be interpreted after all: a first visit to Rise of the Tomb Raider's ridge on a Steam Deck lost
+    // 7.6 s of pictures with a sixteenth of the cost counted, 3.2 s with no object waiting, and the GPU was never behind. Its full
+    // cost still divides a batch into parts, and past INTERP_OBJECT_PART times the bound of one draw alone it waits as before, a
+    // whole screen's worth of the longest shaders: the driver resets a GPU that is held for 10 s.
+    static constexpr u32 INTERP_OBJECT_VERTICES = 12, INTERP_OBJECT_PART = 4;
     u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();
@@ -1465,6 +1563,16 @@ private:
     // anything else in `kept`; whoever takes what is let go does so on a thread of its own (let_go; none: here).
 public:
     std::shared_ptr<void> batch_owner;
+    // Programs of the game's found in its memory before it draws with them (the host renderer's program_watch), from its thread:
+    // `busy_ns` the pass's own time. Known until now for the report alone: how many of the programs whose pipelines a draw asked
+    // for first were found before it, and how long before.
+    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, u64 busy_ns);
+    // Whether it builds any of them: their open halves with open_states (XBOX360_SHADERS_AHEAD=0: not), the long ones' general
+    // variants without (=1 alone). Looking for them reads all of RAM again and again while a game loads.
+    [[nodiscard]] bool wants_programs() const {
+        const char *e = test_env("XBOX360_SHADERS_AHEAD");
+        return e ? *e != '0' : open_states != 0;
+    }
     // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
     bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;
