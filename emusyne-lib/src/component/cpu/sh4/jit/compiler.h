@@ -8,6 +8,7 @@
 #include "helpers/int.h"
 #include "helpers/dc_diag.h"
 #include "helpers/mir_code_allocator.h"
+#include "helpers/mir_error.h"
 #include "mir.h"
 #include "mir-gen.h"
 #include "../diagnostics/profiler.h"
@@ -73,6 +74,7 @@ struct sh4_mir {
     void init() {
         if (!ctx) {
             ctx = MIR_init2(nullptr, jsm::mir_code::sh4_allocator());
+            MIR_set_error_func(ctx, jsm::mir_code::end_on_error);
             MIR_gen_init(ctx);
             mir_emit_table_init();
             assert_emit_coverage();
