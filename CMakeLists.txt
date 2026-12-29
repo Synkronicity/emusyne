@@ -270,8 +270,8 @@ else()
     add_subdirectory(emusyne-frontend)
     add_subdirectory(emusyne-headless)
 
-    # The test programs that neither the default build nor ctest has (most need a VM or a machine of their own): built by one
-    # name, or they stop compiling with nobody the wiser.
+    # The test programs that the default build leaves out (emusyne-tests' all, which ctest lists and cannot run unbuilt; of the
+    # others, most need a VM or a machine of their own): built by one name, or they stop compiling with nobody the wiser.
     set(_unlisted_tests)
     foreach(_directory emusyne-host emusyne-headless)
         get_property(_targets DIRECTORY ${_directory} PROPERTY BUILDSYSTEM_TARGETS)
@@ -283,6 +283,16 @@ else()
             endif()
         endforeach()
     endforeach()
+    if(BUILD_TESTING)
+        get_property(_targets DIRECTORY emusyne-tests PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(_target IN LISTS _targets)
+            get_target_property(_type ${_target} TYPE)
+            # (emusyne-tests itself, the legacy process tests, is written for POSIX.)
+            if(_type STREQUAL "EXECUTABLE" AND NOT (WIN32 AND _target STREQUAL "emusyne-tests"))
+                list(APPEND _unlisted_tests ${_target})
+            endif()
+        endforeach()
+    endif()
     if(_unlisted_tests)
         add_custom_target(unlisted-tests DEPENDS ${_unlisted_tests})
     endif()
