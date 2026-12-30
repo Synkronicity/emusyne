@@ -2972,7 +2972,9 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         static const bool depth_pictures = !(test_env("XBOX360_DEPTH_PICTURES") && test_env("XBOX360_DEPTH_PICTURES")[0] == '0');
         const bool depth_picture = depth_source && depth_pictures && out.gpu_memory && !(out.reg(CTX::RB_COPY_DEST_INFO) & 8);
         out.strip_of = 0, out.strip_only = false;
-        out.keep_picture = (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
+        // (None of a 3D texture's slice: only flat textures read pictures. Rise of the Tomb Raider makes its 32x32x32 colour table anew
+        // each frame, a resolve a slice, each copied into a picture first.)
+        out.keep_picture = !slice3d && (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
                            out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }
     out.what = render_command::kind::resolve;
