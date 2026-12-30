@@ -64,7 +64,7 @@ int ata_test() {
     pc.srst_held=pc.post_reset=pc.irq_taken=true;pc.reset();
     check(!pc.srst_held && !pc.post_reset && !pc.irq_taken,"reset clears stale protocol flags");
 
-    auto board=std::make_unique<XBOX::core>(system_config{});auto &b=*board;
+    auto board=test_board(system_config{});auto &b=*board;
     b.describe_io();
     auto &catalog=get_hardware_catalog();
     const auto *mode=catalog.find_core_mode({"xbox.lle"});
@@ -169,7 +169,7 @@ int ata_test() {
     b.option_changed("xbox_drive_timing",1);
     {
         // An audio CD: two tracks, of 3 and 2 sectors, each byte from its place on the disc.
-        auto cd_board=std::make_unique<XBOX::core>(system_config{});auto &c=*cd_board;c.describe_io();
+        auto cd_board=test_board(system_config{});auto &c=*cd_board;c.describe_io();
         multi_file_set cd;
         read_file_buf &folder=cd.files.emplace_back();std::snprintf(folder.name,sizeof folder.name,"music");folder.reference_only=true;
         for(int t=0;t<2;++t){cd_track_desc d{};d.track_no=t+1;d.mode=0;d.stored_sector_size=2352;d.disc_fad=150u+(t?3u:0u);d.idx0_file_lba=d.idx1_file_lba=t?3u:0u;d.data_frames=t?2u:3u;cd.disc_toc.push_back(d);}

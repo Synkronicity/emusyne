@@ -3,7 +3,7 @@ int irq_route_test() {
     const auto check=[&](bool ok,const char *label) {
         ++checks;if(!ok){++failures;std::printf("IRQ ROUTE FAIL: %s\n",label);}
     };
-    auto b=std::make_unique<XBOX::core>(system_config{});
+    auto b=test_board(system_config{});
     using source=XBOX::irq_source;
     const auto init=[&] {
         b->reset();

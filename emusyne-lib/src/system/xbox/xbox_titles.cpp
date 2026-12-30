@@ -81,6 +81,15 @@ constexpr u8 summit_back_was[] = {0x85, 0xc0, 0x75, 0xb6}, summit_back_now[] = {
 constexpr code_site summit_sites[] = {{0x6030a, summit_pad_was, summit_pad_now}, {0x60356, summit_back_was, summit_back_now}};
 constexpr title_fix summit_fixes[] = {{"its wait for the GPU sleeps until the next event", summit_sites}};
 
+// NASCAR Heat 2002, USA; title 49470009. While its other thread presents, its main one asks at 5E3B0 over and over whether
+// the next step of the race is due, by the time stamp counter, setting the x87's precision twice each time: most of the CPU's
+// time in every scene. Where none is due the function's branch now goes to the six bytes of padding behind it, 5E3EA: 0F FF 01
+// and a HLT that wakes after the next device event, then the function's own end.
+constexpr u8 nascar_due_was[] = {0x85, 0xc0, 0x7e, 0x0f}, nascar_due_now[] = {0x85, 0xc0, 0x7e, 0x11};
+constexpr u8 nascar_pad_was[] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90}, nascar_pad_now[] = {0x0f, 0xff, 0x01, 0xf4, 0x5e, 0xc3};
+constexpr code_site nascar_sites[] = {{0x5e3ea, nascar_pad_was, nascar_pad_now}, {0x5e3d5, nascar_due_was, nascar_due_now}};
+constexpr title_fix nascar_fixes[] = {{"its wait for the race's next step sleeps until the next event", nascar_sites}};
+
 // DreamWorks Over the Hedge, USA and Europe; title 41560058. Direct3D's vblank handler, 214A20, shows a flip only in the
 // vblank its count (21E278) equals the flip's target, and Reset, 210C20, adds one to that count when its parity matches
 // the encoder's field. On the console the handler takes every vblank and the two never drift apart; a vblank the CPU
@@ -170,6 +179,7 @@ constexpr title_entry titles[] = {
     {0x4b4e0021, {.widescreen = true}}, // Dance Dance Revolution Ultramix 2
     {0x4b4e0029, {.widescreen = true}}, // Dance Dance Revolution Ultramix 3
     {0x54510004, {.fixes = summit_fixes, .halt_call = 0x6030a}}, // Dark Summit
+    {0x49470009, {.fixes = nascar_fixes, .halt_call = 0x5e3ea}}, // NASCAR Heat 2002
     {0x4d53002d, {.widescreen = true}}, // Dead or Alive 3
     {0x54430001, {.widescreen = true}}, // Dead or Alive 3
     {0x54430006, {.widescreen_file = "DOA2/datadvd.afs"}}, // Dead or Alive Ultimate
@@ -816,9 +826,16 @@ void core::apply_title_fixes() {
         }
         if (all_now) {
             if (!fix.applied) std::fprintf(stderr, "[xbox] title fix in place: %s\n", fix.what.c_str());
-            fix.applied = true;
+            fix.applied = fix.in_place = true;
             if (fix.user) network_held_by_patch = true;
             continue;
+        }
+        // It was there a moment ago: the title starts itself again (NASCAR Heat 2002, 8 s in), its image being loaded over the
+        // one that ran, whose header may stand all the while. Looked at anew from here on, as before a first start.
+        if (fix.in_place) {
+            title_entered = false;
+            for (title_fix_state &each : title_fixes) each.in_place = false;
+            return;
         }
         const bool unmapped = mismatch && !std::strcmp(mismatch, "is not mapped");
         if (mismatch && !unmapped) {
@@ -851,7 +868,7 @@ void core::apply_title_fixes() {
             }
         std::fprintf(stderr, "[xbox] title fix applied as the title started: %s (%zu sites, frame %llu)%s\n", fix.what.c_str(), fix.sites.size(),
                      static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
-        fix.applied = true;
+        fix.applied = fix.in_place = true;
         if (fix.user) network_held_by_patch = true;
     }
     bool wide = false;
@@ -896,7 +913,7 @@ void core::apply_fixes_before_entry() {
             }
         std::fprintf(stderr, "[xbox] title fix applied before the title started: %s (%zu sites, frame %llu)%s\n", fix.what.c_str(),
                      fix.sites.size(), static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
-        fix.applied = true;
+        fix.applied = fix.in_place = true;
         if (fix.user) network_held_by_patch = true;
     }
 }

@@ -43,7 +43,7 @@ int eeprom_test() {
     device.rebase_clock(device.write_ticks);
     check(device.bytes[4]==0x69 && device.loaded,"reset retains nonvolatile contents");
 
-    auto board=std::make_unique<XBOX::core>(system_config{});auto &b=*board;
+    auto board=test_board(system_config{});auto &b=*board;
     const auto pci=[&](u32 reg,u32 value){b.write_io(0xcf8,0x80000900|reg,4);b.write_io(0xcfc,value,4);};
     const auto setup=[&]{b.reset();b.smbus.eeprom.load(image);pci(0x14,0xc001);pci(4,1);};
     const auto transfer=[&](bool read,u8 type,u8 offset,u16 value) {
@@ -233,7 +233,7 @@ int eeprom_test() {
     // bytes, the EEPROM's writes reach it, and a kept record's EEPROM wins over the firmware folder's.
     {
         std::array<u8,machine_nvram::file_bytes> record{};
-        auto first=std::make_unique<XBOX::core>(system_config{});
+        auto first=test_board(system_config{});
         first->smbus.eeprom.load(image);
         std::array<u8,256> cmos{};
         std::copy(first->rtc.chip.ram,first->rtc.chip.ram+256,cmos.begin());
@@ -251,14 +251,14 @@ int eeprom_test() {
         check(!first->nvram_record && first->rtc.chip.ram==first->rtc.chip.ram_internal && first->rtc.chip.ram_internal[0x20]==0x5a,
               "released, the board keeps the CMOS it had");
         first.reset();
-        auto second=std::make_unique<XBOX::core>(system_config{});
+        auto second=test_board(system_config{});
         second->smbus.eeprom.load(XBOX::default_eeprom());
         second->nvram_record=record.data();second->bind_machine_nvram();
         check(second->smbus.eeprom.bytes[0x70]==u8(image[0x70]^0xff) && std::equal(image.begin()+0x71,image.end(),second->smbus.eeprom.bytes.begin()+0x71) &&
               second->rtc.chip.ram[0x20]==0x5a,"a kept record's EEPROM and CMOS win over the firmware folder's");
         second->release_machine_nvram();
         std::array<u8,machine_nvram::file_bytes> unloaded{};
-        auto none=std::make_unique<XBOX::core>(system_config{});
+        auto none=test_board(system_config{});
         none->nvram_record=unloaded.data();none->bind_machine_nvram();
         check(!machine_nvram::stored(unloaded.data()) && none->rtc.chip.ram==none->rtc.chip.ram_internal,
               "with no EEPROM loaded, a new record stays empty");
@@ -289,7 +289,7 @@ int eeprom_test() {
         // As a launch starts: the firmware folder's EEPROM (the generated one), the options before the first frame,
         // then the disk's record, then the reset.
         const auto start=[&](record_t &record,const char *key,int value){
-            auto c=std::make_unique<XBOX::core>(system_config{});
+            auto c=test_board(system_config{});
             c->smbus.eeprom.load(XBOX::default_eeprom());
             if(key){c->option_for_launch(key,value);c->option_changed(key,value);}
             c->nvram_record=record.data();c->bind_machine_nvram();
@@ -329,7 +329,7 @@ int eeprom_test() {
         // A launch-only region over the generated EEPROM, then a record from another console (its own serial and HDD
         // key) whose protected section shares bytes with the launch's: that section is the record's, untouched.
         {
-            auto launch=std::make_unique<XBOX::core>(system_config{});
+            auto launch=test_board(system_config{});
             launch->smbus.eeprom.load(XBOX::default_eeprom());
             launch->option_for_launch("xbox_region",3);launch->option_changed("xbox_region",3);
             const auto &device=launch->smbus.eeprom;

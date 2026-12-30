@@ -1,5 +1,5 @@
 int acpi_test() {
-    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto board = test_board(system_config{});
     auto &b = *board;
     u32 checks=0, failures=0;
     const auto check=[&](bool ok,const char *label) {
@@ -18,6 +18,15 @@ int acpi_test() {
         b.write_io(base+4,1,1); // OS selects SCI
     };
     const auto sci=[&] { return bool(b.lpc.pic[1].level & 0x10); };
+    {
+        const auto on = std::make_unique<XBOX::core>(system_config{});
+        const u8 *memory = on->ram_data();
+        check(std::all_of(memory, memory + XBOX::core::ram_size, [](u8 byte) { return byte == XBOX::core::power_on_ram_byte; }),
+              "memory at power-on");
+        on->write_memory(0x2f8cec, 0x12345678, 4);
+        on->reset();
+        check(on->read_memory(0x2f8cec, 4) == 0x12345678, "a reset keeps memory");
+    }
     config();
     check(b.read_io(0x8020,4)==0 && !sci(),"zero event reset profile");
     b.acpi.latch_event(0x0202);
