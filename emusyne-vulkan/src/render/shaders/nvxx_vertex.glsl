@@ -197,12 +197,12 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
         const uint cm = control.z;
         const uint emission = cm & 3u, ambient = (cm >> 2) & 3u, diffuse = (cm >> 4) & 3u, specular = (cm >> 6) & 3u;
         #define NVXX_TRACKED(mode) ((mode) == 1u ? vertex_diffuse : vertex_specular)
-        vec3 primary = fixed_states[f].scene.xyz, secondary = vec3(0.0);
-        const uint scene_source = (ambient == 1u || ambient == 2u) ? ambient : emission;
-        if (scene_source == 1u || scene_source == 2u) primary += fixed_states[f].factor.xyz * NVXX_TRACKED(scene_source).xyz;
-        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself (the factor
-        // scales the ambient's): ExaSkeleton's room is lit by its vertex colours so, with no light and both registers 0.
-        if (scene_source != emission && (emission == 1u || emission == 2u)) primary += NVXX_TRACKED(emission).xyz;
+        const bool ambient_tracks = ambient == 1u || ambient == 2u, emission_tracks = emission == 1u || emission == 2u;
+        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself, in place of the
+        // scene's (the factor scales the ambient's): ExaSkeleton's room is lit by its vertex colours so, with no light and
+        // both registers 0.
+        vec3 primary = ambient_tracks && emission_tracks ? NVXX_TRACKED(emission).xyz : fixed_states[f].scene.xyz, secondary = vec3(0.0);
+        if (ambient_tracks || emission_tracks) primary += fixed_states[f].factor.xyz * (ambient_tracks ? NVXX_TRACKED(ambient) : NVXX_TRACKED(emission)).xyz;
         for (uint i = 0u; i < 8u; ++i) {
             const uint type = (control.x >> (i * 2u)) & 3u;
             if (type == 0u) continue;
