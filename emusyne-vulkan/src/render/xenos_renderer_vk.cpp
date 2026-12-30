@@ -1855,6 +1855,8 @@ void xenos_renderer::submit_start() {
 #if defined(__APPLE__)
         pthread_setname_np("xenos-submit");
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+        pthread_setname_np(pthread_self(), "xenos-submit");
 #endif
         std::unique_lock held(s.lock);
         for (;;) {

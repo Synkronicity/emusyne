@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "helpers/own_core.h"
 #include "render/host_display.h"
 
 #include "render/xenos_renderer_vk.h"
@@ -96,6 +97,7 @@ private:
         void stop();
         ~program_watch() { stop(); }
     } program_watcher;
+    own_core cp_core; // the command processor's, while it is the busiest
     static u64 flush_hook(void *context, XBOX360::XENOS::command_list &commands);
     static bool settle_hook(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size);
     static u64 write_later_hook(void *context, u32 at, u32 stored);
