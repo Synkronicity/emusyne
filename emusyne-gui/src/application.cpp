@@ -3397,7 +3397,8 @@ u64 imgui_emusyne_app::xbox_frame_period_ns() const
 {
 #if EMUSYNE_HAS_CORE(xbox)
     if (fsys && fsys->sys && which == jsm::systems::XBOX) {
-        const double fps = static_cast<const XBOX::core *>(fsys->sys)->pios.display.display.fps;
+        const auto &xbox = *static_cast<const XBOX::core *>(fsys->sys);
+        const double fps = xbox.pios.display.display.fps * xbox.clock_speed.load(std::memory_order_relaxed) / 100;
         return fps > 1 ? u64(1e9 / fps) : 0;
     }
 #endif
@@ -9214,6 +9215,54 @@ bool frontend_capability_available(
     return false;
 }
 
+// Whether a running machine takes a change of the option at once.
+static bool core_option_is_live(const jsm_core_option &opt, const full_system *fsys, AppSettings &settings, const char *ck, bool live)
+{
+    const u32 active_ch = live && fsys ? fsys->active_audio_ring_channels : 0;
+    return !opt.construct_only && xbox_audio_option_live(opt.key, settings, ck, active_ch);
+}
+
+static void tell_core_option(const jsm_core_option &opt, full_system *fsys, AppSettings &settings, const char *ck, bool live)
+{
+    if (live && opt.consumer == COC_core && fsys && fsys->sys && core_option_is_live(opt, fsys, settings, ck, live))
+        fsys->sys->option_changed(opt.key, opt.value);
+}
+
+// opt.value was chosen: saved, and a running machine told.
+static void core_option_chosen(const jsm_core_option &opt, full_system *fsys, AppSettings &settings, const char *ck, bool live)
+{
+    if (!opt.runtime_only) {
+        settings.set_core_option(ck, opt.key, opt.value);
+        sync_xbox_audio_option_change(settings, ck, opt.key, opt.value, live && fsys ? fsys->sys : nullptr);
+    }
+    tell_core_option(opt, fsys, settings, ck, live);
+}
+
+// A page's button that gives back what a new profile has there: true once, when the question it asks is answered yes.
+static bool reset_button(const char *what, const char *keeps)
+{
+    bool yes = false;
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    if (ImGui::Button("Reset to Defaults...")) ImGui::OpenPopup("Reset to defaults?");
+    if (ImGui::BeginPopupModal("Reset to defaults?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.f);
+        ImGui::Text("%s go back to what they were when Emusyne was new.", what);
+        if (keeps) ImGui::TextUnformatted(keeps);
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button("Reset")) {
+            yes = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    return yes;
+}
+
 static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
     AppSettings& settings, const char* ck, bool live, bool fragment_stores_atomics,
     float label_col_x = 0.0f)
@@ -9251,16 +9300,7 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
         bool val = (opt.value != 0);
         if (ImGui::Checkbox(label_col_x > 0.0f ? "##opt_val" : opt.label, &val)) {
             opt.value = val ? 1 : 0;
-            const u32 active_ch = live && fsys ? fsys->active_audio_ring_channels : 0;
-            if (!opt.runtime_only) {
-                settings.set_core_option(ck, opt.key, opt.value);
-                sync_xbox_audio_option_change(settings, ck, opt.key, opt.value,
-                                              live && fsys ? fsys->sys : nullptr);
-            }
-            const bool is_live_opt = !opt.construct_only &&
-                xbox_audio_option_live(opt.key, settings, ck, active_ch);
-            if (live && opt.consumer == COC_core && is_live_opt && fsys && fsys->sys)
-                fsys->sys->option_changed(opt.key, opt.value);
+            core_option_chosen(opt, fsys, settings, ck, live);
         }
     } else if (opt.kind == jsm_core_option::OPTION_STRING) {
         emit_left_label();
@@ -9376,17 +9416,8 @@ static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
                 opt.value == opt.description->default_integer && opt.choices[idx].value != opt.value)
                 tinyfd_messageBox(opt.label, std::string(opt.description->leave_warning).c_str(), "ok", "warning", 1);
             opt.value = opt.choices[idx].value;
-            const u32 active_ch = live && fsys ? fsys->active_audio_ring_channels : 0;
-            if (!opt.runtime_only) {
-                settings.set_core_option(ck, opt.key, opt.value);
-                sync_xbox_audio_option_change(settings, ck, opt.key, opt.value,
-                                              live && fsys ? fsys->sys : nullptr);
-            }
-            const bool is_live_opt = !opt.construct_only &&
-                xbox_audio_option_live(opt.key, settings, ck, active_ch);
-            if (live && opt.consumer == COC_core && is_live_opt && fsys && fsys->sys)
-                fsys->sys->option_changed(opt.key, opt.value);
-            if (live && fsys && is_live_opt &&
+            core_option_chosen(opt, fsys, settings, ck, live);
+            if (live && fsys && core_option_is_live(opt, fsys, settings, ck, live) &&
                 (xbox_audio_route_key(opt.key) || std::strcmp(opt.key, "head_tracking") == 0))
                 fsys->apply_live_xbox_audio(settings);
         }
@@ -10349,6 +10380,23 @@ void imgui_emusyne_app::render_settings_page_general()
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Allow Up+Down or Left+Right to reach an emulated controller simultaneously.");
     }
+
+    static constexpr std::string_view page_keys[] = {
+        "recent_limit", "ui_theme", "notify_updates", "vrr_display", "snap_refresh", "perf_overlay_shown", "perf_numbers",
+        "perf_graph", "perf_average", "vsync", "gpu_device", "mt_ui_split", "async_workers", "ff_speed", "ff_skip_render",
+        "restore_persistent_stores_from_state", "persistent_store_sync_interval_ms", "persistent_store_sync_on_pause",
+        "rtc_default_user", "virtual_scale", "show_virtual_controller", "show_virtual_keyboard", "stick_as_dpad",
+        "generic_button_winding", "impossible_dpad_inputs",
+    };
+    if (reset_button("All settings on this page", "The saves folder and where settings are kept stay as they are.")) {
+        settings.reset(page_keys);
+        vrr_display = settings.get_setting_bool("vrr_display", false);
+        set_virtual_scale(settings.get_virtual_scale());
+        if (fsys) {
+            fsys->persistent_store_sync_interval_ms = settings.get_persistent_store_sync_interval_ms();
+            fsys->persistent_store_sync_on_pause = settings.get_persistent_store_sync_on_pause();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10714,6 +10762,15 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
         row.operator()<setting::kbm_rel_scrolllock>("Scroll Lock key", "Release with the Release Input Capture hotkey (default Scroll Lock).");
         row.operator()<setting::kbm_rel_inputtoggle>("Input Mode Toggle", "Toggle capture with the Input Mode Toggle hotkey.");
         row.operator()<setting::kbm_rel_focusloss>("Lose window focus", "Release automatically when the window loses focus.");
+    }
+
+    if (reset_button("All hotkeys, light gun buttons and choices on this page", nullptr)) {
+        for (const HkRow &row : hk_rows) settings.reset(row.id);
+        for (const lightgun_button &row : lightgun_buttons) settings.reset(row.id);
+        static constexpr std::string_view page_keys[] = {"lightgun_border", "kbm_rel_scrolllock", "kbm_rel_inputtoggle",
+                                                         "kbm_rel_focusloss"};
+        settings.reset(page_keys);
+        waiting = hotkey::count;
     }
 }
 
@@ -11712,6 +11769,26 @@ void imgui_emusyne_app::render_settings_page_options()
                             device && device->frag_stores_atomics);
                     }
                     if (in_advanced_tree && advanced_open) ImGui::TreePop();
+                    const auto resets = [&](const jsm_core_option &opt) {
+                        return !opt.runtime_only && opt.kind != jsm_core_option::OPTION_BUTTON &&
+                               opt.kind != jsm_core_option::OPTION_STRING &&
+                               !(is_xbox_opts && is_xbox_audio_managed_option(opt));
+                    };
+                    if (reset_button("This system's options above", "Its controllers, BIOS files and saves stay as they are.")) {
+                        std::vector<jsm_core_option> fresh;
+                        populate_core_options(rep, fresh);
+                        // All cleared first: one option's default can follow another's setting.
+                        for (const jsm_core_option &opt : *opts_ptr)
+                            if (resets(opt)) settings.clear_core_option(ck, opt.key);
+                        for (jsm_core_option &opt : *opts_ptr) {
+                            const auto start = std::ranges::find_if(fresh, [&](const jsm_core_option &f) { return !std::strcmp(f.key, opt.key); });
+                            if (!resets(opt) || start == fresh.end()) continue;
+                            const i32 value = implied_option_default(settings, ck, rep, opt.key, start->value);
+                            if (value == opt.value) continue;
+                            opt.value = value;
+                            tell_core_option(opt, fsys, settings, ck, live);
+                        }
+                    }
                 }
             }
         }
@@ -20437,10 +20514,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // (detected by the fsys pointer change, handled at the top of
         //  this block — just zero the statics defensively here too)
         u32 ff_speed    = (u32)settings.effective_ff_speed(core_key);
-        // No fast forward for a system whose time is the host's (the Xbox in HLE timing), nor online on any clock: the
-        // match runs in real time. Online the hotkey's press says so.
+        // No fast forward online: the match runs in real time. The hotkey's press says so.
         const bool ff_online = online();
-        const bool ff_allowed = (!fsys->sys || fsys->sys->can_fast_forward()) && !ff_online;
+        const bool ff_allowed = !ff_online;
         const bool ff_toggled = !suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward_toggle);
         if (ff_online && (ff_toggled || (!suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward))))
             online_notice(online_no_fast_forward);
@@ -20451,6 +20527,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // Held or on: everything below that asks whether the game is fast-forwarding.
         bool ff_held    = ff_allowed && (ff_latched_for || (!suppress_kbd_hotkeys && hotkey_state.held(hotkey::fast_forward)));
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
+        if (fsys->sys) fsys->sys->set_clock_speed(ff_held ? std::max(ff_speed, 100u) : 100u);
 
         // Feed the RTC PIO this frame's wall-clock and apply boot/fast-forward (re)seeding before
         // the core runs (the GUI renders + edits the PIO, then finish_frame lets the core consume).

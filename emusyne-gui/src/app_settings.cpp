@@ -822,6 +822,19 @@ void AppSettings::ensure_defaults()
     if (wrote_defaults) save();
 }
 
+void AppSettings::reset(std::span<const std::string_view> keys)
+{
+    for (const std::string_view name : keys) {
+        const auto id = std::make_pair(std::string("settings"), std::string(name));
+        m_transient_shadow.erase(id);
+        m_launch_values.erase(id);
+        if (m_ini.has(id.first)) m_ini[id.first].remove(id.second);
+    }
+    ensure_defaults();
+    decode_values();
+    save();
+}
+
 void AppSettings::save()
 {
     check_thread("save");

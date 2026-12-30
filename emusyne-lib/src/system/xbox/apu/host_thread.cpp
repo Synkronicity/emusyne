@@ -205,8 +205,10 @@ void core::apu_thread_main() {
         // never repeated or dropped ones. The game sees its sample clock run that little faster or slower. What
         // passes between the APU and the CPU is in the CPU's time: the horizon and an urgent target come in with
         // the skew added, and apu_thread.done goes out with it taken off, so a sync never waits on the skew.
-        // Leading is real time's (async, dynamic): not dynamic.live, which is off between the CPU's slices.
-        const bool leads = async && dynamic.enabled && dynamic.host.counter, follows = leads && dynamic.live;
+        // Leading is real time's (async, dynamic): not dynamic.live, which is off between the CPU's slices. Nor while
+        // the machine's clock is fast-forwarded: the ring drops what the device has no time to play.
+        const bool real_time = async && dynamic.enabled && dynamic.host.counter, follows = real_time && dynamic.live;
+        const bool leads = real_time && clock_speed.load(std::memory_order_relaxed) == 100;
         i64 skew = 0;
         if (audio_ring) {
             if (audio_ring->producer_leads.load(std::memory_order_relaxed) != leads) {
