@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -189,7 +190,15 @@ struct xenos_renderer::shader_pack {
         bool general{}; // a half of a pair's general variant (stands_in)
         bool found{};   // an open half of a program found in memory that no draw has asked for (build_open_ahead)
         u64 scan{};     // the pass over the memory that found it
+        // What it is worth, among those draws wait for (weigh): the GPU time the interpreter spends on its draws a batch, over
+        // the time it takes to build. And the last batch it was drawn in so.
+        u64 weight{}, drawn{};
+        clock_type::time_point asked{clock_type::now()};
     };
+    // Whole pipelines are built by their weight (else: the one drawn last first). Of a picture of Rise of the Tomb Raider drawn by the
+    // interpreter alone ten programs took four fifths of the GPU's time, passes over the whole picture, 30 to 50 ms a draw; its
+    // hundreds of objects next to none.
+    bool weighed{};
     size_t found_waiting{}; // those not begun
     u64 found_scan{};       // the last pass one of them is of, and how many of that pass's
     size_t found_newest{};
@@ -232,6 +241,14 @@ struct xenos_renderer::shader_pack {
     size_t next_queue(size_t which) {
         for (auto &q : queues)
             while (!q.empty() && !pending.count(q.front().key)) q.pop_front();
+        if (weighed && shared_cache) {
+            size_t best = queues.size();
+            for (size_t k = 0; k < queues.size(); ++k)
+                if (!queues[k].empty() && queues[k].front().ahead &&
+                    (best == queues.size() || queues[k].front().weight > queues[best].front().weight || (k == which && queues[k].front().weight == queues[best].front().weight)))
+                    best = k;
+            if (best < queues.size()) return best;
+        }
         if (queues[which].empty() ? !shared_cache : (!shared_cache || queues[which].front().ahead)) return queues[which].empty() ? queues.size() : which;
         size_t longest = queues.size();
         for (size_t k = 0; k < queues.size(); ++k) {
@@ -280,19 +297,46 @@ struct xenos_renderer::shader_pack {
     // `states_only`: a thread for the interpreter's states alone. The one that has them first builds the draws' pipelines too when
     // it has none, and was in the middle of one (100-300 ms) as a new scene's first draw stood waiting for its state.
     void run(const xenos_renderer &renderer, size_t which, bool states_only = false);
-    // A job draws wait for soon: at its queue's front, or behind those already there for that.
+    // A job draws wait for soon: at its queue's front, or behind those already there for that; among those by its weight.
     static void put(std::deque<job> &queue, const job &j, place where) {
-        queue.insert(where == place::BEHIND ? std::find_if(queue.begin(), queue.end(), [](const job &other) { return !other.ahead; }) : queue.begin(), j);
+        queue.insert(std::find_if(queue.begin(), queue.end(), [&](const job &other) {
+            return !other.ahead || (where == place::BEHIND ? other.weight < j.weight : other.weight <= j.weight);
+        }), j);
+    }
+    // A pipeline's weight for so much of the interpreter's time a batch: a program of 200 words takes AMD's Windows driver some
+    // 0.15 s, one of 2,500 1.6 s.
+    u64 weight_of(const recipe &r, u64 cost) const {
+        const auto words = [&](u64 hash) { const auto s = shaders.find(hash); return s == shaders.end() ? size_t{200} : s->second.words.size(); };
+        return cost / (50 + words(r.ps) * 5 / 8 + words(r.vs) / 4) + 1;
+    }
+    // After a batch: the weights of those its draws were interpreted for (`costs`, by key), in order again. One not drawn for a while
+    // (another scene's) weighs nothing.
+    void weigh(const std::unordered_map<u64, u64> &costs, u64 batch) {
+        for (auto &queue : queues) {
+            bool moved = false;
+            for (job &j : queue) {
+                if (!j.ahead) break;
+                if (j.interp || j.which == EXPORT) continue;
+                const auto c = costs.find(j.key);
+                const u64 now = c != costs.end() ? weight_of(j.r, c->second) : batch - j.drawn > 100 ? 0 : j.weight;
+                if (c != costs.end()) j.drawn = batch;
+                moved |= now != j.weight;
+                j.weight = now;
+            }
+            if (moved)
+                std::stable_sort(queue.begin(), queue.end(), [](const job &a, const job &b) { return a.ahead != b.ahead ? a.ahead : a.ahead && a.weight > b.weight; });
+        }
     }
     // A job not begun that a draw asks for, or the batch's lookahead (`soon`: where it is not wanted already): to its lane's
     // front, on the faster cores. One of the interpreter's states is no spare job from then on.
     void forward(u64 key, bool interp, bool soon = false, place where = place::FRONT) {
         auto &queue = queue_with(key, interp);
         const auto it = std::find_if(queue.begin(), queue.end(), [&](const job &j) { return j.key == key; });
-        if (it == queue.end() || (it == queue.begin() && !it->interp) || (it->ahead && !it->spare && (soon || it == queue.begin()))) return;
+        if (weighed && it != queue.end() && it->spare && !it->interp) return; // (another draws for it: general_first, the early twins)
+        if (it == queue.end() || (it == queue.begin() && !it->interp) || (it->ahead && !it->spare && (soon || weighed || it == queue.begin()))) return;
         job j = *it;
         j.ahead = true;
-        if (j.interp) j.spare = false;
+        if (j.interp) j.spare = false, j.weight = ~u64{0}; // (some ms, for every draw of its state)
         queue.erase(it);
         put(queue, j, where);
         changed.notify_all();
@@ -574,9 +618,16 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         const auto end = clock_type::now();
         // XBOX360_PIPELINE_TIMES=1: each pipeline a compile thread built, how long it took and its shaders.
         static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
-        if (each)
-            std::fprintf(stderr, "[xenos pipeline] %.1f ms thread %zu %s vs %016llx ps %016llx\n", nanoseconds(end - start) / 1e6, which, j.interp ? "interpreter" : "draws",
-                         static_cast<unsigned long long>(j.r.vs), static_cast<unsigned long long>(j.r.ps));
+        if (each) {
+            char stamp[16];
+            wall_stamp(stamp);
+            const std::lock_guard held(lock);
+            const auto words = [&](u64 hash) { const auto found = shaders.find(hash); return found == shaders.end() ? size_t{0} : found->second.words.size(); };
+            std::fprintf(stderr, "[xenos pipeline] %s %.1f ms thread %zu %s vs %016llx (%zu words) ps %016llx (%zu words); asked for %.0f ms before, weight %llu, drawn in batch %llu, "
+                         "%zu more wait\n", stamp, nanoseconds(end - start) / 1e6, which, j.interp ? "state" : j.ahead ? "ahead" : "found",
+                         static_cast<unsigned long long>(j.r.vs), words(j.r.vs), static_cast<unsigned long long>(j.r.ps), words(j.r.ps),
+                         nanoseconds(start - j.asked) / 1e6, static_cast<unsigned long long>(j.weight), static_cast<unsigned long long>(j.drawn), pending.size());
+        }
         bool opened = false; // the last of the states an opening pack built ahead: their cache saved now, not only at the end
         {
         const std::lock_guard held(lock);
@@ -826,12 +877,17 @@ void xenos_renderer::open_pack() {
     if (interp_mode && INTERP_BUILT_AHEAD) open_interp_cache();
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
+    // XBOX360_PACK_WEIGHED=0 (tests'): the one drawn last first.
+    p.weighed = interp_mode && !fast_linking && !(test_env("XBOX360_PACK_WEIGHED") && test_env("XBOX360_PACK_WEIGHED")[0] == '0');
     p.shared_cache = !own_caches;
     // The spare jobs' threads at once (shader_pack::spare_limit): one on a Linux host of eight logical processors or fewer,
     // any number elsewhere (Windows and macOS put those threads behind the emulation's by priority, and a host of twelve
     // showed no loss with all of them). XBOX360_PIPELINE_SPARE=n: that many (0: any number).
 #if defined(__linux__)
     p.spare_limit = std::thread::hardware_concurrency() <= 8 ? 1 : 0;
+#elif defined(_WIN32)
+    // (With general_first the variants behind are such jobs. A 15 W laptop of six cores drew at half its GPU's rate while all built.)
+    p.spare_limit = general_first && std::thread::hardware_concurrency() <= 16 ? 1 : 0;
 #endif
     if (const char *e = test_env("XBOX360_PIPELINE_SPARE"); e && *e) p.spare_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
     p.queues.resize(threads + (interp_mode ? 1 : 0));
@@ -895,7 +951,7 @@ void xenos_renderer::open_pack() {
         const auto [at, fresh] = long_ones.try_emplace(hash, false);
         // (Three words a step, about: only those that may be are parsed.)
         if (const auto s = p.shaders.find(hash); fresh && s != p.shaders.end() && s->second.pixel && s->second.words.size() >= 3 * GENERAL_STEPS)
-            if (const auto parsed = X::parse_shader(true, s->second.words); parsed->parsed && has_general(*parsed)) at->second = true;
+            if (const auto parsed = X::parse_shader(true, s->second.words); parsed->parsed && xenos_renderer::is_long(*parsed)) at->second = true;
         return at->second;
     };
     std::unordered_map<u64, u32> outputs;
@@ -910,7 +966,7 @@ void xenos_renderer::open_pack() {
     if (general_mode() == 1 && !open_states) {
         std::unordered_map<u64, std::pair<recipe, u32>> variants;
         for (const recipe &r : p.recipes)
-            if (!r.wire && is_long(r.ps)) {
+            if (!r.wire && (general_first || is_long(r.ps))) {
                 const recipe any = general_of(r);
                 if (const u64 key = any.key(); key != r.key()) ++variants.try_emplace(key, any, 0u).first->second.second;
             }
@@ -1298,7 +1354,7 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     const std::lock_guard held(p.lock);
     if (!p.known.insert(r.key()).second) return;
     if (open_states) note_targets(r, outputs_of(ps));
-    else if (has_general(ps)) note_long_state(r);
+    else if (is_long(ps)) note_long_state(r);
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
         if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
@@ -1372,7 +1428,7 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
     return got;
 }
 
-VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &vs, const X::shader &ps, bool soon) {
+VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &vs, const X::shader &ps, bool soon, u64 cost) {
     if (!pack || general.wire) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
     const u64 key = general.key();
@@ -1399,7 +1455,11 @@ VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &
     const u32 unblended = unblended_of(general);
     const std::lock_guard held(p.lock);
     if (!p.pending.insert(key).second) return VK_NULL_HANDLE;
-    if (soon) p.queue_of(key, false).push_front({general, key, pass, unblended, true});
+    if (p.weighed && cost) {
+        shader_pack::job j{general, key, pass, unblended, true};
+        j.weight = p.weight_of(general, cost), j.drawn = batch_number;
+        p.put(p.queue_of(key, false), j, place::FRONT);
+    } else if (soon) p.queue_of(key, false).push_front({general, key, pass, unblended, true});
     else p.queue_of(key, false).push_back({general, key, pass, unblended});
     ++general_asked;
     p.changed.notify_all();
@@ -1555,7 +1615,9 @@ void xenos_renderer::build_exports_ahead() {
         p.ahead_shaders.try_emplace(vs->hash, shader_pack::packed_shader{false, vs->words});
         recipe r{};
         r.vs = vs->hash;
-        shader_pack::put(p.queue_of(key, false), {r, key, VK_NULL_HANDLE, 0, true, false, false, false, EXPORT}, place::BEHIND);
+        shader_pack::job j{r, key, VK_NULL_HANDLE, 0, true, false, false, false, EXPORT};
+        if (p.weighed) j.weight = ~u64{0};
+        shader_pack::put(p.queue_of(key, false), j, place::BEHIND);
         ++queued;
     }
     if (!queued) return;
@@ -1575,8 +1637,8 @@ void xenos_renderer::note_scene(size_t commands) {
 
 void xenos_renderer::build_ahead() {
     if (!early.fresh.load(std::memory_order_acquire) || !pack) return;
-    static const bool on = wants_programs();
-    if (on) build_exports_ahead();
+    static const bool on = wants_programs(), exports = wants_exports();
+    if (exports) build_exports_ahead();
     if (open_states && on) return build_open_ahead();
     shader_pack &p = *pack;
     std::vector<decltype(early.to_build)::value_type> some;
@@ -1785,6 +1847,11 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     const VkRenderPass pass = pass_for(color, r.msaa);
     if (!pass) return VK_NULL_HANDLE;
     const u32 unblended = unblended_of(r);
+    const u64 cost = p.weighed ? interp_estimate(c) : 0;
+    // Its program's general variant is asked for in front, and its own behind all others (general_first).
+    const bool behind = p.weighed && general_first && has_general(*c.ps) && general_of(r).key() != key;
+    if (behind && !pipelines.count(general_of(r).key()))
+        if (const VkPipeline made = pack_general(general_of(r), *c.vs, *c.ps, false, cost)) pipelines[general_of(r).key()] = made;
     {
         const std::lock_guard held(p.lock);
         // Its shaders' words for the threads' modules (kept in the pack's file with them).
@@ -1792,7 +1859,12 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
             if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
         if (!fast_linking) {
             p.pending.insert(key);
-            p.put(p.queue_of(key, false), {r, key, pass, unblended, true}, where);
+            if (behind) p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
+            else {
+                shader_pack::job j{r, key, pass, unblended, true};
+                if (p.weighed) j.weight = p.weight_of(r, cost), j.drawn = batch_number;
+                p.put(p.queue_of(key, false), j, where);
+            }
         } else if (fast_linking == 1 && open_states != 2) {
             p.pending.insert(key);
             p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
@@ -1814,6 +1886,27 @@ VkPipeline xenos_renderer::pack_built(u64 key) {
     pack->built.erase(found);
     ++pack_hits;
     return made;
+}
+
+void xenos_renderer::pack_weigh() {
+    if (batch_interpreted.empty()) return;
+    // XBOX360_PIPELINE_TIMES=1: what the interpreter likely spent on this batch, and on which few.
+    static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
+    if (each) {
+        u64 all = 0;
+        std::vector<std::pair<u64, u64>> most;
+        for (const auto &[key, cost] : batch_interpreted) all += cost, most.push_back({cost, key});
+        std::ranges::sort(most, std::greater{});
+        char stamp[16];
+        wall_stamp(stamp);
+        std::fprintf(stderr, "[xenos interpreted] %s batch %llu: %zu pipelines' draws, %.1f M units, the most %.1f M, first 4 %.1f M\n", stamp, static_cast<unsigned long long>(batch_number),
+                     most.size(), all / 1e6, most[0].first / 1e6, std::accumulate(most.begin(), most.begin() + std::min<size_t>(4, most.size()), 0.0, [](double a, const auto &m) { return a + m.first / 1e6; }));
+    }
+    if (pack && pack->weighed) {
+        const std::lock_guard held(pack->lock);
+        pack->weigh(batch_interpreted, batch_number);
+    }
+    batch_interpreted.clear();
 }
 
 u64 xenos_renderer::pack_builds() const { return pack ? pack->builds.load(std::memory_order_acquire) : 0; }
@@ -1873,6 +1966,7 @@ bool xenos_renderer::interp_queue(const recipe &state, bool ahead, place where) 
     const std::lock_guard held(p.lock);
     if (!p.pending.insert(key).second) return false;
     shader_pack::job j{state, key, pass, unblended, ahead, true};
+    if (ahead) j.weight = ~u64{0};
     if (p.queues.size() <= p.lanes) return false; // the interpreter off when the pack opened
     auto &queue = p.queue_of(key, true);
     if (ahead) p.put(queue, j, where);

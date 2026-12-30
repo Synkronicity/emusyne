@@ -359,7 +359,13 @@ private:
     // 3 every program's and nothing else, 4 that for half of all recipes.
     static constexpr size_t GENERAL_STEPS = 200;
     static int general_mode();
-    static bool has_general(const XBOX360::XENOS::shader &ps) { return general_mode() && ps.program.steps.size() >= GENERAL_STEPS; }
+    static bool is_long(const XBOX360::XENOS::shader &ps) { return ps.program.steps.size() >= GENERAL_STEPS; }
+    bool has_general(const XBOX360::XENOS::shader &ps) const { return general_mode() && (general_first || is_long(ps)); }
+    // Where every pipeline is built whole, with the interpreter to draw meanwhile: every pair of programs draws with its general
+    // variant first, and its others are built behind, a thread at a time while pictures come. Of 320 s of compiling that Rise of the
+    // Tomb Raider's opening film asked for within its 50 s, 75 were for the first variant of each of its 418 pairs, the rest for
+    // others of the same; the six threads at it held a 15 W laptop's GPU at half its rate besides. XBOX360_GENERAL_FIRST=0: the long ones alone.
+    bool general_first{};
     static recipe general_of(recipe r) {
         r.depth_export &= ~(CONSTANTS_BOUNDED | GUARDS_KNOWN | EARLY_TESTS);
         r.fetches = {};
@@ -368,7 +374,7 @@ private:
     }
     u64 general_asked{}, general_draws{}, general_waits{}, general_waits_ns{};
     // That variant where the compile threads have built it; asked for, behind what draws wait for, where they do not know it.
-    VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false);
+    VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false, u64 cost = 0);
     // With fast_linking its halves alone, the pipeline linked of them at the draw.
     void general_halves(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // With fast_linking a general variant costs two halves, so every program may have one, not the long ones alone: its next
@@ -788,6 +794,12 @@ private:
     // The sizes a draw's two programs fit (as an interpreter's recipe holds them): both of the size that runs every program where
     // either is not known yet.
     std::array<u32, 2> interp_sizes(const XBOX360::XENOS::render_command &c);
+    // What the interpreter will likely take over a draw, in those units: one that fills its scissor (a quad, a pass without depth
+    // test) its every pixel, an object of a scene, as they go, a sixty-fourth of them.
+    u64 interp_estimate(const XBOX360::XENOS::render_command &c);
+    std::unordered_map<u64, u64> batch_interpreted; // this batch's, by the key of the pipeline the draws wait for (pack_weigh)
+    void pack_weigh();
+    std::vector<u8> was_interpreted; // each command of the batch (XBOX360_RENDER_TIMES=3)
     // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
     // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
     // pack's compile threads have not built yet is left to them (queued first where new), null
@@ -1712,6 +1724,9 @@ public:
         const char *e = test_env("XBOX360_SHADERS_AHEAD");
         return e ? *e != '0' : open_states != 0;
     }
+    // Or the memory exports among them alone, few and the ones a batch has to wait for: 1.3 and 0.4 s in Rise of the Tomb Raider's
+    // first start, the compile threads busy beside.
+    [[nodiscard]] bool wants_exports() const { return wants_programs() || (general_first && !test_env("XBOX360_SHADERS_AHEAD")); }
     // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
     bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;

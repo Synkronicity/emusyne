@@ -80,7 +80,7 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         present_sequence = published_sequence = 0;
         flips_wanted.clear();
     }
-    if (const char *scan = test_env("XBOX360_SHADER_SCAN"); scan ? scan[0] != '0' : worker->settled_renderer().wants_programs())
+    if (const char *scan = test_env("XBOX360_SHADER_SCAN"); scan ? scan[0] != '0' : worker->settled_renderer().wants_exports())
         program_watcher.start(core, worker->settled_renderer());
     cp_core.start("Xenos command processor");
     return true;
