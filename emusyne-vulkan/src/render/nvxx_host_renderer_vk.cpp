@@ -324,14 +324,14 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     // A command that writes no colour has no colour target, whatever its colour offset says: the Xbox
     // kernel's boot animation draws its shadow maps with the offset left at 0.
     std::vector<u32> first_layout;
-    // The zetas outside compressed tiles this batch writes (note_recorded): pending, for reads of their memory.
+    // The zetas this batch writes that reads of their memory wait for (note_recorded).
     std::vector<std::pair<u32, pending_zeta>> written_zetas;
     const auto note_zeta = [&](const NVxx::graphics::render_command &command, const NVxx::graphics::surface_t &state,
                                const NVxx::graphics::draw_capture_t *draw) {
         const bool writes = draw ? (draw->rs.depth_test_enable && draw->rs.depth_mask) ||
                                        (draw->rs.stencil_test_enable && draw->rs.stencil_write_mask)
                                  : std::holds_alternative<NVxx::graphics::clear_capture_t>(command) && (state.clear_flags & 3);
-        if (!writes || !gpu.zeta_stores.load(std::memory_order_relaxed) || !(state.format >> 4 & 3) || gpu.pfb.tiles.compressed_zeta(state.zeta_offset)) return;
+        if (!writes || !gpu.stores_zeta(state)) return;
         if (state.type != 1) {
             static bool reported = false;
             if (!reported) std::fprintf(stderr, "[nvxx] a swizzled zeta's memory does not get its depths (unmodelled)\n");
@@ -711,7 +711,7 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
             zeta_current.insert(zeta->first);
         }
         // A 32-bit color format reads its words; linear Y16 (35h) reads their halves.
-        return layout.linear && !layout.cube && (NVxx::texel_bytes(color) == 4 || color == 0x35) &&
+        return layout.linear && !layout.cube && ((NVxx::texel_bytes(color) == 4 && color != 0x36) || color == 0x35) &&
                layout.pitch == zeta->second.pitch;
     };
     struct stage_check {

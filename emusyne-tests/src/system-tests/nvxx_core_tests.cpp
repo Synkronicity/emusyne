@@ -711,7 +711,7 @@ void fixed_function() {
     send(0x1080, {0.1f, 0.1f, 0.1f, 0.5f, 0.25f, 0.0f, 0.25f, 0.25f, 0.25f});
     send(0x0a10, {0.05f, 0.05f, 0.05f});                    // emission + scene ambient
     send(0x03b4, {0.5f});                                   // material alpha
-    send(0x09e0, {-0.7314f, -2.631f, 2.899f, -0.5364f, -2.117f, 2.581f});
+    send(0x09e0, {-0.7314f, -2.631f, 2.8996f, -0.5364f, -2.117f, 2.5806f}); // both curves 1 at 1
     send_word(0x02a8, 0x00ff8040);                          // fog colour, red in the low byte
     std::array<std::array<float, 4>, 16> attributes{};
     for (auto &attribute : attributes) attribute = {0, 0, 0, 1};
@@ -733,6 +733,28 @@ void fixed_function() {
     send_word(0x0294, 0x20001);
     v = NVxx::run_fixed_function(state, constants, attributes);
     require(near(v.diffuse[0], 0.65f) && near(v.specular[0], 0.25f) && near(v.specular[2], 0.25f) && v.specular[3] == 0.2f, "ff", "specular on and separate, with its alpha");
+    // The highlight's curve (x + k0) / (k1 x + k2) of the cosine, a console's; and a local light's under the same viewer
+    // at infinity, whose half vector is the light's own direction: the second curve, of the cosine's square.
+    attributes[2] = {0.6f, 0, 0.8f, 1};
+    v = NVxx::run_fixed_function(state, constants, attributes);
+    require(near(v.specular[0], 0.25f * (0.8f - 0.7314f) / (-2.631f * 0.8f + 2.8996f)), "ff", "the highlight's curve");
+    {
+        const NVxx::fixed_function_state infinite = state;
+        send_word(0x03bc, 8);                                // light 1, local
+        send(0x1080 + 0x5c, {1, 2, 13, 1, 0, 0});            // 10 above the vertex, no attenuation
+        v = NVxx::run_fixed_function(state, constants, attributes);
+        require(near(v.specular[0], 0.25f * (0.64f - 0.5364f) / (-2.117f * 0.64f + 2.5806f)), "ff", "a local light's highlight");
+        send(0x17e0, {0, 0, -1});                            // the light straight ahead: no half vector left
+        v = NVxx::run_fixed_function(state, constants, attributes);
+        require(v.specular[0] == 0, "ff", "the eye direction");
+        // A spot whose cone has no width lights what is in it.
+        send_word(0x03bc, 12);
+        send(0x1080 + 0x40, {0, 0, 1, 0, 0, std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
+        v = NVxx::run_fixed_function(state, constants, attributes);
+        require(near(v.diffuse[0], 0.15f + 0.4f), "ff", "a cone of no width");
+        state = infinite;
+    }
+    attributes[2] = {0, 0, 1, 1};
     send_word(0x0314, 0);
     v = NVxx::run_fixed_function(state, constants, attributes);
     require(v.diffuse == attributes[3] && v.specular == attributes[4], "ff", "unlit: the vertex's colours");
@@ -768,6 +790,29 @@ void fixed_function() {
         require(near(NVxx::fog_register(fog, 100)[3], 0.5025f) && NVxx::fog_register(fog, 1000)[3] == 0, "ff", "linear fog at 100 and 1000");
         fog.fog_coefficients = {1, 1, 0};
         require(NVxx::fog_register(fog, -inf)[3] == 1, "ff", "a program's fog of minus infinity is clear (linear, k0 = k1 = 1)");
+        // What a console shows of each curve, in 255ths, multiplier -1/60, at distances -24, -12, 0, 12 and 24.
+        const struct { u32 mode; float bias; int at[5]; } shown[] = {
+            {0x2601, 1.375f, {197, 146, 95, 44, 0}}, {0x2601, 1.625f, {255, 210, 159, 108, 57}},
+            {0x804, 1.375f, {0, 44, 95, 44, 0}},     {0x804, 1.625f, {57, 108, 159, 108, 57}},
+            {0x800, 1.375f, {255, 255, 65, 7, 0}},   {0x800, 1.625f, {255, 255, 255, 112, 12}},
+            {0x801, 1.375f, {47, 225, 181, 25, 0}},  {0x801, 1.625f, {0, 24, 179, 226, 48}},
+            {0x802, 1.375f, {12, 110, 65, 7, 0}},    {0x802, 1.625f, {0, 7, 64, 112, 12}},
+            {0x803, 1.375f, {47, 225, 181, 25, 0}},  {0x803, 1.625f, {0, 24, 179, 226, 48}}};
+        for (const auto &c : shown) {
+            fog.fog_mode = c.mode;
+            fog.fog_coefficients = {c.bias, -1 / 60.f, 0};
+            for (int i = 0; i < 5; ++i)
+                require(std::fabs(NVxx::fog_register(fog, static_cast<float>(i * 12 - 24))[3] * 255 - c.at[i]) < 2.5f, "ff", "a console's fog curve");
+        }
+        // A multiplier of 0 makes 0 of an infinity in the exponential modes, not of a quiet NaN, and not in the linear ones.
+        fog.fog_coefficients = {1.375f, 0, 0};
+        for (u32 mode : {0x800u, 0x801u, 0x802u, 0x803u}) {
+            fog.fog_mode = mode;
+            require(NVxx::fog_register(fog, inf) == NVxx::fog_register(fog, 0), "ff", "an infinity times 0");
+            require(NVxx::fog_register(fog, nan)[3] == (mode == 0x800 ? 1 : 0), "ff", "a quiet NaN times 0");
+        }
+        fog.fog_mode = 0x2601;
+        require(NVxx::fog_register(fog, inf)[3] == 1, "ff", "an infinity times 0, linear");
     }
     state.specular = false;
     state.light_model = 0;
@@ -811,7 +856,7 @@ void fixed_function() {
     send(0x09c0, {2.0f, -0.1f, 0.0f});
     send(0x09d0, {0, 0, 1, 0});
     v = NVxx::run_fixed_function(state, constants, attributes);
-    require(near(v.fog[3], 0.7f), "ff", "linear fog factor");
+    require(near(NVxx::fog_factor(state, v.fog[3]), 0.7f), "ff", "linear fog factor");
     send_word(0x029c, 0x2601);
     send_word(0x02a0, 2);
     send(0x09d0, {0, 0, 1, 5});
@@ -1286,6 +1331,30 @@ void visibility_reports(const NVxx::chip &model) {
     };
     require(!recorded(1u << 16, 186) && !recorded(5, 4u << 16) && recorded(1u << 16, 1u << 16 | 186) == 2, model.name,
             "a draw and a clear with an empty surface clip record nothing, with one pixel both");
+
+    // A specular color of four floats and the skinning weights go to their attributes.
+    for (u32 i = 0; i < 4; ++i) b.gpu.pgraph_method(0, 0x1570 + i * 4, std::bit_cast<u32>(0.25f * static_cast<f32>(i)));
+    b.gpu.pgraph_method(0, 0x16a0, std::bit_cast<u32>(0.75f));
+    b.gpu.pgraph_method(0, 0x16a4, std::bit_cast<u32>(0.5f));
+    require(b.gpu.pgraph.imm_value[4] == std::array<f32, 4>{0, 0.25f, 0.5f, 0.75f} &&
+                b.gpu.pgraph.imm_value[1] == std::array<f32, 4>{0.75f, 0.5f, 0, 1},
+            model.name, "a specular color of four floats, two skinning weights");
+
+    // The first window clip rectangle's bounds go to all eight; another's stay its own.
+    for (u32 r = 0; r < 8; ++r) {
+        b.gpu.pgraph_method(0, 0x02c0 + r * 4, 0x02000100 + r);
+        b.gpu.pgraph_method(0, 0x02e0 + r * 4, 0x03000200 + r);
+    }
+    const auto &raster = b.gpu.pgraph.raster;
+    const bool own = raster.window_clip_horizontal[3] == 0x02000103 && raster.window_clip_vertical[7] == 0x03000207;
+    b.gpu.pgraph_method(0, 0x02c0, 0x00100000);
+    b.gpu.pgraph_method(0, 0x02e0, 0x00200000);
+    b.gpu.pgraph_method(0, 0x02c4, 0x00080008);
+    require(own && raster.window_clip_horizontal[0] == 0x00100000 && raster.window_clip_horizontal[1] == 0x00080008 &&
+                raster.window_clip_horizontal[7] == 0x00100000 && raster.window_clip_vertical[1] == 0x00200000,
+            model.name, "the first window clip rectangle sets all eight");
+    b.gpu.pgraph_method(0, 0x02c0, 0x0fff0000);
+    b.gpu.pgraph_method(0, 0x02e0, 0x0fff0000);
 
     // A renderer drawing on its own thread: the report waits for the batch holding it, then takes
     // the count the renderer published for it.
@@ -1786,9 +1855,28 @@ void mixed_primitives(const NVxx::chip &model) {
         for (u32 index : indices) b.gpu.pgraph_method(0, 0x1808, index);
         b.gpu.pgraph_method(0, 0x17fc, 0);
     };
+    // A flat quad's halves both take the quad's last vertex, the first one of a quad in order from the vertex three before it
+    // (nvxx.vert), and cover it once, wound alike.
+    for (const u32 prim : {8u, 9u})
+        for (const auto [first, flat] : {std::pair{true, NVxx::flat_quads::cut}, {false, NVxx::flat_quads::cut},
+                                         {true, NVxx::flat_quads::in_order}, {false, NVxx::flat_quads::in_order}}) {
+            const auto x = [&](u32 v) { return prim == 8 ? static_cast<int>(v / 4 * 2 + (v % 4 == 1 || v % 4 == 2)) : static_cast<int>(v / 2); };
+            const auto y = [&](u32 v) { return prim == 8 ? static_cast<int>(v % 4 >= 2) : static_cast<int>(v % 2); };
+            std::vector<u32> provoking;
+            int area = 0;
+            bool alike = true;
+            NVxx::primitive_faces(prim, prim == 8 ? 8 : 6, first, flat, [&](u32 a, u32 c1, u32 c2, u32 from) {
+                const int twice = (x(c1) - x(a)) * (y(c2) - y(a)) - (x(c2) - x(a)) * (y(c1) - y(a));
+                alike = alike && (twice > 0) == (prim == 8) && (from == a || from == c1 || from == c2);
+                area += std::abs(twice);
+                provoking.push_back(flat == NVxx::flat_quads::in_order && from % 2 == 0 ? from + 3 : from);
+            });
+            require(alike && area == 4 && provoking == (prim == 8 ? std::vector<u32>{3, 3, 7, 7} : std::vector<u32>{3, 3, 5, 5}),
+                    model.name, "a flat quad's color is its last vertex's, over both halves");
+        }
     // Each triangle as the renderer emits it: its provoking vertex first.
     const auto emit = [](u32 prim, const std::vector<u32> &vertices, bool first, std::vector<u32> &out) {
-        NVxx::primitive_faces(prim, static_cast<u32>(vertices.size()), first, [&](u32 a, u32 c1, u32 c2, u32 provoking) {
+        NVxx::primitive_faces(prim, static_cast<u32>(vertices.size()), first, NVxx::flat_quads::none, [&](u32 a, u32 c1, u32 c2, u32 provoking) {
             if (provoking == c1) out.insert(out.end(), {vertices[c1], vertices[c2], vertices[a]});
             else if (provoking == c2) out.insert(out.end(), {vertices[c2], vertices[a], vertices[c1]});
             else out.insert(out.end(), {vertices[a], vertices[c1], vertices[c2]});
@@ -2065,14 +2153,18 @@ void luminance_textures() {
             "textures", "swizzled Y16 decodes as well");
     // Where the device samples 16-bit images, Y16 keeps its words: linear rows at their pitch, swizzled in rows.
     u8 kept[32];
-    require(NVxx::decode_y16_words(true, 6, wide, 2, 2, kept) &&
+    require(NVxx::decode_words(1, true, 6, wide, 2, 2, kept) &&
                 std::memcmp(kept, "\x00\x00\xff\xff\x80\x80\x7f\x00", 8) == 0,
             "textures", "linear Y16 keeps its words, rows at their pitch");
     u8 order[32];
     for (u32 m = 0; m < 16; ++m) order[m * 2] = static_cast<u8>(m), order[m * 2 + 1] = 0xa0;
-    require(NVxx::decode_y16_words(false, 0, order, 4, 4, kept) && kept[1 * 2] == 1 && kept[4 * 2] == 2 && kept[2 * 2] == 4 &&
+    require(NVxx::decode_words(1, false, 0, order, 4, 4, kept) && kept[1 * 2] == 1 && kept[4 * 2] == 2 && kept[2 * 2] == 4 &&
                 kept[15 * 2] == 15 && kept[15 * 2 + 1] == 0xa0,
             "textures", "swizzled Y16 keeps its words, in rows");
+    require(NVxx::texture_words(0x36) == 2 && NVxx::texture_words(0x33) == 2 && NVxx::texture_words(0x06) == 0 &&
+                NVxx::linear_format(0x36) && !NVxx::linear_format(0x33) && NVxx::texel_bytes(0x33) == 4 &&
+                NVxx::decode_words(2, false, 0, order, 2, 2, kept) && kept[0] == 0 && kept[2] == 1 && kept[4] == 2 && kept[14] == 7,
+            "textures", "YB16_YA16 keeps two words a texel");
     stage.format = 0x06613229u; // SZ_Y16, 64x64, one level
     require(NVxx::layout_of(stage).level_bytes(0) == 64 * 64 * 2, "textures", "Y16 takes two bytes a texel");
 }

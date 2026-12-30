@@ -18,8 +18,9 @@ layout(location=7) noperspective in float v_q;
 float v_w;
 #define v_diffuse (q_diffuse*v_w)
 #define v_specular (q_specular*v_w)
-// The fog factor between 0 and 1 here, per pixel (nvxx_vertex.glsl nvxx_fog_register).
-#define v_fog clamp(q_fog*v_w, 0.0, 1.0)
+// The fog factor between 0 and 1 here, per pixel (nvxx_vertex.glsl nvxx_fog_register), by the draw's curve over the term.
+vec4 fog_here();
+#define v_fog fog_here()
 #define v_tex0 (q_tex0*v_w)
 #define v_tex1 (q_tex1*v_w)
 #define v_tex2 (q_tex2*v_w)
@@ -145,6 +146,17 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 #else
 #define draw_bits() SPEC_ALPHA_TEST
 #endif
+// (fixed_function.h fog_curve; linear_abs has its bias less 1 and its multiplier's sign in the draw's state)
+#define fog_curves() (((SPECIALIZED==0u?sw(63u):SPEC_ALPHA_TEST)>>17)&7u)
+vec4 fog_here(){
+    vec4 fog=q_fog*v_w;const uint curve=fog_curves();
+    if(curve==4u)fog.w=abs(fog.w)>1e25?1.0:uintBitsToFloat(sw(85u))+uintBitsToFloat(sw(86u))*abs(fog.w);
+    else if(curve!=0u){
+        const float t=clamp(fog.w,-16.0,16.0);
+        fog.w=exp2(curve==1u?16.0*min(t,0.0):curve==2u?-32.0*t*t:-16.0*abs(t));
+    }
+    return clamp(fog,0.0,1.0);
+}
 #define biased() ((draw_bits()&0x200u)!=0u)
 #define signed_blend() ((draw_bits()&0x400u)!=0u)
 #ifdef NVXX_READS_TARGET
@@ -158,6 +170,7 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 // A step of a glow's or a blur's chain between pictures at the card's size (flag bit 25), in pipelines of its own.
 #define console_step() ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x10000u)!=0u)&&(pc.flags&0x2000000u)!=0u)
 // A cube map with a border of its own (stage_border), in pipelines of its own, so no other cube map carries the work.
+#define worded() (SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x100000u)!=0u)
 #define bordered(s) ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x8000u)!=0u)&&(tex_info(s).z&0x200000u)!=0u)
 // A stage read through the nearest filter (tex_info bit 24; snapped() says the draw has one): the card picks the texel
 // whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
@@ -221,7 +234,8 @@ vec2 cube_2d_coord(vec3 p) {
     if(a.y>=a.z)return vec2(p.x,p.y>=0.0?-p.z:p.z)/a.y;
     return vec2(p.z>=0.0?p.x:-p.x,p.y)/a.z;
 }
-float sign3(float x){x*=255.0;return x>=128.0?(x-256.0)/127.0:x/127.0;}
+// A byte read as a signed one, x/127. One the filter blended is rounded first: between 7Fh and 80h it turns negative halfway.
+float sign3(float x){x*=255.0;return x>=127.5?(x-256.0)/127.0:x/127.0;}
 // A dot-product stage's input texel, expanded per SET_DOT_RGBMAPPING: 0 as is, 1 Direct3D's
 // (x-128)/127, 2 OpenGL's signed bytes as (2x+1)/255, 3 NVIDIA's signed bytes as x/127. The HILO
 // mappings (4-7) read the texel's word as two 16-bit values, HI its upper half, alpha and red, and
@@ -229,16 +243,24 @@ float sign3(float x){x*=255.0;return x>=128.0?(x-256.0)/127.0:x/127.0;}
 // ones, Direct3D's, OpenGL's and NVIDIA's as 1-3 for bytes, on the unit hemisphere, the third
 // sqrt(1 - HI^2 - LO^2).
 float sign1(float x){x*=255.0;return (x-128.0)/127.0;}
-float sign2(float x){x*=255.0;return x>=128.0?(x-255.5)/127.5:(x+0.5)/127.5;}
-// A Y16 texel (32h swizzled, 35h linear: one 16-bit word, the zeta read as Y16 among them) enters a dot product as the
-// bytes A = R = FFh, G = the word's high byte and B its low one, so a constant x term carries an offset and the y and z
-// terms the depth (Midtown Madness 3's headlight cones, light offset x 1 + ray x depth, and its fog row).
-vec4 dot_texel(vec4 c,uint s){
+float sign2(float x){x*=255.0;return x>=127.5?(x-255.5)/127.5:(x+0.5)/127.5;}
+// A Y16 texel (32h swizzled, 35h linear: one 16-bit word, the zeta read as Y16 among them) is filtered whole and then shown as
+// the bytes A = R = FFh, G = the word's high byte and B its low one, so in a dot product a constant x term carries an offset
+// and the y and z terms the depth (Midtown Madness 3's headlight cones, light offset x 1 + ray x depth, and its fog row). One
+// of YB16_YA16 (33h, 36h) has YA's bytes in G and B, YB's in A and R. m: the channels read signed, of a signed word each.
+uint word_of(float v,bool is_signed){return is_signed?uint(int(round(v*32767.0)))&0xffffu:uint(round(clamp(v,0.0,1.0)*65535.0));}
+float word_byte(uint b,bool is_signed){return is_signed?max(sign3(float(b)/255.0),-1.0):float(b)/255.0;}
+vec4 word_texel(vec4 c,uint s,uint m){
     uint f=tex_info(s).w;
-    if(f!=0x32u&&f!=0x35u)return c;
-    uint w=uint(round(clamp(c.r,0.0,1.0)*65535.0));
-    return vec4(1.0,float(w>>8u)/255.0,float(w&255u)/255.0,1.0);
+    bool pair=f==0x33u||f==0x36u;
+    if(!pair&&f!=0x32u&&f!=0x35u)return c;
+    bvec4 g=bvec4((m&1u)!=0u,(m&2u)!=0u,(m&4u)!=0u,(m&8u)!=0u);
+    return vec4(word_byte(pair?word_of(c.r,g.r)&255u:255u,g.r),word_byte(word_of(c.g,g.g)>>8u,g.g),
+                word_byte(word_of(c.b,g.b)&255u,g.b),word_byte(pair?word_of(c.a,g.a)>>8u:255u,g.a));
 }
+// The byte, over 255, that a channel the filter read as signed came from. (80h and 81h both read as -1: taken as 80h.)
+float byte_of(float v){return v<=-1.0?128.0/255.0:v<0.0?v*(127.0/255.0)+256.0/255.0:v*(127.0/255.0);}
+vec4 bytes_of(vec4 c,uint m){return vec4((m&1u)!=0u?byte_of(c.r):c.r,(m&2u)!=0u?byte_of(c.g):c.g,(m&4u)!=0u?byte_of(c.b):c.b,(m&8u)!=0u?byte_of(c.a):c.a);}
 vec3 dot_input(vec4 c,uint mapping){
     if(mapping==1u)return vec3(sign1(c.r),sign1(c.g),sign1(c.b));
     if(mapping==2u)return vec3(sign2(c.r),sign2(c.g),sign2(c.b));
@@ -559,7 +581,7 @@ float pixel_w(){
     return w>0.0?w:v_w;
 }
 #else
-#define pixel_w() v_w
+#define pixel_w() ((pc.flags&0x20000000u)!=0u?v_w/gl_FragCoord.w:v_w) // (nvxx.vert: bit 29)
 #endif
 
 void main(){
@@ -586,13 +608,18 @@ void main(){
     // neighbours outside the triangle, whose depth can be anything (Intel's), and one culled before its texture
     // coordinates are used leaves the pixel a level at random (Tomb Raider: Legend's and Kung Fu Chaos's edges).
     // Where the rasteriser clips nothing by depth (range_by_pixel), the pixel's own z, v_line, for a gl_FragCoord.z that
-    // may come clamped; a w-buffer's draws, whose range is of w, stay between the near and far planes by it too, as
-    // the rasteriser's clip kept them (Brothers in Arms: Earned in Blood, a wall between the eye and the near plane).
+    // may come clamped; a w-buffer's draws, whose range is of w, stay behind the near plane by it too (Brothers in Arms: Earned
+    // in Blood, a wall between the eye and the near plane), and are drawn past the far one.
+    // (AMD's w-buffer draws have the near plane cut by nvxx.vert: a pixel before it would be shaded for nothing.)
+#ifdef NVXX_W_PLANE
+    const bool by_pixel=false;
+#else
     const bool by_pixel=(pc.flags&0x400000u)!=0u;
+#endif
 #ifdef NVXX_WRITES_DEPTH
     if(by_pixel&&(pc.flags&4u)!=0u){
         const float unit=1.0/pc.depth_scale;
-        culled=depth<pc.clip_min||depth>pc.clip_max||v_line<-unit||v_line>1.0+max(unit,9.5367431640625e-7);
+        culled=depth<pc.clip_min||depth>pc.clip_max||v_line<-unit;
     }else
 #endif
     {
@@ -619,25 +646,29 @@ void main(){
 #endif
     if(culled)discard;
 #ifdef NVXX_WRITES_DEPTH
-    // DOT_ZW (mode 10, after a DOT_PRODUCT stage) replaces the depth: the stage before's dot product
-    // over this one's, z/w, 1 where w is 0, clamped into the buffer's range (Direct3D's texm3x2depth,
-    // as documentation: outside it the result is undefined).
+    // DOT_ZW (mode 10, after a DOT_PRODUCT stage) replaces the depth: the stage before's dot product over this one's, z/w, in the
+    // depth buffer's own units (0 to FFFFFFh in a 24-bit one). A negative one is stored as the greatest, as is one past it; where
+    // w is 0, too.
     for(uint st=1u;st<4u;++st)if(((stage_program()>>(st*5u))&31u)==10u){
-        float w=dots[st];gl_FragDepth=w==0.0?1.0:clamp(dots[st-1u]/w,0.0,1.0);
+        float w=dots[st],z=w==0.0?-1.0:dots[st-1u]/w/pc.depth_scale;gl_FragDepth=z>=0.0&&z<1.0?z:1.0;
     }
 #endif
-    // Alpha kill (TEX_CONTROL0 bit 2) culls the fragment where a stage's texel has no alpha; a colour
-    // key (bits 1:0, SET_COLOR_KEY_COLOR) matched under the stage's channels clears the texel's alpha
-    // (1), the whole texel (2) or culls the fragment (3).
+    // A colour key (TEX_CONTROL0 bits 1:0, SET_COLOR_KEY_COLOR) matched under the stage's channels clears the texel's alpha
+    // (1), the whole texel (2) or culls the fragment (3); alpha kill (bit 2) then culls it where the texel's alpha, rounded to
+    // its byte, is 0.
     if(SPECIALIZED!=1u||SPEC_KEY_MODES!=0u)for(uint st=0u;st<4u;++st){
         uint ctl=(key_modes()>>(st*4u))&7u;
-        if((ctl&4u)!=0u&&t[st].a==0.0)discard;
-        if((ctl&3u)==0u)continue;
-        uvec4 c=uvec4(clamp(t[st],0.0,1.0)*255.0+0.5);
-        uint argb=(c.a<<24)|(c.r<<16)|(c.g<<8)|c.b,mask=sw(132u+(4u+st));
-        if((argb&mask)!=(sw(132u+(st))&mask))continue;
-        if((ctl&3u)==3u)discard;
-        if((ctl&3u)==1u)t[st].a=0.0;else t[st]=vec4(0);
+        if(ctl==0u)continue;
+        const uint read_signed=signed_channels(st);
+        if((ctl&3u)!=0u){
+            uvec4 c=uvec4(clamp(read_signed!=0u?bytes_of(t[st],read_signed):t[st],0.0,1.0)*255.0+0.5);
+            uint argb=(c.a<<24)|(c.r<<16)|(c.g<<8)|c.b,mask=sw(132u+(4u+st));
+            if((argb&mask)==(sw(132u+(st))&mask)){
+                if((ctl&3u)==3u)discard;
+                if((ctl&3u)==1u)t[st].a=0.0;else t[st]=vec4(0);
+            }
+        }
+        if((ctl&4u)!=0u&&abs(t[st].a)<((read_signed&8u)!=0u?0.5/127.0:0.5/255.0))discard;
     }
 #ifdef NVXX_TARGET_BLEND
     uint ds=(pc.flags>>11)&3u;

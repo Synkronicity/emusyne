@@ -105,6 +105,25 @@ std::string inspect_save(const char *dir, u32 count, long long last) {
     return "frames " + written;
 }
 
+// Every command of a capture in words, a line or more each, with no GPU: what a set of captures uses is found by text.
+i32 inspect_list(i32 argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s inspect-list <capture.nvxf>\n", argv[0]);
+        return 2;
+    }
+    std::string error;
+    const auto frames = NVxx_inspector::load(argv[2], error);
+    if (frames.empty()) { fprintf(stderr, "inspect-list: %s\n", error.c_str()); return 1; }
+    for (const auto &frame : frames) {
+        u64 number = 0;
+        for (const auto &batch : frame->batches)
+            for (u32 c = batch.first; c < batch.end; ++c, ++number)
+                printf("frame %llu #%llu %s\n", static_cast<unsigned long long>(frame->number), static_cast<unsigned long long>(number),
+                       NVxx::inspect::describe(batch.work->commands[c]).c_str());
+    }
+    return 0;
+}
+
 i32 inspect_vertices(i32 argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s inspect-vertices <capture.nvxf> <command> [frame]\n", argv[0]);
@@ -134,7 +153,7 @@ i32 inspect_vertices(i32 argc, char **argv) {
             }
             // The faces, as the records each takes, each part with its own primitive.
             const auto faces = [&](u32 from, u32 n, u32 prim) {
-                NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+                NVxx::primitive_faces(prim, n, true, NVxx::flat_quads::none, [&](u32 a, u32 b, u32 c, u32) {
                     printf("face %u %u %u\n", draw->record(from + a), draw->record(from + b), draw->record(from + c));
                 });
             };
@@ -204,7 +223,8 @@ i32 inspect_geometry(i32 argc, char **argv) {
                     for (u32 k = 0; k < 4; ++k) printf(" %.9g", row(8 + r, k));
                 f32 fog_low = 1e30f, fog_high = -1e30f;
                 for (u32 record = first; record < first + records; ++record) {
-                    const f32 factor = NVxx_renderer::transform_vertex(*draw, record).fog[3];
+                    const f32 term = NVxx_renderer::transform_vertex(*draw, record).fog[3];
+                    const f32 factor = draw->fixed_function->fog_enable ? NVxx::fog_factor(*draw->fixed_function, term) : 1.f;
                     fog_low = std::min(fog_low, factor);
                     fog_high = std::max(fog_high, factor);
                 }
@@ -240,7 +260,7 @@ i32 inspect_pick(i32 argc, char **argv) {
             for (u32 r = 0; r < draw->records; ++r) at[r] = NVxx_renderer::transform_vertex(*draw, r).position;
             std::vector<u32> faces, part_of;
             const auto assemble = [&](u32 from, u32 n, u32 prim) {
-                NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+                NVxx::primitive_faces(prim, n, true, NVxx::flat_quads::none, [&](u32 a, u32 b, u32 c, u32) {
                     faces.insert(faces.end(), {from + a, from + b, from + c});
                 });
             };

@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+namespace NVxx {
+enum class zeta_store : u8;
+}
+
 namespace XBOX {
 // A game disc's title: default.xbe in the root of its XDVDFS game partition, descriptor at
 // sector 32, "MICROSOFT*XBOX*MEDIA"; the title ID and name its certificate carries.
@@ -85,7 +89,7 @@ struct title_quirks {
     // Its water reads depths it drew back from memory as vertices (Rainbow Studios' water: Splashdown, Mat Hoffman's
     // Pro BMX 2): zeta memory gets the depths its draws wrote when something reads it (NVxx core::zeta_stores). A CPU
     // read of a zeta waits for the GPU, and some titles make one a frame (ESPN NBA 2K5): only the titles that need it.
-    bool zeta_stores{};
+    NVxx::zeta_store zeta_stores{};
     // Above 1x, a clip's edges sampled as at 1x, as under Accurate rendering: Blinx 2's movie, 640x480 of picture in
     // a 1024x512 buffer, otherwise bleeds a line in down the right and along the bottom from memory it never shows.
     bool exact_edges{};

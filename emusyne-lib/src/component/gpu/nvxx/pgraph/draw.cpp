@@ -87,7 +87,7 @@ void keep_last_decoded(graphics &pgraph, const graphics::draw_capture_t &capture
     }
 }
 
-// The NV10-style immediate attribute methods, nv20_3d VERTEX_POS/NOR/COL/COL2/TX0-3/FOG: each form
+// The NV10-style immediate attribute methods, nv20_3d VERTEX_POS/NOR/COL/COL2/TX0-3/FOG/WEIGHT: each form
 // loads one attribute's current value, as SET_VERTEX_DATA does, the rest of the value at its
 // defaults (0, 0, 0, 1). Drivers set the values draws take for what their vertex arrays leave out:
 // the Direct3D driver's white diffuse, zero normal and texture coordinates. Words are floats, pairs
@@ -99,12 +99,14 @@ constexpr legacy_attribute legacy_attributes[] = {
     {0x1500, 3, 0, legacy_kind::floats}, {0x1518, 4, 0, legacy_kind::floats}, {0x1528, 2, 0, legacy_kind::shorts},
     {0x1530, 3, 2, legacy_kind::floats}, {0x1540, 2, 2, legacy_kind::shorts},
     {0x1550, 4, 3, legacy_kind::floats}, {0x1560, 3, 3, legacy_kind::floats}, {0x156c, 1, 3, legacy_kind::bytes},
-    {0x1580, 3, 4, legacy_kind::floats}, {0x158c, 1, 4, legacy_kind::bytes},
+    {0x1570, 4, 4, legacy_kind::floats}, {0x1580, 3, 4, legacy_kind::floats}, {0x158c, 1, 4, legacy_kind::bytes},
     {0x1590, 2, 9, legacy_kind::floats}, {0x1598, 1, 9, legacy_kind::shorts}, {0x15a0, 4, 9, legacy_kind::floats}, {0x15b0, 2, 9, legacy_kind::shorts},
     {0x15b8, 2, 10, legacy_kind::floats}, {0x15c0, 1, 10, legacy_kind::shorts}, {0x15c8, 4, 10, legacy_kind::floats}, {0x15d8, 2, 10, legacy_kind::shorts},
     {0x15e0, 2, 11, legacy_kind::floats}, {0x15e8, 1, 11, legacy_kind::shorts}, {0x15f0, 4, 11, legacy_kind::floats}, {0x1600, 2, 11, legacy_kind::shorts},
     {0x1608, 2, 12, legacy_kind::floats}, {0x1610, 1, 12, legacy_kind::shorts}, {0x1620, 4, 12, legacy_kind::floats}, {0x1630, 2, 12, legacy_kind::shorts},
     {0x1698, 1, 5, legacy_kind::floats},
+    // The skinning weights, one to four of them.
+    {0x169c, 1, 1, legacy_kind::floats}, {0x16a0, 2, 1, legacy_kind::floats}, {0x16b0, 3, 1, legacy_kind::floats}, {0x16c0, 4, 1, legacy_kind::floats},
 };
 bool legacy_attribute_method(graphics &pgraph, u32 method, u32 parameter) {
     for (const auto &form : legacy_attributes) {
@@ -248,7 +250,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
         }
         return method_outcome::applied;
     }
-    if (method >= 0x1500 && method < 0x16a0 && legacy_attribute_method(pgraph, method, parameter)) return method_outcome::applied;
+    if (method >= 0x1500 && method < 0x16d0 && legacy_attribute_method(pgraph, method, parameter)) return method_outcome::applied;
     if (method >= 0x1720 && method < 0x1760) {
         u32 &offset = pgraph.vertex_arrays[(method - 0x1720) / 4].offset;
         if (pgraph.primitive_mode && offset != parameter) [[unlikely]] keep_arrays();

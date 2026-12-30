@@ -39,19 +39,35 @@ struct fixed_function_state {
     std::array<f32, 3> fog_coefficients{}; // 9C0h
     std::array<f32, 4> fog_plane{}; // 9D0h: planar fog's distance, its value at the eye position
     u32 skin_mode{}; // 328h: 0 off; 1-6 blend two to four modelview matrices
+    // 17E0h: what a viewer at infinity adds to a local light's direction for its half vector. 0 at power on, and no
+    // Direct3D game seen writes it: such a highlight lies around the light's own direction.
+    std::array<f32, 3> eye_direction{};
+    u32 texgen_view{}; // 9CCh: 1 has sphere and reflection maps seen from infinity, along z, 0 from the eye
 };
 
-f32 shininess_exponent(const fixed_function_state &state);
-f32 spot_exponent(const fixed_function_state::light &light);
 
 // The fog register the combiners read for a fog distance: FOG_COLOR (red first) and the fog unit's
 // factor, 1 while fog is off. The fixed-function stage measures the distance as its fog source says;
 // a vertex program gives it in oFog.x.
 std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance);
 
-// The factor a distance that is no finite number (an infinity or a NaN, either sign) gives in a fog mode, whatever
-// the coefficients: no fog in linear, linear_abs and exp; all fog in exp2, exp_abs and exp2_abs.
-f32 nonfinite_fog_factor(u32 fog_mode);
+// The card takes the factor of each pixel from its perspective-correct distance d: a vertex carries the curve's term t,
+// linear in d, and the pixel the curve. Measured on a console, with x = k0 + k1 d:
+//   linear x - 1 (t itself); linear_abs k0 - 1 + k1 |d| (t is k1 d);
+//   and with t = x - 1.5: exp 2^(16 t), exp_abs 2^(-16 |t|), exp2 and exp2_abs 2^(-32 t^2).
+// (The drivers' k0 is 2 + start/(end - start) or 1.5.)
+enum class fog_curve : u8 { linear, exp, exp2, exp_abs, linear_abs };
+fog_curve fog_curve_of(u32 fog_mode);
+f32 fog_term(const fixed_function_state &state, f32 distance);
+f32 fog_factor(const fixed_function_state &state, f32 term);
+
+// The fog register with the term in the factor's place, as a vertex carries it.
+std::array<f32, 4> fog_varying(const fixed_function_state &state, f32 distance);
+
+// The term of a distance that is no finite number (an infinity or a NaN, either sign), whatever the bias: no fog in linear,
+// linear_abs and exp; all fog in exp2, exp_abs and exp2_abs. Far past any finite one's, so that one such vertex decides its
+// whole triangle, as on the card.
+f32 nonfinite_fog_term(u32 fog_mode);
 
 // The specular colour, v1, as it leaves either vertex pipeline: SPECULAR_ENABLE off makes it black with alpha 1,
 // whatever a program wrote to oD1, and on, its alpha is 1 too unless LIGHT_CONTROL keeps it.

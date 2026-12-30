@@ -1,8 +1,10 @@
 #include "fixed_function.h"
 
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <optional>
 
 namespace NVxx {
@@ -38,13 +40,14 @@ vec4 transform(const std::array<vec4, 4> &rows, const vec4 &v) {
     return {dot4(rows[0], v), dot4(rows[1], v), dot4(rows[2], v), dot4(rows[3], v)};
 }
 
-// The shininess and spot falloff reach the hardware as curves of three coefficients k0, k1, k2
-// with k1 + k2 - k0 = 1: both the NVIDIA OpenGL driver and Xbox Direct3D encode them so. The
-// shininess sends a second curve for half the exponent. The curve the lighting unit evaluates is
-// not documented. Its slope where the cosine reaches one, k2 - 2·k0, is the exponent for small
-// powers.
-f32 curve_exponent(const f32 *k) {
-    return std::max(0.0f, k[2] - 2.0f * k[0]);
+// What divides by nothing in the lighting unit stops here instead of at infinity: two such factors still have a product.
+constexpr f32 lighting_most = 0x1p62f;
+
+// The shininess and spot falloff reach the hardware as curves of three coefficients: (x + k0) / (k1 x + k2), none below 0,
+// measured on a console (18 curves of 129 points each, the ones no driver sends too). Direct3D fits a power with them.
+f32 curve(const f32 *k, f32 x) {
+    const f32 above = x + k[0], of = above / (k[1] * x + k[2]);
+    return above <= 0.0f || of < 0.0f ? 0.0f : std::min(of, lighting_most);
 }
 
 enum : u32 { texgen_eye_linear = 0x2400, texgen_object_linear = 0x2401, texgen_sphere_map = 0x2402,
@@ -52,12 +55,6 @@ enum : u32 { texgen_eye_linear = 0x2400, texgen_object_linear = 0x2401, texgen_s
 enum : u32 { fog_exp = 0x800, fog_exp2 = 0x801, fog_exp_abs = 0x802, fog_exp2_abs = 0x803,
              fog_linear_abs = 0x804, fog_linear = 0x2601 };
 }
-
-f32 shininess_exponent(const fixed_function_state &state) {
-    return std::max(curve_exponent(&state.shininess[0]), 2.0f * curve_exponent(&state.shininess[3]));
-}
-
-f32 spot_exponent(const fixed_function_state::light &light) { return curve_exponent(&light.spot[0]); }
 
 bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter) {
     static std::array<u32, 192 * 4> constants;
@@ -149,6 +146,10 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         state.back_shininess[slot(0x1e28)] = value;
         return true;
     }
+    if (in_range(0x17e0, 3)) {
+        state.eye_direction[slot(0x17e0)] = value;
+        return true;
+    }
     if (in_range(0x0a50, 4)) {
         state.eye[slot(0x0a50)] = value;
         put(56, slot(0x0a50));
@@ -164,6 +165,7 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         return true;
     }
     switch (method) {
+        case 0x09cc: state.texgen_view = parameter; return true;
         case 0x0294: state.light_model = parameter; return true;
         case 0x0298: state.color_material = parameter; return true;
         case 0x029c: state.fog_mode = parameter; return true;
@@ -185,30 +187,59 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
     }
 }
 
-// The factor curves: linear k0 + k1·d - 1; exponential k0 + 2^(16·k1·d) - 1.5 and
-// k0 + 2^(-32·(k1·d)²) - 1.5 (the drivers' k0 is 2 + start/(end - start) or 1.5).
-std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance) {
-    f32 factor = 1.0f;
-    if (state.fog_enable && !std::isfinite(distance)) factor = nonfinite_fog_factor(state.fog_mode);
-    else if (state.fog_enable) {
-        const f32 k0 = state.fog_coefficients[0], k1 = state.fog_coefficients[1];
-        const bool absolute = state.fog_mode == fog_exp_abs || state.fog_mode == fog_exp2_abs ||
-                              state.fog_mode == fog_linear_abs;
-        if (absolute) distance = std::fabs(distance);
-        switch (state.fog_mode) {
-            case fog_exp: case fog_exp_abs: factor = k0 + std::exp2(16.0f * k1 * distance) - 1.5f; break;
-            case fog_exp2: case fog_exp2_abs: factor = k0 + std::exp2(-32.0f * (k1 * distance) * (k1 * distance)) - 1.5f; break;
-            default: factor = k0 + k1 * distance - 1.0f; break;
-        }
-        // A finite distance with finite coefficients makes no NaN; a NaN coefficient's lands on 0.
-        factor = std::fmin(std::fmax(factor, 0.0f), 1.0f);
+fog_curve fog_curve_of(u32 fog_mode) {
+    switch (fog_mode) {
+        case fog_exp: return fog_curve::exp;
+        case fog_exp2: case fog_exp2_abs: return fog_curve::exp2;
+        case fog_exp_abs: return fog_curve::exp_abs;
+        case fog_linear_abs: return fog_curve::linear_abs;
+        default: return fog_curve::linear;
     }
-    return {static_cast<f32>(state.fog_color & 0xff) / 255.0f, static_cast<f32>((state.fog_color >> 8) & 0xff) / 255.0f,
-            static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, factor};
 }
 
-f32 nonfinite_fog_factor(u32 fog_mode) {
-    return fog_mode == fog_exp2 || fog_mode == fog_exp_abs || fog_mode == fog_exp2_abs ? 0.0f : 1.0f;
+f32 fog_term(const fixed_function_state &state, f32 distance) {
+    const fog_curve curve = fog_curve_of(state.fog_mode);
+    const bool linear = curve == fog_curve::linear || curve == fog_curve::linear_abs;
+    const f32 k0 = state.fog_coefficients[0], k1 = state.fog_coefficients[1];
+    if (!std::isfinite(distance)) {
+        // An exponential curve's multiplier of 0 makes 0 of an infinity and of a signaling NaN, not of a quiet one.
+        const u32 bits = std::bit_cast<u32>(distance);
+        const bool quiet = std::isnan(distance) && (bits & 0x400000);
+        if (linear || k1 != 0.0f || quiet) return nonfinite_fog_term(state.fog_mode);
+        distance = 0.0f;
+    }
+    const f32 term = curve == fog_curve::linear_abs ? k1 * distance : k0 + k1 * distance - (linear ? 1.0f : 1.5f);
+    return std::fmin(std::fmax(term, -1e20f), 1e20f); // (a NaN coefficient's: all fog)
+}
+
+f32 fog_factor(const fixed_function_state &state, f32 term) {
+    f32 factor = 0.0f;
+    switch (fog_curve_of(state.fog_mode)) {
+        case fog_curve::linear: factor = term; break;
+        case fog_curve::linear_abs:
+            factor = std::fabs(term) > 1e25f ? 1.0f : state.fog_coefficients[0] - 1.0f + std::copysign(std::fabs(term), state.fog_coefficients[1]);
+            break;
+        case fog_curve::exp: factor = std::exp2(16.0f * term); break;
+        case fog_curve::exp2: factor = std::exp2(-32.0f * term * term); break;
+        case fog_curve::exp_abs: factor = std::exp2(-16.0f * std::fabs(term)); break;
+    }
+    return std::fmin(std::fmax(factor, 0.0f), 1.0f);
+}
+
+std::array<f32, 4> fog_varying(const fixed_function_state &state, f32 distance) {
+    return {static_cast<f32>(state.fog_color & 0xff) / 255.0f, static_cast<f32>((state.fog_color >> 8) & 0xff) / 255.0f,
+            static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, state.fog_enable ? fog_term(state, distance) : 1.0f};
+}
+
+std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance) {
+    std::array<f32, 4> fog = fog_varying(state, distance);
+    if (state.fog_enable) fog[3] = fog_factor(state, fog[3]);
+    return fog;
+}
+
+f32 nonfinite_fog_term(u32 fog_mode) {
+    const fog_curve curve = fog_curve_of(fog_mode);
+    return curve == fog_curve::exp2 || curve == fog_curve::exp_abs ? -1e30f : 1e30f;
 }
 
 std::array<f32, 4> specular_register(const fixed_function_state &state, const std::array<f32, 4> &specular) {
@@ -277,7 +308,7 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
     out.position = {clip[0] / w + offset[0], clip[1] / w + offset[1], clip[2] / w + offset[2], w};
     const bool local_viewer = state.light_model & 0x10000;
     const vec3 viewer = state.eye[3] != 0.0f ? scaled(xyz(state.eye), 1.0f / state.eye[3]) : vec3{};
-    const vec3 to_viewer = local_viewer ? normalized(add(viewer, scaled(eye3, -1.0f))) : vec3{0, 0, 1};
+    const vec3 to_viewer = local_viewer ? normalized(add(viewer, scaled(eye3, -1.0f))) : state.eye_direction;
 
     const vec4 &vertex_diffuse = attributes[back ? 7 : 3], &vertex_specular = attributes[back ? 8 : 4];
     const vec3 facing = back ? scaled(normal, -1.0f) : normal;
@@ -299,13 +330,11 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
         const auto times = [](const vec3 &colour, const vec4 *vertex) {
             return vertex ? modulated(colour, xyz(*vertex)) : colour;
         };
-        vec3 primary = state.scene, secondary{};
+        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself, in place of the
+        // scene's (the factor scales the ambient's): the console's pictures of nxdk_pgraph_tests' Material_color_source.
+        vec3 primary = ambient && emission ? xyz(*emission) : state.scene, secondary{};
         if (const vec4 *vertex = ambient ? ambient : emission)
             primary = add(primary, modulated(state.factor, xyz(*vertex)));
-        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself (the factor
-        // scales the ambient's).
-        if (ambient && emission) primary = add(primary, xyz(*emission));
-        const f32 exponent = shininess_exponent(state);
         for (u32 i = 0; i < 8; ++i) {
             const u32 type = (state.enabled_lights >> (i * 2)) & 3;
             if (!type) continue;
@@ -323,18 +352,24 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
                 half = normalized(add(to_light, to_viewer));
                 const f32 divisor = light.attenuation[0] + light.attenuation[1] * distance +
                                       light.attenuation[2] * distance * distance;
-                attenuation = divisor > 0.0f ? 1.0f / divisor : 1.0f;
+                attenuation = divisor > 0.0f ? 1.0f / divisor : std::numeric_limits<f32>::max();
                 if (type == 3) {
-                    // The cone as a ramp: 1 at the inner cone, 0 at the edge, then the falloff
-                    // curve (the same kind as the shininess).
+                    // The cone as a ramp: 1 at the inner cone and in it, 0 at the edge, then the falloff curve. A cone
+                    // of no width gives no number, which is inside.
                     const f32 ramp = dot3({light.spot[3], light.spot[4], light.spot[5]}, to_light) + light.spot[6];
                     if (ramp <= 0.0f) continue;
-                    attenuation *= std::pow(std::min(ramp, 1.0f), spot_exponent(light));
+                    attenuation *= curve(&light.spot[0], ramp < 1.0f ? ramp : 1.0f);
                 }
+                attenuation = std::min(attenuation, lighting_most);
             }
             const f32 n_dot_l = std::max(0.0f, dot3(facing, to_light));
             const f32 n_dot_h = std::max(0.0f, dot3(facing, half));
-            const f32 power = n_dot_l > 0.0f && n_dot_h > 0.0f ? std::pow(n_dot_h, exponent) : 0.0f;
+            // An infinite light's half vector comes ready made from the driver for a viewer at infinity: the shininess'
+            // first curve over the cosine. One made here takes the second, for half the power, over the cosine's
+            // square, which needs no root.
+            const f32 power = n_dot_l <= 0.0f            ? 0.0f
+                              : local_viewer || type != 1 ? curve(&state.shininess[3], n_dot_h * n_dot_h)
+                                                          : curve(&state.shininess[0], n_dot_h);
             primary = add(primary, scaled(add(times(light.ambient, ambient),
                                               scaled(times(light.diffuse, diffuse), n_dot_l)), attenuation));
             secondary = add(secondary, scaled(times(light.specular, specular), power * attenuation));
@@ -353,7 +388,7 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
     }
     if (state.lighting || !back) out.specular = specular_register(state, out.specular);
 
-    const vec3 eye_direction = normalized(eye3);
+    const vec3 eye_direction = state.texgen_view ? vec3{0, 0, 1} : normalized(eye3);
     const vec3 reflection = add(eye_direction, scaled(normal, -2.0f * dot3(normal, eye_direction)));
     for (u32 stage = 0; stage < 4; ++stage) {
         vec4 coordinate = attributes[9 + stage];
@@ -385,15 +420,20 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
     f32 distance;
     switch (state.fog_coord) {
         case 0: distance = attributes[4][3]; break;
-        case 1: distance = std::sqrt(dot3(eye3, eye3)); break;
+        case 1:
+            // (A w of 0 makes the square an infinity, whose reciprocal root, 0, times it is 0.)
+            distance = eye[3] != 0.0f ? std::sqrt(dot3(eye3, eye3)) : 0.0f;
+            break;
         case 2: case 3:
-            // Planar: the distance is the fog plane's value at the eye-space position.
+            // Planar: the distance is the fog plane's value at the eye-space position, 3's too, which is no absolute one.
             distance = dot3({state.fog_plane[0], state.fog_plane[1], state.fog_plane[2]}, eye3) + state.fog_plane[3];
-            if (state.fog_coord == 3) distance = std::fabs(distance);
+            // (The divide by a w of 0 is an infinity, but for a 0's.)
+            if (eye[3] == 0.0f && (state.fog_plane[0] * eye[0] != 0.0f || state.fog_plane[1] * eye[1] != 0.0f || state.fog_plane[2] * eye[2] != 0.0f))
+                distance = std::numeric_limits<f32>::infinity();
             break;
         default: distance = attributes[5][0]; break;
     }
-    out.fog = fog_register(state, distance);
+    out.fog = fog_varying(state, distance);
     return out;
 }
 }

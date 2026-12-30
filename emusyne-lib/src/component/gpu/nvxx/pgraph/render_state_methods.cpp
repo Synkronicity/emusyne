@@ -2,6 +2,11 @@
 #include "helpers/report_unmodelled.h"
 
 namespace NVxx {
+// SET_LOGIC_OP combines a draw's bytes with the target's and replaces its blend; nothing draws it. 1503h is COPY: no blend.
+static void report_logic_op(u32 enabled, u32 op) {
+    if (enabled && op != 0x1503) [[unlikely]] report_unmodelled("NVxx", "a logic op (SET_LOGIC_OP, its draws blended or copied instead)", op);
+}
+
 core::method_outcome core::raster_method(u32 method, u32 parameter) {
     // Texture stages: one per 40h bytes from 1B00h.
     if (method >= 0x1b00 && method < 0x1b00 + 4 * 0x40) {
@@ -27,6 +32,7 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         // tests and colour/depth write masks are independent NV097 methods.
         pgraph.render_state.stencil_write_enable = parameter & 1;
         pgraph.render_state.w_buffer = (parameter >> 16) & 1;
+        pgraph.raster.affine = !(parameter >> 20 & 1);
         pgraph.render_state.color_space_convert = parameter >> 28 != 0;
         if (parameter >> 28 > 1) [[unlikely]]
             report_unmodelled("NVxx", "CONTROL0 COLOR_SPACE_CONVERT other than 1 (taken as 1)", parameter >> 28);
@@ -128,21 +134,24 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         }
         return method_outcome::applied;
     }
-    // Window clipping: the type, then eight rectangles' horizontal and vertical bounds.
+    // Window clipping: the type, then eight rectangles' horizontal and vertical bounds. The first rectangle's go to all
+    // eight (nxdk_pgraph_tests' Window clip on a console: what an earlier program left in the others is gone).
     if (method == 0x02b4) {
         pgraph.raster.window_clip_type = parameter & 1;
         return method_outcome::applied;
     }
     if (method >= 0x02c0 && method < 0x02e0) {
-        pgraph.raster.window_clip_horizontal[(method - 0x02c0) / 4] = parameter;
+        if (method == 0x02c0) pgraph.raster.window_clip_horizontal.fill(parameter);
+        else pgraph.raster.window_clip_horizontal[(method - 0x02c0) / 4] = parameter;
         return method_outcome::applied;
     }
     if (method >= 0x02e0 && method < 0x0300) {
-        pgraph.raster.window_clip_vertical[(method - 0x02e0) / 4] = parameter;
+        if (method == 0x02e0) pgraph.raster.window_clip_vertical.fill(parameter);
+        else pgraph.raster.window_clip_vertical[(method - 0x02e0) / 4] = parameter;
         return method_outcome::applied;
     }
     if (method == 0x043c) {
-        pgraph.raster.point_size = parameter & 0x1ff;
+        pgraph.raster.point_size = std::min(parameter, 0x1ffu);
         return method_outcome::applied;
     }
     if (method >= 0x0a30 && method < 0x0a50) {
@@ -172,14 +181,20 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
     if (method == 0x1710) return method_outcome::applied; // VTXBUF_VALIDATE
     if (method == 0x17bc) {
         pgraph.raster.logic_op_enable = parameter & 1;
+        report_logic_op(pgraph.raster.logic_op_enable, pgraph.raster.logic_op);
         return method_outcome::applied;
     }
     if (method == 0x17c0) {
         pgraph.raster.logic_op = parameter;
+        report_logic_op(pgraph.raster.logic_op_enable, pgraph.raster.logic_op);
         return method_outcome::applied;
     }
     if (method == 0x1d7c) {
         pgraph.raster.antialiasing_control = parameter;
+        // SAMPLE_ALPHA_TO_COVERAGE and SAMPLE_ALPHA_TO_ONE. (Not the mask of the samples drawn, bits 16 on: Halo 2 and Gunvalkyrie
+        // write 1, a mask of none, as they start, and draw with a mask of all.)
+        if (parameter & 0x110) [[unlikely]]
+            report_unmodelled("NVxx", "alpha to coverage or alpha to one (SET_ANTI_ALIASING_CONTROL)", parameter);
         return method_outcome::applied;
     }
     if (method == 0x09f8) {

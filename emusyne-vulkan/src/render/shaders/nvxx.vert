@@ -28,9 +28,13 @@ layout(location=7) noperspective out float v_q;
 layout(location=8) flat out vec4 v_diffuse_flat;
 layout(location=9) flat out vec4 v_specular_flat;
 layout(location=10) noperspective out float v_line;
-#ifdef NVXX_EYE_CUT
+#if defined(NVXX_EYE_CUT) || defined(NVXX_W_PLANE)
 out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[1]; };
 #endif
+// The position the same in every pipeline, to the bit: a light pass at EQUAL has to land on the depth of the first pass, and a
+// corner almost on the eye's plane lies millions of pixels out, where one rounding apart moves its whole triangle's depth
+// (Doom 3's floor on Intel, a wedge of it unlit).
+invariant gl_Position;
 // How far a scaled target's corner on the first pixel's centre was moved to the edge (below), for the fragment
 // stage's check of a draw that reads the pixel it draws.
 layout(location=12) noperspective out vec2 v_snap;
@@ -317,6 +321,12 @@ void main() {
             if (first && middle && last && ahead) side = 1.0;
         }
     }
+    // Bit 29 (Intel): what is interpolated goes through the position's w, so each value goes with that w, 1/w too, and the
+    // fragment stage's division by it takes the interpolated w out again. The w is 1 before the eye and -1 behind it, and
+    // smaller for a corner far off the screen, almost on the eye's plane: the same point in moderate numbers. From a corner
+    // a billion pixels out Intel's setup lost every digit of what it handed the pixels.
+    const float out_by = max(abs(ndc.x), abs(ndc.y));
+    if ((pc.flags & 0x20000000u) != 0u && out_by > 64.0) side /= out_by;
     gl_Position = vec4(ndc, z, 1.0) * side;
 #ifdef NVXX_EYE_CUT
     // Every triangle cut a little before the eye's plane, NVIDIA's own clip there being wrong at times: Mercenaries' sky,
@@ -332,16 +342,22 @@ void main() {
     if (gl_ViewIndex == 1 && pc.eye_shift != 0.0)
         gl_Position.x += side * pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) / w;
 #endif
-    const float q = 1.0 / w;
+    // Without texture perspective (CONTROL0) everything runs straight across the screen.
+    const float q = ((pc.flags & 0x4000000u) != 0u ? 1.0 : 1.0 / w) * ((pc.flags & 0x20000000u) != 0u ? side : 1.0);
     v_q = q;
 #ifdef NVXX_W_PLANE
     v_plane = vec3(gl_Position.xy / gl_Position.w * w, w);
+    // The rasteriser's clip by depth is off for a w-buffer's draws, which reach past the far plane; this is its near one.
+    gl_ClipDistance[0] = (pc.flags & 0x400000u) != 0u ? gl_Position.z : 1.0;
 #endif
     // Points take SET_POINT_SIZE, a POINT polygon mode's too, or with SET_POINT_PARAMS_ENABLE the
     // transform's size for the vertex.
     gl_PointSize = (pc.flags & 128u) != 0u ? max(1.0, transformed[at + 8u].x * pc.point_size) : pc.point_size;
-    v_diffuse_flat = transformed[at + 1u];
-    v_specular_flat = transformed[at + 2u];
+    // A flat quad's first half has the quad's first vertex, whose color is the quad's last one's, three on
+    // (NVxx::flat_quads::in_order; bit 28: the draw's first vertex is an odd one of the batch's).
+    const uint flat_at = (pc.flags & 0x8000000u) != 0u && ((record ^ pc.flags >> 28) & 1u) == 0u ? at + 27u : at;
+    v_diffuse_flat = transformed[flat_at + 1u];
+    v_specular_flat = transformed[flat_at + 2u];
     // Such a rectangle's pixels, first and past the last, for its fragments (nvxx_stage.glsl), which read this color flat
     // shaded only.
     if ((pc.flags & 0x800010u) == 0x800000u) v_specular_flat = quad;

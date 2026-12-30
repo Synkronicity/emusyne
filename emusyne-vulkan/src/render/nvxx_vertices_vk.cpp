@@ -55,7 +55,7 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     vsh.o[5][0] = fog;
     vsh.run(*draw.program, draw.prog_start);
     output.position = vsh.o[0]; output.diffuse = vsh.o[back ? 7 : 3];
-    output.specular = vsh.o[back ? 8 : 4]; output.fog = NVxx::fog_register(*draw.fixed_function, vsh.o[5][0]);
+    output.specular = vsh.o[back ? 8 : 4]; output.fog = NVxx::fog_varying(*draw.fixed_function, vsh.o[5][0]);
     for (auto *colour : {&output.diffuse, &output.specular})
         for (f32 &c : *colour) c = std::isnan(c) ? 1.f : std::clamp(c, 0.f, 1.f);
     output.specular = NVxx::specular_register(*draw.fixed_function, output.specular);
@@ -105,6 +105,18 @@ bool NVxx_renderer::screen_shape_draw(const NVxx::graphics::draw_capture_t &draw
     const bool found = screen(0) && screen(draw.records - 1) && screen((draw.records - 1) / 2);
     screen_shapes.emplace(key, found);
     return found;
+}
+
+// Quads of one color (no lighting, the colors no arrays) are cut as the card cuts them: indexed ones cut the other way move
+// their texture a little (Group S Challenge's trees). Of a joined draw in order, each part starts at an even vertex.
+NVxx::flat_quads NVxx_renderer::flat_quads_of(const NVxx::graphics::draw_capture_t &draw) {
+    if (draw.raster.shade_mode != 0x1d00 || (draw.prim != 8 && draw.prim != 9)) return NVxx::flat_quads::none;
+    if (draw.execution_mode == 0 && draw.fixed_function && !draw.fixed_function->lighting && draw.slot[3] < 0 && draw.slot[4] < 0)
+        return NVxx::flat_quads::none;
+    if (!draw.elements.empty()) return NVxx::flat_quads::cut;
+    for (const auto &part : draw.parts)
+        if (part.count & 1) return NVxx::flat_quads::cut;
+    return NVxx::flat_quads::in_order;
 }
 
 bool NVxx_renderer::flat_pass(const NVxx::graphics::draw_capture_t &draw, std::array<f32, 4> &box) {
@@ -241,13 +253,14 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     for (u32 i = 0; i < 8; ++i) {
         const auto &light = state.lights[i];
         auto &rows = out.lights[i];
-        rows[0] = row4(light.ambient, 0);
-        rows[1] = row4(light.diffuse, 0);
-        rows[2] = row4(light.specular, 0);
+        // The falloff's curve goes in the colours' fourth places.
+        rows[0] = row4(light.ambient, light.spot[0]);
+        rows[1] = row4(light.diffuse, light.spot[1]);
+        rows[2] = row4(light.specular, light.spot[2]);
         rows[3] = row4(light.half_vector, light.range);
         rows[4] = row4(light.direction, 0);
         rows[5] = {light.spot[3], light.spot[4], light.spot[5], light.spot[6]};
-        rows[6] = row4(light.position, NVxx::spot_exponent(light));
+        rows[6] = row4(light.position, 0);
         rows[7] = row4(light.attenuation, 0);
     }
     out.control = {state.enabled_lights, state.light_model, state.color_material,
@@ -255,12 +268,16 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
                        (state.specular && (state.light_model & 1) ? 4u : 0u) | (back ? 8u : 0u) |
                        (state.specular ? 16u : 0u) | (state.skin_mode << 8)};
     out.scene = row4(state.scene, state.alpha);
-    out.factor = row4(state.factor, NVxx::shininess_exponent(state));
+    out.factor = row4(state.factor, 0);
     const bool local_viewer = state.light_model & 0x10000;
+    // The shininess' two curves (nvxx_curve).
+    out.shininess = {state.shininess[0], state.shininess[1], state.shininess[2], state.texgen_view ? 1.0f : 0.0f};
+    out.local_shininess = {state.shininess[3], state.shininess[4], state.shininess[5], 0};
+    // The viewer's position, or its direction at infinity.
     const f32 eye_w = state.eye[3];
-    out.eye = eye_w != 0.0f ? std::array<f32, 4>{state.eye[0] / eye_w, state.eye[1] / eye_w, state.eye[2] / eye_w, 0}
-                            : std::array<f32, 4>{};
-    out.eye[3] = local_viewer ? 1.0f : 0.0f;
+    if (!local_viewer) out.eye = row4(state.eye_direction, 0);
+    else if (eye_w != 0.0f) out.eye = {state.eye[0] / eye_w, state.eye[1] / eye_w, state.eye[2] / eye_w, 1};
+    else out.eye = {0, 0, 0, 1};
     for (u32 stage = 0; stage < 4; ++stage) {
         out.texgen[stage] = state.texgen[stage];
         for (u32 k = 0; k < 4; ++k) {
@@ -271,7 +288,7 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     }
     out.texture_matrix_enable = state.texture_matrix_enable;
     out.fog = {state.fog_mode, state.fog_coord, state.fog_enable, state.fog_color};
-    out.fog_coefficients = row4(state.fog_coefficients, NVxx::nonfinite_fog_factor(state.fog_mode));
+    out.fog_coefficients = row4(state.fog_coefficients, NVxx::nonfinite_fog_term(state.fog_mode));
     out.fog_plane = state.fog_plane;
     return out;
 }
@@ -295,8 +312,9 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         (!draw.elements.empty() && draw.elements.size() < count))
         return false;
     // The vertex a flat face takes its colours from, SET_PROVOKING_VERTEX: 1 the first of the
-    // primitive, 0 the last, in GL's order.
+    // primitive, 0 the last, in GL's order. A quad's is its last one either way.
     const bool first = draw.raster.provoking_vertex != 0;
+    const NVxx::flat_quads flat = flat_quads_of(draw);
     const bool lines = draw.prim >= 2 && draw.prim <= 4;
     const bool quads = lines && (render_sixths != scale_one || draw.raster.line_width != 8 || draw.raster.line_smooth);
     const size_t first_segment = batch.segments.size();
@@ -339,7 +357,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
                 for (u32 i = 0; i + 1 < count; ++i) segment(i, i + 1);
                 if (prim == 3 && count > 2) segment(count - 1, 0);
                 break;
-            default: NVxx::primitive_faces(prim, count, first, face); break;
+            default: NVxx::primitive_faces(prim, count, first, flat, face); break;
         }
     };
     const u32 *const elements = draw.elements.empty() ? nullptr : draw.elements.data();
@@ -360,7 +378,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             else if (provoking == c) tri(c, a, b);
             else tri(a, b, c);
         };
-        NVxx::primitive_faces(prim, count, first, face);
+        NVxx::primitive_faces(prim, count, first, flat, face);
         batch.indices.resize(start + static_cast<size_t>(out - begin));
     };
     const bool triangles = draw.prim >= 5 && draw.prim <= 10;
@@ -376,7 +394,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
                 }
                 from = inputs.elements_at;
             }
-            batch.index_records.push_back({batch.index_end, batch.gpu_triangles, prim | (first ? 256u : 0u), n, at,
+            batch.index_records.push_back({batch.index_end, batch.gpu_triangles, prim | (first ? 256u : 0u) | (flat == NVxx::flat_quads::cut ? 512u : flat == NVxx::flat_quads::in_order ? 1024u : 0u), n, at,
                                            base, from, 0});
             if constexpr (check) {
                 const size_t src = batch.indices.size();
@@ -577,8 +595,8 @@ u32 NVxx_renderer::fixed_with_fog(const NVxx::fixed_function_state &state, u32 f
     if (added) {
         batch.carried[found->second] = fog;
         fixed_state_gpu &out = batch.fixed.emplace_back(fixed_to_gpu(state));
-        out.fog[0] = 0x2601; // linear: the factor is the first coefficient less 1
-        out.fog_coefficients = {NVxx::fog_register(state, fog)[3] + 1.f, 0, 0, 1};
+        out.fog[0] = 0x2601; // linear: the term is the first coefficient less 1
+        out.fog_coefficients = {NVxx::fog_term(state, fog) + 1.f, 0, 0, 1};
     }
     return found->second;
 }

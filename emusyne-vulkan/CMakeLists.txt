@@ -67,6 +67,7 @@ set(DC_SHADER_SRCS
         src/render/shaders/nvxx_zeta_colour.frag
         src/render/shaders/nvxx_zeta_y16.frag
         src/render/shaders/nvxx_colour_zeta.frag
+        src/render/shaders/nvxx_zeta_form.frag
         src/render/shaders/nvxx_probe.vert
         src/render/shaders/nvxx_probe.frag)
 # The NVxx fragment ubershader unoptimized: glslc's -O inlines every function and unrolls its loops, 34,000

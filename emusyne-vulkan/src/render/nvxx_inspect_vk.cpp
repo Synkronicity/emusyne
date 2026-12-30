@@ -355,7 +355,7 @@ void NVxx_inspector::stencil_image(const std::vector<u8> &stencil, std::vector<u
 }
 
 namespace {
-constexpr u32 capture_magic = 0x4658564e, capture_version = 11;
+constexpr u32 capture_magic = 0x4658564e, capture_version = 12;
 
 struct capture_writer {
     std::FILE *file{};
@@ -398,13 +398,14 @@ struct capture_reader {
         bytes(values.data(), values.size() * sizeof(T));
     }
     std::vector<std::shared_ptr<const void>> blocks;
-    template<class T> void shared(std::shared_ptr<const T> &block) {
+    // stored: the block's length as an older version wrote it.
+    template<class T> void shared(std::shared_ptr<const T> &block, size_t stored = sizeof(T)) {
         u32 number = 0;
         pod(number);
         if (!ok || !number) { block.reset(); return; }
         if (number == blocks.size() + 1) {
             auto made = std::make_shared<T>();
-            pod(*made);
+            bytes(made.get(), stored);
             blocks.push_back(made);
         }
         if (number > blocks.size()) { ok = false; return; }
@@ -451,7 +452,9 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
             NVxx::graphics::draw_capture_t draw;
             in.shared(draw.program);
             in.shared(draw.constants);
-            in.shared(draw.fixed_function);
+            // Before version 12 it ended before the eye direction.
+            in.shared(draw.fixed_function, version < 12 ? offsetof(NVxx::fixed_function_state, eye_direction)
+                                                        : sizeof(NVxx::fixed_function_state));
             // Before version 8 the render state ended with SET_POLY_SMOOTH_ENABLE's copy; before version 10 it ended
             // before color_space_convert, and YUV textures were converted as they were read: the conversion on for a
             // draw sampling a YUV texture keeps such a capture's pictures.
@@ -461,6 +464,8 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
                     in.bytes(&draw.rs, offsetof(decltype(draw.rs), color_space_convert));                \
                 } else in.pod(draw.rs);                                                                  \
                 if (version < 8) { u32 poly_smooth = 0; in.pod(poly_smooth); }                           \
+            } else if constexpr (std::is_same_v<decltype(draw.field), decltype(draw.raster)>) {          \
+                in.bytes(&draw.raster, version < 12 ? offsetof(decltype(draw.raster), affine) : sizeof draw.raster); \
             } else in.pod(draw.field);
             NVXX_DRAW_VALUES(NVXX_READ)
 #undef NVXX_READ

@@ -245,7 +245,7 @@ constexpr title_entry titles[] = {
     {0x4253000a, {.widescreen = true}}, // Malice
     {0x584d0002, {.widescreen = true}}, // Malice
     {0x4156005c, {.widescreen = true}}, // Marvel: Ultimate Alliance
-    {0x4156000b, {.zeta_stores = true}}, // Mat Hoffman's Pro BMX 2
+    {0x4156000b, {.zeta_stores = NVxx::zeta_store::uncompressed}}, // Mat Hoffman's Pro BMX 2
     {0x5454000c, {.widescreen = true}}, // Max Payne 2
     {0x4d53006b, {.widescreen = true}}, // MechAssault 2: Lone Wolf
     {0x4d5300ca, {.widescreen = true}}, // MechAssault 2: Lone Wolf
@@ -318,7 +318,7 @@ constexpr title_entry titles[] = {
     {0x4e4d0003, {.widescreen = true}}, // Soul Calibur II
     {0x4143000b, {.widescreen = true}}, // Speed Kings
     {0x54510023, {.widescreen = true}}, // Sphinx and the Cursed Mummy
-    {0x4947001b, {.zeta_stores = true}}, // Splashdown
+    {0x4947001b, {.zeta_stores = NVxx::zeta_store::uncompressed}}, // Splashdown
     {0x54510027, {.widescreen = true}}, // The Spongebob Squarepants Movie
     {0x5454007c, {.widescreen = true}}, // Spy Vs. Spy
     {0x54540084, {.widescreen = true}}, // Spy Vs. Spy
@@ -378,6 +378,7 @@ constexpr title_entry titles[] = {
     {0x41560047, {.widescreen = true}}, // X-Men Legends 2: Rise of Apocalypse
     {0x4d53005a, {.fixes = music_mixer_fixes}}, // Xbox Music Mixer
     {0x4b4e0038, {.drive_timing = 2}}, // Xiaolin Showdown
+    {0xffff0002, {.zeta_stores = NVxx::zeta_store::copied}}, // nxdk's homebrew, one id for all of it: the graphics tests copy depths
 };
 constexpr bool title_ids_unique() {
     for (size_t a = 0; a < std::size(titles); ++a)
@@ -642,7 +643,7 @@ void core::set_disc_title(const title_info &title) {
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
                      quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",
-                     quirks_of(title.id).zeta_stores ? ", depth buffers stored when read" : "",
+                     quirks_of(title.id).zeta_stores != NVxx::zeta_store::none ? ", depth buffers stored when read" : "",
                      quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "",
                      quirks_of(title.id).keep_texture_versions ? ", textures kept as drawn for CPU writes over them" : "",
                      title_clock_edges_owed ? ", timer edges merged in a host's hold delivered after it" : "");
