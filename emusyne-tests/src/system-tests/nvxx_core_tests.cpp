@@ -1287,6 +1287,22 @@ void visibility_reports(const NVxx::chip &model) {
     require(!recorded(1u << 16, 186) && !recorded(5, 4u << 16) && recorded(1u << 16, 1u << 16 | 186) == 2, model.name,
             "a draw and a clear with an empty surface clip record nothing, with one pixel both");
 
+    // The first window clip rectangle's bounds go to all eight; another's stay its own.
+    for (u32 r = 0; r < 8; ++r) {
+        b.gpu.pgraph_method(0, 0x02c0 + r * 4, 0x02000100 + r);
+        b.gpu.pgraph_method(0, 0x02e0 + r * 4, 0x03000200 + r);
+    }
+    const auto &raster = b.gpu.pgraph.raster;
+    const bool own = raster.window_clip_horizontal[3] == 0x02000103 && raster.window_clip_vertical[7] == 0x03000207;
+    b.gpu.pgraph_method(0, 0x02c0, 0x00100000);
+    b.gpu.pgraph_method(0, 0x02e0, 0x00200000);
+    b.gpu.pgraph_method(0, 0x02c4, 0x00080008);
+    require(own && raster.window_clip_horizontal[0] == 0x00100000 && raster.window_clip_horizontal[1] == 0x00080008 &&
+                raster.window_clip_horizontal[7] == 0x00100000 && raster.window_clip_vertical[1] == 0x00200000,
+            model.name, "the first window clip rectangle sets all eight");
+    b.gpu.pgraph_method(0, 0x02c0, 0x0fff0000);
+    b.gpu.pgraph_method(0, 0x02e0, 0x0fff0000);
+
     // A renderer drawing on its own thread: the report waits for the batch holding it, then takes
     // the count the renderer published for it.
     static std::atomic<u64> finished;

@@ -128,17 +128,20 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         }
         return method_outcome::applied;
     }
-    // Window clipping: the type, then eight rectangles' horizontal and vertical bounds.
+    // Window clipping: the type, then eight rectangles' horizontal and vertical bounds. The first rectangle's go to all
+    // eight (nxdk_pgraph_tests' Window clip on a console: what an earlier program left in the others is gone).
     if (method == 0x02b4) {
         pgraph.raster.window_clip_type = parameter & 1;
         return method_outcome::applied;
     }
     if (method >= 0x02c0 && method < 0x02e0) {
-        pgraph.raster.window_clip_horizontal[(method - 0x02c0) / 4] = parameter;
+        if (method == 0x02c0) pgraph.raster.window_clip_horizontal.fill(parameter);
+        else pgraph.raster.window_clip_horizontal[(method - 0x02c0) / 4] = parameter;
         return method_outcome::applied;
     }
     if (method >= 0x02e0 && method < 0x0300) {
-        pgraph.raster.window_clip_vertical[(method - 0x02e0) / 4] = parameter;
+        if (method == 0x02e0) pgraph.raster.window_clip_vertical.fill(parameter);
+        else pgraph.raster.window_clip_vertical[(method - 0x02e0) / 4] = parameter;
         return method_outcome::applied;
     }
     if (method == 0x043c) {

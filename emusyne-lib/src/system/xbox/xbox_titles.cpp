@@ -366,6 +366,7 @@ constexpr title_entry titles[] = {
     {0x41560047, {.widescreen = true}}, // X-Men Legends 2: Rise of Apocalypse
     {0x4d53005a, {.fixes = music_mixer_fixes}}, // Xbox Music Mixer
     {0x4b4e0038, {.drive_timing = 2}}, // Xiaolin Showdown
+    {0xffff0002, {.zeta_stores = true}}, // nxdk's homebrew, one id for all of it: the graphics tests read depths back
 };
 constexpr bool title_ids_unique() {
     for (size_t a = 0; a < std::size(titles); ++a)
