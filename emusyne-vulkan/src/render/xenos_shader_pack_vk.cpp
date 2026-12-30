@@ -194,6 +194,7 @@ struct xenos_renderer::shader_pack {
         // What it is worth, among those draws wait for (weigh): the GPU time the interpreter spends on its draws a batch, over
         // the time it takes to build. And the last batch it was drawn in so.
         u64 weight{}, drawn{};
+        bool warms{}; // built for the driver's cache alone, a program of the game's memory no draw has had (build_ahead); then let go
         clock_type::time_point asked{clock_type::now()};
     };
     // Whole pipelines are built by their weight (else: the one drawn last first). Of a picture of Rise of the Tomb Raider drawn by the
@@ -201,6 +202,8 @@ struct xenos_renderer::shader_pack {
     // hundreds of objects next to none.
     bool weighed{};
     bool states_few{}; // (interp_dynamic: a few states for all draws, their smaller sizes worth the front)
+    size_t warming{}; // those of the jobs that warm, not done yet
+    u64 warmed{}, warm_ns{};
     size_t found_waiting{}; // those not begun
     u64 found_scan{};       // the last pass one of them is of, and how many of that pass's
     size_t found_newest{};
@@ -216,12 +219,14 @@ struct xenos_renderer::shader_pack {
     u32 spare_running{}, spare_limit{};
     // While the game loads (no scene drawn for LOADING_AFTER, note_scene) there is time for more of them, and what they build then
     // no draw of its next scene is interpreted for: SPARE_LOADING.
-    static constexpr u32 SPARE_LOADING = 3;
+    // (Where pipelines are built whole, all six threads: 17.7 s of pauses in a first start of Rise of the Tomb Raider for 18.7.)
+    static constexpr u32 SPARE_LOADING = 3, SPARE_LOADING_WHOLE = 6;
+    u32 spare_loading{SPARE_LOADING};
     static constexpr auto LOADING_AFTER = std::chrono::milliseconds(500);
     std::atomic<i64> scene_at{}; // (steady_clock's nanoseconds)
     [[nodiscard]] bool spare_full() const {
         if (!spare_limit || spare_running < spare_limit) return false;
-        return spare_running >= SPARE_LOADING ||
+        return spare_running >= spare_loading ||
                clock_type::now().time_since_epoch() - std::chrono::nanoseconds(scene_at.load(std::memory_order_relaxed)) < LOADING_AFTER;
     }
     // The whole pipelines draws asked for, open variants drawing for them until they are built: the last of `queues`, one for all
@@ -282,12 +287,8 @@ struct xenos_renderer::shader_pack {
         for (auto &q : queues)
             while (!q.empty() && !pending.count(q.front().key)) q.pop_front();
         if (weighed && shared_cache) {
-            size_t best = queues.size();
             for (size_t k = 0; k < queues.size(); ++k)
-                if (!queues[k].empty() && queues[k].front().ahead &&
-                    (best == queues.size() || queues[k].front().weight > queues[best].front().weight || (k == which && queues[k].front().weight == queues[best].front().weight)))
-                    best = k;
-            if (best < queues.size()) return best;
+                if (!queues[k].empty() && queues[k].front().warms) return k;
         }
         if (queues[which].empty() ? !shared_cache : (!shared_cache || queues[which].front().ahead)) return queues[which].empty() ? queues.size() : which;
         size_t longest = queues.size();
@@ -305,6 +306,33 @@ struct xenos_renderer::shader_pack {
             for (size_t k = 0; k < queues.size(); ++k)
                 if (!queues[k].empty() && queues[k].front().found) return k;
         return next;
+    }
+    // The programs a thread compiles for the first time now, and those that have been, by the module of each (whole pipelines'): another
+    // pipeline with one of them waits for its code and is some ms then. The same program for three states of a new scene, on three
+    // threads at once, was compiled three times: 64 of 196 s of work in a first start of Rise of the Tomb Raider.
+    std::unordered_set<u64> compiling, compiled;
+    static std::array<u64, 2> programs_of(const job &j) {
+        if (j.which != WHOLE || j.interp) return {};
+        const recipe &r = j.r;
+        return {r.ps ? module_key(r.ps, r.interpolators, r.param_gen, r.depth_export, r.fetches, r.ps_guards) : 0,
+                r.vs ? module_key(r.vs, r.prim == 8, 0, r.depth_export & GUARDS_KNOWN, {}, r.vs_guards) : 0};
+    }
+    // The job of most weight that draws wait for and no other thread is on a program of. WAIT: there are some, all such.
+    enum class pick : u8 { NONE, TAKE, WAIT };
+    pick next_weighed(size_t which, size_t &from, size_t &at) const {
+        const job *best = nullptr;
+        bool any = false;
+        for (size_t k = 0; k < queues.size(); ++k)
+            for (size_t n = 0; n < queues[k].size() && queues[k][n].ahead; ++n) {
+                const job &j = queues[k][n];
+                if (!pending.count(j.key)) continue;
+                any = true;
+                if (best && (j.weight < best->weight || (j.weight == best->weight && k != which))) break;
+                if (std::ranges::any_of(programs_of(j), [&](u64 key) { return key && compiling.contains(key); })) continue;
+                best = &j, from = k, at = n;
+                break;
+            }
+        return best ? pick::TAKE : any ? pick::WAIT : pick::NONE;
     }
     bool shared_cache{}; // every thread's caches[] is the one
     std::unordered_set<u64> pending, building;
@@ -468,15 +496,17 @@ struct xenos_renderer::shader_pack {
                 if (const job &j = queues[from][at]; j.interp && (states_few || !(j.r.interpolators || j.r.param_gen)) && pending.count(j.key)) return true;
         return false;
     }
-    VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards);
+    // `own`: whether the module is not kept with the others, the caller's to destroy.
+    VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards, bool *own = nullptr);
     // The file's bytes, or nothing while it is unchanged; under the lock.
     std::vector<u8> contents();
     void save(VkDevice device, VkPipelineCache worker_cache, u64 stamp, bool caches_too);
 };
 
 VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators,
-                                                       u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards) {
+                                                       u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards, bool *own) {
     const u64 key = module_key(hash, interpolators, param_gen, depth_export, fetches, guards);
+    if (own) *own = false;
     packed_shader shader;
     {
         const std::lock_guard held(lock);
@@ -522,6 +552,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     mi.pCode = code.data();
     VkShaderModule m{};
     if (vkCreateShaderModule(renderer.device, &mi, nullptr, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (own) return *own = true, m;
     const std::lock_guard held(lock);
     const auto [at, made] = modules.emplace(key, m);
     if (!made) vkDestroyShaderModule(renderer.device, m, nullptr); // another thread's first
@@ -573,6 +604,17 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         changed.wait(held, [&] { return stopping || !parts_left; });
     }
     for (;;) {
+        // Those this job is the first with: known once it is through, whichever way out.
+        struct first_with {
+            shader_pack &p;
+            std::vector<u64> keys;
+            ~first_with() {
+                if (keys.empty()) return;
+                const std::lock_guard held(p.lock);
+                for (const u64 key : keys) p.compiling.erase(key), p.compiled.insert(key);
+                p.changed.notify_all();
+            }
+        } first{*this, {}};
         job j;
         [[maybe_unused]] bool fast = false;
         bool needed = false;
@@ -597,6 +639,14 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                 if (shared_cache && !wanted.empty() && take_wanted(from, at)) {
                     queues[from][at].ahead = true, queues[from][at].spare = false;
                     break;
+                }
+                if (weighed && shared_cache) {
+                    const pick next = next_weighed(which, from, at);
+                    if (next == pick::TAKE) break;
+                    if (next == pick::WAIT) {
+                        changed.wait_for(held, std::chrono::seconds(5));
+                        continue;
+                    }
                 }
                 from = next_queue(which), at = 0;
                 if (owed < queues.size() && !queues[owed].empty() && needed_running < needed_limit && !(from < queues.size() && queues[from].front().ahead))
@@ -623,6 +673,9 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || j.opening));
             if (needed) j.spare = false, ++needed_running;
             if (j.spare) ++spare_running;
+            if (weighed)
+                for (const u64 key : programs_of(j))
+                    if (key && !compiled.contains(key) && compiling.insert(key).second) first.keys.push_back(key);
         }
         rank_thread(fast);
         const auto start = clock_type::now();
@@ -694,10 +747,32 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             // (Metal's own cache keeps what it compiled: none of ours there.)
             p = renderer.make_interp(j.r, j.pass, j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which));
         } else {
+            bool own = false;
             const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards),
-                                 ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards) : VK_NULL_HANDLE;
+                                 ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards, j.warms ? &own : nullptr) : VK_NULL_HANDLE;
             p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, cache_for(which))
                    : VK_NULL_HANDLE;
+            if (own) vkDestroyShaderModule(renderer.device, ps, nullptr);
+            // The driver has compiled the program: a draw's pipeline with it is some ms from now on, whatever its state.
+            if (j.warms) {
+                if (p) vkDestroyPipeline(renderer.device, p, nullptr);
+                const auto end = clock_type::now();
+                const std::lock_guard held(lock);
+                building.erase(j.key);
+                ++warmed, warm_ns += nanoseconds(end - start), --warming;
+                // (XBOX360_PIPELINE_TIMES=1)
+                static const bool each_ahead = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
+                if (each_ahead) {
+                    char stamp[16];
+                    wall_stamp(stamp);
+                    std::fprintf(stderr, "[xenos ahead] %s %.1f ms thread %zu ps %016llx, %u threads on such jobs, %zu more queued\n", stamp, nanoseconds(end - start) / 1e6, which,
+                                 static_cast<unsigned long long>(j.r.ps), spare_running, warming);
+                }
+                if (j.spare) --spare_running;
+                finished = end;
+                changed.notify_all();
+                continue;
+            }
         }
         const auto end = clock_type::now();
         // XBOX360_PIPELINE_TIMES=1: each pipeline a compile thread built, how long it took and its shaders.
@@ -979,6 +1054,8 @@ void xenos_renderer::open_pack() {
     p.spare_limit = general_first && std::thread::hardware_concurrency() <= 16 ? 1 : 0;
 #endif
     if (const char *e = test_env("XBOX360_PIPELINE_SPARE"); e && *e) p.spare_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
+    if (general_first) p.spare_loading = shader_pack::SPARE_LOADING_WHOLE;
+    if (const char *e = test_env("XBOX360_SPARE_LOADING"); e && *e) p.spare_loading = static_cast<u32>(std::strtoul(e, nullptr, 10));
     p.queues.resize(threads + (interp_mode ? 1 : 0));
     p.needed_limit = shader_pack::NEEDED_THREADS;
     if (const char *e = test_env("XBOX360_PIPELINE_NEEDED"); e && *e) p.needed_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
@@ -1450,7 +1527,7 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     const std::lock_guard held(p.lock);
     if (!p.known.insert(r.key()).second) return;
     if (open_states) note_targets(r, outputs_of(ps));
-    else if (is_long(ps)) note_long_state(r);
+    else if (is_long(ps) || general_first) note_long_state(r);
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
         if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
@@ -1751,11 +1828,56 @@ void xenos_renderer::note_scene(size_t commands) {
     scene_from = now, scene_commands = 0;
 }
 
+// Where pipelines are built whole: each found program's general variant compiled in the state long programs, else all, are drawn in
+// most, beside that one's vertex program, and let go. AMD's Windows compiler keeps each program's code by itself: a pipeline whose two
+// programs it has had took 1.8 ms at the median in a first start of Rise of the Tomb Raider, one with a new pixel program 210. The
+// newest found first, as the game is about to draw with them, and a few at a time in the queues, before the variants behind (general_first).
+void xenos_renderer::warm_ahead() {
+    shader_pack &p = *pack;
+    static constexpr size_t AT_ONCE = 12;
+    {
+        const std::lock_guard held(p.lock);
+        if (p.queues.empty() || p.warming >= AT_ONCE) return;
+    }
+    std::vector<early_programs::program> some;
+    {
+        const std::lock_guard guard(early.lock);
+        if (!long_states_of[0].best && !long_states_of[1].best) return;
+        while (!early.to_build.empty() && some.size() < AT_ONCE) {
+            if (!early.asked.contains(early.to_build.back().ps->hash)) some.push_back(std::move(early.to_build.back()));
+            early.to_build.pop_back();
+        }
+        if (early.to_build.empty()) early.fresh.store(false, std::memory_order_relaxed);
+    }
+    for (const auto &program : some) {
+        const long_states &of = long_states_of[program.several() && long_states_of[1].best ? 1 : long_states_of[0].best ? 0 : 1];
+        recipe r = general_of(of.seen.at(of.best).second);
+        r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
+        r.depth_export = program.ps->program.exports_depth ? 1 : 0;
+        formats color{};
+        for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+        const VkRenderPass pass = pass_for(color, r.msaa);
+        if (!pass) continue;
+        const u32 unblended = unblended_of(r);
+        const u64 key = (r.key() ^ 0x7761726du) * 0x100000001b3ull; // (its own: a draw that asks for the pipeline itself does not wait for this one's turn)
+        const std::lock_guard held(p.lock);
+        if (p.queues.empty() || !p.pending.insert(key).second) continue;
+        p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, program.ps->words});
+        shader_pack::job j{r, key, pass, unblended, false, false, false, true};
+        j.warms = true;
+        auto &queue = p.queue_of(key, false);
+        queue.insert(std::ranges::find_if(queue, [](const shader_pack::job &other) { return !other.ahead && !other.interp; }), j);
+        ++p.warming;
+        p.changed.notify_all();
+    }
+}
+
 void xenos_renderer::build_ahead() {
     if (!early.fresh.load(std::memory_order_acquire) || !pack) return;
-    static const bool on = wants_programs(), exports = wants_exports();
-    if (exports) build_exports_ahead();
+    static const bool on = wants_programs();
+    if (on) build_exports_ahead();
     if (open_states && on) return build_open_ahead();
+    if (general_first && on) return warm_ahead();
     shader_pack &p = *pack;
     std::vector<decltype(early.to_build)::value_type> some;
     {
@@ -2132,6 +2254,9 @@ void xenos_renderer::close_pack() {
     p.threads.clear();
     drop_interp_cache();
     p.save(device, pipeline_cache, translator_stamp, !p.skipped);
+    if (p.warmed)
+        std::fprintf(stderr, "[xenos] %llu programs found in the game's memory compiled before a draw had them, %.0f ms of work\n",
+                     static_cast<unsigned long long>(p.warmed), static_cast<double>(p.warm_ns) / 1e6);
     if (p.report) {
         const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
         std::fprintf(stderr,

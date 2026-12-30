@@ -728,6 +728,7 @@ private:
     void note_targets(const recipe &r, u32 outputs);
     void build_open_ahead();
     void build_exports_ahead();
+    void warm_ahead();
     // Whether the game draws a scene or loads one (shader_pack::spare_full): so many commands in a quarter of a second are a scene's,
     // 130 a picture at 30 a second (a loading screen's are 10 to 60).
     static constexpr u64 SCENE_COMMANDS = 1000;
@@ -1786,11 +1787,8 @@ public:
     // variants without (=1 alone). Looking for them reads all of RAM again and again while a game loads.
     [[nodiscard]] bool wants_programs() const {
         const char *e = test_env("XBOX360_SHADERS_AHEAD");
-        return e ? *e != '0' : open_states != 0;
+        return e ? *e != '0' : open_states != 0 || general_first;
     }
-    // Or the memory exports among them alone, few and the ones a batch has to wait for: 1.3 and 0.4 s in Rise of the Tomb Raider's
-    // first start, the compile threads busy beside.
-    [[nodiscard]] bool wants_exports() const { return wants_programs() || (general_first && !test_env("XBOX360_SHADERS_AHEAD")); }
     // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
     bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;
