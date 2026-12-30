@@ -41,8 +41,6 @@ struct fixed_function_state {
     u32 skin_mode{}; // 328h: 0 off; 1-6 blend two to four modelview matrices
 };
 
-f32 shininess_exponent(const fixed_function_state &state);
-f32 spot_exponent(const fixed_function_state::light &light);
 
 // The fog register the combiners read for a fog distance: FOG_COLOR (red first) and the fog unit's
 // factor, 1 while fog is off. The fixed-function stage measures the distance as its fog source says;

@@ -38,13 +38,11 @@ vec4 transform(const std::array<vec4, 4> &rows, const vec4 &v) {
     return {dot4(rows[0], v), dot4(rows[1], v), dot4(rows[2], v), dot4(rows[3], v)};
 }
 
-// The shininess and spot falloff reach the hardware as curves of three coefficients k0, k1, k2
-// with k1 + k2 - k0 = 1: both the NVIDIA OpenGL driver and Xbox Direct3D encode them so. The
-// shininess sends a second curve for half the exponent. The curve the lighting unit evaluates is
-// not documented. Its slope where the cosine reaches one, k2 - 2·k0, is the exponent for small
-// powers.
-f32 curve_exponent(const f32 *k) {
-    return std::max(0.0f, k[2] - 2.0f * k[0]);
+// The shininess and spot falloff reach the hardware as curves of three coefficients: (x + k0) / (k1 x + k2) between 0 and
+// 1, measured on a console (18 curves of 129 points each, the ones no driver sends too). Direct3D fits a power with them.
+f32 curve(const f32 *k, f32 x) {
+    const f32 above = x + k[0];
+    return above > 0.0f ? std::clamp(above / (k[1] * x + k[2]), 0.0f, 1.0f) : 0.0f;
 }
 
 enum : u32 { texgen_eye_linear = 0x2400, texgen_object_linear = 0x2401, texgen_sphere_map = 0x2402,
@@ -52,12 +50,6 @@ enum : u32 { texgen_eye_linear = 0x2400, texgen_object_linear = 0x2401, texgen_s
 enum : u32 { fog_exp = 0x800, fog_exp2 = 0x801, fog_exp_abs = 0x802, fog_exp2_abs = 0x803,
              fog_linear_abs = 0x804, fog_linear = 0x2601 };
 }
-
-f32 shininess_exponent(const fixed_function_state &state) {
-    return std::max(curve_exponent(&state.shininess[0]), 2.0f * curve_exponent(&state.shininess[3]));
-}
-
-f32 spot_exponent(const fixed_function_state::light &light) { return curve_exponent(&light.spot[0]); }
 
 bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter) {
     static std::array<u32, 192 * 4> constants;
@@ -305,7 +297,6 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
         // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself (the factor
         // scales the ambient's).
         if (ambient && emission) primary = add(primary, xyz(*emission));
-        const f32 exponent = shininess_exponent(state);
         for (u32 i = 0; i < 8; ++i) {
             const u32 type = (state.enabled_lights >> (i * 2)) & 3;
             if (!type) continue;
@@ -325,16 +316,19 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
                                       light.attenuation[2] * distance * distance;
                 attenuation = divisor > 0.0f ? 1.0f / divisor : 1.0f;
                 if (type == 3) {
-                    // The cone as a ramp: 1 at the inner cone, 0 at the edge, then the falloff
-                    // curve (the same kind as the shininess).
+                    // The cone as a ramp: 1 at the inner cone, 0 at the edge, then the falloff curve.
                     const f32 ramp = dot3({light.spot[3], light.spot[4], light.spot[5]}, to_light) + light.spot[6];
                     if (ramp <= 0.0f) continue;
-                    attenuation *= std::pow(std::min(ramp, 1.0f), spot_exponent(light));
+                    attenuation *= curve(&light.spot[0], ramp);
                 }
             }
             const f32 n_dot_l = std::max(0.0f, dot3(facing, to_light));
             const f32 n_dot_h = std::max(0.0f, dot3(facing, half));
-            const f32 power = n_dot_l > 0.0f && n_dot_h > 0.0f ? std::pow(n_dot_h, exponent) : 0.0f;
+            // The shininess' first curve over the cosine, or with a local viewer its second, for half the power, over
+            // the cosine's square, which needs no root.
+            const f32 power = n_dot_l <= 0.0f ? 0.0f
+                              : local_viewer  ? curve(&state.shininess[3], n_dot_h * n_dot_h)
+                                              : curve(&state.shininess[0], n_dot_h);
             primary = add(primary, scaled(add(times(light.ambient, ambient),
                                               scaled(times(light.diffuse, diffuse), n_dot_l)), attenuation));
             secondary = add(secondary, scaled(times(light.specular, specular), power * attenuation));
@@ -387,9 +381,8 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
         case 0: distance = attributes[4][3]; break;
         case 1: distance = std::sqrt(dot3(eye3, eye3)); break;
         case 2: case 3:
-            // Planar: the distance is the fog plane's value at the eye-space position.
+            // Planar: the distance is the fog plane's value at the eye-space position, 3's too, which is no absolute one.
             distance = dot3({state.fog_plane[0], state.fog_plane[1], state.fog_plane[2]}, eye3) + state.fog_plane[3];
-            if (state.fog_coord == 3) distance = std::fabs(distance);
             break;
         default: distance = attributes[5][0]; break;
     }
