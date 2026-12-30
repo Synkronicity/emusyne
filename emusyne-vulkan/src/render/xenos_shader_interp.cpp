@@ -37,7 +37,7 @@ u32 selectors(const std::array<u8, 4> &select) {
 
 } // namespace
 
-u32 weight(const UCODE::program &program) {
+u32 weight(const UCODE::program &program, const u32 *loops) {
     u64 total = 0, times = 1;
     std::vector<u64> outer;
     for (const auto &st : program.steps) {
@@ -45,6 +45,7 @@ u32 weight(const UCODE::program &program) {
         if (st.what == UCODE::step::kind::loop_start) {
             outer.push_back(times);
             if (st.loop == UCODE::DO_WHILE) times = std::min<u64>(times * DO_WHILE_TURNS, 256);
+            else if (loops) times = std::min<u64>(times * (loops[st.loop % UCODE::LOOP_COUNT] & 0xff), 65536);
         } else if (st.what == UCODE::step::kind::loop_end && !outer.empty()) times = outer.back(), outer.pop_back();
     }
     return static_cast<u32>(std::min<u64>(total, ~0u));

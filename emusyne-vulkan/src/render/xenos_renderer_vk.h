@@ -725,7 +725,7 @@ private:
     u32 interp_used{}; // steps written
     struct interp_entry {
         u32 first{}, count{}, weight{};
-        bool ok{};
+        bool ok{}, counted_loops{}; // (counted_loops: its weight depends on the draw's loop constants)
     };
     std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
     std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
@@ -758,13 +758,16 @@ private:
     // 7.6 s of pictures with a sixteenth of the cost counted, 3.2 s with no object waiting, and the GPU was never behind. Its full
     // cost still divides a batch into parts, and past INTERP_OBJECT_PART times the bound of one draw alone it waits as before, a
     // whole screen's worth of the longest shaders: the driver resets a GPU that is held for 10 s.
-    static constexpr u32 INTERP_OBJECT_VERTICES = 12, INTERP_OBJECT_PART = 4;
+    // Two things fill the picture with more vertices than that. A pass over it as a grid of quads: no depth test, so it takes
+    // INTERP_PASS_VERTICES to be an object. And a light's box, tested and not written: more than its 36. Three of those (24 vertices,
+    // 55 steps) held a Steam Deck's GPU for 0.7 to 1 s in Rise of the Tomb Raider's first menu, where their half was built in 85 ms.
+    static constexpr u32 INTERP_OBJECT_VERTICES = 12, INTERP_VOLUME_VERTICES = 36, INTERP_PASS_VERTICES = 1024, INTERP_OBJECT_PART = 4;
     u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();
     void interp_teardown();
     // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
-    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count, u32 &weight);
+    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count, u32 &weight, const u32 *loops = nullptr);
     // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
     // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
     // pack's compile threads have not built yet is left to them (queued first where new), null

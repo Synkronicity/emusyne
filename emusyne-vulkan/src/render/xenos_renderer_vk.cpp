@@ -4331,7 +4331,7 @@ void xenos_renderer::interp_teardown() {
         if (*m) vkDestroyShaderModule(device, std::exchange(*m, VK_NULL_HANDLE), nullptr);
 }
 
-bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count, u32 &weight) {
+bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count, u32 &weight, const u32 *loops) {
     auto [found, added] = interp_programs.try_emplace(s.hash);
     interp_entry &e = found->second;
     if (added) {
@@ -4354,13 +4354,15 @@ bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count, 
                         words.size() * 4);
             vmaFlushAllocation(vk->allocator, interp_steps.allocation, static_cast<VkDeviceSize>(interp_used) * xenos_interpreter::STEP_WORDS * 4,
                                words.size() * 4);
-            e = {interp_used, steps, xenos_interpreter::weight(s.program), true};
+            e = {interp_used, steps, xenos_interpreter::weight(s.program), true, std::ranges::any_of(s.program.steps, [](const auto &st) {
+                     return st.what == X::UCODE::step::kind::loop_start && st.loop != X::UCODE::DO_WHILE;
+                 })};
             interp_used += steps;
         }
     }
     first = e.first;
     count = e.count;
-    weight = e.weight;
+    weight = loops && e.counted_loops ? xenos_interpreter::weight(s.program, loops) : e.weight;
     return e.ok;
 }
 
@@ -10399,8 +10401,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         bool interpreted = false, interp_kills = true, waited_linked = false;
         u32 interp_steps_of[4]{}, interp_weights[2]{};
         if (!own_pipeline && (pipeline_not_ready || interp_mode == 2) && interp_mode &&
-            interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1], interp_weights[0]) &&
-            interp_program(*c.ps, interp_steps_of[2], interp_steps_of[3], interp_weights[1])) {
+            interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1], interp_weights[0], c.loops.data()) &&
+            interp_program(*c.ps, interp_steps_of[2], interp_steps_of[3], interp_weights[1], c.loops.data())) {
             // Its state's pipeline built here when the compile threads do not have it yet, the draw
             // drawn by it, not left out (XBOX360_INTERP_LEAVE_OUT=1: left out while they build it, as
             // before). A boot with an empty pack (a game's first) left the boot animation's first
@@ -10421,7 +10423,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u64 across = std::min<u64>((br & 0x7fff) > (tl & 0x7fff) ? (br & 0x7fff) - (tl & 0x7fff) : 0, c.reg(CTX::RB_SURFACE_INFO) & 0x3fff);
                 const u64 down = ((br >> 16) & 0x7fff) > ((tl >> 16) & 0x7fff) ? ((br >> 16) & 0x7fff) - ((tl >> 16) & 0x7fff) : 0;
                 const u64 cost = std::min<u64>(across * down, 2621440) * interp_weights[1] + u64{c.initiator >> 16} * interp_weights[0];
-                const bool object = fast_linking && (c.initiator & 0x3f) != 8 && (c.initiator >> 16) > INTERP_OBJECT_VERTICES && !objects_wait;
+                const u32 depth_control = c.reg(CTX::RB_DEPTHCONTROL); // (bit 1: tested, 2: written)
+                const u32 fewest = !(depth_control & 2) ? INTERP_PASS_VERTICES : !(depth_control & 4) ? INTERP_VOLUME_VERTICES : INTERP_OBJECT_VERTICES;
+                const bool object = fast_linking && (c.initiator & 0x3f) != 8 && (c.initiator >> 16) > fewest && !objects_wait;
                 static const u64 bound = [] {
                     const char *e = std::getenv("XBOX360_INTERP_BOUND");
                     return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
