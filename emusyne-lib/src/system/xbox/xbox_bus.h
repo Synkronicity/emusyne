@@ -600,7 +600,7 @@ struct core final : jsm_system {
         struct site { u32 address; std::vector<u8> was, now; };
         std::string what;
         std::vector<site> sites;
-        bool applied{}, refused{};
+        bool applied{}, refused{}, in_place{}; // (in_place: at the last look)
         // A user's patch (user_patches_for) for the title: it holds the network out while applied.
         bool user{}, widescreen{};
         u32 title{};
