@@ -1755,6 +1755,8 @@ public:
     // some of a pass's, or its last (`pass_done`), the pass's own time with it. For the report: how many of the programs whose
     // pipelines a draw asked for first were found before it, and how long before.
     void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
+    // The console's own (core::own_programs), before the machine starts: built for the targets its boot animation draws into.
+    void console_programs(std::vector<XBOX360::XENOS::found_program> &&found);
     // The same between two passes, from the places they come at alone (shader_scan::look_again).
     void programs_looked_for(std::vector<XBOX360::XENOS::found_program> &&found, u32 pages, u64 ns) {
         {

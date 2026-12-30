@@ -1232,6 +1232,7 @@ struct core final : jsm_system {
     // xbox360_firmware.cpp
     bool load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key);
     bool boot_stand_in();
+    std::vector<XENOS::found_program> own_programs() const;
     void build_rom();
 
     // Everything that changes translation without an explicit invalidate: IR, DR, HRMOR's used bits

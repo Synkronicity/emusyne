@@ -38,6 +38,8 @@ struct shader_scan {
     // A look at the places alone where containers have been met, a page of 64 KB each and the one behind it: a game makes its
     // objects in the same heaps again and again. A pass over all of RAM is 0.1 s of work, this one some ms, so it can come often.
     void look_again(const u8 *ram, u64 ram_bytes, std::vector<found_program> &out);
+    // All of a file's image.
+    void look_through(std::span<const u8> image, std::vector<found_program> &out) { look_at(image.data(), image.size(), 0, image.size() & ~size_t{3}, out); }
     // Pages it looks at, and programs found by it since the shader_scan was made.
     u32 warm_pages{};
     u64 found_again{};

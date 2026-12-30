@@ -1610,6 +1610,18 @@ void xenos_renderer::wish_open(const early_programs::program &program) {
     }
 }
 
+void xenos_renderer::console_programs(std::vector<X::found_program> &&found) {
+    if (!pack || !open_states || found.empty()) return;
+    for (const u32 msaa : {0u, 2u}) {
+        recipe into{};
+        into.msaa = msaa, into.color[0] = color_format(0);
+        if (target_sets[1].size() < SETS_AHEAD) target_sets[1].push_back({into.msaa, 0, into.color, 0});
+        if (const std::lock_guard guard(early.lock); targets_met.insert(into.key()).second) targets_new.push_back(into);
+    }
+    programs_found(std::move(found), false, 0);
+    build_open_ahead();
+}
+
 void xenos_renderer::build_open_ahead() {
     shader_pack &p = *pack;
     std::vector<recipe> into_new;
