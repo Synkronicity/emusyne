@@ -222,6 +222,44 @@ struct xenos_renderer::shader_pack {
         return spare_running >= SPARE_LOADING ||
                clock_type::now().time_since_epoch() - std::chrono::nanoseconds(scene_at.load(std::memory_order_relaxed)) < LOADING_AFTER;
     }
+    // The whole pipelines draws asked for, open variants drawing for them until they are built: the last of `queues`, one for all
+    // lanes (with fast_linking and a shared cache). They stood behind the halves of the programs found in memory, thousands of them
+    // after a loading, and Rise of the Tomb Raider's menu stayed at 24 pictures a second on a Steam Deck for as long as its player
+    // looked at it, the GPU busy all the time: with their own it has a third to spare. A thread that takes a spare job takes from
+    // here the one missed most (marks), beside spare_limit's: NEEDED_THREADS of its own, so the others lose nothing.
+    size_t owed{~size_t{0}};
+    std::unordered_map<u64, needed_mark> marks; // by key; kept, as linked_one points here
+    std::atomic<u64> batch_now{};
+    u32 needed_running{}, needed_limit{};
+    static constexpr u32 NEEDED_THREADS = 1;
+    static constexpr u64 NEEDED_BATCHES = 200; // (some 2 s) not drawn for so long: another scene's
+    // The one of them to build next: the most of the GPU's time for its own. queues[owed].size(): none is on the screen.
+    [[nodiscard]] size_t most_needed() {
+        std::deque<job> &q = queues[owed];
+        std::erase_if(q, [&](const job &j) { return !pending.count(j.key); });
+        const u64 now = batch_now.load(std::memory_order_relaxed);
+        size_t best = q.size();
+        u64 most = 0;
+        for (size_t n = 0; n < q.size(); ++n) {
+            const auto m = marks.find(q[n].key);
+            if (m == marks.end() || m->second.batch.load(std::memory_order_relaxed) + NEEDED_BATCHES < now) continue;
+            const u64 weight = weight_of(q[n].r, std::max(m->second.cost.load(std::memory_order_relaxed), m->second.before.load(std::memory_order_relaxed)));
+            if (weight > most) best = n, most = weight;
+        }
+        return best;
+    }
+    // One the opening pack queued, drawn with an open variant now: to the others.
+    void owe(u64 key) {
+        if (owed >= queues.size() || !marks.try_emplace(key).second) return;
+        for (size_t k = 0; k < owed; ++k)
+            for (auto j = queues[k].begin(); j != queues[k].end(); ++j)
+                if (j->key == key && j->which == WHOLE && !j->interp && !j->ahead) {
+                    opened_one(*j), j->opening = false;
+                    queues[owed].push_back(*j);
+                    queues[k].erase(j);
+                    return;
+                }
+    }
     std::vector<std::deque<job>> queues;
     // The compile threads' lanes, by key (`lanes` of them); after them, with the interpreter on, one of
     // the interpreter's states alone (few, ~1 ms each once Metal has compiled them), so a draw waits
@@ -254,8 +292,10 @@ struct xenos_renderer::shader_pack {
         for (size_t k = 0; k < queues.size(); ++k) {
             if (queues[k].empty()) continue;
             if (queues[k].front().ahead) return k;
+            if (k == owed) continue; // (most_needed's, or behind all others)
             if (longest == queues.size() || queues[k].size() > queues[longest].size()) longest = k;
         }
+        if (queues[which].empty() && longest == queues.size() && owed < queues.size() && !queues[owed].empty()) return owed;
         return queues[which].empty() ? longest : which;
     }
     bool shared_cache{}; // every thread's caches[] is the one
@@ -512,6 +552,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
     for (;;) {
         job j;
         [[maybe_unused]] bool fast = false;
+        bool needed = false;
         {
             std::unique_lock held(lock);
             size_t from = which, at = 0;
@@ -529,7 +570,13 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                     changed.wait_for(held, std::chrono::seconds(5));
                     continue;
                 }
-                from = next_queue(which);
+                from = next_queue(which), at = 0;
+                needed = false;
+                if (owed < queues.size() && !queues[owed].empty() && needed_running < needed_limit && !(from < queues.size() && queues[from].front().ahead))
+                    if (const size_t n = most_needed(); n < queues[owed].size()) {
+                        from = owed, at = n, needed = true;
+                        break;
+                    }
                 if (from < queues.size() && queues[from].front().spare && !hurry && spare_full()) {
                     // A spare job, and enough threads are on those: another lane's job that is not one, where the lanes
                     // share their cache; else nothing for now (a job's end and a new job both wake this).
@@ -547,6 +594,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.insert(j.key);
             found_left(j);
             fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || j.opening));
+            if (needed) j.spare = false, ++needed_running;
             if (j.spare) ++spare_running;
         }
         rank_thread(fast);
@@ -559,6 +607,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.erase(j.key);
             opened_one(j);
             if (j.spare) --spare_running;
+            if (needed) --needed_running;
             changed.notify_all();
             continue;
         }
@@ -600,6 +649,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             half_ns += nanoseconds(end - start);
             opened_one(j);
             if (j.spare) --spare_running;
+            if (needed) --needed_running;
             finished = end;
             changed.notify_all();
             continue;
@@ -642,6 +692,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         if (j.opening && j.interp && interp_waiting) opened = !--interp_waiting;
         opened_one(j);
         if (j.spare) --spare_running;
+        if (needed) --needed_running;
         thread_ns += nanoseconds(end - start);
         finished = end;
         changed.notify_all();
@@ -891,6 +942,9 @@ void xenos_renderer::open_pack() {
 #endif
     if (const char *e = test_env("XBOX360_PIPELINE_SPARE"); e && *e) p.spare_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
     p.queues.resize(threads + (interp_mode ? 1 : 0));
+    p.needed_limit = shader_pack::NEEDED_THREADS;
+    if (const char *e = test_env("XBOX360_PIPELINE_NEEDED"); e && *e) p.needed_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
+    if (p.shared_cache && fast_linking == 1 && open_states == 1 && interp_mode && p.needed_limit) p.owed = p.queues.size(), p.queues.emplace_back();
     size_t queued = 0;
     // First, the shader interpreter's pipelines for every state the game drew with (few: a draw's
     // shaders are not in them), so a draw whose own pipeline is still being built is drawn by it
@@ -1110,7 +1164,7 @@ void xenos_renderer::open_pack() {
         size_t lane = 0;
         for (auto it = states.rbegin(); it != states.rend(); ++it) {
             it->opening = true;
-            p.queues[lane++ % p.queues.size()].push_front(*it);
+            p.queues[lane++ % std::min(p.owed, p.queues.size())].push_front(*it);
         }
         p.interp_waiting = static_cast<u32>(states.size());
     }
@@ -1867,7 +1921,8 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
             }
         } else if (fast_linking == 1 && open_states != 2) {
             p.pending.insert(key);
-            p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
+            if (p.owed < p.queues.size()) p.marks.try_emplace(key), p.queues[p.owed].push_back({r, key, pass, unblended, false, false, false, true});
+            else p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
         }
         ++ahead_queued;
         p.changed.notify_all();
@@ -1886,6 +1941,17 @@ VkPipeline xenos_renderer::pack_built(u64 key) {
     pack->built.erase(found);
     ++pack_hits;
     return made;
+}
+
+// A draw with an open variant: its whole pipeline is needed (shader_pack::owed).
+void xenos_renderer::open_drawn(linked_one &l, u64 key, const X::render_command &c) {
+    if (!l.cost) {
+        l.cost = interp_estimate(c) + 1;
+        const std::lock_guard held(pack->lock);
+        pack->owe(key);
+        if (const auto m = pack->marks.find(key); m != pack->marks.end()) l.mark = &m->second;
+    }
+    if (l.mark) l.mark->drawn(batch_number, l.cost), pack->batch_now.store(batch_number, std::memory_order_relaxed);
 }
 
 void xenos_renderer::pack_weigh() {

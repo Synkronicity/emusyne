@@ -4164,7 +4164,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         }
         if (at != linked.end()) {
             ++link_draws;
-            if (at->second.open) ++open_draws, stageless_draws += at->second.stageless, open_given = true, open_state = r;
+            if (at->second.open) ++open_draws, stageless_draws += at->second.stageless, open_given = true, open_state = r, open_drawn(at->second, key, c);
             return at->second.p;
         }
         program_asked(*c.vs), program_asked(*c.ps);

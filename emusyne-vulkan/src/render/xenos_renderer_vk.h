@@ -479,12 +479,27 @@ private:
     // The recipe's pipeline linked from its halves, or nothing where one is not built (`ask`: queued then, in front of everything).
     VkPipeline linked_pipeline(const recipe &r, u64 key, bool ask);
     VkPipeline link_halves(const recipe &r, VkRenderPass pass, u32 unblended, VkPipeline vertex, VkPipeline pixel);
+    // How a whole pipeline not built yet is missed: the last batch that drew with its open variant instead, and what that likely cost
+    // (interp_estimate's units, that batch's so far and the one's before). The worker's to write, the compile threads' to read
+    // (shader_pack::most_needed).
+    struct needed_mark {
+        std::atomic<u64> batch{}, cost{}, before{};
+        void drawn(u64 now, u64 c) {
+            constexpr auto any = std::memory_order_relaxed;
+            const u64 so_far = cost.load(any);
+            if (batch.load(any) == now) return cost.store(so_far + c, any);
+            before.store(so_far, any), cost.store(c, any), batch.store(now, any);
+        }
+    };
     struct linked_one {
         VkPipeline p{};
         u64 seen{};   // batch_builds when its whole pipeline was last looked for
         bool open{};  // its program's open one (open_of), under that one's key too
         bool stageless{}; // that one without a pixel stage
+        needed_mark *mark{}; // its whole one's, not built yet
+        u64 cost{};          // of one draw with it, for that
     };
+    void open_drawn(linked_one &l, u64 key, const XBOX360::XENOS::render_command &c);
     std::unordered_map<u64, linked_one> linked;
     std::unordered_map<u64, VkPipeline> small_parts;
     std::vector<VkPipeline> own_halves; // =only in a replay: each draw's own two, kept as long as the pipelines linked of them
