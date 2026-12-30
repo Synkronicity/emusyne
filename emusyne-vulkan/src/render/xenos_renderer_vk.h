@@ -605,6 +605,7 @@ private:
             std::shared_ptr<XBOX360::XENOS::shader> ps;
             u32 interpolators{}, param_gen{};
             u32 outputs{}; // outputs_of
+            u64 pass{};    // the pass that found it
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
@@ -640,8 +641,10 @@ private:
     std::array<std::vector<target_set>, 5> target_sets;
     static constexpr size_t SETS_AHEAD = 6;
     // The open pixel halves of found programs that are still to be queued, the first to be built on top (a heap): every program's
-    // for its likeliest targets before any program's second, and of those the longest program, whose build is the longest wait for
-    // a draw (Rise of the Tomb Raider's on a Steam Deck: 19 ms at the median, 800 the longest). Then, where the samples and the
+    // for its likeliest targets before any program's second, of those what the last pass over the memory found (a game draws with
+    // what it loaded last: of 1,500 Rise of the Tomb Raider brings in the 7 s before its first menu a Steam Deck builds 450, and the
+    // menu draws with 166), and of those the longest program, whose build is the longest wait for a draw (19 ms at the median there,
+    // 800 the longest; the shortest first left twice as long a pause). Then, where the samples and the
     // coverage are part of a half's code (without vk_context::dynamic_samples), the likely sets that differ in those; those that
     // differ in formats alone last, as the driver has their code by then (0.03 ms each on RADV). Handed to the compile threads
     // FOUND_WAITING at a time, so what is found or learned of the targets meanwhile still takes its place. The worker's.
@@ -651,7 +654,9 @@ private:
         u32 steps{};
         early_programs::program program;
         target_set into;
-        [[nodiscard]] bool operator<(const open_wish &o) const { return when != o.when ? when > o.when : steps < o.steps; }
+        [[nodiscard]] bool operator<(const open_wish &o) const {
+            return when != o.when ? when > o.when : program.pass != o.program.pass ? program.pass < o.program.pass : steps < o.steps;
+        }
     };
     std::vector<open_wish> open_wishes;
     static constexpr size_t FOUND_WAITING = 64;
@@ -725,7 +730,7 @@ private:
     u32 interp_used{}; // steps written
     struct interp_entry {
         u32 first{}, count{}, weight{};
-        bool ok{};
+        bool ok{}, counted_loops{}; // (counted_loops: its weight depends on the draw's loop constants)
     };
     std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
     std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
@@ -758,13 +763,16 @@ private:
     // 7.6 s of pictures with a sixteenth of the cost counted, 3.2 s with no object waiting, and the GPU was never behind. Its full
     // cost still divides a batch into parts, and past INTERP_OBJECT_PART times the bound of one draw alone it waits as before, a
     // whole screen's worth of the longest shaders: the driver resets a GPU that is held for 10 s.
-    static constexpr u32 INTERP_OBJECT_VERTICES = 12, INTERP_OBJECT_PART = 4;
+    // Two things fill the picture with more vertices than that. A pass over it as a grid of quads: no depth test, so it takes
+    // INTERP_PASS_VERTICES to be an object. And a light's box, tested and not written: more than its 36. Three of those (24 vertices,
+    // 55 steps) held a Steam Deck's GPU for 0.7 to 1 s in Rise of the Tomb Raider's first menu, where their half was built in 85 ms.
+    static constexpr u32 INTERP_OBJECT_VERTICES = 12, INTERP_VOLUME_VERTICES = 36, INTERP_PASS_VERTICES = 1024, INTERP_OBJECT_PART = 4;
     u64 interp_parts{}, interp_costly{}; // further parts submitted; draws alone too costly
     u64 interp_encodes{}, interp_encode_ns{}; // shaders turned into steps, and the time it took (on the worker)
     bool interp_setup();
     void interp_teardown();
     // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
-    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count, u32 &weight);
+    bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count, u32 &weight, const u32 *loops = nullptr);
     // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
     // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
     // pack's compile threads have not built yet is left to them (queued first where new), null
@@ -1693,7 +1701,7 @@ private:
     // each), printed each 600 batches.
     void census_pass(u32 kind, VkExtent2D extent, const target *const *attachments, u32 count);
     void submit_start();
-    bool await_submitted(const in_flight &slot, u64 timeout_ns);
+    bool await_submitted(u64 number, u64 timeout_ns);
     // A fence waited for without limit, on the render thread; false where the device is lost (vk_context::device_lost).
     // A lost device's fences need never signal, and on AMD's driver for Windows neither a wait for one nor its status
     // says that it is lost (VK_TIMEOUT, VK_NOT_READY): only a submission does. So a fence that has not passed in a quarter
@@ -1710,6 +1718,14 @@ private:
     // device is lost during it: a fence of an empty submission, which signals after everything submitted before it.)
     void queue_idle();
     VkFence idle_fence{};
+    // A batch's further parts, every other one's (INTERP_BOUND): a part is recorded once the GPU has begun the one before it, not
+    // seconds ahead of the GPU. The compile threads build the batch's own pipelines meanwhile, so the draws recorded later find
+    // theirs. All recorded at once, 304 draws of Rise of the Tomb Raider's first menu went to the interpreter in half a second
+    // and held a Steam Deck's GPU for 2.4 s more, its halves long built.
+    std::array<VkFence, 2> part_fences{};
+    std::array<bool, 2> part_fence_used{};
+    std::array<u64, 2> part_handed{}; // `handed` as each was submitted
+    void part_done(u32 which); // waited for and reset, where one is out
     void submit_stop();
     void submit_drain();
     // A slot's command buffer begun for its batch, kept by the recorder where there is one; and one not to be submitted after all:

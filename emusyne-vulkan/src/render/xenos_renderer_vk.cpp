@@ -1781,6 +1781,8 @@ bool xenos_renderer::setup(vk_context *context) {
     {
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkCreateFence(device, &fi, nullptr, &idle_fence) != VK_SUCCESS) return false;
+        for (VkFence &f : part_fences)
+            if (vkCreateFence(device, &fi, nullptr, &f) != VK_SUCCESS) return false;
     }
 
     // The image every unused texture binding shows, and the buffer a draw with no vertex fetch binds.
@@ -1957,6 +1959,14 @@ void xenos_renderer::queue_idle() {
     job_now.parts_ns += ns_since(from);
 }
 
+void xenos_renderer::part_done(u32 which) {
+    if (!std::exchange(part_fence_used[which], false)) return;
+    const auto from = std::chrono::steady_clock::now();
+    await_submitted(part_handed[which], UINT64_MAX);
+    if (wait_fence(part_fences[which])) vkResetFences(device, 1, &part_fences[which]);
+    job_now.parts_ns += ns_since(from);
+}
+
 void xenos_renderer::job_ended(u64 ns) {
     static const u64 limit = [] {
         const char *e = std::getenv("XBOX360_JOB_MS");
@@ -1988,10 +1998,10 @@ void xenos_renderer::submit_drain() {
     submits->idle.wait(held, [this] { return submits->queue.empty() && !submits->busy; });
 }
 
-// A slot's batch submitted, waited for up to that long; false: not yet. Before it is, its fence is vkQueueSubmit's alone, on the
-// submissions' thread (Vulkan has the fence given to a submission synchronised by the caller): neither asked nor waited on.
-bool xenos_renderer::await_submitted(const in_flight &slot, u64 timeout_ns) {
-    const auto there = [&] { return submitted.load() >= slot.handed; };
+// What was handed over up to that number submitted, waited for up to that long; false: not yet. Before it is, a submission's fence
+// is vkQueueSubmit's alone, on the submissions' thread (Vulkan has the fence given to a submission synchronised by the caller): neither asked nor waited on.
+bool xenos_renderer::await_submitted(u64 number, u64 timeout_ns) {
+    const auto there = [&] { return submitted.load() >= number; };
     if (!submits || there()) return true;
     if (!timeout_ns) return false;
     std::unique_lock held(submits->lock);
@@ -2297,6 +2307,9 @@ void xenos_renderer::teardown() {
     releaser.reset();
     if (sampled_memory) vmaDestroyPool(vk->allocator, std::exchange(sampled_memory, VK_NULL_HANDLE)); // (its images are all gone)
     if (idle_fence) vkDestroyFence(device, idle_fence, nullptr), idle_fence = VK_NULL_HANDLE;
+    for (VkFence &f : part_fences)
+        if (f) vkDestroyFence(device, f, nullptr), f = VK_NULL_HANDLE;
+    part_fence_used = {};
     for (auto &slot : slots) {
         if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
         if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
@@ -4319,7 +4332,7 @@ void xenos_renderer::interp_teardown() {
         if (*m) vkDestroyShaderModule(device, std::exchange(*m, VK_NULL_HANDLE), nullptr);
 }
 
-bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count, u32 &weight) {
+bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count, u32 &weight, const u32 *loops) {
     auto [found, added] = interp_programs.try_emplace(s.hash);
     interp_entry &e = found->second;
     if (added) {
@@ -4342,13 +4355,15 @@ bool xenos_renderer::interp_program(const X::shader &s, u32 &first, u32 &count, 
                         words.size() * 4);
             vmaFlushAllocation(vk->allocator, interp_steps.allocation, static_cast<VkDeviceSize>(interp_used) * xenos_interpreter::STEP_WORDS * 4,
                                words.size() * 4);
-            e = {interp_used, steps, xenos_interpreter::weight(s.program), true};
+            e = {interp_used, steps, xenos_interpreter::weight(s.program), true, std::ranges::any_of(s.program.steps, [](const auto &st) {
+                     return st.what == X::UCODE::step::kind::loop_start && st.loop != X::UCODE::DO_WHILE;
+                 })};
             interp_used += steps;
         }
     }
     first = e.first;
     count = e.count;
-    weight = e.weight;
+    weight = loops && e.counted_loops ? xenos_interpreter::weight(s.program, loops) : e.weight;
     return e.ok;
 }
 
@@ -5502,7 +5517,7 @@ void xenos_renderer::retire(in_flight &slot) {
     static const long memory_every = std::getenv("XBOX360_RENDER_MEMORY") ? std::max(1l, std::atol(std::getenv("XBOX360_RENDER_MEMORY"))) : 0;
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
-    await_submitted(slot, UINT64_MAX);
+    await_submitted(slot.handed, UINT64_MAX);
     wait_fence(slot.fence);
     fences->let_go(slot.fence);
     vkResetFences(device, 1, &slot.fence);
@@ -6570,7 +6585,7 @@ void xenos_renderer::complete(bool wait) {
         in_flight &slot = slots[(next_slot + i) % in_flight_most];
         if (!slot.used) continue;
         // (A lost device's batches are retired as they are: their fences need never signal.)
-        if (!wait && (!await_submitted(slot, 0) || (vkGetFenceStatus(device, slot.fence) != VK_SUCCESS && !vk->device_lost.load(std::memory_order_relaxed)))) break;
+        if (!wait && (!await_submitted(slot.handed, 0) || (vkGetFenceStatus(device, slot.fence) != VK_SUCCESS && !vk->device_lost.load(std::memory_order_relaxed)))) break;
         retire(slot);
     }
 }
@@ -6749,7 +6764,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
 bool xenos_renderer::watch_oldest() {
     for (u32 i = 0; i < in_flight_most; ++i)
         if (const in_flight &slot = slots[(next_slot + i) % in_flight_most]; slot.used) {
-            if (await_submitted(slot, 0)) fences->watch(device, slot.fence);
+            if (await_submitted(slot.handed, 0)) fences->watch(device, slot.fence);
             return true;
         }
     return false;
@@ -6760,7 +6775,7 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
         in_flight &slot = slots[(next_slot + i) % in_flight_most];
         if (!slot.used) continue;
         const auto t0 = job_times::clock::now();
-        if (await_submitted(slot, timeout_ns)) {
+        if (await_submitted(slot.handed, timeout_ns)) {
             const u64 gone = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(job_times::clock::now() - t0).count());
             vkWaitForFences(device, 1, &slot.fence, VK_TRUE, timeout_ns > gone ? timeout_ns - gone : 0);
         }
@@ -6791,7 +6806,7 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
             if (!ps->parsed || (!open_states && !has_general(*ps))) continue;
             early.to_build.push_back({ps, std::min(16u, ((p.program_control >> 8) & 0x3f) + 1),
                                       (p.program_control >> 18) & 1 ? (p.context_misc >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN,
-                                      outputs_of(*ps)});
+                                      outputs_of(*ps), early.passes + 1});
             if (open_states) early.all[early.to_build.back().outputs].push_back(early.to_build.back());
             early.fresh.store(true, std::memory_order_release);
         }
@@ -10387,8 +10402,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         bool interpreted = false, interp_kills = true, waited_linked = false;
         u32 interp_steps_of[4]{}, interp_weights[2]{};
         if (!own_pipeline && (pipeline_not_ready || interp_mode == 2) && interp_mode &&
-            interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1], interp_weights[0]) &&
-            interp_program(*c.ps, interp_steps_of[2], interp_steps_of[3], interp_weights[1])) {
+            interp_program(*c.vs, interp_steps_of[0], interp_steps_of[1], interp_weights[0], c.loops.data()) &&
+            interp_program(*c.ps, interp_steps_of[2], interp_steps_of[3], interp_weights[1], c.loops.data())) {
             // Its state's pipeline built here when the compile threads do not have it yet, the draw
             // drawn by it, not left out (XBOX360_INTERP_LEAVE_OUT=1: left out while they build it, as
             // before). A boot with an empty pack (a game's first) left the boot animation's first
@@ -10409,7 +10424,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const u64 across = std::min<u64>((br & 0x7fff) > (tl & 0x7fff) ? (br & 0x7fff) - (tl & 0x7fff) : 0, c.reg(CTX::RB_SURFACE_INFO) & 0x3fff);
                 const u64 down = ((br >> 16) & 0x7fff) > ((tl >> 16) & 0x7fff) ? ((br >> 16) & 0x7fff) - ((tl >> 16) & 0x7fff) : 0;
                 const u64 cost = std::min<u64>(across * down, 2621440) * interp_weights[1] + u64{c.initiator >> 16} * interp_weights[0];
-                const bool object = fast_linking && (c.initiator & 0x3f) != 8 && (c.initiator >> 16) > INTERP_OBJECT_VERTICES && !objects_wait;
+                const u32 depth_control = c.reg(CTX::RB_DEPTHCONTROL); // (bit 1: tested, 2: written)
+                const u32 fewest = !(depth_control & 2) ? INTERP_PASS_VERTICES : !(depth_control & 4) ? INTERP_VOLUME_VERTICES : INTERP_OBJECT_VERTICES;
+                const bool object = fast_linking && (c.initiator & 0x3f) != 8 && (c.initiator >> 16) > fewest && !objects_wait;
                 static const u64 bound = [] {
                     const char *e = std::getenv("XBOX360_INTERP_BOUND");
                     return e ? std::strtoull(e, nullptr, 0) : INTERP_BOUND;
@@ -10460,13 +10477,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         }
                         vkEndCommandBuffer(cb);
                         helpers_finish(); // the textures' texels, all in their staging buffers
-                        if (!submit(cb, VK_NULL_HANDLE, error)) {
+                        static const bool paced = !test_env("XBOX360_INTERP_PACED") || test_env("XBOX360_INTERP_PACED")[0] != '0';
+                        const u32 mine = parts & 1;
+                        if (paced) part_done(mine); // (an earlier batch's)
+                        if (!submit(cb, paced ? part_fences[mine] : VK_NULL_HANDLE, error)) {
                             release();
                             for (auto &r : resolves) free_buffer(r.readback), free_buffer(r.stencil), free_buffer(r.encoded);
                             return false;
                         }
-                        // (Every further command buffer used: the GPU done with them, then the first again.)
-                        if (parts && parts % in_flight::MORE == 0) queue_idle();
+                        part_fence_used[mine] = paced, part_handed[mine] = handed;
+                        // The GPU is let come to the last but one part before more is recorded (part_fences). (And every further
+                        // command buffer used: the GPU done with them, then the first again.)
+                        if (paced) part_done(mine ^ 1);
+                        else if (parts && parts % in_flight::MORE == 0) queue_idle();
                         cb = begin_batch(slot, 1 + parts % in_flight::MORE);
                         ++parts;
                         phase_cb = stamp.cb = cb;

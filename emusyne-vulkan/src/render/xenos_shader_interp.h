@@ -21,7 +21,8 @@ constexpr u32 MAX_LOOPS = 8;
 constexpr u32 DO_WHILE_TURNS = 16;
 
 // What a pixel or vertex is taken to cost, in steps: the program's, those inside a do-while DO_WHILE_TURNS times.
-u32 weight(const XBOX360::XENOS::UCODE::program &program);
+// With the draw's loop constants (loops), each counted loop's as often as it runs; without them once.
+u32 weight(const XBOX360::XENOS::UCODE::program &program, const u32 *loops = nullptr);
 
 // The program's records, appended to `out`: false with `why` where the interpreter cannot run it.
 bool encode(const XBOX360::XENOS::UCODE::program &program, std::vector<u32> &out, std::string &why);

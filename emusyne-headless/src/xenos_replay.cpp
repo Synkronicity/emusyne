@@ -3,7 +3,8 @@
 // began where it has seeds. Writes results.txt (an event a line: its frame, what it was, and for a
 // resolve the hash of its destination afterwards) and each frame's front buffer as a PNG.
 // XBOX360_REPLAY_NO_SEEDS=1 starts EDRAM from zeros; XBOX360_REPLAY_WIREFRAME=1 draws many-triangle
-// draws as their edges; XBOX360_REPLAY_RESOLVES=1 writes every 8:8:8:8 resolve's picture too.
+// draws as their edges; XBOX360_REPLAY_RESOLVES=1 writes every 8:8:8:8 resolve's picture too; XBOX360_REPLAY_BEFORE=dump replays
+// another one first in the same process.
 #include "headless.h"
 
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
@@ -104,6 +105,18 @@ i32 xenos_replay(i32 argc, char **argv) {
         };
     xenos_replay_summary summary;
     std::string error;
+    // XBOX360_REPLAY_BEFORE=dump: another dump (or the same) replayed first, on a machine of its own that has ended when this
+    // one begins, as when one game follows another in the app. The pictures must be what they are without it: something kept
+    // outside a machine had taken the first one's shadow maps for the second's.
+    if (const char *e = std::getenv("XBOX360_REPLAY_BEFORE"); e && *e) {
+        xenos_replay_options first;
+        first.dump = e, first.seeds = o.seeds;
+        xenos_replay_summary done;
+        const int before = xenos_replay_run(first, done, error);
+        std::fprintf(stderr, "xenos-replay: %s first: %llu draws, %llu resolves%s%s\n", e, static_cast<unsigned long long>(done.draws),
+                     static_cast<unsigned long long>(done.resolves), before == 1 ? ", " : "", before == 1 ? error.c_str() : "");
+        error.clear();
+    }
     const int status = xenos_replay_run(o, summary, error);
     std::fclose(o.results);
     if (status == 1) std::fprintf(stderr, "xenos-replay: %s\n", error.c_str());
