@@ -343,6 +343,9 @@ public:
     void untrap(u64 lo, u64 hi);
     // Whether the commands recorded so far go to the renderer now (looked at after each).
     [[nodiscard]] bool batch_full() const;
+    // The last batch handed over is not recorded yet, or the GPU is two behind.
+    [[nodiscard]] bool renderer_behind() const;
+    [[nodiscard]] bool fence_can_wait() const;
     // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region
     // (hollow); a region with no page kept let go.
     bool tidy_pending(render_command &next, char *why, size_t why_size);
@@ -426,7 +429,7 @@ private:
     u8 sync_job_kind{};
     [[nodiscard]] bool batch_has_sync() const;
     // The CP's memory writes waiting for the GPU's writes into RAM before them (a fence's word written
-    // after the resolves, exports and query results before it): each its job (data_job then), its
+    // after the resolves, exports and query results before it): each its job (data_job then; 0: the batch being recorded), its
     // physical address and word (swapped as RAM holds it). Made in order once their jobs are done
     // (apply_late_writes, from raise_late and settle_pending); a write with none pending is made at once.
     struct late_write {

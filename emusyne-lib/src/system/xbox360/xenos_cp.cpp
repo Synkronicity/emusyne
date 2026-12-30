@@ -166,9 +166,20 @@ bool core::batch_full() const {
     const size_t n = commands.size();
     if (commands.queries.size() >= 4 * most) return true;
     if (n < 256 || (n < most && n % 256)) return false;
-    if (n >= most || !renderer.recorded || !renderer.finished || !handed_job) return true;
-    const bool behind = !renderer.recorded(renderer.context, handed_job) || (handed_job > 1 && !renderer.finished(renderer.context, handed_job - 1));
-    return !behind;
+    return n >= most || !renderer_behind();
+}
+
+bool core::renderer_behind() const {
+    if (!renderer.recorded || !renderer.finished || !handed_job) return false;
+    return !renderer.recorded(renderer.context, handed_job) || (handed_job > 1 && !renderer.finished(renderer.context, handed_job - 1));
+}
+
+// A fence's word after nothing in the batch being recorded but queries' results, while the renderer has work waiting: it need not
+// end the batch, which would only wait behind the others. (Saints Row: Gat out of Hell writes ~30 such words a picture among its
+// queries: ~36 batches a picture, each with its passes' ends.) XBOX360_HOLD_FENCES=0 (a test's): each ends its batch.
+bool core::fence_can_wait() const {
+    static const bool off = test_env("XBOX360_HOLD_FENCES") && test_env("XBOX360_HOLD_FENCES")[0] == '0';
+    return !off && !batch_resolves && commands.size() < 512 && !batch_has_sync() && renderer_behind();
 }
 
 // Whether a query's result still to be written lies over the block at `at`.
@@ -241,6 +252,7 @@ bool core::flush_batch(u32 why) {
     if (zpd_unhanded)
         for (auto w = zpd_waiting.rbegin(); w != zpd_waiting.rend() && !w->job; ++w) w->job = pending_job;
     zpd_unhanded = false;
+    for (auto w = late_writes.rbegin(); w != late_writes.rend() && !w->job; ++w) w->job = pending_job;
     resolves_held = 0;
     return true;
 }
@@ -680,8 +692,16 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
         // before it, 3.5 ms.
         static const bool after_all = test_env("XBOX360_FENCES_AFTER_ALL") && test_env("XBOX360_FENCES_AFTER_ALL")[0] == '1';
         if (!after_all && async_resolves.load(std::memory_order_relaxed) && renderer.finished) {
-            if (batch_resolves || zpd_unhanded || batch_writes_ram()) flush_batch(3);
             const u32 word = gpu_swap(value, address);
+            if (batch_resolves || zpd_unhanded || batch_writes_ram()) {
+                if (fence_can_wait()) {
+                    late_writes.push_back({0, at, word}); // (its job's number once the batch goes: flush_batch)
+                    if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = word;
+                    else deferred_overflow = true;
+                    return true;
+                }
+                flush_batch(3);
+            }
             if (late_writes.empty() && (!data_job || renderer.finished(renderer.context, data_job))) {
                 // None pending: made now (below).
             } else {
@@ -1025,7 +1045,7 @@ void core::print_interrupt_waits(double seconds) {
 
 void core::apply_late_writes(bool all) {
     bool any = false;
-    while (!late_writes.empty() && (all || !renderer.finished || renderer.finished(renderer.context, late_writes.front().job))) {
+    while (!late_writes.empty() && (all || (late_writes.front().job && (!renderer.finished || renderer.finished(renderer.context, late_writes.front().job))))) {
         const late_write &w = late_writes.front();
         u8 *p = port.ram + w.at;
         for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(w.word >> (8 * i));
