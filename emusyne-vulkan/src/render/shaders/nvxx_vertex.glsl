@@ -44,7 +44,9 @@ struct FixedState {
     uvec4 fog;
     vec4 fog_coefficients;
     vec4 fog_plane;    // SET_FOG_PLANE: the planar fog's distance is its value at the eye-space position
-    vec4 shininess;    // the curve of the viewer's kind (nvxx_curve)
+    // The curves over the cosine and over its square (nvxx_curve); w of the first: sphere and reflection maps seen from
+    // infinity.
+    vec4 shininess, local_shininess;
 };
 layout(set=1,binding=4) readonly buffer FixedStates { FixedState fixed_states[]; };
 
@@ -90,10 +92,12 @@ float nvxx_rcc(const float x) {
     return mix(rcc, 1.0, x == 1.0);
 }
 
-// The shininess' and spot falloff's curve of three coefficients (fixed_function.cpp curve).
+// The shininess' and spot falloff's curve of three coefficients, and what a division by nothing stops at
+// (fixed_function.cpp curve).
+const float nvxx_lighting_most = uintBitsToFloat(0x5e800000u);
 float nvxx_curve(const vec3 k, const float x) {
-    const float above = x + k.x;
-    return above > 0.0 ? clamp(above / (k.y * x + k.z), 0.0, 1.0) : 0.0;
+    const float above = x + k.x, of = above / (k.y * x + k.z);
+    return above <= 0.0 || of < 0.0 ? 0.0 : min(of, nvxx_lighting_most);
 }
 
 vec3 nvxx_normalized(vec3 v) {
@@ -172,7 +176,7 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
     const float w = abs(clip.w) > 1e-20 ? clip.w : (clip.w < 0.0 ? -1e-20 : 1e-20);
     outs.position = vec4((nvxx_mul(clip, vec4(nvxx_rcc(clip.w))) + offset).xyz, w);
     const bool local_viewer = fixed_states[f].eye.w != 0.0;
-    const vec3 to_viewer = local_viewer ? nvxx_normalized(fixed_states[f].eye.xyz - eye3) : vec3(0.0, 0.0, 1.0);
+    const vec3 to_viewer = local_viewer ? nvxx_normalized(fixed_states[f].eye.xyz - eye3) : fixed_states[f].eye.xyz;
 
     // SPECULAR_ENABLE off, the specular colour is black with alpha 1: the CPU gives the common draws such a
     // v[4]. The rest, with back faces and the states that tell the two apart, are NVXX_FIXED_GENERAL's.
@@ -216,16 +220,20 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
                 to_light = distance > 0.0 ? delta * (1.0 / distance) : delta;
                 half_ = nvxx_normalized(to_light + to_viewer);
                 const float divisor = light.attenuation.x + light.attenuation.y * distance + light.attenuation.z * distance * distance;
-                attenuation = divisor > 0.0 ? 1.0 / divisor : 1.0;
+                attenuation = divisor > 0.0 ? 1.0 / divisor : 3.40282347e38;
                 if (type == 3u) {
                     const float ramp = dot(light.spot.xyz, to_light) + light.spot.w;
                     if (ramp <= 0.0) continue;
-                    attenuation *= nvxx_curve(vec3(light.ambient.w, light.diffuse.w, light.specular.w), ramp);
+                    attenuation *= nvxx_curve(vec3(light.ambient.w, light.diffuse.w, light.specular.w), ramp < 1.0 ? ramp : 1.0);
                 }
+                attenuation = min(attenuation, nvxx_lighting_most);
             }
             const float n_dot_l = max(0.0, dot(facing, to_light));
             const float n_dot_h = max(0.0, dot(facing, half_));
-            const float power = n_dot_l > 0.0 ? nvxx_curve(fixed_states[f].shininess.xyz, local_viewer ? n_dot_h * n_dot_h : n_dot_h) : 0.0;
+            // A half vector the driver made takes the first curve, one made here the second (fixed_function.cpp).
+            const float power = n_dot_l <= 0.0 ? 0.0
+                              : local_viewer || type != 1u ? nvxx_curve(fixed_states[f].local_shininess.xyz, n_dot_h * n_dot_h)
+                                                           : nvxx_curve(fixed_states[f].shininess.xyz, n_dot_h);
             const vec3 light_ambient = (ambient == 1u || ambient == 2u) ? light.ambient.xyz * NVXX_TRACKED(ambient).xyz : light.ambient.xyz;
             const vec3 light_diffuse = (diffuse == 1u || diffuse == 2u) ? light.diffuse.xyz * NVXX_TRACKED(diffuse).xyz : light.diffuse.xyz;
             const vec3 light_specular = (specular == 1u || specular == 2u) ? light.specular.xyz * NVXX_TRACKED(specular).xyz : light.specular.xyz;
@@ -255,7 +263,7 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
 #endif
 
     // Texture coordinates: generated per component, then the texture matrix.
-    const vec3 eye_direction = nvxx_normalized(eye3);
+    const vec3 eye_direction = fixed_states[f].shininess.w != 0.0 ? vec3(0.0, 0.0, 1.0) : nvxx_normalized(eye3);
     const vec3 reflection = eye_direction - normal * (2.0 * dot(normal, eye_direction));
     for (uint s = 0u; s < 4u; ++s) {
         vec4 coordinate = v[9u + s];

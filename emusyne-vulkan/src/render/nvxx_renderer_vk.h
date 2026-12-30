@@ -704,9 +704,9 @@ private:
         std::array<u32, 4> fog{};
         std::array<f32, 4> fog_coefficients{};
         std::array<f32, 4> fog_plane{};
-        std::array<f32, 4> shininess{};
+        std::array<f32, 4> shininess{}, local_shininess{};
     };
-    static_assert(sizeof(fixed_state_gpu) == 1744);
+    static_assert(sizeof(fixed_state_gpu) == 1760);
     struct vertex_program {
         u32 first{}, count{};
         bool writes_fog{};
