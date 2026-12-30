@@ -83,7 +83,7 @@ int pit_test() {
     p.reset();for(u8 n=0;n<3;++n){p.write(3,(n<<6)|0x30);p.write(n,n+2);p.write(n,0);p.ch[n].tick(1);}
     p.write(3,0xce);for(u8 n=0;n<3;++n){check(p.read(n)==0x30,"multi-counter status selection");check(p.read(n)==n+2 && p.read(n)==0,"multi-counter count selection");}
 
-    auto b=std::make_unique<XBOX::core>(system_config{});
+    auto b=test_board(system_config{});
     const auto fresh=[&] {
         b->reset();b->write_io(0x20,0x11,1);b->write_io(0x21,0x30,1);
         b->write_io(0x21,4,1);b->write_io(0x21,1,1);b->write_io(0x21,0xff,1);

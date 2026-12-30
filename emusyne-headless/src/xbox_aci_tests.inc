@@ -1,6 +1,6 @@
 #include "xbox_aci_dma_tests.inc"
 int aci_test() {
-    auto board=std::make_unique<XBOX::core>(system_config{});auto &b=*board;
+    auto board=test_board(system_config{});auto &b=*board;
     unsigned checks=0,failures=0;
     const auto check=[&](bool good,const char *name){++checks;if(!good){++failures;std::printf("ACI FAIL %s\n",name);}};
     ac97_dma_tests(check);

@@ -2762,35 +2762,44 @@ static void note_presents(vk_context &vk, VkPresentTimeGOOGLE *time, u32 &id, bo
     }
 }
 
+static double g_graph_last_new = 0.0; // when the newest frame came to the window, 0 for none since the graph last showed
+
+// A new frame of the machine's in this window frame: found as the window frame began, or at its latch
+// (retake_host_display), where the real-time modes find most of them.
+static void note_new_frame(double now) {
+    g_window_frame_new = true;
+    // A core that notes its own frames (note_game_frame_time) keeps the produced series to itself.
+    if (now - g_core_noted_at <= 1.0) return;
+    if (g_graph_last_new > 0.0 && now > g_graph_last_new)
+        g_game_frames.push(static_cast<float>((now - g_graph_last_new) * 1e3), now);
+    g_graph_last_new = now;
+}
+
 // Each window frame while the graph shows: whether it carries a new frame of the machine's, and the produced frames.
 static void note_frame_times(full_system *fsys, jsm::systems which, double now, bool new_frame) {
-    static double last_new = 0.0, last_noted = 0.0;
+    static double last_noted = 0.0;
     static const void *for_sys = nullptr;
     const void *sys = fsys ? fsys->sys : nullptr;
     if (sys != for_sys) {
         for_sys = sys;
         g_game_frames.clear();
         g_shown_frames.clear();
-        last_new = 0.0;
+        g_graph_last_new = 0.0;
     }
     // Hidden a while (the menu over it, the overlay off): its gap is not a frame.
     if (now - last_noted > 0.25) {
-        last_new = 0.0;
+        g_graph_last_new = 0.0;
         g_game_frames.last_at = g_shown_frames.last_at = 0.0;
     }
     last_noted = now;
     g_graph_wants_presents = true;
-    g_window_frame_new = new_frame;
+    g_window_frame_new = false;
     // A core with a frame-time ring of its own (the Xbox 360's): its frames, the overlay's numbers on or not.
     if (fsys && fsys->sys && which != jsm::systems::XBOX) {
         perf_report report{};
         if (fsys->sys->get_perf(report) && report.frame_seq) feed_core_frames(fsys->sys, report);
     }
-    // A core that notes its own frames (note_game_frame_time) keeps the produced series to itself.
-    if (new_frame && now - g_core_noted_at > 1.0) {
-        if (last_new > 0.0 && now > last_new) g_game_frames.push(static_cast<float>((now - last_new) * 1e3), now);
-        last_new = now;
-    }
+    if (new_frame) note_new_frame(now);
 }
 
 // A series' average frame rate, its 1% and 0.1% lows (the frame rates of its 99th and 99.9th percentile frame times)
@@ -3491,6 +3500,7 @@ void imgui_emusyne_app::retake_host_display()
     held = int(shown.slot);
     host_display_source = imported.image;
     host_display_source_sequence = shown.sequence;
+    if (g_graph_wants_presents) note_new_frame(ImGui::GetTime());
 #endif
 }
 
