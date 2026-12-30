@@ -941,7 +941,8 @@ public:
     // (overlaps_pending, partly_taken, land_pending: each had walked the whole list, ~13% of the command processor's
     // thread in Red Dead Redemption's town).
     struct answer {
-        u32 address{}, bytes{}, version{};
+        u32 address{}, bytes{};
+        u64 version{};
         u32 region{};
         bool one{}, more{}, over_more{};
         u8 starts_n{}, over_n{};
@@ -974,7 +975,7 @@ public:
         return a;
     }
     // Counted up as the list changes: what was asked of it stands while this does.
-    [[nodiscard]] u32 version_now() const {
+    [[nodiscard]] u64 version_now() const {
         if (stale) derive();
         return version;
     }
@@ -1004,13 +1005,14 @@ private:
     mutable u64 first_word{1}, last_word{0};  // the words of `covered` with bits set (first > last: none)
     mutable bool unkept{}, exports{};
     mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
-    mutable u32 version{}; // counted up as the list's derived things are made again: an answer is of one version
+    // Another as the list's derived things are made again: an answer is of one version. Of one count for every list, so that what
+    // is kept outside one (pictured_at) never takes an ended machine's for this one's: each list had counted from 0, and a
+    // replay's second round read the first one's shadow maps.
+    mutable u64 version{};
+    static inline std::atomic<u64> versions{};
     mutable std::array<answer, 256> answers{};
     void derive() const {
-        if (!++version) {
-            for (auto &a : answers) a = {};
-            version = 1;
-        }
+        version = versions.fetch_add(1, std::memory_order_relaxed) + 1;
         for (u64 w = first_word; w <= last_word; ++w) covered[w] = 0;
         first_word = 1, last_word = 0;
         slims_.clear();
@@ -1354,8 +1356,8 @@ struct texture_index {
     // let go. Between most draws nothing does, and each texture of each draw had asked the pending resolves, the log and the
     // regions' records again, waiting for memory each time.
     u64 epoch{1}, epoch_changes{~u64{}};
-    u32 epoch_pending{};
-    u64 epoch_now(u64 changes, u32 pending) {
+    u64 epoch_pending{};
+    u64 epoch_now(u64 changes, u64 pending) {
         if (changes != epoch_changes || pending != epoch_pending) epoch_changes = changes, epoch_pending = pending, ++epoch;
         return epoch;
     }

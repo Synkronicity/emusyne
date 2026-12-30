@@ -1812,8 +1812,9 @@ static u64 texture_key(texture_index &idx, const u8 *ram, u64 ram_size, u32 addr
 // Redemption's town).
 struct pictured_texture {
     std::array<u32, 6> words{};
-    u32 dimension{}, version{};
+    u32 dimension{};
     u32 address{}, bytes{};
+    u64 version{};
     u32 link{}, view{}, copy{}; // as render_command's texture_links, texture_link_view and texture_pending
 };
 static pictured_texture &pictured_at(const u32 *words, u32 dimension) {
@@ -1900,7 +1901,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         }
         const std::array<u32, 6> asked{c[0], c[1], c[2], c[3], c[4], c[5]}; // (a 1D texture's are rewritten below)
         const auto pictured = [&](u32 address, u32 bytes) {
-            if (picture) *picture = {asked, t.dimension, unsettled_list->version_now(), address, bytes, out.texture_links[slot], out.texture_link_view[slot], out.texture_pending[slot]};
+            if (picture) *picture = {asked, t.dimension, address, bytes, unsettled_list->version_now(), out.texture_links[slot], out.texture_link_view[slot], out.texture_pending[slot]};
         };
         if ((c[0] >> 2) & 0xff) {
             if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
