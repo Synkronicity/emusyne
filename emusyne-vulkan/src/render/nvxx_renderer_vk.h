@@ -519,6 +519,9 @@ private:
     // interpolated w.
     bool w_plane{};
     bool range_by_pixel{}; // NVIDIA, Intel: depth outside the range is culled by the shader, never clipped (setup)
+    // The values a draw hands its pixels are interpolated with the position's w, 1 before the eye and -1 behind it, and not
+    // straight across the screen (nvxx.vert, push flag).
+    u32 through_w{};
     [[nodiscard]] bool plane_depth(const NVxx::graphics::render_state_t &state) const { return w_plane && state.w_buffer; }
     bool stereo{};
     bool flat_2d{true};
@@ -900,7 +903,7 @@ private:
         VkImage color{};
         VkImageView color_view{}, color_sample_view{};
         VkImageView color_eyes_view{}, color_right_view{};
-        std::array<VkImageView, 5> color_order_views{};
+        std::array<VkImageView, 6> color_order_views{};
         void *color_allocation{};
         VkImageLayout color_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         VkDescriptorSet pixel_set{};
@@ -922,7 +925,7 @@ private:
         // smooth read then takes the console-size picture, not those blocks. console_pure while nothing finer was drawn since:
         // it shrinks exactly, by the middle of each pixel; mixed with finer drawing it is averaged.
         bool console_made{}, console_pure{};
-        std::array<VkImageView, 5> wide_views{};
+        std::array<VkImageView, 6> wide_views{};
         static constexpr u32 every_channel = 0x01010101;
         u32 channels{}; // written, as SET_COLOR_MASK has them, since it last held a zeta buffer's words
         bool over_zeta{}; // a depth_target has its offset and pitch
@@ -938,7 +941,7 @@ private:
         void *copy_allocation{};
         VkImageLayout copy_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u64 copy_drawn{};
-        std::array<VkImageView, 5> copy_views{}, copy_signed_views{};
+        std::array<VkImageView, 6> copy_views{}, copy_signed_views{};
         u32 copy_width{}, copy_height{};
         VkImageView copy_store_view{};
         VkImage check{};
@@ -963,7 +966,7 @@ private:
             void *allocation{};
             VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
             u64 copied{};
-            std::array<VkImageView, 5> views{};
+            std::array<VkImageView, 6> views{};
         };
         std::vector<region> regions{};
     };
@@ -1200,7 +1203,7 @@ private:
         VkImage image{};
         void *allocation{};
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
-        std::array<VkImageView, 5> views{}; // by surface_sample_view's channel order
+        std::array<VkImageView, 6> views{}; // by surface_sample_view's channel order
         u32 width{}, height{}, sixths{}, format{}; // the faces' SET_SURFACE_FORMAT bits 3:0
         std::array<VkImage, 6> sources{};
         std::array<u64, 6> drawn{};

@@ -651,15 +651,18 @@ void NVxx_renderer::drop_twins() {
         }
 }
 
+constexpr u32 alpha_less_view = 5; // argb_view
+static u32 sample_mapping(u32 surface_format, u32 color, VkComponentMapping &mapping);
+
 u32 NVxx_renderer::chain_levels(const NVxx::graphics::tex_stage_t &stage, u32 color,
                                 std::array<gpu_surface *, 13> &levels) {
     const NVxx::texture_layout layout = NVxx::layout_of(stage);
     // Signed channels read a copy of the target (sample_copy_view), of its first level only.
     if (layout.levels < 2 || layout.linear || layout.cube || layout.volume || (stage.filter >> 28)) return 0;
     gpu_surface *base = sampled_surface(stage);
-    if (!base || !base->color || base->width != layout.width || base->height != layout.height ||
-        surface_sample_view(*base, color) != base->color_sample_view)
-        return 0;
+    if (!base || !base->color || base->width != layout.width || base->height != layout.height) return 0;
+    VkComponentMapping mapping{};
+    if (const u32 view = sample_mapping(base->format, color, mapping); view && view != alpha_less_view) return 0;
     const u32 bytes = NVxx::texel_bytes(color);
     levels[0] = base;
     u32 count = 1, offset = stage.offset;
@@ -854,17 +857,26 @@ static VkComponentMapping byte_order_mapping(const u8 (&byte_of)[4], const VkCom
 static constexpr VkComponentSwizzle image_channels[4]{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
                                                       VK_COMPONENT_SWIZZLE_A};
 
+// A 32-bit target's pixel as a texture of 32 bits reads its bytes: the view of the image's, 0 the image as it is, and its
+// channels. X8R8G8B8 stores no alpha: its fourth byte is 0 as X8R8G8B8_Z8R8G8B8 (4) and 255 as X8R8G8B8_O8R8G8B8 (5),
+// whatever a draw put there in its image: A8R8G8B8 reads them through alpha_less_view.
+static u32 argb_view(u32 surface_format, const u8 (&byte_of)[4], VkComponentMapping *mapping) {
+    const u32 format = surface_format & 0xf;
+    const VkComponentSwizzle argb_bytes[4]{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
+                                           format == 4 ? VK_COMPONENT_SWIZZLE_ZERO : format == 5 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_A};
+    if (mapping) *mapping = byte_order_mapping(byte_of, argb_bytes);
+    const u32 order = NVxx::texel_order_index(byte_of);
+    return order || (format != 4 && format != 5) ? order : alpha_less_view;
+}
+
 // Which of the views of a copy of a 32-bit, B8 or G8B8 target's image a texture format reads it through (0 the image
 // as it is), and with a mapping, the channels that view takes. A 16-bit target's copy is read as it is.
 static u32 copy_view_of(u32 surface_format, u32 color, VkComponentMapping *mapping = nullptr) {
-    static constexpr VkComponentSwizzle argb_bytes[4]{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
-                                                      VK_COMPONENT_SWIZZLE_A};
     u8 channel_of[4];
     switch (surface_format & 0xf) {
         case 4: case 5: case 6: case 7: case 8: {
             if (!NVxx::texel_byte_order(color, channel_of)) return 0;
-            if (mapping) *mapping = byte_order_mapping(channel_of, argb_bytes);
-            return NVxx::texel_order_index(channel_of);
+            return argb_view(surface_format, channel_of, mapping);
         }
         case 9: case 10: {
             const u32 view = NVxx::narrow_target_view(color, surface_format, channel_of);
@@ -909,11 +921,7 @@ static u32 sample_mapping(u32 surface_format, u32 color, VkComponentMapping &map
         default: break;
     }
     if (NVxx::surface_bytes(surface_format) != 4 || !NVxx::texel_byte_order(color, byte_of)) return 0;
-    const u32 order = NVxx::texel_order_index(byte_of);
-    static constexpr VkComponentSwizzle argb_bytes[4]{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
-                                                      VK_COMPONENT_SWIZZLE_A};
-    if (order) mapping = byte_order_mapping(byte_of, argb_bytes);
-    return order;
+    return argb_view(surface_format, byte_of, &mapping);
 }
 
 VkImageView NVxx_renderer::surface_sample_view(gpu_surface &surface, u32 color) {

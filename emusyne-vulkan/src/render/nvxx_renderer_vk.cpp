@@ -490,7 +490,29 @@ VkShaderModule NVxx_renderer::load_shader(const u32 *code, size_t bytes) {
     return create_shader(words.data(), words.size() * sizeof(u32));
 }
 
+namespace {
+// Without NoPerspective on the values nvxx.vert hands on divided by w (locations 0 to 7).
+std::vector<u32> interpolated_through_w(const u32 *code, size_t words) {
+    constexpr u32 op_decorate = 71, op_nop = 1u << 16, no_perspective = 13, location = 30;
+    std::vector<u32> out(code, code + words);
+    std::set<u32> values;
+    const auto each = [&](const auto &decoration) {
+        for (size_t at = 5; at < words && out[at] >> 16; at += out[at] >> 16)
+            if ((out[at] & 0xffff) == op_decorate && out[at] >> 16 >= 3) decoration(at);
+    };
+    each([&](size_t at) {
+        if (out[at + 2] == location && out[at] >> 16 == 4 && out[at + 3] <= 7) values.insert(out[at + 1]);
+    });
+    each([&](size_t at) {
+        if (out[at + 2] == no_perspective && values.contains(out[at + 1])) out[at] = out[at + 1] = out[at + 2] = op_nop;
+    });
+    return out;
+}
+}
+
 VkShaderModule NVxx_renderer::create_shader(const u32 *code, size_t bytes) {
+    std::vector<u32> patched;
+    if (through_w) [[unlikely]] code = (patched = interpolated_through_w(code, bytes / sizeof(u32))).data();
     VkShaderModuleCreateInfo create{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     create.codeSize = bytes;
     create.pCode = code;
@@ -951,6 +973,10 @@ bool NVxx_renderer::setup(vk_context *context) {
         std::fprintf(stderr, "\nNVxx_renderer: stereo (two eyes a target, multiview%s)",
                      flat_2d ? "" : "; 2D at its own w too");
     }
+    // Intel's clips a triangle that reaches behind the eye with the wrong values at the corners it makes, where they run straight
+    // across the screen (a wedge of Doom 3's floor, one corner almost on the eye's plane, lit by streaks); through w they are right.
+    if (ctx->props.vendorID == 0x8086) through_w = 0x20000000u;
+    if (const char *value = test_env("NVXX_THROUGH_W")) through_w = std::atoi(value) ? 0x20000000u : 0u;
     // NVIDIA's rasteriser goes wrong at times on triangles that reach behind the eye, and is given none (nvxx.vert).
     bool eye_cut = ctx->clip_distance && ctx->props.vendorID == 0x10de;
     if (const char *value = test_env("NVXX_EYE_CUT")) eye_cut = ctx->clip_distance && std::atoi(value) != 0;
@@ -1622,6 +1648,7 @@ void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_captur
         push.flags = state.w_buffer || state.depth_clamp == 2 || low > 0.f || high < scale ? 1u : 0u;
     }
     if (state.w_buffer) push.flags |= 4u;
+    push.flags |= through_w;
     // By the pixel's own z, unless the clip range reaches past the buffer, where depth is kept and clamped.
     if (range_by_pixel && state.depth_clamp == 2 && !clip_past_buffer(draw)) push.flags |= 0x400000u;
 }

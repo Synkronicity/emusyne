@@ -577,7 +577,7 @@ float pixel_w(){
     return w>0.0?w:v_w;
 }
 #else
-#define pixel_w() v_w
+#define pixel_w() ((pc.flags&0x20000000u)!=0u?v_w/gl_FragCoord.w:v_w) // (nvxx.vert: bit 29)
 #endif
 
 void main(){

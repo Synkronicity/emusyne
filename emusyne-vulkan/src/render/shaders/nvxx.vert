@@ -337,7 +337,9 @@ void main() {
         gl_Position.x += side * pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) / w;
 #endif
     // Without texture perspective (CONTROL0) everything runs straight across the screen.
-    const float q = (pc.flags & 0x4000000u) != 0u ? 1.0 : 1.0 / w;
+    // Bit 29: interpolated through the position's w, 1 before the eye and -1 behind it, so each value goes with that sign, 1/w
+    // too, and the fragment stage's division by it takes the interpolated w out again.
+    const float q = ((pc.flags & 0x4000000u) != 0u ? 1.0 : 1.0 / w) * ((pc.flags & 0x20000000u) != 0u ? side : 1.0);
     v_q = q;
 #ifdef NVXX_W_PLANE
     v_plane = vec3(gl_Position.xy / gl_Position.w * w, w);
