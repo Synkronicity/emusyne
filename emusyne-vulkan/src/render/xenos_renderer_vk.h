@@ -1061,7 +1061,7 @@ private:
     // image by marking it, or a tiler (the pass would load and store the target), is better off with the image clear.
     bool fill_in_pass{};
     bool fetch_pieces{}, helper_copies{}; // the translator's, by driver (setup)
-    bool nudged_reads{};                  // point-sampled reads moved a hair (fetch_nudge), the same
+    bool nudged_reads{};                  // pixel shaders' point-sampled reads moved a hair (fetch_nudge), the same
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};

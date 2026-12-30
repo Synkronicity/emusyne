@@ -322,8 +322,11 @@ u16 fetch_bound(const u32 *w) {
 // Steam Deck, and nothing wrong there. The memory exports' on every GPU: Rise works out each object's ambient light as a dot of a
 // 40x40 surface and copies the dots into its table of constants so, and on AMD's GPUs the objects of columns 7, 14, 19, 23, 28, 33
 // and 38 had their neighbours' light, others in each picture as the game's list changed: rocks and snow flickered between a few
-// lights. (The interpreter's skeletons have no such move, nor have the vertex shaders': on the GPUs whose pixel shaders have it a
-// draw interpreted while its pipeline is built reads the other texel for that moment.)
+// lights. The vertex shaders' on every GPU too, the interpreter's with them: Rise's lens flares each read whether their light is
+// seen from a table a texel a light, by its number, and in one of 19 lights AMD's GPUs gave 3, 6, 7, 11, 12, 14 and 17 the answer
+// of the light before: the sun shone through a cave's rock whenever one of its flares came after a seen one in the game's list.
+// (The interpreter's pixel skeletons have no such move: on the GPUs whose pixel shaders have it a draw interpreted while its
+// pipeline is built reads the other texel for that moment.)
 float fetch_nudge(const u32 *w) {
     if (((w[3] >> 19) & 3) || ((w[3] >> 21) & 3)) return 0.0f;
     const u32 dimension = (w[5] >> 9) & 3;
@@ -331,12 +334,13 @@ float fetch_nudge(const u32 *w) {
                                                               : std::max(w[2] & 0x1fff, (w[2] >> 13) & 0x1fff) + 1;
     return 1.5f / 1024.0f / static_cast<float>(longer);
 }
-void fetch_fast_of(const u32 *fetch, u8 *to, u32 slots, bool nudged) {
+// (`nudged`: the slots whose shaders' skeleton moves them.)
+void fetch_fast_of(const u32 *fetch, u8 *to, u32 slots, u32 nudged) {
     for (; slots; slots &= slots - 1) {
         const u32 slot = static_cast<u32>(std::countr_zero(slots));
         const u32 *w = fetch + 6 * slot;
         const float bias = static_cast<float>(static_cast<i32>(w[4] << 10) >> 22) / 32.0f;
-        const u32 v[4] = {nudged ? std::bit_cast<u32>(fetch_nudge(w)) : 0, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), fetch_code(w)};
+        const u32 v[4] = {(nudged >> slot) & 1 ? std::bit_cast<u32>(fetch_nudge(w)) : 0, std::bit_cast<u32>(fetch_scale(w)), std::bit_cast<u32>(bias), fetch_code(w)};
         std::memcpy(to + 16 * slot, v, sizeof v);
     }
 }
@@ -351,7 +355,8 @@ void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, 
         const u32 at = X::render_command::FETCH_PART * static_cast<u32>(std::countr_zero(left));
         std::memcpy(k + FETCH_AT + 4 * at, c.fetch.data() + at, 4 * X::render_command::FETCH_PART);
     }
-    fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0), nudged);
+    const u32 vertex_slots = c.vs ? c.vs->fetch_slots : 0, pixel_slots = c.ps ? c.ps->fetch_slots : 0;
+    fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, vertex_slots | pixel_slots, vertex_slots | (nudged ? pixel_slots : 0));
     std::memcpy(k + VERTEX_BASE_AT, vertex_base, 96 * 4);
     std::memcpy(k + TEXTURE_BINDING_AT, binding, 32 * 4);
     // (Above the alpha test's bits the depth target's format, for a pixel shader that rounds: xenos_rounded.)
@@ -9218,7 +9223,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         std::memset(k, 0, CONSTANT_BYTES);
         c.put_constants(k);
         std::memcpy(k + FETCH_AT, c.fetch.data(), 192 * 4);
-        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0), true); // (its skeleton moves them on every GPU)
+        fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, (c.vs ? c.vs->fetch_slots : 0) | (c.ps ? c.ps->fetch_slots : 0), ~0u); // (its skeleton moves them on every GPU)
         std::memcpy(k + VERTEX_BASE_AT, vertex_base.data(), 96 * 4);
         std::memcpy(k + TEXTURE_BINDING_AT, sampled.binding.data(), 32 * 4);
         const u32 met[2] = {static_cast<u32>(c.vs_met), 0}, met_hi[2] = {static_cast<u32>(c.vs_met >> 32), 0};
