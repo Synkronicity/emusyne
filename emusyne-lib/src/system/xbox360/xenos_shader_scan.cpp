@@ -1,6 +1,7 @@
 #include "xenos_shader_scan.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #include "xenos_draw.h"
@@ -26,6 +27,8 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
     const u32 offset = word(ram + magic_at + description), bytes = word(ram + magic_at + description + 4);
     if (!bytes || bytes % 12 || offset % 4 || offset > physical_bytes || bytes > physical_bytes - offset) return;
     ++containers;
+    if (warm.size() != (ram_bytes >> PAGE_LOG2) + 1) warm.assign((ram_bytes >> PAGE_LOG2) + 1, false), warm_pages = 0;
+    if (const u64 page = magic_at >> PAGE_LOG2; !warm[page]) warm[page] = true, ++warm_pages;
     // Its physical part: where the object points, else right behind.
     const u32 pointer = magic_at >= 16 ? word(ram + magic_at - 16) : 0;
     // (The view at E0000000, that of 4 KB pages, begins at RAM's second page.)
@@ -34,6 +37,12 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
     for (const u64 place : places) {
         if (place > ram_bytes || physical_bytes > ram_bytes - place) continue;
         const u8 *code = ram + place + offset;
+        u64 mark = 0xcbf29ce484222325ull ^ (place + offset);
+        const auto note = [&](const u8 *from, u32 n) {
+            for (u32 i = 0; i < n; i += 4) mark = (mark ^ word(from + i)) * 0x100000001b3ull;
+        };
+        note(header, sizeof header), note(code, std::min(bytes, 48u)), note(code + bytes - std::min(bytes, 48u), std::min(bytes, 48u));
+        if (const auto r = read_at.find(static_cast<u32>(magic_at)); r != read_at.end() && r->second == mark) return;
         found_program p{pixel, std::vector<u32>(bytes / 4)};
         if (description + 0x10 <= virtual_bytes) {
             const u8 *const says = ram + magic_at + description;
@@ -41,7 +50,10 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
         }
         for (size_t i = 0; i < p.words.size(); ++i) p.words[i] = word(code + 4 * i);
         const u64 hash = shader_hash(pixel, p.words);
-        if (seen.contains(hash)) return;
+        if (seen.contains(hash)) {
+            read_at[static_cast<u32>(magic_at)] = mark;
+            return;
+        }
         // Read again: a game still writing it leaves one that is neither the old nor the new.
         bool whole = !std::memcmp(header, ram + magic_at, sizeof header);
         for (size_t i = 0; whole && i < p.words.size(); ++i) whole = p.words[i] == word(code + 4 * i);
@@ -55,24 +67,93 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
     }
 }
 
-bool shader_scan::step(const u8 *ram, u64 ram_bytes, u64 bytes, std::vector<found_program> &out) {
-    if (!at) containers = programs = 0;
-    const u64 end = std::min(ram_bytes & ~3ull, at + (bytes & ~3ull));
+void shader_scan::look_at(const u8 *ram, u64 ram_bytes, u64 from, u64 end, std::vector<found_program> &out) {
     constexpr u32 RUN = 256; // words looked at together: nearly every run has none
-    while (at < end) {
-        const u32 n = static_cast<u32>(std::min<u64>(RUN, (end - at) / 4));
+    while (from < end) {
+        const u32 n = static_cast<u32>(std::min<u64>(RUN, (end - from) / 4));
         u32 words[RUN];
-        std::memcpy(words, ram + at, size_t{n} * 4);
+        std::memcpy(words, ram + from, size_t{n} * 4);
         u32 any = 0;
         for (u32 i = 0; i < n; ++i) any |= (words[i] & ~MAGIC_BITS) == MAGIC;
         if (any)
             for (u32 i = 0; i < n; ++i)
-                if ((words[i] & ~MAGIC_BITS) == MAGIC) look(ram, ram_bytes, at + 4ull * i, out);
-        at += 4ull * n;
+                if ((words[i] & ~MAGIC_BITS) == MAGIC) look(ram, ram_bytes, from + 4ull * i, out);
+        from += 4ull * n;
     }
+}
+
+bool shader_scan::step(const u8 *ram, u64 ram_bytes, u64 bytes, std::vector<found_program> &out) {
+    if (!at) containers = programs = 0;
+    const u64 end = std::min(ram_bytes & ~3ull, at + (bytes & ~3ull));
+    if (at < end) look_at(ram, ram_bytes, at, end, out), at = end;
     if (at < (ram_bytes & ~3ull)) return false;
     at = 0;
     return true;
+}
+
+void shader_scan::look_again(const u8 *ram, u64 ram_bytes, std::vector<found_program> &out) {
+    const size_t before = out.size();
+    // (The list as it is now: what is found adds to it.)
+    std::vector<u32> pages;
+    for (u32 p = 0; p < warm.size(); ++p)
+        if (warm[p] || (p && warm[p - 1])) pages.push_back(p);
+    for (const u32 p : pages) look_at(ram, ram_bytes, u64{p} << PAGE_LOG2, std::min(ram_bytes & ~3ull, u64{p + 1} << PAGE_LOG2), out);
+    found_again += out.size() - before;
+}
+
+std::string explain_missed(const u8 *ram, u64 ram_bytes, const std::vector<u32> &words) {
+    std::string out;
+    char line[256];
+    std::vector<u64> places;
+    if (words.size() < 3) return "too short";
+    const auto here = [&](u64 a) {
+        for (size_t i = 0; i < words.size(); ++i)
+            if (word(ram + a + 4 * i) != words[i]) return false;
+        return true;
+    };
+    for (u64 a = 0; a + 4 * words.size() <= ram_bytes; a += 4)
+        if (word(ram + a) == words[0] && here(a)) places.push_back(a);
+    std::snprintf(line, sizeof line, "its %zu words at %zu places", words.size(), places.size());
+    out += line;
+    for (size_t p = 0; p < places.size() && p < 4; ++p) {
+        const u64 at = places[p];
+        std::snprintf(line, sizeof line, "; %08llx:", static_cast<unsigned long long>(at));
+        out += line;
+        u32 covers = 0;
+        for (u64 m = 0; m + HEADER_BYTES <= ram_bytes; m += 4) {
+            u32 raw;
+            std::memcpy(&raw, ram + m, 4);
+            if ((raw & ~MAGIC_BITS) != MAGIC) continue;
+            const u32 virtual_bytes = word(ram + m + 4), physical_bytes = word(ram + m + 8), description = word(ram + m + 0x18), pointer = m >= 16 ? word(ram + m - 16) : 0;
+            const u64 by = pointer >= 0xa0000000u ? (pointer & 0x1fffffffu) + (pointer >= 0xe0000000u ? 0x1000 : 0) : ~0ull, behind = m + virtual_bytes;
+            const bool pointed = by <= at && at < by + physical_bytes, follows = behind <= at && at < behind + physical_bytes;
+            const u32 offset = description + 8 <= virtual_bytes && m + description + 8 <= ram_bytes ? word(ram + m + description) : ~0u,
+                      bytes = offset != ~0u ? word(ram + m + description + 4) : 0;
+            const bool same_size = bytes == words.size() * 4;
+            if (!pointed && !follows && !(same_size && covers < 3)) continue;
+            if (pointed || follows || same_size) {
+                std::snprintf(line, sizeof line, " [%s container %08llx magic %02x virtual %x physical %x description %x code %x+%x pointer %08x]",
+                              pointed ? "pointed" : follows ? "followed" : "same size", static_cast<unsigned long long>(m), ram[m + 3], virtual_bytes, physical_bytes, description,
+                              offset, bytes, pointer);
+                out += line;
+                if (++covers >= 5) break;
+            }
+        }
+        // Any word that points at it, or just before it.
+        u32 pointers = 0;
+        for (u64 a = 0; a + 4 <= ram_bytes && pointers < 4; a += 4) {
+            const u32 v = word(ram + a);
+            if (v < 0xa0000000u && v >= 0x20000000u) continue;
+            const u64 to = (v & 0x1fffffffu) + (v >= 0xe0000000u ? 0x1000 : 0);
+            if (to > at || at - to > 0x400 || (v & 3)) continue;
+            std::snprintf(line, sizeof line, " <%08llx holds %08x, before it %08x %08x %08x %08x, after it %08x %08x %08x %08x>", static_cast<unsigned long long>(a), v,
+                          a >= 16 ? word(ram + a - 16) : 0, a >= 12 ? word(ram + a - 12) : 0, a >= 8 ? word(ram + a - 8) : 0, a >= 4 ? word(ram + a - 4) : 0,
+                          word(ram + a + 4), word(ram + a + 8), word(ram + a + 12), word(ram + a + 16));
+            out += line;
+            ++pointers;
+        }
+    }
+    return out;
 }
 
 } // namespace XBOX360::XENOS

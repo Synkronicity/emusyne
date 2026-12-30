@@ -7043,8 +7043,11 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
     const std::lock_guard guard(early.lock);
     if (pass_done) ++early.passes, early.busy_ns += pass_ns, early.most_ns = std::max(early.most_ns, pass_ns);
     for (const X::found_program &p : found)
-        if (early.known.emplace(X::shader_hash(p.pixel, p.words), now).second) {
+        if (const u64 hash = X::shader_hash(p.pixel, p.words); early.known.emplace(hash, now).second) {
             early.pixel += p.pixel;
+            if (p.pixel && early.asked.contains(hash))
+                if (const auto m = std::ranges::find(early.misses, hash, &early_programs::missed_program::hash); m != early.misses.end())
+                    m->found_after = std::chrono::duration<float>(now - m->at).count();
             if (!p.pixel) {
                 if (auto vs = X::parse_shader(false, p.words); vs->parsed && vs->program.memory_export) {
                     early.exports.push_back(std::move(vs));
@@ -7071,7 +7074,12 @@ void xenos_renderer::program_asked(const X::shader &s) {
     ++(s.pixel ? early.asked_pixel : early.asked_vertex);
     const auto k = early.known.find(s.hash);
     if (k == early.known.end()) {
-        if (s.pixel) early.missed.store(true, std::memory_order_relaxed);
+        if (s.pixel) {
+            early.missed.store(true, std::memory_order_relaxed);
+            early.misses.push_back({s.hash, static_cast<u32>(s.program.steps.size()), std::chrono::steady_clock::now()});
+            static const bool explain = test_env("XBOX360_SCAN_MISSES") != nullptr;
+            if (explain) early.to_explain.push_back({s.hash, s.words});
+        }
         return;
     }
     if (!s.pixel) ++early.known_vertex;
@@ -7090,6 +7098,21 @@ void xenos_renderer::print_early() {
                  static_cast<double>(early.busy_ns) / 1e6 / static_cast<double>(early.passes), static_cast<double>(early.most_ns) / 1e6,
                  static_cast<unsigned long long>(early.asked_pixel), a.size(), at(.5), at(.1), static_cast<unsigned long long>(early.asked_vertex),
                  static_cast<unsigned long long>(early.known_vertex));
+    if (early.looks)
+        std::fprintf(stderr, "[xenos] %llu looks between the passes at the places they come at (%llu pages of 64 KB at the end), %.1f ms each, %.1f at most: %llu programs first seen there\n",
+                     static_cast<unsigned long long>(early.looks), static_cast<unsigned long long>(early.looks_pages),
+                     static_cast<double>(early.looks_ns) / 1e6 / static_cast<double>(early.looks), static_cast<double>(early.looks_most) / 1e6,
+                     static_cast<unsigned long long>(early.looks_found));
+    if (!early.misses.empty()) {
+        std::string names;
+        size_t later = 0;
+        for (const auto &m : early.misses) {
+            char one[64];
+            std::snprintf(one, sizeof one, m.found_after < 0 ? " %016llx (%u steps)" : " %016llx (%u, +%.1f s)", static_cast<unsigned long long>(m.hash), m.steps, m.found_after);
+            names += one, later += m.found_after >= 0;
+        }
+        std::fprintf(stderr, "[xenos] the %zu pixel programs a draw had before they were found, %zu of them found afterwards:%s\n", early.misses.size(), later, names.c_str());
+    }
     if (early.queued && open_states)
         std::fprintf(stderr, "[xenos] found programs' open halves queued before a draw asked for them: %llu, for the %zu likeliest target sets of their number of outputs "
                              "(%llu for the likeliest, %llu for others of other samples, %llu of other formats alone; %zu not yet queued)\n",

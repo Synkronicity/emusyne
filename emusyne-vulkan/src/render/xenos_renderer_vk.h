@@ -605,6 +605,16 @@ private:
         std::unordered_map<u64, std::chrono::steady_clock::time_point> known; // by shader::hash
         std::unordered_set<u64> asked;                                       // those a draw's pipeline was made with here
         std::vector<float> ahead_s;                                          // of the pixel programs among them, found before
+        // Those a draw had before a pass found them: when, how long, and how much later one did (none: never), named in the report.
+        struct missed_program {
+            u64 hash{};
+            u32 steps{};
+            std::chrono::steady_clock::time_point at{};
+            float found_after{-1};
+        };
+        std::vector<missed_program> misses;
+        std::vector<std::pair<u64, std::vector<u32>>> to_explain; // (XBOX360_SCAN_MISSES=1)
+        u64 looks{}, looks_ns{}, looks_most{}, looks_found{}, looks_pages{}; // programs_looked_for
         u64 passes{}, busy_ns{}, most_ns{}, pixel{}, asked_pixel{}, asked_vertex{}, known_vertex{};
         // Its long pixel programs (has_general) to be built before a draw asks for them (build_ahead).
         struct program {
@@ -1716,8 +1726,20 @@ public:
     // some of a pass's, or its last (`pass_done`), the pass's own time with it. For the report: how many of the programs whose
     // pipelines a draw asked for first were found before it, and how long before.
     void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
+    // The same between two passes, from the places they come at alone (shader_scan::look_again).
+    void programs_looked_for(std::vector<XBOX360::XENOS::found_program> &&found, u32 pages, u64 ns) {
+        {
+            const std::lock_guard guard(early.lock);
+            ++early.looks, early.looks_ns += ns, early.looks_most = std::max(early.looks_most, ns), early.looks_found += found.size(), early.looks_pages = pages;
+        }
+        if (!found.empty()) programs_found(std::move(found), false, 0);
+    }
     // Whether a draw has asked for a pixel program that had not been found, since this was last asked.
     bool program_missed() { return early.missed.exchange(false, std::memory_order_relaxed); }
+    std::vector<std::pair<u64, std::vector<u32>>> missed_to_explain() {
+        const std::lock_guard guard(early.lock);
+        return std::exchange(early.to_explain, {});
+    }
     // Whether it builds any of them: their open halves with open_states (XBOX360_SHADERS_AHEAD=0: not), the long ones' general
     // variants without (=1 alone). Looking for them reads all of RAM again and again while a game loads.
     [[nodiscard]] bool wants_programs() const {

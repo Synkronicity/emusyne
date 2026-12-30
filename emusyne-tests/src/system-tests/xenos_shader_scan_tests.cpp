@@ -116,6 +116,25 @@ int main(int argc, char **argv) {
     container(ram, 0x70010, false, 0, 24), put(ram, 0x70010, 0x102a1111u), put(ram, 0x70000, 0xa000f000u), code(ram, 0xf000, program(6));
     found = pass(scan, ram, ram.size());
     check(found.size() == 1 && !found[0].pixel && found[0].words == program(6), "a memory export's");
+    // Between passes, the pages where some were met and the one behind each: an object made over another there, one made anew, and not
+    // one elsewhere, which the next pass finds.
+    const auto look_again = [&] {
+        std::vector<X::found_program> out;
+        scan.look_again(ram.data(), ram.size(), out);
+        return out;
+    };
+    check(look_again().empty() && scan.warm_pages == 6, "a look at the places they come at: nothing new");
+    container(ram, 0x1010, true, 0x20, 24), put(ram, 0x1000, 0xa0010000u), code(ram, 0x10020, program(7));
+    container(ram, 0x80010, true, 0, 24), put(ram, 0x80000, 0xa0011000u), code(ram, 0x11000, program(8));
+    container(ram, 0xb0010, true, 0, 24), put(ram, 0xb0000, 0xa0012000u), code(ram, 0x12000, program(9));
+    found = look_again();
+    check(found.size() == 2 && found[0].words == program(7) && found[1].words == program(8) && scan.found_again == 2, "a look: the object made anew and the one behind");
+    // The same object, only its code another: seen by what its ends hold.
+    code(ram, 0x10020, program(10));
+    found = look_again();
+    check(found.size() == 1 && found[0].words == program(10), "a look: new code under an old header");
+    found = pass(scan, ram, ram.size());
+    check(found.size() == 1 && found[0].words == program(9), "the pass: the one in a page of its own");
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;
