@@ -973,8 +973,8 @@ bool NVxx_renderer::setup(vk_context *context) {
         std::fprintf(stderr, "\nNVxx_renderer: stereo (two eyes a target, multiview%s)",
                      flat_2d ? "" : "; 2D at its own w too");
     }
-    // Intel's clips a triangle that reaches behind the eye with the wrong values at the corners it makes, where they run straight
-    // across the screen (a wedge of Doom 3's floor, one corner almost on the eye's plane, lit by streaks); through w they are right.
+    // Intel's hands its pixels wrong values across a triangle with a corner almost on the eye's plane, a billion pixels out (a
+    // wedge of Doom 3's floor lit by streaks): they go through w there, such a corner in moderate numbers (nvxx.vert).
     if (ctx->props.vendorID == 0x8086) through_w = 0x20000000u;
     if (const char *value = test_env("NVXX_THROUGH_W")) through_w = std::atoi(value) ? 0x20000000u : 0u;
     // NVIDIA's rasteriser goes wrong at times on triangles that reach behind the eye, and is given none (nvxx.vert).

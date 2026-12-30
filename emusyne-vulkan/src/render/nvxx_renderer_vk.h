@@ -519,8 +519,8 @@ private:
     // interpolated w.
     bool w_plane{};
     bool range_by_pixel{}; // NVIDIA, Intel: depth outside the range is culled by the shader, never clipped (setup)
-    // The values a draw hands its pixels are interpolated with the position's w, 1 before the eye and -1 behind it, and not
-    // straight across the screen (nvxx.vert, push flag).
+    // The values a draw hands its pixels are interpolated through the position's w and not straight across the screen: push flag
+    // bit 29 (nvxx.vert), or 0.
     u32 through_w{};
     [[nodiscard]] bool plane_depth(const NVxx::graphics::render_state_t &state) const { return w_plane && state.w_buffer; }
     bool stereo{};
