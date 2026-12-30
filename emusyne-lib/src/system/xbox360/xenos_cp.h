@@ -548,6 +548,7 @@ private:
         const u8 *lies{};
         u32 type{};
         std::shared_ptr<const XENOS::shader> shader;
+        std::unique_ptr<u8[]> bytes; // (its words as they lie there)
     };
     std::array<met_shader, 1024> met_shaders{};
     [[nodiscard]] u32 left(const stream &s) const;

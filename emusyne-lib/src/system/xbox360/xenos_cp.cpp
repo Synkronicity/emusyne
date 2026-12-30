@@ -1732,19 +1732,8 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (swap_as != 2 || !length_words) lies = nullptr;
             met_shader &met = met_shaders[lies ? ((static_cast<u64>(lies - port.ram) >> 2) * 0x9E3779B97F4A7C15ull ^ type) >> 54 : 0];
             if (lies && met.shader && met.lies == lies && met.type == type && met.shader->words.size() == length_words) {
-                bool same = true;
-                for (u32 n = 0; n < length_words && same; n += 64) {
-                    const u32 some = std::min(64u, length_words - n);
-                    u32 differ = 0;
-                    for (u32 k = 0; k < some; ++k) {
-                        u32 v;
-                        std::memcpy(&v, lies + 4 * (n + k), 4);
-                        differ |= gpu_swap(v, 2) ^ met.shader->words[n + k];
-                    }
-                    same = !differ;
-                }
-                if (same) {
-                    loaded[type] = met.shader;
+                if (!std::memcmp(lies, met.bytes.get(), size_t{4} * length_words)) {
+                    if (loaded[type] != met.shader) loaded[type] = met.shader;
                     if (opcode == IM_LOAD_IMMEDIATE) s.at = s.ring ? (s.at + length_words) % s.size : s.at + length_words;
                     return skip_rest();
                 }
@@ -1762,7 +1751,13 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             for (size_t i = 0; i < head.size() && i < words.size(); ++i) head[i] = words[i];
             const size_t length = words.size();
             loaded[type] = load_shader(type == 1, std::move(words));
-            if (lies) met = {lies, type, loaded[type]};
+            if (lies) {
+                met = {lies, type, loaded[type], std::make_unique_for_overwrite<u8[]>(size_t{4} * length_words)};
+                for (u32 n = 0; loaded[type] && n < length_words; ++n) { // (the words read above, not memory again: it may have been written since)
+                    const u32 v = gpu_swap(loaded[type]->words[n], 2);
+                    std::memcpy(met.bytes.get() + 4 * n, &v, 4);
+                }
+            }
             // A shader that does not parse: where it came from, said at its load (the draw that meets it stops the
             // machine later). Far Cry 3 now and then loads one of zeros or garbage words.
             if (loaded[type] && !loaded[type]->parsed) {
