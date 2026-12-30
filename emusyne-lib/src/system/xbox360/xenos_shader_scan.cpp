@@ -97,7 +97,7 @@ void shader_scan::look_again(const u8 *ram, u64 ram_bytes, std::vector<found_pro
     std::vector<u32> pages;
     for (u32 p = 0; p < warm.size(); ++p)
         if (warm[p] || (p && warm[p - 1])) pages.push_back(p);
-    for (const u32 p : pages) look_at(ram, ram_bytes, u64{p} << PAGE_LOG2, std::min(ram_bytes & ~3ull, u64{p + 1} << PAGE_LOG2), out);
+    for (const u32 p : pages) look_at(ram, ram_bytes, u64{p} << PAGE_LOG2, std::min<u64>(ram_bytes & ~3ull, u64{p + 1} << PAGE_LOG2), out);
     found_again += out.size() - before;
 }
 

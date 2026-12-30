@@ -297,8 +297,8 @@ struct xenos_renderer::shader_pack {
         }
         if (queues[which].empty() && longest == queues.size() && owed < queues.size() && !queues[owed].empty()) return owed;
         const size_t next = queues[which].empty() ? longest : which;
-        // The interpreter's states nobody asked for (702 at a first start, for its three sizes, 0.3 s each and more) behind the halves of
-        // the programs found in memory: theirs is the longest queue, and the one thread for spare jobs was on them nearly all the time.
+        // The interpreter's states nobody asked for (left by a start that did not wait) behind the halves of the programs found in
+        // memory: theirs is the longest queue, and the one thread for spare jobs was on them nearly all the time.
         if (next < queues.size() && queues[next].front().interp && queues[next].front().spare)
             for (size_t k = 0; k < queues.size(); ++k)
                 if (!queues[k].empty() && queues[k].front().found) return k;
@@ -1158,27 +1158,11 @@ void xenos_renderer::open_pack() {
                      p.path.c_str(), p.recipes.size(), p.shaders.size(), static_cast<unsigned long long>(interp_prebuilt),
                      p.cache_path.empty() ? "(none)" : p.cache_path.c_str(), cache_good ? cached_bytes : size_t{0},
                      cache_good || !cached_bytes ? "" : ", another build's: dropped");
-    // The interpreter's, over every lane, first there: the machine waits for them (wait_interp).
-    if (INTERP_BUILT_AHEAD && p.queues.size() > p.lanes) {
-        std::deque<shader_pack::job> states;
-        states.swap(p.queues[p.lanes]);
-        while (interp_kinds_built && interp_prebuilt && states.size() > interp_prebuilt) {
-            states.back().spare = true;
-            p.queues[p.lanes].push_front(states.back());
-            states.pop_back();
-        }
-        size_t lane = 0;
-        for (auto it = states.rbegin(); it != states.rend(); ++it) {
-            it->opening = true;
-            p.queues[lane++ % std::min(p.owed, p.queues.size())].push_front(*it);
-        }
-        p.interp_waiting = static_cast<u32>(states.size());
-    }
-    // Then, the machine running, every other one a game may ask for where their state is dynamic: the primitives' classes,
+    // Then every other one a game may ask for where their state is dynamic: the primitives' classes,
     // each format alone at each sample count, with and without a depth export, and the pairs games were seen to draw into.
     if (interp_mode && seed_on && interp_dynamic) {
         // The states built above in the sizes most programs fit (interp_sizes): the code of each size is compiled once, 1 to 2 s, and
-        // is there for every other state in some ms. The one that runs every program draws meanwhile.
+        // is there for every other state in some ms.
         for (const std::array<u32, 2> sizes : {std::array{1u, 1u}, {2u, 2u}, {2u, 1u}, {1u, 2u}, {0u, 1u}, {0u, 2u}, {2u, 0u}, {1u, 0u}})
             for (const recipe &r : seeded)
                 if (interp_queue(interp_recipe(r, sizes), false)) ++interp_seeded;
@@ -1199,18 +1183,30 @@ void xenos_renderer::open_pack() {
         for (const auto &[first, second] : {std::pair{0u, 0u}, {1u, 1u}, {3u, 3u}, {1u, 2u}, {1u, 3u}, {1u, 0u}, {3u, 0u}, {0u, 2u}})
             for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, 0, {first, second});
         for (const u32 format : {0xfu, 0u, 3u, 1u, 0xeu}) ask(4, 0, 0, {format, format, format}), ask(4, 0, 0, {format, format, format, format});
-        // Nothing waits for these: on the spare jobs' threads, behind the machine's. Beside it at its own priority, some 90 of
-        // 1.5 to 2.5 s each after every change of the interpreter, on five threads, they had broken up the boot animation of a
-        // Steam Deck.
-        const std::lock_guard held(p.lock);
-        if (p.queues.size() > p.lanes)
-            for (shader_pack::job &j : p.queues[p.lanes])
-                if (!j.opening) j.spare = true;
+    }
+    // The interpreter's, over every lane, first there: the machine waits for them, all of them (wait_interp; the app's bar,
+    // shader_progress). They stand in for what is not built, so they are of use before the first draw or not at all; built beside
+    // the machine they broke up a Steam Deck's boot animation, and later took the one thread there is for spare jobs from the
+    // games' own programs.
+    if (INTERP_BUILT_AHEAD && p.queues.size() > p.lanes) {
+        std::deque<shader_pack::job> states;
+        states.swap(p.queues[p.lanes]);
+        while (interp_kinds_built && interp_prebuilt && states.size() > interp_prebuilt) {
+            states.back().spare = true;
+            p.queues[p.lanes].push_front(states.back());
+            states.pop_back();
+        }
+        size_t lane = 0;
+        for (auto it = states.rbegin(); it != states.rend(); ++it) {
+            it->opening = true;
+            p.queues[lane++ % std::min(p.owed, p.queues.size())].push_front(*it);
+        }
+        p.interp_waiting = static_cast<u32>(states.size());
     }
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
         const std::lock_guard held(p.lock);
-        p.opened_with = fast_linking ? p.exports_opening + p.general_opening + (fast_linking == 1 ? p.whole_opening : p.halves_opening) : p.pending.size();
+        p.opened_with = fast_linking ? p.interp_waiting + p.exports_opening + p.general_opening + (fast_linking == 1 ? p.whole_opening : p.halves_opening) : p.pending.size();
     }
     for (size_t i = 0; i < p.queues.size(); ++i)
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
@@ -1322,9 +1318,9 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
     if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
     // With fast_linking the halves alone would do to draw with, but a game then shares the processor with the whole ones' building
     // and draws with linked pipelines meanwhile: Rise of the Tomb Raider on a Steam Deck after an update, 25 pictures a second for 29.
-    const size_t left = std::min(pack->opened_with, fast_linking ? pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening)
+    const size_t left = std::min(pack->opened_with, fast_linking ? pack->interp_waiting + pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening)
                                                                  : pack->pending.size() + pack->building.size());
-    return {false, pack->opened_with - left, pack->opened_with};
+    return {false, pack->opened_with - left, pack->opened_with, pack->interp_waiting != 0};
 }
 
 void xenos_renderer::hurry_pack(bool on) {

@@ -49,10 +49,12 @@ struct VmaVirtualBlock_T;
 using VmaVirtualBlock = VmaVirtualBlock_T *;
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation) // as vk_mem_alloc.h defines it
 
-// A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count).
+// A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count), the shader
+// interpreter's in front of them (`general`: some are left, and the machine is not to start without).
 struct xenos_shader_progress {
     bool reading{};
     u64 done{}, total{};
+    bool general{};
 };
 
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
