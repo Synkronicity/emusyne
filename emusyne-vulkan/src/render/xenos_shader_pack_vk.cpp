@@ -199,6 +199,7 @@ struct xenos_renderer::shader_pack {
     // interpreter alone ten programs took four fifths of the GPU's time, passes over the whole picture, 30 to 50 ms a draw; its
     // hundreds of objects next to none.
     bool weighed{};
+    bool states_few{}; // (interp_dynamic: a few states for all draws, their smaller sizes worth the front)
     size_t found_waiting{}; // those not begun
     u64 found_scan{};       // the last pass one of them is of, and how many of that pass's
     size_t found_newest{};
@@ -336,7 +337,10 @@ struct xenos_renderer::shader_pack {
         if (it == queue.end() || (it == queue.begin() && !it->interp) || (it->ahead && !it->spare && (soon || weighed || it == queue.begin()))) return;
         job j = *it;
         j.ahead = true;
-        if (j.interp) j.spare = false, j.weight = ~u64{0}; // (some ms, for every draw of its state)
+        if (j.interp) {
+            j.spare = false;
+            if (states_few || !(j.r.interpolators || j.r.param_gen)) j.weight = ~u64{0}; // (some ms, for every draw of its state)
+        }
         queue.erase(it);
         put(queue, j, where);
         changed.notify_all();
@@ -880,6 +884,7 @@ void xenos_renderer::open_pack() {
     // XBOX360_PACK_WEIGHED=0 (tests'): the one drawn last first.
     p.weighed = interp_mode && !fast_linking && !(test_env("XBOX360_PACK_WEIGHED") && test_env("XBOX360_PACK_WEIGHED")[0] == '0');
     p.shared_cache = !own_caches;
+    p.states_few = interp_dynamic;
     // The spare jobs' threads at once (shader_pack::spare_limit): one on a Linux host of eight logical processors or fewer,
     // any number elsewhere (Windows and macOS put those threads behind the emulation's by priority, and a host of twelve
     // showed no loss with all of them). XBOX360_PIPELINE_SPARE=n: that many (0: any number).
@@ -1966,9 +1971,14 @@ bool xenos_renderer::interp_queue(const recipe &state, bool ahead, place where) 
     const std::lock_guard held(p.lock);
     if (!p.pending.insert(key).second) return false;
     shader_pack::job j{state, key, pass, unblended, ahead, true};
-    if (ahead) j.weight = ~u64{0};
     if (p.queues.size() <= p.lanes) return false; // the interpreter off when the pack opened
-    auto &queue = p.queue_of(key, true);
+    // The one that runs every program has the interpreter's lane to itself: a draw may wait for it, some ms where its kind was
+    // built before. Those of the smaller sizes, which it draws for meanwhile, go with the draws' own pipelines: in that lane the
+    // first of a kind, 100 to 200 ms of Metal's compiler, held up the large ones behind it by up to a second.
+    const bool sized = state.interpolators || state.param_gen;
+    if (ahead && (!sized || p.states_few)) j.weight = ~u64{0};
+    else if (sized) j.spare = !ahead, where = place::BEHIND;
+    auto &queue = p.queue_of(key, !sized);
     if (ahead) p.put(queue, j, where);
     else queue.push_back(j);
     p.changed.notify_all();
