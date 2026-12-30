@@ -280,7 +280,11 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         if(nearest_stage(ti))buv=STAGE(nearest_uv)(PASS_AND linear?buv:buv*size,size,finer_stage(ti),drawn_scale(ti));
         else if(linear)buv/=size;
         if(volume)t[s]=STAGE(fetch_volume)(PASS_AND vec3(buv,p.z));else t[s]=STAGE(sample_stage)(PASS_AND buv,0.0);
-        if(mode==7u)t[s].rgb*=in_texel.r*shader_float(b+4u)+shader_float(b+5u);
+        if(mode==7u){
+            // The luminance is the red byte as it is, also where the filter read it as a signed one: -1 is 255.
+            float lum=(in_signed&1u)!=0u&&in_texel.r<0.0?in_texel.r*(127.0/255.0)+256.0/255.0:in_texel.r*((in_signed&1u)!=0u?127.0/255.0:1.0);
+            t[s].rgb*=lum*shader_float(b+4u)+shader_float(b+5u);
+        }
     } else if(mode==8u)t[s]=vec4(0); // BRDF
     else if(mode==9u&&s>0u){
         // DOT_ST: the previous stage's dot product and this stage's address a 2D texture.
