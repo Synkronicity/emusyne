@@ -1433,9 +1433,14 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     target_compile_options(emusyne-lib PRIVATE -Werror -Wno-format)
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(emusyne-lib PRIVATE -Werror -Wno-format -Wno-unused-result -Wno-unused-variable -Wno-unused-function -Wno-unused-but-set-variable)
-    target_link_libraries(emusyne-lib PRIVATE m)
 else()
     message(FATAL_ERROR "Unknown compiler: ${CMAKE_CXX_COMPILER_ID}")
+endif()
+
+# The maths library, for every program that links this one. A C++ compiler mostly brings it along by itself, but not always (Clang
+# on Arch Linux: the app failed to link at exp).
+if(NOT MSVC)
+    target_link_libraries(emusyne-lib PUBLIC m)
 endif()
 
 # The host's preferred language (helpers/host_language.cpp).
