@@ -2127,10 +2127,10 @@ void xenos_renderer::teardown() {
     if (images_made)
         std::fprintf(stderr, "[xenos renderer] images: %llu made, %llu taken from the pool again\n", static_cast<unsigned long long>(images_made),
                      static_cast<unsigned long long>(images_reused));
-    if (flat_draws)
-        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu; of all these %llu while an occlusion query counted, their samples added\n",
+    if (flat_draws || stencil_fills || depth_fills)
+        std::fprintf(stderr, "[xenos renderer] clears not drawn, their tiles filled: %llu; targets cleared to such tiles: %llu whole, %llu in part; stencils cleared where they lie: %llu, depths: %llu; of all these %llu while an occlusion query counted, their samples added\n",
                      static_cast<unsigned long long>(flat_draws), static_cast<unsigned long long>(fill_clears_whole), static_cast<unsigned long long>(fill_clears),
-                     static_cast<unsigned long long>(stencil_fills), static_cast<unsigned long long>(fills_counted));
+                     static_cast<unsigned long long>(stencil_fills), static_cast<unsigned long long>(depth_fills), static_cast<unsigned long long>(fills_counted));
     for (u32 k = 0; k < 8; ++k)
         if (fills_checked[k] || fills_wrong[k])
             std::fprintf(stderr, "[xenos zpd] clears drawn to check their counts, %ux MSAA%s: %llu as known, %llu not\n", (k & 3) == 0 ? 1u : (k & 3) == 1 ? 2u : 4u,
@@ -2962,7 +2962,9 @@ void xenos_renderer::fill_tiles(const target &t, const pixel_rect &area, const e
 }
 
 template <typename F>
-bool xenos_renderer::fill_stencil(VkCommandBuffer cb, const target &t, const pixel_rect &area, u32 value, F &&end_pass) {
+bool xenos_renderer::fill_half(VkCommandBuffer cb, const target &t, const pixel_rect &area, VkImageAspectFlags aspect, const edram_fill &half, F &&end_pass) {
+    const bool depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+    const u32 kept_bits = depth ? 0xffu : ~0xffu;
     if (!whole_tiles(t, area)) return false;
     const u32 tw = tile_width(t.msaa, false), th = tile_height(t.msaa), per_row = (t.pitch + tw - 1) / tw;
     const u32 x1 = std::min(static_cast<u32>(area.x1), t.width), y1 = std::min(static_cast<u32>(area.y1), t.height);
@@ -2988,10 +2990,13 @@ bool xenos_renderer::fill_stencil(VkCommandBuffer cb, const target &t, const pix
         const u64 from = edram_owner[k];
         if (from == FILLED) {
             edram_fill &f = edram_fills[k];
-            f.stencil = value, f.raw[0] = f.raw[1] = (f.raw[0] & ~0xffu) | value;
+            if (depth) f.z = half.z;
+            else f.stencil = half.stencil;
+            f.raw[0] = f.raw[1] = (f.raw[0] & kept_bits) | (half.raw[0] & ~kept_bits);
             return true;
         }
-        const target &u = targets.find(from)->second;
+        target &u = targets.find(from)->second;
+        if (depth && u.words_tiles) u.word_tile(k, false);
         const u32 utw = tile_width(u.msaa, false), uth = tile_height(u.msaa), u_row = (u.pitch + utw - 1) / utw, at = (k + EDRAM_TILES - u.base % EDRAM_TILES) % EDRAM_TILES;
         const u32 ux = at % u_row * utw, uy = at / u_row * uth;
         if (ux >= u.width || uy >= u.height) return true;
@@ -3015,7 +3020,7 @@ bool xenos_renderer::fill_stencil(VkCommandBuffer cb, const target &t, const pix
         VkExtent2D extent{u.width, u.height};
         const VkFramebuffer fb = own_framebuffer(u, extent);
         if (!fb) {
-            report_unmodelled("xenos renderer", "a depth target's own framebuffer could not be made: its stencil not cleared");
+            report_unmodelled("xenos renderer", "a depth target's own framebuffer could not be made: its depth or stencil not cleared");
             continue;
         }
         end_pass();
@@ -3025,13 +3030,17 @@ bool xenos_renderer::fill_stencil(VkCommandBuffer cb, const target &t, const pix
         rbi.framebuffer = fb;
         rbi.renderArea = {{0, 0}, extent};
         vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        VkClearAttachment a{VK_IMAGE_ASPECT_STENCIL_BIT, 0, {}};
-        a.clearValue.depthStencil.stencil = value;
+        VkClearAttachment a{aspect, 0, {}};
+        fill_value(u, half, a.clearValue);
+        if (depth && u.depth_format != t.depth_format) { // (the same word, read in this one's format)
+            const u32 d = half.raw[0] >> 8;
+            a.clearValue.depthStencil.depth = u.depth_format ? std::min(1.0f, from_20e4(d)) : static_cast<float>(d) / 16777215.0f;
+        }
         vkCmdClearAttachments(cb, 1, &a, static_cast<u32>(at.size()), at.data());
         vkCmdEndRenderPass(cb);
         phase(PHASE_OTHER);
     }
-    ++stencil_fills;
+    ++(depth ? depth_fills : stencil_fills);
     return true;
 }
 
@@ -10774,6 +10783,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (slot.samples && fill_samples) slot.zpd.push_back({true, ~0u, 0, 0, fill_samples});
                 ++fills_counted;
             };
+            // XBOX360_DEPTH_FILLS=0 (a test's): a clear of the depth alone drawn.
+            static const bool depth_fills_on = !(std::getenv("XBOX360_DEPTH_FILLS") && std::getenv("XBOX360_DEPTH_FILLS")[0] == '0');
+            const auto half_fill = [&] { // the depth and stencil a flat one leaves
+                edram_fill f;
+                f.depth = true, f.z = c.flat_z;
+                f.stencil = z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0;
+                const u32 d = zt->depth_format ? float_to_20e4(c.flat_z) : static_cast<u32>(std::nearbyint(static_cast<double>(c.flat_z) * 16777215.0));
+                f.raw[0] = f.raw[1] = d << 8 | f.stencil;
+                return f;
+            };
             samples_known = counted_fills == '2' && c.cover_exact && fills_on && every_pixel && ((c.flat && z_fills) || (!c.cover_transformed && stencils && !writes_z)) ? fill_samples : 0;
             samples_kind = (zt->msaa & 3) | (covered.x0 > c.cover_x0 || covered.y0 > c.cover_y0 || covered.x1 < c.cover_x1 || covered.y1 < c.cover_y1 ? 4u : 0u);
             if (fills_on && c.flat && every_pixel && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 &&
@@ -10794,14 +10813,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (fill) {
                     for (u32 i = 0; i < 4; ++i)
                         if ((written >> i) & 1) fill_tiles(*ts[i], covered, colours[i]);
-                    if (z_fills) {
-                        edram_fill f;
-                        f.depth = true, f.z = c.flat_z;
-                        f.stencil = z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0;
-                        const u32 d = zt->depth_format ? float_to_20e4(c.flat_z) : static_cast<u32>(std::nearbyint(static_cast<double>(c.flat_z) * 16777215.0));
-                        f.raw[0] = f.raw[1] = d << 8 | f.stencil;
-                        fill_tiles(*zt, covered, f);
-                    }
+                    if (z_fills) fill_tiles(*zt, covered, half_fill());
                     ++flat_draws;
                     count_fill();
                     continue;
@@ -10809,9 +10821,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 drawn("part of a tile, or a target's state");
             } else if (fills_on && every_pixel && !c.cover_transformed && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && stencils && !writes_z && (z_op == 1 || z_op == 2) &&
                        ((c.reg(CTX::RB_STENCILREFMASK) >> 16) & 0xff) == 0xff && (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) &&
-                       fill_stencil(cb, *zt, covered, z_op == 2 ? c.reg(CTX::RB_STENCILREFMASK) & 0xff : 0, end_pass)) {
+                       fill_half(cb, *zt, covered, VK_IMAGE_ASPECT_STENCIL_BIT, half_fill(), end_pass)) {
                 // The stencil alone cleared (between a scene's lights, through that same 4x view: the whole depth had been carried
                 // over sample by sample, and back into the scene's target after. Red Dead Redemption's town: 5 ms of a picture.)
+                count_fill();
+                continue;
+            } else if (fills_on && every_pixel && countable && !c.dump && covered.x1 > covered.x0 && covered.y1 > covered.y0 && writes_z && !stencils && (c.flat & X::render_command::FLAT_DEPTH) &&
+                       (mode == 5 || !(c.reg(CTX::RB_COLOR_MASK) & 0xffff)) && depth_fills_on && !exact_depth() &&
+                       fill_half(cb, *zt, covered, VK_IMAGE_ASPECT_DEPTH_BIT, half_fill(), end_pass)) {
+                // The depth alone, the stencil under it left (Saints Row: Gat out of Hell and IV, each of their shadow maps: a 1040x1040
+                // one carried over into the 4x view of half its size and back).
                 count_fill();
                 continue;
             } else drawn("not a clear");
