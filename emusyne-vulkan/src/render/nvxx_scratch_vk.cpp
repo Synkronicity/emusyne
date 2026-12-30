@@ -148,7 +148,7 @@ bool NVxx_renderer::plan_scratch(const NVxx::graphics::draw_capture_t &draw, u32
     scratch.shifts.clear();
     std::vector<std::array<u32, 3>> triangles;
     triangles.reserve(NVxx::primitive_triangles(prim, count));
-    NVxx::primitive_faces(prim, count, true, [&](u32 a, u32 b, u32 c, u32) {
+    NVxx::primitive_faces(prim, count, true, NVxx::flat_quads::none, [&](u32 a, u32 b, u32 c, u32) {
         triangles.push_back({draw.record(a), draw.record(b), draw.record(c)});
     });
     struct place {

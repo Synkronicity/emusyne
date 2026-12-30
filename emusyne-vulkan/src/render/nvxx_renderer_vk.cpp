@@ -190,6 +190,9 @@ const u32 nvxx_zeta_colour_spv[] = {
 const u32 nvxx_colour_zeta_spv[] = {
 #include "nvxx_colour_zeta.frag.spv.inc"
 };
+const u32 nvxx_zeta_form_spv[] = {
+#include "nvxx_zeta_form.frag.spv.inc"
+};
 const u32 nvxx_zeta_y16_spv[] = {
 #include "nvxx_zeta_y16.frag.spv.inc"
 };
@@ -1027,6 +1030,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     zeta_colour_fragment = load_shader(nvxx_zeta_colour_spv, sizeof nvxx_zeta_colour_spv);
     colour_zeta_fragment = load_shader(nvxx_colour_zeta_spv, sizeof nvxx_colour_zeta_spv);
     zeta_y16_fragment = load_shader(nvxx_zeta_y16_spv, sizeof nvxx_zeta_y16_spv);
+    zeta_form_fragment = load_shader(nvxx_zeta_form_spv, sizeof nvxx_zeta_form_spv);
     clear_fragment = load_shader(nvxx_clear_fragment_spv, sizeof nvxx_clear_fragment_spv);
 
     std::array<VkDescriptorSetLayoutBinding, 14> bindings{};
@@ -1396,7 +1400,8 @@ constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u 
               wrap_bit = 1u << 13, screen_bit = 1u << 14, // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
               border_bit = 1u << 15, // a stage reads a cube map with a border of its own (stage_border)
               step_bit = 1u << 16,   // while shrinking, a screen-shaped draw into a small target, which may be a console_step
-              fog_shift = 17;        // bits 19:17, the fog's curve (nvxx.frag fog_here)
+              fog_shift = 17,        // bits 19:17, the fog's curve (nvxx.frag fog_here)
+              word_bit = 1u << 20;   // a stage reads a texture of 16-bit words (nvxx.frag word_texel)
 
 // What a draw's pixels take of its fog: the curve, and for linear_abs its bias less 1 and its multiplier's sign.
 struct pixel_fog {
@@ -1478,6 +1483,7 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // interpolation leaves a hair either side of a texel edge the card's 1/256 steps land on, and a host sampler's
         // own tie at an edge, would pick another (issue 22: NVIDIA's text and UI). get_texture marks the stage.
         if (nearest_reads(tex)) state.params[15] |= snap_bit;
+        if (NVxx::texture_words(color)) state.params[15] |= word_bit;
         // Above 1x, a textured draw in the screen's own pixels reads as the card does (nvxx_stage.glsl screen_2d), in
         // pipelines of its own so no other draw carries the work; only where a stage could use it, a texture without
         // mipmap reads.
@@ -2607,8 +2613,9 @@ VkPipeline NVxx_renderer::get_clear_pipeline(u32 channels) {
 }
 
 // No stencil can be written from a shader here.
-bool NVxx_renderer::make_zeta_pipelines(bool floating) {
-    if (blit_pipeline && zeta_colour_pipeline[floating] && colour_zeta_depth_pipeline[floating] && colour_zeta_stencil_pipeline)
+bool NVxx_renderer::make_zeta_pipelines(bool floating, bool forms, bool z16) {
+    const u32 form = (floating ? 1u : 0u) | (z16 ? 2u : 0u);
+    if (forms ? zeta_form_pipeline[form] != VK_NULL_HANDLE : blit_pipeline && zeta_colour_pipeline[floating] && colour_zeta_depth_pipeline[floating] && colour_zeta_stencil_pipeline)
         return true;
     if (!clear_vertex || !blit_fragment || !zeta_colour_fragment || !colour_zeta_fragment) return false;
     if (!zeta_set_layout) {
@@ -2645,9 +2652,9 @@ bool NVxx_renderer::make_zeta_pipelines(bool floating) {
         create.addressModeU = create.addressModeV = create.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(ctx->device, &create, nullptr, &zeta_sampler) != VK_SUCCESS) return false;
     }
-    const VkBool32 float_depth = floating;
-    const VkSpecializationMapEntry entry{0, 0, sizeof float_depth};
-    const VkSpecializationInfo specialization{1, &entry, sizeof float_depth, &float_depth};
+    const std::array<VkBool32, 2> constants{floating, z16};
+    const std::array<VkSpecializationMapEntry, 2> entries{{{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}}};
+    const VkSpecializationInfo specialization{forms ? 2u : 1u, entries.data(), sizeof constants, constants.data()};
     const auto make = [&](VkShaderModule fragment, bool colour, bool depth, bool stencil, VkPipeline &out,
                           VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM) {
         const bool blends = fragment == blit_fragment;
@@ -2721,6 +2728,7 @@ bool NVxx_renderer::make_zeta_pipelines(bool floating) {
         out = VK_NULL_HANDLE;
         return false;
     };
+    if (forms) return zeta_form_fragment && make(zeta_form_fragment, false, true, false, zeta_form_pipeline[form]);
     // An R16_UNORM color attachment is not required of every device: without it a Y16 read of a zeta buffer goes on
     // reading memory, and the blits and the other conversions are not held back.
     if (zeta_y16_fragment && !zeta_y16_tried[floating]) {
@@ -3486,6 +3494,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         end_pass();
         take_alias_colour(command_buffer, target);
         if (target->row_inner) [[unlikely]] take_row_holder(command_buffer, *target);
+        if (target->depth->two_forms) [[unlikely]] take_other_form(command_buffer, *target->depth);
         if (target->depth->under_colour)
             if (gpu_surface *over = colour_over_zeta(*target->depth); over && over != target)
                 colour_as_zeta(command_buffer, *target->depth, *over);
@@ -3610,7 +3619,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 !(mirror_on && (run.target->is_twin || run.target->twin)) &&
                 (run.target->sixths == scale_one ||
                  (four_by_four(*next, draws[next_draw]) == run.four_by_four &&
-                  (!run.four_by_four || (draws[next_draw].vertex_base - run.vertex_base) % 4 == 0)))) {
+                  (!run.four_by_four || (draws[next_draw].vertex_base - run.vertex_base) % 4 == 0))) &&
+                (next->raster.shade_mode != 0x1d00 ||
+                 (flat_quads_of(*next) == flat_quads_of(*run.command) && (draws[next_draw].vertex_base - run.vertex_base) % 2 == 0))) {
                 run.index_count += draws[next_draw++].index_count;
                 drew(*next, run.target, run.writing);
                 continue;
@@ -4313,7 +4324,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         push.line_width = std::max(1.f, static_cast<f32>(command.raster.line_width) / 8.f);
                         if (command.raster.line_smooth) push.flags |= 256u;
                     }
-                    if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
+                    if (command.raster.shade_mode == 0x1d00)
+                        push.flags |= flat_quads_of(command) != NVxx::flat_quads::in_order ? 16u : draw.vertex_base & 1 ? 0x18000010u : 0x8000010u;
+                    if (command.raster.affine) push.flags |= 0x4000000u;
                     if (strip_records) push.flags |= 131072u;
                     // A draw with cylinder-wrapped coordinates goes unindexed through its own pipeline (make_state),
                     // its vertex stage taking the records from the indices.
@@ -4442,7 +4455,8 @@ void NVxx_renderer::teardown() {
     if (clear_fragment) vkDestroyShaderModule(ctx->device, clear_fragment, nullptr);
     for (VkPipeline pipeline : {blit_pipeline, zeta_colour_pipeline[0], zeta_colour_pipeline[1], colour_zeta_depth_pipeline[0],
                                 colour_zeta_depth_pipeline[1], colour_zeta_stencil_pipeline, zeta_y16_pipeline[0],
-                                zeta_y16_pipeline[1]})
+                                zeta_y16_pipeline[1], zeta_form_pipeline[0], zeta_form_pipeline[1], zeta_form_pipeline[2],
+                                zeta_form_pipeline[3]})
         if (pipeline) vkDestroyPipeline(ctx->device, pipeline, nullptr);
     if (zeta_layout) vkDestroyPipelineLayout(ctx->device, zeta_layout, nullptr);
     if (zeta_set_layout) vkDestroyDescriptorSetLayout(ctx->device, zeta_set_layout, nullptr);
@@ -4451,6 +4465,7 @@ void NVxx_renderer::teardown() {
     if (zeta_colour_fragment) vkDestroyShaderModule(ctx->device, zeta_colour_fragment, nullptr);
     if (colour_zeta_fragment) vkDestroyShaderModule(ctx->device, colour_zeta_fragment, nullptr);
     if (zeta_y16_fragment) vkDestroyShaderModule(ctx->device, zeta_y16_fragment, nullptr);
+    if (zeta_form_fragment) vkDestroyShaderModule(ctx->device, zeta_form_fragment, nullptr);
     for (auto &[key, texture] : textures) destroy_texture(texture);
     textures.clear();
     for (auto &[key, version] : kept_versions) destroy_texture(version.texture);

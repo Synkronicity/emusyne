@@ -134,7 +134,7 @@ i32 inspect_vertices(i32 argc, char **argv) {
             }
             // The faces, as the records each takes, each part with its own primitive.
             const auto faces = [&](u32 from, u32 n, u32 prim) {
-                NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+                NVxx::primitive_faces(prim, n, true, NVxx::flat_quads::none, [&](u32 a, u32 b, u32 c, u32) {
                     printf("face %u %u %u\n", draw->record(from + a), draw->record(from + b), draw->record(from + c));
                 });
             };
@@ -241,7 +241,7 @@ i32 inspect_pick(i32 argc, char **argv) {
             for (u32 r = 0; r < draw->records; ++r) at[r] = NVxx_renderer::transform_vertex(*draw, r).position;
             std::vector<u32> faces, part_of;
             const auto assemble = [&](u32 from, u32 n, u32 prim) {
-                NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+                NVxx::primitive_faces(prim, n, true, NVxx::flat_quads::none, [&](u32 a, u32 b, u32 c, u32) {
                     faces.insert(faces.end(), {from + a, from + b, from + c});
                 });
             };

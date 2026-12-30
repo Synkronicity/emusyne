@@ -505,7 +505,7 @@ NVxx_renderer::composed_image NVxx_renderer::composed_image_of(const NVxx::textu
     // A linear texture's rows hold its texels, 4:2:2 its pairs.
     const u32 width = color == 0x24 || color == 0x25 ? (layout.width + 1) & ~1u : layout.width;
     if (layout.linear && layout.pitch < width * NVxx::texel_bytes(color)) return composed_image::none;
-    return !layout.volume && texel_words(color) ? composed_image::words : composed_image::texels;
+    return !layout.volume && texel_words(color) == 1 ? composed_image::words : composed_image::texels;
 }
 
 bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu,
@@ -981,7 +981,7 @@ void NVxx_renderer::check_composed(NVxx::render_batch &batch, std::vector<std::v
                 const u8 *const from = bytes.data() + read;
                 const bool decoded =
                     layout.volume ? NVxx::decode_volume_texels(layout.color, from, w, h, d, nullptr, 0, pixels.data())
-                    : texel == 2  ? NVxx::decode_y16_words(layout.linear, layout.pitch, from, w, h, pixels.data())
+                    : texel == 2  ? NVxx::decode_words(1, layout.linear, layout.pitch, from, w, h, pixels.data())
                                   : NVxx::decode_texels(layout.color, layout.linear, layout.pitch, from, w, h, nullptr, 0,
                                                         pixels.data());
                 if (decoded)

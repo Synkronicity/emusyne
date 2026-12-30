@@ -107,6 +107,15 @@ bool NVxx_renderer::screen_shape_draw(const NVxx::graphics::draw_capture_t &draw
     return found;
 }
 
+// Of a joined draw, each part starts at an even vertex.
+NVxx::flat_quads NVxx_renderer::flat_quads_of(const NVxx::graphics::draw_capture_t &draw) {
+    if (draw.raster.shade_mode != 0x1d00 || (draw.prim != 8 && draw.prim != 9)) return NVxx::flat_quads::none;
+    if (!draw.elements.empty()) return NVxx::flat_quads::cut;
+    for (const auto &part : draw.parts)
+        if (part.count & 1) return NVxx::flat_quads::cut;
+    return NVxx::flat_quads::in_order;
+}
+
 bool NVxx_renderer::flat_pass(const NVxx::graphics::draw_capture_t &draw, std::array<f32, 4> &box) {
     if (draw.records < 3 || draw.records > 6 || !draw.parts.empty() || !draw.constants || !draw.fixed_function ||
         (draw.execution_mode != 0 && !draw.program))
@@ -300,8 +309,9 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         (!draw.elements.empty() && draw.elements.size() < count))
         return false;
     // The vertex a flat face takes its colours from, SET_PROVOKING_VERTEX: 1 the first of the
-    // primitive, 0 the last, in GL's order.
+    // primitive, 0 the last, in GL's order. A quad's is its last one either way.
     const bool first = draw.raster.provoking_vertex != 0;
+    const NVxx::flat_quads flat = flat_quads_of(draw);
     const bool lines = draw.prim >= 2 && draw.prim <= 4;
     const bool quads = lines && (render_sixths != scale_one || draw.raster.line_width != 8 || draw.raster.line_smooth);
     const size_t first_segment = batch.segments.size();
@@ -344,7 +354,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
                 for (u32 i = 0; i + 1 < count; ++i) segment(i, i + 1);
                 if (prim == 3 && count > 2) segment(count - 1, 0);
                 break;
-            default: NVxx::primitive_faces(prim, count, first, face); break;
+            default: NVxx::primitive_faces(prim, count, first, flat, face); break;
         }
     };
     const u32 *const elements = draw.elements.empty() ? nullptr : draw.elements.data();
@@ -365,7 +375,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             else if (provoking == c) tri(c, a, b);
             else tri(a, b, c);
         };
-        NVxx::primitive_faces(prim, count, first, face);
+        NVxx::primitive_faces(prim, count, first, flat, face);
         batch.indices.resize(start + static_cast<size_t>(out - begin));
     };
     const bool triangles = draw.prim >= 5 && draw.prim <= 10;
@@ -381,7 +391,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
                 }
                 from = inputs.elements_at;
             }
-            batch.index_records.push_back({batch.index_end, batch.gpu_triangles, prim | (first ? 256u : 0u), n, at,
+            batch.index_records.push_back({batch.index_end, batch.gpu_triangles, prim | (first ? 256u : 0u) | (flat == NVxx::flat_quads::cut ? 512u : flat == NVxx::flat_quads::in_order ? 1024u : 0u), n, at,
                                            base, from, 0});
             if constexpr (check) {
                 const size_t src = batch.indices.size();

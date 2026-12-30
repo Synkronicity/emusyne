@@ -27,6 +27,7 @@ vec4 STAGE(fetch_tex)(STAGE_AND vec3 uv) {
         else if(s==2u)lod=textureQueryLod(image2,uv.xy).x;else lod=textureQueryLod(image3,uv.xy).x;
         c=add_border(s,c,vec3(uv.xy,0.5),biased()?max(lod+lod_bias(s),0.0):lod);
     }
+    if(worded())c=word_texel(c,s,m);
     return c;
 }
 vec4 STAGE(fetch_volume)(STAGE_AND vec3 c) {
@@ -62,6 +63,7 @@ vec4 STAGE(fetch_tex_grad)(STAGE_AND vec3 uv,vec2 dx,vec2 dy) {
         else if(s==2u)sc=textureGrad(signed2,uv,dx,dy);else sc=textureGrad(signed3,uv,dx,dy);
         c=mix(c,sc,channel_mask(m));
     }
+    if(worded())c=word_texel(c,s,m);
     return c;
 }
 vec4 STAGE(fetch_cube)(STAGE_AND vec3 p) {
@@ -76,7 +78,8 @@ vec4 STAGE(fetch_cube)(STAGE_AND vec3 p) {
     }
     vec3 c=cube_coord(p);
     float ma=dot(axis_m,p);
-    if(ma<1e-30)return STAGE(fetch_tex)(PASS_AND c);
+    // A direction of no length reads the first texel of the +X face (tx_cube), of the smallest level it may take.
+    if(ma<1e-30)return STAGE(fetch_tex_grad)(PASS_AND vec3(0.0),vec2(1e6,0.0),vec2(0.0,1e6));
     vec2 st=vec2(dot(axis_s,p),dot(axis_t,p));
     vec3 px=dFdx(p),py=dFdy(p);
     vec2 dx=0.5*(vec2(dot(axis_s,px),dot(axis_t,px))*ma-st*dot(axis_m,px))/(ma*ma);
@@ -219,7 +222,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
     vec4 in_texel=vec4(0);
     if(s>0u&&in_stage<s)in_texel=texel(in_stage);
     vec3 dot_in=vec3(0);
-    if(s>0u&&mode>=9u&&mode!=15u&&mode!=16u)dot_in=dot_input(dot_texel(in_texel,in_stage),(dot_mappings()>>((s-1u)*4u))&15u);
+    if(s>0u&&mode>=9u&&mode!=15u&&mode!=16u)dot_in=dot_input(in_texel,(dot_mappings()>>((s-1u)*4u))&15u);
     if(mode==0u)t[s]=vec4(0,0,0,1);
     else if(mode==1u||mode==2u){
         if((ti.z&4u)!=0u){
@@ -297,7 +300,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         dots[2]=dot(p.xyz,dot_in);
         STAGE_CONST uint in3=(stage_inputs()>>20u)&15u;
         vec3 in3_dot=vec3(0);
-        if(in3<2u)in3_dot=dot_input(dot_texel(texel(in3),in3),(dot_mappings()>>8u)&15u);
+        if(in3<2u)in3_dot=dot_input(texel(in3),(dot_mappings()>>8u)&15u);
         float dot3=dot(v_tex3.xyz,in3_dot);
         vec3 n=vec3(dots[1],dots[2],dot3);
         if(cube)t[s]=STAGE(fetch_cube)(PASS_AND n);else t[s]=STAGE(sample_stage)(PASS_AND cube_2d_coord(n),0.0);
@@ -309,7 +312,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         vec3 n=vec3(dots[1],dots[2],dots[3]);
         vec3 e=mode==12u?vec3(v_tex1.w,v_tex2.w,v_tex3.w):vec3(shader_float(1u),shader_float(2u),shader_float(3u));
         float nn=dot(n,n);
-        vec3 r=nn>1e-30?2.0*n*dot(n,e)/nn-e:-e;
+        vec3 r=nn>1e-30?2.0*n*dot(n,e)/nn-e:vec3(0.0); // (the card: 2 n (n.e) - e (n.n))
         if(cube)t[s]=STAGE(fetch_cube)(PASS_AND r);else t[s]=STAGE(sample_stage)(PASS_AND cube_2d_coord(r),0.0);
     } else if((mode==13u||mode==14u)&&s==3u){
         // DOT_STR_3D / DOT_STR_CUBE: (dot1, dot2, dot3) addresses the texture (a volume, or a 2D
