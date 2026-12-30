@@ -402,11 +402,12 @@ struct xenos_renderer::shader_pack {
             });
         halves_opening = 0;
     }
-    // A state of the interpreter's not begun, in any lane.
+    // A state of the interpreter's not begun, in any lane. Not one of a smaller size where each may be a compile of 100 to 200 ms: a
+    // draw would wait behind it for the large one, 2 ms, that this thread is there for.
     bool next_state(size_t &from, size_t &at) const {
         for (from = 0; from < queues.size(); ++from)
             for (at = 0; at < queues[from].size(); ++at)
-                if (const job &j = queues[from][at]; j.interp && pending.count(j.key)) return true;
+                if (const job &j = queues[from][at]; j.interp && (states_few || !(j.r.interpolators || j.r.param_gen)) && pending.count(j.key)) return true;
         return false;
     }
     VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards);
