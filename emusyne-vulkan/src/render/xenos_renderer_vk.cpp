@@ -6769,9 +6769,16 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
     for (const X::found_program &p : found)
         if (early.known.emplace(X::shader_hash(p.pixel, p.words), now).second) {
             early.pixel += p.pixel;
+            if (!p.pixel) {
+                if (auto vs = X::parse_shader(false, p.words); vs->parsed && vs->program.memory_export) {
+                    early.exports.push_back(std::move(vs));
+                    early.fresh.store(true, std::memory_order_release);
+                }
+                continue;
+            }
             // (Three words an instruction, about: only those that may be long are parsed.)
             // With open_states every program's.
-            if (!p.pixel || !general_mode() || (!open_states && p.words.size() < 2 * GENERAL_STEPS)) continue;
+            if (!general_mode() || (!open_states && p.words.size() < 2 * GENERAL_STEPS)) continue;
             const auto ps = X::parse_shader(true, p.words);
             if (!ps->parsed || (!open_states && !has_general(*ps))) continue;
             early.to_build.push_back({ps, std::min(16u, ((p.program_control >> 8) & 0x3f) + 1),
@@ -6991,6 +6998,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // What its draws may still wait for pipelines not to be left out (left_out_wait_ms).
     u32 left_wait_ms = left_out_wait_ms;
     std::vector<u8> may_leave;
+    note_scene(commands.size());
     build_ahead();
     unready_plan(commands, may_leave);
     // On a failure before the submission: what the batch made, freed now.

@@ -112,6 +112,10 @@ int main(int argc, char **argv) {
     container(ram, 0x61010, false, 0, 24), put(ram, 0x61000, 0xfff0d000u), code(ram, 0xe000, program(5));
     found = pass(scan, ram, ram.size());
     check(found.size() == 1 && found[0].pixel && found[0].words == program(4), "one in the view of 4 KB pages, a page further on; none past RAM");
+    // A vertex shader that writes memory has a bit more in its magic.
+    container(ram, 0x70010, false, 0, 24), put(ram, 0x70010, 0x102a1111u), put(ram, 0x70000, 0xa000f000u), code(ram, 0xf000, program(6));
+    found = pass(scan, ram, ram.size());
+    check(found.size() == 1 && !found[0].pixel && found[0].words == program(6), "a memory export's");
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

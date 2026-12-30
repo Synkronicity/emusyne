@@ -608,6 +608,9 @@ private:
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
+        // The vertex programs found that write memory, not queued yet: nothing stands in for a memory export (export_pipeline).
+        std::vector<std::shared_ptr<XBOX360::XENOS::shader>> exports;
+        u64 exports_queued{};
         // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
         std::array<std::vector<program>, 5> all;
         std::array<bool, 5> again{};
@@ -664,6 +667,13 @@ private:
     std::vector<recipe> targets_new;
     void note_targets(const recipe &r, u32 outputs);
     void build_open_ahead();
+    void build_exports_ahead();
+    // Whether the game draws a scene or loads one (shader_pack::spare_full): so many commands in a quarter of a second are a scene's,
+    // 130 a picture at 30 a second (a loading screen's are 10 to 60).
+    static constexpr u64 SCENE_COMMANDS = 1000;
+    u64 scene_commands{};
+    std::chrono::steady_clock::time_point scene_from{};
+    void note_scene(size_t commands);
     // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
     // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
     // has the driver's own cache of its code. Not in the pack: they are found again.

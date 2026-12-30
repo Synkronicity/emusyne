@@ -9,13 +9,14 @@
 //
 // A disc or an update keeps its shaders its engine's own way, often compressed; but the game unpacks them and has Direct3D
 // make its objects of them as it loads. Those hold the compiled shader's container of the XDK, whatever the engine: +0 its
-// magic (102A1100 a pixel shader, 102A1101 a vertex shader), +4 the bytes of its virtual part (this header, the constants
+// magic (102A1100 a pixel shader, 102A1101 a vertex shader; 10h more for one that writes memory), +4 the bytes of its virtual part (this header, the constants
 // by name), +8 those of its physical part (literal constants, then the code), +18h the offset of the program's description
 // in the virtual part, whose first two words are the code's offset in the physical part and its bytes. In an object the
 // word 16 bytes before the magic points at the physical part, in one of the views of RAM at A0000000-FFFFFFFF; in a file
 // read whole the physical part follows the virtual one. (Found in the 17559 system's memory with Far Cry 3 and Deus Ex: Human
 // Revolution at their loading screens: 89 and 93% of the pixel programs they went on to draw with came out word for word.
-// A vertex program is written over when it is bound, its fetches made for the vertices' layout, so it is not the one drawn with.)
+// A vertex program is written over when it is bound, its fetches made for the vertices' layout, so it is not the one drawn with;
+// but Rise of the Tomb Raider's memory exports are.)
 namespace XBOX360::XENOS {
 
 struct found_program {

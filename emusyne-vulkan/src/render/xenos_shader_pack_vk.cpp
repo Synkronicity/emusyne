@@ -197,6 +197,16 @@ struct xenos_renderer::shader_pack {
     // them the pictures as warm, the loading 5-10 s longer, the twins done after four and a half minutes and the game's
     // rate in play the same while they compiled; with two the loading was 15-20 s longer).
     u32 spare_running{}, spare_limit{};
+    // While the game loads (no scene drawn for LOADING_AFTER, note_scene) there is time for more of them, and what they build then
+    // no draw of its next scene is interpreted for: SPARE_LOADING.
+    static constexpr u32 SPARE_LOADING = 3;
+    static constexpr auto LOADING_AFTER = std::chrono::milliseconds(500);
+    std::atomic<i64> scene_at{}; // (steady_clock's nanoseconds)
+    [[nodiscard]] bool spare_full() const {
+        if (!spare_limit || spare_running < spare_limit) return false;
+        return spare_running >= SPARE_LOADING ||
+               clock_type::now().time_since_epoch() - std::chrono::nanoseconds(scene_at.load(std::memory_order_relaxed)) < LOADING_AFTER;
+    }
     std::vector<std::deque<job>> queues;
     // The compile threads' lanes, by key (`lanes` of them); after them, with the interpreter on, one of
     // the interpreter's states alone (few, ~1 ms each once Metal has compiled them), so a draw waits
@@ -470,7 +480,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                     continue;
                 }
                 from = next_queue(which);
-                if (from < queues.size() && queues[from].front().spare && !hurry && spare_limit && spare_running >= spare_limit) {
+                if (from < queues.size() && queues[from].front().spare && !hurry && spare_full()) {
                     // A spare job, and enough threads are on those: another lane's job that is not one, where the lanes
                     // share their cache; else nothing for now (a job's end and a new job both wake this).
                     from = queues.size();
@@ -506,7 +516,8 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             packed_shader shader;
             {
                 const std::lock_guard held(lock);
-                shader = shaders.at(j.r.vs);
+                const auto packed = shaders.find(j.r.vs);
+                shader = packed != shaders.end() ? packed->second : ahead_shaders.at(j.r.vs); // (build_exports_ahead)
             }
             std::string error; // (said where a batch asks for it: export_pipeline builds it again)
             if (const std::shared_ptr<X::shader> s = X::parse_shader(false, std::move(shader.words)); s->parsed && s->hash == j.r.vs)
@@ -1510,9 +1521,47 @@ void xenos_renderer::build_open_ahead() {
     for (size_t k = 0; k < by_turn.size(); ++k) early.queued_in[k] += by_turn[k];
 }
 
+// The memory exports found in the game's memory, in front of what is not waited for: the first batch with one would build it itself,
+// as nothing stands in for it (0.85 and 0.28 s in Rise of the Tomb Raider without a pack, on a Steam Deck).
+void xenos_renderer::build_exports_ahead() {
+    std::vector<std::shared_ptr<X::shader>> some;
+    {
+        const std::lock_guard guard(early.lock);
+        some.swap(early.exports);
+    }
+    u64 queued = 0;
+    shader_pack &p = *pack;
+    for (const auto &vs : some) {
+        const u64 key = export_key(vs->hash);
+        if (export_pipelines.count(vs->hash)) continue;
+        const std::lock_guard held(p.lock);
+        // (Those of the pack's file were queued as it opened.)
+        if (p.queues.empty() || p.shaders.count(vs->hash) || p.building.count(key) || p.built.count(key) || !p.pending.insert(key).second) continue;
+        p.ahead_shaders.try_emplace(vs->hash, shader_pack::packed_shader{false, vs->words});
+        recipe r{};
+        r.vs = vs->hash;
+        shader_pack::put(p.queue_of(key, false), {r, key, VK_NULL_HANDLE, 0, true, false, false, false, EXPORT}, place::BEHIND);
+        ++queued;
+    }
+    if (!queued) return;
+    p.changed.notify_all();
+    const std::lock_guard guard(early.lock);
+    early.exports_queued += queued;
+}
+
+void xenos_renderer::note_scene(size_t commands) {
+    if (!pack) return;
+    const auto now = clock_type::now();
+    scene_commands += commands;
+    if (now - scene_from < std::chrono::milliseconds(250)) return;
+    if (scene_commands >= SCENE_COMMANDS) pack->scene_at.store(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(), std::memory_order_relaxed);
+    scene_from = now, scene_commands = 0;
+}
+
 void xenos_renderer::build_ahead() {
     if (!early.fresh.load(std::memory_order_acquire) || !pack) return;
     static const bool on = wants_programs();
+    if (on) build_exports_ahead();
     if (open_states && on) return build_open_ahead();
     shader_pack &p = *pack;
     std::vector<decltype(early.to_build)::value_type> some;
@@ -1851,8 +1900,8 @@ void xenos_renderer::close_pack() {
                      ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, static_cast<unsigned long long>(ahead_queued), static_cast<unsigned long long>(looked_further),
                      p.recipes.size(), p.shaders.size());
         if (p.exports_built || !export_pipelines.empty())
-            std::fprintf(stderr, "[xenos] memory exports: %zu pipelines used, %llu built ahead in %.1f ms of work\n", export_pipelines.size(),
-                         static_cast<unsigned long long>(p.exports_built), ms(p.export_ns));
+            std::fprintf(stderr, "[xenos] memory exports: %zu pipelines used, %llu built ahead in %.1f ms of work; %llu of them found in the game's memory\n",
+                         export_pipelines.size(), static_cast<unsigned long long>(p.exports_built), ms(p.export_ns), static_cast<unsigned long long>(early.exports_queued));
         if (fast_linking)
             std::fprintf(stderr, "[xenos] halves: %llu built (%llu failed) in %.1f ms of work; %llu pipelines linked of them (%.1f us each), %llu draws with a linked one "
                                  "(%llu of them without its early tests), %llu requests with a half missing\n",
