@@ -50,7 +50,7 @@ private:
         pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
         loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, texture_3d_grad, texture_cube_grad,
         zero_by, zero_by_scalar, plain_mul, plain_mad, plain_dp4, plain_dp3, plain_dp2add, plain_muls, keep_within, keep_within_scalar,
-        coord_texels, coord_offset, sample_2d, sample_2d_level, sample_2d_reg, sample_2d_level_reg, result_plain, result_gamma, result_general,
+        coord_texels, coord_offset, sample_2d, sample_2d_level, sample_2d_reg, sample_2d_level_reg, result_plain, result_gamma, result_general, quad_any,
         vertex_fetch_first, // by format (0-63), 0 where it has none of its own
         vector_first = vertex_fetch_first + 64,
         scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,

@@ -421,6 +421,17 @@ vec4 xenos_gradients(const uint slot, const vec4 coord, const uint denormalized,
 #endif
 }
 
+// Whether v is not 0 in any pixel of its block of two by two (then not 0, in all four of them): a part of a program that takes textures
+// at a level worked out from the pixels beside is run by a whole block or not at all. (A vertex shader's: its own alone.)
+float xenos_quad_any(const float v) {
+#ifdef XENOS_VERTEX
+    return v;
+#else
+    const float row = v + abs(dFdxFine(v));
+    return row + abs(dFdyFine(row));
+#endif
+}
+
 // getWeights (fetch opcode 19): a bilinear fetch's lerp factors at the coordinates (Xenia's notes:
 // x horizontal, y vertical, z depth, w between levels), the offsets applied: each axis's fraction
 // past the texel centre before it, at the base level; z and w 0.
@@ -587,7 +598,7 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_v_mad(v, v, v) + xenos_v_cnd_eq(v, v, v) + xenos_v_cnd_ge(v, v, v) + xenos_v_cnd_gt(v, v, v) +
            xenos_v_dp4(v, v, v) + xenos_v_dp3(v, v, v) + xenos_v_dp2add(v, v, v) + xenos_v_max4(v, v, v) + xenos_v_cube(v, v, v) +
            xenos_texture_2d(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d(0u, v, 0u, v, v, v, 0u) +
-           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube_grad(0u, v, 0u, v, v, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v)) +
+           xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube_grad(0u, v, 0u, v, v, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v) + xenos_quad_any(v.x)) +
 #ifdef XENOS_PIECES
            xenos_result_plain(0u, xenos_sample_2d(0u, xenos_coord_texels(0u, v.xy), 0.0)) + xenos_result_gamma(0u, xenos_sample_2d_level(0u, xenos_coord_offset(0u, v.xy, v), 0.0)) +
            xenos_sample_2d_reg(0u, v.xy, 0.0, v) + xenos_sample_2d_level_reg(0u, v.xy, 0.0, v) +
