@@ -2104,8 +2104,9 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(stand_in_draws));
     if (open_draws)
         std::fprintf(stderr, "[xenos renderer] open variants, one a program with its state set at the draw: %llu halves queued as the pack opened, %llu draws with one, "
-                             "%llu of them with their vertices interpreted\n",
-                     static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(open_draws), static_cast<unsigned long long>(mixed_draws));
+                             "%llu of them with their vertices interpreted, %llu without a pixel stage\n",
+                     static_cast<unsigned long long>(stand_in_opening), static_cast<unsigned long long>(open_draws), static_cast<unsigned long long>(mixed_draws),
+                     static_cast<unsigned long long>(stageless_draws));
     print_early();
     if (!device) return;
     submit_stop();
@@ -4040,7 +4041,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         }
         if (at != linked.end()) {
             ++link_draws;
-            if (at->second.open) ++open_draws, open_given = true, open_state = r;
+            if (at->second.open) ++open_draws, stageless_draws += at->second.stageless, open_given = true, open_state = r;
             return at->second.p;
         }
         program_asked(*c.vs), program_asked(*c.ps);
@@ -4050,9 +4051,9 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
             // Its program's open one until its own whole one is built.
             const recipe open = open_of(r);
             if (const VkPipeline p = linked_pipeline(open, open.key(), true)) {
-                ++link_draws, ++open_draws;
+                ++link_draws, ++open_draws, stageless_draws += !open.ps;
                 open_given = true, open_state = r;
-                linked[key] = {p, batch_builds, true};
+                linked[key] = {p, batch_builds, true, !open.ps};
                 return p;
             }
             // Its pixel half alone is there: the interpreter runs its vertices until the other is.
@@ -4060,7 +4061,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
                 const recipe mixed = mixed_of(open);
                 u32 first, count, weight;
                 if (const VkPipeline p = linked_pipeline(mixed, mixed.key(), true); p && interp_program(*c.vs, first, count, weight)) {
-                    ++link_draws, ++open_draws, ++mixed_draws;
+                    ++link_draws, ++open_draws, ++mixed_draws, stageless_draws += !open.ps;
                     open_given = mixed_given = true, open_state = r;
                     return p;
                 }
@@ -6793,8 +6794,10 @@ void xenos_renderer::print_early() {
                  static_cast<unsigned long long>(early.asked_pixel), a.size(), at(.5), at(.1), static_cast<unsigned long long>(early.asked_vertex),
                  static_cast<unsigned long long>(early.known_vertex));
     if (early.queued && open_states)
-        std::fprintf(stderr, "[xenos] found programs' open halves queued before a draw asked for them: %llu, for the %zu likeliest target sets of their number of outputs\n",
-                     static_cast<unsigned long long>(early.queued), SETS_AHEAD);
+        std::fprintf(stderr, "[xenos] found programs' open halves queued before a draw asked for them: %llu, for the %zu likeliest target sets of their number of outputs "
+                             "(%llu for the likeliest, %llu for others of other samples, %llu of other formats alone; %zu not yet queued)\n",
+                     static_cast<unsigned long long>(early.queued), SETS_AHEAD, static_cast<unsigned long long>(early.queued_in[0]),
+                     static_cast<unsigned long long>(early.queued_in[1]), static_cast<unsigned long long>(early.queued_in[2]), open_wishes.size());
     else if (early.queued)
         std::fprintf(stderr, "[xenos] long programs built before a draw asked for them: %llu asked for, %zu waiting for a state to be drawn in, %llu taken by a draw as they were\n",
                      static_cast<unsigned long long>(early.queued), early.to_build.size(), static_cast<unsigned long long>(early.taken));

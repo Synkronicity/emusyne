@@ -415,7 +415,7 @@ private:
     // The last pipeline that pipeline() or linked_waited() gave is an open one: the state to set with it (set_state).
     bool open_given{};
     recipe open_state;
-    u64 open_draws{};
+    u64 open_draws{}, stageless_draws{}; // (the second: those of them with no pixel stage, open_of)
     // An open pixel half linked with the interpreter's vertex half (open_mixed): a vertex program not built yet, of a pixel program
     // that is, runs its few vertices from its steps while every pixel is compiled code's. Direct3D writes the vertices' layout into
     // a vertex program as it binds it, so none of them can be built from the game's memory before its draw as the pixel programs
@@ -477,6 +477,7 @@ private:
         VkPipeline p{};
         u64 seen{};   // batch_builds when its whole pipeline was last looked for
         bool open{};  // its program's open one (open_of), under that one's key too
+        bool stageless{}; // that one without a pixel stage
     };
     std::unordered_map<u64, linked_one> linked;
     std::unordered_map<u64, VkPipeline> small_parts;
@@ -612,6 +613,7 @@ private:
         std::array<bool, 5> again{};
         std::atomic<bool> fresh{}, missed{};
         u64 queued{}, taken{};
+        std::array<u64, 3> queued_in{}; // of those, by their turn (open_wish)
         std::unordered_set<u64> keys; // their pipelines'
     } early;
     // The states long pixel programs were drawn in, by one colour target or several: the likeliest for one not drawn yet.
@@ -634,6 +636,23 @@ private:
     };
     std::array<std::vector<target_set>, 5> target_sets;
     static constexpr size_t SETS_AHEAD = 6;
+    // The open pixel halves of found programs that are still to be queued, the first to be built on top (a heap): every program's
+    // for its likeliest targets before any program's second, and of those the longest program, whose build is the longest wait for
+    // a draw (Rise of the Tomb Raider's on a Steam Deck: 19 ms at the median, 800 the longest). Then, where the samples and the
+    // coverage are part of a half's code (without vk_context::dynamic_samples), the likely sets that differ in those; those that
+    // differ in formats alone last, as the driver has their code by then (0.03 ms each on RADV). Handed to the compile threads
+    // FOUND_WAITING at a time, so what is found or learned of the targets meanwhile still takes its place. The worker's.
+    enum turn : u8 { LIKELIEST, OTHER_SAMPLES, OTHER_FORMATS };
+    struct open_wish {
+        turn when{};
+        u32 steps{};
+        early_programs::program program;
+        target_set into;
+        [[nodiscard]] bool operator<(const open_wish &o) const { return when != o.when ? when > o.when : steps < o.steps; }
+    };
+    std::vector<open_wish> open_wishes;
+    static constexpr size_t FOUND_WAITING = 64;
+    void wish_open(const early_programs::program &program);
     // The colours a pixel program writes, up to its last; one at least (what an unwritten target takes).
     static u32 outputs_of(const XBOX360::XENOS::shader &ps) {
         return std::clamp(static_cast<u32>(std::bit_width(ps.program.colors)), 1u, 4u);
