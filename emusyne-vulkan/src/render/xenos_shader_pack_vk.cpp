@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <numeric>
+#include <set>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -1199,6 +1200,14 @@ void xenos_renderer::open_pack() {
             p.queues[p.lanes].push_front(states.back());
             states.pop_back();
         }
+        // One of each size and kind in front, then one of each with each target format: a driver compiles its code there, 0.3 to 2 s,
+        // and has it for the rest. In the order of the states every thread was on the same code at once.
+        for (const bool formats_too : {true, false}) {
+            std::set<std::array<u32, 5>> met;
+            std::ranges::stable_partition(states, [&](const shader_pack::job &j) {
+                return met.insert({j.r.prim == 8 ? 8u : 0u, j.r.interpolators, j.r.param_gen, j.r.depth_export, formats_too ? j.r.color[0] : 0}).second;
+            });
+        }
         size_t lane = 0;
         for (auto it = states.rbegin(); it != states.rend(); ++it) {
             it->opening = true;
@@ -2041,8 +2050,9 @@ bool xenos_renderer::interp_queue(const recipe &state, bool ahead, place where) 
     // The one that runs every program has the interpreter's lane to itself: a draw may wait for it, some ms where its kind was
     // built before. Those of the smaller sizes, which it draws for meanwhile, go with the draws' own pipelines: in that lane the
     // first of a kind, 100 to 200 ms of Metal's compiler, held up the large ones behind it by up to a second.
-    const bool sized = state.interpolators || state.param_gen;
-    if (ahead && (!sized || p.states_few)) j.weight = ~u64{0};
+    // (Few states: all of them are built before the machine starts, open_pack.)
+    const bool sized = !p.states_few && (state.interpolators || state.param_gen);
+    if (ahead && !sized) j.weight = ~u64{0};
     else if (sized) j.spare = !ahead, where = place::BEHIND;
     auto &queue = p.queue_of(key, !sized);
     if (ahead) p.put(queue, j, where);
