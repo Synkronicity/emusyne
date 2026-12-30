@@ -4557,8 +4557,7 @@ VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kil
         error = "xenos renderer: a render pass could not be made";
         return VK_NULL_HANDLE;
     }
-    const VkPipeline p = make_pipeline(r, interp_vertex(r), interp_pixel(r), pass, unblended_of(r), interp_cache ? interp_cache : pipeline_cache,
-                                     interp_layout);
+    const VkPipeline p = make_interp(r, pass, unblended_of(r), interp_cache ? interp_cache : pipeline_cache);
     if (!p) {
         error = "xenos renderer: the shader interpreter's pipeline could not be made";
         return VK_NULL_HANDLE;
@@ -4840,7 +4839,34 @@ bool xenos_renderer::draws_pixels(const recipe &r, u32 unblended) const {
     return false;
 }
 
-VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const {
+VkPipeline xenos_renderer::make_interp(const recipe &r, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const {
+    // XBOX360_INTERP_JOINED=0: whole ones, as where parts are not linked fast.
+    static const char *joined = test_env("XBOX360_INTERP_JOINED");
+    if (fast_linking != 1 || !interp_dynamic || !cache || (joined && *joined == '0'))
+        return make_pipeline(r, interp_vertex(r), interp_pixel(r), pass, unblended, cache, interp_layout);
+    const u32 kind = r.depth_export & ROUNDS_DEPTH ? 2 : r.depth_export & 3 ? 1 : 0;
+    const auto code = [&](part which, VkShaderModule module, u32 at) {
+        const std::lock_guard one(interp_code[at]);
+        return make_part(r, which, module, pass, unblended, cache, interp_layout);
+    };
+    VkPipeline parts[4] = {make_part(r, VERTEX_INPUT, VK_NULL_HANDLE, pass, unblended, cache, interp_layout),
+                           code(VERTEX_HALF, interp_vertex(r), r.prim == 8 ? 3 : r.interpolators),
+                           code(PIXEL_HALF, interp_pixel(r), 4 + 3 * r.param_gen + kind),
+                           make_part(r, OUTPUTS, VK_NULL_HANDLE, pass, unblended, cache, interp_layout)};
+    VkPipeline p{};
+    if (parts[0] && parts[1] && parts[2] && parts[3]) {
+        VkPipelineLibraryCreateInfoKHR from{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, nullptr, 4, parts};
+        VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &from};
+        gi.layout = interp_layout;
+        if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    }
+    for (const VkPipeline part : parts)
+        if (part) vkDestroyPipeline(device, part, nullptr);
+    return p ? p : make_pipeline(r, interp_vertex(r), interp_pixel(r), pass, unblended, cache, interp_layout);
+}
+
+VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache,
+                                     VkPipelineLayout with) const {
     const fixed_state fixed = fixed_state_of(r, unblended);
     VkGraphicsPipelineLibraryCreateInfoEXT library{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
     VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, module, "main", nullptr};
@@ -4850,7 +4876,7 @@ VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule
     assembly.primitiveRestartEnable = fixed.restart;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = viewport.scissorCount = 1;
-    const bool open = (r.depth_export & OPEN_STATE) != 0, samples_set = open && vk->dynamic_samples;
+    const bool open = with || (r.depth_export & OPEN_STATE), samples_set = open && !with && vk->dynamic_samples;
     // (Set while drawing, they are ignored here; the same for all, as RADV compiled a program again for the other coverage.)
     VkPipelineMultisampleStateCreateInfo multisample = multisample_of(vk, samples_set ? 0 : r.msaa);
     multisample.alphaToCoverageEnable = !samples_set && (r.mode & 8);
@@ -4891,7 +4917,7 @@ VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule
         case EXPORT: return VK_NULL_HANDLE;
     }
     if (module) gi.stageCount = 1, gi.pStages = &stage;
-    if (which != VERTEX_INPUT) gi.layout = r.depth_export & OPEN_STATE ? open_layout() : layout, gi.renderPass = pass;
+    if (which != VERTEX_INPUT) gi.layout = with ? with : open ? open_layout() : layout, gi.renderPass = pass;
     VkPipeline p{};
     return vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
 }

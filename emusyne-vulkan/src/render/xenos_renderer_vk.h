@@ -477,7 +477,14 @@ private:
     u8 fast_linking{}; // 0 off, 1 on, 2 only
     [[nodiscard]] static u64 part_key(const recipe &r, part which);
     [[nodiscard]] bool draws_pixels(const recipe &r, u32 unblended) const; // false: no pixel shader in its pipeline (no_pixel_stage)
-    VkPipeline make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const;
+    // (`with`: the interpreter's layout, for a part of its pipelines, as make_pipeline's.)
+    VkPipeline make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache,
+                         VkPipelineLayout with = VK_NULL_HANDLE) const;
+    // The interpreter's pipeline for a state (interp_recipe's): where the device links parts fast, of its parts, so that its code is
+    // compiled once for each size, kind and rectangles (some 1.5 s each), whatever targets and samples a state has; else whole. Any
+    // thread's.
+    VkPipeline make_interp(const recipe &r, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const;
+    mutable std::array<std::mutex, 13> interp_code; // held while a part's code is compiled: the next state with it finds it in the cache
     // The recipe's pipeline linked from its halves, or nothing where one is not built (`ask`: queued then, in front of everything).
     VkPipeline linked_pipeline(const recipe &r, u64 key, bool ask);
     VkPipeline link_halves(const recipe &r, VkRenderPass pass, u32 unblended, VkPipeline vertex, VkPipeline pixel);

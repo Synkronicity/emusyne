@@ -662,9 +662,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         }
         if (j.interp) {
             // (Metal's own cache keeps what it compiled: none of ours there.)
-            p = renderer.make_pipeline(j.r, renderer.interp_vertex(j.r), renderer.interp_pixel(j.r), j.pass,
-                                       j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which),
-                                       renderer.interp_layout);
+            p = renderer.make_interp(j.r, j.pass, j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which));
         } else {
             const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards),
                                  ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards) : VK_NULL_HANDLE;
