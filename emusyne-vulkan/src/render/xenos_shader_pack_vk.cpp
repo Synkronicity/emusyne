@@ -308,6 +308,17 @@ struct xenos_renderer::shader_pack {
     }
     bool shared_cache{}; // every thread's caches[] is the one
     std::unordered_set<u64> pending, building;
+    // What a draw stands still for this moment (linked_waited): looked for by every thread as it takes its next job, whichever lane it
+    // is in and whatever is in front of it there.
+    std::vector<u64> wanted;
+    bool take_wanted(size_t &from, size_t &at) const {
+        for (const u64 key : wanted)
+            if (pending.count(key))
+                for (from = 0; from < queues.size(); ++from)
+                    for (at = 0; at < queues[from].size(); ++at)
+                        if (queues[from][at].key == key) return true;
+        return false;
+    }
     std::unordered_map<u64, VkPipeline> built;
     // The halves built, kept for every pipeline that holds them (null: being built, queued, or failed).
     std::unordered_map<u64, VkPipeline> halves;
@@ -581,8 +592,12 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                     changed.wait_for(held, std::chrono::seconds(5));
                     continue;
                 }
-                from = next_queue(which), at = 0;
                 needed = false;
+                if (shared_cache && !wanted.empty() && take_wanted(from, at)) {
+                    queues[from][at].ahead = true, queues[from][at].spare = false;
+                    break;
+                }
+                from = next_queue(which), at = 0;
                 if (owed < queues.size() && !queues[owed].empty() && needed_running < needed_limit && !(from < queues.size() && queues[from].front().ahead))
                     if (const size_t n = most_needed(); n < queues[owed].size()) {
                         from = owed, at = n, needed = true;
@@ -658,6 +673,15 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             ++(p ? halves_built : halves_failed);
             if (p) fresh(end - start);
             half_ns += nanoseconds(end - start);
+            // (XBOX360_PIPELINE_TIMES=1)
+            static const bool each_half = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
+            if (each_half) {
+                char stamp[16];
+                wall_stamp(stamp);
+                std::fprintf(stderr, "[xenos half] %s %.1f ms thread %zu %s %016llx formats %u %u msaa %u, %s; queued %.0f ms before, %zu more wait, %zu found\n", stamp,
+                             nanoseconds(end - start) / 1e6, which, vertex ? "vs" : "ps", static_cast<unsigned long long>(vertex ? j.r.vs : j.r.ps), j.r.color[0], j.r.color[1], j.r.msaa,
+                             j.ahead ? "a draw's" : j.scan >> 63 ? "found, long" : j.found ? "found" : "other", nanoseconds(start - j.asked) / 1e6, pending.size(), found_waiting);
+            }
             opened_one(j);
             if (j.spare) --spare_running;
             if (needed) --needed_running;
@@ -1476,9 +1500,14 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
                 if (p.pending.count(k) || p.building.count(k)) return false;
             return true;
         };
+        p.wanted.assign(std::begin(halves), std::end(halves));
+        p.changed.notify_all();
+        bool there = true;
         if (!most_ns)
             while (!through()) p.changed.wait_for(held, std::chrono::milliseconds(100));
-        else if (!p.changed.wait_until(held, from + std::chrono::nanoseconds(most_ns), through)) {
+        else there = p.changed.wait_until(held, from + std::chrono::nanoseconds(most_ns), through);
+        p.wanted.clear();
+        if (!there) {
             const u64 ns = nanoseconds(clock_type::now() - from);
             ++job_now.waited, job_now.waited_ns += ns;
             ++linked_late, linked_late_ns += ns;
