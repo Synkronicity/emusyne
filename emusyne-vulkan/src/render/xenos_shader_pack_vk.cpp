@@ -195,6 +195,7 @@ struct xenos_renderer::shader_pack {
         // What it is worth, among those draws wait for (weigh): the GPU time the interpreter spends on its draws a batch, over
         // the time it takes to build. And the last batch it was drawn in so.
         u64 weight{}, drawn{};
+        bool form{};  // the vertex half of a program found in memory, its layout open (build_forms_ahead)
         bool warms{}; // built for the driver's cache alone, a program of the game's memory no draw has had (build_ahead); then let go
         clock_type::time_point asked{clock_type::now()};
     };
@@ -208,8 +209,10 @@ struct xenos_renderer::shader_pack {
     size_t found_waiting{}; // those not begun
     u64 found_scan{};       // the last pass one of them is of, and how many of that pass's
     size_t found_newest{};
+    size_t forms_waiting{};
     void found_left(const job &j) {
         if (j.found) --found_waiting, found_newest -= j.scan == found_scan;
+        if (j.form) --forms_waiting;
     }
     // The threads on spare jobs now, and how many may be at once (0: any number). A pack of before the early tests gets a
     // twin for nearly every recipe at its first opening, minutes of compiling; on a host with few cores the threads doing
@@ -460,7 +463,7 @@ struct xenos_renderer::shader_pack {
         if (left) --left;
     }
     // A recipe's own half that no draw has asked for.
-    static bool own_half(const job &j) { return (j.which == VERTEX_HALF || j.which == PIXEL_HALF) && !j.general && !j.ahead && !j.found; }
+    static bool own_half(const job &j) { return (j.which == VERTEX_HALF || j.which == PIXEL_HALF) && !j.general && !j.ahead && !j.found && !j.form; }
     bool easy{};      // (arrange)
     u32 easy_asks{};
     // A draw found a half of its pipeline missing (pack_half), one not asked for before.
@@ -541,13 +544,14 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
     // in the VM, and the machine's cache drops its shaders there (xenos_draw.cpp). The game's own
     // loads parse each once again.
     const std::shared_ptr<X::shader> s = X::parse_shader(shader.pixel, std::move(shader.words));
-    if (!s->parsed || s->hash != hash) return VK_NULL_HANDLE;
+    const bool laid = s->parsed && !s->pixel && s->hash != hash && s->layout.hash == hash; // (an open layout's: xenos_renderer::forms)
+    if (!s->parsed || (s->hash != hash && !laid)) return VK_NULL_HANDLE;
     const auto &generator = !s->pixel                     ? (depth_export & VERTEX_RECTANGLES ? *renderer.rectangle_generator : *renderer.vertex_generator)
                             : depth_export & ROUNDS_DEPTH                    ? *renderer.rounded_pixel_generator
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
     std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches, depth_export).data(), constant_sizes(depth_export),
-                                           depth_export & GUARDS_KNOWN ? &guards : nullptr);
+                                           depth_export & GUARDS_KNOWN ? &guards : nullptr, laid ? &s->layout : nullptr);
     if (s->pixel && (depth_export & xenos_renderer::EARLY_TESTS) && !code.empty()) xenos_renderer::early_tests(code);
     // XBOX360_SPIRV_LOAD=folder (a test's): a shader there by its hash in place of the translator's.
     if (static const char *from = test_env("XBOX360_SPIRV_LOAD"); from) {
@@ -776,7 +780,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                 wall_stamp(stamp);
                 std::fprintf(stderr, "[xenos half] %s %.1f ms thread %zu %s %016llx formats %u %u msaa %u, %s; queued %.0f ms before, %zu more wait, %zu found\n", stamp,
                              nanoseconds(end - start) / 1e6, which, vertex ? "vs" : "ps", static_cast<unsigned long long>(vertex ? j.r.vs : j.r.ps), j.r.color[0], j.r.color[1], j.r.msaa,
-                             j.ahead ? "a draw's" : j.scan >> 63 ? "found, long" : j.found ? "found" : "other", nanoseconds(start - j.asked) / 1e6, pending.size(), found_waiting);
+                             j.ahead ? "a draw's" : j.scan >> 63 ? "found, long" : j.found ? "found" : j.form ? "form" : "other", nanoseconds(start - j.asked) / 1e6, pending.size(), found_waiting);
             }
             opened_one(j);
             if (j.spare) --spare_running;
@@ -1227,6 +1231,11 @@ void xenos_renderer::open_pack() {
                     p.halves_opening += !twin;
                 }
             }
+    if (open_layouts)
+        for (const auto &[hash, packed] : p.shaders)
+            if (!packed.pixel)
+                if (const auto vs = X::parse_shader(false, packed.words); vs->parsed && vs->layout.bound && forms.try_emplace(hash, vs->layout.hash).second)
+                    p.ahead_shaders.try_emplace(vs->layout.hash, shader_pack::packed_shader{false, packed.words});
     // The pairs' general variants (stands_in): of those with two variants or more now, of the others last (a frontend waits for all).
     std::vector<std::pair<recipe, u32>> general_ones;
     if (stands_in()) {
@@ -1746,7 +1755,59 @@ void xenos_renderer::console_programs(std::vector<X::found_program> &&found) {
     build_open_ahead();
 }
 
+void xenos_renderer::note_form(const X::shader &vs) {
+    if (!open_layouts || !vs.layout.bound || !forms.try_emplace(vs.hash, vs.layout.hash).second) return;
+    const std::lock_guard held(pack->lock);
+    pack->ahead_shaders.try_emplace(vs.layout.hash, shader_pack::packed_shader{false, vs.words});
+}
+
+bool xenos_renderer::build_forms_ahead() {
+    shader_pack &p = *pack;
+    size_t free = 0;
+    bool left = false; // (the rest with a later batch)
+    {
+        const std::lock_guard held(p.lock);
+        if (p.queues.empty()) return false;
+        free = FORMS_WAITING - std::min(FORMS_WAITING, p.forms_waiting);
+    }
+    std::vector<std::shared_ptr<X::shader>> some;
+    {
+        const std::lock_guard guard(early.lock);
+        while (!early.forms_new.empty() && some.size() < free) some.push_back(std::move(early.forms_new.back())), early.forms_new.pop_back();
+        early.forms_queued += some.size();
+        left = !early.forms_new.empty();
+    }
+    if (some.empty()) return left;
+    recipe r{};
+    r.color[0] = color_format(0);
+    if (const auto &known = target_sets[1]; !known.empty()) r.msaa = known[0].msaa, r.mode = known[0].coverage, r.color = known[0].color;
+    r.prim = 4, r.param_gen = xenos_shader_generator::NO_PARAM_GEN;
+    r = open_of(r);
+    formats color{};
+    for (u32 k = 0; k < 4; ++k) color[k] = static_cast<VkFormat>(r.color[k]);
+    const VkRenderPass pass = pass_for(color, r.msaa);
+    if (!pass) return left;
+    const u32 unblended = unblended_of(r);
+    const std::lock_guard held(p.lock);
+    // (The newest found in front.)
+    for (auto vs = some.rbegin(); vs != some.rend(); ++vs) {
+        r.vs = (*vs)->layout.hash;
+        const u64 key = part_key(r, VERTEX_HALF);
+        if (!p.halves.try_emplace(key).second) continue;
+        p.pending.insert(key);
+        p.ahead_shaders.try_emplace(r.vs, shader_pack::packed_shader{false, (*vs)->words});
+        shader_pack::job j{r, key, pass, unblended, false, false, false, true, VERTEX_HALF};
+        j.likely = j.form = true;
+        ++p.forms_waiting;
+        auto &queue = p.queue_of(key, false);
+        queue.insert(std::find_if(queue.begin(), queue.end(), [](const shader_pack::job &other) { return other.found || other.form || (other.spare && other.which == WHOLE); }), j);
+    }
+    p.changed.notify_all();
+    return left;
+}
+
 void xenos_renderer::build_open_ahead() {
+    const bool forms_left = open_layouts && build_forms_ahead();
     shader_pack &p = *pack;
     std::vector<recipe> into_new;
     {
@@ -1824,7 +1885,7 @@ void xenos_renderer::build_open_ahead() {
         open_wishes.pop_back();
     }
     // (Looked at again with the next batch; not by programs_found's thread alone.)
-    if (!open_wishes.empty()) early.fresh.store(true, std::memory_order_release);
+    if (!open_wishes.empty() || forms_left) early.fresh.store(true, std::memory_order_release);
     if (!queued) return;
     p.changed.notify_all();
     const std::lock_guard guard(early.lock);
@@ -2091,6 +2152,7 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     const u64 key = r.key();
     if (r.wire) return VK_NULL_HANDLE;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
+    note_form(*c.vs); // (open_of's below)
     // Its state's interpreter pipeline in front of it (queued after it, both to the front): what draws
     // it while its own is built, a few ms where Metal has compiled the state before.
     const auto interp_ahead = [&] {
@@ -2215,7 +2277,8 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
     if (!ask) return VK_NULL_HANDLE;
     auto &queue = p.queue_of(key, false);
     if (found == p.halves.end()) {
-        if (const u64 of = which == VERTEX_HALF ? r.vs : r.ps; of && !p.shaders.count(of)) return VK_NULL_HANDLE; // (0: the interpreter's)
+        if (const u64 of = which == VERTEX_HALF ? r.vs : r.ps; of && !p.shaders.count(of) && !(which == VERTEX_HALF && p.ahead_shaders.count(of)))
+            return VK_NULL_HANDLE; // (0: the interpreter's; an open layout's has no draw's name)
         p.halves.try_emplace(key);
         p.pending.insert(key);
         p.put(queue, {r, key, pass, unblended, true, false, false, false, which}, where);
@@ -2229,7 +2292,7 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
             j.ahead = true;
             if (j.spare) j.spare = false;
             p.found_left(j);
-            j.found = false;
+            j.found = j.form = false;
             queue.erase(it);
             p.put(queue, j, where);
             p.half_asked();

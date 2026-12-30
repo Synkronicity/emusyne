@@ -413,6 +413,14 @@ private:
     // RADV (at most 116 in another picture of it), where its own halves linked are the same as its own whole pipeline to the pixel.
     // Its own takes the draws over as it is built: some minutes after a first visit no draw was left on an open one.
     u8 open_states{};
+    // An open variant's vertex half with its vertices' layout open as well (UCODE::open_layout): one for all that a program is bound
+    // with, taking the layout from the draw's constants (OPEN_LAYOUT_AT), so that it can be built from the program as the game loaded
+    // it, before its draw. Its recipe's vertex program is the form's hash. The first ridge of Rise of the Tomb Raider brings 108 vertex
+    // programs in one picture: a half for each, on all four compile threads at once, were three pauses of 0.2 s on a Steam Deck.
+    // XBOX360_OPEN_LAYOUT=0 (tests'): none.
+    bool open_layouts{};
+    std::unordered_map<u64, u64> forms; // by a bound program's hash. The worker's.
+    void note_form(const XBOX360::XENOS::shader &vs);
     [[nodiscard]] recipe open_of(const recipe &from) const {
         recipe r = general_of(from);
         r.prim = r.prim == 8 ? 8 : r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
@@ -423,6 +431,8 @@ private:
         // A draw that writes no colour and drops no pixel has no pixel stage (draws_pixels), whatever its program: one variant for
         // all of them. (Rise of the Tomb Raider's first visit: 40 of the 456 pixel halves its draws asked for, each compiled for
         // nothing.)
+        if (open_layouts && r.vs && r.prim != 8)
+            if (const auto form = forms.find(r.vs); form != forms.end()) r.vs = form->second;
         u32 written = 0;
         for (u32 i = 0; i < 4; ++i)
             if (from.color[i]) written |= from.mask >> (4 * i) & 0xf;
@@ -661,6 +671,15 @@ private:
         std::vector<program> to_build;
         // The vertex programs found that write memory, not queued yet: nothing stands in for a memory export (export_pipeline).
         std::vector<std::shared_ptr<XBOX360::XENOS::shader>> exports;
+        // With open_layouts the vertex programs found, each form once, to be built open (build_forms_ahead), the newest last.
+        std::vector<std::shared_ptr<XBOX360::XENOS::shader>> forms_new;
+        std::unordered_set<u64> forms_known;
+        u64 forms_queued{}, forms_asked{}, forms_asked_known{}; // (of those a draw had: with a form, and it found before)
+        struct laid_late {
+            u64 hash{}, form{};
+            const char *why{}; // it has no form, or no table; null: not found before its draw
+        };
+        std::vector<laid_late> forms_missed;
         u64 exports_queued{};
         // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
         std::array<std::vector<program>, 5> all;
@@ -727,6 +746,11 @@ private:
     std::vector<recipe> targets_new;
     void note_targets(const recipe &r, u32 outputs);
     void build_open_ahead();
+    // Before the pixel programs' halves: a found vertex program is far likelier to be drawn with (198 of 434 of Far Cry 3's first start,
+    // of its pixel programs 363 of 2,625), and none of them was known before its draw until now.
+    // Each once, for the likeliest target: the driver has its code then, and the same for a draw's own target is a moment.
+    bool build_forms_ahead(); // whether some are left
+    static constexpr size_t FORMS_WAITING = 24; // at a time, so that the newest found still go first
     void build_exports_ahead();
     void warm_ahead();
     // Whether the game draws a scene or loads one (shader_pack::spare_full): so many commands in a quarter of a second are a scene's,

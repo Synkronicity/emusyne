@@ -49,6 +49,7 @@ struct shader {
     bool pixel{};
     std::vector<u32> words;
     UCODE::program program;
+    UCODE::open_layout layout; // a vertex program's: what it is but for its vertices' layout, and that layout as a table
     bool parsed{};
     char refused[240]{};
     // The texture slots its fetches sample (query 0, a result from the image): a bit each.
