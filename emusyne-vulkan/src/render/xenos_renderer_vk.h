@@ -384,7 +384,9 @@ private:
     // Where the device can leave a pipeline's drawing state to the draw (interp_dynamic's states) a program's general variant is
     // more general yet: its tests, blending, culling, masks and primitives' class are the draw's, so one stands in for the
     // program in every state it is drawn with; what is left in it are the inputs it takes, the sample count and the targets'
-    // formats. By Rise of the Tomb Raider's list of 8,432 recipes: 592 pixel and 289 vertex halves, where the general ones of
+    // formats (each its own recipe: a pipeline names its render pass. Where the device leaves the samples and the coverage to the
+    // draw too, vk_context::dynamic_samples, all of a program's are one piece of code to the driver, on RADV: the first pixel half
+    // of Rise of the Tomb Raider's programs takes 55 ms at the mean, each other one 0.03). By Rise of the Tomb Raider's list of 8,432 recipes: 592 pixel and 289 vertex halves, where the general ones of
     // each state are 1,312 and 1,070 and every recipe's own 4,350 and 1,490. Of the last 628 recipes met, 461 found no half of
     // their own there, 154 none of the general ones, 99 none of these, each a program's first draw. A draw that finds neither its
     // own nor this asks for this alone, its own whole one built behind the game. XBOX360_OPEN=0 (tests'): none; 2: nothing but these.
@@ -448,11 +450,13 @@ private:
         VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         std::array<VkPipelineColorBlendAttachmentState, 4> attachments{};
         u32 attachment_count{};
+        u32 msaa{};      // recipe::msaa and mode's bit 3: set while drawing with an open variant alone (vk_context::dynamic_samples)
+        bool coverage{};
     };
     static fixed_state fixed_state_of(const recipe &r, u32 unblended);
-    [[nodiscard]] std::vector<VkDynamicState> dynamic_states(bool open, bool colour) const;
-    void set_state(VkCommandBuffer cb, const recipe &r);
-    static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s);
+    [[nodiscard]] std::vector<VkDynamicState> dynamic_states(bool open, bool colour, bool samples) const;
+    void set_state(VkCommandBuffer cb, const recipe &r, bool samples);
+    static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s, bool samples);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
     // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
     // A pipeline in parts, where the driver links them fast (vk_context::fast_link): its vertex half (the vertex shader and the

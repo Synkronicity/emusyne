@@ -4407,7 +4407,8 @@ u32 xenos_renderer::unblended_of(const recipe &r) {
 xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 unblended) {
     const u32 prim = r.prim, mode = r.mode, depth = r.depth, mask = r.mask;
     fixed_state s;
-    auto &[primitives, restart, raster, depth_stencil, attachments, attachment_count] = s;
+    auto &[primitives, restart, raster, depth_stencil, attachments, attachment_count, msaa, coverage] = s;
+    msaa = r.msaa, coverage = (r.mode & 8) != 0;
     // A rectangle list is drawn as two triangles a rectangle (xenos.vert).
     primitives = prim == 8 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topology(prim);
     restart = r.restart != 0;
@@ -4486,12 +4487,21 @@ xenos_renderer::fixed_state xenos_renderer::fixed_state_of(const recipe &r, u32 
     return s;
 }
 
-void xenos_renderer::set_state(VkCommandBuffer cb, const recipe &r) {
+void xenos_renderer::set_state(VkCommandBuffer cb, const recipe &r, bool samples) {
     const fixed_state s = fixed_state_of(r, unblended_of(r));
-    if (recorder && recorder->records(cb)) return recorder->put([vk = vk, s](VkCommandBuffer to) { make_state(vk, to, s); });
-    make_state(vk, cb, s);
+    if (recorder && recorder->records(cb)) return recorder->put([vk = vk, s, samples](VkCommandBuffer to) { make_state(vk, to, s, samples); });
+    make_state(vk, cb, s, samples);
 }
-void xenos_renderer::make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s) {
+void xenos_renderer::make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s, bool samples) {
+    if (samples) {
+        const VkSampleCountFlagBits count = samples_of(s.msaa);
+        vk->CmdSetRasterizationSamples(cb, count);
+        vk->CmdSetAlphaToCoverageEnable(cb, s.coverage);
+        if (vk->sample_locations_2x) {
+            vk->CmdSetSampleLocationsEnable(cb, count == VK_SAMPLE_COUNT_2_BIT);
+            if (count == VK_SAMPLE_COUNT_2_BIT) vk->CmdSetSampleLocations(cb, &xenos_2x_places().sampleLocationsInfo);
+        }
+    }
     vk->CmdSetPrimitiveTopology(cb, s.topology);
     vk->CmdSetPrimitiveRestartEnable(cb, s.restart);
     vk->CmdSetPolygonMode(cb, s.raster.polygonMode);
@@ -4520,8 +4530,8 @@ void xenos_renderer::make_state(const vk_context *vk, VkCommandBuffer cb, const 
     vk->CmdSetColorWriteMask(cb, 0, s.attachment_count, masks);
 }
 
-// What a pipeline leaves to the draw; `open`: all of make_state's too.
-std::vector<VkDynamicState> xenos_renderer::dynamic_states(bool open, bool colour) const {
+// What a pipeline leaves to the draw; `open`: all of make_state's too, `samples`: with its samples.
+std::vector<VkDynamicState> xenos_renderer::dynamic_states(bool open, bool colour, bool samples) const {
     std::vector<VkDynamicState> states = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                           VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
                                           VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS};
@@ -4535,6 +4545,10 @@ std::vector<VkDynamicState> xenos_renderer::dynamic_states(bool open, bool colou
     if (colour)
         states.insert(states.end(), {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
                                      VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT});
+    if (samples) {
+        states.insert(states.end(), {VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT, VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT});
+        if (vk->sample_locations_2x) states.insert(states.end(), {VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT, VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT});
+    }
     return states;
 }
 
@@ -4556,7 +4570,7 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = fixed.attachment_count;
     blending.pAttachments = fixed.attachments.data();
-    const std::vector<VkDynamicState> states = dynamic_states(of_interpreter && interp_dynamic, fixed.attachment_count != 0);
+    const std::vector<VkDynamicState> states = dynamic_states(of_interpreter && interp_dynamic, fixed.attachment_count != 0, false);
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = static_cast<u32>(states.size());
     dynamic.pDynamicStates = states.data();
@@ -4647,13 +4661,15 @@ VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule
     assembly.primitiveRestartEnable = fixed.restart;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = viewport.scissorCount = 1;
-    VkPipelineMultisampleStateCreateInfo multisample = multisample_of(vk, r.msaa);
-    multisample.alphaToCoverageEnable = (r.mode & 8) != 0;
+    const bool open = (r.depth_export & OPEN_STATE) != 0, samples_set = open && vk->dynamic_samples;
+    // (Set while drawing, they are ignored here; the same for all, as RADV compiled a program again for the other coverage.)
+    VkPipelineMultisampleStateCreateInfo multisample = multisample_of(vk, samples_set ? 0 : r.msaa);
+    multisample.alphaToCoverageEnable = !samples_set && (r.mode & 8);
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = fixed.attachment_count;
     blending.pAttachments = fixed.attachments.data();
     // (make_pipeline's.)
-    const std::vector<VkDynamicState> states = dynamic_states((r.depth_export & OPEN_STATE) != 0, fixed.attachment_count != 0);
+    const std::vector<VkDynamicState> states = dynamic_states(open, fixed.attachment_count != 0, samples_set);
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = static_cast<u32>(states.size());
     dynamic.pDynamicStates = states.data();
@@ -10984,9 +11000,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        if (open_given && !interpreted) set_state(cb, open_state);
+        if (open_given && !interpreted) set_state(cb, open_state, vk->dynamic_samples);
         if (interpreted) {
-            if (interp_dynamic) set_state(cb, interp_state);
+            if (interp_dynamic) set_state(cb, interp_state, false);
             // The interpreter's layout: the draw's two sets, the steps (set 2).
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 0, 2, sets, 1, &constants_offset);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);
