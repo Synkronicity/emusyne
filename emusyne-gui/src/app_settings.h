@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -86,6 +87,8 @@ public:
 
     void load();
     void save();
+    // Keys of [settings], given back what a new profile has there, and saved.
+    void reset(std::span<const std::string_view> keys);
     void ensure_defaults();
 
     // Profile mode: where settings + data live. Installed = the per-OS user dir; Portable = the program's own
