@@ -114,7 +114,7 @@ gpu_timing core::gpu_timing_now() const {
     gpu_timing timing = gpu_timing_option.load(std::memory_order_relaxed);
     if (timing == gpu_timing::automatic) timing = title_gpu_timing.load(std::memory_order_relaxed);
     if (timing == gpu_timing::automatic) timing = dynamic.enabled ? gpu_timing::host : gpu_timing::instant;
-    return timing == gpu_timing::host && !dynamic.enabled ? gpu_timing::instant : timing;
+    return timing == gpu_timing::host && lockstep ? gpu_timing::instant : timing;
 }
 
 void core::apply_fence_policy() {
@@ -127,7 +127,9 @@ void core::apply_fence_policy() {
     gpu_timing_in_use = timing;
     static constexpr const char *names[] = {"", "simulated, instant", "simulated, slow", "this computer's"};
     if (frames || console_diagnostics)
-        std::fprintf(stderr, "[xbox] GPU timing: %s (frame %llu)\n", names[static_cast<u32>(timing)],
+        std::fprintf(stderr, "[xbox] GPU timing: %s%s (frame %llu)\n", names[static_cast<u32>(timing)],
+                     !forced_fences || honest_fences == (timing == gpu_timing::host) ? ""
+                         : honest_fences ? ", its fences this computer's" : ", its fences instant",
                      static_cast<unsigned long long>(frames));
 }
 }

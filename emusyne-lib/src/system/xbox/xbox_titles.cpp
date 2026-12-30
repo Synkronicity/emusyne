@@ -329,8 +329,8 @@ constexpr title_entry titles[] = {
     {0x4c410011, {.widescreen = true}}, // Star Wars: Battlefront
     {0x4c41001a, {.widescreen = true}}, // Star Wars: Battlefront II
     {0x4c410014, {.drive_timing = 2}}, // Star Wars: Knights of the Old Republic II
-    {0x4c410013, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
-    {0x4c410019, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
+    {0x4c410013, {.widescreen = true, .gpu_time = gpu_timing::host, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
+    {0x4c410019, {.widescreen = true, .gpu_time = gpu_timing::host, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
     {0x54540006, {.widescreen = true}}, // State of Emergency
     {0x43430002, {.widescreen = true}}, // Steel Battalion
     {0x43430009, {.widescreen = true}}, // Steel Battalion: Line of Contact

@@ -403,6 +403,14 @@ struct core {
             host.renderer.wait_drawn(host.renderer.context, host.renderer.handed);
     }
 
+    // The oldest completion's drawing alone, or everything where a hold waits for the renderer without one.
+    void finish_oldest_completion() {
+        if (completions.empty()) return finish_renderer();
+        if (!completions.front().job) flush_render_commands();
+        if (host.renderer.wait_drawn && completions.front().job)
+            host.renderer.wait_drawn(host.renderer.context, completions.front().job);
+    }
+
     void batch_handed(u64 job) {
         host.renderer.handed = job;
         for (auto completion = completions.rbegin(); completion != completions.rend() && !completion->job; ++completion)
@@ -426,6 +434,7 @@ struct core {
     }
     void advance_renderer();
     [[nodiscard]] bool renderer_waiting() const;
+    [[nodiscard]] u64 completions_done() const { return completions_retired; }
     i32 request_renderer_wake(void (*wake)());
     [[nodiscard]] bool renderer_wake_due() const {
         const std::atomic<u64> *drawn = host.renderer.finished ? host.renderer.finished : host.renderer.drawn;
