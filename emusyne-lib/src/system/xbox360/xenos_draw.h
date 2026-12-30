@@ -654,6 +654,7 @@ struct render_command : command_slots, command_registers, command_fields {
         for (const void *at : std::initializer_list<const void *>{&vertices[80], &vertex_skip[80], &vertex_keys[88], &vertex_bytes[80], &textures, &texture_mips, &texture_keys,
                                                                   &texture_keys[8], &texture_links, &texture_link_view, &texture_pending, &texture_overlay_begin, &texture_overlay_end})
             __builtin_prefetch(at, 1);
+        __builtin_prefetch(&next_spare, 1);
     }
 
 private:
@@ -695,10 +696,19 @@ class command_list {
     std::shared_ptr<given> back_of;
     std::vector<render_command *> list;
     render_command *spares{}, *next{};
+    // What was left of the spares when newer ones were taken: used once those are gone, the newest first. (Gone through in one
+    // round, all the places a loading screen's longest queue had made were used by turns: each capture and each reading of it
+    // missed the caches at every line.)
+    std::vector<render_command *> older;
 
     render_command *take() {
         if (!back_of) back_of = std::make_shared<given>();
-        if (!spares) spares = back_of->first.exchange(nullptr, std::memory_order_acquire);
+        if (!spares || (list.empty() && back_of->first.load(std::memory_order_relaxed))) {
+            render_command *const newer = back_of->first.exchange(nullptr, std::memory_order_acquire);
+            if (newer && spares) older.push_back(spares);
+            if (newer) spares = newer;
+        }
+        if (!spares && !older.empty()) spares = older.back(), older.pop_back();
         if (!spares) return new render_command;
         render_command *c = spares;
         spares = std::exchange(c->next_spare, nullptr);
@@ -745,6 +755,7 @@ public:
     ~command_list() {
         clear();
         given::free_all(spares);
+        for (render_command *c : older) given::free_all(c);
         delete next;
     }
     [[nodiscard]] size_t size() const { return list.size(); }

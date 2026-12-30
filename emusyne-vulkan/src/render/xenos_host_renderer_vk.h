@@ -41,8 +41,9 @@ struct xenos_host_renderer {
     // For a frontend's metrics: the render worker's time drawing jobs, and the machine's time
     // waiting on them to settle (host nanoseconds), and the jobs drawn.
     std::atomic<u64> busy_ns{0}, wait_ns{0}, jobs_done{0};
-    // The last resolve (render_command::serial) whose bytes are in RAM (xenos_renderer::retire).
-    std::atomic<u64> retired_serial{0};
+    // The last resolve (render_command::serial) whose bytes are in RAM (xenos_renderer::retire). In a line of its own: the
+    // command processor reads it at every draw, and the counts above change with every job.
+    alignas(64) std::atomic<u64> retired_serial{0};
     // A replay's (the 360 Render Inspector's, xenos-replay's), before its first draw: EDRAM from a
     // dump's seeds, and draws as their edges (xenos_renderer::wireframe). Waited for.
     bool seed(std::shared_ptr<const XBOX360::XENOS::edram_seeds> seeds, std::string &error);
