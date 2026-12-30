@@ -107,9 +107,12 @@ bool NVxx_renderer::screen_shape_draw(const NVxx::graphics::draw_capture_t &draw
     return found;
 }
 
-// Of a joined draw, each part starts at an even vertex.
+// Quads of one color (no lighting, the colors no arrays) are cut as the card cuts them: indexed ones cut the other way move
+// their texture a little (Group S Challenge's trees). Of a joined draw in order, each part starts at an even vertex.
 NVxx::flat_quads NVxx_renderer::flat_quads_of(const NVxx::graphics::draw_capture_t &draw) {
     if (draw.raster.shade_mode != 0x1d00 || (draw.prim != 8 && draw.prim != 9)) return NVxx::flat_quads::none;
+    if (draw.execution_mode == 0 && draw.fixed_function && !draw.fixed_function->lighting && draw.slot[3] < 0 && draw.slot[4] < 0)
+        return NVxx::flat_quads::none;
     if (!draw.elements.empty()) return NVxx::flat_quads::cut;
     for (const auto &part : draw.parts)
         if (part.count & 1) return NVxx::flat_quads::cut;
