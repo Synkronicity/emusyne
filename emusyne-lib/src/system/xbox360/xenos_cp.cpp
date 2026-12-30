@@ -1691,6 +1691,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (opcode == SET_CONSTANT) return write_registers(s, index, count - 1, why, why_size);
             if (base == 0x4000 && load_coming(address, index - base, dwords & 0xfff)) return skip_rest();
             if (!land_pending(address, 4 * (dwords & 0xfff), "constants loaded from memory", why, why_size)) return false;
+            if (const u32 n = dwords & 0xfff; n && !(address & 3) && port.ram && u64{address} + 4ull * n <= port.ram_size) {
+                stream there{address, 0, 0, n, 2, false, words_of(address, n)}; // (all at once, as the ring's)
+                return write_registers(there, index, n, why, why_size) && skip_rest();
+            }
             for (u32 n = 0; n < (dwords & 0xfff); ++n, ++index) {
                 u32 v = 0;
                 if (!ram_read((address + 4 * n) | 2, v, why, why_size) || !write_register(index, v, why, why_size)) return false;
