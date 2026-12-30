@@ -31,6 +31,10 @@ layout(location=10) noperspective out float v_line;
 #ifdef NVXX_EYE_CUT
 out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[1]; };
 #endif
+// The position the same in every pipeline, to the bit: a light pass at EQUAL has to land on the depth of the first pass, and a
+// corner almost on the eye's plane lies millions of pixels out, where one rounding apart moves its whole triangle's depth
+// (Doom 3's floor on Intel, a wedge of it unlit).
+invariant gl_Position;
 // How far a scaled target's corner on the first pixel's centre was moved to the edge (below), for the fragment
 // stage's check of a draw that reads the pixel it draws.
 layout(location=12) noperspective out vec2 v_snap;
