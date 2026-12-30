@@ -6512,14 +6512,33 @@ void xenos_renderer::mark_ready(gpu_memory &m) {
             }
 }
 
-void xenos_renderer::drop_pages(gpu_memory &m, u64 first, u64 last) {
-    if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return cut_by_pages(e) && writes_pages(e, first, last); })) return;
-    std::vector<deferred_encode> stay;
-    for (deferred_encode &e : m.pending)
-        if (cut_by_pages(e) && writes_pages(e, first, last)) cut_encode(e, first, last, nullptr, stay), ++encodes_cut;
-        else stay.push_back(std::move(e));
-    m.pending = std::move(stay);
-    mark_ready(m);
+void xenos_renderer::drop_pages(gpu_memory &m, const page_ranges &over) {
+    bool any = false;
+    for (const auto &[first, last] : over) {
+        if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return cut_by_pages(e) && writes_pages(e, first, last); })) continue;
+        std::vector<deferred_encode> stay;
+        for (deferred_encode &e : m.pending)
+            if (cut_by_pages(e) && writes_pages(e, first, last)) cut_encode(e, first, last, nullptr, stay), ++encodes_cut;
+            else stay.push_back(std::move(e));
+        m.pending = std::move(stay);
+        any = true;
+    }
+    if (any) mark_ready(m);
+}
+
+void xenos_renderer::mark_put_off(const gpu_memory &m, kept_copy &k, u32 base, u64 first, u64 last) {
+    const auto mark = [&](u64 from, u64 to) {
+        for (u64 page = std::max(from, first); page < std::min(to, last); ++page)
+            if (const u64 i = page - (base >> 12); i < k.pages.size()) k.pages[i].ready = kept_copy::NOT_READY;
+    };
+    for (const deferred_encode &e : m.pending) {
+        const u64 at = e.dest >> 12, across = (e.pitch + 31) / 32;
+        if (!cut_by_pages(e)) {
+            mark(at, e.extent ? (u64{e.dest} + e.extent + 0xfff) >> 12 : last);
+            continue;
+        }
+        for (u64 row = e.rect_y / 32; row * 32 < u64{e.rect_y} + e.rect_h; ++row) mark(at + row * across + e.rect_x / 32, at + row * across + (e.rect_x + e.rect_w + 31) / 32);
+    }
 }
 
 bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo, u64 hi) {
@@ -8772,7 +8791,25 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             return covered;
         });
-        if (full && !(dest & 0xfff)) drop_pages(mem, dest >> 12, (u64{dest} + full) >> 12);
+        // Of those it writes over in part the tiles it writes whole are dropped (drop_pages). A 2D surface of 32-bit texels or wider
+        // from a page's start: each tile is whole pages of its own.
+        const bool paged = own_log2 >= 2 && !(info & 8) && !(dest & 0xfff) && c.rect_w && c.rect_h;
+        page_ranges written_whole, written;
+        if (paged) {
+            const u64 across = (push.pitch + 31) / 32, each = u64{1} << (own_log2 - 2);
+            const u32 x0 = c.rect_x / 32, x1 = (c.rect_x + c.rect_w + 31) / 32, f0 = (c.rect_x + 31) / 32, f1 = std::max(f0, (c.rect_x + c.rect_w) / 32);
+            const auto add = [](page_ranges &to, u64 first, u64 last) {
+                if (first >= last) return;
+                if (!to.empty() && to.back().second == first) to.back().second = last;
+                else to.emplace_back(first, last);
+            };
+            for (u32 y = c.rect_y / 32; y * 32 < c.rect_y + c.rect_h; ++y) {
+                const u64 row = (dest >> 12) + y * across * each;
+                add(written, row + x0 * each, row + x1 * each);
+                if (y * 32 >= c.rect_y && y * 32 + 32 <= c.rect_y + c.rect_h) add(written_whole, row + f0 * each, row + f1 * each);
+            }
+        } else if (full && !(dest & 0xfff)) written_whole.emplace_back(dest >> 12, (u64{dest} + full) >> 12);
+        drop_pages(mem, written_whole);
         if (direct && direct->dead) {
             ++resolves_dead;
             return true;
@@ -8819,13 +8856,21 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // Its pages' bytes are not there until it runs (after any flush above, which readies the pages before it).
             const std::lock_guard held(kept_lock);
             if (const auto k = kept_copies.find(base); k != kept_copies.end())
-                for (u64 page = dest >> 12; page <= (u64{dest} + std::max(need, 1u) - 1) >> 12; ++page)
-                    if (const size_t i = page - (base >> 12); i < k->second.pages.size()) k->second.pages[i].ready = kept_copy::NOT_READY;
+                mark_put_off(mem, k->second, base, dest >> 12, ((u64{dest} + std::max(need, 1u) - 1) >> 12) + 1);
             return true;
         }
         // Encoded now: after the copy's put-off ones that write its pages (whole pages: theirs are marked as there with
         // this batch).
-        if (!flush_encodes(cb, slot.pool, made, mem, false, dest & ~0xfffu, (u64{dest} + need + 0xfff) & ~0xfffull)) return false;
+        // (Where its tiles are pages: those it writes alone. What it writes whole has been dropped, but for what cannot be cut. The
+        // others in its extent stay put off, and marked so.)
+        if (!paged) written.emplace_back(dest >> 12, (u64{dest} + need + 0xfff) >> 12);
+        for (const auto &[first, last] : written)
+            if (!flush_encodes(cb, slot.pool, made, mem, false, first << 12, last << 12)) return false;
+        if (paged && !mem.pending.empty()) {
+            const std::lock_guard held(kept_lock);
+            if (const auto k = kept_copies.find(base); k != kept_copies.end())
+                mark_put_off(mem, k->second, base, dest >> 12, ((u64{dest} + std::max(need, 1u) - 1) >> 12) + 1);
+        }
         VkDescriptorSet set = VK_NULL_HANDLE;
         const VkDescriptorImageInfo picture_image{VK_NULL_HANDLE, picture_out, VK_IMAGE_LAYOUT_GENERAL};
         if (direct) {

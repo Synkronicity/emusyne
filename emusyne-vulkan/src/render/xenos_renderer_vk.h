@@ -1199,8 +1199,9 @@ private:
     static bool writes_pages(const deferred_encode &e, u64 first, u64 last);
     // Its parts in those pages into `in` (null: dropped), the others into `out`.
     static void cut_encode(const deferred_encode &e, u64 first, u64 last, std::vector<deferred_encode> *in, std::vector<deferred_encode> &out);
-    // Those cut so out of a copy's: what they write in those pages is written over.
-    void drop_pages(gpu_memory &m, u64 first, u64 last);
+    // Those cut so out of a copy's: what they write in those pages (each range's first to before its last) is written over.
+    using page_ranges = std::vector<std::pair<u64, u64>>;
+    void drop_pages(gpu_memory &m, const page_ranges &over);
     void mark_ready(gpu_memory &m);
     u64 encodes_cut{};
     bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo = 0, u64 hi = ~0ull);
@@ -1640,6 +1641,8 @@ private:
     };
     std::mutex kept_lock;
     std::map<u32, kept_copy> kept_copies;
+    // The pages in the range that an encode put off still writes marked so, in the copy's record (under the lock).
+    static void mark_put_off(const gpu_memory &m, kept_copy &k, u32 base, u64 first, u64 last);
     std::atomic<u64> finished_submission{0};
     // take_back's pages: taken, and not (none holds its newest resolve yet, an encode put off, still in flight).
     std::array<std::atomic<u64>, 4> take_counts{};
