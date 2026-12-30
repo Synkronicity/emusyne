@@ -327,6 +327,8 @@ u32 fetch_code(const u32 *w) {
     }
     return !code && (!ones || fetch_scale(w) == 1.0f) ? 0 : code | fixed;
 }
+// Whether xenos_result_common has it: no integers, no component signed (1), none the swizzle makes 1 under a scale.
+bool fetch_common(u32 code, const u32 *w) { return !(code & 0x100) && !(code & ~(code >> 1) & 0x55) && (!(code & 0x1e00) || fetch_scale(w) == 1.0f); }
 // What a sample of it is at most (xenos_shader_generator's FETCH_ values; 0: not known): the formats the renderer holds as
 // normalised texels or decodes to finite floats, depth, and half floats (the chip's have no infinity or NaN: the shader keeps
 // them so). 32-bit floats may be anything.
@@ -3904,8 +3906,9 @@ VkFramebuffer xenos_renderer::framebuffer_for(const colors &color, const target 
     return framebuffers[key] = f;
 }
 
-std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_codes &fetches) {
+std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_codes &fetches, u32 depth_export) {
     std::array<u16, 32> slots{};
+    if (s.pixel && !(depth_export & (NAMED | SLOTS_ANY)) && !fetches[0]) slots.fill(xenos_shader_generator::FETCH_COMMON); // a general variant's
     u32 n = 0;
     for (u32 m = s.pixel ? s.fetch_slots : 0; m && n < fetches.size(); m &= m - 1, ++n) slots[static_cast<u32>(std::countr_zero(m))] = fetches[n];
     return slots;
@@ -3930,7 +3933,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     const u64 key = module_key(s.hash, interpolators, param_gen, depth_export, fetches, guards);
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : depth_export & ROUNDS_DEPTH ? *rounded_pixel_generator : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
-    std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
+    std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches, depth_export).data(), constant_sizes(depth_export),
                                              depth_export & GUARDS_KNOWN ? &guards : nullptr);
     if (s.pixel && (depth_export & EARLY_TESTS) && !code.empty()) early_tests(code);
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
@@ -4046,10 +4049,11 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     // XBOX360_FETCH_CODES=0 (a test switch): none named, each fetch takes the draw's.
     static const bool named = !(std::getenv("XBOX360_FETCH_CODES") && std::getenv("XBOX360_FETCH_CODES")[0] == '0');
     u32 sampled = 0;
-    for (u32 m = named ? c.ps->fetch_slots : 0; m && sampled < r.fetches.size(); m &= m - 1, ++sampled)
-    {
+    for (u32 m = c.ps->fetch_slots; m; m &= m - 1, ++sampled) {
         const u32 *f = &c.fetch[6 * static_cast<u32>(std::countr_zero(m))];
-        r.fetches[sampled] = static_cast<u16>(0x8000u | fetch_code(f) | fetch_bound(f));
+        const u32 code = fetch_code(f);
+        if (!fetch_common(code, f)) r.depth_export |= SLOTS_ANY;
+        if (named && sampled < r.fetches.size()) r.fetches[sampled] = static_cast<u16>(0x8000u | code | fetch_bound(f));
     }
     // Whether the constants the pixel shader reads are all of an ordinary size (xenos_shader_generator::module). Not known of
     // those an export of the GPU's has still to write.
@@ -4058,7 +4062,9 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
         if (c.taken_ps != c.ps.get()) largest = ~0u; // (its words are another's)
         else
             for (const u16 i : c.ps->constant_words) largest = std::max(largest, c.alu[c.alu_vs + i] & 0x7fffffffu);
-        if (largest < (127u + xenos_shader_generator::CONSTANT_BOUND) << 23) r.depth_export |= CONSTANTS_BOUNDED;
+        r.depth_export |= largest < (127u + xenos_shader_generator::CONSTANT_BOUND) << 23 ? CONSTANTS_BOUNDED : CONSTANTS_ANY;
+    } else if (named) {
+        r.depth_export |= CONSTANTS_ANY;
     }
     // What the draw's boolean constants turn off, left out of its shaders. The chip jumps over it: every material of a game's one
     // large shader had run the parts of all the others and dropped them. XBOX360_GUARDS=0 (a test switch): so still.

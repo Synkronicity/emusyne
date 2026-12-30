@@ -309,11 +309,21 @@ private:
     // A vertex shader's `depth_export`: for a rectangle list (the recipe's prim 8), whose skeleton also works out corners.
     static constexpr u32 VERTEX_RECTANGLES = 8;
     static constexpr u32 CONSTANTS_BOUNDED = 16; // in a pixel shader's (recipe::depth_export)
+    // In a pixel shader's: a constant past that bound among those it reads, or one not known; taken as they are. Neither of the two,
+    // in a general variant's (general_of): kept within it.
+    static constexpr u32 CONSTANTS_ANY = 512;
+    // In a draw's recipe and its general variant's: a slot whose conversion is none of the common ones (xenos_result_common).
+    static constexpr u32 SLOTS_ANY = 1024;
+    static xenos_shader_generator::sizes constant_sizes(u32 depth_export) {
+        using enum xenos_shader_generator::sizes;
+        return depth_export & CONSTANTS_BOUNDED ? BOUNDED : depth_export & CONSTANTS_ANY ? ANY : KEPT;
+    }
     static constexpr u32 GUARDS_KNOWN = 32;      // in either's: made for the guards its recipe names
     // In a pixel shader's: the depth and stencil tests run before it (the module's EarlyFragmentTests), for a draw in which
     // nothing drops a pixel or moves its depth after them (recipe_of). The skeleton's alpha test is a `discard`, with which a
     // host that writes depth or stencil tests after the shader, each pixel shaded whether or not it passes.
     static constexpr u32 EARLY_TESTS = 64;
+    static constexpr u32 NAMED = CONSTANTS_BOUNDED | CONSTANTS_ANY | GUARDS_KNOWN | EARLY_TESTS; // what a general variant names none of
     // In a pixel shader's: its depth, its own or the rasterised one, rounded to the 24 bits EDRAM holds (depth_rounds).
     static constexpr u32 ROUNDS_DEPTH = 128;
     // In a half's recipe: its drawing state set while drawing, not built in (open_of). Never in a module's.
@@ -325,7 +335,7 @@ private:
     // The conversion each texture slot a pixel shader samples needs, by their order (xenos_ops.glsl xenos_fetch_result's `known`:
     // bit 15 set, bits 0-12 fetch_code's); 0 past the last, or for a slot past the sixteenth: taken from the draw at each fetch.
     using fetch_codes = std::array<u16, 16>;
-    static std::array<u16, 32> slot_codes(const XBOX360::XENOS::shader &s, const fetch_codes &fetches); // the same by slot
+    static std::array<u16, 32> slot_codes(const XBOX360::XENOS::shader &s, const fetch_codes &fetches, u32 depth_export); // the same by slot
     static u64 module_key(u64 shader_hash, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards) {
         u64 key = (shader_hash ^ (interpolators | param_gen << 8 | u64{depth_export} << 16)) * 0x100000001b3ull;
         key = (key ^ guards ^ guards >> 32) * 0x100000001b3ull;
@@ -369,7 +379,7 @@ private:
     // others of the same; the six threads at it held a 15 W laptop's GPU at half its rate besides. XBOX360_GENERAL_FIRST=0: the long ones alone.
     bool general_first{};
     static recipe general_of(recipe r) {
-        r.depth_export &= ~(CONSTANTS_BOUNDED | GUARDS_KNOWN | EARLY_TESTS);
+        r.depth_export &= ~NAMED;
         r.fetches = {};
         r.vs_guards = r.ps_guards = 0;
         return r;

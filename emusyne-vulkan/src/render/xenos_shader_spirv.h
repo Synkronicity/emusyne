@@ -28,18 +28,22 @@ public:
     // kills: a pixel shader's kill instructions discard (else they set their results alone: a
     // depth-only draw's, whose pixel shader the chip does not run for colour or kills).
     // hash: the shader's (XENOS::shader::hash), for XBOX360_PS_PROBE (0: none named).
-    // bounded_constants: every float constant it reads by name (shader::constant_words) is below 2^CONSTANT_BOUND at the draws it
-    // is for (finite, so: a pixel shader's products by them need no zero rule).
+    // constants_are: what is known of the float constants it reads (shader::constant_words) at the draws it is for. BOUNDED: all
+    // below 2^CONSTANT_BOUND (finite, so: a pixel shader's products by them need no zero rule). ANY: nothing. KEPT: nothing, and it
+    // stands in for others (a general variant): each constant and each sample is kept within that bound as it is read, once, and
+    // their products need no zero rule either.
+    enum class sizes : u8 { ANY, BOUNDED, KEPT };
     // guards: the draw's guards_met, for a module of draws that meet just these (what its boolean constants turn off is left
     // out, as the chip jumps over it); null: any draw's, the guards asked where it runs.
     // fetch_codes: the conversion each of the 32 texture slots needs (xenos_ops.glsl xenos_fetch_result's `known`; the
     // draw's, xenos_renderer::slot_codes): the others compiled out of its fetches. Null: none known. FETCH_UNIT,
-    // FETCH_FINITE: what a sample can be at most.
+    // FETCH_FINITE: what a sample can be at most. FETCH_COMMON alone: one of the common conversions, the draw's.
     [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN,
-                                          bool kills = true, u64 hash = 0, const u16 *fetch_codes = nullptr, bool bounded_constants = false, const u64 *guards = nullptr) const;
+                                          bool kills = true, u64 hash = 0, const u16 *fetch_codes = nullptr, sizes constants_are = sizes::ANY, const u64 *guards = nullptr) const;
     static constexpr u32 CONSTANT_BOUND = 40;
     static constexpr u16 FETCH_UNIT = 1u << 13, FETCH_FINITE = 1u << 14, // below 2; below 2^17
-                         FETCH_HALF = FETCH_UNIT | FETCH_FINITE; // a half float's, which the chip has no infinity or NaN of: kept below 2^17
+                         FETCH_HALF = FETCH_UNIT | FETCH_FINITE, // a half float's, which the chip has no infinity or NaN of: kept below 2^17
+                         FETCH_COMMON = 1u << 13;                // (without bit 15; xenos_ops.glsl xenos_result_common)
     // When the translator was built: a driver's pipeline cache made before is dropped (its pipelines
     // hold another build's code, and MoltenVK would compile them all at every start).
     static u64 build_stamp();
@@ -50,7 +54,7 @@ private:
         pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
         loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, texture_3d_grad, texture_cube_grad,
         zero_by, zero_by_scalar, plain_mul, plain_mad, plain_dp4, plain_dp3, plain_dp2add, plain_muls, keep_within, keep_within_scalar,
-        coord_texels, coord_offset, sample_2d, sample_2d_level, sample_2d_reg, sample_2d_level_reg, result_plain, result_gamma, result_general, quad_any,
+        coord_texels, coord_offset, sample_2d, sample_2d_level, sample_2d_reg, sample_2d_level_reg, result_plain, result_gamma, result_common, result_general, quad_any,
         vertex_fetch_first, // by format (0-63), 0 where it has none of its own
         vector_first = vertex_fetch_first + 64,
         scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,

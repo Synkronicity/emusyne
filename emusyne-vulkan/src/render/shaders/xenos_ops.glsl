@@ -253,9 +253,8 @@ float xenos_every_predicate(const vec4 v) {
 // where 2.2 (taken here before, to 2026-12-09) made them up to four times darker. Applied after
 // filtering (the hardware converts each texel before): exact within a segment.
 vec4 xenos_gamma_to_linear(const vec4 t) {
-    const vec4 g = clamp(t, 0.0, 1.0) * 255.0;
-    const vec4 high = mix((g - 128.0) / 128.0, (g - 64.0) / 256.0, lessThan(g, vec4(192.0)));
-    return mix(mix(high, (g - 32.0) / 512.0, lessThan(g, vec4(96.0))), g / 1024.0, lessThan(g, vec4(64.0)));
+    const vec4 g = clamp(t, 0.0, 1.0) * 255.0; // (each segment steeper than the one before: the curve is the most of the four lines)
+    return max(max(g / 1024.0, (g - 32.0) / 512.0), max((g - 64.0) / 256.0, (g - 128.0) / 128.0));
 }
 
 // What the chip returns in a format's missing components (Xenia's host swizzles for its formats):
@@ -282,6 +281,19 @@ vec4 xenos_texel_signs(const uint code, const vec4 t, const float scale) {
     return mix(r * scale, t, notEqual((uvec4(code) >> uvec4(9u, 10u, 11u, 12u)) & 1u, uvec4(0u)));
 }
 
+// The conversions of nearly every slot, taken from the draw: a component as it is, 2 v - 1, or gamma. Each is the most of a few
+// lines. A general variant's (`known` 0x2000): by eighteen games' lists of pipelines a signed or an integer slot is some ten programs'
+// of a game at most, and a draw with one has a general variant of its own (recipe's SLOTS_ANY). With every case at each fetch the
+// general variants of 41 of Rise of the Tomb Raider's programs took AMD's Windows driver 7.3 s to compile, with these 5.4.
+vec4 xenos_result_common(const uint slot, const vec4 t) {
+    const uvec4 f = xenos_constants.fetch_fast[slot];
+    const bvec4 gamma = notEqual(uvec4(f.w) & uvec4(1u, 4u, 16u, 64u), uvec4(0u)), other = notEqual(uvec4(f.w) & uvec4(2u, 8u, 32u, 128u), uvec4(0u));
+    const vec4 line = t * mix(mix(vec4(1.0), vec4(2.0), other), vec4(0.2490234375), gamma) + mix(mix(vec4(0.0), vec4(-1.0), other), vec4(0.0), gamma);
+    // (xenos_gamma_to_linear's other three)
+    const vec4 curve = max(max(t * 0.498046875 - 0.0625, t * 0.99609375 - 0.25), t * 1.9921875 - 1.0);
+    return mix(line, max(line, curve), gamma) * uintBitsToFloat(f.y);
+}
+
 // A texture fetch's result from what was sampled: the constant's component signs and exponent adjust. The renderer works each
 // slot out once a draw (fetch_fast; xenos_renderer_vk.cpp fetch_fast_of): y the scale, w its code, 0 where the scale is all.
 // `known`: the code as the shader was made for (bit 15 set; recipe::fetches), a constant the translator gives, so that only
@@ -289,6 +301,7 @@ vec4 xenos_texel_signs(const uint code, const vec4 t, const float scale) {
 // (Far Cry 3's lighting shader, ~126 fetches a pixel, spent more than half its time on the cases it did not need; one of
 // Rise of the Tomb Raider's, some 60 instructions, was 2,500 on AMD's Vega.)
 vec4 xenos_fetch_result(const uint slot, const vec4 sampled, const uint known) {
+    if (known == 0x2000u) return xenos_result_common(slot, sampled);
     const uvec4 f = xenos_constants.fetch_fast[slot];
     const uint code = known != 0u ? known & 0x1fffu : f.w;
     const float scale = uintBitsToFloat(f.y);
@@ -601,7 +614,7 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_texture_2d(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d(0u, v, 0u, v, v, v, 0u) +
            xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube_grad(0u, v, 0u, v, v, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v) + xenos_quad_any(v.x)) +
 #ifdef XENOS_PIECES
-           xenos_result_plain(0u, xenos_sample_2d(0u, xenos_coord_texels(0u, v.xy), 0.0)) + xenos_result_gamma(0u, xenos_sample_2d_level(0u, xenos_coord_offset(0u, v.xy, v), 0.0)) +
+           xenos_result_common(0u, v) + xenos_result_plain(0u, xenos_sample_2d(0u, xenos_coord_texels(0u, v.xy), 0.0)) + xenos_result_gamma(0u, xenos_sample_2d_level(0u, xenos_coord_offset(0u, v.xy, v), 0.0)) +
            xenos_sample_2d_reg(0u, v.xy, 0.0, v) + xenos_sample_2d_level_reg(0u, v.xy, 0.0, v) +
 #endif
            xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +
