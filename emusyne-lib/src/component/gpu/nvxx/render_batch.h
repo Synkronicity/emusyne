@@ -6,6 +6,7 @@
 #include "spare_budget.h"
 #include "texture/format.h"
 #include "component/gpu/coherence/source_check.h"
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -247,12 +248,16 @@ inline u32 samples_across(u32 format) {
 
 inline u32 samples_down(u32 format) { return ((format >> 12) & 0xf) == 2 ? 2 : 1; }
 
+// A target reaches as far as its clip; a swizzled one ends at its own 2^u by 2^v texels whatever the clip says
+// (nxdk_pgraph_tests draws into a 256x256 texture under the screen's clip).
 inline u32 surface_width(const graphics::surface_t &state) {
-    return (state.clip_w ? state.clip_x + state.clip_w : 640) * samples_across(state.format);
+    const u32 width = (state.clip_w ? state.clip_x + state.clip_w : 640) * samples_across(state.format);
+    return state.type == 2 ? std::min(width, 1u << ((state.format >> 16) & 0x1f)) : width;
 }
 
 inline u32 surface_height(const graphics::surface_t &state) {
-    return (state.clip_h ? state.clip_y + state.clip_h : 480) * samples_down(state.format);
+    const u32 height = (state.clip_h ? state.clip_y + state.clip_h : 480) * samples_down(state.format);
+    return state.type == 2 ? std::min(height, 1u << ((state.format >> 24) & 0x1f)) : height;
 }
 
 // SET_SURFACE_FORMAT bits 11:8 lay a colour target's pixels out in memory: 1 in rows at the surface
