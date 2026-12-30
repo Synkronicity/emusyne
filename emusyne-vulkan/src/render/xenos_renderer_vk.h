@@ -1190,6 +1190,18 @@ private:
     // timed batch (marked as encodes).
     // Given a range of addresses: those that write within it and every older one such a one writes over (they run oldest
     // first); the rest stay put off.
+    // One put off that may be cut by pages: its pixels a picture's, its destination a surface of 32-bit texels from a page's start,
+    // whose 32x32 tiles are pages one after another. (A game takes the memory of a large surface for a small one: the large one's
+    // conversion, which nobody reads, was run whole for the small one's few pages.)
+    static bool cut_by_pages(const deferred_encode &e);
+    // Whether it writes any of the pages from `first` to before `last`.
+    static bool writes_pages(const deferred_encode &e, u64 first, u64 last);
+    // Its parts in those pages into `in` (null: dropped), the others into `out`.
+    static void cut_encode(const deferred_encode &e, u64 first, u64 last, std::vector<deferred_encode> *in, std::vector<deferred_encode> &out);
+    // Those cut so out of a copy's: what they write in those pages is written over.
+    void drop_pages(gpu_memory &m, u64 first, u64 last);
+    void mark_ready(gpu_memory &m);
+    u64 encodes_cut{};
     bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo = 0, u64 hi = ~0ull);
     // Every copy with a put-off encode reading this picture: its put-off encodes run (before the picture is remade, or
     // written by a resolve whose bytes are not kept).

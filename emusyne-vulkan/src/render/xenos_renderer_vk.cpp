@@ -2273,9 +2273,9 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(view_pictures_made), static_cast<unsigned long long>(view_pictures_same));
     if (encodes_deferred || encodes_pictured_now)
         std::fprintf(stderr, "[xenos renderer] kept resolves' encodes put off %llu (%llu of them reading the destination's picture): run when read %llu, "
-                             "dropped unread %llu; %llu more made at once from the picture\n",
+                             "dropped unread %llu, cut by pages %llu; %llu more made at once from the picture\n",
                      static_cast<unsigned long long>(encodes_deferred), static_cast<unsigned long long>(encodes_pictured),
-                     static_cast<unsigned long long>(encodes_flushed), static_cast<unsigned long long>(encodes_dropped),
+                     static_cast<unsigned long long>(encodes_flushed), static_cast<unsigned long long>(encodes_dropped), static_cast<unsigned long long>(encodes_cut),
                      static_cast<unsigned long long>(encodes_pictured_now));
     if (owed_marked)
         std::fprintf(stderr, "[xenos renderer] views' trips owed (their owners' images hold more than EDRAM's words): %llu resolves left one; made %llu (%llu carried into "
@@ -6451,12 +6451,92 @@ void xenos_renderer::write_after(u32 at, u32 stored) {
     later_writes.push_back({submissions, at, stored});
 }
 
+bool xenos_renderer::cut_by_pages(const deferred_encode &e) {
+    // XBOX360_CUT_ENCODES=0 (a test's): none.
+    static const bool on = !(test_env("XBOX360_CUT_ENCODES") && test_env("XBOX360_CUT_ENCODES")[0] == '0');
+    return on && e.picture && !e.words && e.extent && e.pitch && !(e.dest & 0xfff) && !(e.info & 8) && X::texel_bytes_log2((e.info >> 7) & 0x3f) == 2;
+}
+
+bool xenos_renderer::writes_pages(const deferred_encode &e, u64 first, u64 last) {
+    const u64 at = e.dest >> 12;
+    if (!cut_by_pages(e)) return !e.extent || (at < last && (u64{e.dest} + e.extent + 0xfff) >> 12 > first);
+    const u64 across = (e.pitch + 31) / 32, left = e.rect_x / 32, right = (e.rect_x + e.rect_w + 31) / 32;
+    const u64 top = e.rect_y / 32, bottom = (e.rect_y + e.rect_h + 31) / 32;
+    if (at + (bottom - 1) * across + right <= first || at + top * across + left >= last) return false;
+    for (u64 row = std::max(top, first > at ? (first - at) / across : 0); row < bottom && at + row * across + left < last; ++row)
+        if (at + row * across + right > first) return true;
+    return false;
+}
+
+void xenos_renderer::cut_encode(const deferred_encode &e, u64 first, u64 last, std::vector<deferred_encode> *in, std::vector<deferred_encode> &out) {
+    const u64 at = e.dest >> 12, across = (e.pitch + 31) / 32;
+    const u32 left = e.rect_x / 32, right = (e.rect_x + e.rect_w + 31) / 32, top = e.rect_y / 32, bottom = (e.rect_y + e.rect_h + 31) / 32;
+    const auto part = [&](u32 x0, u32 x1, u32 y0, u32 y1, bool inside) {
+        if (x0 >= x1 || y0 >= y1 || (inside && !in)) return;
+        deferred_encode p = e;
+        p.rect_x = std::max(e.rect_x, x0 * 32), p.rect_y = std::max(e.rect_y, y0 * 32);
+        p.rect_w = std::min(e.rect_x + e.rect_w, x1 * 32) - p.rect_x, p.rect_h = std::min(e.rect_y + e.rect_h, y1 * 32) - p.rect_y;
+        p.groups_x = (p.rect_w + 7) / 8, p.groups_y = (p.rect_h + 7) / 8;
+        const u32 rect[4] = {p.rect_x, p.rect_y, p.rect_w, p.rect_h}; // (resolve_push begins with them)
+        std::memcpy(p.push.data(), rect, sizeof rect);
+        (inside ? *in : out).push_back(std::move(p));
+    };
+    // Each row of tiles: what of it lies before the pages, in them and past them. Rows alike are one part.
+    u32 begun = top, from = 0, to = 0;
+    const auto rows = [&](u32 end) {
+        part(left, from, begun, end, false), part(from, to, begun, end, true), part(to, right, begun, end, false);
+        begun = end;
+    };
+    for (u32 row = top; row < bottom; ++row) {
+        const u64 begin = at + row * across;
+        const u32 a = static_cast<u32>(std::clamp<u64>(first > begin ? first - begin : 0, left, right));
+        const u32 b = static_cast<u32>(std::clamp<u64>(last > begin ? last - begin : 0, a, right));
+        if (row != top && (a != from || b != to)) rows(row);
+        from = a, to = b;
+    }
+    rows(bottom);
+}
+
+// The batch being recorded leaves the copy's bytes in it but for those of the encodes still put off.
+void xenos_renderer::mark_ready(gpu_memory &m) {
+    m.writer = submissions + 1; // the batch being recorded
+    // Its pages' bytes are there once this batch is done: not those one left put off still writes.
+    const std::lock_guard held(kept_lock);
+    for (auto &[base, k] : kept_copies)
+        if (k.bytes.handle == m.bytes.handle)
+            for (size_t i = 0; i < k.pages.size(); ++i) {
+                if (k.pages[i].ready != kept_copy::NOT_READY) continue;
+                const u64 page = ((u64{base} >> 12) + i) << 12;
+                if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return writes_pages(e, page >> 12, (page >> 12) + 1); }))
+                    k.pages[i].ready = m.writer;
+            }
+}
+
+void xenos_renderer::drop_pages(gpu_memory &m, u64 first, u64 last) {
+    if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return cut_by_pages(e) && writes_pages(e, first, last); })) return;
+    std::vector<deferred_encode> stay;
+    for (deferred_encode &e : m.pending)
+        if (cut_by_pages(e) && writes_pages(e, first, last)) cut_encode(e, first, last, nullptr, stay), ++encodes_cut;
+        else stay.push_back(std::move(e));
+    m.pending = std::move(stay);
+    mark_ready(m);
+}
+
 bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo, u64 hi) {
     if (m.pending.empty()) return true;
     std::vector<deferred_encode> run;
+    const u64 page_lo = lo >> 12, page_hi = (std::min<u64>(hi, u64{1} << 32) + 0xfff) >> 12;
     if (lo == 0 && hi == ~0ull) {
         run = std::move(m.pending);
         m.pending.clear();
+    } else if (std::ranges::all_of(m.pending, [&](const deferred_encode &e) { return cut_by_pages(e) || !writes_pages(e, page_lo, page_hi); })) {
+        // Their parts in those pages alone.
+        if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return writes_pages(e, page_lo, page_hi); })) return true;
+        std::vector<deferred_encode> stay;
+        for (deferred_encode &e : m.pending)
+            if (writes_pages(e, page_lo, page_hi)) cut_encode(e, page_lo, page_hi, &run, stay), ++encodes_cut;
+            else stay.push_back(std::move(e));
+        m.pending = std::move(stay);
     } else {
         // (Newest first: one chosen adds its own bytes to what the older ones are looked at for. One whose extent is not
         // known counts as the whole copy.)
@@ -6473,19 +6553,8 @@ bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, ba
         for (size_t i = 0; i < m.pending.size(); ++i) (chosen[i] ? run : stay).push_back(std::move(m.pending[i]));
         m.pending = std::move(stay);
     }
-    m.writer = submissions + 1; // the batch being recorded
-    {
-        // Its pages' bytes are there once this batch is done: not those one left put off still writes.
-        const std::lock_guard held(kept_lock);
-        for (auto &[base, k] : kept_copies)
-            if (k.bytes.handle == m.bytes.handle)
-                for (size_t i = 0; i < k.pages.size(); ++i) {
-                    if (k.pages[i].ready != kept_copy::NOT_READY) continue;
-                    const u64 page = ((u64{base} >> 12) + i) << 12;
-                    if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return !e.extent || (e.dest < page + 0x1000 && u64{e.dest} + e.extent > page); }))
-                        k.pages[i].ready = m.writer;
-                }
-    }
+    mark_ready(m);
+    if (run.empty()) return true;
     const phase_note was = phase_now;
     if (timed && times.phases) phase(PHASE_ENCODE);
     // The pixels' copies and earlier writes into the copy before the encodes; each encode after the last (they may
@@ -8703,6 +8772,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             return covered;
         });
+        if (full && !(dest & 0xfff)) drop_pages(mem, dest >> 12, (u64{dest} + full) >> 12);
         if (direct && direct->dead) {
             ++resolves_dead;
             return true;
@@ -8721,7 +8791,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (reads_picture && !flush_encodes(cb, slot.pool, made, mem, false, dest, u64{dest} + need)) return false;
             // XBOX360_ENCODES_HELD=n (a test's): past n of any kind.
             static const size_t most = std::getenv("XBOX360_ENCODES_HELD") ? std::strtoul(std::getenv("XBOX360_ENCODES_HELD"), nullptr, 0) : 0;
+            // (The parts of one count once.)
             const auto holds = [&](const deferred_encode &e) {
+                if (&e != mem.pending.data() && e.picture && (&e - 1)->picture == e.picture) return false;
                 return e.pixels.handle || std::ranges::any_of(parked_pictures, [&](const picture &p) { return p.img.view == e.picture; });
             };
             const size_t holding = most ? mem.pending.size() : static_cast<size_t>(std::ranges::count_if(mem.pending, holds));
