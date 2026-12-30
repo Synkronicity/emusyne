@@ -17,7 +17,7 @@ namespace UCODE = XBOX360::XENOS::UCODE;
 
 namespace {
 enum : u32 {
-    OpExtInst = 12, OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpVectorExtractDynamic = 77,
+    OpExtInst = 12, OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpArrayLength = 68, OpDecorate = 71, OpVectorExtractDynamic = 77,
     OpCompositeInsert = 82, OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpImageFetch = 95,
     OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106, OpReturnValue = 254,
     OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
@@ -95,6 +95,7 @@ constexpr id_words ids_of(u32 op, u32 count) {
         case OpImageQueryLevels: return {count, count};
         case OpStore: return {3, count};
         case OpLoad:
+        case OpArrayLength:
         case OpCompositeExtract: return {4, count};
         case OpCompositeInsert:
         case OpVectorShuffle: return {5, count};

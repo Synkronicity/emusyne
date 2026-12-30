@@ -3908,7 +3908,10 @@ VkFramebuffer xenos_renderer::framebuffer_for(const colors &color, const target 
 
 std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_codes &fetches, u32 depth_export) {
     std::array<u16, 32> slots{};
-    if (s.pixel && !(depth_export & (NAMED | SLOTS_ANY)) && !fetches[0]) slots.fill(xenos_shader_generator::FETCH_COMMON); // a general variant's
+    if (s.pixel && !(depth_export & (NAMED | SLOTS_ANY)) && !fetches[0]) { // a general variant's
+        slots.fill(xenos_shader_generator::FETCH_COMMON);
+        return slots;
+    }
     u32 n = 0;
     for (u32 m = s.pixel ? s.fetch_slots : 0; m && n < fetches.size(); m &= m - 1, ++n) slots[static_cast<u32>(std::countr_zero(m))] = fetches[n];
     return slots;

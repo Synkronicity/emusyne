@@ -37,7 +37,7 @@ float xenos_a0_floor(const float a) { return clamp(floor(a), -256.0, 255.0); }
 // guards_met_hi.
 float xenos_guard(const uint bit) {
     const uint stage = bit >> 6u, n = bit & 63u;
-    const uint word = n < 32u ? xenos_constants.guards_met[stage] : xenos_constants.guards_met_hi[stage];
+    const uint word = mix(xenos_constants.guards_met_hi[stage], xenos_constants.guards_met[stage], n < 32u);
     return float((word >> (n & 31u)) & 1u);
 }
 // Loops (the translator makes each a structured loop, its counter i a float from 0): iteration i of
@@ -68,7 +68,8 @@ vec4 xenos_mul_legacy(const vec4 a, const vec4 b) {
 }
 float xenos_dot_legacy(const vec4 a, const vec4 b, const uint n) {
     const vec4 p = xenos_mul_legacy(a, b);
-    return n == 2u ? p.x + p.y : n == 3u ? p.x + p.y + p.z : p.x + p.y + p.z + p.w;
+    const float two = p.x + p.y, three = two + p.z;
+    return mix(mix(three + p.w, three, n == 3u), two, n == 2u);
 }
 
 vec4 xenos_v_add(const vec4 a, const vec4 b, const vec4 c) { return a + b; }
@@ -97,23 +98,26 @@ vec4 xenos_v_maxa(const vec4 a, const vec4 b, const vec4 c) { return mix(b, a, g
 // (T, S, 2 |major axis|, face 0-5: +x -x +y -y +z -z), by the face selection AMD's R600 ISA gives.
 vec4 xenos_v_cube(const vec4 a, const vec4 b, const vec4 c) {
     const vec3 v = vec3(a.z, a.w, a.x), m = abs(v);
-    if (m.z >= m.x && m.z >= m.y) return vec4(-v.y, v.z < 0.0 ? -v.x : v.x, 2.0 * m.z, v.z < 0.0 ? 5.0 : 4.0);
-    if (m.y >= m.x) return vec4(v.y < 0.0 ? -v.z : v.z, v.x, 2.0 * m.y, v.y < 0.0 ? 3.0 : 2.0);
-    return vec4(-v.y, v.x < 0.0 ? v.z : -v.z, 2.0 * m.x, v.x < 0.0 ? 1.0 : 0.0);
+    const bvec3 below = lessThan(v, vec3(0.0));
+    const vec4 z = vec4(-v.y, mix(v.x, -v.x, below.z), 2.0 * m.z, mix(4.0, 5.0, below.z)), y = vec4(mix(v.z, -v.z, below.y), v.x, 2.0 * m.y, mix(2.0, 3.0, below.y)),
+               x = vec4(-v.y, mix(-v.z, v.z, below.x), 2.0 * m.x, mix(0.0, 1.0, below.x));
+    return mix(mix(x, y, bvec4(m.y >= m.x)), z, bvec4(all(greaterThanEqual(m.zz, m.xy))));
 }
 
 // Scalar operations (Xenia's ucode.h gives each one's definition): `a`, `b` and the previous
-// scalar result `ps`.
+// scalar result `ps`. A choice is a mix with a bool here and in the helpers around, not a `?:`, and `&&` and `||` are all() and
+// any(): glslang makes branches of those, and a helper of one block is copied into a program where it is called
+// (xenos_shader_generator::copies).
 const float XENOS_FLT_MAX = 3.402823466e+38;
-float xenos_mul_scalar(const float a, const float b) { return a == 0.0 || b == 0.0 ? 0.0 : a * b; }
-float xenos_clamp_infinity(const float t, const float to) { return isinf(t) ? (t < 0.0 ? -to : to) : t; }
-bool xenos_finite(const float v) { return !isinf(v) && !isnan(v); }
+float xenos_mul_scalar(const float a, const float b) { return mix(a * b, 0.0, any(equal(vec2(a, b), vec2(0.0)))); }
+float xenos_clamp_infinity(const float t, const float to) { return mix(t, mix(to, -to, t < 0.0), isinf(t)); }
+bool xenos_finite(const float v) { return !any(bvec2(isinf(v), isnan(v))); }
 float xenos_s_adds(const float a, const float b, const float ps) { return a + b; }
 float xenos_s_adds_prev(const float a, const float b, const float ps) { return a + ps; }
 float xenos_s_muls(const float a, const float b, const float ps) { return xenos_mul_scalar(a, b); }
 float xenos_s_muls_prev(const float a, const float b, const float ps) { return xenos_mul_scalar(a, ps); }
 float xenos_s_muls_prev2(const float a, const float b, const float ps) {
-    return ps == -XENOS_FLT_MAX || !xenos_finite(ps) || !xenos_finite(b) || b <= 0.0 ? -XENOS_FLT_MAX : xenos_mul_scalar(a, ps);
+    return mix(-XENOS_FLT_MAX, xenos_mul_scalar(a, ps), all(bvec4(ps != -XENOS_FLT_MAX, xenos_finite(ps), xenos_finite(b), b > 0.0)));
 }
 float xenos_s_maxs(const float a, const float b, const float ps) { return a >= b ? a : b; }
 float xenos_s_mins(const float a, const float b, const float ps) { return a < b ? a : b; }
@@ -124,18 +128,18 @@ float xenos_s_snes(const float a, const float b, const float ps) { return a != 0
 float xenos_s_frcs(const float a, const float b, const float ps) { return a - floor(a); }
 float xenos_s_truncs(const float a, const float b, const float ps) { return trunc(a); }
 float xenos_s_floors(const float a, const float b, const float ps) { return floor(a); }
-float xenos_s_exp(const float a, const float b, const float ps) { return a == 0.0 ? 1.0 : exp2(a); }
+float xenos_s_exp(const float a, const float b, const float ps) { return mix(exp2(a), 1.0, a == 0.0); }
 float xenos_s_logc(const float a, const float b, const float ps) {
-    const float t = a == 1.0 ? 0.0 : log2(a);
-    return isinf(t) && t < 0.0 ? -XENOS_FLT_MAX : t;
+    const float t = mix(log2(a), 0.0, a == 1.0);
+    return mix(t, -XENOS_FLT_MAX, all(bvec2(isinf(t), t < 0.0)));
 }
-float xenos_s_log(const float a, const float b, const float ps) { return a == 1.0 ? 0.0 : log2(a); }
-float xenos_s_rcpc(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : 1.0 / a, XENOS_FLT_MAX); }
-float xenos_s_rcpf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : 1.0 / a, 0.0); }
-float xenos_s_rcp(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : 1.0 / a; }
-float xenos_s_rsqc(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), XENOS_FLT_MAX); }
-float xenos_s_rsqf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), 0.0); }
-float xenos_s_rsq(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : inversesqrt(a); }
+float xenos_s_log(const float a, const float b, const float ps) { return mix(log2(a), 0.0, a == 1.0); }
+float xenos_s_rcpc(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(1.0 / a, 1.0, a == 1.0), XENOS_FLT_MAX); }
+float xenos_s_rcpf(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(1.0 / a, 1.0, a == 1.0), 0.0); }
+float xenos_s_rcp(const float a, const float b, const float ps) { return mix(1.0 / a, 1.0, a == 1.0); }
+float xenos_s_rsqc(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(inversesqrt(a), 1.0, a == 1.0), XENOS_FLT_MAX); }
+float xenos_s_rsqf(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(inversesqrt(a), 1.0, a == 1.0), 0.0); }
+float xenos_s_rsq(const float a, const float b, const float ps) { return mix(inversesqrt(a), 1.0, a == 1.0); }
 float xenos_s_subs(const float a, const float b, const float ps) { return a - b; }
 float xenos_s_maxas(const float a, const float b, const float ps) { return a >= b ? a : b; }
 float xenos_s_maxasf(const float a, const float b, const float ps) { return a >= b ? a : b; }
@@ -181,20 +185,20 @@ float xenos_every_scalar(const float v) {
 
 // The predicate p0 (0 or 1) and the operations that set it (Xenia's ucode.h definitions): each one's
 // result, and p0 after it.
-vec4 xenos_v_setp_eq_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x == 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-vec4 xenos_v_setp_ne_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x != 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-vec4 xenos_v_setp_gt_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x > 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-vec4 xenos_v_setp_ge_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x >= 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-float xenos_vp_setp_eq_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w == 0.0 ? 1.0 : 0.0; }
-float xenos_vp_setp_ne_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w != 0.0 ? 1.0 : 0.0; }
-float xenos_vp_setp_gt_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w > 0.0 ? 1.0 : 0.0; }
-float xenos_vp_setp_ge_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w >= 0.0 ? 1.0 : 0.0; }
+vec4 xenos_v_setp_eq_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x == 0.0)))); }
+vec4 xenos_v_setp_ne_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x != 0.0)))); }
+vec4 xenos_v_setp_gt_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x > 0.0)))); }
+vec4 xenos_v_setp_ge_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x >= 0.0)))); }
+float xenos_vp_setp_eq_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w == 0.0))); }
+float xenos_vp_setp_ne_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w != 0.0))); }
+float xenos_vp_setp_gt_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w > 0.0))); }
+float xenos_vp_setp_ge_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w >= 0.0))); }
 float xenos_s_setp_eq(const float a, const float b, const float ps) { return a == 0.0 ? 0.0 : 1.0; }
 float xenos_s_setp_ne(const float a, const float b, const float ps) { return a != 0.0 ? 0.0 : 1.0; }
 float xenos_s_setp_gt(const float a, const float b, const float ps) { return a > 0.0 ? 0.0 : 1.0; }
 float xenos_s_setp_ge(const float a, const float b, const float ps) { return a >= 0.0 ? 0.0 : 1.0; }
-float xenos_s_setp_inv(const float a, const float b, const float ps) { return a == 1.0 ? 0.0 : a == 0.0 ? 1.0 : a; }
-float xenos_s_setp_pop(const float a, const float b, const float ps) { return a - 1.0 <= 0.0 ? 0.0 : a - 1.0; }
+float xenos_s_setp_inv(const float a, const float b, const float ps) { return mix(mix(a, 1.0, a == 0.0), 0.0, a == 1.0); }
+float xenos_s_setp_pop(const float a, const float b, const float ps) { return mix(a - 1.0, 0.0, a - 1.0 <= 0.0); }
 float xenos_s_setp_clr(const float a, const float b, const float ps) { return XENOS_FLT_MAX; }
 float xenos_s_setp_rstr(const float a, const float b, const float ps) { return a == 0.0 ? 0.0 : a; }
 float xenos_sp_setp_eq(const float a) { return a == 0.0 ? 1.0 : 0.0; }
