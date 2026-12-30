@@ -17,7 +17,7 @@ namespace UCODE = XBOX360::XENOS::UCODE;
 
 namespace {
 enum : u32 {
-    OpExtInst = 12, OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpVectorExtractDynamic = 77,
+    OpExtInst = 12, OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpArrayLength = 68, OpDecorate = 71, OpVectorExtractDynamic = 77,
     OpCompositeInsert = 82, OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpImageFetch = 95,
     OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106, OpReturnValue = 254,
     OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
@@ -34,7 +34,7 @@ constexpr std::string_view base_names[] = {
     "xenos_zero_by", "xenos_zero_by_scalar", "xenos_p_mul", "xenos_p_mad", "xenos_p_dp4", "xenos_p_dp3", "xenos_p_dp2add", "xenos_p_muls",
     "xenos_within", "xenos_within_scalar",
     "xenos_coord_texels", "xenos_coord_offset", "xenos_sample_2d", "xenos_sample_2d_level", "xenos_sample_2d_reg", "xenos_sample_2d_level_reg",
-    "xenos_result_plain", "xenos_result_gamma", "xenos_fetch_result", "xenos_quad_any",
+    "xenos_result_plain", "xenos_result_gamma", "xenos_result_common", "xenos_fetch_result", "xenos_quad_any",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -95,6 +95,7 @@ constexpr id_words ids_of(u32 op, u32 count) {
         case OpImageQueryLevels: return {count, count};
         case OpStore: return {3, count};
         case OpLoad:
+        case OpArrayLength:
         case OpCompositeExtract: return {4, count};
         case OpCompositeInsert:
         case OpVectorShuffle: return {5, count};
@@ -606,7 +607,7 @@ u32 xenos_shader_generator::copy_in(std::vector<u32> &code, u32 &bound, const st
 }
 
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
-                                                const u16 *fetch_codes, bool bounded_constants, const u64 *guards) const {
+                                                const u16 *fetch_codes, sizes constants_are, const u64 *guards) const {
     if (exporter && UCODE::exports_in_loop(program)) return {};
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
@@ -889,17 +890,20 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         return note(id, r);
     };
     std::unordered_map<u32, u32> constant_rows;
-    const range constant_bound = bounded_constants ? each(CONSTANT_BOUND) : range{};
+    const range constant_bound = constants_are == sizes::BOUNDED ? each(CONSTANT_BOUND) : range{};
+    // sizes::KEPT: what a constant or a fetch gives, no size known of it, kept within 2^CONSTANT_BOUND.
+    const bool keeps = sparing && constants_are == sizes::KEPT;
+    const auto kept = [&](u32 v) { return keeps ? note(call(keep_within, {v, float_constant(std::ldexp(1.0f, CONSTANT_BOUND))}), each(CONSTANT_BOUND + 1)) : v; };
     const auto source = [&](const UCODE::alu::source &s) {
         u32 v;
         if (s.temporary) {
             v = now(r[s.index]);
         } else if (s.relative) {
-            v = call(constant_relative, {uint_constant(s.index + (pixel ? 256u : 0u)), s.loop_relative ? aL : a0});
+            v = kept(call(constant_relative, {uint_constant(s.index + (pixel ? 256u : 0u)), s.loop_relative ? aL : a0}));
         } else {
             const u32 index = s.index + (pixel ? 256u : 0u);
             u32 &held = constant_rows[index];
-            if (!held) held = note(call(constant, {uint_constant(index)}), constant_bound);
+            if (!held) held = kept(note(call(constant, {uint_constant(index)}), constant_bound));
             v = held;
         }
         if (s.absolute) {
@@ -1318,7 +1322,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                 const u32 named = fetch_codes && f.slot < 32 ? fetch_codes[f.slot] : 0u;
                 const u32 known = uint_constant(named);
                 u32 v;
-                if (pieces && f.dimension <= 1 && !f.query && !f.register_gradients && (named & 0x8000u)) {
+                if (pieces && f.dimension <= 1 && !f.query && !f.register_gradients) {
                     const u32 slot = uint_constant(f.slot), own = float_constant(f.lod_bias / 16.0f);
                     u32 at = bound++;
                     put(code, OpVectorShuffle, {type_vec2, at, coord, coord, 0, 1});
@@ -1327,7 +1331,9 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                     const u32 sampled = f.register_lod ? call(f.explicit_lod ? sample_2d_level_reg : sample_2d_reg, {slot, at, own, tex_lod})
                                                        : call(f.explicit_lod ? sample_2d_level : sample_2d, {slot, at, own});
                     const u32 conversion = named & 0x1fffu;
-                    v = conversion == 0 ? call(result_plain, {slot, sampled})
+                    v = named == FETCH_COMMON ? call(result_common, {slot, sampled})
+                        : !(named & 0x8000u) ? call(result_general, {slot, sampled, known})
+                        : conversion == 0 ? call(result_plain, {slot, sampled})
                         : conversion == 0x3f ? call(result_gamma, {slot, sampled}) : call(result_general, {slot, sampled, known});
                 } else
                     v = f.register_gradients
@@ -1338,7 +1344,9 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
                                             : call(f.dimension == 3 ? texture_cube : f.dimension == 2 ? texture_3d : texture_2d,
                                                    {uint_constant(f.slot), coord, uint_constant(f.denormalized ? 1u : 0u), offset, lod_of(f), tex_lod, known});
                 // What a sample can be, where the draw's fetch constant says it (xenos_renderer::recipe_of).
-                if (fetch_codes && f.slot < 32 && !f.query) {
+                if (!(named & 0x8000u)) {
+                    if (!f.query) v = kept(v);
+                } else if (!f.query) {
                     const u32 code = fetch_codes[f.slot], most = code & FETCH_HALF;
                     if (most == FETCH_HALF) {
                         if (sparing) v = note(call(keep_within, {v, float_constant(131071.0f)}), each(17));

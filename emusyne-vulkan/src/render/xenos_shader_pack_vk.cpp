@@ -494,7 +494,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
                             : depth_export & ROUNDS_DEPTH                    ? *renderer.rounded_pixel_generator
                             : s->program.exports_depth && (depth_export & 1) ? *renderer.depth_pixel_generator
                                                        : *renderer.pixel_generator;
-    std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches).data(), depth_export & CONSTANTS_BOUNDED,
+    std::vector<u32> code = generator.module(s->program, interpolators, param_gen, !(depth_export & 2), s->hash, xenos_renderer::slot_codes(*s, fetches, depth_export).data(), constant_sizes(depth_export),
                                            depth_export & GUARDS_KNOWN ? &guards : nullptr);
     if (s->pixel && (depth_export & xenos_renderer::EARLY_TESTS) && !code.empty()) xenos_renderer::early_tests(code);
     // XBOX360_SPIRV_LOAD=folder (a test's): a shader there by its hash in place of the translator's.
@@ -835,6 +835,9 @@ void xenos_renderer::open_pack() {
         } else if (good && (file.size() - at) == size_t{header.recipes} * sizeof(recipe)) {
             p.recipes.resize(header.recipes);
             std::memcpy(p.recipes.data(), file.data() + at, file.size() - at);
+            // (A pack from before CONSTANTS_ANY: a recipe that names something, but not that its constants are bounded.)
+            for (recipe &r : p.recipes)
+                if ((r.fetches[0] || (r.depth_export & NAMED)) && !(r.depth_export & (CONSTANTS_BOUNDED | CONSTANTS_ANY))) r.depth_export |= CONSTANTS_ANY, p.dirty = true;
             if (tests_early && std::none_of(p.recipes.begin(), p.recipes.end(), [](const recipe &r) { return r.depth_export & EARLY_TESTS; })) {
                 // A pack made where the tests were not early (one of 04; a host or a run without them) names no EARLY_TESTS:
                 // each recipe that could have it gets a twin with it and stays. Which of the two a draw takes is its alpha
@@ -1065,7 +1068,7 @@ void xenos_renderer::open_pack() {
     // The general variants first (they name no slot's conversion): one stands in for each of a program's others not built yet.
     std::vector<const recipe *> order;
     order.reserve(p.recipes.size());
-    const auto names_none = [](const recipe &r) { return !r.fetches[0] && !(r.depth_export & (CONSTANTS_BOUNDED | GUARDS_KNOWN | EARLY_TESTS)); };
+    const auto names_none = [](const recipe &r) { return !r.fetches[0] && !(r.depth_export & NAMED); };
     for (const bool general : {true, false})
         for (const recipe &r : p.recipes)
             if (names_none(r) == general) order.push_back(&r);

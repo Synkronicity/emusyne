@@ -37,7 +37,7 @@ float xenos_a0_floor(const float a) { return clamp(floor(a), -256.0, 255.0); }
 // guards_met_hi.
 float xenos_guard(const uint bit) {
     const uint stage = bit >> 6u, n = bit & 63u;
-    const uint word = n < 32u ? xenos_constants.guards_met[stage] : xenos_constants.guards_met_hi[stage];
+    const uint word = mix(xenos_constants.guards_met_hi[stage], xenos_constants.guards_met[stage], n < 32u);
     return float((word >> (n & 31u)) & 1u);
 }
 // Loops (the translator makes each a structured loop, its counter i a float from 0): iteration i of
@@ -68,7 +68,8 @@ vec4 xenos_mul_legacy(const vec4 a, const vec4 b) {
 }
 float xenos_dot_legacy(const vec4 a, const vec4 b, const uint n) {
     const vec4 p = xenos_mul_legacy(a, b);
-    return n == 2u ? p.x + p.y : n == 3u ? p.x + p.y + p.z : p.x + p.y + p.z + p.w;
+    const float two = p.x + p.y, three = two + p.z;
+    return mix(mix(three + p.w, three, n == 3u), two, n == 2u);
 }
 
 vec4 xenos_v_add(const vec4 a, const vec4 b, const vec4 c) { return a + b; }
@@ -97,23 +98,26 @@ vec4 xenos_v_maxa(const vec4 a, const vec4 b, const vec4 c) { return mix(b, a, g
 // (T, S, 2 |major axis|, face 0-5: +x -x +y -y +z -z), by the face selection AMD's R600 ISA gives.
 vec4 xenos_v_cube(const vec4 a, const vec4 b, const vec4 c) {
     const vec3 v = vec3(a.z, a.w, a.x), m = abs(v);
-    if (m.z >= m.x && m.z >= m.y) return vec4(-v.y, v.z < 0.0 ? -v.x : v.x, 2.0 * m.z, v.z < 0.0 ? 5.0 : 4.0);
-    if (m.y >= m.x) return vec4(v.y < 0.0 ? -v.z : v.z, v.x, 2.0 * m.y, v.y < 0.0 ? 3.0 : 2.0);
-    return vec4(-v.y, v.x < 0.0 ? v.z : -v.z, 2.0 * m.x, v.x < 0.0 ? 1.0 : 0.0);
+    const bvec3 below = lessThan(v, vec3(0.0));
+    const vec4 z = vec4(-v.y, mix(v.x, -v.x, below.z), 2.0 * m.z, mix(4.0, 5.0, below.z)), y = vec4(mix(v.z, -v.z, below.y), v.x, 2.0 * m.y, mix(2.0, 3.0, below.y)),
+               x = vec4(-v.y, mix(-v.z, v.z, below.x), 2.0 * m.x, mix(0.0, 1.0, below.x));
+    return mix(mix(x, y, bvec4(m.y >= m.x)), z, bvec4(all(greaterThanEqual(m.zz, m.xy))));
 }
 
 // Scalar operations (Xenia's ucode.h gives each one's definition): `a`, `b` and the previous
-// scalar result `ps`.
+// scalar result `ps`. A choice is a mix with a bool here and in the helpers around, not a `?:`, and `&&` and `||` are all() and
+// any(): glslang makes branches of those, and a helper of one block is copied into a program where it is called
+// (xenos_shader_generator::copies).
 const float XENOS_FLT_MAX = 3.402823466e+38;
-float xenos_mul_scalar(const float a, const float b) { return a == 0.0 || b == 0.0 ? 0.0 : a * b; }
-float xenos_clamp_infinity(const float t, const float to) { return isinf(t) ? (t < 0.0 ? -to : to) : t; }
-bool xenos_finite(const float v) { return !isinf(v) && !isnan(v); }
+float xenos_mul_scalar(const float a, const float b) { return mix(a * b, 0.0, any(equal(vec2(a, b), vec2(0.0)))); }
+float xenos_clamp_infinity(const float t, const float to) { return mix(t, mix(to, -to, t < 0.0), isinf(t)); }
+bool xenos_finite(const float v) { return !any(bvec2(isinf(v), isnan(v))); }
 float xenos_s_adds(const float a, const float b, const float ps) { return a + b; }
 float xenos_s_adds_prev(const float a, const float b, const float ps) { return a + ps; }
 float xenos_s_muls(const float a, const float b, const float ps) { return xenos_mul_scalar(a, b); }
 float xenos_s_muls_prev(const float a, const float b, const float ps) { return xenos_mul_scalar(a, ps); }
 float xenos_s_muls_prev2(const float a, const float b, const float ps) {
-    return ps == -XENOS_FLT_MAX || !xenos_finite(ps) || !xenos_finite(b) || b <= 0.0 ? -XENOS_FLT_MAX : xenos_mul_scalar(a, ps);
+    return mix(-XENOS_FLT_MAX, xenos_mul_scalar(a, ps), all(bvec4(ps != -XENOS_FLT_MAX, xenos_finite(ps), xenos_finite(b), b > 0.0)));
 }
 float xenos_s_maxs(const float a, const float b, const float ps) { return a >= b ? a : b; }
 float xenos_s_mins(const float a, const float b, const float ps) { return a < b ? a : b; }
@@ -124,18 +128,18 @@ float xenos_s_snes(const float a, const float b, const float ps) { return a != 0
 float xenos_s_frcs(const float a, const float b, const float ps) { return a - floor(a); }
 float xenos_s_truncs(const float a, const float b, const float ps) { return trunc(a); }
 float xenos_s_floors(const float a, const float b, const float ps) { return floor(a); }
-float xenos_s_exp(const float a, const float b, const float ps) { return a == 0.0 ? 1.0 : exp2(a); }
+float xenos_s_exp(const float a, const float b, const float ps) { return mix(exp2(a), 1.0, a == 0.0); }
 float xenos_s_logc(const float a, const float b, const float ps) {
-    const float t = a == 1.0 ? 0.0 : log2(a);
-    return isinf(t) && t < 0.0 ? -XENOS_FLT_MAX : t;
+    const float t = mix(log2(a), 0.0, a == 1.0);
+    return mix(t, -XENOS_FLT_MAX, all(bvec2(isinf(t), t < 0.0)));
 }
-float xenos_s_log(const float a, const float b, const float ps) { return a == 1.0 ? 0.0 : log2(a); }
-float xenos_s_rcpc(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : 1.0 / a, XENOS_FLT_MAX); }
-float xenos_s_rcpf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : 1.0 / a, 0.0); }
-float xenos_s_rcp(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : 1.0 / a; }
-float xenos_s_rsqc(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), XENOS_FLT_MAX); }
-float xenos_s_rsqf(const float a, const float b, const float ps) { return xenos_clamp_infinity(a == 1.0 ? 1.0 : inversesqrt(a), 0.0); }
-float xenos_s_rsq(const float a, const float b, const float ps) { return a == 1.0 ? 1.0 : inversesqrt(a); }
+float xenos_s_log(const float a, const float b, const float ps) { return mix(log2(a), 0.0, a == 1.0); }
+float xenos_s_rcpc(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(1.0 / a, 1.0, a == 1.0), XENOS_FLT_MAX); }
+float xenos_s_rcpf(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(1.0 / a, 1.0, a == 1.0), 0.0); }
+float xenos_s_rcp(const float a, const float b, const float ps) { return mix(1.0 / a, 1.0, a == 1.0); }
+float xenos_s_rsqc(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(inversesqrt(a), 1.0, a == 1.0), XENOS_FLT_MAX); }
+float xenos_s_rsqf(const float a, const float b, const float ps) { return xenos_clamp_infinity(mix(inversesqrt(a), 1.0, a == 1.0), 0.0); }
+float xenos_s_rsq(const float a, const float b, const float ps) { return mix(inversesqrt(a), 1.0, a == 1.0); }
 float xenos_s_subs(const float a, const float b, const float ps) { return a - b; }
 float xenos_s_maxas(const float a, const float b, const float ps) { return a >= b ? a : b; }
 float xenos_s_maxasf(const float a, const float b, const float ps) { return a >= b ? a : b; }
@@ -181,20 +185,20 @@ float xenos_every_scalar(const float v) {
 
 // The predicate p0 (0 or 1) and the operations that set it (Xenia's ucode.h definitions): each one's
 // result, and p0 after it.
-vec4 xenos_v_setp_eq_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x == 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-vec4 xenos_v_setp_ne_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x != 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-vec4 xenos_v_setp_gt_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x > 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-vec4 xenos_v_setp_ge_push(const vec4 a, const vec4 b, const vec4 c) { return a.x == 0.0 && b.x >= 0.0 ? vec4(0.0) : vec4(a.x + 1.0); }
-float xenos_vp_setp_eq_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w == 0.0 ? 1.0 : 0.0; }
-float xenos_vp_setp_ne_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w != 0.0 ? 1.0 : 0.0; }
-float xenos_vp_setp_gt_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w > 0.0 ? 1.0 : 0.0; }
-float xenos_vp_setp_ge_push(const vec4 a, const vec4 b) { return a.w == 0.0 && b.w >= 0.0 ? 1.0 : 0.0; }
+vec4 xenos_v_setp_eq_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x == 0.0)))); }
+vec4 xenos_v_setp_ne_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x != 0.0)))); }
+vec4 xenos_v_setp_gt_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x > 0.0)))); }
+vec4 xenos_v_setp_ge_push(const vec4 a, const vec4 b, const vec4 c) { return vec4(mix(a.x + 1.0, 0.0, all(bvec2(a.x == 0.0, b.x >= 0.0)))); }
+float xenos_vp_setp_eq_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w == 0.0))); }
+float xenos_vp_setp_ne_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w != 0.0))); }
+float xenos_vp_setp_gt_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w > 0.0))); }
+float xenos_vp_setp_ge_push(const vec4 a, const vec4 b) { return mix(0.0, 1.0, all(bvec2(a.w == 0.0, b.w >= 0.0))); }
 float xenos_s_setp_eq(const float a, const float b, const float ps) { return a == 0.0 ? 0.0 : 1.0; }
 float xenos_s_setp_ne(const float a, const float b, const float ps) { return a != 0.0 ? 0.0 : 1.0; }
 float xenos_s_setp_gt(const float a, const float b, const float ps) { return a > 0.0 ? 0.0 : 1.0; }
 float xenos_s_setp_ge(const float a, const float b, const float ps) { return a >= 0.0 ? 0.0 : 1.0; }
-float xenos_s_setp_inv(const float a, const float b, const float ps) { return a == 1.0 ? 0.0 : a == 0.0 ? 1.0 : a; }
-float xenos_s_setp_pop(const float a, const float b, const float ps) { return a - 1.0 <= 0.0 ? 0.0 : a - 1.0; }
+float xenos_s_setp_inv(const float a, const float b, const float ps) { return mix(mix(a, 1.0, a == 0.0), 0.0, a == 1.0); }
+float xenos_s_setp_pop(const float a, const float b, const float ps) { return mix(a - 1.0, 0.0, a - 1.0 <= 0.0); }
 float xenos_s_setp_clr(const float a, const float b, const float ps) { return XENOS_FLT_MAX; }
 float xenos_s_setp_rstr(const float a, const float b, const float ps) { return a == 0.0 ? 0.0 : a; }
 float xenos_sp_setp_eq(const float a) { return a == 0.0 ? 1.0 : 0.0; }
@@ -253,9 +257,8 @@ float xenos_every_predicate(const vec4 v) {
 // where 2.2 (taken here before, to 2026-12-09) made them up to four times darker. Applied after
 // filtering (the hardware converts each texel before): exact within a segment.
 vec4 xenos_gamma_to_linear(const vec4 t) {
-    const vec4 g = clamp(t, 0.0, 1.0) * 255.0;
-    const vec4 high = mix((g - 128.0) / 128.0, (g - 64.0) / 256.0, lessThan(g, vec4(192.0)));
-    return mix(mix(high, (g - 32.0) / 512.0, lessThan(g, vec4(96.0))), g / 1024.0, lessThan(g, vec4(64.0)));
+    const vec4 g = clamp(t, 0.0, 1.0) * 255.0; // (each segment steeper than the one before: the curve is the most of the four lines)
+    return max(max(g / 1024.0, (g - 32.0) / 512.0), max((g - 64.0) / 256.0, (g - 128.0) / 128.0));
 }
 
 // What the chip returns in a format's missing components (Xenia's host swizzles for its formats):
@@ -282,6 +285,19 @@ vec4 xenos_texel_signs(const uint code, const vec4 t, const float scale) {
     return mix(r * scale, t, notEqual((uvec4(code) >> uvec4(9u, 10u, 11u, 12u)) & 1u, uvec4(0u)));
 }
 
+// The conversions of nearly every slot, taken from the draw: a component as it is, 2 v - 1, or gamma. Each is the most of a few
+// lines. A general variant's (`known` 0x2000): by eighteen games' lists of pipelines a signed or an integer slot is some ten programs'
+// of a game at most, and a draw with one has a general variant of its own (recipe's SLOTS_ANY). With every case at each fetch the
+// general variants of 41 of Rise of the Tomb Raider's programs took AMD's Windows driver 7.3 s to compile, with these 5.4.
+vec4 xenos_result_common(const uint slot, const vec4 t) {
+    const uvec4 f = xenos_constants.fetch_fast[slot];
+    const bvec4 gamma = notEqual(uvec4(f.w) & uvec4(1u, 4u, 16u, 64u), uvec4(0u)), other = notEqual(uvec4(f.w) & uvec4(2u, 8u, 32u, 128u), uvec4(0u));
+    const vec4 line = t * mix(mix(vec4(1.0), vec4(2.0), other), vec4(0.2490234375), gamma) + mix(mix(vec4(0.0), vec4(-1.0), other), vec4(0.0), gamma);
+    // (xenos_gamma_to_linear's other three)
+    const vec4 curve = max(max(t * 0.498046875 - 0.0625, t * 0.99609375 - 0.25), t * 1.9921875 - 1.0);
+    return mix(line, max(line, curve), gamma) * uintBitsToFloat(f.y);
+}
+
 // A texture fetch's result from what was sampled: the constant's component signs and exponent adjust. The renderer works each
 // slot out once a draw (fetch_fast; xenos_renderer_vk.cpp fetch_fast_of): y the scale, w its code, 0 where the scale is all.
 // `known`: the code as the shader was made for (bit 15 set; recipe::fetches), a constant the translator gives, so that only
@@ -289,6 +305,7 @@ vec4 xenos_texel_signs(const uint code, const vec4 t, const float scale) {
 // (Far Cry 3's lighting shader, ~126 fetches a pixel, spent more than half its time on the cases it did not need; one of
 // Rise of the Tomb Raider's, some 60 instructions, was 2,500 on AMD's Vega.)
 vec4 xenos_fetch_result(const uint slot, const vec4 sampled, const uint known) {
+    if (known == 0x2000u) return xenos_result_common(slot, sampled);
     const uvec4 f = xenos_constants.fetch_fast[slot];
     const uint code = known != 0u ? known & 0x1fffu : f.w;
     const float scale = uintBitsToFloat(f.y);
@@ -601,7 +618,7 @@ vec4 xenos_every_op(const vec4 v) {
            xenos_texture_2d(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d(0u, v, 0u, v, v, v, 0u) +
            xenos_texture_lod(0u, v, 0u, v) + xenos_texture_weights(0u, v, 0u, v) + xenos_gradients(0u, v, 0u, v) + xenos_texture_2d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_3d_grad(0u, v, 0u, v, v, v, 0u) + xenos_texture_cube_grad(0u, v, 0u, v, v, v, 0u) + xenos_splat(xenos_every_scalar(v.x) + xenos_every_predicate(v) + xenos_quad_any(v.x)) +
 #ifdef XENOS_PIECES
-           xenos_result_plain(0u, xenos_sample_2d(0u, xenos_coord_texels(0u, v.xy), 0.0)) + xenos_result_gamma(0u, xenos_sample_2d_level(0u, xenos_coord_offset(0u, v.xy, v), 0.0)) +
+           xenos_result_common(0u, v) + xenos_result_plain(0u, xenos_sample_2d(0u, xenos_coord_texels(0u, v.xy), 0.0)) + xenos_result_gamma(0u, xenos_sample_2d_level(0u, xenos_coord_offset(0u, v.xy, v), 0.0)) +
            xenos_sample_2d_reg(0u, v.xy, 0.0, v) + xenos_sample_2d_level_reg(0u, v.xy, 0.0, v) +
 #endif
            xenos_v_kill_eq(v, v, vec4(0.0)) + xenos_v_kill_gt(v, v, vec4(0.0)) + xenos_v_kill_ge(v, v, vec4(0.0)) +

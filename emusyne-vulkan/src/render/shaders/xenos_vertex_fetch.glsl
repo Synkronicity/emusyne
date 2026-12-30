@@ -6,7 +6,7 @@
 // every fetch, and a driver's compiler takes long over the blocks (AMD's: seconds for a shader of many fetches).
 // 0 as it is, 1 8 in 16, 2 8 in 32 (both the others), 3 16 in 32.
 uint xenos_swap(const uint v, const uint mode) {
-    const uint bytes = mix(v, ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu), mode == 1u || mode == 2u);
+    const uint bytes = mix(v, ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu), any(equal(uvec2(mode), uvec2(1u, 2u))));
     return mix(bytes, (bytes << 16) | (bytes >> 16), mode >= 2u);
 }
 
@@ -28,20 +28,17 @@ uint xenos_stream_word(const uint base, const uint at, const uint size, const ui
 // sign-extended); normalised over 2^b - 1 (signed: 2^(b-1) - 1, clamped at -1) unless flags bit 2
 // (integer).
 vec4 xenos_packed(const uvec4 u, const uvec4 bits, const uint flags) {
-    if ((flags & 2u) != 0u) {
-        const ivec4 s = ivec4(u << (uvec4(32u) - bits)) >> ivec4(uvec4(32u) - bits);
-        return (flags & 4u) != 0u ? vec4(s) : max(vec4(s) / vec4((uvec4(1u) << (bits - uvec4(1u))) - uvec4(1u)), vec4(-1.0));
-    }
-    return (flags & 4u) != 0u ? vec4(u) : vec4(u) / vec4((uvec4(1u) << bits) - uvec4(1u));
+    const bvec4 whole = bvec4((flags & 4u) != 0u);
+    const vec4 s = vec4(ivec4(u << (uvec4(32u) - bits)) >> ivec4(uvec4(32u) - bits)), v = vec4(u);
+    return mix(mix(v / vec4((uvec4(1u) << bits) - uvec4(1u)), v, whole),
+               mix(max(s / vec4((uvec4(1u) << (bits - uvec4(1u))) - uvec4(1u)), vec4(-1.0)), s, whole), bvec4((flags & 2u) != 0u));
 }
 
 // A whole 32-bit component: unsigned or signed, normalised unless integer.
 float xenos_int32(const uint w, const uint flags) {
-    if ((flags & 2u) != 0u) {
-        const float s = float(int(w));
-        return (flags & 4u) != 0u ? s : max(s / 2147483647.0, -1.0);
-    }
-    return (flags & 4u) != 0u ? float(w) : float(w) / 4294967295.0;
+    const bool whole = (flags & 4u) != 0u;
+    const float s = float(int(w)), v = float(w);
+    return mix(mix(v / 4294967295.0, v, whole), mix(max(s / 2147483647.0, -1.0), s, whole), (flags & 2u) != 0u);
 }
 
 // A vertex fetch: slot's buffer, the vertex `index` (bit 0 of flags: rounded, else floored), its
@@ -53,7 +50,7 @@ struct xenos_stream {
     uint base, at, size, endian;
 };
 xenos_stream xenos_stream_at(const float index, const uint slot, const uint offset, const uint stride, const uint flags) {
-    const float i = floor((flags & 1u) != 0u ? index + 0.5 : index);
+    const float i = floor(mix(index, index + 0.5, (flags & 1u) != 0u));
     const uint d1 = xenos_constants.fetch[2u * slot + 1u];
     return xenos_stream(xenos_constants.vertex_base[slot], uint(int(i)) * stride + offset, (d1 >> 2) & 0xffffffu, d1 & 3u);
 }
@@ -105,11 +102,9 @@ XENOS_FETCH(xenos_vertex_fetch_35) {
 XENOS_FETCH(xenos_vertex_fetch_6) {
     XENOS_STREAM;
     const uvec4 u = uvec4(w0 & 0xffu, (w0 >> 8) & 0xffu, (w0 >> 16) & 0xffu, w0 >> 24);
-    if ((flags & 2u) != 0u) {
-        const vec4 v = vec4(ivec4(u << 24) >> 24);
-        return (flags & 4u) != 0u ? v : max(v / 127.0, vec4(-1.0));
-    }
-    return (flags & 4u) != 0u ? vec4(u) : vec4(u) / 255.0;
+    const bvec4 whole = bvec4((flags & 4u) != 0u);
+    const vec4 t = vec4(ivec4(u << 24) >> 24), v = vec4(u);
+    return mix(mix(v / 255.0, v, whole), mix(max(t / 127.0, vec4(-1.0)), t, whole), bvec4((flags & 2u) != 0u));
 }
 
 // By a format known only as it runs (the interpreter's; and what keeps each function in the skeletons).
