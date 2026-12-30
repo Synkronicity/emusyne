@@ -2,6 +2,11 @@
 #include "helpers/report_unmodelled.h"
 
 namespace NVxx {
+// SET_LOGIC_OP combines a draw's bytes with the target's and replaces its blend; nothing draws it. 1503h is COPY: no blend.
+static void report_logic_op(u32 enabled, u32 op) {
+    if (enabled && op != 0x1503) [[unlikely]] report_unmodelled("NVxx", "a logic op (SET_LOGIC_OP, its draws blended or copied instead)", op);
+}
+
 core::method_outcome core::raster_method(u32 method, u32 parameter) {
     // Texture stages: one per 40h bytes from 1B00h.
     if (method >= 0x1b00 && method < 0x1b00 + 4 * 0x40) {
@@ -176,14 +181,19 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
     if (method == 0x1710) return method_outcome::applied; // VTXBUF_VALIDATE
     if (method == 0x17bc) {
         pgraph.raster.logic_op_enable = parameter & 1;
+        report_logic_op(pgraph.raster.logic_op_enable, pgraph.raster.logic_op);
         return method_outcome::applied;
     }
     if (method == 0x17c0) {
         pgraph.raster.logic_op = parameter;
+        report_logic_op(pgraph.raster.logic_op_enable, pgraph.raster.logic_op);
         return method_outcome::applied;
     }
     if (method == 0x1d7c) {
         pgraph.raster.antialiasing_control = parameter;
+        // SAMPLE_ALPHA_TO_COVERAGE, SAMPLE_ALPHA_TO_ONE and the mask of the samples drawn.
+        if ((parameter & 0x110) || (parameter & 1 && parameter >> 16 != 0xffff)) [[unlikely]]
+            report_unmodelled("NVxx", "alpha to coverage, alpha to one or a sample mask (SET_ANTI_ALIASING_CONTROL)", parameter);
         return method_outcome::applied;
     }
     if (method == 0x09f8) {
