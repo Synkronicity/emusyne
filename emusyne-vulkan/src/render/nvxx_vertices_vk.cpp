@@ -241,13 +241,14 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     for (u32 i = 0; i < 8; ++i) {
         const auto &light = state.lights[i];
         auto &rows = out.lights[i];
-        rows[0] = row4(light.ambient, 0);
-        rows[1] = row4(light.diffuse, 0);
-        rows[2] = row4(light.specular, 0);
+        // The falloff's curve goes in the colours' fourth places.
+        rows[0] = row4(light.ambient, light.spot[0]);
+        rows[1] = row4(light.diffuse, light.spot[1]);
+        rows[2] = row4(light.specular, light.spot[2]);
         rows[3] = row4(light.half_vector, light.range);
         rows[4] = row4(light.direction, 0);
         rows[5] = {light.spot[3], light.spot[4], light.spot[5], light.spot[6]};
-        rows[6] = row4(light.position, NVxx::spot_exponent(light));
+        rows[6] = row4(light.position, 0);
         rows[7] = row4(light.attenuation, 0);
     }
     out.control = {state.enabled_lights, state.light_model, state.color_material,
@@ -255,8 +256,11 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
                        (state.specular && (state.light_model & 1) ? 4u : 0u) | (back ? 8u : 0u) |
                        (state.specular ? 16u : 0u) | (state.skin_mode << 8)};
     out.scene = row4(state.scene, state.alpha);
-    out.factor = row4(state.factor, NVxx::shininess_exponent(state));
+    out.factor = row4(state.factor, 0);
     const bool local_viewer = state.light_model & 0x10000;
+    // The shininess' curve: the second, over the cosine's square, with a local viewer (nvxx_curve).
+    const f32 *const shininess = &state.shininess[local_viewer ? 3 : 0];
+    out.shininess = {shininess[0], shininess[1], shininess[2], 0};
     const f32 eye_w = state.eye[3];
     out.eye = eye_w != 0.0f ? std::array<f32, 4>{state.eye[0] / eye_w, state.eye[1] / eye_w, state.eye[2] / eye_w, 0}
                             : std::array<f32, 4>{};

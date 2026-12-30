@@ -44,6 +44,7 @@ struct FixedState {
     uvec4 fog;
     vec4 fog_coefficients;
     vec4 fog_plane;    // SET_FOG_PLANE: the planar fog's distance is its value at the eye-space position
+    vec4 shininess;    // the curve of the viewer's kind (nvxx_curve)
 };
 layout(set=1,binding=4) readonly buffer FixedStates { FixedState fixed_states[]; };
 
@@ -87,6 +88,12 @@ float nvxx_rcc(const float x) {
     const float held = mix(mix(m, high, m > high), low, m < low);
     const float rcc = uintBitsToFloat(floatBitsToUint(held) | (floatBitsToUint(x) & 0x80000000u));
     return mix(rcc, 1.0, x == 1.0);
+}
+
+// The shininess' and spot falloff's curve of three coefficients (fixed_function.cpp curve).
+float nvxx_curve(const vec3 k, const float x) {
+    const float above = x + k.x;
+    return above > 0.0 ? clamp(above / (k.y * x + k.z), 0.0, 1.0) : 0.0;
 }
 
 vec3 nvxx_normalized(vec3 v) {
@@ -193,7 +200,6 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
         // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself (the factor
         // scales the ambient's): ExaSkeleton's room is lit by its vertex colours so, with no light and both registers 0.
         if (scene_source != emission && (emission == 1u || emission == 2u)) primary += NVXX_TRACKED(emission).xyz;
-        const float exponent = fixed_states[f].factor.w;
         for (uint i = 0u; i < 8u; ++i) {
             const uint type = (control.x >> (i * 2u)) & 3u;
             if (type == 0u) continue;
@@ -214,12 +220,12 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
                 if (type == 3u) {
                     const float ramp = dot(light.spot.xyz, to_light) + light.spot.w;
                     if (ramp <= 0.0) continue;
-                    attenuation *= pow(min(ramp, 1.0), light.position.w);
+                    attenuation *= nvxx_curve(vec3(light.ambient.w, light.diffuse.w, light.specular.w), ramp);
                 }
             }
             const float n_dot_l = max(0.0, dot(facing, to_light));
             const float n_dot_h = max(0.0, dot(facing, half_));
-            const float power = n_dot_l > 0.0 && n_dot_h > 0.0 ? pow(n_dot_h, exponent) : 0.0;
+            const float power = n_dot_l > 0.0 ? nvxx_curve(fixed_states[f].shininess.xyz, local_viewer ? n_dot_h * n_dot_h : n_dot_h) : 0.0;
             const vec3 light_ambient = (ambient == 1u || ambient == 2u) ? light.ambient.xyz * NVXX_TRACKED(ambient).xyz : light.ambient.xyz;
             const vec3 light_diffuse = (diffuse == 1u || diffuse == 2u) ? light.diffuse.xyz * NVXX_TRACKED(diffuse).xyz : light.diffuse.xyz;
             const vec3 light_specular = (specular == 1u || specular == 2u) ? light.specular.xyz * NVXX_TRACKED(specular).xyz : light.specular.xyz;
@@ -283,8 +289,7 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
     switch (fixed_states[f].fog.y) {
         case 0u: distance = front_specular.w; break;
         case 1u: distance = sqrt(dot(eye3, eye3)); break;
-        case 2u: distance = dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w; break;
-        case 3u: distance = abs(dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w); break;
+        case 2u: case 3u: distance = dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w; break;
         default: distance = v[5].x; break;
     }
     outs.fog = nvxx_fog_register(f, distance);
