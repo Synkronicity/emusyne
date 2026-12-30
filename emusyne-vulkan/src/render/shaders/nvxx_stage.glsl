@@ -222,7 +222,11 @@ void STAGE(texture_stage)(STAGE_ONLY) {
     vec4 in_texel=vec4(0);
     if(s>0u&&in_stage<s)in_texel=texel(in_stage);
     vec3 dot_in=vec3(0);
-    if(s>0u&&mode>=9u&&mode!=15u&&mode!=16u)dot_in=dot_input(in_texel,(dot_mappings()>>((s-1u)*4u))&15u);
+    if(s>0u&&mode>=9u&&mode!=15u&&mode!=16u){
+        // The mapping takes the texel's bytes, whichever of them its filter read as signed.
+        const uint read_signed=signed_channels(in_stage);
+        dot_in=dot_input(read_signed!=0u?bytes_of(in_texel,read_signed):in_texel,(dot_mappings()>>((s-1u)*4u))&15u);
+    }
     if(mode==0u)t[s]=vec4(0,0,0,1);
     else if(mode==1u||mode==2u){
         if((ti.z&4u)!=0u){
@@ -285,7 +289,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         if(volume)t[s]=STAGE(fetch_volume)(PASS_AND vec3(buv,p.z));else t[s]=STAGE(sample_stage)(PASS_AND buv,0.0);
         if(mode==7u){
             // The luminance is the red byte as it is, also where the filter read it as a signed one: -1 is 255.
-            float lum=(in_signed&1u)!=0u&&in_texel.r<0.0?in_texel.r*(127.0/255.0)+256.0/255.0:in_texel.r*((in_signed&1u)!=0u?127.0/255.0:1.0);
+            float lum=(in_signed&1u)!=0u?byte_of(in_texel.r):in_texel.r;
             t[s].rgb*=lum*shader_float(b+4u)+shader_float(b+5u);
         }
     } else if(mode==8u)t[s]=vec4(0); // BRDF
