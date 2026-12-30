@@ -321,6 +321,12 @@ void main() {
             if (first && middle && last && ahead) side = 1.0;
         }
     }
+    // Bit 29 (Intel): what is interpolated goes through the position's w, so each value goes with that w, 1/w too, and the
+    // fragment stage's division by it takes the interpolated w out again. The w is 1 before the eye and -1 behind it, and
+    // smaller for a corner far off the screen, almost on the eye's plane: the same point in moderate numbers. From a corner
+    // a billion pixels out Intel's setup lost every digit of what it handed the pixels.
+    const float out_by = max(abs(ndc.x), abs(ndc.y));
+    if ((pc.flags & 0x20000000u) != 0u && out_by > 64.0) side /= out_by;
     gl_Position = vec4(ndc, z, 1.0) * side;
 #ifdef NVXX_EYE_CUT
     // Every triangle cut a little before the eye's plane, NVIDIA's own clip there being wrong at times: Mercenaries' sky,
@@ -337,8 +343,6 @@ void main() {
         gl_Position.x += side * pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) / w;
 #endif
     // Without texture perspective (CONTROL0) everything runs straight across the screen.
-    // Bit 29: interpolated through the position's w, 1 before the eye and -1 behind it, so each value goes with that sign, 1/w
-    // too, and the fragment stage's division by it takes the interpolated w out again.
     const float q = ((pc.flags & 0x4000000u) != 0u ? 1.0 : 1.0 / w) * ((pc.flags & 0x20000000u) != 0u ? side : 1.0);
     v_q = q;
 #ifdef NVXX_W_PLANE
