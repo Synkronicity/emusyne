@@ -94,7 +94,7 @@ float nvxx_rcc(const float x) {
 
 // The shininess' and spot falloff's curve of three coefficients, and what a division by nothing stops at
 // (fixed_function.cpp curve).
-const float nvxx_lighting_most = uintBitsToFloat(0x5e800000u);
+const float nvxx_lighting_most = 4611686018427387904.0; // 2^62 (5e800000h; a literal: GLSL ES, nvxx_raw.comp, takes no uintBitsToFloat in a global constant)
 float nvxx_curve(const vec3 k, const float x) {
     const float above = x + k.x, of = above / (k.y * x + k.z);
     return above <= 0.0 || of < 0.0 ? 0.0 : min(of, nvxx_lighting_most);
