@@ -939,11 +939,11 @@ static u64 region_key_of(texture_index &idx, texture_index::seen_table &run, con
     // hashed whole at each draw that read them: 30 GB a second, three quarters of the command
     // processor's time, ~5 pictures a second.
     constexpr u32 CHUNK = 64 * 1024;
-    // Vouched for since the log last changed: as it was.
+    // Vouched for since the log last changed there: as it was.
     const bool recent_off = recent_keys_off();
     const u64 where = region_name(at, n, seed);
     const bool lasting = !recent_off && log.in_session();
-    const u64 changes = lasting ? log.changes() : 0;
+    const u64 changes = lasting ? log.changes(ram + at, n) : 0;
     if (lasting && idx.recent.empty()) idx.recent.resize(size_t{2} << texture_index::RECENT_SETS_LOG2);
     texture_index::recent_key *const set = lasting ? region_set(idx, where) : nullptr;
     if (set)
@@ -1074,7 +1074,7 @@ static bool draw_extent(texture_index *idx, const u8 *ram, u64 ram_size, u32 bas
     const u64 where = XXH3_64bits(what, sizeof what) | 1; // (never 0: an empty place's)
     if (idx->extents.empty()) idx->extents.resize(size_t{2} << texture_index::EXTENT_SETS_LOG2);
     texture_index::known_extent *const set = &idx->extents[2 * (where >> (64 - texture_index::EXTENT_SETS_LOG2))];
-    const u64 changes = log.changes(); // (read before the question, as an answer kept with it needs)
+    const u64 changes = log.changes(ram + at, n); // (read before the question, as an answer kept with it needs)
     for (auto *r = set; r < set + 2; ++r) {
         if (r->where != where || r->forgotten != idx->forgotten) continue;
         if (r->changes != changes && !(r->stamp && log.unwritten(ram + at, n, r->stamp))) break;

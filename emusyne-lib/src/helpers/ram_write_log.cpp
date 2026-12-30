@@ -67,23 +67,16 @@ void ram_write_log::attach(const uint8_t *at, size_t bytes, host_log log) {
     vouched.assign(pages, 0);
     idle_arms.assign(pages, 0);
     cool_level.assign(pages, 0);
+    areas = std::make_unique<std::atomic<uint64_t>[]>((pages >> AREA_LOG2) + 1);
     host = log;
-    changed.fetch_add(1, std::memory_order_acq_rel);
+    changed_whole.fetch_add(uint64_t{1} << 40, std::memory_order_acq_rel); // (past any sum with the areas' counts before, now 0)
+    change_all();
 }
 
 void ram_write_log::detach() {
     host = {};
     open = false;
-    changed.fetch_add(1, std::memory_order_acq_rel);
-}
-
-bool ram_write_log::range(const uint8_t *p, size_t bytes, size_t &first, size_t &last) const {
-    if (!bytes || p < base || static_cast<size_t>(p - base) >= (pages << 12) ||
-        bytes > (pages << 12) - static_cast<size_t>(p - base))
-        return false;
-    first = static_cast<size_t>(p - base) >> 12;
-    last = (static_cast<size_t>(p - base) + bytes - 1) >> 12;
-    return true;
+    change_all();
 }
 
 void ram_write_log::raise(size_t page, uint64_t value) {
@@ -124,6 +117,7 @@ void ram_write_log::begin_session() {
             else
                 raise(page, now);
             last_folded[page].store(now, std::memory_order_relaxed);
+            change_at(page);
             ++folded;
             const uint32_t near = host.armed_marks ? near_sessions_armed : near_sessions;
             const uint8_t needed = host.armed_marks ? cool_streak_armed : cool_streak;
@@ -153,7 +147,8 @@ void ram_write_log::begin_session() {
             }
         }
     }
-    if (any) changed.fetch_add(1, std::memory_order_acq_rel);
+    if (all) change_all();
+    else if (any) changed.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void ram_write_log::end_session() {
@@ -168,7 +163,7 @@ void ram_write_log::arm() {
     for (uint64_t w : to_rearm) any |= w != 0;
     if (any && !host.rearm(host.context, to_rearm.data(), pages)) {
         for (size_t w = 0; w < words; ++w) watched[w] &= ~to_rearm[w];
-        changed.fetch_add(1, std::memory_order_acq_rel);
+        change_all();
     } else if (any && host.armed_marks) {
         // Armed now (and in effect: rearm settles): what was read of these pages was read unarmed, and is not
         // trusted (the next read hashes again, after this stamp). A store caught since rearm armed it left
@@ -261,6 +256,7 @@ void ram_write_log::note(const uint8_t *p, size_t bytes) {
     for (size_t page = first; page <= last; ++page) {
         raise(page, now);
         last_noted[page].store(now, std::memory_order_relaxed);
+        change_at(page);
     }
     changed.fetch_add(1, std::memory_order_acq_rel);
 }
