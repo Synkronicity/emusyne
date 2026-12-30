@@ -191,6 +191,7 @@ struct xenos_renderer::shader_pack {
         bool general{}; // a half of a pair's general variant (stands_in)
         bool found{};   // an open half of a program found in memory that no draw has asked for (build_open_ahead)
         u64 scan{};     // the pass over the memory that found it; its top bit: a program too long for the interpreter (open_wish::is_long)
+        bool likely{};  // its half for the likeliest target set: what the program's first draw most likely stands in with
         // What it is worth, among those draws wait for (weigh): the GPU time the interpreter spends on its draws a batch, over
         // the time it takes to build. And the last batch it was drawn in so.
         u64 weight{}, drawn{};
@@ -238,6 +239,7 @@ struct xenos_renderer::shader_pack {
     std::unordered_map<u64, needed_mark> marks; // by key; kept, as linked_one points here
     std::atomic<u64> batch_now{};
     u32 needed_running{}, needed_limit{};
+    bool needed_first{true}; // XBOX360_NEEDED_FIRST=0 (a test switch): the threads for spare jobs do not help with these
     static constexpr u32 NEEDED_THREADS = 1;
     static constexpr u64 NEEDED_BATCHES = 200; // (some 2 s) not drawn for so long: another scene's
     // The one of them to build next: the most of the GPU's time for its own. queues[owed].size(): none is on the screen.
@@ -677,9 +679,21 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                     }
                 }
                 from = next_queue(which), at = 0;
-                if (owed < queues.size() && !queues[owed].empty() && needed_running < needed_limit && !(from < queues.size() && queues[from].front().ahead))
+                if (shared_cache && from < queues.size() && queues[from].front().spare && !queues[from].front().likely)
+                    for (size_t k = 0; k < queues.size(); ++k)
+                        if (!queues[k].empty() && queues[k].front().likely) {
+                            from = k;
+                            break;
+                        }
+                // What is on the screen: by the thread for it, and by those for spare jobs too before a job that is not a found
+                // program's likeliest half. The halves for its other target sets went first, thousands of them (of 11,657 in the first
+                // four minutes of Rise of the Tomb Raider 9,970 were for other formats alone), and the ridge's own pipelines, one
+                // thread's work, took a minute to replace the open ones: 27 pictures a second there, 30 at the next visit.
+                const bool own = needed_running < needed_limit;
+                const bool instead = from < queues.size() && queues[from].front().spare && !queues[from].front().likely && !(!hurry && spare_full());
+                if (owed < queues.size() && !queues[owed].empty() && (own || (instead && needed_first)) && !(from < queues.size() && queues[from].front().ahead))
                     if (const size_t n = most_needed(); n < queues[owed].size()) {
-                        from = owed, at = n, needed = true;
+                        from = owed, at = n, needed = own; // (`instead`: it stays a spare job, counted with them)
                         break;
                     }
                 if (from < queues.size() && queues[from].front().spare && !hurry && spare_full()) {
@@ -1087,6 +1101,7 @@ void xenos_renderer::open_pack() {
     p.queues.resize(threads + (interp_mode ? 1 : 0));
     p.needed_limit = shader_pack::NEEDED_THREADS;
     if (const char *e = test_env("XBOX360_PIPELINE_NEEDED"); e && *e) p.needed_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
+    if (const char *e = test_env("XBOX360_NEEDED_FIRST"); e && *e) p.needed_first = e[0] != '0';
     if (p.shared_cache && fast_linking == 1 && open_states == 1 && interp_mode && p.needed_limit) p.owed = p.queues.size(), p.queues.emplace_back();
     size_t queued = 0;
     // First, the shader interpreter's pipelines for every state the game drew with (few: a draw's
@@ -1800,7 +1815,7 @@ void xenos_renderer::build_open_ahead() {
                 // Behind what draws wait for, in front of those an earlier pass found and of the whole pipelines built behind the game.
                 auto &queue = p.queue_of(key, false);
                 queue.insert(std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return (wish.when == LIKELIEST && j.found && j.scan < rank) || (j.spare && j.which == WHOLE); }),
-                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, rank});
+                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, rank, wish.when == LIKELIEST});
                 ++p.found_waiting, ++queued, ++by_turn[wish.when];
                 p.found_newest += rank == p.found_scan;
             }
