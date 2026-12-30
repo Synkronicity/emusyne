@@ -292,13 +292,16 @@ constexpr u32 COPY_SETS = 2048;
 // A set of formats (0-63) as a bit each: 32 slots a draw ask which sets theirs is in.
 template <u32... FORMATS>
 constexpr bool format_in(u32 format) { return ((u64{1} << FORMATS) | ...) >> (format & 63) & 1; }
-// Whether the texels are decoded with their signs and exponent adjust already, or carry a sign and value of their own.
-bool fetch_decoded(const u32 *w) { return format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(w[1] & 0x3f) && !X::texture_ten_words(w); }
+// Whether the texels are decoded with their signs already, or carry a sign and value of their own; and the first with their exponent
+// adjust too, but for those that stay as they are (X::texture_ten_words, texture_sixteen_words).
+bool fetch_decoded(u32 format) { return format_in<24, 25, 26, 7, 54, 16, 17, 55, 56>(format); }
 bool fetch_float(u32 format) { return format_in<22, 23, 27, 28, 29, 30, 31, 32, 36, 37, 38>(format); }
 float fetch_scale(const u32 *w) {
     const i32 adjust = static_cast<i32>(w[3] << 13) >> 26;
-    return fetch_decoded(w) || !adjust ? 1.0f : std::ldexp(1.0f, adjust);
+    return !adjust || (fetch_decoded(w[1] & 0x3f) && !X::texture_ten_words(w) && !X::texture_sixteen_words(w)) ? 1.0f : std::ldexp(1.0f, adjust);
 }
+// What a decode multiplies by: the exponent adjust, where the shader is not the one to (fetch_scale).
+float decode_scale(const u32 *w) { return X::texture_ten_words(w) || X::texture_sixteen_words(w) ? 1.0f : std::ldexp(1.0f, static_cast<i32>(w[3] << 13) >> 26); }
 // Which of the image's components each of the format's four is.
 std::array<u32, 4> fetch_channels(u32 format) {
     if (format <= 2 || format_in<8, 9, 22, 23, 24, 27, 30, 33, 36, 58, 59>(format)) return {0, 0, 0, 0};
@@ -321,7 +324,7 @@ u32 fetch_order(const u32 *w) {
 // view gives that: ordered_view): xenos_ops.glsl's xenos_texel_signs has the bits. 0: the scale alone.
 u32 fetch_code(const u32 *w) {
     const u32 format = w[1] & 0x3f, order = fetch_order(w);
-    const bool signless = fetch_decoded(w) || fetch_float(format);
+    const bool signless = fetch_decoded(format) || fetch_float(format);
     u32 code = signless ? 0 : (w[3] & 1) << 8, fixed = 0, ones = 0;
     for (u32 i = 0; i < 4; ++i) {
         const u32 from = (order >> (3 * i)) & 7, sel = (w[3] >> (1 + 3 * i)) & 7;
@@ -342,7 +345,7 @@ u16 fetch_bound(const u32 *w) {
     if (format_in<24, 25, 26, 27, 28, 29, 30, 31, 32>(format) && fetch_float(format)) return xenos_shader_generator::FETCH_HALF;
     if (fetch_float(format)) return 0;
     // Integer texels; and those decoded with their signs, which the shader is not told of.
-    const bool signs = fetch_decoded(w) && ((w[0] >> 2) & 0xff);
+    const bool signs = fetch_decoded(format) && ((w[0] >> 2) & 0xff);
     return (w[3] & 1) || signs ? xenos_shader_generator::FETCH_FINITE : xenos_shader_generator::FETCH_UNIT;
 }
 // What a point-sampled texture's coordinates are moved by where the skeletons are the nudged ones (NVIDIA's and Intel's GPUs:
@@ -1033,6 +1036,7 @@ bool xenos_renderer::storable(VkFormat format, u32 &image_format) {
         case VK_FORMAT_R16G16B16A16_SFLOAT: image_format = 5; break;
         case VK_FORMAT_R16G16B16A16_UNORM: image_format = 6; break;
         case PACKED10_FORMAT: image_format = 7; break;
+        case VK_FORMAT_R16G16B16A16_SNORM: image_format = 8; break;
         default: return false;
     }
     static std::map<VkFormat, bool> known;
@@ -5052,6 +5056,12 @@ bool xenos_renderer::filterable(VkFormat format) {
     return filterable_formats[format] = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
 }
 
+VkFormat xenos_renderer::sixteen_words(const u32 *fetch) {
+    const u32 words = X::texture_sixteen_words(fetch);
+    const VkFormat as = words == 2 ? VK_FORMAT_R16G16B16A16_SNORM : VK_FORMAT_R16G16B16A16_UNORM;
+    return words && filterable(as) ? as : VK_FORMAT_UNDEFINED;
+}
+
 bool xenos_renderer::float_filterable() {
     if (float_filter < 0) {
         VkFormatProperties fp{};
@@ -7931,7 +7941,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                                            : X::slice_stride(f[1] & 0x3f, pitch, height, tiled);
                 const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
                 const bool ten = X::texture_ten_words(f);
-                const int kind = ten ? 0 : X::texture_gpu_kind(tf);
+                const VkFormat words16 = sixteen_words(f);
+                const int kind = ten ? 0 : words16 ? 4 : X::texture_gpu_kind(tf);
                 // A tiled 3D texture of 32-bit texels in 32x32 slices: its texels by the 3D layout (xenos_untile.comp
                 // tiled 2; xenos_tiling.h tiled_offset_3d_32), as the bytes path retiles it. Rise of the Tomb Raider's
                 // colour-grading LUT, decoded from its resolves' GPU copy: read slice by slice as 2D, it came out
@@ -7939,7 +7950,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const bool volume3d = volume && tiled && texel_log2 == 2 && !X::texture_compressed(tf) && pitch == 32 && width <= 32 && height <= 32;
                 const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
                            packed10 = X::texture_packed_word(tf) && !ten;
-                const VkFormat host = ten ? PACKED10_FORMAT : X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
+                const VkFormat host = ten ? PACKED10_FORMAT : words16 ? words16 : X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                       : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                       : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
                                       : tf == X::TF_16_16_FLOAT || tf == X::TF_16_16_EXPAND ? VK_FORMAT_R16G16_SFLOAT
@@ -7948,7 +7959,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                       : tf == X::TF_32_32_32_32_FLOAT  ? VK_FORMAT_R32G32B32A32_SFLOAT
                                       : X::texture_float_texels(tf)    ? VK_FORMAT_R32_SFLOAT
                                                                        : TARGET_FORMAT;
-                const size_t texel_bytes = X::texture_as16(tf) ? 8 : X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
+                const size_t texel_bytes = X::texture_as16(tf) || words16 ? 8 : X::texture_half_single(tf) ? 4 : float_vector ? size_t{1} << texel_log2 : normalised16 ? size_t{2} << texel_log2 : packed10 ? 16 : 4;
                 if (kind < 0) {
                     report_unmodelled("xenos renderer", "a texture read from a resolve's GPU copy in a format not decoded there: black", tf);
                     continue;
@@ -7999,7 +8010,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const auto push_of = [&]() -> untile_push {
                     return {address - home_base, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3,
                             static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1), home->size,
-                            std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), image_format, 0, 0};
+                            decode_scale(f), image_format, 0, 0};
                 };
                 // Decoded before, and written over since: the parts written decoded again into that image (the draws reading
                 // it as it was come before the resolves that wrote them), or all of it. Red Dead Redemption resolves its
@@ -8105,7 +8116,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     d.written = home->written;
                     d.rows = rows;
                     d.push = {0u, width, height, pitch, faces, stride, tiled ? (volume3d ? 2u : 1u) : 0u, (f[1] >> 6) & 3, static_cast<u32>(kind == 8 && host != VK_FORMAT_R16G16B16A16_UNORM ? 9 : kind), texel_log2, (f[0] & ~3u) | (f[3] & 1),
-                              home->size, std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26), image_format, 0, 0};
+                              home->size, decode_scale(f), image_format, 0, 0};
                     bound.images[used] = {sampler(f, !filterable(host)), d.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     bound.binding[slot] = in_order(slot, used++);
                     decodes[after].push_back(std::move(d));
@@ -8252,7 +8263,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             const u32 tf = f[1] & 0x3f, texel_log2 = X::texel_bytes_log2(tf);
             const bool float_vector = X::texture_float_vector(tf), normalised16 = X::texture_normalised16(tf),
                        ten = X::texture_ten_words(f), packed10 = X::texture_packed_word(tf) && !ten;
-            const VkFormat unpacked = ten ? PACKED10_FORMAT : tf == X::TF_8 ? VK_FORMAT_R8_UNORM : tf == X::TF_8_8 ? VK_FORMAT_R8G8_UNORM
+            const VkFormat words16 = sixteen_words(f);
+            const VkFormat unpacked = ten ? PACKED10_FORMAT : words16 ? words16 : tf == X::TF_8 ? VK_FORMAT_R8_UNORM : tf == X::TF_8_8 ? VK_FORMAT_R8G8_UNORM
                                   : X::texture_as16(tf) ? as16_format() : tf == X::TF_16 ? VK_FORMAT_R32_SFLOAT : tf == X::TF_16_16 ? VK_FORMAT_R32G32_SFLOAT
                                   : tf == X::TF_16_16_16_16 || packed10 ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_half_single(tf)     ? VK_FORMAT_R32_SFLOAT
@@ -8262,7 +8274,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                   : tf == X::TF_32_32_32_32_FLOAT  ? VK_FORMAT_R32G32B32A32_SFLOAT
                                   : X::texture_float_texels(tf)    ? VK_FORMAT_R32_SFLOAT
                                                                    : TARGET_FORMAT;
-            const size_t texel_bytes = X::host_texel_bytes(f);
+            const size_t texel_bytes = X::texture_sixteen_words(f) && !words16 ? X::host_texel_bytes(tf) : X::host_texel_bytes(f);
             // Decoded before where the same bytes had the same layout: the cached image.
             const u64 layout_words[3] = {u64{f[1] & 0xff} | u64{pitch} << 8 | u64{tiled} << 40 | u64{faces} << 41,
                                          u64{width} << 32 | height, stride | X::texture_decode_bits(f) << 32};
@@ -8366,7 +8378,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             } else if (tf == X::TF_16) {
                 // One 16-bit component (its two bytes within the swapped word, as 16-bit float's) by its
                 // sign, times 2^(the exponent adjust), as one 32-bit float.
-                const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
+                const float scale = decode_scale(f);
                 const u32 s = (f[0] >> 2) & 3;
                 const bool integer = f[3] & 1;
                 auto *texels = reinterpret_cast<float *>(dst);
@@ -8382,11 +8394,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                                                  : static_cast<float>(v) / 65535.0f;
                         texels[size_t{y} * width + x] = n * scale;
                     }
-            } else if (normalised16) {
+            } else if (normalised16 && !words16) {
                 // Each 16-bit component (x the low half of the first word after the swap) by its sign
                 // (unsigned, signed, biased; gamma read as unsigned), times 2^(the exponent adjust).
                 const u32 words = 1u << (texel_log2 - 2), count = 2 * words;
-                const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
+                const float scale = decode_scale(f);
                 u32 sign[4];
                 for (u32 k = 0; k < 4; ++k) sign[k] = (f[0] >> (2 + 2 * k)) & 3;
                 const bool integer = f[3] & 1;
@@ -8412,7 +8424,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             } else if (packed10) {
                 // 2:10:10:10 (x in bits 0-9, y 10-19, z 20-29, w 30-31 of the word after the swap), 10:11:11
                 // or 11:11:10 (w 1): each by its sign as the 16-bit formats', times 2^(the exponent adjust).
-                const float scale = std::ldexp(1.0f, static_cast<i32>(f[3] << 13) >> 26);
+                const float scale = decode_scale(f);
                 const bool integer = f[3] & 1;
                 auto *texels = reinterpret_cast<float *>(dst);
                 for (u32 y = 0; y < height; ++y)
@@ -8449,7 +8461,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         if ((at & ~size_t{3}) + 4 <= size) std::memcpy(&word, data + (at & ~size_t{3}), 4);
                         texels[size_t{y} * width + x] = half_to_float(static_cast<u16>(gpu_swap(word, endian) >> (8 * (at & 2))));
                     }
-            } else if (float_vector) {
+            } else if (float_vector || words16) {
                 // 8 or 16 bytes a texel: each 32-bit word after the swap, in memory order.
                 const u32 words = static_cast<u32>(texel_bytes / 4);
                 auto *texels = reinterpret_cast<u32 *>(dst);
@@ -8836,6 +8848,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (t.kind == 0 && t.image_format == 0) return true;
         if (t.kind == 0 && t.image_format == 7) {
             from.source = 1, from.decoded_kind = 4, from.decoded_flags = 8, from.decoded_scale = 1.0f; // (as a 2:10:10:10 target's own)
+            return true;
+        }
+        if (t.kind == 4 && (t.image_format == 6 || t.image_format == 8)) { // (16:16:16:16 as it is: n / (2^16 - 1), or signed / (2^15 - 1))
+            from.source = 3, from.decoded_flags = 64, from.decoded_scale = 1.0f, from.decoded_kind = t.image_format == 8 ? 2 : 1;
             return true;
         }
         if (!plain || !(t.image_format == 3 || (t.image_format == 2 && t.kind == 3 && t.texel_log2 == 2)) || !((t.kind >= 5 && t.kind <= 7) || (t.kind == 3 && t.texel_log2 >= 2))) return false;

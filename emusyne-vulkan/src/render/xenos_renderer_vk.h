@@ -971,6 +971,8 @@ private:
     int as16_filter{-1};
     // Whether the host filters the format linearly (asked once a format).
     bool filterable(VkFormat format);
+    // The host's format a normalised 16:16:16:16 texture stays in (X::texture_sixteen_words); none: decoded to floats.
+    VkFormat sixteen_words(const u32 *fetch);
     std::map<VkFormat, bool> filterable_formats;
     int float_filter{-1};
     static u64 target_key(bool depth, u32 base, u32 pitch, u32 msaa, u32 format) {

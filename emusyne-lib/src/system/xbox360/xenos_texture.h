@@ -76,7 +76,14 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 [[nodiscard]] constexpr bool texture_ten_words(const u32 *fetch) {
     return texture_packed_2_10_10_10(fetch[1] & 0x3f) && !((fetch[0] >> 2) & 0xff) && !(fetch[3] & 1);
 }
+// A normalised 16:16:16:16 one's, its four components all unsigned (1) or all signed (2): the same, on a host that filters those
+// formats (else floats as before, but for the exponent adjust). 0: another, signs and exponent decoded.
+[[nodiscard]] constexpr u32 texture_sixteen_words(const u32 *fetch) {
+    const u32 signs = (fetch[0] >> 2) & 0xff;
+    return (fetch[1] & 0x3f) != TF_16_16_16_16 || (fetch[3] & 1) ? 0 : !signs ? 1 : signs == 0x55 ? 2 : 0;
+}
 [[nodiscard]] constexpr u64 texture_decode_bits(const u32 *fetch) {
+    if (texture_sixteen_words(fetch)) return (fetch[0] >> 2) & 0xff;
     return !texture_ten_words(fetch) && texture_normalised(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 | u64{fetch[3] & 1} << 14 : 0;
 }
 
@@ -149,7 +156,9 @@ void decode_packed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 wi
            : texture_packed_word(format)  ? 16
                                           : 4;
 }
-[[nodiscard]] constexpr u32 host_texel_bytes(const u32 *fetch) { return texture_ten_words(fetch) ? 4 : host_texel_bytes(fetch[1] & 0x3f); }
+[[nodiscard]] constexpr u32 host_texel_bytes(const u32 *fetch) {
+    return texture_ten_words(fetch) ? 4 : texture_sixteen_words(fetch) ? 8 : host_texel_bytes(fetch[1] & 0x3f);
+}
 
 // The bytes a compressed texture's base level spans from its address: `pitch` and `height` in texels.
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled);
