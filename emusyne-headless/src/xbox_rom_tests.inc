@@ -42,7 +42,7 @@ int rom_payload(void *ptr) {
 }
 
 int rom_test(bool native) {
-    auto b=std::make_unique<XBOX::core>(system_config{});
+    auto b=test_board(system_config{});
     b->cpu.set_native_enabled(false);b->cpu.set_native_async(false);
     std::vector<u8> flash(256*1024,0xcc);std::array<u8,512> rom{};
     const std::vector<u8> hide{
