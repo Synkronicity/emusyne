@@ -641,11 +641,11 @@ void main(){
 #endif
     if(culled)discard;
 #ifdef NVXX_WRITES_DEPTH
-    // DOT_ZW (mode 10, after a DOT_PRODUCT stage) replaces the depth: the stage before's dot product
-    // over this one's, z/w, 1 where w is 0, clamped into the buffer's range (Direct3D's texm3x2depth,
-    // as documentation: outside it the result is undefined).
+    // DOT_ZW (mode 10, after a DOT_PRODUCT stage) replaces the depth: the stage before's dot product over this one's, z/w, in the
+    // depth buffer's own units (0 to FFFFFFh in a 24-bit one). A negative one is stored as the greatest, as is one past it; where
+    // w is 0, too.
     for(uint st=1u;st<4u;++st)if(((stage_program()>>(st*5u))&31u)==10u){
-        float w=dots[st];gl_FragDepth=w==0.0?1.0:clamp(dots[st-1u]/w,0.0,1.0);
+        float w=dots[st],z=w==0.0?-1.0:dots[st-1u]/w/pc.depth_scale;gl_FragDepth=z>=0.0&&z<1.0?z:1.0;
     }
 #endif
     // A colour key (TEX_CONTROL0 bits 1:0, SET_COLOR_KEY_COLOR) matched under the stage's channels clears the texel's alpha
