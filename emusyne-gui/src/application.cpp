@@ -16381,7 +16381,8 @@ bool imgui_emusyne_app::preparing_shaders()
         // all its shaders), then the pipelines the game drew with before, one by one; those may go on behind the game.
         const xenos_shader_progress p = x360_host_renderer->shader_progress();
         done = !p.reading && p.done >= p.total;
-        may_skip = !p.reading;
+        // (The interpreter's draw for whatever is not built: made while a game runs they would take the time of its own.)
+        may_skip = !p.reading && !p.general;
         const unsigned seconds = static_cast<unsigned>((SDL_GetTicksNS() - shaders_from_ns) / 1'000'000'000ull);
         if (p.reading) {
             title = "Loading this game's saved shaders...", note = "A minute or two where macOS has not compiled them yet.";
@@ -16390,7 +16391,7 @@ bool imgui_emusyne_app::preparing_shaders()
 #endif
             snprintf(count, sizeof(count), "%.0f / %.0f MB, %u s", p.done / 1048576.0, p.total / 1048576.0, seconds);
         } else {
-            title = "Preparing shaders...", note = "Or start now: those left are built as the game runs.";
+            title = "Preparing shaders...", note = p.general ? "Only the first time after an update." : "Or start now: those left are built as the game runs.";
             snprintf(count, sizeof(count), "%llu / %llu, %u s", static_cast<unsigned long long>(p.done), static_cast<unsigned long long>(p.total), seconds);
         }
         part = p.total ? static_cast<float>(static_cast<double>(p.done) / static_cast<double>(p.total)) : 0.0f;

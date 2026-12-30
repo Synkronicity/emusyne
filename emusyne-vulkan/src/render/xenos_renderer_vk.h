@@ -28,6 +28,7 @@
 #include "render/fence_watch.h"
 #include "render/render_worker.h"
 #include "render/xenos_recorder_vk.h"
+#include "render/xenos_shader_interp.h"
 #include "render/xenos_shader_spirv.h"
 #include "system/xbox360/xenos_shader_scan.h"
 #include "system/xbox360/xenos_draw.h"
@@ -48,10 +49,12 @@ struct VmaVirtualBlock_T;
 using VmaVirtualBlock = VmaVirtualBlock_T *;
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation) // as vk_mem_alloc.h defines it
 
-// A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count).
+// A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count), the shader
+// interpreter's in front of them (`general`: some are left, and the machine is not to start without).
 struct xenos_shader_progress {
     bool reading{};
     u64 done{}, total{};
+    bool general{};
 };
 
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
@@ -358,7 +361,13 @@ private:
     // 3 every program's and nothing else, 4 that for half of all recipes.
     static constexpr size_t GENERAL_STEPS = 200;
     static int general_mode();
-    static bool has_general(const XBOX360::XENOS::shader &ps) { return general_mode() && ps.program.steps.size() >= GENERAL_STEPS; }
+    static bool is_long(const XBOX360::XENOS::shader &ps) { return ps.program.steps.size() >= GENERAL_STEPS; }
+    bool has_general(const XBOX360::XENOS::shader &ps) const { return general_mode() && (general_first || is_long(ps)); }
+    // Where every pipeline is built whole, with the interpreter to draw meanwhile: every pair of programs draws with its general
+    // variant first, and its others are built behind, a thread at a time while pictures come. Of 320 s of compiling that Rise of the
+    // Tomb Raider's opening film asked for within its 50 s, 75 were for the first variant of each of its 418 pairs, the rest for
+    // others of the same; the six threads at it held a 15 W laptop's GPU at half its rate besides. XBOX360_GENERAL_FIRST=0: the long ones alone.
+    bool general_first{};
     static recipe general_of(recipe r) {
         r.depth_export &= ~(CONSTANTS_BOUNDED | GUARDS_KNOWN | EARLY_TESTS);
         r.fetches = {};
@@ -367,7 +376,7 @@ private:
     }
     u64 general_asked{}, general_draws{}, general_waits{}, general_waits_ns{};
     // That variant where the compile threads have built it; asked for, behind what draws wait for, where they do not know it.
-    VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false);
+    VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false, u64 cost = 0);
     // With fast_linking its halves alone, the pipeline linked of them at the draw.
     void general_halves(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // With fast_linking a general variant costs two halves, so every program may have one, not the long ones alone: its next
@@ -425,7 +434,6 @@ private:
     u64 mixed_draws{};
     [[nodiscard]] static recipe mixed_of(recipe open) {
         open.vs = 0;
-        if (open.prim == 8) open.prim = 4; // (a push constant tells the interpreter's of a rectangle list)
         return open;
     }
     // The open halves' layout is the interpreter's: the draw's own sets, its steps' and the longer push constants.
@@ -469,16 +477,38 @@ private:
     u8 fast_linking{}; // 0 off, 1 on, 2 only
     [[nodiscard]] static u64 part_key(const recipe &r, part which);
     [[nodiscard]] bool draws_pixels(const recipe &r, u32 unblended) const; // false: no pixel shader in its pipeline (no_pixel_stage)
-    VkPipeline make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const;
+    // (`with`: the interpreter's layout, for a part of its pipelines, as make_pipeline's.)
+    VkPipeline make_part(const recipe &r, part which, VkShaderModule module, VkRenderPass pass, u32 unblended, VkPipelineCache cache,
+                         VkPipelineLayout with = VK_NULL_HANDLE) const;
+    // The interpreter's pipeline for a state (interp_recipe's): where the device links parts fast, of its parts, so that its code is
+    // compiled once for each size, kind and rectangles (some 1.5 s each), whatever targets and samples a state has; else whole. Any
+    // thread's.
+    VkPipeline make_interp(const recipe &r, VkRenderPass pass, u32 unblended, VkPipelineCache cache) const;
+    mutable std::array<std::mutex, 13> interp_code; // held while a part's code is compiled: the next state with it finds it in the cache
     // The recipe's pipeline linked from its halves, or nothing where one is not built (`ask`: queued then, in front of everything).
     VkPipeline linked_pipeline(const recipe &r, u64 key, bool ask);
     VkPipeline link_halves(const recipe &r, VkRenderPass pass, u32 unblended, VkPipeline vertex, VkPipeline pixel);
+    // How a whole pipeline not built yet is missed: the last batch that drew with its open variant instead, and what that likely cost
+    // (interp_estimate's units, that batch's so far and the one's before). The worker's to write, the compile threads' to read
+    // (shader_pack::most_needed).
+    struct needed_mark {
+        std::atomic<u64> batch{}, cost{}, before{};
+        void drawn(u64 now, u64 c) {
+            constexpr auto any = std::memory_order_relaxed;
+            const u64 so_far = cost.load(any);
+            if (batch.load(any) == now) return cost.store(so_far + c, any);
+            before.store(so_far, any), cost.store(c, any), batch.store(now, any);
+        }
+    };
     struct linked_one {
         VkPipeline p{};
         u64 seen{};   // batch_builds when its whole pipeline was last looked for
         bool open{};  // its program's open one (open_of), under that one's key too
         bool stageless{}; // that one without a pixel stage
+        needed_mark *mark{}; // its whole one's, not built yet
+        u64 cost{};          // of one draw with it, for that
     };
+    void open_drawn(linked_one &l, u64 key, const XBOX360::XENOS::render_command &c);
     std::unordered_map<u64, linked_one> linked;
     std::unordered_map<u64, VkPipeline> small_parts;
     std::vector<VkPipeline> own_halves; // =only in a replay: each draw's own two, kept as long as the pipelines linked of them
@@ -599,6 +629,16 @@ private:
         std::unordered_map<u64, std::chrono::steady_clock::time_point> known; // by shader::hash
         std::unordered_set<u64> asked;                                       // those a draw's pipeline was made with here
         std::vector<float> ahead_s;                                          // of the pixel programs among them, found before
+        // Those a draw had before a pass found them: when, how long, and how much later one did (none: never), named in the report.
+        struct missed_program {
+            u64 hash{};
+            u32 steps{};
+            std::chrono::steady_clock::time_point at{};
+            float found_after{-1};
+        };
+        std::vector<missed_program> misses;
+        std::vector<std::pair<u64, std::vector<u32>>> to_explain; // (XBOX360_SCAN_MISSES=1)
+        u64 looks{}, looks_ns{}, looks_most{}, looks_found{}, looks_pages{}; // programs_looked_for
         u64 passes{}, busy_ns{}, most_ns{}, pixel{}, asked_pixel{}, asked_vertex{}, known_vertex{};
         // Its long pixel programs (has_general) to be built before a draw asks for them (build_ahead).
         struct program {
@@ -649,13 +689,18 @@ private:
     // differ in formats alone last, as the driver has their code by then (0.03 ms each on RADV). Handed to the compile threads
     // FOUND_WAITING at a time, so what is found or learned of the targets meanwhile still takes its place. The worker's.
     enum turn : u8 { LIKELIEST, OTHER_SAMPLES, OTHER_FORMATS };
+    static constexpr u32 LONG_STEPS = 256;
     struct open_wish {
         turn when{};
         u32 steps{};
         early_programs::program program;
         target_set into;
+        // Too long for the interpreter to draw with in passing: a draw waits for its half, so it goes before every shorter one, whatever
+        // pass found it (Rise of the Tomb Raider's first start on a Steam Deck stood 0.9 and 0.8 s for programs of 641 and 602 steps
+        // found 7 and 13 s before, behind the short ones of later passes).
+        [[nodiscard]] bool is_long() const { return steps >= LONG_STEPS; }
         [[nodiscard]] bool operator<(const open_wish &o) const {
-            return when != o.when ? when > o.when : program.pass != o.program.pass ? program.pass < o.program.pass : steps < o.steps;
+            return when != o.when ? when > o.when : is_long() != o.is_long() ? o.is_long() : program.pass != o.program.pass ? program.pass < o.program.pass : steps < o.steps;
         }
     };
     std::vector<open_wish> open_wishes;
@@ -719,8 +764,15 @@ private:
         const char *v = std::getenv("XBOX360_SHADER_INTERP");
         return !v ? 1 : v[0] == '0' ? 0 : std::strcmp(v, "all") == 0 ? 2 : 1;
     }();
-    VkShaderModule interp_vs{}, interp_fs{}, interp_fs_depth{}, interp_fs_rounded{};
-    VkShaderModule interp_pixel(const recipe &r) const { return r.depth_export & ROUNDS_DEPTH ? interp_fs_rounded : r.depth_export & 3 ? interp_fs_depth : interp_fs; }
+    // Its modules, each built in three sizes (xenos_interpreter::size): the vertex shader's, the pixel shader's by what it does with
+    // the depth. A rectangle list's vertex shader, of a few vertices, is of the size that runs every program.
+    std::array<VkShaderModule, xenos_interpreter::SIZE_COUNT> interp_vs{};
+    std::array<std::array<VkShaderModule, 3>, xenos_interpreter::SIZE_COUNT> interp_fs{};
+    VkShaderModule interp_vs_rectangles{};
+    // An interpreter's recipe holds its sizes in the two fields it has no other use for (interp_recipe).
+    VkShaderModule interp_vertex(const recipe &r) const { return r.prim == 8 ? interp_vs_rectangles : interp_vs[r.interpolators]; }
+    VkShaderModule interp_vertex_any(const recipe &r) const { return r.prim == 8 ? interp_vs_rectangles : interp_vs[xenos_interpreter::ANY]; }
+    VkShaderModule interp_pixel(const recipe &r) const { return interp_fs[r.param_gen][r.depth_export & ROUNDS_DEPTH ? 2 : r.depth_export & 3 ? 1 : 0]; }
     VkDescriptorSetLayout interp_set_layout{};
     VkPipelineLayout interp_layout{};
     VkDescriptorPool interp_pool{};
@@ -731,6 +783,7 @@ private:
     struct interp_entry {
         u32 first{}, count{}, weight{};
         bool ok{}, counted_loops{}; // (counted_loops: its weight depends on the draw's loop constants)
+        xenos_interpreter::shape shape{};
     };
     std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
     std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
@@ -773,6 +826,19 @@ private:
     void interp_teardown();
     // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
     bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count, u32 &weight, const u32 *loops = nullptr);
+    // What a unit of cost (a step of one vertex or pixel) takes in each size, in 32nds of what INTERP_UNIT_NS and the bounds stand
+    // for: over Far Cry 3's programs on a Radeon Vega 6, where that was 3.1 ns, 1.9, 0.76 and 0.81 ns a vertex and 1.43, 0.37 and
+    // 0.54 ns a pixel.
+    static constexpr std::array<std::array<u32, xenos_interpreter::SIZE_COUNT>, 2> INTERP_SHARE{{{20, 8, 9}, {16, 4, 6}}};
+    // The sizes a draw's two programs fit (as an interpreter's recipe holds them): both of the size that runs every program where
+    // either is not known yet.
+    std::array<u32, 2> interp_sizes(const XBOX360::XENOS::render_command &c);
+    // What the interpreter will likely take over a draw, in those units: one that fills its scissor (a quad, a pass without depth
+    // test) its every pixel, an object of a scene, as they go, a sixty-fourth of them.
+    u64 interp_estimate(const XBOX360::XENOS::render_command &c);
+    std::unordered_map<u64, u64> batch_interpreted; // this batch's, by the key of the pipeline the draws wait for (pack_weigh)
+    void pack_weigh();
+    std::vector<u8> was_interpreted; // each command of the batch (XBOX360_RENDER_TIMES=3)
     // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
     // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
     // pack's compile threads have not built yet is left to them (queued first where new), null
@@ -787,16 +853,18 @@ private:
     bool interp_dynamic{};
     std::unordered_set<u64> interp_waited; // those a draw has waited for once, not built then
     recipe interp_state;
+    std::array<u32, 2> interp_state_sizes{}; // and its sizes (interp_sizes)
     // A recipe as the interpreter's pipeline is keyed: its state alone (the shaders, their inputs and
     // the kills left to the steps and push constants), what is dynamic left out.
-    [[nodiscard]] recipe interp_recipe(recipe r) const {
+    // `sizes`: the vertex's and the pixel shader's build.
+    [[nodiscard]] recipe interp_recipe(recipe r, std::array<u32, 2> sizes = {}) const {
         r.vs = r.ps = 0;
-        r.interpolators = r.param_gen = 0;
+        r.interpolators = r.prim == 8 ? u32{xenos_interpreter::ANY} : sizes[0], r.param_gen = sizes[1];
         r.depth_export = r.depth_export & ROUNDS_DEPTH ? ROUNDS_DEPTH : r.depth_export & 1; // (the rounding one takes a depth of the shader's own too)
         r.fetches = {};
         r.vs_guards = r.ps_guards = 0;
         if (interp_dynamic) {
-            r.prim = r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
+            r.prim = r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : r.prim == 8 ? 8 : 4; // (rectangles: a vertex shader of their own)
             r.mode &= 8;
             r.depth = r.mask = r.restart = r.wire = 0;
             r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
@@ -1687,14 +1755,32 @@ public:
     // some of a pass's, or its last (`pass_done`), the pass's own time with it. For the report: how many of the programs whose
     // pipelines a draw asked for first were found before it, and how long before.
     void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
+    // The console's own (core::own_programs), before the machine starts: built for the targets its boot animation draws into.
+    void console_programs(std::vector<XBOX360::XENOS::found_program> &&found);
+    [[nodiscard]] bool takes_console_programs() const { return pack && open_states; }
+    // The same between two passes, from the places they come at alone (shader_scan::look_again).
+    void programs_looked_for(std::vector<XBOX360::XENOS::found_program> &&found, u32 pages, u64 ns) {
+        {
+            const std::lock_guard guard(early.lock);
+            ++early.looks, early.looks_ns += ns, early.looks_most = std::max(early.looks_most, ns), early.looks_found += found.size(), early.looks_pages = pages;
+        }
+        if (!found.empty()) programs_found(std::move(found), false, 0);
+    }
     // Whether a draw has asked for a pixel program that had not been found, since this was last asked.
     bool program_missed() { return early.missed.exchange(false, std::memory_order_relaxed); }
+    std::vector<std::pair<u64, std::vector<u32>>> missed_to_explain() {
+        const std::lock_guard guard(early.lock);
+        return std::exchange(early.to_explain, {});
+    }
     // Whether it builds any of them: their open halves with open_states (XBOX360_SHADERS_AHEAD=0: not), the long ones' general
     // variants without (=1 alone). Looking for them reads all of RAM again and again while a game loads.
     [[nodiscard]] bool wants_programs() const {
         const char *e = test_env("XBOX360_SHADERS_AHEAD");
         return e ? *e != '0' : open_states != 0;
     }
+    // Or the memory exports among them alone, few and the ones a batch has to wait for: 1.3 and 0.4 s in Rise of the Tomb Raider's
+    // first start, the compile threads busy beside.
+    [[nodiscard]] bool wants_exports() const { return wants_programs() || (general_first && !test_env("XBOX360_SHADERS_AHEAD")); }
     // The player's choice for draws whose pipelines are not built yet (unready_plan): left out until they are. Set before a batch.
     bool leave_out_unready{};
     std::function<void(std::shared_ptr<void> &&)> let_go;

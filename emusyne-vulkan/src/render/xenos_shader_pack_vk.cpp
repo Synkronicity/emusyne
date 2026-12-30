@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
+#include <set>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -188,8 +190,17 @@ struct xenos_renderer::shader_pack {
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
         bool general{}; // a half of a pair's general variant (stands_in)
         bool found{};   // an open half of a program found in memory that no draw has asked for (build_open_ahead)
-        u64 scan{};     // the pass over the memory that found it
+        u64 scan{};     // the pass over the memory that found it; its top bit: a program too long for the interpreter (open_wish::is_long)
+        // What it is worth, among those draws wait for (weigh): the GPU time the interpreter spends on its draws a batch, over
+        // the time it takes to build. And the last batch it was drawn in so.
+        u64 weight{}, drawn{};
+        clock_type::time_point asked{clock_type::now()};
     };
+    // Whole pipelines are built by their weight (else: the one drawn last first). Of a picture of Rise of the Tomb Raider drawn by the
+    // interpreter alone ten programs took four fifths of the GPU's time, passes over the whole picture, 30 to 50 ms a draw; its
+    // hundreds of objects next to none.
+    bool weighed{};
+    bool states_few{}; // (interp_dynamic: a few states for all draws, their smaller sizes worth the front)
     size_t found_waiting{}; // those not begun
     u64 found_scan{};       // the last pass one of them is of, and how many of that pass's
     size_t found_newest{};
@@ -213,6 +224,44 @@ struct xenos_renderer::shader_pack {
         return spare_running >= SPARE_LOADING ||
                clock_type::now().time_since_epoch() - std::chrono::nanoseconds(scene_at.load(std::memory_order_relaxed)) < LOADING_AFTER;
     }
+    // The whole pipelines draws asked for, open variants drawing for them until they are built: the last of `queues`, one for all
+    // lanes (with fast_linking and a shared cache). They stood behind the halves of the programs found in memory, thousands of them
+    // after a loading, and Rise of the Tomb Raider's menu stayed at 24 pictures a second on a Steam Deck for as long as its player
+    // looked at it, the GPU busy all the time: with their own it has a third to spare. A thread that takes a spare job takes from
+    // here the one missed most (marks), beside spare_limit's: NEEDED_THREADS of its own, so the others lose nothing.
+    size_t owed{~size_t{0}};
+    std::unordered_map<u64, needed_mark> marks; // by key; kept, as linked_one points here
+    std::atomic<u64> batch_now{};
+    u32 needed_running{}, needed_limit{};
+    static constexpr u32 NEEDED_THREADS = 1;
+    static constexpr u64 NEEDED_BATCHES = 200; // (some 2 s) not drawn for so long: another scene's
+    // The one of them to build next: the most of the GPU's time for its own. queues[owed].size(): none is on the screen.
+    [[nodiscard]] size_t most_needed() {
+        std::deque<job> &q = queues[owed];
+        std::erase_if(q, [&](const job &j) { return !pending.count(j.key); });
+        const u64 now = batch_now.load(std::memory_order_relaxed);
+        size_t best = q.size();
+        u64 most = 0;
+        for (size_t n = 0; n < q.size(); ++n) {
+            const auto m = marks.find(q[n].key);
+            if (m == marks.end() || m->second.batch.load(std::memory_order_relaxed) + NEEDED_BATCHES < now) continue;
+            const u64 weight = weight_of(q[n].r, std::max(m->second.cost.load(std::memory_order_relaxed), m->second.before.load(std::memory_order_relaxed)));
+            if (weight > most) best = n, most = weight;
+        }
+        return best;
+    }
+    // One the opening pack queued, drawn with an open variant now: to the others.
+    void owe(u64 key) {
+        if (owed >= queues.size() || !marks.try_emplace(key).second) return;
+        for (size_t k = 0; k < owed; ++k)
+            for (auto j = queues[k].begin(); j != queues[k].end(); ++j)
+                if (j->key == key && j->which == WHOLE && !j->interp && !j->ahead) {
+                    opened_one(*j), j->opening = false;
+                    queues[owed].push_back(*j);
+                    queues[k].erase(j);
+                    return;
+                }
+    }
     std::vector<std::deque<job>> queues;
     // The compile threads' lanes, by key (`lanes` of them); after them, with the interpreter on, one of
     // the interpreter's states alone (few, ~1 ms each once Metal has compiled them), so a draw waits
@@ -232,17 +281,44 @@ struct xenos_renderer::shader_pack {
     size_t next_queue(size_t which) {
         for (auto &q : queues)
             while (!q.empty() && !pending.count(q.front().key)) q.pop_front();
+        if (weighed && shared_cache) {
+            size_t best = queues.size();
+            for (size_t k = 0; k < queues.size(); ++k)
+                if (!queues[k].empty() && queues[k].front().ahead &&
+                    (best == queues.size() || queues[k].front().weight > queues[best].front().weight || (k == which && queues[k].front().weight == queues[best].front().weight)))
+                    best = k;
+            if (best < queues.size()) return best;
+        }
         if (queues[which].empty() ? !shared_cache : (!shared_cache || queues[which].front().ahead)) return queues[which].empty() ? queues.size() : which;
         size_t longest = queues.size();
         for (size_t k = 0; k < queues.size(); ++k) {
             if (queues[k].empty()) continue;
             if (queues[k].front().ahead) return k;
+            if (k == owed) continue; // (most_needed's, or behind all others)
             if (longest == queues.size() || queues[k].size() > queues[longest].size()) longest = k;
         }
-        return queues[which].empty() ? longest : which;
+        if (queues[which].empty() && longest == queues.size() && owed < queues.size() && !queues[owed].empty()) return owed;
+        const size_t next = queues[which].empty() ? longest : which;
+        // The interpreter's states nobody asked for (left by a start that did not wait) behind the halves of the programs found in
+        // memory: theirs is the longest queue, and the one thread for spare jobs was on them nearly all the time.
+        if (next < queues.size() && queues[next].front().interp && queues[next].front().spare)
+            for (size_t k = 0; k < queues.size(); ++k)
+                if (!queues[k].empty() && queues[k].front().found) return k;
+        return next;
     }
     bool shared_cache{}; // every thread's caches[] is the one
     std::unordered_set<u64> pending, building;
+    // What a draw stands still for this moment (linked_waited): looked for by every thread as it takes its next job, whichever lane it
+    // is in and whatever is in front of it there.
+    std::vector<u64> wanted;
+    bool take_wanted(size_t &from, size_t &at) const {
+        for (const u64 key : wanted)
+            if (pending.count(key))
+                for (from = 0; from < queues.size(); ++from)
+                    for (at = 0; at < queues[from].size(); ++at)
+                        if (queues[from][at].key == key) return true;
+        return false;
+    }
     std::unordered_map<u64, VkPipeline> built;
     // The halves built, kept for every pipeline that holds them (null: being built, queued, or failed).
     std::unordered_map<u64, VkPipeline> halves;
@@ -280,19 +356,49 @@ struct xenos_renderer::shader_pack {
     // `states_only`: a thread for the interpreter's states alone. The one that has them first builds the draws' pipelines too when
     // it has none, and was in the middle of one (100-300 ms) as a new scene's first draw stood waiting for its state.
     void run(const xenos_renderer &renderer, size_t which, bool states_only = false);
-    // A job draws wait for soon: at its queue's front, or behind those already there for that.
+    // A job draws wait for soon: at its queue's front, or behind those already there for that; among those by its weight.
     static void put(std::deque<job> &queue, const job &j, place where) {
-        queue.insert(where == place::BEHIND ? std::find_if(queue.begin(), queue.end(), [](const job &other) { return !other.ahead; }) : queue.begin(), j);
+        queue.insert(std::find_if(queue.begin(), queue.end(), [&](const job &other) {
+            return !other.ahead || (where == place::BEHIND ? other.weight < j.weight : other.weight <= j.weight);
+        }), j);
+    }
+    // A pipeline's weight for so much of the interpreter's time a batch: a program of 200 words takes AMD's Windows driver some
+    // 0.15 s, one of 2,500 1.6 s.
+    u64 weight_of(const recipe &r, u64 cost) const {
+        const auto words = [&](u64 hash) { const auto s = shaders.find(hash); return s == shaders.end() ? size_t{200} : s->second.words.size(); };
+        return cost / (50 + words(r.ps) * 5 / 8 + words(r.vs) / 4) + 1;
+    }
+    // After a batch: the weights of those its draws were interpreted for (`costs`, by key), in order again. One not drawn for a while
+    // (another scene's) weighs nothing.
+    void weigh(const std::unordered_map<u64, u64> &costs, u64 batch) {
+        for (auto &queue : queues) {
+            bool moved = false;
+            for (job &j : queue) {
+                if (!j.ahead) break;
+                if (j.interp || j.which == EXPORT) continue;
+                const auto c = costs.find(j.key);
+                const u64 now = c != costs.end() ? weight_of(j.r, c->second) : batch - j.drawn > 100 ? 0 : j.weight;
+                if (c != costs.end()) j.drawn = batch;
+                moved |= now != j.weight;
+                j.weight = now;
+            }
+            if (moved)
+                std::stable_sort(queue.begin(), queue.end(), [](const job &a, const job &b) { return a.ahead != b.ahead ? a.ahead : a.ahead && a.weight > b.weight; });
+        }
     }
     // A job not begun that a draw asks for, or the batch's lookahead (`soon`: where it is not wanted already): to its lane's
     // front, on the faster cores. One of the interpreter's states is no spare job from then on.
     void forward(u64 key, bool interp, bool soon = false, place where = place::FRONT) {
         auto &queue = queue_with(key, interp);
         const auto it = std::find_if(queue.begin(), queue.end(), [&](const job &j) { return j.key == key; });
-        if (it == queue.end() || (it == queue.begin() && !it->interp) || (it->ahead && !it->spare && (soon || it == queue.begin()))) return;
+        if (weighed && it != queue.end() && it->spare && !it->interp) return; // (another draws for it: general_first, the early twins)
+        if (it == queue.end() || (it == queue.begin() && !it->interp) || (it->ahead && !it->spare && (soon || weighed || it == queue.begin()))) return;
         job j = *it;
         j.ahead = true;
-        if (j.interp) j.spare = false;
+        if (j.interp) {
+            j.spare = false;
+            if (states_few || !(j.r.interpolators || j.r.param_gen)) j.weight = ~u64{0}; // (some ms, for every draw of its state)
+        }
         queue.erase(it);
         put(queue, j, where);
         changed.notify_all();
@@ -354,11 +460,12 @@ struct xenos_renderer::shader_pack {
             });
         halves_opening = 0;
     }
-    // A state of the interpreter's not begun, in any lane.
+    // A state of the interpreter's not begun, in any lane. Not one of a smaller size where each may be a compile of 100 to 200 ms: a
+    // draw would wait behind it for the large one, 2 ms, that this thread is there for.
     bool next_state(size_t &from, size_t &at) const {
         for (from = 0; from < queues.size(); ++from)
             for (at = 0; at < queues[from].size(); ++at)
-                if (const job &j = queues[from][at]; j.interp && pending.count(j.key)) return true;
+                if (const job &j = queues[from][at]; j.interp && (states_few || !(j.r.interpolators || j.r.param_gen)) && pending.count(j.key)) return true;
         return false;
     }
     VkShaderModule module_for(const xenos_renderer &renderer, u64 hash, u32 interpolators, u32 param_gen, u32 depth_export, const fetch_codes &fetches, u64 guards);
@@ -468,6 +575,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
     for (;;) {
         job j;
         [[maybe_unused]] bool fast = false;
+        bool needed = false;
         {
             std::unique_lock held(lock);
             size_t from = which, at = 0;
@@ -485,7 +593,17 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                     changed.wait_for(held, std::chrono::seconds(5));
                     continue;
                 }
-                from = next_queue(which);
+                needed = false;
+                if (shared_cache && !wanted.empty() && take_wanted(from, at)) {
+                    queues[from][at].ahead = true, queues[from][at].spare = false;
+                    break;
+                }
+                from = next_queue(which), at = 0;
+                if (owed < queues.size() && !queues[owed].empty() && needed_running < needed_limit && !(from < queues.size() && queues[from].front().ahead))
+                    if (const size_t n = most_needed(); n < queues[owed].size()) {
+                        from = owed, at = n, needed = true;
+                        break;
+                    }
                 if (from < queues.size() && queues[from].front().spare && !hurry && spare_full()) {
                     // A spare job, and enough threads are on those: another lane's job that is not one, where the lanes
                     // share their cache; else nothing for now (a job's end and a new job both wake this).
@@ -503,6 +621,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.insert(j.key);
             found_left(j);
             fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || j.opening));
+            if (needed) j.spare = false, ++needed_running;
             if (j.spare) ++spare_running;
         }
         rank_thread(fast);
@@ -515,6 +634,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             building.erase(j.key);
             opened_one(j);
             if (j.spare) --spare_running;
+            if (needed) --needed_running;
             changed.notify_all();
             continue;
         }
@@ -540,7 +660,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         }
         if (j.which != WHOLE) {
             const bool vertex = j.which == VERTEX_HALF, shaded = vertex || renderer.draws_pixels(j.r, j.unblended);
-            const VkShaderModule m = vertex && !j.r.vs ? renderer.interp_vs // (mixed_of)
+            const VkShaderModule m = vertex && !j.r.vs ? renderer.interp_vertex_any(j.r) // (mixed_of)
                                      : vertex ? module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN,
                                                          (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards)
                                      : shaded ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export & ~OPEN_STATE, j.r.fetches, j.r.ps_guards)
@@ -554,17 +674,25 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             ++(p ? halves_built : halves_failed);
             if (p) fresh(end - start);
             half_ns += nanoseconds(end - start);
+            // (XBOX360_PIPELINE_TIMES=1)
+            static const bool each_half = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
+            if (each_half) {
+                char stamp[16];
+                wall_stamp(stamp);
+                std::fprintf(stderr, "[xenos half] %s %.1f ms thread %zu %s %016llx formats %u %u msaa %u, %s; queued %.0f ms before, %zu more wait, %zu found\n", stamp,
+                             nanoseconds(end - start) / 1e6, which, vertex ? "vs" : "ps", static_cast<unsigned long long>(vertex ? j.r.vs : j.r.ps), j.r.color[0], j.r.color[1], j.r.msaa,
+                             j.ahead ? "a draw's" : j.scan >> 63 ? "found, long" : j.found ? "found" : "other", nanoseconds(start - j.asked) / 1e6, pending.size(), found_waiting);
+            }
             opened_one(j);
             if (j.spare) --spare_running;
+            if (needed) --needed_running;
             finished = end;
             changed.notify_all();
             continue;
         }
         if (j.interp) {
             // (Metal's own cache keeps what it compiled: none of ours there.)
-            p = renderer.make_pipeline(j.r, renderer.interp_vs, renderer.interp_pixel(j.r), j.pass,
-                                       j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which),
-                                       renderer.interp_layout);
+            p = renderer.make_interp(j.r, j.pass, j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which));
         } else {
             const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards),
                                  ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards) : VK_NULL_HANDLE;
@@ -574,9 +702,16 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         const auto end = clock_type::now();
         // XBOX360_PIPELINE_TIMES=1: each pipeline a compile thread built, how long it took and its shaders.
         static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
-        if (each)
-            std::fprintf(stderr, "[xenos pipeline] %.1f ms thread %zu %s vs %016llx ps %016llx\n", nanoseconds(end - start) / 1e6, which, j.interp ? "interpreter" : "draws",
-                         static_cast<unsigned long long>(j.r.vs), static_cast<unsigned long long>(j.r.ps));
+        if (each) {
+            char stamp[16];
+            wall_stamp(stamp);
+            const std::lock_guard held(lock);
+            const auto words = [&](u64 hash) { const auto found = shaders.find(hash); return found == shaders.end() ? size_t{0} : found->second.words.size(); };
+            std::fprintf(stderr, "[xenos pipeline] %s %.1f ms thread %zu %s vs %016llx (%zu words) ps %016llx (%zu words); asked for %.0f ms before, weight %llu, drawn in batch %llu, "
+                         "%zu more wait\n", stamp, nanoseconds(end - start) / 1e6, which, j.interp ? "state" : j.ahead ? "ahead" : "found",
+                         static_cast<unsigned long long>(j.r.vs), words(j.r.vs), static_cast<unsigned long long>(j.r.ps), words(j.r.ps),
+                         nanoseconds(start - j.asked) / 1e6, static_cast<unsigned long long>(j.weight), static_cast<unsigned long long>(j.drawn), pending.size());
+        }
         bool opened = false; // the last of the states an opening pack built ahead: their cache saved now, not only at the end
         {
         const std::lock_guard held(lock);
@@ -591,6 +726,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         if (j.opening && j.interp && interp_waiting) opened = !--interp_waiting;
         opened_one(j);
         if (j.spare) --spare_running;
+        if (needed) --needed_running;
         thread_ns += nanoseconds(end - start);
         finished = end;
         changed.notify_all();
@@ -826,15 +962,24 @@ void xenos_renderer::open_pack() {
     if (interp_mode && INTERP_BUILT_AHEAD) open_interp_cache();
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
+    // XBOX360_PACK_WEIGHED=0 (tests'): the one drawn last first.
+    p.weighed = interp_mode && !fast_linking && !(test_env("XBOX360_PACK_WEIGHED") && test_env("XBOX360_PACK_WEIGHED")[0] == '0');
     p.shared_cache = !own_caches;
+    p.states_few = interp_dynamic;
     // The spare jobs' threads at once (shader_pack::spare_limit): one on a Linux host of eight logical processors or fewer,
     // any number elsewhere (Windows and macOS put those threads behind the emulation's by priority, and a host of twelve
     // showed no loss with all of them). XBOX360_PIPELINE_SPARE=n: that many (0: any number).
 #if defined(__linux__)
     p.spare_limit = std::thread::hardware_concurrency() <= 8 ? 1 : 0;
+#elif defined(_WIN32)
+    // (With general_first the variants behind are such jobs. A 15 W laptop of six cores drew at half its GPU's rate while all built.)
+    p.spare_limit = general_first && std::thread::hardware_concurrency() <= 16 ? 1 : 0;
 #endif
     if (const char *e = test_env("XBOX360_PIPELINE_SPARE"); e && *e) p.spare_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
     p.queues.resize(threads + (interp_mode ? 1 : 0));
+    p.needed_limit = shader_pack::NEEDED_THREADS;
+    if (const char *e = test_env("XBOX360_PIPELINE_NEEDED"); e && *e) p.needed_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
+    if (p.shared_cache && fast_linking == 1 && open_states == 1 && interp_mode && p.needed_limit) p.owed = p.queues.size(), p.queues.emplace_back();
     size_t queued = 0;
     // First, the shader interpreter's pipelines for every state the game drew with (few: a draw's
     // shaders are not in them), so a draw whose own pipeline is still being built is drawn by it
@@ -854,6 +999,7 @@ void xenos_renderer::open_pack() {
         const char *e = std::getenv("XBOX360_INTERP_SEED");
         return e ? *e != '0' : INTERP_BUILT_AHEAD;
     }();
+    std::vector<recipe> seeded; // (their other sizes come behind: below)
     if (interp_mode && seed_on) {
         struct seed_state {
             u32 prim, mode, mask, depth, msaa, restart, depth_export;
@@ -877,6 +1023,7 @@ void xenos_renderer::open_pack() {
             r.depth_export = s.depth_export;
             for (u32 i = 0; i < 4; ++i) r.blend[i] = s.blend[i], r.color[i] = s.color[i];
             if (interp_queue(interp_recipe(r), false)) ++interp_seeded;
+            if (interp_dynamic) seeded.push_back(r);
         }
         // Gamma-corrected targets, held as linear 16-bit ones: newer than the packs the list was made from.
         if (interp_dynamic)
@@ -893,7 +1040,7 @@ void xenos_renderer::open_pack() {
         const auto [at, fresh] = long_ones.try_emplace(hash, false);
         // (Three words a step, about: only those that may be are parsed.)
         if (const auto s = p.shaders.find(hash); fresh && s != p.shaders.end() && s->second.pixel && s->second.words.size() >= 3 * GENERAL_STEPS)
-            if (const auto parsed = X::parse_shader(true, s->second.words); parsed->parsed && has_general(*parsed)) at->second = true;
+            if (const auto parsed = X::parse_shader(true, s->second.words); parsed->parsed && xenos_renderer::is_long(*parsed)) at->second = true;
         return at->second;
     };
     std::unordered_map<u64, u32> outputs;
@@ -908,7 +1055,7 @@ void xenos_renderer::open_pack() {
     if (general_mode() == 1 && !open_states) {
         std::unordered_map<u64, std::pair<recipe, u32>> variants;
         for (const recipe &r : p.recipes)
-            if (!r.wire && is_long(r.ps)) {
+            if (!r.wire && (general_first || is_long(r.ps))) {
                 const recipe any = general_of(r);
                 if (const u64 key = any.key(); key != r.key()) ++variants.try_emplace(key, any, 0u).first->second.second;
             }
@@ -1040,25 +1187,14 @@ void xenos_renderer::open_pack() {
                      p.path.c_str(), p.recipes.size(), p.shaders.size(), static_cast<unsigned long long>(interp_prebuilt),
                      p.cache_path.empty() ? "(none)" : p.cache_path.c_str(), cache_good ? cached_bytes : size_t{0},
                      cache_good || !cached_bytes ? "" : ", another build's: dropped");
-    // The interpreter's, over every lane, first there: the machine waits for them (wait_interp).
-    if (INTERP_BUILT_AHEAD && p.queues.size() > p.lanes) {
-        std::deque<shader_pack::job> states;
-        states.swap(p.queues[p.lanes]);
-        while (interp_kinds_built && interp_prebuilt && states.size() > interp_prebuilt) {
-            states.back().spare = true;
-            p.queues[p.lanes].push_front(states.back());
-            states.pop_back();
-        }
-        size_t lane = 0;
-        for (auto it = states.rbegin(); it != states.rend(); ++it) {
-            it->opening = true;
-            p.queues[lane++ % p.queues.size()].push_front(*it);
-        }
-        p.interp_waiting = static_cast<u32>(states.size());
-    }
-    // Then, the machine running, every other one a game may ask for where their state is dynamic: the primitives' classes,
+    // Then every other one a game may ask for where their state is dynamic: the primitives' classes,
     // each format alone at each sample count, with and without a depth export, and the pairs games were seen to draw into.
     if (interp_mode && seed_on && interp_dynamic) {
+        // The states built above in the sizes most programs fit (interp_sizes): the code of each size is compiled once, 1 to 2 s, and
+        // is there for every other state in some ms.
+        for (const std::array<u32, 2> sizes : {std::array{1u, 1u}, {2u, 2u}, {2u, 1u}, {1u, 2u}, {0u, 1u}, {0u, 2u}, {2u, 0u}, {1u, 0u}})
+            for (const recipe &r : seeded)
+                if (interp_queue(interp_recipe(r, sizes), false)) ++interp_seeded;
         const auto ask = [&](u32 prim, u32 msaa, u32 depth_export, std::initializer_list<u32> colours) {
             recipe r{};
             r.prim = prim, r.msaa = msaa, r.depth_export = depth_export;
@@ -1076,18 +1212,38 @@ void xenos_renderer::open_pack() {
         for (const auto &[first, second] : {std::pair{0u, 0u}, {1u, 1u}, {3u, 3u}, {1u, 2u}, {1u, 3u}, {1u, 0u}, {3u, 0u}, {0u, 2u}})
             for (u32 msaa = 0; msaa < 3; ++msaa) ask(4, msaa, 0, {first, second});
         for (const u32 format : {0xfu, 0u, 3u, 1u, 0xeu}) ask(4, 0, 0, {format, format, format}), ask(4, 0, 0, {format, format, format, format});
-        // Nothing waits for these: on the spare jobs' threads, behind the machine's. Beside it at its own priority, some 90 of
-        // 1.5 to 2.5 s each after every change of the interpreter, on five threads, they had broken up the boot animation of a
-        // Steam Deck.
-        const std::lock_guard held(p.lock);
-        if (p.queues.size() > p.lanes)
-            for (shader_pack::job &j : p.queues[p.lanes])
-                if (!j.opening) j.spare = true;
+    }
+    // The interpreter's, over every lane, first there: the machine waits for them, all of them (wait_interp; the app's bar,
+    // shader_progress). They stand in for what is not built, so they are of use before the first draw or not at all; built beside
+    // the machine they broke up a Steam Deck's boot animation, and later took the one thread there is for spare jobs from the
+    // games' own programs.
+    if (INTERP_BUILT_AHEAD && p.queues.size() > p.lanes) {
+        std::deque<shader_pack::job> states;
+        states.swap(p.queues[p.lanes]);
+        while (interp_kinds_built && interp_prebuilt && states.size() > interp_prebuilt) {
+            states.back().spare = true;
+            p.queues[p.lanes].push_front(states.back());
+            states.pop_back();
+        }
+        // One of each size and kind in front, then one of each with each target format: a driver compiles its code there, 0.3 to 2 s,
+        // and has it for the rest. In the order of the states every thread was on the same code at once.
+        for (const bool formats_too : {true, false}) {
+            std::set<std::array<u32, 5>> met;
+            std::ranges::stable_partition(states, [&](const shader_pack::job &j) {
+                return met.insert({j.r.prim == 8 ? 8u : 0u, j.r.interpolators, j.r.param_gen, j.r.depth_export, formats_too ? j.r.color[0] : 0}).second;
+            });
+        }
+        size_t lane = 0;
+        for (auto it = states.rbegin(); it != states.rend(); ++it) {
+            it->opening = true;
+            p.queues[lane++ % std::min(p.owed, p.queues.size())].push_front(*it);
+        }
+        p.interp_waiting = static_cast<u32>(states.size());
     }
     (void)queued; // the threads run without jobs too: the first saves the pack as it grows
     {
         const std::lock_guard held(p.lock);
-        p.opened_with = fast_linking ? p.exports_opening + p.general_opening + (fast_linking == 1 ? p.whole_opening : p.halves_opening) : p.pending.size();
+        p.opened_with = fast_linking ? p.interp_waiting + p.exports_opening + p.general_opening + (fast_linking == 1 ? p.whole_opening : p.halves_opening) : p.pending.size();
     }
     for (size_t i = 0; i < p.queues.size(); ++i)
         p.threads.emplace_back([pack = pack, this, i] { pack->run(*this, i); });
@@ -1199,9 +1355,9 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
     if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
     // With fast_linking the halves alone would do to draw with, but a game then shares the processor with the whole ones' building
     // and draws with linked pipelines meanwhile: Rise of the Tomb Raider on a Steam Deck after an update, 25 pictures a second for 29.
-    const size_t left = std::min(pack->opened_with, fast_linking ? pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening)
+    const size_t left = std::min(pack->opened_with, fast_linking ? pack->interp_waiting + pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening)
                                                                  : pack->pending.size() + pack->building.size());
-    return {false, pack->opened_with - left, pack->opened_with};
+    return {false, pack->opened_with - left, pack->opened_with, pack->interp_waiting != 0};
 }
 
 void xenos_renderer::hurry_pack(bool on) {
@@ -1291,7 +1447,7 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     const std::lock_guard held(p.lock);
     if (!p.known.insert(r.key()).second) return;
     if (open_states) note_targets(r, outputs_of(ps));
-    else if (has_general(ps)) note_long_state(r);
+    else if (is_long(ps)) note_long_state(r);
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
         if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
@@ -1345,9 +1501,14 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
                 if (p.pending.count(k) || p.building.count(k)) return false;
             return true;
         };
+        p.wanted.assign(std::begin(halves), std::end(halves));
+        p.changed.notify_all();
+        bool there = true;
         if (!most_ns)
             while (!through()) p.changed.wait_for(held, std::chrono::milliseconds(100));
-        else if (!p.changed.wait_until(held, from + std::chrono::nanoseconds(most_ns), through)) {
+        else there = p.changed.wait_until(held, from + std::chrono::nanoseconds(most_ns), through);
+        p.wanted.clear();
+        if (!there) {
             const u64 ns = nanoseconds(clock_type::now() - from);
             ++job_now.waited, job_now.waited_ns += ns;
             ++linked_late, linked_late_ns += ns;
@@ -1365,7 +1526,7 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
     return got;
 }
 
-VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &vs, const X::shader &ps, bool soon) {
+VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &vs, const X::shader &ps, bool soon, u64 cost) {
     if (!pack || general.wire) return VK_NULL_HANDLE;
     shader_pack &p = *pack;
     const u64 key = general.key();
@@ -1392,7 +1553,11 @@ VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &
     const u32 unblended = unblended_of(general);
     const std::lock_guard held(p.lock);
     if (!p.pending.insert(key).second) return VK_NULL_HANDLE;
-    if (soon) p.queue_of(key, false).push_front({general, key, pass, unblended, true});
+    if (p.weighed && cost) {
+        shader_pack::job j{general, key, pass, unblended, true};
+        j.weight = p.weight_of(general, cost), j.drawn = batch_number;
+        p.put(p.queue_of(key, false), j, place::FRONT);
+    } else if (soon) p.queue_of(key, false).push_front({general, key, pass, unblended, true});
     else p.queue_of(key, false).push_back({general, key, pass, unblended});
     ++general_asked;
     p.changed.notify_all();
@@ -1444,6 +1609,18 @@ void xenos_renderer::wish_open(const early_programs::program &program) {
         open_wishes.push_back({when, static_cast<u32>(program.ps->program.steps.size()), program, into});
         std::push_heap(open_wishes.begin(), open_wishes.end());
     }
+}
+
+void xenos_renderer::console_programs(std::vector<X::found_program> &&found) {
+    if (!takes_console_programs() || found.empty()) return;
+    for (const u32 msaa : {0u, 2u}) {
+        recipe into{};
+        into.msaa = msaa, into.color[0] = color_format(0);
+        if (target_sets[1].size() < SETS_AHEAD) target_sets[1].push_back({into.msaa, 0, into.color, 0});
+        if (const std::lock_guard guard(early.lock); targets_met.insert(into.key()).second) targets_new.push_back(into);
+    }
+    programs_found(std::move(found), false, 0);
+    build_open_ahead();
 }
 
 void xenos_renderer::build_open_ahead() {
@@ -1504,17 +1681,20 @@ void xenos_renderer::build_open_ahead() {
             const u64 key = part_key(r, PIXEL_HALF);
             const std::lock_guard held(p.lock);
             if (wish.program.pass > p.found_scan) p.found_scan = wish.program.pass, p.found_newest = 0;
-            if (p.queues.empty() || (wish.program.pass == p.found_scan ? p.found_newest : p.found_waiting) >= FOUND_WAITING) break;
+            // (The long ones all, however many wait: in front of every other found.)
+            const bool first = wish.is_long() && wish.when == LIKELIEST;
+            const u64 rank = wish.program.pass | (first ? 1ull << 63 : 0);
+            if (p.queues.empty() || (!first && (wish.program.pass == p.found_scan ? p.found_newest : p.found_waiting) >= FOUND_WAITING)) break;
             if (p.halves.try_emplace(key).second) {
                 p.pending.insert(key);
                 // (Its words where a draw that asks for the half looks for them: pack_half. Not in the pack's file, no draw had it.)
                 p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, wish.program.ps->words});
                 // Behind what draws wait for, in front of those an earlier pass found and of the whole pipelines built behind the game.
                 auto &queue = p.queue_of(key, false);
-                queue.insert(std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return (wish.when == LIKELIEST && j.found && j.scan < wish.program.pass) || (j.spare && j.which == WHOLE); }),
-                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, wish.program.pass});
+                queue.insert(std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return (wish.when == LIKELIEST && j.found && j.scan < rank) || (j.spare && j.which == WHOLE); }),
+                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, rank});
                 ++p.found_waiting, ++queued, ++by_turn[wish.when];
-                p.found_newest += wish.program.pass == p.found_scan;
+                p.found_newest += rank == p.found_scan;
             }
         }
         std::pop_heap(open_wishes.begin(), open_wishes.end());
@@ -1548,7 +1728,9 @@ void xenos_renderer::build_exports_ahead() {
         p.ahead_shaders.try_emplace(vs->hash, shader_pack::packed_shader{false, vs->words});
         recipe r{};
         r.vs = vs->hash;
-        shader_pack::put(p.queue_of(key, false), {r, key, VK_NULL_HANDLE, 0, true, false, false, false, EXPORT}, place::BEHIND);
+        shader_pack::job j{r, key, VK_NULL_HANDLE, 0, true, false, false, false, EXPORT};
+        if (p.weighed) j.weight = ~u64{0};
+        shader_pack::put(p.queue_of(key, false), j, place::BEHIND);
         ++queued;
     }
     if (!queued) return;
@@ -1568,8 +1750,8 @@ void xenos_renderer::note_scene(size_t commands) {
 
 void xenos_renderer::build_ahead() {
     if (!early.fresh.load(std::memory_order_acquire) || !pack) return;
-    static const bool on = wants_programs();
-    if (on) build_exports_ahead();
+    static const bool on = wants_programs(), exports = wants_exports();
+    if (exports) build_exports_ahead();
     if (open_states && on) return build_open_ahead();
     shader_pack &p = *pack;
     std::vector<decltype(early.to_build)::value_type> some;
@@ -1744,7 +1926,9 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     // Its state's interpreter pipeline in front of it (queued after it, both to the front): what draws
     // it while its own is built, a few ms where Metal has compiled the state before.
     const auto interp_ahead = [&] {
-        if (interp_mode && !interp_pipelines.count(interp_recipe(r).key())) interp_queue(interp_recipe(r), true, where);
+        if (!interp_mode) return;
+        if (!interp_pipelines.count(interp_recipe(r).key())) interp_queue(interp_recipe(r), true, where);
+        if (const recipe fitting = interp_recipe(r, interp_sizes(c)); !interp_pipelines.count(fitting.key())) interp_queue(fitting, true, where);
     };
     // Its two halves, or with open_states its program's open ones, asked for: true where both are built.
     const auto halves_ahead = [&] {
@@ -1776,6 +1960,11 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     const VkRenderPass pass = pass_for(color, r.msaa);
     if (!pass) return VK_NULL_HANDLE;
     const u32 unblended = unblended_of(r);
+    const u64 cost = p.weighed ? interp_estimate(c) : 0;
+    // Its program's general variant is asked for in front, and its own behind all others (general_first).
+    const bool behind = p.weighed && general_first && has_general(*c.ps) && general_of(r).key() != key;
+    if (behind && !pipelines.count(general_of(r).key()))
+        if (const VkPipeline made = pack_general(general_of(r), *c.vs, *c.ps, false, cost)) pipelines[general_of(r).key()] = made;
     {
         const std::lock_guard held(p.lock);
         // Its shaders' words for the threads' modules (kept in the pack's file with them).
@@ -1783,10 +1972,16 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
             if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
         if (!fast_linking) {
             p.pending.insert(key);
-            p.put(p.queue_of(key, false), {r, key, pass, unblended, true}, where);
+            if (behind) p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
+            else {
+                shader_pack::job j{r, key, pass, unblended, true};
+                if (p.weighed) j.weight = p.weight_of(r, cost), j.drawn = batch_number;
+                p.put(p.queue_of(key, false), j, where);
+            }
         } else if (fast_linking == 1 && open_states != 2) {
             p.pending.insert(key);
-            p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
+            if (p.owed < p.queues.size()) p.marks.try_emplace(key), p.queues[p.owed].push_back({r, key, pass, unblended, false, false, false, true});
+            else p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
         }
         ++ahead_queued;
         p.changed.notify_all();
@@ -1805,6 +2000,38 @@ VkPipeline xenos_renderer::pack_built(u64 key) {
     pack->built.erase(found);
     ++pack_hits;
     return made;
+}
+
+// A draw with an open variant: its whole pipeline is needed (shader_pack::owed).
+void xenos_renderer::open_drawn(linked_one &l, u64 key, const X::render_command &c) {
+    if (!l.cost) {
+        l.cost = interp_estimate(c) + 1;
+        const std::lock_guard held(pack->lock);
+        pack->owe(key);
+        if (const auto m = pack->marks.find(key); m != pack->marks.end()) l.mark = &m->second;
+    }
+    if (l.mark) l.mark->drawn(batch_number, l.cost), pack->batch_now.store(batch_number, std::memory_order_relaxed);
+}
+
+void xenos_renderer::pack_weigh() {
+    if (batch_interpreted.empty()) return;
+    // XBOX360_PIPELINE_TIMES=1: what the interpreter likely spent on this batch, and on which few.
+    static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
+    if (each) {
+        u64 all = 0;
+        std::vector<std::pair<u64, u64>> most;
+        for (const auto &[key, cost] : batch_interpreted) all += cost, most.push_back({cost, key});
+        std::ranges::sort(most, std::greater{});
+        char stamp[16];
+        wall_stamp(stamp);
+        std::fprintf(stderr, "[xenos interpreted] %s batch %llu: %zu pipelines' draws, %.1f M units, the most %.1f M, first 4 %.1f M\n", stamp, static_cast<unsigned long long>(batch_number),
+                     most.size(), all / 1e6, most[0].first / 1e6, std::accumulate(most.begin(), most.begin() + std::min<size_t>(4, most.size()), 0.0, [](double a, const auto &m) { return a + m.first / 1e6; }));
+    }
+    if (pack && pack->weighed) {
+        const std::lock_guard held(pack->lock);
+        pack->weigh(batch_interpreted, batch_number);
+    }
+    batch_interpreted.clear();
 }
 
 u64 xenos_renderer::pack_builds() const { return pack ? pack->builds.load(std::memory_order_acquire) : 0; }
@@ -1865,7 +2092,14 @@ bool xenos_renderer::interp_queue(const recipe &state, bool ahead, place where) 
     if (!p.pending.insert(key).second) return false;
     shader_pack::job j{state, key, pass, unblended, ahead, true};
     if (p.queues.size() <= p.lanes) return false; // the interpreter off when the pack opened
-    auto &queue = p.queue_of(key, true);
+    // The one that runs every program has the interpreter's lane to itself: a draw may wait for it, some ms where its kind was
+    // built before. Those of the smaller sizes, which it draws for meanwhile, go with the draws' own pipelines: in that lane the
+    // first of a kind, 100 to 200 ms of Metal's compiler, held up the large ones behind it by up to a second.
+    // (Few states: all of them are built before the machine starts, open_pack.)
+    const bool sized = !p.states_few && (state.interpolators || state.param_gen);
+    if (ahead && !sized) j.weight = ~u64{0};
+    else if (sized) j.spare = !ahead, where = place::BEHIND;
+    auto &queue = p.queue_of(key, !sized);
     if (ahead) p.put(queue, j, where);
     else queue.push_back(j);
     p.changed.notify_all();

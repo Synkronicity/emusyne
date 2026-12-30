@@ -80,7 +80,10 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         present_sequence = published_sequence = 0;
         flips_wanted.clear();
     }
-    if (const char *scan = test_env("XBOX360_SHADER_SCAN"); scan ? scan[0] != '0' : worker->settled_renderer().wants_programs())
+    // XBOX360_OWN_PROGRAMS=0 (tests'): the boot animation's as any other's, once it is in RAM.
+    if (const char *own = test_env("XBOX360_OWN_PROGRAMS"); looks_for_programs && cp->own_programs && worker->settled_renderer().takes_console_programs() && !(own && *own == '0'))
+        worker->settled_renderer().console_programs(cp->own_programs());
+    if (const char *scan = test_env("XBOX360_SHADER_SCAN"); looks_for_programs && (scan ? scan[0] != '0' : worker->settled_renderer().wants_exports()))
         program_watcher.start(core, worker->settled_renderer());
     machine_gone = false;
     cp->stop_readers = [this] { program_watcher.stop(), machine_gone = true; };
@@ -102,24 +105,47 @@ void xenos_host_renderer::program_watch::start(X::core &cp, xenos_renderer &rend
         constexpr u64 PIECE = 4u << 20, ENOUGH = 256u << 10; // bytes looked at in one go; bytes read that make a pass worth while
         constexpr auto LEAST = std::chrono::seconds(2), MOST = std::chrono::seconds(8), REST = std::chrono::seconds(5);
         constexpr auto MISSED = std::chrono::milliseconds(500);
+        // Between passes the places where programs have been met are looked at alone (shader_scan::look_again), this often while the
+        // game loads or programs keep coming, and this often else.
+        constexpr auto SOON = std::chrono::milliseconds(100), SELDOM = std::chrono::milliseconds(1000);
         X::shader_scan scan;
         u64 scanned_at = 0, last_read = 0;
-        auto next = clock::now(), read_at = next, ended = next;
+        auto next = clock::now(), read_at = next, ended = next, found_at = next, looked_at = next;
         clock::duration interval = LEAST;
+        bool settled = false; // the last pass found nothing, and nothing was read since
         for (;;) {
             {
                 std::unique_lock guard(lock);
-                if (wake.wait_for(guard, std::chrono::milliseconds(250), [this] { return quit; })) return;
+                if (wake.wait_for(guard, SOON, [this] { return quit; })) return;
             }
             const auto now = clock::now();
             const u64 read = cp.drives_read.load(std::memory_order_relaxed);
             if (read != last_read) {
                 if (now - read_at > REST) interval = LEAST, next = std::min(next, now + LEAST);
-                last_read = read, read_at = now;
+                last_read = read, read_at = now, settled = false;
+            }
+            const bool busy_now = now - read_at < REST || now - found_at < REST;
+            if (scan.warm_pages && now - looked_at >= (busy_now ? clock::duration(SOON) : clock::duration(SELDOM))) {
+                std::vector<X::found_program> found;
+                {
+                    const std::lock_guard still(cp.ram_moves);
+                    if (cp.port.ram) scan.look_again(cp.port.ram, cp.port.ram_size, found);
+                }
+                looked_at = clock::now();
+                if (!found.empty()) found_at = looked_at, settled = false;
+                renderer.programs_looked_for(std::move(found), scan.warm_pages, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(looked_at - now).count()));
+            }
+            for (const auto &[hash, words] : renderer.missed_to_explain()) {
+                const std::lock_guard still(cp.ram_moves);
+                if (!cp.port.ram) break;
+                std::fprintf(stderr, "[xenos missed] %016llx, %.1f s after the last pass, %llu KB read since: %s\n", static_cast<unsigned long long>(hash),
+                             std::chrono::duration<double>(now - ended).count(), static_cast<unsigned long long>((read - scanned_at) >> 10),
+                             X::explain_missed(cp.port.ram, cp.port.ram_size, words).c_str());
             }
             // A draw had a program no pass had found: the game is making its next ones now.
             const bool missed = now >= ended + MISSED && renderer.program_missed();
-            if (!missed && (read - scanned_at < ENOUGH || now < next)) continue;
+            // (Not only while it reads: it goes on making them of what it has read.)
+            if (!missed && ((settled && read - scanned_at < ENOUGH) || now < next)) continue;
             scanned_at = read;
             clock::duration busy{};
             bool any = false;
@@ -144,6 +170,8 @@ void xenos_host_renderer::program_watch::start(X::core &cp, xenos_renderer &rend
             interval = any ? clock::duration(LEAST) : std::min<clock::duration>(interval * 2, MOST);
             ended = clock::now();
             next = ended + interval;
+            settled = !any;
+            if (any) found_at = ended;
         }
     });
 }

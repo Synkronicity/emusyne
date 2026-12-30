@@ -19,6 +19,7 @@
 #include "xenos_draw.h"
 #include "xenos_dump.h"
 #include "xenos_regs.h"
+#include "xenos_shader_scan.h"
 
 // Xenos's command processor (XENOS_GPU_PLAN.md): the ring buffer the kernel and Direct3D feed, its
 // indirect buffers, and the PM4 packets in them, executed at the packet level as Xenia does: the
@@ -84,6 +85,8 @@ struct core {
     // The game's shader pack folder, which a host renderer takes as it attaches (the GUI's under its
     // settings folder, as the inspector's captures are; empty: none).
     std::string shader_pack_folder;
+    // The console's own shader programs, read out of its flash (core::own_programs): the host renderer builds them as it attaches.
+    std::function<std::vector<found_program>()> own_programs;
     // Draws whose pipelines are not built yet are left out until they are, nothing waiting ("xbox360_unready_draws").
     std::atomic<bool> leave_out_unready{false};
     // Bytes the machine's drives have put into RAM since power-on: a game that loads (the host renderer's look for programs,

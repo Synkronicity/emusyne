@@ -30,6 +30,8 @@ struct vk_context;
 // call_host (the host-call service), as NV2X's go through its flush service.
 struct xenos_host_renderer {
     ~xenos_host_renderer();
+    // Whether it looks for the game's shader programs in RAM (program_watch); set before attach.
+    bool looks_for_programs = true;
     bool machine_gone{}; // its core was destroyed before detach
     // False where there is no Vulkan device: the slots stay empty and draws are reported, not drawn.
     // `background`: it returns while the game's saved shaders are still being read; the machine must not run until
@@ -88,7 +90,7 @@ private:
     // what the drives read, never the clock alone: the next one 2 s later at the earliest, twice as long after each that found
     // nothing, 8 s at most; and 2 s again once the drives have rested. And one follows a draw with a program that had not been
     // found (program_missed): a game that makes its programs as it needs them (Dishonored) is making the next ones now. Only where
-    // the renderer builds what is found (wants_programs). XBOX360_SHADER_SCAN=0: off; 1: wherever, to count them.
+    // the renderer builds what is found (wants_exports). XBOX360_SHADER_SCAN=0: off; 1: wherever, to count them.
     struct program_watch {
         std::thread thread;
         std::mutex lock;

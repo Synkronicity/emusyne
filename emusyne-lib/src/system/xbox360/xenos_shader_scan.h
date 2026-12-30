@@ -1,5 +1,7 @@
 #pragma once
 #include <span>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -33,13 +35,29 @@ struct shader_scan {
     // The next `bytes` of the pass, from where the last piece ended: programs not found before are appended to `out`.
     // True at RAM's end: the next piece begins a new pass.
     bool step(const u8 *ram, u64 ram_bytes, u64 bytes, std::vector<found_program> &out);
+    // A look at the places alone where containers have been met, a page of 64 KB each and the one behind it: a game makes its
+    // objects in the same heaps again and again. A pass over all of RAM is 0.1 s of work, this one some ms, so it can come often.
+    void look_again(const u8 *ram, u64 ram_bytes, std::vector<found_program> &out);
+    // All of a file's image.
+    void look_through(std::span<const u8> image, std::vector<found_program> &out) { look_at(image.data(), image.size(), 0, image.size() & ~size_t{3}, out); }
+    // Pages it looks at, and programs found by it since the shader_scan was made.
+    u32 warm_pages{};
+    u64 found_again{};
     // Containers met and programs read in this pass, for the report.
     u32 containers{}, programs{};
 
 private:
     u64 at{};
     std::unordered_set<u64> seen;
+    static constexpr u32 PAGE_LOG2 = 16;
+    std::vector<bool> warm; // by page: a container met there
+    // What stood where a program known by now was read: its header, its code's place and ends. Unchanged, it is not read again.
+    std::unordered_map<u32, u64> read_at;
+    void look_at(const u8 *ram, u64 ram_bytes, u64 from, u64 end, std::vector<found_program> &out);
     void look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<found_program> &out);
 };
+
+// Where a program a pass did not find is in RAM, and what stands round it: for a report (a test's).
+std::string explain_missed(const u8 *ram, u64 ram_bytes, const std::vector<u32> &words);
 
 } // namespace XBOX360::XENOS

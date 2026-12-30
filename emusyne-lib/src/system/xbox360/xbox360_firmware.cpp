@@ -1,12 +1,17 @@
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
+#include "helpers/lzx.h"
 #include "helpers/no_crash_dump.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/sha1.h"
 #include "xbox360_bus.h"
+#include "xenos_draw.h"
+#include "xenos_shader_scan.h"
 
 namespace XBOX360 {
 namespace {
@@ -141,6 +146,7 @@ bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse
     for (u32 n = 0; n < FUSE_LINES; ++n) fuses[n] = be64(fuse_file.data() + n * 8);
     std::copy(key.begin(), key.end(), key_1bl.begin());
     firmware_ready = true;
+    xenos_gpu.cp.own_programs = [this] { return own_programs(); };
     reset();
     return true;
 }
@@ -257,6 +263,131 @@ bool core::boot_stand_in() {
     std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x (its RSA signature is not checked)\n", header[0],
                  header[1], be16(header + 2), cb_offset, entry);
     return true;
+}
+
+// The console's own shader programs, out of its flash, for the renderer to build before the machine starts: the boot animation is
+// drawn with them from its first picture on. None is kept here, nor its words: where they are, how that is unpacked, and for those
+// that stand in no container what they hash to.
+namespace {
+using file = std::vector<u8>;
+
+file stage_key(std::span<const u8> key, std::span<const u8> salt) {
+    const sha1::digest d = sha1::hmac(key, salt);
+    return {d.begin(), d.begin() + 16};
+}
+
+// The kernel as the flash was made with it (stage CE), unpacked. Each stage lies behind the last, encrypted with RC4 by a key made of
+// the last one's and the salt at its 10h; the second of two CB stages takes the processor's key too, and the head of the first
+// without its flags. CE holds blocks of one LZX stream from 30h on, each behind its bytes packed and unpacked (u16 each).
+file flash_kernel(std::span<const u8> flash, std::span<const u8> key_1bl, std::span<const u8> cpu_key) {
+    const size_t first = be32(&flash[8]);
+    file key(key_1bl.begin(), key_1bl.end());
+    size_t at = first;
+    for (u32 stage = 0; stage < 5 && at + 0x30 < flash.size(); ++stage) {
+        const u32 name = be16(&flash[at]) & 0xfff, size = be32(&flash[at + 12]), padded = (size + 15) & ~15u;
+        if (size < 0x100 || size > 0x200000 || at + padded > flash.size()) return {};
+        file d(flash.begin() + static_cast<ptrdiff_t>(at), flash.begin() + static_cast<ptrdiff_t>(at + padded)), salt(d.begin() + 0x10, d.begin() + 0x20);
+        if (stage && name == 0x342) {
+            salt.insert(salt.end(), cpu_key.begin(), cpu_key.end());
+            salt.insert(salt.end(), flash.begin() + static_cast<ptrdiff_t>(first), flash.begin() + static_cast<ptrdiff_t>(first + 16));
+            salt[salt.size() - 10] = salt[salt.size() - 9] = 0;
+        }
+        key = stage_key(key, salt);
+        rc4(key, std::span(d).subspan(0x20));
+        if (name == 0x345) {
+            file packed;
+            size_t whole = 0;
+            for (size_t p = 0x30; p + 4 <= size;) {
+                const u32 bytes = be16(&d[p]), out = be16(&d[p + 2]);
+                if (!bytes || !out || out > 0x8000 || p + 4 + bytes > d.size()) break;
+                packed.insert(packed.end(), {0xff, d[p + 2], d[p + 3], d[p], d[p + 1]});
+                packed.insert(packed.end(), d.begin() + static_cast<ptrdiff_t>(p + 4), d.begin() + static_cast<ptrdiff_t>(p + 4 + bytes));
+                p += 4 + bytes, whole += out;
+            }
+            file kernel(whole);
+            return whole && lzx(17).unpack(packed, kernel) ? kernel : file{};
+        }
+        at += padded;
+    }
+    return {};
+}
+
+// A file of the flash's file system, by its newest table: a 16 KB block, a page of the blocks' chain and a page of names by turns.
+file flash_file(std::span<const u8> flash, const char *name) {
+    constexpr size_t BLOCK = 0x4000;
+    file newest;
+    for (size_t b = 0; (b + 1) * BLOCK <= flash.size(); ++b) {
+        const u8 *table = &flash[b * BLOCK], *entry = nullptr;
+        bool of_files = false;
+        for (u32 i = 0; i < 256; ++i) {
+            const u8 *e = table + (i / 16 * 2 + 1) * 0x200 + i % 16 * 32;
+            of_files |= !std::memcmp(e, "xam.xex", 8) && be32(e + 24) < flash.size();
+            if (!std::strncmp(reinterpret_cast<const char *>(e), name, 22)) entry = e;
+        }
+        if (!of_files || !entry || be32(entry + 24) > flash.size()) continue;
+        const u32 size = be32(entry + 24);
+        file out;
+        for (u32 at = be16(entry + 22); out.size() < size && at < 0x1000 && (at + 1) * BLOCK <= flash.size(); at = be16(table + at / 256 * 0x400 + at % 256 * 2) & 0x7fff)
+            out.insert(out.end(), flash.begin() + static_cast<ptrdiff_t>(at * BLOCK), flash.begin() + static_cast<ptrdiff_t>((at + 1) * BLOCK));
+        if (out.size() >= size) out.resize(size), newest = std::move(out);
+    }
+    return newest;
+}
+
+// A program's image out of its XEX, where that is packed and not encrypted, as the boot animation's: blocks, each the next one's bytes
+// and hash and then LZX frames.
+file xex_image(const file &x) {
+    if (x.size() < 0x20 || std::memcmp(x.data(), "XEX2", 4)) return {};
+    u32 format = 0;
+    for (u32 i = 0, n = be32(&x[20]); i < n && 32 + 8 * i <= x.size(); ++i)
+        if (be32(&x[24 + 8 * i]) == 0x3ff) format = be32(&x[28 + 8 * i]);
+    const u32 security = be32(&x[16]);
+    if (!format || format + 16 > x.size() || security + 8 > x.size() || be16(&x[format + 4]) || be16(&x[format + 6]) != 2) return {};
+    const u32 bytes = be32(&x[security + 4]), window = be32(&x[format + 8]);
+    if (bytes > (64u << 20) || !std::has_single_bit(window)) return {};
+    file packed, image(bytes);
+    size_t at = be32(&x[8]);
+    for (u32 block = be32(&x[format + 12]); block >= 24 && at + block <= x.size();) {
+        const u32 next = be32(&x[at]);
+        for (size_t p = at + 24; p + 2 <= at + block;) {
+            const u32 n = be16(&x[p]);
+            if (!n || p + 2 + n > at + block) break;
+            packed.insert(packed.end(), x.begin() + static_cast<ptrdiff_t>(p), x.begin() + static_cast<ptrdiff_t>(p + 2 + n));
+            p += 2 + n;
+        }
+        at += block, block = next;
+    }
+    return lzx(static_cast<u32>(std::countr_zero(window))).unpack(packed, image) ? image : file{};
+}
+} // namespace
+
+std::vector<XENOS::found_program> core::own_programs() const {
+    std::vector<XENOS::found_program> found;
+    if (!firmware_ready) return found;
+    const auto start = std::chrono::steady_clock::now();
+    file cpu_key(16);
+    for (u32 i = 0; i < 16; ++i) cpu_key[i] = static_cast<u8>(fuses[i < 8 ? 3 : 5] >> (56 - 8 * (i % 8)));
+    const file animation = xex_image(flash_file(nand, "bootanim.xex")), kernel = flash_kernel(nand, key_1bl, cpu_key);
+    XENOS::shader_scan().look_through(animation, found);
+    // The kernel's, by their hash and words: it draws the first pictures, and holds them bare.
+    struct bare { u64 hash; u32 words; };
+    static constexpr bare KERNELS[] = {{0x60be95b4923f4562ull, 12}, {0x09619c069159e3afull, 81}, {0x1d55f17d8f78efacull, 9}};
+    for (const bare &b : KERNELS)
+        for (const file *in : {&kernel, &animation}) {
+            std::vector<u32> words(b.words);
+            size_t at = 0;
+            const auto here = [&] {
+                for (u32 i = 0; i < b.words; ++i) words[i] = be32(&(*in)[at + 4 * i]);
+                return XENOS::shader_hash(true, words) == b.hash;
+            };
+            while (at + 4 * b.words <= in->size() && !here()) at += 4;
+            if (at + 4 * b.words > in->size()) continue;
+            found.push_back({true, std::move(words)});
+            break;
+        }
+    std::fprintf(stderr, "[xbox360] %zu shader programs of the console's own, from its flash (its kernel %zu KB, the boot animation %zu KB) in %.0f ms\n", found.size(),
+                 kernel.size() >> 10, animation.size() >> 10, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    return found;
 }
 
 } // namespace XBOX360

@@ -208,7 +208,8 @@ float xenos_sp_setp_rstr(const float a) { return a == 0.0 ? 1.0 : 0.0; }
 // The pixel kills (vector 24-27 against b, scalar 35-39 against 0 or 1): 1 where they compare true,
 // else 0; the pixel discarded there where the gate (the vector's c.x, the scalar's b: 1 where the
 // instruction runs) is set. Not in vertex shaders (the parser refuses them there).
-#ifdef XENOS_VERTEX
+#ifdef XENOS_KILL
+#elif defined(XENOS_VERTEX)
 #define XENOS_KILL(k, gate)
 #else
 #define XENOS_KILL(k, gate) if ((k) && (gate) != 0.0) discard
