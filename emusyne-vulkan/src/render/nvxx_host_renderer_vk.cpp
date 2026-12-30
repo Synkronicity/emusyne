@@ -711,7 +711,7 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
             zeta_current.insert(zeta->first);
         }
         // A 32-bit color format reads its words; linear Y16 (35h) reads their halves.
-        return layout.linear && !layout.cube && (NVxx::texel_bytes(color) == 4 || color == 0x35) &&
+        return layout.linear && !layout.cube && ((NVxx::texel_bytes(color) == 4 && color != 0x36) || color == 0x35) &&
                layout.pitch == zeta->second.pitch;
     };
     struct stage_check {

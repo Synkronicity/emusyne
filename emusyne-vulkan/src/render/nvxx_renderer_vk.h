@@ -32,6 +32,7 @@
 
 #include "helpers/int.h"
 #include "component/gpu/nvxx/nvxx.h"
+#include "component/gpu/nvxx/primitive_faces.h"
 #include "component/gpu/nvxx/render_batch.h"
 #include "component/gpu/nvxx/pgraph/target_blend.h"
 #include "component/gpu/nvxx/texture/format.h"
@@ -212,6 +213,7 @@ struct NVxx_renderer {
     // One shape of three to six vertices at one depth, whatever its w (Dead to Rights II shrinks its scene by a rectangle of
     // w 0.1), and the pixels it spans: left, top, right, bottom.
     bool flat_pass(const NVxx::graphics::draw_capture_t &draw, std::array<f32, 4> &box);
+    static NVxx::flat_quads flat_quads_of(const NVxx::graphics::draw_capture_t &draw);
     struct screen_shape_key {
         const void *program{}, *fixed{}, *constants{};
         u32 start{};
@@ -594,7 +596,7 @@ private:
     // A zeta buffer and the colour memory at its offset are the same words, Z24S8 as A8R8G8B8.
     // Mercenaries copies its multisampled depth into a 1x zeta buffer that way, drawn as colour.
     // A 2D blit that blends, or whose surface format fixes the alpha, is drawn the same way.
-    VkShaderModule blit_fragment{}, zeta_colour_fragment{}, colour_zeta_fragment{}, zeta_y16_fragment{};
+    VkShaderModule blit_fragment{}, zeta_colour_fragment{}, colour_zeta_fragment{}, zeta_y16_fragment{}, zeta_form_fragment{};
     static constexpr u32 zeta_set = 3;
     static constexpr VkShaderStageFlags zeta_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayout zeta_set_layout{};
@@ -603,8 +605,10 @@ private:
     std::array<VkPipeline, 2> zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}; // Z24S8, F24S8
     std::array<VkPipeline, 2> zeta_y16_pipeline{}; // Z24S8, F24S8
     std::array<bool, 2> zeta_y16_tried{};
+    std::array<VkPipeline, 4> zeta_form_pipeline{}; // from Z24S8, F24S8, Z16, F16
     VkSampler zeta_sampler{};
-    bool make_zeta_pipelines(bool floating = false);
+    // forms: the one that turns a buffer of that format into the other number format instead, z16 or z24.
+    bool make_zeta_pipelines(bool floating = false, bool forms = false, bool z16 = false);
     VkDescriptorSet make_zeta_descriptor(VkImageView first, VkImageView second);
     struct draw_push {
         f32 size[2];
@@ -868,6 +872,7 @@ private:
         u32 zeta_offset{}, zeta_pitch{}, width{}, height{}, sixths{scale_one};
         bool z24{}, floating{}; // Z24S8, F24S8
         bool under_colour{}; // a gpu_surface has its offset and pitch
+        bool two_forms{}; // another target is the same memory in the other number format (take_other_form)
         u64 written{};
         VkImage colour{};
         VkImageView colour_view{};
@@ -1097,6 +1102,7 @@ private:
     bool copy_by_box(VkCommandBuffer command, gpu_surface &surface, size_t through);
     VkImageView make_swizzled_view(VkImage image, VkFormat format, VkComponentMapping components, u32 layers = 1);
     gpu_surface *colour_over_zeta(depth_target &depth);
+    void take_other_form(VkCommandBuffer command, depth_target &depth);
     void colour_as_zeta(VkCommandBuffer command, depth_target &depth, gpu_surface &colour);
     // Z format (SET_SURFACE_FORMAT bits 7:4). Multisampling (bits 15:12) is how a target views the
     // memory, not other memory: a view of 320x240 pixels at four samples and one of 640x480 at one
@@ -1296,7 +1302,7 @@ private:
     VkImageView texture_view(const gpu_texture &texture, bool signed_channels);
     // Y16 (32h, 35h) as R16 images of its words, where the device has them (make_texture_decode).
     bool y16_words{};
-    bool texel_words(u32 color) const { return y16_words && (color == 0x32 || color == 0x35); }
+    u32 texel_words(u32 color) const { return y16_words ? NVxx::texture_words(color) : 0; }
     // S3TC decoded to R8G8B8A8 where the device samples BC images too (test_env NVXX_DECODE_BLOCKS).
     bool decode_blocks{};
     // The sampler a texture stage's WRAP, FILTER and CONTROL0 LOD clamps describe.

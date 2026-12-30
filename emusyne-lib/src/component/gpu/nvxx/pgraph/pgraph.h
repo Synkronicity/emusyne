@@ -122,6 +122,9 @@ struct graphics {
         u32 antialiasing_control{};
         // SET_EDGE_FLAG (16BCh): whether the following vertices start edges a LINE-mode face draws.
         u32 edge_flag{1};
+        // CONTROL0's TEXTURE_PERSPECTIVE_ENABLE (bit 20) clear: colors, fog and texture coordinates run straight across the
+        // screen, whatever the vertices' w. Last: captures before version 12 end before it.
+        u32 affine{};
     } raster;
     // Registers 9F8h, 1D80h, 1D84h, SET_SHADOW_ZSLOPE_THRESHOLD (1E68h) and
     // SET_TRANSFORM_PROGRAM_CXT_WRITE_EN (1E98h).

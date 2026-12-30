@@ -170,6 +170,7 @@ vec4 fog_here(){
 // A step of a glow's or a blur's chain between pictures at the card's size (flag bit 25), in pipelines of its own.
 #define console_step() ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x10000u)!=0u)&&(pc.flags&0x2000000u)!=0u)
 // A cube map with a border of its own (stage_border), in pipelines of its own, so no other cube map carries the work.
+#define worded() (SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x100000u)!=0u)
 #define bordered(s) ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x8000u)!=0u)&&(tex_info(s).z&0x200000u)!=0u)
 // A stage read through the nearest filter (tex_info bit 24; snapped() says the draw has one): the card picks the texel
 // whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
@@ -242,14 +243,19 @@ float sign3(float x){x*=255.0;return x>=128.0?(x-256.0)/127.0:x/127.0;}
 // sqrt(1 - HI^2 - LO^2).
 float sign1(float x){x*=255.0;return (x-128.0)/127.0;}
 float sign2(float x){x*=255.0;return x>=128.0?(x-255.5)/127.5:(x+0.5)/127.5;}
-// A Y16 texel (32h swizzled, 35h linear: one 16-bit word, the zeta read as Y16 among them) enters a dot product as the
-// bytes A = R = FFh, G = the word's high byte and B its low one, so a constant x term carries an offset and the y and z
-// terms the depth (Midtown Madness 3's headlight cones, light offset x 1 + ray x depth, and its fog row).
-vec4 dot_texel(vec4 c,uint s){
+// A Y16 texel (32h swizzled, 35h linear: one 16-bit word, the zeta read as Y16 among them) is filtered whole and then shown as
+// the bytes A = R = FFh, G = the word's high byte and B its low one, so in a dot product a constant x term carries an offset
+// and the y and z terms the depth (Midtown Madness 3's headlight cones, light offset x 1 + ray x depth, and its fog row). One
+// of YB16_YA16 (33h, 36h) has YA's bytes in G and B, YB's in A and R. m: the channels read signed, of a signed word each.
+uint word_of(float v,bool is_signed){return is_signed?uint(int(round(v*32767.0)))&0xffffu:uint(round(clamp(v,0.0,1.0)*65535.0));}
+float word_byte(uint b,bool is_signed){return is_signed?max(sign3(float(b)/255.0),-1.0):float(b)/255.0;}
+vec4 word_texel(vec4 c,uint s,uint m){
     uint f=tex_info(s).w;
-    if(f!=0x32u&&f!=0x35u)return c;
-    uint w=uint(round(clamp(c.r,0.0,1.0)*65535.0));
-    return vec4(1.0,float(w>>8u)/255.0,float(w&255u)/255.0,1.0);
+    bool pair=f==0x33u||f==0x36u;
+    if(!pair&&f!=0x32u&&f!=0x35u)return c;
+    bvec4 g=bvec4((m&1u)!=0u,(m&2u)!=0u,(m&4u)!=0u,(m&8u)!=0u);
+    return vec4(word_byte(pair?word_of(c.r,g.r)&255u:255u,g.r),word_byte(word_of(c.g,g.g)>>8u,g.g),
+                word_byte(word_of(c.b,g.b)&255u,g.b),word_byte(pair?word_of(c.a,g.a)>>8u:255u,g.a));
 }
 vec3 dot_input(vec4 c,uint mapping){
     if(mapping==1u)return vec3(sign1(c.r),sign1(c.g),sign1(c.b));

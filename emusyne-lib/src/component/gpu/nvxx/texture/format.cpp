@@ -13,6 +13,7 @@ u32 texel_bytes(u32 color) {
     switch (color) {
         case 0x06: case 0x07: case 0x12: case 0x1e: case 0x3a: case 0x3b: case 0x3c: case 0x3f: case 0x40: case 0x41:
         case 0x2a: case 0x2b: case 0x2e: case 0x2f: // depth X8_Y24
+        case 0x33: case 0x36: // YB16_YA16
             return 4;
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11: case 0x1c: case 0x1d:
         case 0x2c: case 0x2d: case 0x30: case 0x31: // depth Y16
@@ -40,7 +41,7 @@ bool linear_format(u32 color) {
         case 0x10: case 0x11: case 0x12: case 0x13: case 0x17:
         case 0x1b: case 0x1c: case 0x1d: case 0x1e: case 0x1f:
         case 0x20: case 0x24: case 0x25: case 0x2e: case 0x2f:
-        case 0x30: case 0x31: case 0x35: case 0x3f: case 0x40:
+        case 0x30: case 0x31: case 0x35: case 0x36: case 0x3f: case 0x40:
         case 0x41: return true;
         default: return false;
     }
@@ -245,11 +246,15 @@ bool decode_volume_texels(u32 color, const u8 *source, u32 w, u32 h, u32 d, cons
     return true;
 }
 
-bool decode_y16_words(bool linear, u32 pitch, const u8 *source, u32 w, u32 h, u8 *out) {
-    const size_t row = static_cast<size_t>(w) * 2;
+u32 texture_words(u32 color) {
+    return color == 0x32 || color == 0x35 ? 1 : color == 0x33 || color == 0x36 ? 2 : 0;
+}
+
+bool decode_words(u32 words, bool linear, u32 pitch, const u8 *source, u32 w, u32 h, u8 *out) {
+    const size_t row = static_cast<size_t>(w) * words * 2;
     if (!linear) {
         std::vector<u8> raw;
-        unswizzle(source, w, h, 2, raw);
+        unswizzle(source, w, h, words * 2, raw);
         std::memcpy(out, raw.data(), row * h);
         return true;
     }

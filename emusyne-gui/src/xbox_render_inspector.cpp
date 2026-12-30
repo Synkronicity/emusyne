@@ -206,7 +206,7 @@ const std::vector<std::array<float, 4>> &positions_of(xbox_inspector_state &s, s
 std::vector<u32> faces_of(const NVxx::graphics::draw_capture_t &draw) {
     std::vector<u32> faces;
     const auto assemble = [&](u32 from, u32 n, u32 prim) {
-        NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+        NVxx::primitive_faces(prim, n, true, NVxx::flat_quads::none, [&](u32 a, u32 b, u32 c, u32) {
             faces.insert(faces.end(), {from + a, from + b, from + c});
         });
     };

@@ -26,7 +26,7 @@ void main() {
     }
     const IndexRecord record = index_records[low];
     const uint t = g - record.place.y, prim = record.place.z & 255u;
-    const bool first = (record.place.z & 256u) != 0u;
+    const bool first = (record.place.z & 256u) != 0u, flat_quads = (record.place.z & 512u) != 0u, in_order = (record.place.z & 1024u) != 0u;
     uint a, b, c, provoking;
     if (prim == 5u) {  // TRIANGLES
         const uint i = t * 3u;
@@ -40,12 +40,16 @@ void main() {
         a = 0u; b = i; c = i + 1u; provoking = prim == 10u ? 0u : first ? i : i + 1u;
     } else if (prim == 8u) {  // QUADS
         const uint i = (t >> 1) * 4u;
-        if ((t & 1u) == 0u) { a = i; b = i + 1u; c = i + 2u; provoking = first ? i : i + 2u; }
-        else { a = i; b = i + 2u; c = i + 3u; provoking = first ? i : i + 3u; }
+        if (flat_quads) { a = i + (t & 1u); b = a + 1u; c = provoking = i + 3u; }
+        else if ((t & 1u) == 0u) { a = i; b = i + 1u; c = i + 2u; provoking = first || in_order ? i : i + 2u; }
+        else { a = i; b = i + 2u; c = i + 3u; provoking = first && !in_order ? i : i + 3u; }
     } else {  // QUAD_STRIP
         const uint i = (t >> 1) * 2u;
-        if ((t & 1u) == 0u) { a = i; b = i + 1u; c = i + 2u; provoking = first ? i : i + 2u; }
-        else { a = i + 1u; b = i + 3u; c = i + 2u; provoking = first ? i + 1u : i + 3u; }
+        if (flat_quads) {
+            provoking = i + 3u;
+            if ((t & 1u) == 0u) { a = i; b = i + 1u; c = i + 3u; } else { a = i; b = i + 3u; c = i + 2u; }
+        } else if ((t & 1u) == 0u) { a = i; b = i + 1u; c = i + 2u; provoking = first || in_order ? i : i + 2u; }
+        else { a = i + 1u; b = i + 3u; c = i + 2u; provoking = first && !in_order ? i + 1u : i + 3u; }
     }
     uvec3 v = provoking == b ? uvec3(b, c, a) : provoking == c ? uvec3(c, a, b) : uvec3(a, b, c);
     const uint at = record.source.x, base = record.source.y, from = record.source.z;

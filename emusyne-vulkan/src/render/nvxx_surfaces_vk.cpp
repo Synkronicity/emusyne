@@ -94,6 +94,10 @@ NVxx_renderer::depth_target *NVxx_renderer::get_depth(const NVxx::graphics::surf
     depth.floating = state.format & NVxx::graphics::float_zeta;
     depth.width = width;
     depth.height = height;
+    for (auto &[key, other] : depth_targets)
+        if (&other != &depth && other.image && other.zeta_offset == depth.zeta_offset && other.zeta_pitch == depth.zeta_pitch &&
+            other.z24 == depth.z24 && other.floating != depth.floating)
+            depth.two_forms = other.two_forms = true;
     return make_depth_image(depth) ? &depth : nullptr;
 }
 
@@ -1551,7 +1555,7 @@ NVxx_renderer::depth_target *NVxx_renderer::zeta_read_as_colour(const NVxx::grap
                                                                  u32 *y) {
     const NVxx::texture_layout layout = NVxx::layout_of(stage);
     if (!layout.linear || layout.cube || NVxx::depth_texture_bits(layout.color) ||
-        (NVxx::texel_bytes(layout.color) != 4 && layout.color != 0x35))
+        (NVxx::texel_bytes(layout.color) != 4 && layout.color != 0x35) || layout.color == 0x36)
         return nullptr;
     depth_target *latest = nullptr;
     u32 at_x = 0, at_y = 0;
@@ -1720,6 +1724,51 @@ void NVxx_renderer::take_zeta_colour(VkCommandBuffer command, gpu_surface &targe
     target.drawn = latest->written;
     ++target.other_writes;
     target.channels = 0;
+}
+
+// A zeta buffer holds the bits last drawn there in the other number format, fixed point or float: a title may clear it and
+// set CONTROL0's Z_FORMAT after.
+void NVxx_renderer::take_other_form(VkCommandBuffer command, depth_target &depth) {
+    depth_target *latest = nullptr;
+    for (auto &[key, other] : depth_targets)
+        if (&other != &depth && other.image && other.zeta_offset == depth.zeta_offset && other.zeta_pitch == depth.zeta_pitch &&
+            other.z24 == depth.z24 && other.floating != depth.floating && other.sixths == depth.sixths && other.written > depth.written)
+            latest = &other;
+    if (!latest || !make_zeta_pipelines(latest->floating, true, !depth.z24)) return;
+    const VkDescriptorSet set = make_zeta_descriptor(latest->sample_view, VK_NULL_HANDLE);
+    if (!set) return;
+    const VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    const VkExtent2D extent{scaled(std::min(depth.width, latest->width), depth.sixths), scaled(std::min(depth.height, latest->height), depth.sixths)};
+    if (depth.z24) {
+        image_barrier(command, latest->image, both, latest->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        image_barrier(command, depth.image, both, depth.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, eye_layers()};
+        copy.extent = {extent.width, extent.height, 1};
+        vkCmdCopyImage(command, latest->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
+    image_barrier(command, latest->image, both, latest->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    image_barrier(command, depth.image, both, depth.layout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo zeta{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    zeta.imageView = stereo ? depth.eyes_view : depth.view;
+    zeta.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    zeta.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    zeta.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea.extent = extent;
+    rendering.layerCount = 1;
+    rendering.viewMask = stereo ? 3u : 0u;
+    rendering.pDepthAttachment = &zeta;
+    rendering.pStencilAttachment = &zeta;
+    ctx->CmdBeginRendering(command, &rendering);
+    const VkViewport viewport{0, 0, static_cast<f32>(extent.width), static_cast<f32>(extent.height), 0, 1};
+    vkCmdSetViewport(command, 0, 1, &viewport);
+    vkCmdSetScissor(command, 0, 1, &rendering.renderArea);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_form_pipeline[(latest->floating ? 1 : 0) | (depth.z24 ? 0 : 2)]);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
+    vkCmdDraw(command, 3, 1, 0, 0);
+    ctx->CmdEndRendering(command);
+    depth.written = latest->written;
 }
 
 NVxx_renderer::gpu_surface *NVxx_renderer::colour_over_zeta(depth_target &depth) {
@@ -1944,6 +1993,7 @@ void NVxx_renderer::render_scale_now() {
         depth.z24 = was.z24;
         depth.floating = was.floating;
         depth.under_colour = was.under_colour;
+        depth.two_forms = was.two_forms;
         depth.width = was.width;
         depth.height = was.height;
         depth.written = was.written;

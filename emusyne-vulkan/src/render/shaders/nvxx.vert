@@ -332,7 +332,8 @@ void main() {
     if (gl_ViewIndex == 1 && pc.eye_shift != 0.0)
         gl_Position.x += side * pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) / w;
 #endif
-    const float q = 1.0 / w;
+    // Without texture perspective (CONTROL0) everything runs straight across the screen.
+    const float q = (pc.flags & 0x4000000u) != 0u ? 1.0 : 1.0 / w;
     v_q = q;
 #ifdef NVXX_W_PLANE
     v_plane = vec3(gl_Position.xy / gl_Position.w * w, w);
@@ -340,8 +341,11 @@ void main() {
     // Points take SET_POINT_SIZE, a POINT polygon mode's too, or with SET_POINT_PARAMS_ENABLE the
     // transform's size for the vertex.
     gl_PointSize = (pc.flags & 128u) != 0u ? max(1.0, transformed[at + 8u].x * pc.point_size) : pc.point_size;
-    v_diffuse_flat = transformed[at + 1u];
-    v_specular_flat = transformed[at + 2u];
+    // A flat quad's first half has the quad's first vertex, whose color is the quad's last one's, three on
+    // (NVxx::flat_quads::in_order; bit 28: the draw's first vertex is an odd one of the batch's).
+    const uint flat_at = (pc.flags & 0x8000000u) != 0u && ((record ^ pc.flags >> 28) & 1u) == 0u ? at + 27u : at;
+    v_diffuse_flat = transformed[flat_at + 1u];
+    v_specular_flat = transformed[flat_at + 2u];
     // Such a rectangle's pixels, first and past the last, for its fragments (nvxx_stage.glsl), which read this color flat
     // shaded only.
     if ((pc.flags & 0x800010u) == 0x800000u) v_specular_flat = quad;

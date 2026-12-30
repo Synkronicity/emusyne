@@ -464,6 +464,8 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
                     in.bytes(&draw.rs, offsetof(decltype(draw.rs), color_space_convert));                \
                 } else in.pod(draw.rs);                                                                  \
                 if (version < 8) { u32 poly_smooth = 0; in.pod(poly_smooth); }                           \
+            } else if constexpr (std::is_same_v<decltype(draw.field), decltype(draw.raster)>) {          \
+                in.bytes(&draw.raster, version < 12 ? offsetof(decltype(draw.raster), affine) : sizeof draw.raster); \
             } else in.pod(draw.field);
             NVXX_DRAW_VALUES(NVXX_READ)
 #undef NVXX_READ
