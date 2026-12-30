@@ -533,8 +533,10 @@ void core::set_frame_rate(u32 hz) {
 
 void core::take_display_sync() {
     const u64 num = frame_hz == 50 ? 50 : 60000, den = frame_hz == 50 ? 1 : 1001;
-    u64 length = static_cast<u64>(static_cast<unsigned __int128>(display_sync_period_ns.load(std::memory_order_relaxed)) *
-                                  timing_hz / 1'000'000'000u);
+    // Fast forward: no refresh of the display is one of the machine's.
+    const u64 period_ns = dynamic.enabled && clock_speed_request.load(std::memory_order_relaxed) != 100
+                              ? 0 : display_sync_period_ns.load(std::memory_order_relaxed);
+    u64 length = static_cast<u64>(static_cast<unsigned __int128>(period_ns) * timing_hz / 1'000'000'000u);
     if ((length > frame_cycles ? length - frame_cycles : frame_cycles - length) * 100 > frame_cycles) length = 0;
     // Windows' compositor reports its refresh period a counter tick (0.1 us) apart from read to read.
     if (length && synced_frame_cycles &&
@@ -577,6 +579,37 @@ void core::encoder_written(u8 reg) {
     if (hz != frame_hz) set_frame_rate(hz);
 }
 
+// A second of the machine's time is this many of the host counter's ticks; what is measured in the host's own time
+// (work worth noting, a suspension) keeps its length at any speed.
+void core::configure_dynamic_clock() {
+    auto &clock = dynamic.clock;
+    const u64 host_hz = dynamic.host.counter_hz;
+    clock.configure(host_hz * 100 / clock_speed.load(std::memory_order_relaxed), timing_hz, frame_cycles, timing_hz, frame_cycles);
+    clock.host_work_min = host_hz / 4000;
+    clock.suspend_limit = host_hz / 2;
+}
+
+// A game that never waits gains nothing from a clock faster than the host runs it: it would only miss more of its own
+// frames. So past twice real time the speed follows the share of the host's time the machine spent waiting.
+u32 core::next_clock_speed() {
+    constexpr u32 least = 200, trial_frames = 30;
+    const u32 most = clock_speed_request.load(std::memory_order_relaxed), now = clock_speed.load(std::memory_order_relaxed);
+    if (most <= least) return most;
+    const u64 counter = dynamic.host.counter(), waited = dynamic.pacer.hold_ticks + dynamic.idle_wait_ticks;
+    const auto begin_trial = [&] { speed_trial = {counter, waited, 0}; };
+    if (now < least) {
+        begin_trial();
+        return least;
+    }
+    if (now > most) return most;
+    if (++speed_trial.frames < trial_frames) return now;
+    const u64 took = counter - speed_trial.began, idle = waited - speed_trial.waited;
+    begin_trial();
+    if (idle * 10 > took * 4) return std::min(most, now + now / 4);
+    if (idle * 10 < took) return std::max(least, now - now / 5);
+    return now;
+}
+
 void core::dynamic_resume() {
     if (!dynamic.enabled || dynamic.live) return;
     if (!dynamic.host.ready()) {
@@ -586,16 +619,21 @@ void core::dynamic_resume() {
     const u64 counter = dynamic.host.counter();
     auto &clock = dynamic.clock;
     const bool resumed = play_signaled.exchange(false, std::memory_order_acq_rel);
-    // The encoder's frame rate changed (set_frame_rate): the clock's frames follow from here.
-    const bool reframed = clock.anchored && clock.board_frame != frame_cycles;
+    // The encoder's frame rate changed (set_frame_rate), or the clock's speed: the clock follows from here.
+    const u32 speed = next_clock_speed();
+    const bool reframed = clock.anchored && (clock.board_frame != frame_cycles || speed != clock_speed.load(std::memory_order_relaxed));
     if (!clock.anchored) {
-        clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, timing_hz, frame_cycles);
+        clock_speed.store(speed, std::memory_order_relaxed);
+        configure_dynamic_clock();
         dynamic.pacer.nominal_hz = cpu_tick_hz;
         clock.anchor(counter, master_cycles);
         dynamic_refresh_tsc();
     } else if (resumed || reframed) {
         const u64 board = std::max(master_cycles, board_at(resumed ? dynamic.suspend_counter : counter));
-        if (reframed) clock.configure(dynamic.host.counter_hz, timing_hz, frame_cycles, timing_hz, frame_cycles);
+        if (reframed) {
+            clock_speed.store(speed, std::memory_order_relaxed);
+            configure_dynamic_clock();
+        }
         clock.anchor(counter, board);
         dynamic_refresh_tsc();
         if (resumed) dynamic.slips++;

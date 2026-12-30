@@ -3397,7 +3397,8 @@ u64 imgui_emusyne_app::xbox_frame_period_ns() const
 {
 #if EMUSYNE_HAS_CORE(xbox)
     if (fsys && fsys->sys && which == jsm::systems::XBOX) {
-        const double fps = static_cast<const XBOX::core *>(fsys->sys)->pios.display.display.fps;
+        const auto &xbox = *static_cast<const XBOX::core *>(fsys->sys);
+        const double fps = xbox.pios.display.display.fps * xbox.clock_speed.load(std::memory_order_relaxed) / 100;
         return fps > 1 ? u64(1e9 / fps) : 0;
     }
 #endif
@@ -20437,10 +20438,9 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // (detected by the fsys pointer change, handled at the top of
         //  this block — just zero the statics defensively here too)
         u32 ff_speed    = (u32)settings.effective_ff_speed(core_key);
-        // No fast forward for a system whose time is the host's (the Xbox in HLE timing), nor online on any clock: the
-        // match runs in real time. Online the hotkey's press says so.
+        // No fast forward online: the match runs in real time. The hotkey's press says so.
         const bool ff_online = online();
-        const bool ff_allowed = (!fsys->sys || fsys->sys->can_fast_forward()) && !ff_online;
+        const bool ff_allowed = !ff_online;
         const bool ff_toggled = !suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward_toggle);
         if (ff_online && (ff_toggled || (!suppress_kbd_hotkeys && hotkey_state.pressed(hotkey::fast_forward))))
             online_notice(online_no_fast_forward);
@@ -20451,6 +20451,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // Held or on: everything below that asks whether the game is fast-forwarding.
         bool ff_held    = ff_allowed && (ff_latched_for || (!suppress_kbd_hotkeys && hotkey_state.held(hotkey::fast_forward)));
         u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
+        if (fsys->sys) fsys->sys->set_clock_speed(ff_held ? std::max(ff_speed, 100u) : 100u);
 
         // Feed the RTC PIO this frame's wall-clock and apply boot/fast-forward (re)seeding before
         // the core runs (the GUI renders + edits the PIO, then finish_frame lets the core consume).

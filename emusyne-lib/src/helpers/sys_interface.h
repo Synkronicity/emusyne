@@ -198,9 +198,9 @@ public:
     virtual void play() {};
     virtual void pause() {};
     virtual void stop() {};
-    // Fast forward: false while the system's time follows the host's clock (it would go no faster for not being
-    // paced). Read from the frontend's thread.
-    [[nodiscard]] virtual bool can_fast_forward() const { return true; }
+    // Fast forward for a system whose time follows the host's clock, which goes no faster for not being paced: its
+    // clock at percent of the host's from its next frame on, 100 as it ends. From the frontend's thread.
+    virtual void set_clock_speed(u32 /*percent*/) {}
     // The host time the machine has spent waiting for its clock (held to it, idle until an event, parked in a wait
     // loop), a running total in nanoseconds: a frontend's time for a frame less what this grew by is the machine's
     // work. Read from the thread that runs the machine.

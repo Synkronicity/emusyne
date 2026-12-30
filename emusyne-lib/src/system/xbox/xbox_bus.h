@@ -549,9 +549,20 @@ struct core final : jsm_system {
     std::atomic<u32> timing_generation{};
     void option_changed(const char *key, i32 value) override;
     void option_for_launch(const char *key, i32 value) override;
-    // HLE timing: the game's time is the host's, so there is no fast forward.
     std::atomic<bool> real_time_clock{};
-    [[nodiscard]] bool can_fast_forward() const override { return !real_time_clock.load(std::memory_order_relaxed); }
+    // HLE timing's fast forward: the machine's time runs at clock_speed percent of the host's. The request is the most
+    // it may be: twice real time at once, more as long as the host has time to spare (next_clock_speed).
+    std::atomic<u32> clock_speed_request{100};
+    std::atomic<u32> clock_speed{100};
+    struct {
+        u64 began{}, waited{};
+        u32 frames{};
+    } speed_trial;
+    [[nodiscard]] u32 next_clock_speed();
+    void set_clock_speed(u32 percent) override {
+        clock_speed_request.store(percent ? percent : 100, std::memory_order_relaxed);
+    }
+    void configure_dynamic_clock();
     [[nodiscard]] bool before_first_frame() const { return !frames && !cpu_ticks; }
     void apply_timing_request();
     // The SMC's power command, 02h: a reset or power cycle restarts the machine.
