@@ -357,8 +357,11 @@ void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, 
     }
     const u32 vertex_slots = c.vs ? c.vs->fetch_slots : 0, pixel_slots = c.ps ? c.ps->fetch_slots : 0;
     fetch_fast_of(c.fetch.data(), k + FETCH_FAST_AT, vertex_slots | pixel_slots, vertex_slots | (nudged ? pixel_slots : 0));
-    std::memcpy(k + VERTEX_BASE_AT, vertex_base, 96 * 4);
-    std::memcpy(k + TEXTURE_BINDING_AT, binding, 32 * 4);
+    // (Sixteen slots at a time, those its fetch constants' parts hold: two parts of sixteen vertex slots, six of sixteen textures.)
+    for (u32 g = 0; g < 6; ++g)
+        if ((c.fetch_taken >> (2 * g)) & 3) std::memcpy(k + VERTEX_BASE_AT + 64 * g, vertex_base + 16 * g, 64);
+    for (u32 g = 0; g < 2; ++g)
+        if ((c.fetch_taken >> (6 * g)) & 0x3f) std::memcpy(k + TEXTURE_BINDING_AT + 64 * g, binding + 16 * g, 64);
     // (Above the alpha test's bits the depth target's format, for a pixel shader that rounds: xenos_rounded.)
     const u32 alpha[2] = {(c.reg(CTX::RB_COLORCONTROL) & 0xf) | ((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) << 4, c.reg(CTX::RB_ALPHA_REF)};
     std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
@@ -2231,7 +2234,8 @@ void xenos_renderer::teardown() {
     for (auto &[key, m] : modules) vkDestroyShaderModule(device, m, nullptr);
     modules.clear();
     for (auto &[key, s] : samplers) vkDestroySampler(device, s, nullptr);
-    samplers.clear();
+    samplers.clear(), samplers_recent.fill({});
+    free_buffer(quads_in_order), quads_in_order = {}, quads_in_order_count = 0;
     free_image(dummy_texture);
     free_buffer(dummy_vertices);
     if (take_counts[0] + take_counts[1] + take_counts[2] + take_counts[3])
@@ -4828,7 +4832,9 @@ VkSampler xenos_renderer::sampler(const u32 *fetch, bool nearest_only) {
         report_unmodelled("xenos renderer", "a 32-bit float texture filtered linearly where the device cannot: sampled nearest");
         key &= ~(0x1fu << 6);
     }
-    if (const auto found = samplers.find(key); found != samplers.end()) return found->second;
+    auto &recent = samplers_recent[(key ^ key >> 8 ^ key >> 16) & (samplers_recent.size() - 1)];
+    if (recent.second && recent.first == key) return recent.second;
+    if (const auto found = samplers.find(key); found != samplers.end()) return recent = {key, found->second}, found->second;
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = ((key >> 6) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     si.minFilter = ((key >> 8) & 3) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -6885,28 +6891,6 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         deferred_error.clear();
         return false;
     }
-    // The draws counted for occlusion queries (render_command::count), whose writes stand beside the commands.
-    std::vector<X::query_write> &zpd_writes = commands.queries;
-    std::vector<std::pair<u64, u64>> encodes_wanted; // kind::encode's ranges, given theirs at the batch's end
-    u32 counted = 0;
-    {
-        size_t kept = 0;
-        auto w = zpd_writes.begin();
-        for (size_t n = 0; n < commands.size(); ++n) {
-            commands.look_ahead(n);
-            for (; w != zpd_writes.end() && w->before <= n; ++w) w->before = static_cast<u32>(kept);
-            auto &c = commands[n];
-            if (c.what == X::render_command::kind::encode) {
-                encodes_wanted.emplace_back(c.export_begin, u64{c.export_begin} + c.export_bytes);
-                continue;
-            }
-            if (c.count) ++counted;
-            if (kept != n) commands.swap_places(kept, n);
-            ++kept;
-        }
-        for (; w != zpd_writes.end(); ++w) w->before = static_cast<u32>(kept);
-        commands.cut(kept);
-    }
     const auto t0 = job_times::clock::now();
     if (commands.size() > MAX_COMMANDS) {
         error = "xenos renderer: a batch of more commands than a batch holds";
@@ -6960,11 +6944,37 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         else last.made = ~u64{};
         return depth != nullptr;
     };
+    // The draws counted for occlusion queries (render_command::count), whose writes stand beside the commands.
+    std::vector<X::query_write> &zpd_writes = commands.queries;
+    std::vector<std::pair<u64, u64>> encodes_wanted; // kind::encode's ranges, given theirs at the batch's end
+    // What the batch holds, for those below who had each gone over the commands for it (a round over a batch's is ~2% of this
+    // thread's time in Red Dead Redemption's town: they are more than its caches hold).
+    u32 counted = 0, draws = 0, copying = 0;
+    u64 retired_seen = 0;
+    bool reads_exports = false;
     // The render targets first: making or growing one waits on its own submission.
-    for (const auto &c : commands) {
-        colors color{};
-        target *depth = nullptr;
-        if (!targets_of(c, color, depth)) return false;
+    {
+        size_t kept = 0;
+        auto w = zpd_writes.begin();
+        for (size_t n = 0; n < commands.size(); ++n) {
+            commands.look_ahead(n);
+            for (; w != zpd_writes.end() && w->before <= n; ++w) w->before = static_cast<u32>(kept);
+            auto &c = commands[n];
+            if (c.what == X::render_command::kind::encode) {
+                encodes_wanted.emplace_back(c.export_begin, u64{c.export_begin} + c.export_bytes);
+                continue;
+            }
+            counted += c.count, draws += c.what == X::render_command::kind::draw, copying += c.what == X::render_command::kind::resolve && c.copy;
+            retired_seen = std::max(retired_seen, c.retired_seen);
+            reads_exports |= c.what == X::render_command::kind::memory_export || !c.export_reads.empty() || !c.constant_reads.empty();
+            colors color{};
+            target *depth = nullptr;
+            if (!targets_of(c, color, depth)) return false;
+            if (kept != n) commands.swap_places(kept, n);
+            ++kept;
+        }
+        for (; w != zpd_writes.end(); ++w) w->before = static_cast<u32>(kept);
+        commands.cut(kept);
     }
     // The draws' new pipelines to the compile threads, the first draw's first.
     // (Those there already: known to the draws below, not looked for again.)
@@ -7079,12 +7089,18 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
 
     // Textures: each draw's, untiled into an image before the passes.
     struct bound_textures {
-        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images;
+        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images; // (`used` of them; a memory export's all)
         std::array<u32, 32> binding;
+        u32 used;
     };
     const std::unique_ptr<bound_textures[]> textures(new bound_textures[commands.size()]); // (each set as its command is come to)
     // The batch's texture sets, by what they hold.
-    std::vector<std::pair<std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS>, VkDescriptorSet>> texture_sets;
+    struct texture_set {
+        std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> images;
+        u32 used;
+        VkDescriptorSet set;
+    };
+    std::vector<texture_set> texture_sets;
     // Each set's index there, by a hash of what it holds (each draw had looked through them all, newest first, for one
     // holding its textures: ~3% of the render worker's thread in Red Dead Redemption's town).
     std::unordered_map<u64, size_t> texture_set_at;
@@ -7094,8 +7110,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // pair, so a draw whose vertices are a kept buffer an earlier draw bound binds that draw's set (each draw had allocated
     // and written its own: ~6% of the render worker's thread in Red Dead Redemption's town, MoltenVK's). The buffer's
     // blocks a power of two (the buffer pool's sizes), at least the batch's draws.
-    const u32 chunk_blocks = std::bit_ceil(std::max<u32>(
-        1, static_cast<u32>(std::ranges::count_if(commands, [](const auto &c) { return c.what == X::render_command::kind::draw; }))));
+    const u32 chunk_blocks = std::bit_ceil(std::max<u32>(1, draws));
     buffer constants_chunk{};
     u32 chunk_used = chunk_blocks;
     struct draw_set {
@@ -7104,14 +7119,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     };
     std::unordered_map<u64, draw_set> draw_sets;
     draw_sets.rehash(256);
-    const auto images_key = [](const std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> &images) {
+    const auto images_key = [](const std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> &images, u32 used) {
         u64 words[3 * TEXTURE_BINDINGS];
-        for (u32 i = 0; i < TEXTURE_BINDINGS; ++i) {
+        for (u32 i = 0; i < used; ++i) {
             words[3 * i] = reinterpret_cast<u64>(images[i].sampler);
             words[3 * i + 1] = reinterpret_cast<u64>(images[i].imageView);
             words[3 * i + 2] = images[i].imageLayout;
         }
-        return XXH3_64bits(words, sizeof words);
+        return XXH3_64bits_withSeed(words, 24 * size_t{used}, used);
     };
     VkSampler dummy_sampler = vk->sampler_nearest;
     // The textures the command processor dropped with a command, once that command's are bound
@@ -7262,9 +7277,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     const auto tr0 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
         auto &bound = textures[n];
-        bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        bound.used = 0;
         bound.binding.fill(0);
         const auto &c = commands[n];
+        if (c.what == X::render_command::kind::memory_export) bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         for (const auto &[from, to] : c.drop_kept)
             if (std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; })) ++walked_version;
         if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
@@ -7458,7 +7474,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             drop(c);
             continue;
         }
-        u32 used = 0;
+        u32 &used = bound.used;
         // The view a slot was bound, in the order its fetch constant gives, where the shader leaves that to it.
         const auto in_order = [&](u32 slot, u32 at) {
             const u32 *w = &c.fetch[6 * slot];
@@ -9363,7 +9379,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     };
     std::unordered_map<size_t, laid_block> laid_blocks;
     std::vector<std::vector<size_t>> gather_after; // by command + 1; 0: before the first
-    {
+    if (reads_exports) {
         std::vector<std::pair<u64, size_t>> exports; // this batch's, by serial
         for (size_t n = 0; n < commands.size(); ++n) {
             const auto &c = commands[n];
@@ -10645,7 +10661,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (recorder && recorder->recording() && batch_owner.get() == &commands) {
             if (kept_for_batch.empty()) kept_for_batch.push_back(batch_owner);
             const u32 *base = recorder->keep(vertex_base.data(), vertex_base.size()), *binding = recorder->keep(textures[n].binding.data(), 32);
-            recorder->put([k, base, binding, from = &c, gamma = gamma_as_linear, nudged = nudged_reads, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
+            const X::render_command *const soon = n + 2 < commands.size() ? &commands[n + 2] : nullptr, *const later = n + 5 < commands.size() ? &commands[n + 5] : nullptr;
+            recorder->put([k, base, binding, from = &c, soon, later, gamma = gamma_as_linear, nudged = nudged_reads, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
+                if (later) later->ahead_of_block();
+                if (soon) soon->ahead_constants();
                 write_constants(k, *from, base, binding, gamma, nudged);
                 vmaFlushAllocation(allocator, allocation, constants_at, CONSTANT_BYTES);
             });
@@ -10681,23 +10700,28 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         writes[1].pBufferInfo = &constant_info;
         u32 write_count = 2;
-        const auto &images = textures[n].images;
-        const auto same = [&images](const std::array<VkDescriptorImageInfo, TEXTURE_BINDINGS> &held) {
-            for (u32 i = 0; i < TEXTURE_BINDINGS; ++i)
+        auto &images = textures[n].images;
+        const u32 images_used = textures[n].used;
+        const auto same = [&images, images_used](const texture_set &of) {
+            const auto &held = of.images;
+            if (of.used != images_used) return false;
+            for (u32 i = 0; i < images_used; ++i)
                 if (held[i].sampler != images[i].sampler || held[i].imageView != images[i].imageView ||
                     held[i].imageLayout != images[i].imageLayout)
                     return false;
             return true;
         };
-        const u64 images_hash = images_key(images);
-        if (const auto at = texture_set_at.find(images_hash); at != texture_set_at.end() && same(texture_sets[at->second].first))
-            sets[1] = texture_sets[at->second].second;
+        const u64 images_hash = images_key(images, images_used);
+        if (const auto at = texture_set_at.find(images_hash); at != texture_set_at.end() && same(texture_sets[at->second]))
+            sets[1] = texture_sets[at->second].set;
         if (!sets[1]) {
             dai.pSetLayouts = &texture_set_layout;
             if (vkAllocateDescriptorSets(device, &dai, &sets[1]) != VK_SUCCESS)
                 return fail("xenos renderer: a draw's texture descriptor set");
             texture_set_at[images_hash] = texture_sets.size();
-            texture_sets.emplace_back(images, sets[1]);
+            // (The bindings none of its textures takes: black.)
+            std::fill(images.begin() + images_used, images.end(), VkDescriptorImageInfo{dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+            texture_sets.push_back({images, images_used, sets[1]});
             writes[2].dstSet = sets[1];
             writes[2].dstBinding = 0;
             writes[2].descriptorCount = TEXTURE_BINDINGS;
@@ -11200,13 +11224,29 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // indices made here (the capture took whole quads only).
         const bool quads = (c.initiator & 0x3f) == 13;
         const auto quad_indices = [&](const u32 *from, u32 n) -> bool {
+            static constexpr u32 corner[6] = {0, 1, 2, 0, 2, 3};
+            if (!from) { // their vertices in order: the same for every such draw, kept
+                if (n / 4 > quads_in_order_count) {
+                    if (quads_in_order.handle) made.buffers.push_back(std::exchange(quads_in_order, {}));
+                    const u32 quads_made = std::bit_ceil(std::max<u32>(n / 4, 4096));
+                    quads_in_order_count = 0;
+                    if (!make_buffer(VkDeviceSize{quads_made} * 6 * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, quads_in_order)) return false;
+                    auto *to = static_cast<u32 *>(quads_in_order.mapped);
+                    for (u32 q = 0; q < quads_made; ++q)
+                        for (u32 k = 0; k < 6; ++k) to[6 * q + k] = 4 * q + corner[k];
+                    vmaFlushAllocation(vk->allocator, quads_in_order.allocation, 0, VK_WHOLE_SIZE);
+                    quads_in_order_count = quads_made;
+                }
+                vkCmdBindIndexBuffer(cb, quads_in_order.handle, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cb, n / 4 * 6, 1, 0, 0, 0);
+                return true;
+            }
             buffer expanded;
             if (!make_buffer(VkDeviceSize{n / 4 * 6} * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, expanded)) return false;
             made.buffers.push_back(expanded);
             auto *to = static_cast<u32 *>(expanded.mapped);
-            static constexpr u32 corner[6] = {0, 1, 2, 0, 2, 3};
             for (u32 q = 0; q < n / 4; ++q)
-                for (u32 k = 0; k < 6; ++k) to[6 * q + k] = from ? from[4 * q + corner[k]] : 4 * q + corner[k];
+                for (u32 k = 0; k < 6; ++k) to[6 * q + k] = from[4 * q + corner[k]];
             vmaFlushAllocation(vk->allocator, expanded.allocation, 0, VK_WHOLE_SIZE);
             vkCmdBindIndexBuffer(cb, expanded.handle, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cb, n / 4 * 6, 1, 0, 0, 0);
@@ -11406,16 +11446,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     {
         // The copies whose every resolve the command processor counted retired when it recorded
         // this batch: no later draw reads them (freed once this batch retires).
-        u64 seen = 0;
-        for (const auto &c : commands) seen = std::max(seen, c.retired_seen);
         std::erase_if(export_outputs, [&](export_output &o) {
-            if (o.serial > seen) return false;
+            if (o.serial > retired_seen) return false;
             made.buffers.push_back(o.data);
             return true;
         });
         // (Kept on the GPU, a copy goes only at release_kept.)
         std::erase_if(memories, [&](auto &entry) {
-            if (entry.second.kept || !entry.second.serial || entry.second.serial > seen) return false;
+            if (entry.second.kept || !entry.second.serial || entry.second.serial > retired_seen) return false;
             drop_encodes(made, entry.second);
             made.buffers.push_back(entry.second.bytes);
             return true;
@@ -11487,10 +11525,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     job_now.commands += static_cast<u32>(commands.size());
     slot.phases.clear();
     if (phase_pool) slot.phases.swap(phase_notes);
-    for (const auto &c : commands) {
-        slot.makeup[0] += c.what == X::render_command::kind::draw;
-        slot.makeup[1] += c.what == X::render_command::kind::resolve && c.copy;
-    }
+    slot.makeup[0] += draws, slot.makeup[1] += copying;
     slot.draw_keys.clear();
     if (queries)
         for (const auto &c : commands) {

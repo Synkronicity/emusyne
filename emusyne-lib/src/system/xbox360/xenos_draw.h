@@ -641,7 +641,6 @@ struct render_command : command_slots, command_registers, command_fields {
     void ahead() const {
         ask(&context, sizeof context);
         for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
-        ask(&loops, sizeof loops);
         for (u32 w = 0; w < 3; ++w)
             if (vertex_slots[w])
                 for (const u32 n : {32 * w + static_cast<u32>(std::countr_zero(vertex_slots[w])), 32 * w + 31 - static_cast<u32>(std::countl_zero(vertex_slots[w]))})
@@ -654,8 +653,17 @@ struct render_command : command_slots, command_registers, command_fields {
                                                                           &texture_overlay_begin[n], &texture_overlay_end[n]})
                     __builtin_prefetch(at);
         }
-        ask(alu.data(), std::min<size_t>(4 * alu.size(), 1024));
         if (!memory.empty()) __builtin_prefetch(memory.data());
+    }
+    // For whoever writes a draw's constants block (by the renderer's commands' thread, long after they were captured and on another
+    // core than the one that goes through the rest): first its fields, a few draws later the constants they point at.
+    void ahead_of_block() const {
+        ask(&context, sizeof context), ask(&loops, sizeof loops);
+        __builtin_prefetch(&fetch_taken), __builtin_prefetch(&alu), __builtin_prefetch(&vs_met);
+    }
+    void ahead_constants() const {
+        for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
+        ask(alu.data(), std::min<size_t>(4 * alu.size(), 1024));
     }
     // For the capture: what it writes of any draw.
     void ahead_to_write() const {

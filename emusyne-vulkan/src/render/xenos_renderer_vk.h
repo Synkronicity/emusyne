@@ -1723,6 +1723,10 @@ private:
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;
+    std::array<std::pair<u32, VkSampler>, 256> samplers_recent{}; // (asked for several times a draw)
+    // The indices of quads drawn in their vertices' order, two triangles each: one buffer for every such draw, for so many.
+    buffer quads_in_order{};
+    u32 quads_in_order_count{};
     std::map<u64, target> targets;
     // EDRAM is one memory of 2048 tiles (5120 bytes each: 80x16 samples of 32 bits), and every
     // target is a view of it from its base: targets at overlapping tiles alias. Here each target
