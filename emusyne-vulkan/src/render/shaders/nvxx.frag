@@ -608,13 +608,13 @@ void main(){
     // neighbours outside the triangle, whose depth can be anything (Intel's), and one culled before its texture
     // coordinates are used leaves the pixel a level at random (Tomb Raider: Legend's and Kung Fu Chaos's edges).
     // Where the rasteriser clips nothing by depth (range_by_pixel), the pixel's own z, v_line, for a gl_FragCoord.z that
-    // may come clamped; a w-buffer's draws, whose range is of w, stay between the near and far planes by it too, as
-    // the rasteriser's clip kept them (Brothers in Arms: Earned in Blood, a wall between the eye and the near plane).
+    // may come clamped; a w-buffer's draws, whose range is of w, stay behind the near plane by it too (Brothers in Arms: Earned
+    // in Blood, a wall between the eye and the near plane), and are drawn past the far one.
     const bool by_pixel=(pc.flags&0x400000u)!=0u;
 #ifdef NVXX_WRITES_DEPTH
     if(by_pixel&&(pc.flags&4u)!=0u){
         const float unit=1.0/pc.depth_scale;
-        culled=depth<pc.clip_min||depth>pc.clip_max||v_line<-unit||v_line>1.0+max(unit,9.5367431640625e-7);
+        culled=depth<pc.clip_min||depth>pc.clip_max||v_line<-unit;
     }else
 #endif
     {

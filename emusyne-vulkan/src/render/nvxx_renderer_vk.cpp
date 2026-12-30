@@ -1642,7 +1642,8 @@ void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_captur
         // Culled a unit past either end, or a part in 2^20 of it, 16 units at the end of 24 bits: the card's own w-buffer
         // keeps to about that (probe v40), and a host's rounding carries a depth drawn on the last unit a few past it (2002
         // FIFA World Cup's menus by w, The Cat in the Hat's clouds by z).
-        const auto slack = [](f32 end) { return std::max(1.f, end * 0x1p-20f); };
+        // A w is finer than a unit: Group S Challenge's range is 0.64 to 512.
+        const auto slack = [&](f32 end) { return std::max(state.w_buffer ? 0.f : 1.f, end * 0x1p-20f); };
         push.clip_min = (low - slack(low)) / scale;
         push.clip_max = (high + slack(high)) / scale;
         push.flags = state.w_buffer || state.depth_clamp == 2 || low > 0.f || high < scale ? 1u : 0u;
@@ -1650,7 +1651,7 @@ void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_captur
     if (state.w_buffer) push.flags |= 4u;
     push.flags |= through_w;
     // By the pixel's own z, unless the clip range reaches past the buffer, where depth is kept and clamped.
-    if (range_by_pixel && state.depth_clamp == 2 && !clip_past_buffer(draw)) push.flags |= 0x400000u;
+    if ((range_by_pixel || state.w_buffer) && state.depth_clamp == 2 && !clip_past_buffer(draw)) push.flags |= 0x400000u;
 }
 
 NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_gpu &state) {
@@ -1922,7 +1923,7 @@ void NVxx_renderer::look_ahead(std::vector<pipeline_compiler::job> &jobs) {
         NVxx::graphics::render_state_t state = draw.command->rs;
         if ((state.blend_equation & signed_equation) || (shows_both_faces(state) && state.front_polygon_mode != state.back_polygon_mode))
             continue;
-        if (!state.depth_clamp && ((range_by_pixel && draw.assembly != topology::line_quads) || clip_past_buffer(*draw.command)))
+        if (!state.depth_clamp && (((range_by_pixel || state.w_buffer) && draw.assembly != topology::line_quads) || clip_past_buffer(*draw.command)))
             state.depth_clamp = 2;
         const fragment_words fragment = fragment_words_of((*recording.states)[draw.state_index]);
         const specialized_key key{generic_key(state, draw.assembly, NVxx::target_blend::none, true), fragment};
@@ -4168,7 +4169,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
-            if (!command.rs.depth_clamp && ((range_by_pixel && draw.assembly != topology::line_quads) || clip_past_buffer(command)))
+            if (!command.rs.depth_clamp && (((range_by_pixel || command.rs.w_buffer) && draw.assembly != topology::line_quads) || clip_past_buffer(command)))
                 passes[0].rs.depth_clamp = 2;
             u32 pass_count = 1;
             const bool two_sided = odd && draw.back_records;
