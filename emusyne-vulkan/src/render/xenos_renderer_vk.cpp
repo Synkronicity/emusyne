@@ -1,6 +1,7 @@
 #include "render/xenos_renderer_vk.h"
 
 #ifdef JSM_VULKAN
+#include <cstdarg>
 #include <algorithm>
 #include <bit>
 #include <atomic>
@@ -2731,21 +2732,32 @@ struct job_times {
     u64 jobs{}, commands{}, resolves{};
     using clock = std::chrono::steady_clock;
     static double ms(clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+    // (In one write: on the render thread, some hundred lines each written by itself took it 60 to 130 ms on Windows, every 500 jobs.)
+    std::string report;
+    void say(const char *format, ...) __attribute__((format(printf, 2, 3))) {
+        char line[1024];
+        va_list args;
+        va_start(args, format);
+        const int n = std::vsnprintf(line, sizeof line, format, args);
+        va_end(args);
+        if (n > 0) report.append(line, std::min<size_t>(static_cast<size_t>(n), sizeof line - 1));
+    }
     void print() {
+        report.clear();
         if (each && !by_shader.empty()) {
             std::vector<std::pair<std::pair<u64, u64>, shader_time>> v(by_shader.begin(), by_shader.end());
             std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
             double all = 0;
             for (const auto &e : v) all += e.second.ms;
-            std::fprintf(stderr, "[xenos draw times] draws' GPU time %.0f ms since the last, by shaders (pixel, vertex):\n", all);
+            say("[xenos draw times] draws' GPU time %.0f ms since the last, by shaders (pixel, vertex):\n", all);
             for (size_t i = 0; i < v.size() && i < 12; ++i)
-                std::fprintf(stderr, "[xenos draw times]   ps %016llx (%u words) vs %016llx: %.1f ms in %llu draws (%.3f ms each, the longest %.3f)\n",
+                say("[xenos draw times]   ps %016llx (%u words) vs %016llx: %.1f ms in %llu draws (%.3f ms each, the longest %.3f)\n",
                              static_cast<unsigned long long>(v[i].first.first), v[i].second.ps_words,
                              static_cast<unsigned long long>(v[i].first.second), v[i].second.ms,
                              static_cast<unsigned long long>(v[i].second.n), v[i].second.ms / std::max<u64>(1, v[i].second.n), v[i].second.longest);
             by_shader.clear();
         }
-        std::fprintf(stderr, "[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms (textures %.0f, passes and draws %.0f), submit %.0f ms, fence waits %.0f ms, readback %.0f ms, empty submits %.0f ms; "
+        say("[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms (textures %.0f, passes and draws %.0f), submit %.0f ms, fence waits %.0f ms, readback %.0f ms, empty submits %.0f ms; "
                      "GPU: uploads %.0f ms, %llu draws %.0f ms, resolves %.0f ms, clears %.0f ms; EDRAM copy regions %llu\n",
                      (unsigned long long)jobs, (unsigned long long)commands, (unsigned long long)resolves, targets, record, rec_textures, rec_draws, gpu, waited, readback, empty_ms,
                      uploads_gpu, (unsigned long long)draws, draws_gpu, resolves_gpu, clears_gpu, (unsigned long long)edram_copies);
@@ -2753,25 +2765,25 @@ struct job_times {
             const auto now = clock::now();
             if (last_print.set) {
                 const double wall = ms(last_print.at, now), busy = batches_gpu - batches_gpu_printed;
-                std::fprintf(stderr, "[xenos times] the GPU busy %.0f ms of the last %.0f ms (%.0f%%)\n", busy, wall, wall > 0 ? 100.0 * busy / wall : 0.0);
+                say("[xenos times] the GPU busy %.0f ms of the last %.0f ms (%.0f%%)\n", busy, wall, wall > 0 ? 100.0 * busy / wall : 0.0);
             }
             last_print = {now, true};
             batches_gpu_printed = batches_gpu;
         }
         if (phases) {
             static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "copies into resolves' pictures and buffers", "encodes", "decodes", "uploads"};
-            std::fprintf(stderr, "[xenos phases] GPU by kind since the last:");
-            for (u32 k = 0; k < 8; ++k) std::fprintf(stderr, " %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
-            std::fprintf(stderr, "; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu, "
+            say("[xenos phases] GPU by kind since the last:");
+            for (u32 k = 0; k < 8; ++k) say(" %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
+            say("; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu, "
                          "a part's end %llu\n",
                          (unsigned long long)pass_ends[0], (unsigned long long)pass_ends[1], (unsigned long long)pass_ends[2],
                          (unsigned long long)pass_ends[3], (unsigned long long)pass_ends[4], (unsigned long long)pass_ends[5]);
             pass_ends.fill(0);
-            std::fprintf(stderr, "[xenos phases]   decodes from a resolve's GPU copy: %llu, %llu of them a key an earlier batch decoded\n",
+            say("[xenos phases]   decodes from a resolve's GPU copy: %llu, %llu of them a key an earlier batch decoded\n",
                          (unsigned long long)decodes_n, (unsigned long long)decodes_repeat);
             if (census_on) {
                 const auto &k = census_counts;
-                std::fprintf(stderr, "[xenos encode census] encodes %llu, kept %llu, kept and replaced unread %llu; reads: decodes %llu, display %llu, releases %llu\n",
+                say("[xenos encode census] encodes %llu, kept %llu, kept and replaced unread %llu; reads: decodes %llu, display %llu, releases %llu\n",
                              (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)k[3],
                              (unsigned long long)k[4], (unsigned long long)k[5]);
             }
@@ -2780,11 +2792,11 @@ struct job_times {
                 std::vector<std::pair<u64, std::tuple<u32, u32, u32, u32>>> by;
                 for (const auto &[k, n] : decode_shapes) by.emplace_back(n, k);
                 std::sort(by.rbegin(), by.rend());
-                std::fprintf(stderr, "[xenos phases]   their shapes (format width x height, tiled):");
+                say("[xenos phases]   their shapes (format width x height, tiled):");
                 for (size_t i = 0; i < by.size() && i < 10; ++i)
-                    std::fprintf(stderr, " %u %ux%u%s %llu;", std::get<0>(by[i].second), std::get<1>(by[i].second), std::get<2>(by[i].second),
+                    say(" %u %ux%u%s %llu;", std::get<0>(by[i].second), std::get<1>(by[i].second), std::get<2>(by[i].second),
                                  std::get<3>(by[i].second) ? " t" : "", (unsigned long long)by[i].first);
-                std::fprintf(stderr, "\n");
+                say("\n");
                 decode_shapes.clear();
             }
             std::vector<std::pair<double, std::tuple<u32, u32, u32, u32, u32>>> top;
@@ -2794,7 +2806,7 @@ struct job_times {
                 const auto &[w, h, samples, formats, draws] = top[i].second;
                 const auto &v = pass_ms[top[i].second];
                 static const char *what[] = {"pass", "clear", "EDRAM copy into"};
-                std::fprintf(stderr, "[xenos phases]   %s %ux%u x%u formats %08x, %u %s: %.1f ms in %llu (%.3f ms each)\n", what[std::min(w >> 16, 2u)],
+                say("[xenos phases]   %s %ux%u x%u formats %08x, %u %s: %.1f ms in %llu (%.3f ms each)\n", what[std::min(w >> 16, 2u)],
                              w & 0xffff, h, samples, formats, draws, w >> 16 == 2 ? "regions" : "draws", v.first, (unsigned long long)v.second,
                              v.first / double(v.second));
             }
@@ -2802,6 +2814,7 @@ struct job_times {
             phase_n.fill(0);
             pass_ms.clear();
         }
+        std::fwrite(report.data(), 1, report.size(), stderr);
     }
 } times;
 // At teardown: the jobs since the last report (every 500), so a replay's few are reported too (a benchmark).
