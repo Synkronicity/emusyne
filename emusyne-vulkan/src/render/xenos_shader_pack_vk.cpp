@@ -312,8 +312,14 @@ struct xenos_renderer::shader_pack {
     // threads at once, was compiled three times: 64 of 196 s of work in a first start of Rise of the Tomb Raider.
     std::unordered_set<u64> compiling, compiled;
     static std::array<u64, 2> programs_of(const job &j) {
-        if (j.which != WHOLE || j.interp) return {};
+        if (j.which != WHOLE) return {};
         const recipe &r = j.r;
+        // The interpreter's: its vertex shader's size, and its pixel shader's with what that is compiled for.
+        if (j.interp) {
+            u64 pixel = 0xcbf29ce484222325ull;
+            for (const u32 v : {r.param_gen, r.depth_export, export_group(r.color[0]), export_group(r.color[1]), export_group(r.color[2]), export_group(r.color[3])}) pixel = (pixel ^ v) * 0x100000001b3ull;
+            return {u64{0x56530000u} << 32 | (r.prim == 8 ? 8 : r.interpolators) + 1, pixel | 1};
+        }
         return {r.ps ? module_key(r.ps, r.interpolators, r.param_gen, r.depth_export, r.fetches, r.ps_guards) : 0,
                 r.vs ? module_key(r.vs, r.prim == 8, 0, r.depth_export & GUARDS_KNOWN, {}, r.vs_guards) : 0};
     }
@@ -333,6 +339,20 @@ struct xenos_renderer::shader_pack {
                 break;
             }
         return best ? pick::TAKE : any ? pick::WAIT : pick::NONE;
+    }
+    // The same of those the machine waits for before it starts (interp_waiting), in their order.
+    pick next_opening(size_t &from, size_t &at) const {
+        bool any = false;
+        for (size_t k = 0; k < queues.size(); ++k)
+            for (size_t n = 0; n < queues[k].size(); ++n) {
+                const job &j = queues[k][n];
+                if (!j.opening || !j.interp || !pending.contains(j.key)) continue;
+                any = true;
+                if (std::ranges::any_of(programs_of(j), [&](u64 key) { return key && compiling.contains(key); })) continue;
+                from = k, at = n;
+                return pick::TAKE;
+            }
+        return any ? pick::WAIT : pick::NONE;
     }
     bool shared_cache{}; // every thread's caches[] is the one
     std::unordered_set<u64> pending, building;
@@ -639,6 +659,14 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                 if (shared_cache && !wanted.empty() && take_wanted(from, at)) {
                     queues[from][at].ahead = true, queues[from][at].spare = false;
                     break;
+                }
+                if (weighed && shared_cache && interp_waiting) {
+                    const pick next = next_opening(from, at);
+                    if (next == pick::TAKE) break;
+                    if (next == pick::WAIT) {
+                        changed.wait_for(held, std::chrono::seconds(5));
+                        continue;
+                    }
                 }
                 if (weighed && shared_cache) {
                     const pick next = next_weighed(which, from, at);

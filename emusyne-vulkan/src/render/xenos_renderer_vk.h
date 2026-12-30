@@ -868,10 +868,24 @@ private:
     // A recipe as the interpreter's pipeline is keyed: its state alone (the shaders, their inputs and
     // the kills left to the steps and push constants), what is dynamic left out.
     // `sizes`: the vertex's and the pixel shader's build.
+    // What a driver compiles a pixel shader anew for: how many targets there are and, by AMD's on Windows, which of these groups
+    // each one's format is of; not blending, samples or masks (left to the draw). 0.8 to 1.7 s each time for the interpreter's.
+    [[nodiscard]] static u32 export_group(u32 format) {
+        return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? u32{VK_FORMAT_R16G16B16A16_SFLOAT} : format;
+    }
+    // The targets the interpreter's small pixel shaders are built for: six in seven of the states games were seen to draw with. For
+    // the others the one that runs every program, two to four times slower: three sizes for each of 21 kinds of targets were most of
+    // the 27 s a first start stood before the machine.
+    [[nodiscard]] static bool sized_targets(const recipe &r) {
+        u32 targets = 0, common = 0, wide = 0;
+        for (const u32 format : r.color) targets += format != 0, common += export_group(format) == VK_FORMAT_R16G16B16A16_SFLOAT, wide += format == VK_FORMAT_R16G16B16A16_UNORM || format == VK_FORMAT_R32G32B32A32_SFLOAT;
+        if (r.depth_export & 1) return false;
+        return (targets == 1 && (common || (wide && !r.depth_export))) || (targets == 2 && common == 2 && !r.depth_export);
+    }
     [[nodiscard]] recipe interp_recipe(recipe r, std::array<u32, 2> sizes = {}) const {
         r.vs = r.ps = 0;
-        r.interpolators = r.prim == 8 ? u32{xenos_interpreter::ANY} : sizes[0], r.param_gen = sizes[1];
         r.depth_export = r.depth_export & ROUNDS_DEPTH ? ROUNDS_DEPTH : r.depth_export & 1; // (the rounding one takes a depth of the shader's own too)
+        r.interpolators = r.prim == 8 ? u32{xenos_interpreter::ANY} : sizes[0], r.param_gen = sized_targets(r) ? sizes[1] : u32{xenos_interpreter::ANY};
         r.fetches = {};
         r.vs_guards = r.ps_guards = 0;
         if (interp_dynamic) {
