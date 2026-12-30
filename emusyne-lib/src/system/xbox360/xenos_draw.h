@@ -109,6 +109,7 @@ struct shader {
     mutable u64 fetch_index_met{};
     mutable bool fetch_index_known{};
     mutable std::vector<struct fetch_index> fetch_index;
+    mutable std::vector<struct index_term> index_terms; // (BY_TERM's)
     u64 hash{};
 };
 // How a vertex fetch's index is known, for the part of its buffer a draw can reach.
@@ -131,16 +132,46 @@ struct shader {
 //    (mul r0.yz, r0.xxxx, c255.xxyy, then three fetches by r0.y), each draw's fetch constant pointing at its records in
 //    a 512 KB buffer with what is left of the buffer as its size: 40 records wanted, up to 512 KB copied, 80 times a
 //    picture (623 MB a second in its first scene).
-//  - BY_OTHER: not known (other arithmetic, a float, a fetch in a loop): the buffer whole.
-enum : u8 { FETCH_BY_VERTEX, FETCH_BY_FLAG, FETCH_BY_FETCHED, FETCH_BY_OTHER, FETCH_BY_SCALED };
+//  - BY_TERM: other arithmetic on the vertex's own index, comparisons and float constants (index_term): between the bounds
+//    index_ranges works out for the draw. Saints Row: Gat out of Hell (and IV) draws many of a mesh at once: the instance is
+//    trunc((index + 0.5) * (1 / vertices)), the vertex what is left of it (index - instance * vertices), and its instances'
+//    records and the scene's particles lie in rings of 0.5 and 5 MB whose fetch constants reach to their ends. Taken whole,
+//    a picture's thousand draws copied 1 GB, a third of the command processor's thread's 70 ms.
+//  - BY_OTHER: not known (a value fetched as a float, a fetch in a loop, a constant by a0 or aL): the buffer whole.
+enum : u8 { FETCH_BY_VERTEX, FETCH_BY_FLAG, FETCH_BY_FETCHED, FETCH_BY_OTHER, FETCH_BY_SCALED, FETCH_BY_TERM };
 struct fetch_index {
     u8 kind{FETCH_BY_OTHER};
     u8 component{}; // BY_FETCHED: which of the earlier fetch's own components (0 x to 3 w); BY_SCALED: which of the constant's
-    u16 from{};     // BY_FETCHED: that fetch's number among the program's vertex fetches; BY_SCALED: the constant's number
+    u16 from{};     // BY_FETCHED: that fetch's number among the program's vertex fetches; BY_SCALED: the constant's number; BY_TERM: its term
     bool operator==(const fetch_index &) const = default;
 };
+// A value a fetch's index is made of: the vertex's own index, a flag (0 to 1), a constant's component, or an operation on
+// earlier terms.
+struct index_term {
+    enum class op : u8 { INDEX, FLAG, CONSTANT, ADD, MUL, MAD, MAX, MIN, FLOOR, TRUNC, EITHER } what{};
+    struct operand {
+        u8 at{}; // the term
+        bool negate{}, absolute{};
+        bool operator==(const operand &) const = default;
+    };
+    std::array<operand, 3> in{};
+    bool clamp{};   // to 0..1
+    u8 component{}; // CONSTANT's
+    u16 constant{};
+    bool operator==(const index_term &) const = default;
+};
+// A term's bounds over a draw's vertices, and the same about a line through them (value = slope * index + rest), which keeps
+// what is left of a division (index - floor(index / n) * n) within n however many vertices the draw has.
+struct index_span {
+    double least{}, most{}, slope{}, rest_least{}, rest_most{};
+    bool known{};
+};
+// The bounds of `terms` over the vertex indices lo to hi; `constants` a value a term (a CONSTANT's; not finite: not known).
+void index_ranges(std::span<const index_term> terms, std::span<const float> constants, u32 lo, u32 hi, std::span<index_span> out);
+constexpr size_t INDEX_TERMS = 48; // at most, a program
 // Each vertex fetch step's index, in the program's order (one a step, those that do not run under `met` too: BY_OTHER).
-void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds);
+// `terms`: BY_TERM's, those the fetches need alone; none is traced without it.
+void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds, std::vector<index_term> *terms = nullptr);
 // The least and greatest of component `component` of a stream's elements lo to hi, as the vertex shader's fetch reads them
 // (xenos_vertex_fetch.glsl: integers, x from the first word's low end; past the stream's `words`, 0): the stream at `ram`,
 // its fetch constant's endian mode. False where the format is not one of BY_FETCHED's or the elements are too many.

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -445,7 +446,73 @@ static constexpr u32 fetch_components(u32 format) {
 }
 static constexpr bool fetch_whole_numbers(u32 format) { return format == 6 || format == 25 || format == 26 || (format >= 33 && format <= 35); }
 
-void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds) {
+void index_ranges(std::span<const index_term> terms, std::span<const float> constants, u32 lo, u32 hi, std::span<index_span> out) {
+    using op = index_term::op;
+    const double first = lo, last = hi;
+    // (A float operation's rounding, the GPU's or the Xenos's: four times a float's.)
+    const auto rounded = [](index_span v) {
+        const double by = std::max(std::fabs(v.least), std::fabs(v.most)) * 0x1p-22;
+        v.least -= by, v.most += by, v.rest_least -= by, v.rest_most += by;
+        return v;
+    };
+    const auto flat = [](double least, double most) { return index_span{least, most, 0, least, most, true}; };
+    // The tighter of a term's own bounds and those its line gives.
+    const auto tight = [&](index_span v) {
+        const double a = v.slope * first, b = v.slope * last;
+        v.least = std::max(v.least, std::min(a, b) + v.rest_least), v.most = std::min(v.most, std::max(a, b) + v.rest_most);
+        return v;
+    };
+    const auto minus = [](const index_span &v) { return index_span{-v.most, -v.least, -v.slope, -v.rest_most, -v.rest_least, v.known}; };
+    const auto sum = [](const index_span &a, const index_span &b) {
+        return index_span{a.least + b.least, a.most + b.most, a.slope + b.slope, a.rest_least + b.rest_least, a.rest_most + b.rest_most, true};
+    };
+    const auto times = [&](const index_span &a, const index_span &b) {
+        const auto by = [](const index_span &v, double k) {
+            return k >= 0 ? index_span{v.least * k, v.most * k, v.slope * k, v.rest_least * k, v.rest_most * k, true}
+                          : index_span{v.most * k, v.least * k, v.slope * k, v.rest_most * k, v.rest_least * k, true};
+        };
+        if (a.least == a.most) return by(b, a.least);
+        if (b.least == b.most) return by(a, b.least);
+        const double p[4] = {a.least * b.least, a.least * b.most, a.most * b.least, a.most * b.most};
+        return flat(*std::min_element(p, p + 4), *std::max_element(p, p + 4));
+    };
+    for (size_t n = 0; n < terms.size() && n < out.size(); ++n) {
+        const index_term &t = terms[n];
+        index_span v{};
+        const auto in = [&](u32 k) {
+            const auto &o = t.in[k];
+            index_span x = o.at < n ? out[o.at] : index_span{};
+            if (o.absolute && x.least < 0) x = x.most <= 0 ? minus(x) : index_span{0, std::max(-x.least, x.most), 0, 0, std::max(-x.least, x.most), x.known};
+            return o.negate ? minus(x) : x;
+        };
+        const auto both = [&](u32 i, u32 j) { return in(i).known && in(j).known; };
+        switch (t.what) {
+            case op::INDEX: v = {first, last, 1, 0, 0, true}; break;
+            case op::FLAG: v = flat(0, 1); break;
+            case op::CONSTANT:
+                if (n < constants.size() && std::isfinite(constants[n])) v = flat(constants[n], constants[n]);
+                break;
+            case op::ADD: if (both(0, 1)) v = rounded(sum(in(0), in(1))); break;
+            case op::MUL: if (both(0, 1)) v = rounded(times(in(0), in(1))); break;
+            case op::MAD: if (both(0, 1) && in(2).known) v = rounded(sum(rounded(times(in(0), in(1))), in(2))); break;
+            case op::MAX: if (both(0, 1)) v = flat(std::max(in(0).least, in(1).least), std::max(in(0).most, in(1).most)); break;
+            case op::MIN: if (both(0, 1)) v = flat(std::min(in(0).least, in(1).least), std::min(in(0).most, in(1).most)); break;
+            case op::EITHER: if (both(1, 2)) v = flat(std::min(in(1).least, in(2).least), std::max(in(1).most, in(2).most)); break;
+            case op::FLOOR: case op::TRUNC:
+                if (v = in(0); v.known) {
+                    const bool down = t.what == op::FLOOR || v.most >= 0, up = t.what == op::TRUNC && v.least < 0;
+                    v.least = t.what == op::FLOOR ? std::floor(v.least) : std::trunc(v.least), v.most = t.what == op::FLOOR ? std::floor(v.most) : std::trunc(v.most);
+                    v.rest_least -= down, v.rest_most += up;
+                }
+                break;
+        }
+        if (v.known) v = tight(v);
+        if (v.known && t.clamp) v = flat(std::clamp(v.least, 0.0, 1.0), std::clamp(v.most, 0.0, 1.0));
+        out[n] = v;
+    }
+}
+
+void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds, std::vector<index_term> *terms) {
     kinds.clear();
     // What each temporary's component holds, as far as a fetch's index goes.
     std::array<std::array<fetch_index, 4>, 64> held{};
@@ -470,6 +537,86 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
             return {FETCH_BY_SCALED, static_cast<u8>(q.swizzle[c] & 3), static_cast<u16>(q.index)};
         }
         return {};
+    };
+    // BY_TERM: the values made of the index, flags and constants, each once.
+    using term_op = index_term::op;
+    if (terms) *terms = {index_term{term_op::INDEX}, index_term{term_op::FLAG}};
+    constexpr int NONE = -1;
+    const auto term = [&](const index_term &t) -> int {
+        if (const auto at = std::find(terms->begin(), terms->end(), t); at != terms->end()) return static_cast<int>(at - terms->begin());
+        if (terms->size() >= INDEX_TERMS) return NONE;
+        terms->push_back(t);
+        return static_cast<int>(terms->size() - 1);
+    };
+    const auto constant = [&](u32 index, u32 component) {
+        index_term t{term_op::CONSTANT};
+        t.component = static_cast<u8>(component), t.constant = static_cast<u16>(index);
+        return term(t);
+    };
+    const auto operand = [&](const UCODE::alu::source &s, u32 component) -> int {
+        if (!s.temporary) return s.relative || s.loop_relative || s.index > 0xff ? NONE : constant(s.index, component);
+        const fetch_index h = s.index < held.size() ? held[s.index][component] : fetch_index{};
+        switch (h.kind) {
+            case FETCH_BY_VERTEX: return 0;
+            case FETCH_BY_FLAG: return 1;
+            case FETCH_BY_TERM: return h.from;
+            case FETCH_BY_SCALED:
+                if (const int c = constant(h.from, h.component); c != NONE) {
+                    index_term t{term_op::MUL};
+                    t.in[1].at = static_cast<u8>(c);
+                    return term(t);
+                }
+                return NONE;
+            default: return NONE;
+        }
+    };
+    // An operation's result: `component` picks each source's.
+    const auto made = [&](term_op what, std::initializer_list<std::pair<const UCODE::alu::source *, u32>> of, bool clamp, bool less = false) -> fetch_index {
+        if (!terms) return {};
+        index_term t{what};
+        t.clamp = clamp;
+        u32 n = 0;
+        for (const auto &[s, component] : of) {
+            if (what == term_op::EITHER && !n) { // (the operand compared: only which of the others it picks)
+                ++n;
+                continue;
+            }
+            const int at = operand(*s, component);
+            if (at == NONE) return {};
+            t.in[n] = {static_cast<u8>(at), s->negate != (less && n == 1), s->absolute}, ++n;
+        }
+        const int at = term(t);
+        return at == NONE ? fetch_index{} : fetch_index{FETCH_BY_TERM, 0, static_cast<u16>(at)};
+    };
+    const auto vector_result = [&](const UCODE::alu &op, u32 c) -> fetch_index {
+        const auto &a = op.src[0], &b = op.src[1], &d = op.src[2];
+        const std::pair<const UCODE::alu::source *, u32> x{&a, a.swizzle[c] & 3}, y{&b, b.swizzle[c] & 3}, z{&d, d.swizzle[c] & 3};
+        switch (op.vector_op) {
+            case UCODE::V_ADD: return made(term_op::ADD, {x, y}, op.vector_clamp);
+            case UCODE::V_MUL: return made(term_op::MUL, {x, y}, op.vector_clamp);
+            case UCODE::V_MAX: return made(term_op::MAX, {x, y}, op.vector_clamp);
+            case UCODE::V_MIN: return made(term_op::MIN, {x, y}, op.vector_clamp);
+            case UCODE::V_FRC: return FLAG;
+            case UCODE::V_TRUNC: return made(term_op::TRUNC, {x}, op.vector_clamp);
+            case UCODE::V_FLOOR: return made(term_op::FLOOR, {x}, op.vector_clamp);
+            case UCODE::V_MAD: return made(term_op::MAD, {x, y, z}, op.vector_clamp);
+            case UCODE::V_CND_EQ: case UCODE::V_CND_GE: case UCODE::V_CND_GT: return made(term_op::EITHER, {x, y, z}, op.vector_clamp);
+            default: return {};
+        }
+    };
+    const auto scalar_result = [&](const UCODE::alu &op) -> fetch_index {
+        const std::pair<const UCODE::alu::source *, u32> x{&op.scalar_a, op.scalar_a.component & 3}, y{&op.scalar_b, op.scalar_b.component & 3};
+        switch (op.scalar_op) { // (UCODE's numbers: adds, muls, maxs, mins, frcs, truncs, floors, subs, and with a constant)
+            case 0: case 44: case 45: return made(term_op::ADD, {x, y}, op.scalar_clamp);
+            case 2: case 42: case 43: return made(term_op::MUL, {x, y}, op.scalar_clamp);
+            case 5: return made(term_op::MAX, {x, y}, op.scalar_clamp);
+            case 6: return made(term_op::MIN, {x, y}, op.scalar_clamp);
+            case 11: return FLAG;
+            case 12: return made(term_op::TRUNC, {x}, op.scalar_clamp);
+            case 13: return made(term_op::FLOOR, {x}, op.scalar_clamp);
+            case 25: case 46: case 47: return made(term_op::ADD, {x, y}, op.scalar_clamp, true);
+            default: return {};
+        }
     };
     for (const auto &st : p.steps) {
         const bool runs = UCODE::runs(st, met);
@@ -506,19 +653,42 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
                 {
                     // (Every component reads the registers as they were before the instruction.)
                     std::array<fetch_index, 4> to{};
-                    for (u32 c = 0; c < 4; ++c)
+                    for (u32 c = 0; c < 4; ++c) {
+                        if (!((st.op.vector_mask >> c) & 1)) continue;
                         to[c] = flag_vector(st.op.vector_op) ? FLAG : st.op.vector_op == UCODE::V_MUL && !st.op.vector_clamp ? scaled(st.op, c) : fetch_index{};
+                        if (to[c].kind == FETCH_BY_OTHER && terms) to[c] = vector_result(st.op, c);
+                    }
+                    const fetch_index scalar = flag_scalar(st.op.scalar_op) ? FLAG : terms && st.op.scalar_mask ? scalar_result(st.op) : fetch_index{};
                     for (u32 c = 0; c < 4; ++c)
                         if ((st.op.vector_mask >> c) & 1) write(st.op.vector_dest, c, to[c], sure);
+                    for (u32 c = 0; c < 4; ++c)
+                        if ((st.op.scalar_mask >> c) & 1) write(st.op.scalar_dest, c, scalar, sure);
                 }
-                for (u32 c = 0; c < 4; ++c)
-                    if ((st.op.scalar_mask >> c) & 1) write(st.op.scalar_dest, c, flag_scalar(st.op.scalar_op) ? FLAG : fetch_index{}, sure);
                 break;
             case UCODE::step::kind::loop_start: ++depth; break;
             case UCODE::step::kind::loop_end: --depth; break;
             default: break;
         }
     }
+    if (!terms) return;
+    // Those the fetches need alone, in their order (an operation's come before it).
+    std::vector<u8> needed(terms->size());
+    for (const fetch_index &k : kinds)
+        if (k.kind == FETCH_BY_TERM) needed[k.from] = 1;
+    for (size_t n = terms->size(); n--;)
+        if (needed[n])
+            for (const auto &o : (*terms)[n].in) needed[o.at] = 1; // (an unused operand's names term 0, the index)
+    std::vector<u8> now(terms->size());
+    u32 left = 0;
+    for (size_t n = 0; n < terms->size(); ++n) {
+        if (!needed[n]) continue;
+        index_term t = (*terms)[n];
+        for (auto &o : t.in) o.at = now[o.at];
+        now[n] = static_cast<u8>(left), (*terms)[left++] = t;
+    }
+    terms->resize(left);
+    for (fetch_index &k : kinds)
+        if (k.kind == FETCH_BY_TERM) k.from = now[k.from];
 }
 
 bool fetched_extent(const u8 *ram, u64 ram_bytes, u32 words, u32 endian, u32 stride, u32 offset, u32 format, bool is_signed, u32 component, u32 lo, u32 hi,
@@ -933,7 +1103,7 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                    size_t why_size) {
     u32 lo = 0, hi = 0;
     if (!s.fetch_index_known || s.fetch_index_met != met) {
-        fetch_indices(s.program, met, s.fetch_index);
+        fetch_indices(s.program, met, s.fetch_index, &s.index_terms);
         s.fetch_index_met = met, s.fetch_index_known = true;
     }
     // XBOX360_FETCH_FLAGS=0 (a test switch): a fetch by a comparison's result or by a fetched integer takes its buffer whole.
@@ -963,6 +1133,9 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
     };
     std::array<extent, 4> extents;
     u32 extent_count = 0;
+    // The bounds of the fetches' terms for this draw (BY_TERM), worked out at the first.
+    std::array<index_span, INDEX_TERMS> spans;
+    bool spans_known = false;
     for (size_t n = 0; n < s.vertex_reads.size(); ++n) {
         const auto &f = s.vertex_reads[n];
         if (!shader::runs(f.guard, met)) continue;
@@ -984,6 +1157,19 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 const double least = std::floor(std::min(a, b)) - 1, most = std::ceil(std::max(a, b)) + 1;
                 if (most >= 0 && most < 16777216.0) known = true, from = least > 0 ? static_cast<u64>(least) : 0, to = static_cast<u64>(most);
             }
+        }
+        else if (by.kind == FETCH_BY_TERM && flags && ranged && by.from < s.index_terms.size()) {
+            if (!spans_known) {
+                std::array<float, INDEX_TERMS> values{};
+                for (size_t k = 0; k < s.index_terms.size(); ++k)
+                    if (const index_term &t = s.index_terms[k]; t.what == index_term::op::CONSTANT && !vertex_constant(out, s, t.constant, t.component, values[k]))
+                        values[k] = std::numeric_limits<float>::quiet_NaN();
+                index_ranges(s.index_terms, values, lo, hi, spans);
+                spans_known = true;
+            }
+            // (Either way the fetch makes a whole number of it.)
+            if (const index_span &v = spans[by.from]; v.known && v.most >= 0 && v.most < 16777215.0 && v.least <= v.most)
+                known = true, from = v.least > 0 ? static_cast<u64>(v.least) : 0, to = static_cast<u64>(std::ceil(v.most));
         }
         else if (by.kind == FETCH_BY_FETCHED && flags && ranged && by.from < s.vertex_reads.size() && by.from < s.vertex_steps.size()) {
             const extent *e = nullptr;
