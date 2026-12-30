@@ -1180,6 +1180,7 @@ struct core final : jsm_system {
     // else the option's. XBOX360_DVD_MBPS=n: realistic at n MB a second (0 instant), whatever these say.
     i32 drive_timing_option{1};
     i32 title_drive_timing{-1};
+    u32 title_disk_us{}; // (title_quirks::disk_us)
     i32 drive_timing_mode{1};
     u32 disc_title_id{};
     // The fixes to its code (titles[], xbox360_titles.cpp).

@@ -24,6 +24,8 @@ struct title_fix {
 struct title_quirks {
     // The DVD's timing it needs (2 realistic); -1: the option's.
     i8 drive_timing{-1};
+    // The hard disk's time for each command, in microseconds; 0: none, every command done at once.
+    u16 disk_us{};
     std::span<const title_fix> fixes;
 };
 title_quirks quirks_of(u32 title_id);

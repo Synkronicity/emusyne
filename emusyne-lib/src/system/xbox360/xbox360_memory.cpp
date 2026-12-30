@@ -943,13 +943,10 @@ bool core::sata_paced(SATA::port &port) {
     // own flaw, there on a console too, where the read cannot end inside those few microseconds.
     // XBOX360_DVD_MIN_US=n (a test switch; 0: none).
     static const u64 dvd_floor = (test_env("XBOX360_DVD_MIN_US") ? std::strtoull(test_env("XBOX360_DVD_MIN_US"), nullptr, 0) : 250) * 3200;
-    // The hard disk's: every command took none. Red Dead Redemption copies its disc to the disk's cache partition as it is
-    // played, 4 KB a command with a SHA-1 of each, in bursts of some 700 on its main thread, each command given as the one
-    // before it ends: 54 ms of system code within one picture of 98 ms, three times a second. With a drive's time between
-    // them the thread does its other work meanwhile, and the burst lies over more pictures (the walk to Armadillo: 22-25
-    // pictures a second at none, 29 at 200 us, the longest picture 133 ms and 50-67; the loading before it no longer).
-    // XBOX360_HDD_MIN_US=n (a test switch; 0: none). DVD timing "Instant" has none either.
-    static const u64 disk_floor = (test_env("XBOX360_HDD_MIN_US") ? std::strtoull(test_env("XBOX360_HDD_MIN_US"), nullptr, 0) : 200) * 3200;
+    // The hard disk's, where the game's row in titles[] has one; the others' commands take none.
+    // XBOX360_HDD_MIN_US=n (a test switch): for any game. DVD timing "Instant" has none either.
+    static const char *const forced_disk = test_env("XBOX360_HDD_MIN_US");
+    const u64 disk_floor = (forced_disk ? std::strtoull(forced_disk, nullptr, 0) : title_disk_us) * 3200;
     const bool disk_paced = &port == &sata_hdd && drive_timing_mode && disk_floor;
     if (delay || dvd_paced || disk_paced) {
         sata_delay &d = sata_delays[&port == &sata_dvd ? 0 : 1];

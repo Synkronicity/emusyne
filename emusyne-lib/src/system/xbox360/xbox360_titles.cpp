@@ -88,6 +88,12 @@ constexpr title_entry titles[] = {
     // come: every thread idle at frame ~2,775 (its stream in state 5, 0x230 bytes in, none wanted). Reads at once split blobs (3 of 4
     // runs with storage interrupts taken at the site); at the drive's own pace, none in 4.
     {0x53510802, "Tomb Raider (2013)", {.drive_timing = 2}},
+    // It copies its disc to the disk's cache partition as it is played, 4 KB a command with a SHA-1 of each, in bursts of some 700 on
+    // its main thread, each command given as the one before it ends: 54 ms of system code within one picture of 98 ms, three times a
+    // second. With a drive's time between them the thread does its other work meanwhile, and the burst lies over more pictures (the
+    // walk to Armadillo: 22-25 pictures a second at none, 29 at 200 us, the longest picture 133 ms and 50-67; the loading before it no
+    // longer). Not for all: Halo 3 copies a map the same way and waits for it, its first level 8 s at none and 27 at 200 us (on an M4).
+    {0x5454082B, "Red Dead Redemption", {.disk_us = 200}},
 };
 
 constexpr bool title_ids_unique() {
