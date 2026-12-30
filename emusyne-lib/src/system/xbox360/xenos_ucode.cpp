@@ -1,7 +1,10 @@
+#include <array>
+#include <bit>
 #include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <utility>
 
 #include "xenos_ucode.h"
 
@@ -150,6 +153,7 @@ struct parser {
             // computes, from the draw's vertex memory as a vertex shader's (xenos.frag includes the fetch).
             auto &v = s.vfetch;
             s.what = step::kind::vertex_fetch;
+            v.at = static_cast<u16>(at);
             v.src_reg = (d[0] >> 5) & 0x3f;
             v.src_component = (d[0] >> 30) & 3;
             v.dst_reg = (d[0] >> 12) & 0x3f;
@@ -809,6 +813,109 @@ u64 guards_met(const program &p, std::span<const u32, BOOL_COUNT> bools) {
             }
         }
     return met;
+}
+
+namespace {
+// A vertex fetch's table entry: false for a format it has none for. Words 0: its offset; 1: stride (bits 0-7), slot (8-14), the index
+// rounded (15), signed (16), half floats (17), floats (18), a word a component (19), half a word (20), not normalised (21); 2 and 3:
+// how far each component's bits are shifted left and then right, five bits each, and in 2 from bit 20 on where each of the register's
+// comes from (0-3 a component, 4 zero, 5 one, 7 kept); 4-7: what each is divided by.
+bool table_entry(const vertex_fetch &f, std::array<u32, 8> &out) {
+    struct layout {
+        u32 format, count;
+        std::array<u8, 4> bits, low;
+        u32 how;
+    };
+    constexpr u32 HALVES = 1u << 17, FLOATS = 1u << 18, WORDS = 1u << 19, HALF_WORDS = 1u << 20;
+    static constexpr layout layouts[] = {
+        {36, 1, {32, 32, 32, 32}, {}, FLOATS | WORDS}, {37, 2, {32, 32, 32, 32}, {}, FLOATS | WORDS}, {57, 3, {32, 32, 32, 32}, {}, FLOATS | WORDS},
+        {38, 4, {32, 32, 32, 32}, {}, FLOATS | WORDS}, {33, 1, {32, 32, 32, 32}, {}, WORDS},          {34, 2, {32, 32, 32, 32}, {}, WORDS},
+        {35, 4, {32, 32, 32, 32}, {}, WORDS},          {6, 4, {8, 8, 8, 8}, {0, 8, 16, 24}, 0},       {7, 4, {10, 10, 10, 2}, {0, 10, 20, 30}, 0},
+        {16, 3, {11, 11, 10, 1}, {0, 11, 22, 0}, 0},   {17, 3, {10, 11, 11, 1}, {0, 10, 21, 0}, 0},   {25, 2, {16, 16, 16, 16}, {0, 16, 0, 16}, HALF_WORDS},
+        {26, 4, {16, 16, 16, 16}, {0, 16, 0, 16}, HALF_WORDS}, {31, 2, {16, 16, 16, 16}, {0, 16, 0, 16}, HALVES | HALF_WORDS},
+        {32, 4, {16, 16, 16, 16}, {0, 16, 0, 16}, HALVES | HALF_WORDS},
+    };
+    const auto l = std::find_if(std::begin(layouts), std::end(layouts), [&](const layout &x) { return x.format == f.format; });
+    if (l == std::end(layouts) || f.exp_adjust || f.stride > 0xff || f.slot > 0x7f) return false;
+    out = {f.offset, f.stride | f.slot << 8 | u32{f.index_rounded} << 15 | u32{f.is_signed} << 16 | l->how | u32{f.integer} << 21, 0, 0, 0, 0, 0, 0};
+    for (u32 c = 0; c < 4; ++c) {
+        const u32 bits = l->bits[c], from = f.dst_swizzle[c];
+        out[2] |= (32 - bits - l->low[c]) << (5 * c) | (from >= 4 || from < l->count ? from : from == 3 ? u32{ONE} : u32{ZERO}) << (20 + 3 * c);
+        out[3] |= (32 - bits) << (5 * c);
+        const u64 most = (u64{1} << (f.is_signed ? bits - 1 : bits)) - 1;
+        out[4 + c] = std::bit_cast<u32>(f.integer || !most ? 1.0f : static_cast<float>(most));
+    }
+    return true;
+}
+} // namespace
+
+open_layout open_layout_of(std::span<const u32> words, const program &p) {
+    open_layout out;
+    if (p.pixel || p.memory_export) return out.why_not = "a pixel program, or one that writes memory", out;
+    // The fetches by where they stand, each of one step.
+    std::map<u16, u16> fetches;
+    for (size_t n = 0; n < p.steps.size(); ++n)
+        if (p.steps[n].what == step::kind::vertex_fetch && !fetches.try_emplace(p.steps[n].vfetch.at, static_cast<u16>(n)).second) return out.why_not = "a fetch in two steps", out;
+    if (fetches.size() > open_layout::FETCHES) return out.why_not = "more fetches than the table holds", out;
+    out.fetches = static_cast<u32>(fetches.size());
+    out.group_of.assign(p.steps.size(), open_layout::NONE);
+    std::vector<u32> rest(words.begin(), words.end());
+    std::vector<std::array<u32, 8>> table(fetches.size());
+    bool bound = true;
+    u8 rank = 0;
+    for (auto first = fetches.begin(); first != fetches.end();) {
+        struct one {
+            u16 at, step;
+            u8 depth;
+        };
+        std::vector<one> run;
+        for (auto it = first; it != fetches.end() && it->first == first->first + run.size() && it->second == first->second + run.size(); ++it) run.push_back({it->first, it->second, 0});
+        std::advance(first, run.size());
+        const step &s = p.steps[run.front().step];
+        // How many fetches of the run lead to one's index: 0 where no other loads it before (one may after: a program loads the
+        // register its indices are in last).
+        std::array<std::array<u8, 4>, 64> depth{};
+        for (one &f : run) {
+            const step &t = p.steps[f.step];
+            if (t.guard != s.guard || t.predicated != s.predicated || t.condition != s.condition || t.saved != s.saved || t.saved_want != s.saved_want)
+                return out.why_not = "fetches side by side under different conditions", out;
+            f.depth = depth[t.vfetch.src_reg & 63][t.vfetch.src_component & 3];
+            for (u32 c = 0; c < 4; ++c)
+                if (t.vfetch.dst_swizzle[c] != KEEP && std::exchange(depth[t.vfetch.dst_reg & 63][c], static_cast<u8>(f.depth + 1)))
+                    return out.why_not = "two fetches side by side into one component", out;
+        }
+        std::vector<one> ranked = run;
+        std::stable_sort(ranked.begin(), ranked.end(), [&](const one &a, const one &b) {
+            return std::pair(a.depth, p.steps[a.step].vfetch.dst_reg) < std::pair(b.depth, p.steps[b.step].vfetch.dst_reg);
+        });
+        const u8 run_first = static_cast<u8>(out.groups.size());
+        for (size_t n = 0; n < ranked.size(); ++n, ++rank) {
+            const vertex_fetch &f = p.steps[ranked[n].step].vfetch;
+            if (!n || ranked[n].depth != ranked[n - 1].depth) out.groups.push_back({.first = rank, .goes_on = n != 0});
+            open_layout::group &g = out.groups.back();
+            const std::pair<u8, u8> source{static_cast<u8>(f.src_reg), static_cast<u8>(f.src_component)};
+            const u32 k = static_cast<u32>(std::find(g.source.begin(), g.source.begin() + g.sources, source) - g.source.begin());
+            if (k == open_layout::INDICES) return out.why_not = "indices of more registers than four", out;
+            if (k == g.sources) g.source[g.sources++] = source;
+            g.steps.push_back(ranked[n].step), ++g.count;
+            out.group_of[ranked[n].step] = run_first;
+            if (bound && !table_entry(f, table[rank])) bound = false, out.why_not = "a format with no table entry";
+            table[rank][1] |= k << 22;
+            table[g.first][1] = (table[g.first][1] & ~(63u << 24)) | u32{g.count} << 24;
+            // In the place of the run's n-th instruction: what a fetch keeps as it is bound.
+            const size_t at = 3 * size_t{run[n].at};
+            if (at + 3 > rest.size()) return out.why_not = "past the program's end", out;
+            const size_t from = 3 * size_t{ranked[n].at};
+            rest[at] = 0x80000000u | f.dst_reg | f.src_reg << 8 | f.src_component << 16 | u32{ranked[n].depth} << 24;
+            rest[at + 1] = (words[from + 1] >> 31) | (words[from + 2] >> 31) << 1, rest[at + 2] = 0;
+        }
+    }
+    u64 h = 0xcbf29ce484222325ull ^ 0x6f70656eu;
+    for (const u32 w : rest) h = (h ^ w) * 0x100000001b3ull;
+    out.hash = h ? h : 1;
+    out.bound = bound;
+    if (bound) out.table = std::move(table);
+    return out;
 }
 
 bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size_t why_size) {

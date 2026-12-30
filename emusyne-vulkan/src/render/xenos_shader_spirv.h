@@ -35,11 +35,12 @@ public:
     enum class sizes : u8 { ANY, BOUNDED, KEPT };
     // guards: the draw's guards_met, for a module of draws that meet just these (what its boolean constants turn off is left
     // out, as the chip jumps over it); null: any draw's, the guards asked where it runs.
+    // layout: a vertex program's (open_layout_of), for a module that takes its vertex fetches' fields from the draw; null: its own.
     // fetch_codes: the conversion each of the 32 texture slots needs (xenos_ops.glsl xenos_fetch_result's `known`; the
     // draw's, xenos_renderer::slot_codes): the others compiled out of its fetches. Null: none known. FETCH_UNIT,
     // FETCH_FINITE: what a sample can be at most. FETCH_COMMON alone: one of the common conversions, the draw's.
     [[nodiscard]] std::vector<u32> module(const XBOX360::XENOS::UCODE::program &program, u32 interpolators, u32 param_gen = NO_PARAM_GEN,
-                                          bool kills = true, u64 hash = 0, const u16 *fetch_codes = nullptr, sizes constants_are = sizes::ANY, const u64 *guards = nullptr) const;
+                                          bool kills = true, u64 hash = 0, const u16 *fetch_codes = nullptr, sizes constants_are = sizes::ANY, const u64 *guards = nullptr, const XBOX360::XENOS::UCODE::open_layout *layout = nullptr) const;
     static constexpr u32 CONSTANT_BOUND = 40;
     static constexpr u16 FETCH_UNIT = 1u << 13, FETCH_FINITE = 1u << 14, // below 2; below 2^17
                          FETCH_HALF = FETCH_UNIT | FETCH_FINITE, // a half float's, which the chip has no infinity or NaN of: kept below 2^17
@@ -54,7 +55,7 @@ private:
         pick_scalar, texture_cube, texture_3d, guard, constant_relative, a0_round, a0_floor, param_gen_fn,
         loop_runs, loop_address, loop_next, texture_lod, texture_weights, gradients, texture_2d_grad, export_end_fn, texture_3d_grad, texture_cube_grad,
         zero_by, zero_by_scalar, plain_mul, plain_mad, plain_dp4, plain_dp3, plain_dp2add, plain_muls, keep_within, keep_within_scalar,
-        coord_texels, coord_offset, sample_2d, sample_2d_level, sample_2d_reg, sample_2d_level_reg, result_plain, result_gamma, result_common, result_general, quad_any,
+        coord_texels, coord_offset, sample_2d, sample_2d_level, sample_2d_reg, sample_2d_level_reg, result_plain, result_gamma, result_common, result_general, quad_any, open_run_8, open_run_16, open_run_32, open_got_8, open_got_16, open_got_32, open_kept,
         vertex_fetch_first, // by format (0-63), 0 where it has none of its own
         vector_first = vertex_fetch_first + 64,
         scalar_first = vector_first + XBOX360::XENOS::UCODE::V_COUNT,
@@ -73,7 +74,7 @@ private:
     std::array<u32, outputs> output_ids{};
     // A pixel skeleton with the depth export (x_depth, gl_FragDepth).
     bool exports_depth{};
-    u32 parameter{}, type_float{}, type_vec4{}, type_vec2{}, type_uint{}, type_bool{}, declarations_end{}, body{}, body_end{};
+    u32 parameter{}, type_float{}, type_vec4{}, type_vec2{}, type_uint{}, type_bool{}, type_void{}, declarations_end{}, body{}, body_end{};
     // The label of xenos_generated()'s first block, where the translated code starts.
     u32 entry_label{};
     // A helper of one block: its instructions in the skeleton, from after its label to its return, its parameters and the

@@ -271,7 +271,7 @@ constexpr VkFormat PACKED10_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
               WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, GUARDS_HI_AT = CLAMP_AT + 4, FETCH_FAST_AT = (GUARDS_HI_AT + 8 + 15) & ~15u,
-              CONSTANT_BYTES = FETCH_FAST_AT + 32 * 16;
+              OPEN_LAYOUT_AT = FETCH_FAST_AT + 32 * 16, CONSTANT_BYTES = OPEN_LAYOUT_AT + X::UCODE::open_layout::FETCHES * 32;
 // As many textures as the console has fetch constants (32): Rise of the Tomb Raider draws a Syrian rock with 18, and with 16
 // here its light buffer, the last, was read from whichever texture had the first binding (black, or bright, by the frame).
 // (texture_bindings: how many of them the device takes.)
