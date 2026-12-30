@@ -783,7 +783,10 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
     if (depth_bits) {
         depth_target *depth = find_depth_target(stage.offset, width, height);
         if (!depth) {
-            report_unmodelled("NVxx renderer", "a depth texture that no draw or clear made (the farthest depth)", color);
+            // The console's start-up animation binds its shadow maps once before it draws them: said of one read on and on.
+            if (undrawn_depth_render != render_generation && ++undrawn_depth_renders == 8)
+                report_unmodelled("NVxx renderer", "a depth texture that no draw or clear made (the farthest depth)", color);
+            undrawn_depth_render = render_generation;
             return &white_texture;
         }
         static gpu_texture rendered;

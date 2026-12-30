@@ -676,6 +676,8 @@ private:
     // binds its own as a dynamic offset.
     size_t state_stride{sizeof(draw_state_gpu)};
     u64 render_generation{};
+    u64 undrawn_depth_render{}; // the last render that read a depth texture nothing drew,
+    u32 undrawn_depth_renders{}; // and how many have (get_texture)
 #if defined(NVXX_KEPT_VERTICES)
     host_buffer raw_arena{};
     NVxx::kept_ring raw_ring{u32{32} << 20};
