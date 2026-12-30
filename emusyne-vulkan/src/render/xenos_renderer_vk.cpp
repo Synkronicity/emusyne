@@ -2329,6 +2329,8 @@ void xenos_renderer::teardown() {
     for (auto &[key, p] : colour_passes)
         if (p) vkDestroyRenderPass(device, p, nullptr);
     colour_passes.clear();
+    for (auto &[key, p] : clearing_passes) vkDestroyRenderPass(device, p, nullptr);
+    clearing_passes.clear();
     for (auto &[key, p] : copy_pipelines)
         if (p) vkDestroyPipeline(device, p, nullptr);
     copy_pipelines.clear();
@@ -3158,6 +3160,40 @@ bool xenos_renderer::fill_value(const target &t, const edram_fill &f, VkClearVal
     }
 }
 
+VkRenderPass xenos_renderer::clearing_pass(const target &t) {
+    const std::pair key{t.depth ? VK_FORMAT_UNDEFINED : t.img.format, t.msaa};
+    if (const auto found = clearing_passes.find(key); found != clearing_passes.end()) return found->second;
+    const VkImageLayout layout = t.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentDescription a{};
+    a.format = t.depth ? depth_format : t.img.format;
+    a.samples = t.samples;
+    a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.initialLayout = a.finalLayout = layout;
+    const VkAttachmentReference ref{0, layout};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    if (t.depth) subpass.pDepthStencilAttachment = &ref;
+    else subpass.colorAttachmentCount = 1, subpass.pColorAttachments = &ref;
+    constexpr VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    constexpr VkAccessFlags access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const VkSubpassDependency dependencies[2] = {
+        {VK_SUBPASS_EXTERNAL, 0, stages | VK_PIPELINE_STAGE_TRANSFER_BIT, stages, access | VK_ACCESS_TRANSFER_WRITE_BIT, access, 0},
+        {0, VK_SUBPASS_EXTERNAL, stages, stages | VK_PIPELINE_STAGE_TRANSFER_BIT, access, access | VK_ACCESS_TRANSFER_READ_BIT, 0}};
+    VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &a;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &subpass;
+    rpi.dependencyCount = 2;
+    rpi.pDependencies = dependencies;
+    VkRenderPass pass{};
+    if (vkCreateRenderPass(device, &rpi, nullptr, &pass) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return clearing_passes[key] = pass;
+}
+
 bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills) {
     const VkImageLayout kept = t.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     const VkAccessFlags kept_access = t.depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
@@ -3199,6 +3235,18 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
     rbi.renderPass = t.depth ? pass_for(formats{}, t.msaa) : colour_pass(t.img.format, t.msaa);
     rbi.framebuffer = fb;
     rbi.renderArea = {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+    // XBOX360_LOAD_CLEAR=0 (a test's): a whole one by a rectangle within the pass too.
+    static const bool by_load = !(test_env("XBOX360_LOAD_CLEAR") && test_env("XBOX360_LOAD_CLEAR")[0] == '0');
+    if (const VkRenderPass clearing = whole && by_load ? clearing_pass(t) : VK_NULL_HANDLE; clearing && extent.width == t.width && extent.height == t.height) {
+        if (!fill_value(t, fills[0].first, value)) return false;
+        rbi.renderPass = clearing;
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &value;
+        vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(cb);
+        ++fill_clears_whole;
+        return true;
+    }
     vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     bool all_held = true;
     for (const auto &[f, rects] : fills) {

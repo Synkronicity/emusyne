@@ -1839,6 +1839,10 @@ private:
     std::array<VkShaderModule, 25> copy_modules{}; // the vertex stage, then fragment by kind * 4 + MSAA * 2 + source MSAA (kind: colour, depth, depth into colour, colour into depth)
     std::map<std::tuple<bool, u32, VkFormat, bool, bool, bool, bool>, VkPipeline> copy_pipelines;
     std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
+    // A pass that clears its one target as it begins (VK_FORMAT_UNDEFINED: the depth target): a GPU that keeps a target's blocks
+    // compressed marks them cleared and writes no pixel.
+    std::map<std::pair<VkFormat, u32>, VkRenderPass> clearing_passes;
+    VkRenderPass clearing_pass(const target &t);
     std::unordered_map<VkImage, VkImageView> stencil_views;
     // The pipeline drawing a copy into a depth target, or a colour target of `format`.
     // other_kind: the source's bits, it the other kind: a depth source's into a colour target, or an
