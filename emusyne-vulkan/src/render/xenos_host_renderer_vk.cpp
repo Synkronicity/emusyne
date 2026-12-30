@@ -12,13 +12,6 @@
 #else
 #include <pthread.h>
 #endif
-#if defined(__APPLE__)
-#include <pthread/qos.h>
-#elif defined(__linux__)
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -97,19 +90,18 @@ void xenos_host_renderer::program_watch::start(X::core &cp, xenos_renderer &rend
     thread = std::thread([this, &cp, &renderer] {
 #if defined(__APPLE__)
         pthread_setname_np("xenos-programs");
-        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #elif defined(__linux__)
         pthread_setname_np(pthread_self(), "xenos-programs");
-        setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
-#elif defined(_WIN32)
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
+        // (Not behind the compile threads: a pass is 0.15 s of work, and at a low priority one took 9 s in the moments a game made
+        // its next programs and they were busy with the last ones, all of these drawn with before they were found.)
         using clock = std::chrono::steady_clock;
         constexpr u64 PIECE = 4u << 20, ENOUGH = 256u << 10; // bytes looked at in one go; bytes read that make a pass worth while
-        constexpr auto LEAST = std::chrono::seconds(2), MOST = std::chrono::seconds(60), REST = std::chrono::seconds(5);
+        constexpr auto LEAST = std::chrono::seconds(2), MOST = std::chrono::seconds(8), REST = std::chrono::seconds(5);
+        constexpr auto MISSED = std::chrono::milliseconds(500);
         X::shader_scan scan;
         u64 scanned_at = 0, last_read = 0;
-        auto next = clock::now(), read_at = next;
+        auto next = clock::now(), read_at = next, ended = next;
         clock::duration interval = LEAST;
         for (;;) {
             {
@@ -122,11 +114,15 @@ void xenos_host_renderer::program_watch::start(X::core &cp, xenos_renderer &rend
                 if (now - read_at > REST) interval = LEAST, next = std::min(next, now + LEAST);
                 last_read = read, read_at = now;
             }
-            if (read - scanned_at < ENOUGH || now < next) continue;
+            // A draw had a program no pass had found: the game is making its next ones now.
+            const bool missed = now >= ended + MISSED && renderer.program_missed();
+            if (!missed && (read - scanned_at < ENOUGH || now < next)) continue;
             scanned_at = read;
-            std::vector<X::found_program> found;
             clock::duration busy{};
+            bool any = false;
+            u32 pieces = 0;
             for (bool done = false; !done;) {
+                std::vector<X::found_program> found;
                 const auto from = clock::now();
                 {
                     const std::lock_guard still(cp.ram_moves);
@@ -134,13 +130,17 @@ void xenos_host_renderer::program_watch::start(X::core &cp, xenos_renderer &rend
                     done = scan.step(cp.port.ram, cp.port.ram_size, PIECE, found);
                 }
                 busy += clock::now() - from;
+                // Handed over as they are found: a game's load brings two thousand at once, seconds of reading.
+                any |= !found.empty();
+                if (!found.empty() || done)
+                    renderer.programs_found(std::move(found), done, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(busy).count()));
+                // (A rest now and then alone: one of 2 ms is 15 on some hosts, and with one a piece a pass took seconds.)
                 std::unique_lock guard(lock);
-                if (wake.wait_for(guard, std::chrono::milliseconds(2), [this] { return quit; })) return;
+                if (++pieces % 16 ? quit : wake.wait_for(guard, std::chrono::milliseconds(2), [this] { return quit; })) return;
             }
-            const bool any = !found.empty();
-            renderer.programs_found(std::move(found), static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(busy).count()));
             interval = any ? clock::duration(LEAST) : std::min<clock::duration>(interval * 2, MOST);
-            next = clock::now() + interval;
+            ended = clock::now();
+            next = ended + interval;
         }
     });
 }

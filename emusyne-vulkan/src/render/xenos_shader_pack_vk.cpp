@@ -187,7 +187,9 @@ struct xenos_renderer::shader_pack {
         bool spare{};
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
         bool general{}; // a half of a pair's general variant (stands_in)
+        bool found{};   // an open half of a program found in memory that no draw has asked for (build_open_ahead)
     };
+    size_t found_waiting{}; // those not begun
     // The threads on spare jobs now, and how many may be at once (0: any number). A pack of before the early tests gets a
     // twin for nearly every recipe at its first opening, minutes of compiling; on a host with few cores the threads doing
     // that took the emulation's cores and its power with them (a Steam Deck, four cores at 15 W: the first 90 s of that
@@ -286,7 +288,7 @@ struct xenos_renderer::shader_pack {
         if (left) --left;
     }
     // A recipe's own half that no draw has asked for.
-    static bool own_half(const job &j) { return (j.which == VERTEX_HALF || j.which == PIXEL_HALF) && !j.general && !j.ahead; }
+    static bool own_half(const job &j) { return (j.which == VERTEX_HALF || j.which == PIXEL_HALF) && !j.general && !j.ahead && !j.found; }
     bool easy{};      // (arrange)
     u32 easy_asks{};
     // A draw found a half of its pipeline missing (pack_half), one not asked for before.
@@ -483,6 +485,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             queues[from].erase(queues[from].begin() + static_cast<std::ptrdiff_t>(at));
             pending.erase(j.key);
             building.insert(j.key);
+            found_waiting -= j.found;
             fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || j.opening));
             if (j.spare) ++spare_running;
         }
@@ -876,8 +879,14 @@ void xenos_renderer::open_pack() {
             if (const auto parsed = X::parse_shader(true, s->second.words); parsed->parsed && has_general(*parsed)) at->second = true;
         return at->second;
     };
+    std::unordered_map<u64, u32> outputs;
+    const auto outputs_in = [&](u64 hash) {
+        const auto [at, fresh] = outputs.try_emplace(hash, 1);
+        if (const auto s = p.shaders.find(hash); fresh && s != p.shaders.end() && s->second.pixel) at->second = outputs_of(*X::parse_shader(true, s->second.words));
+        return at->second;
+    };
     for (const recipe &r : p.recipes)
-        if (open_states) note_targets(r);
+        if (open_states) note_targets(r, outputs_in(r.ps));
         else if (is_long(r.ps)) note_long_state(r);
     if (general_mode() == 1 && !open_states) {
         std::unordered_map<u64, std::pair<recipe, u32>> variants;
@@ -1264,7 +1273,7 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     shader_pack &p = *pack;
     const std::lock_guard held(p.lock);
     if (!p.known.insert(r.key()).second) return;
-    if (open_states) note_targets(r);
+    if (open_states) note_targets(r, outputs_of(ps));
     else if (has_general(ps)) note_long_state(r);
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
@@ -1284,6 +1293,22 @@ void xenos_renderer::pack_note_export(const X::shader &vs) {
     p.dirty = true;
 }
 
+// A draw's long wait for its halves, stamped to set beside a hitch: what was known of its pixel program, and into what it draws.
+void xenos_renderer::say_waited(const X::render_command &c, const recipe &r, u64 ns, const char *const (&were)[2], bool came) {
+    if (ns < 20'000'000 || stall_lines >= 2000) return;
+    ++stall_lines;
+    char stamp[16], known[48] = "not found in memory";
+    wall_stamp(stamp);
+    if (!r.ps) std::snprintf(known, sizeof known, "no pixel stage");
+    else if (const std::lock_guard guard(early.lock); early.known.contains(r.ps))
+        std::snprintf(known, sizeof known, "found %.1f s before", std::chrono::duration<double>(std::chrono::steady_clock::now() - early.known.at(r.ps)).count());
+    std::fprintf(stderr, "[xenos] %s a draw waited %.1f ms for its halves%s: pixel shader %016llx (%zu steps; %s; its half %s), vertex shader %016llx (%zu steps; "
+                         "%s), %u vertices; colour formats %u %u %u %u, MSAA %u, coverage %u\n",
+                 stamp, static_cast<double>(ns) / 1e6, came ? "" : ", in vain", static_cast<unsigned long long>(c.ps->hash), c.ps->program.steps.size(), known, were[1],
+                 static_cast<unsigned long long>(c.vs->hash), c.vs->program.steps.size(), were[0], c.initiator >> 16, r.color[0], r.color[1], r.color[2], r.color[3],
+                 r.msaa, r.mode >> 3);
+}
+
 VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpolators, u32 param_gen, const formats *in_pass,
                                           bool rounds, u64 most_ns) {
     if (!pack || !fast_linking) return VK_NULL_HANDLE;
@@ -1291,8 +1316,13 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
     const recipe own = recipe_of(c, interpolators, param_gen, in_pass, rounds), r = open_states ? open_of(own) : own;
     const u64 halves[2] = {part_key(r, VERTEX_HALF), part_key(r, PIXEL_HALF)};
     const auto from = std::chrono::steady_clock::now();
+    const char *were[2] = {"there", "there"};
     {
         std::unique_lock held(p.lock);
+        for (u32 i = 0; i < 2; ++i) {
+            const auto half = p.halves.find(halves[i]);
+            were[i] = p.building.count(halves[i]) ? "being built" : p.pending.count(halves[i]) ? "queued" : half == p.halves.end() ? "never asked for" : half->second ? "there" : "failed";
+        }
         const auto through = [&] {
             for (const u64 k : halves)
                 if (p.pending.count(k) || p.building.count(k)) return false;
@@ -1304,14 +1334,17 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
             const u64 ns = nanoseconds(clock_type::now() - from);
             ++job_now.waited, job_now.waited_ns += ns;
             ++linked_late, linked_late_ns += ns;
+            held.unlock();
+            say_waited(c, r, ns, were, false);
             return VK_NULL_HANDLE;
         }
     }
     const VkPipeline got = linked_pipeline(r, r.key(), false);
     const u64 ns = nanoseconds(clock_type::now() - from);
     ++job_now.waited, job_now.waited_ns += ns;
+    say_waited(c, r, ns, were, got != VK_NULL_HANDLE);
     if (got) ++linked_waits, linked_waits_ns += ns, ++link_draws;
-    if (got && open_states) ++open_draws, open_given = true, mixed_given = false, open_state = own, linked[own.key()] = {got, batch_builds, true};
+    if (got && open_states) ++open_draws, open_given = true, mixed_given = false, open_state = own, stageless_draws += !r.ps, linked[own.key()] = {got, batch_builds, true, !r.ps};
     return got;
 }
 
@@ -1360,70 +1393,121 @@ void xenos_renderer::note_long_state(const recipe &r) {
     if (++times >= (of.seen.count(of.best) ? of.seen[of.best].first : 0)) of.best = key;
 }
 
-void xenos_renderer::note_targets(const recipe &r) {
-    if (r.wire || !r.color[0]) return;
-    const size_t n = static_cast<size_t>(std::count_if(r.color.begin(), r.color.end(), [](u32 format) { return format != 0; }));
-    std::vector<target_set> &sets = target_sets[n];
+void xenos_renderer::note_targets(const recipe &r, u32 outputs) {
+    if (r.wire) return;
+    recipe into{};
+    into.msaa = r.msaa, into.color = r.color, into.mode = r.mode & 8;
+    if (targets_met.insert(into.key()).second) {
+        const std::lock_guard guard(early.lock);
+        targets_new.push_back(into);
+        early.fresh.store(true, std::memory_order_release);
+    }
+    if (!r.color[0] || !open_of(r).ps) return; // (no program of it is built for these)
+    std::vector<target_set> &sets = target_sets[outputs];
     size_t at = 0;
-    while (at < sets.size() && (sets[at].msaa != r.msaa || sets[at].color != r.color)) ++at;
-    if (at == sets.size()) sets.push_back({r.msaa, r.color, 0});
+    while (at < sets.size() && (sets[at].msaa != r.msaa || sets[at].coverage != (r.mode & 8) || sets[at].color != r.color)) ++at;
+    if (at == sets.size()) sets.push_back({r.msaa, r.mode & 8, r.color, 0});
     const bool before = at < SETS_AHEAD && sets[at].times;
     ++sets[at].times;
     for (; at && sets[at].times > sets[at - 1].times; --at) std::swap(sets[at], sets[at - 1]);
     if (before || at >= SETS_AHEAD) return;
     const std::lock_guard guard(early.lock);
-    early.again[n] = true;
+    early.again[outputs] = true;
     early.fresh.store(true, std::memory_order_release);
+}
+
+void xenos_renderer::wish_open(const early_programs::program &program) {
+    const std::vector<target_set> &known = target_sets[program.outputs];
+    target_set usual{};
+    for (u32 i = 0; i < program.outputs; ++i) usual.color[i] = color_format(0);
+    for (size_t i = 0; i < std::max<size_t>(1, std::min(SETS_AHEAD, known.size())); ++i) {
+        const target_set &into = known.empty() ? usual : known[i];
+        const auto alike = [&](const target_set &s) { return vk->dynamic_samples || (s.msaa == into.msaa && s.coverage == into.coverage); };
+        const turn when = !i ? LIKELIEST : std::any_of(known.begin(), known.begin() + static_cast<std::ptrdiff_t>(i), alike) ? OTHER_FORMATS : OTHER_SAMPLES;
+        open_wishes.push_back({when, static_cast<u32>(program.ps->program.steps.size()), program, into});
+        std::push_heap(open_wishes.begin(), open_wishes.end());
+    }
 }
 
 void xenos_renderer::build_open_ahead() {
     shader_pack &p = *pack;
-    std::vector<early_programs::program> some;
+    std::vector<recipe> into_new;
     {
         const std::lock_guard guard(early.lock);
-        for (size_t n = 1; n < early.again.size(); ++n)
-            if (std::exchange(early.again[n], false)) early.to_build.insert(early.to_build.end(), early.all[n].begin(), early.all[n].end());
-        // (A few a batch.)
-        const size_t many = std::min<size_t>(early.to_build.size(), 32);
-        some.assign(early.to_build.end() - static_cast<std::ptrdiff_t>(many), early.to_build.end());
-        early.to_build.resize(early.to_build.size() - many);
-        early.fresh.store(!early.to_build.empty(), std::memory_order_relaxed);
+        early.fresh.store(false, std::memory_order_relaxed);
+        into_new.swap(targets_new);
+        for (const auto &program : early.to_build)
+            if (!early.again[program.outputs]) wish_open(program);
+        early.to_build.clear();
+        for (u32 n = 1; n < early.again.size(); ++n) {
+            if (!std::exchange(early.again[n], false)) continue;
+            // (Those built or queued already are passed over as they come up.)
+            std::erase_if(open_wishes, [&](const open_wish &w) { return w.program.outputs == n; });
+            std::make_heap(open_wishes.begin(), open_wishes.end());
+            for (const auto &program : early.all[n]) wish_open(program);
+        }
     }
     u64 queued = 0;
-    for (const auto &program : some) {
-        const std::vector<target_set> &known = target_sets[program.outputs];
-        target_set usual{};
-        for (u32 i = 0; i < program.outputs; ++i) usual.color[i] = color_format(0);
-        for (size_t i = 0; i < std::max<size_t>(1, std::min(SETS_AHEAD, known.size())); ++i) {
-            const target_set &into = known.empty() ? usual : known[i];
-            recipe r{};
-            r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
-            r.prim = 4, r.msaa = into.msaa, r.color = into.color;
-            r.depth_export = program.ps->program.exports_depth ? 1 : 0;
-            r = open_of(r);
-            formats color{};
-            for (u32 k = 0; k < 4; ++k) color[k] = static_cast<VkFormat>(r.color[k]);
-            const VkRenderPass pass = pass_for(color, r.msaa);
-            if (!pass) continue;
+    for (const recipe &into : into_new) {
+        formats color{};
+        for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(into.color[i]);
+        const VkRenderPass pass = pass_for(color, into.msaa);
+        if (!pass) continue;
+        const auto ask = [&](const recipe &r, part which) {
+            const u64 key = part_key(r, which);
+            const u32 unblended = unblended_of(r);
+            const std::lock_guard held(p.lock);
+            if (p.queues.empty() || !p.halves.try_emplace(key).second) return;
+            p.pending.insert(key);
+            p.queue_of(key, false).push_front({r, key, pass, unblended, true, false, false, false, which});
+            ++queued;
+        };
+        recipe r = into;
+        r.param_gen = xenos_shader_generator::NO_PARAM_GEN;
+        // Triangles and points: what new effects are drawn as (lines wait for a draw).
+        for (const u32 prim : {4u, 1u}) {
+            r.prim = prim, r.depth_export = 0;
+            if (open_mixed) ask(mixed_of(open_of(r)), VERTEX_HALF);
+        }
+        r.prim = 4, r.depth_export = EARLY_TESTS;
+        if (no_pixel_stage && !r.mode) ask(open_of(r), PIXEL_HALF);
+    }
+    std::array<u64, 3> by_turn{};
+    for (u32 looked = 0; !open_wishes.empty() && looked < 8 * FOUND_WAITING; ++looked) {
+        const open_wish &wish = open_wishes.front();
+        recipe r{};
+        r.ps = wish.program.ps->hash, r.interpolators = wish.program.interpolators, r.param_gen = wish.program.param_gen;
+        r.prim = 4, r.msaa = wish.into.msaa, r.mode = wish.into.coverage, r.color = wish.into.color;
+        r.depth_export = wish.program.ps->program.exports_depth ? 1 : 0;
+        r = open_of(r);
+        formats color{};
+        for (u32 k = 0; k < 4; ++k) color[k] = static_cast<VkFormat>(r.color[k]);
+        if (const VkRenderPass pass = pass_for(color, r.msaa)) {
             const u32 unblended = unblended_of(r);
             const u64 key = part_key(r, PIXEL_HALF);
             const std::lock_guard held(p.lock);
-            if (p.queues.empty()) return;
-            if (!p.halves.try_emplace(key).second) continue;
-            p.pending.insert(key);
-            // (Its words where a draw that asks for the half looks for them: pack_half. Not in the pack's file, no draw had it.)
-            p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, program.ps->words});
-            // Behind what draws wait for, in front of the whole pipelines built behind the game.
-            auto &queue = p.queue_of(key, false);
-            queue.insert(std::find_if(queue.begin(), queue.end(), [](const shader_pack::job &j) { return j.spare && j.which == WHOLE; }),
-                         {r, key, pass, unblended, false, false, false, true, PIXEL_HALF});
-            ++queued;
+            if (p.queues.empty() || p.found_waiting >= FOUND_WAITING) break;
+            if (p.halves.try_emplace(key).second) {
+                p.pending.insert(key);
+                // (Its words where a draw that asks for the half looks for them: pack_half. Not in the pack's file, no draw had it.)
+                p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, wish.program.ps->words});
+                // Behind what draws wait for, in front of the whole pipelines built behind the game.
+                auto &queue = p.queue_of(key, false);
+                queue.insert(std::find_if(queue.begin(), queue.end(), [](const shader_pack::job &j) { return j.spare && j.which == WHOLE; }),
+                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true});
+                ++p.found_waiting, ++queued, ++by_turn[wish.when];
+            }
         }
+        std::pop_heap(open_wishes.begin(), open_wishes.end());
+        open_wishes.pop_back();
     }
+    // (Looked at again with the next batch; not by programs_found's thread alone.)
+    if (!open_wishes.empty()) early.fresh.store(true, std::memory_order_release);
     if (!queued) return;
     p.changed.notify_all();
     const std::lock_guard guard(early.lock);
     early.queued += queued;
+    for (size_t k = 0; k < by_turn.size(); ++k) early.queued_in[k] += by_turn[k];
 }
 
 void xenos_renderer::build_ahead() {
@@ -1692,6 +1776,7 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
             shader_pack::job j = *it;
             j.ahead = true;
             if (j.spare) j.spare = false;
+            if (std::exchange(j.found, false)) --p.found_waiting;
             queue.erase(it);
             p.put(queue, j, where);
             p.half_asked();

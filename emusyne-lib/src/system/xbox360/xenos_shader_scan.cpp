@@ -28,14 +28,16 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
     ++containers;
     // Its physical part: where the object points, else right behind.
     const u32 pointer = magic_at >= 16 ? word(ram + magic_at - 16) : 0;
-    const u64 places[2] = {pointer >= 0xa0000000u && pointer < 0xe0000000u ? pointer & 0x1fffffffu : ~0ull, magic_at + virtual_bytes};
+    // (The view at E0000000, that of 4 KB pages, begins at RAM's second page.)
+    const u64 view = pointer >= 0xe0000000u ? 0x1000 : 0;
+    const u64 places[2] = {pointer >= 0xa0000000u ? (pointer & 0x1fffffffu) + view : ~0ull, magic_at + virtual_bytes};
     for (const u64 place : places) {
         if (place > ram_bytes || physical_bytes > ram_bytes - place) continue;
         const u8 *code = ram + place + offset;
         found_program p{pixel, std::vector<u32>(bytes / 4)};
-        if (description + 0x20 <= virtual_bytes) {
+        if (description + 0x10 <= virtual_bytes) {
             const u8 *const says = ram + magic_at + description;
-            p.program_control = word(says + 8), p.context_misc = word(says + 12), p.outputs = word(says + 0x1c) & 15;
+            p.program_control = word(says + 8), p.context_misc = word(says + 12);
         }
         for (size_t i = 0; i < p.words.size(); ++i) p.words[i] = word(code + 4 * i);
         const u64 hash = shader_hash(pixel, p.words);

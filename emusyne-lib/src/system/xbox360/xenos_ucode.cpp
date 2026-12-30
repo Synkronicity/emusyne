@@ -298,6 +298,7 @@ struct parser {
                                         (out.memory_export && d0 >= EXPORT_ADDRESS && d0 < EXPORT_DATA_END));
             if (!known) return refuse("an export register", at, d[0]);
             if (pixel && d0 == EXPORT_DEPTH) out.exports_depth = true;
+            else if (pixel) out.colors |= 1u << d0;
         }
         const auto temporary = [](u32 i, const u32 *w) { return ((w[2] >> (31 - i)) & 1) != 0; };
         // Whether a constant source is addressed (Xenia's rule): const 0's flag for the first

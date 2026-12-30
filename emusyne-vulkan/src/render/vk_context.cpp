@@ -452,6 +452,9 @@ bool vk_context::create_logical_device() {
         dynamic_blend = dynamic_polygon && !(keep_baked && !std::atoi(keep_baked)) &&
                         eds3.extendedDynamicState3ColorBlendEnable && eds3.extendedDynamicState3ColorBlendEquation &&
                         eds3.extendedDynamicState3ColorWriteMask;
+        const char *keep_samples = test_env("VK_DYNAMIC_SAMPLES"); // 0 (a test switch): as on a driver without
+        dynamic_samples = dynamic_blend && !(keep_samples && !std::atoi(keep_samples)) && eds3.extendedDynamicState3RasterizationSamples &&
+                          eds3.extendedDynamicState3AlphaToCoverageEnable && (!sample_locations_2x || eds3.extendedDynamicState3SampleLocationsEnable);
     }
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
@@ -475,6 +478,8 @@ bool vk_context::create_logical_device() {
     eds3_en.extendedDynamicState3DepthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;
     eds3_en.extendedDynamicState3ColorBlendEnable = eds3_en.extendedDynamicState3ColorBlendEquation =
         eds3_en.extendedDynamicState3ColorWriteMask = dynamic_blend ? VK_TRUE : VK_FALSE;
+    eds3_en.extendedDynamicState3RasterizationSamples = eds3_en.extendedDynamicState3AlphaToCoverageEnable = dynamic_samples ? VK_TRUE : VK_FALSE;
+    eds3_en.extendedDynamicState3SampleLocationsEnable = dynamic_samples && sample_locations_2x ? VK_TRUE : VK_FALSE;
     eds_en.pNext = &eds2_en;
     if (dynamic_polygon) eds2_en.pNext = &eds3_en;
 
@@ -604,10 +609,14 @@ bool vk_context::create_logical_device() {
                         load(CmdSetColorWriteMask, "vkCmdSetColorWriteMaskEXT");
         dynamic_topology = dynamic_blend && load(CmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopologyEXT") &&
                            load(CmdSetPrimitiveRestartEnable, "vkCmdSetPrimitiveRestartEnableEXT");
-    } else dynamic_polygon = dynamic_blend = false;
+        dynamic_samples = dynamic_topology && dynamic_samples && load(CmdSetRasterizationSamples, "vkCmdSetRasterizationSamplesEXT") &&
+                          load(CmdSetAlphaToCoverageEnable, "vkCmdSetAlphaToCoverageEnableEXT") &&
+                          (!sample_locations_2x || (load(CmdSetSampleLocationsEnable, "vkCmdSetSampleLocationsEnableEXT") &&
+                                                    load(CmdSetSampleLocations, "vkCmdSetSampleLocationsEXT")));
+    } else dynamic_polygon = dynamic_blend = dynamic_samples = false;
     if (console_diagnostics && announcing == this) {
-        printf("vk: dynamic rasteriser state = %s, dynamic blend = %s\n",
-               !dynamic_raster ? "no" : dynamic_polygon ? "yes" : "yes but the polygon mode", dynamic_blend ? "yes" : "no");
+        printf("vk: dynamic rasteriser state = %s, dynamic blend = %s, dynamic samples = %s\n",
+               !dynamic_raster ? "no" : dynamic_polygon ? "yes" : "yes but the polygon mode", dynamic_blend ? "yes" : "no", dynamic_samples ? "yes" : "no");
         printf("vk: dynamic rendering local read = %s\n", local_read ? "yes" : "no");
         printf("vk: depth clamp = %s\n", depth_clamp ? "yes" : "no");
         printf("vk: Xenos 2x sample positions = %s\n", sample_locations_2x ? "yes" : "no");

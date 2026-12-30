@@ -107,6 +107,11 @@ int main(int argc, char **argv) {
     container(ram, 0x50010, true, 0, 24), put(ram, 0x50000, 0xa000a000u), code(ram, 0xa000, program(3));
     found = pass(scan, ram, ram.size());
     check(found.size() == 1 && found[0].words == program(3), "one made since is found");
+    // The view at E0000000 begins at RAM's second page.
+    container(ram, 0x60010, true, 0x40, 24), put(ram, 0x60000, 0xe000b000u), code(ram, 0xc040, program(4));
+    container(ram, 0x61010, false, 0, 24), put(ram, 0x61000, 0xfff0d000u), code(ram, 0xe000, program(5));
+    found = pass(scan, ram, ram.size());
+    check(found.size() == 1 && found[0].pixel && found[0].words == program(4), "one in the view of 4 KB pages, a page further on; none past RAM");
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;

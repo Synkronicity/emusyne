@@ -300,9 +300,9 @@ vec4 xenos_fetch_result(const uint slot, const vec4 sampled, const uint known) {
 // (lod.z; reg.x); explicit where the fetch does not use the computed LOD (lod.y, and always in a vertex
 // shader), else a bias on the computed one. The constant's mip range (dword 4 bits 2-9) is the sampler's.
 //
-// XENOS_NUDGED (the pixel skeletons NVIDIA's and Intel's GPUs get, and the memory exports' on every GPU): a point-sampled texture's
-// coordinates a hair further on, fetch_fast's x (xenos_renderer_vk.cpp fetch_nudge); the others' skeletons are the same to the word
-// without it.
+// XENOS_NUDGED (the pixel skeletons NVIDIA's and Intel's GPUs get; the vertex shaders' and the memory exports' on every GPU): a
+// point-sampled texture's coordinates a hair further on, fetch_fast's x (xenos_renderer_vk.cpp fetch_nudge); the others' skeletons
+// are the same to the word without it.
 #ifdef XENOS_NUDGED
 #define XENOS_MOVED(slot, uv) ((uv) + uintBitsToFloat(xenos_constants.fetch_fast[slot].x))
 #else

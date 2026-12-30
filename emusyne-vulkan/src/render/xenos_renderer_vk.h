@@ -384,7 +384,9 @@ private:
     // Where the device can leave a pipeline's drawing state to the draw (interp_dynamic's states) a program's general variant is
     // more general yet: its tests, blending, culling, masks and primitives' class are the draw's, so one stands in for the
     // program in every state it is drawn with; what is left in it are the inputs it takes, the sample count and the targets'
-    // formats. By Rise of the Tomb Raider's list of 8,432 recipes: 592 pixel and 289 vertex halves, where the general ones of
+    // formats (each its own recipe: a pipeline names its render pass. Where the device leaves the samples and the coverage to the
+    // draw too, vk_context::dynamic_samples, all of a program's are one piece of code to the driver, on RADV: the first pixel half
+    // of Rise of the Tomb Raider's programs takes 55 ms at the mean, each other one 0.03). By Rise of the Tomb Raider's list of 8,432 recipes: 592 pixel and 289 vertex halves, where the general ones of
     // each state are 1,312 and 1,070 and every recipe's own 4,350 and 1,490. Of the last 628 recipes met, 461 found no half of
     // their own there, 154 none of the general ones, 99 none of these, each a program's first draw. A draw that finds neither its
     // own nor this asks for this alone, its own whole one built behind the game. XBOX360_OPEN=0 (tests'): none; 2: nothing but these.
@@ -399,12 +401,21 @@ private:
         r.depth = r.mask = r.restart = r.wire = 0;
         r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
         r.depth_export |= OPEN_STATE;
+        // A draw that writes no colour and drops no pixel has no pixel stage (draws_pixels), whatever its program: one variant for
+        // all of them. (Rise of the Tomb Raider's first visit: 40 of the 456 pixel halves its draws asked for, each compiled for
+        // nothing.)
+        u32 written = 0;
+        for (u32 i = 0; i < 4; ++i)
+            if (from.color[i]) written |= from.mask >> (4 * i) & 0xf;
+        if (no_pixel_stage && (from.depth_export & EARLY_TESTS) && !written)
+            r.ps = 0, r.interpolators = 0, r.param_gen = xenos_shader_generator::NO_PARAM_GEN,
+            r.depth_export = OPEN_STATE | EARLY_TESTS;
         return r;
     }
     // The last pipeline that pipeline() or linked_waited() gave is an open one: the state to set with it (set_state).
     bool open_given{};
     recipe open_state;
-    u64 open_draws{};
+    u64 open_draws{}, stageless_draws{}; // (the second: those of them with no pixel stage, open_of)
     // An open pixel half linked with the interpreter's vertex half (open_mixed): a vertex program not built yet, of a pixel program
     // that is, runs its few vertices from its steps while every pixel is compiled code's. Direct3D writes the vertices' layout into
     // a vertex program as it binds it, so none of them can be built from the game's memory before its draw as the pixel programs
@@ -439,11 +450,13 @@ private:
         VkPipelineDepthStencilStateCreateInfo depth_stencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         std::array<VkPipelineColorBlendAttachmentState, 4> attachments{};
         u32 attachment_count{};
+        u32 msaa{};      // recipe::msaa and mode's bit 3: set while drawing with an open variant alone (vk_context::dynamic_samples)
+        bool coverage{};
     };
     static fixed_state fixed_state_of(const recipe &r, u32 unblended);
-    [[nodiscard]] std::vector<VkDynamicState> dynamic_states(bool open, bool colour) const;
-    void set_state(VkCommandBuffer cb, const recipe &r);
-    static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s);
+    [[nodiscard]] std::vector<VkDynamicState> dynamic_states(bool open, bool colour, bool samples) const;
+    void set_state(VkCommandBuffer cb, const recipe &r, bool samples);
+    static void make_state(const vk_context *vk, VkCommandBuffer cb, const fixed_state &s, bool samples);
     // A recipe's pipeline from its modules and render pass, the targets in `unblended` (a bit each)
     // drawn unblended as the device cannot blend their formats. Any thread; into `cache`.
     // A pipeline in parts, where the driver links them fast (vk_context::fast_link): its vertex half (the vertex shader and the
@@ -464,6 +477,7 @@ private:
         VkPipeline p{};
         u64 seen{};   // batch_builds when its whole pipeline was last looked for
         bool open{};  // its program's open one (open_of), under that one's key too
+        bool stageless{}; // that one without a pixel stage
     };
     std::unordered_map<u64, linked_one> linked;
     std::unordered_map<u64, VkPipeline> small_parts;
@@ -590,15 +604,16 @@ private:
         struct program {
             std::shared_ptr<XBOX360::XENOS::shader> ps;
             u32 interpolators{}, param_gen{};
-            u32 outputs{}; // its colour outputs' number, one at least (what an unwritten target takes)
+            u32 outputs{}; // outputs_of
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
         // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
         std::array<std::vector<program>, 5> all;
         std::array<bool, 5> again{};
-        std::atomic<bool> fresh{};
+        std::atomic<bool> fresh{}, missed{};
         u64 queued{}, taken{};
+        std::array<u64, 3> queued_in{}; // of those, by their turn (open_wish)
         std::unordered_set<u64> keys; // their pipelines'
     } early;
     // The states long pixel programs were drawn in, by one colour target or several: the likeliest for one not drawn yet.
@@ -607,17 +622,47 @@ private:
         u64 best{};
     } long_states_of[2];
     void note_long_state(const recipe &r);
-    // What targets the game draws into, by their number: their formats and samples, the likeliest first. A program found in memory
-    // is built as its open variant (open_of), which needs no more of a draw than that, for the first SETS_AHEAD of them: by eleven
-    // games' lists 91 in a hundred of a game's pixel programs draw into one of those three (Fable II: 84), 44 to 95 into the first.
+    // What targets the game draws into, by the number of colours its programs write: their formats and samples, and whether the
+    // pixels' alpha goes to their coverage (recipe::mode's bit 3: 77 of the 254 pixel halves Red Dead Redemption's first town asked
+    // for), the likeliest first. (Not by the number of targets: Far Cry 3's materials write four colours and it binds three.) A
+    // program found in memory is built as its open variant (open_of), which needs no more of a draw than that, for the first
+    // SETS_AHEAD of them. Of what the draws of a first visit asked for, that much was known a second and more before, with three
+    // sets by the number of targets and with six so: Rise of the Tomb Raider 69 and 92 in a hundred, Far Cry 3 48 and 90, Red Dead
+    // Redemption 33 and 60.
     struct target_set {
-        u32 msaa{};
+        u32 msaa{}, coverage{};
         std::array<u32, 4> color{};
         u32 times{};
     };
     std::array<std::vector<target_set>, 5> target_sets;
-    static constexpr size_t SETS_AHEAD = 3;
-    void note_targets(const recipe &r);
+    static constexpr size_t SETS_AHEAD = 6;
+    // The open pixel halves of found programs that are still to be queued, the first to be built on top (a heap): every program's
+    // for its likeliest targets before any program's second, and of those the longest program, whose build is the longest wait for
+    // a draw (Rise of the Tomb Raider's on a Steam Deck: 19 ms at the median, 800 the longest). Then, where the samples and the
+    // coverage are part of a half's code (without vk_context::dynamic_samples), the likely sets that differ in those; those that
+    // differ in formats alone last, as the driver has their code by then (0.03 ms each on RADV). Handed to the compile threads
+    // FOUND_WAITING at a time, so what is found or learned of the targets meanwhile still takes its place. The worker's.
+    enum turn : u8 { LIKELIEST, OTHER_SAMPLES, OTHER_FORMATS };
+    struct open_wish {
+        turn when{};
+        u32 steps{};
+        early_programs::program program;
+        target_set into;
+        [[nodiscard]] bool operator<(const open_wish &o) const { return when != o.when ? when > o.when : steps < o.steps; }
+    };
+    std::vector<open_wish> open_wishes;
+    static constexpr size_t FOUND_WAITING = 64;
+    void wish_open(const early_programs::program &program);
+    // The colours a pixel program writes, up to its last; one at least (what an unwritten target takes).
+    static u32 outputs_of(const XBOX360::XENOS::shader &ps) {
+        return std::clamp(static_cast<u32>(std::bit_width(ps.program.colors)), 1u, 4u);
+    }
+    // Those met at all, and of them the ones build_open_ahead has yet to see: what a draw into one needs of no program is built as
+    // the first recipe that names it is noted (the interpreter's vertex half, for a vertex program not built yet, and the pixel
+    // half without a stage).
+    std::unordered_set<u64> targets_met;
+    std::vector<recipe> targets_new;
+    void note_targets(const recipe &r, u32 outputs);
     void build_open_ahead();
     // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
     // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
@@ -645,6 +690,7 @@ private:
     // With fast_linking: a draw's pipeline linked of its halves, once the compile threads are through with both (pipeline() has
     // asked for them, in front of all others). Null where they could not be built, are not the pack's to build, or took longer
     // than `most_ns` (0: waited for to the end).
+    void say_waited(const XBOX360::XENOS::render_command &c, const recipe &r, u64 ns, const char *const (&were)[2], bool came);
     VkPipeline linked_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass = nullptr,
                              bool rounds = false, u64 most_ns = 0);
     u64 linked_waits{}, linked_waits_ns{}, linked_late{}, linked_late_ns{};
@@ -1015,7 +1061,7 @@ private:
     // image by marking it, or a tiler (the pass would load and store the target), is better off with the image clear.
     bool fill_in_pass{};
     bool fetch_pieces{}, helper_copies{}; // the translator's, by driver (setup)
-    bool nudged_reads{};                  // point-sampled reads moved a hair (fetch_nudge), the same
+    bool nudged_reads{};                  // pixel shaders' point-sampled reads moved a hair (fetch_nudge), the same
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
@@ -1564,9 +1610,11 @@ private:
 public:
     std::shared_ptr<void> batch_owner;
     // Programs of the game's found in its memory before it draws with them (the host renderer's program_watch), from its thread:
-    // `busy_ns` the pass's own time. Known until now for the report alone: how many of the programs whose pipelines a draw asked
-    // for first were found before it, and how long before.
-    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, u64 busy_ns);
+    // some of a pass's, or its last (`pass_done`), the pass's own time with it. For the report: how many of the programs whose
+    // pipelines a draw asked for first were found before it, and how long before.
+    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
+    // Whether a draw has asked for a pixel program that had not been found, since this was last asked.
+    bool program_missed() { return early.missed.exchange(false, std::memory_order_relaxed); }
     // Whether it builds any of them: their open halves with open_states (XBOX360_SHADERS_AHEAD=0: not), the long ones' general
     // variants without (=1 alone). Looking for them reads all of RAM again and again while a game loads.
     [[nodiscard]] bool wants_programs() const {
