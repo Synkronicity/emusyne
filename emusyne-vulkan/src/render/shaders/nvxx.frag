@@ -18,8 +18,9 @@ layout(location=7) noperspective in float v_q;
 float v_w;
 #define v_diffuse (q_diffuse*v_w)
 #define v_specular (q_specular*v_w)
-// The fog factor between 0 and 1 here, per pixel (nvxx_vertex.glsl nvxx_fog_register).
-#define v_fog clamp(q_fog*v_w, 0.0, 1.0)
+// The fog factor between 0 and 1 here, per pixel (nvxx_vertex.glsl nvxx_fog_register), by the draw's curve over the term.
+vec4 fog_here();
+#define v_fog fog_here()
 #define v_tex0 (q_tex0*v_w)
 #define v_tex1 (q_tex1*v_w)
 #define v_tex2 (q_tex2*v_w)
@@ -145,6 +146,12 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 #else
 #define draw_bits() SPEC_ALPHA_TEST
 #endif
+#define fog_curves() ((SPECIALIZED==0u?sw(63u):SPEC_ALPHA_TEST)&0x60000u)
+vec4 fog_here(){
+    vec4 fog=q_fog*v_w;const uint curve=fog_curves();
+    if(curve!=0u)fog.w=curve==0x20000u?exp2(16.0*fog.w):exp2(-32.0*fog.w*fog.w);
+    return clamp(fog,0.0,1.0);
+}
 #define biased() ((draw_bits()&0x200u)!=0u)
 #define signed_blend() ((draw_bits()&0x400u)!=0u)
 #ifdef NVXX_READS_TARGET

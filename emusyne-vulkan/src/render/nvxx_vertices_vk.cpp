@@ -276,7 +276,7 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     }
     out.texture_matrix_enable = state.texture_matrix_enable;
     out.fog = {state.fog_mode, state.fog_coord, state.fog_enable, state.fog_color};
-    out.fog_coefficients = row4(state.fog_coefficients, NVxx::nonfinite_fog_factor(state.fog_mode));
+    out.fog_coefficients = row4(state.fog_coefficients, NVxx::nonfinite_fog_term(state.fog_mode));
     out.fog_plane = state.fog_plane;
     return out;
 }
@@ -582,8 +582,8 @@ u32 NVxx_renderer::fixed_with_fog(const NVxx::fixed_function_state &state, u32 f
     if (added) {
         batch.carried[found->second] = fog;
         fixed_state_gpu &out = batch.fixed.emplace_back(fixed_to_gpu(state));
-        out.fog[0] = 0x2601; // linear: the factor is the first coefficient less 1
-        out.fog_coefficients = {NVxx::fog_register(state, fog)[3] + 1.f, 0, 0, 1};
+        out.fog[0] = 0x2601; // linear: the term is the first coefficient less 1
+        out.fog_coefficients = {NVxx::fog_term(state, fog) + 1.f, 0, 0, 1};
     }
     return found->second;
 }

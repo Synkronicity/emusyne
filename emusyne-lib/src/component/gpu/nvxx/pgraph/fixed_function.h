@@ -51,9 +51,15 @@ struct fixed_function_state {
 // a vertex program gives it in oFog.x.
 std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance);
 
-// The factor a distance that is no finite number (an infinity or a NaN, either sign) gives in a fog mode, whatever
-// the coefficients: no fog in linear, linear_abs and exp; all fog in exp2, exp_abs and exp2_abs.
-f32 nonfinite_fog_factor(u32 fog_mode);
+// The card takes the factor of each pixel from its perspective-correct distance: a vertex carries the curve's term,
+// linear in the distance and the linear curve's factor itself, and the pixel the curve.
+enum class fog_curve : u8 { linear, exp, exp2 };
+fog_curve fog_curve_of(u32 fog_mode);
+f32 fog_term(const fixed_function_state &state, f32 distance);
+
+// The term of a distance that is no finite number (an infinity or a NaN, either sign), whatever the coefficients: no fog
+// in linear, linear_abs and exp; all fog in exp2, exp_abs and exp2_abs.
+f32 nonfinite_fog_term(u32 fog_mode);
 
 // The specular colour, v1, as it leaves either vertex pipeline: SPECULAR_ENABLE off makes it black with alpha 1,
 // whatever a program wrote to oD1, and on, its alpha is 1 too unless LIGHT_CONTROL keeps it.
