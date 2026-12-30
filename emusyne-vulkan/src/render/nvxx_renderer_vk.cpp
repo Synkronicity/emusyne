@@ -632,6 +632,7 @@ void NVxx_renderer::open_pipeline_cache() {
             }
             std::fclose(file);
         }
+    pipeline_cache_kept = initial.size();
     const auto open = [&](const char *data, size_t bytes) {
         VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         create.initialDataSize = bytes;
@@ -700,6 +701,7 @@ void NVxx_renderer::save_pipeline_cache() {
 #else
     if (!contents(pipeline_cache, data)) return;
 #endif
+    if (data.size() == pipeline_cache_kept) return;
     std::error_code ignored;
     std::filesystem::create_directories(std::filesystem::path(pipeline_cache_path).parent_path(), ignored);
     const std::string partial = pipeline_cache_path + ".part";
@@ -708,6 +710,7 @@ void NVxx_renderer::save_pipeline_cache() {
         std::fclose(file);
         if (written) std::filesystem::rename(partial, pipeline_cache_path, ignored);
         if (ignored) std::remove(partial.c_str());
+        else if (written) pipeline_cache_kept = data.size();
     }
 }
 
@@ -1769,7 +1772,9 @@ void NVxx_renderer::prebuild_generic() {
             auto &j = w.jobs[n];
             j.pipeline = w.self->build_pipeline(j.state, j.assembly, nullptr, j.blend, false, j.features);
             // The shader pack's pipelines once the machine can start.
-            if (w.built.fetch_add(1, std::memory_order_release) + 1 == w.jobs.size()) w.self->queue_shader_pack();
+            if (w.built.fetch_add(1, std::memory_order_release) + 1 < w.jobs.size()) continue;
+            w.self->queue_shader_pack();
+            w.self->save_pipeline_cache();
         }
         return nullptr;
     };
@@ -2157,7 +2162,15 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
         if (job.program.empty()) compiler->built.emplace_back(job.key, pipeline);
         else compiler->built_transforms.emplace_back(std::move(job.program), pipeline);
         --compiler->building;
-        if (preloaded) preload_finished(kind, true);
+        if (!preloaded) continue;
+        preload_finished(kind, true);
+#if !defined(__APPLE__) // (MoltenVK would hold a draw's compile up meanwhile, and Metal keeps what it compiled itself)
+        if (!compiler->preload_left) {
+            lock.unlock();
+            save_pipeline_cache();
+            lock.lock();
+        }
+#endif
     }
 }
 

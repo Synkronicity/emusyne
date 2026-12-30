@@ -138,6 +138,9 @@ struct NVxx_renderer {
     // have caches of their own there (pipeline_compiler::kind); elsewhere all three are the one.
     VkPipelineCache pipeline_cache{}, compile_caches[2]{};
     std::string pipeline_cache_path;
+    size_t pipeline_cache_kept{}; // the file's bytes: the caches holding as many hold nothing new
+    // Written once the start's pipelines are built, for a run that never reaches teardown (48 s of them on an Intel UHD 630),
+    // and at teardown.
     void open_pipeline_cache();
     void save_pipeline_cache();
     void close_pipeline_cache();
