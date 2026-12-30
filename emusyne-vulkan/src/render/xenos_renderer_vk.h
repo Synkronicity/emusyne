@@ -1710,6 +1710,13 @@ private:
     // device is lost during it: a fence of an empty submission, which signals after everything submitted before it.)
     void queue_idle();
     VkFence idle_fence{};
+    // A batch's further parts, every other one's (INTERP_BOUND): a part is recorded once the GPU has begun the one before it, not
+    // seconds ahead of the GPU. The compile threads build the batch's own pipelines meanwhile, so the draws recorded later find
+    // theirs. All recorded at once, 304 draws of Rise of the Tomb Raider's first menu went to the interpreter in half a second
+    // and held a Steam Deck's GPU for 2.4 s more, its halves long built.
+    std::array<VkFence, 2> part_fences{};
+    std::array<bool, 2> part_fence_used{};
+    void part_done(u32 which); // waited for and reset, where one is out
     void submit_stop();
     void submit_drain();
     // A slot's command buffer begun for its batch, kept by the recorder where there is one; and one not to be submitted after all:

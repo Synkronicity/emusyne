@@ -1781,6 +1781,8 @@ bool xenos_renderer::setup(vk_context *context) {
     {
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkCreateFence(device, &fi, nullptr, &idle_fence) != VK_SUCCESS) return false;
+        for (VkFence &f : part_fences)
+            if (vkCreateFence(device, &fi, nullptr, &f) != VK_SUCCESS) return false;
     }
 
     // The image every unused texture binding shows, and the buffer a draw with no vertex fetch binds.
@@ -1954,6 +1956,13 @@ void xenos_renderer::queue_idle() {
         }
     }
     if (wait_fence(idle_fence)) vkResetFences(device, 1, &idle_fence);
+    job_now.parts_ns += ns_since(from);
+}
+
+void xenos_renderer::part_done(u32 which) {
+    if (!std::exchange(part_fence_used[which], false)) return;
+    const auto from = std::chrono::steady_clock::now();
+    if (wait_fence(part_fences[which])) vkResetFences(device, 1, &part_fences[which]);
     job_now.parts_ns += ns_since(from);
 }
 
@@ -2297,6 +2306,9 @@ void xenos_renderer::teardown() {
     releaser.reset();
     if (sampled_memory) vmaDestroyPool(vk->allocator, std::exchange(sampled_memory, VK_NULL_HANDLE)); // (its images are all gone)
     if (idle_fence) vkDestroyFence(device, idle_fence, nullptr), idle_fence = VK_NULL_HANDLE;
+    for (VkFence &f : part_fences)
+        if (f) vkDestroyFence(device, f, nullptr), f = VK_NULL_HANDLE;
+    part_fence_used = {};
     for (auto &slot : slots) {
         if (slot.fence) fences->let_go(slot.fence), vkDestroyFence(device, slot.fence, nullptr);
         if (slot.cb) vkFreeCommandBuffers(device, batch_pool, 1, &slot.cb);
@@ -10460,13 +10472,19 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                         }
                         vkEndCommandBuffer(cb);
                         helpers_finish(); // the textures' texels, all in their staging buffers
-                        if (!submit(cb, VK_NULL_HANDLE, error)) {
+                        static const bool paced = !test_env("XBOX360_INTERP_PACED") || test_env("XBOX360_INTERP_PACED")[0] != '0';
+                        const u32 mine = parts & 1;
+                        if (paced) part_done(mine); // (an earlier batch's)
+                        if (!submit(cb, paced ? part_fences[mine] : VK_NULL_HANDLE, error)) {
                             release();
                             for (auto &r : resolves) free_buffer(r.readback), free_buffer(r.stencil), free_buffer(r.encoded);
                             return false;
                         }
-                        // (Every further command buffer used: the GPU done with them, then the first again.)
-                        if (parts && parts % in_flight::MORE == 0) queue_idle();
+                        part_fence_used[mine] = paced;
+                        // The GPU is let come to the last but one part before more is recorded (part_fences). (And every further
+                        // command buffer used: the GPU done with them, then the first again.)
+                        if (paced) part_done(mine ^ 1);
+                        else if (parts && parts % in_flight::MORE == 0) queue_idle();
                         cb = begin_batch(slot, 1 + parts % in_flight::MORE);
                         ++parts;
                         phase_cb = stamp.cb = cb;
