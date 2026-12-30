@@ -490,6 +490,7 @@ bool vk_context::create_logical_device() {
         dr.pNext = &barycentric_en;
     }
 
+#ifdef VK_KHR_portability_subset // MoltenVK's; Khronos' headers have it no longer (1.4.370)
     VkPhysicalDevicePortabilitySubsetFeaturesKHR portability{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
     if (portability_subset) {
@@ -508,6 +509,9 @@ bool vk_context::create_logical_device() {
         portability.pNext = dr.pNext;
         dr.pNext = &portability;
     }
+#elif defined(__APPLE__)
+#error "these Vulkan headers lack VK_KHR_portability_subset, which MoltenVK needs"
+#endif
 
     if (dynamic_raster) {
         (dynamic_polygon ? eds3_en.pNext : eds2_en.pNext) = dr.pNext;
