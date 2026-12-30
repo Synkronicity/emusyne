@@ -71,8 +71,13 @@ constexpr u32 TF_8 = 2, TF_1_5_5_5 = 3, TF_5_6_5 = 4, TF_6_5_5 = 5, TF_4_4_4_4 =
 }
 // What a texture's decode reads from its fetch constant beyond the layout: a normalised
 // format's signs and exponent adjust (part of its cache key: the same bytes decode differently).
+// A 2:10:10:10 texture's, unsigned and normalised: the host has the format, its word the chip's; four bytes a texel, not the sixteen of
+// the floats a signed one needs, and the exponent adjust is the shader's.
+[[nodiscard]] constexpr bool texture_ten_words(const u32 *fetch) {
+    return texture_packed_2_10_10_10(fetch[1] & 0x3f) && !((fetch[0] >> 2) & 0xff) && !(fetch[3] & 1);
+}
 [[nodiscard]] constexpr u64 texture_decode_bits(const u32 *fetch) {
-    return texture_normalised(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 | u64{fetch[3] & 1} << 14 : 0;
+    return !texture_ten_words(fetch) && texture_normalised(fetch[1] & 0x3f) ? u64{(fetch[0] >> 2) & 0xff} | u64{(fetch[3] >> 13) & 0x3f} << 8 | u64{fetch[3] & 1} << 14 : 0;
 }
 
 // A depth target's words read as a texture (24:8: depth in bits 8-31, stencil 0-7): the depth, 24-bit
@@ -144,6 +149,7 @@ void decode_packed16(u32 format, const u8 *bytes, size_t size, u32 pitch, u32 wi
            : texture_packed_word(format)  ? 16
                                           : 4;
 }
+[[nodiscard]] constexpr u32 host_texel_bytes(const u32 *fetch) { return texture_ten_words(fetch) ? 4 : host_texel_bytes(fetch[1] & 0x3f); }
 
 // The bytes a compressed texture's base level spans from its address: `pitch` and `height` in texels.
 u32 compressed_bytes(u32 format, u32 pitch, u32 height, bool tiled);
