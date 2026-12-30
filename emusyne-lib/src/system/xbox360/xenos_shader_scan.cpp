@@ -28,7 +28,9 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
     ++containers;
     // Its physical part: where the object points, else right behind.
     const u32 pointer = magic_at >= 16 ? word(ram + magic_at - 16) : 0;
-    const u64 places[2] = {pointer >= 0xa0000000u && pointer < 0xe0000000u ? pointer & 0x1fffffffu : ~0ull, magic_at + virtual_bytes};
+    // (The view at E0000000, that of 4 KB pages, begins at RAM's second page.)
+    const u64 view = pointer >= 0xe0000000u ? 0x1000 : 0;
+    const u64 places[2] = {pointer >= 0xa0000000u ? (pointer & 0x1fffffffu) + view : ~0ull, magic_at + virtual_bytes};
     for (const u64 place : places) {
         if (place > ram_bytes || physical_bytes > ram_bytes - place) continue;
         const u8 *code = ram + place + offset;
