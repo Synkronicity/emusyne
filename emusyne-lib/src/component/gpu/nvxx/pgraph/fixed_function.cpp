@@ -330,12 +330,11 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
         const auto times = [](const vec3 &colour, const vec4 *vertex) {
             return vertex ? modulated(colour, xyz(*vertex)) : colour;
         };
-        vec3 primary = state.scene, secondary{};
+        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself, in place of the
+        // scene's (the factor scales the ambient's): the console's pictures of nxdk_pgraph_tests' Material_color_source.
+        vec3 primary = ambient && emission ? xyz(*emission) : state.scene, secondary{};
         if (const vec4 *vertex = ambient ? ambient : emission)
             primary = add(primary, modulated(state.factor, xyz(*vertex)));
-        // An emission that tracks a vertex colour while the ambient tracks one too is that colour itself (the factor
-        // scales the ambient's).
-        if (ambient && emission) primary = add(primary, xyz(*emission));
         for (u32 i = 0; i < 8; ++i) {
             const u32 type = (state.enabled_lights >> (i * 2)) & 3;
             if (!type) continue;
