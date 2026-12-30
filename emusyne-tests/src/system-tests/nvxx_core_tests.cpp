@@ -711,7 +711,7 @@ void fixed_function() {
     send(0x1080, {0.1f, 0.1f, 0.1f, 0.5f, 0.25f, 0.0f, 0.25f, 0.25f, 0.25f});
     send(0x0a10, {0.05f, 0.05f, 0.05f});                    // emission + scene ambient
     send(0x03b4, {0.5f});                                   // material alpha
-    send(0x09e0, {-0.7314f, -2.631f, 2.899f, -0.5364f, -2.117f, 2.581f});
+    send(0x09e0, {-0.7314f, -2.631f, 2.8996f, -0.5364f, -2.117f, 2.5806f}); // both curves 1 at 1
     send_word(0x02a8, 0x00ff8040);                          // fog colour, red in the low byte
     std::array<std::array<float, 4>, 16> attributes{};
     for (auto &attribute : attributes) attribute = {0, 0, 0, 1};
@@ -733,6 +733,28 @@ void fixed_function() {
     send_word(0x0294, 0x20001);
     v = NVxx::run_fixed_function(state, constants, attributes);
     require(near(v.diffuse[0], 0.65f) && near(v.specular[0], 0.25f) && near(v.specular[2], 0.25f) && v.specular[3] == 0.2f, "ff", "specular on and separate, with its alpha");
+    // The highlight's curve (x + k0) / (k1 x + k2) of the cosine, a console's; and a local light's under the same viewer
+    // at infinity, whose half vector is the light's own direction: the second curve, of the cosine's square.
+    attributes[2] = {0.6f, 0, 0.8f, 1};
+    v = NVxx::run_fixed_function(state, constants, attributes);
+    require(near(v.specular[0], 0.25f * (0.8f - 0.7314f) / (-2.631f * 0.8f + 2.8996f)), "ff", "the highlight's curve");
+    {
+        const NVxx::fixed_function_state infinite = state;
+        send_word(0x03bc, 8);                                // light 1, local
+        send(0x1080 + 0x5c, {1, 2, 13, 1, 0, 0});            // 10 above the vertex, no attenuation
+        v = NVxx::run_fixed_function(state, constants, attributes);
+        require(near(v.specular[0], 0.25f * (0.64f - 0.5364f) / (-2.117f * 0.64f + 2.5806f)), "ff", "a local light's highlight");
+        send(0x17e0, {0, 0, -1});                            // the light straight ahead: no half vector left
+        v = NVxx::run_fixed_function(state, constants, attributes);
+        require(v.specular[0] == 0, "ff", "the eye direction");
+        // A spot whose cone has no width lights what is in it.
+        send_word(0x03bc, 12);
+        send(0x1080 + 0x40, {0, 0, 1, 0, 0, std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
+        v = NVxx::run_fixed_function(state, constants, attributes);
+        require(near(v.diffuse[0], 0.15f + 0.4f), "ff", "a cone of no width");
+        state = infinite;
+    }
+    attributes[2] = {0, 0, 1, 1};
     send_word(0x0314, 0);
     v = NVxx::run_fixed_function(state, constants, attributes);
     require(v.diffuse == attributes[3] && v.specular == attributes[4], "ff", "unlit: the vertex's colours");
@@ -1286,6 +1308,14 @@ void visibility_reports(const NVxx::chip &model) {
     };
     require(!recorded(1u << 16, 186) && !recorded(5, 4u << 16) && recorded(1u << 16, 1u << 16 | 186) == 2, model.name,
             "a draw and a clear with an empty surface clip record nothing, with one pixel both");
+
+    // A specular color of four floats and the skinning weights go to their attributes.
+    for (u32 i = 0; i < 4; ++i) b.gpu.pgraph_method(0, 0x1570 + i * 4, std::bit_cast<u32>(0.25f * static_cast<f32>(i)));
+    b.gpu.pgraph_method(0, 0x16a0, std::bit_cast<u32>(0.75f));
+    b.gpu.pgraph_method(0, 0x16a4, std::bit_cast<u32>(0.5f));
+    require(b.gpu.pgraph.imm_value[4] == std::array<f32, 4>{0, 0.25f, 0.5f, 0.75f} &&
+                b.gpu.pgraph.imm_value[1] == std::array<f32, 4>{0.75f, 0.5f, 0, 1},
+            model.name, "a specular color of four floats, two skinning weights");
 
     // The first window clip rectangle's bounds go to all eight; another's stay its own.
     for (u32 r = 0; r < 8; ++r) {
