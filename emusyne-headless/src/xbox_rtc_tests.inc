@@ -50,7 +50,7 @@ int rtc_test() {
     write(0x40,0xa5);check(store[0x40]==0xa5 && dirty,"existing PC bound CMOS store");
     dirty=false;write(0x40,0xa5);check(!dirty,"unchanged CMOS write avoids dirty flag");
 
-    auto b=std::make_unique<XBOX::core>(system_config{});
+    auto b=test_board(system_config{});
     const auto bw=[&](u8 index,u8 value){b->write_io(0x70,index,1);b->write_io(0x71,value,1);};
     const auto br=[&](u8 index){b->write_io(0x70,index,1);return b->read_io(0x71,1);};
     const auto at=[&](u64 ticks){b->master_cycles=ticks;b->cpu.cycles=ticks;b->rtc.advance(ticks);};

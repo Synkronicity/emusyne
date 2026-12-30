@@ -25,7 +25,7 @@ void count_dsp_dma(void *opaque, bool outward, u32 buffer, u32 words, u32 nonzer
 }
 #endif
 
-core::core(const system_config &config) : ram(ram_size), serial_enabled(config.xbox_debug_serial) {
+core::core(const system_config &config) : ram(ram_size, power_on_ram_byte), serial_enabled(config.xbox_debug_serial) {
     kind = jsm::systems::XBOX;
     std::snprintf(label, sizeof label, "Xbox");
     has.load_BIOS = true;

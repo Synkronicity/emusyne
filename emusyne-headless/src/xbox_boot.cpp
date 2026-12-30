@@ -31,6 +31,13 @@
 #endif
 
 namespace {
+// A board for a test: its memory cleared, which a console's is not at power-on, so that a test lays only what it means.
+std::unique_ptr<XBOX::core> test_board(const system_config &config) {
+    auto board = std::make_unique<XBOX::core>(config);
+    std::fill(board->ram.begin(), board->ram.end(), u8{0});
+    return board;
+}
+
 std::vector<u8> read_file(const char *path, size_t maximum = 1024 * 1024) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return {};
@@ -1098,7 +1105,7 @@ bool pci_test(XBOX::core &b) {
 #include "xbox_pfifo_pull_tests.inc"
 #include "xbox_tile_tests.inc"
 i32 northbridge_test() {
-    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto board = test_board(system_config{});
     auto &b = *board;
     if (!pci_test(b)) return 1;
     u32 checks = 0;
@@ -1609,7 +1616,7 @@ i32 northbridge_test() {
 
 i32 nic_test() {
     using mac = XBOX::NVNET::mac;
-    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto board = test_board(system_config{});
     auto &b = *board;
     u32 checks = 0;
     const auto check = [&](bool good) {
@@ -1739,7 +1746,7 @@ i32 nic_test() {
 }
 
 i32 smbus_test() {
-    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto board = test_board(system_config{});
     auto &b = *board;
     u32 checks = 0;
     const auto check = [&](bool good) {
@@ -2324,7 +2331,7 @@ i32 smbus_test() {
 }
 
 i32 pm_test() {
-    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto board = test_board(system_config{});
     auto &b = *board;
     const auto configure = [&](u32 bar = 0x8001, u16 command = 1) {
         b.reset();
@@ -2616,7 +2623,7 @@ i32 tsc_test(bool native) {
     config.pc_execution.native = native;
     config.pc_execution.asynchronous = false;
     config.pc_execution.hot_threshold = 0;
-    auto b = std::make_unique<XBOX::core>(config);
+    auto b = test_board(config);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
@@ -2667,7 +2674,7 @@ i32 io_clock_test(bool native) {
     config.pc_execution.native = native;
     config.pc_execution.asynchronous = false;
     config.pc_execution.hot_threshold = 0;
-    auto b = std::make_unique<XBOX::core>(config);
+    auto b = test_board(config);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
@@ -2748,7 +2755,7 @@ i32 device_write_test(bool native) {
     config.pc_execution.native = native;
     config.pc_execution.asynchronous = false;
     config.pc_execution.hot_threshold = 0;
-    auto b = std::make_unique<XBOX::core>(config);
+    auto b = test_board(config);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
@@ -2805,7 +2812,7 @@ i32 mmio_clock_test(bool native) {
     config.pc_execution.native = native;
     config.pc_execution.asynchronous = false;
     config.pc_execution.hot_threshold = 0;
-    auto b = std::make_unique<XBOX::core>(config);
+    auto b = test_board(config);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
@@ -2875,7 +2882,7 @@ i32 rep_map_test(bool native) {
     config.pc_execution.native = native;
     config.pc_execution.asynchronous = false;
     config.pc_execution.hot_threshold = 0;
-    auto b = std::make_unique<XBOX::core>(config);
+    auto b = test_board(config);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
@@ -2929,7 +2936,7 @@ i32 deadline_test(bool native) {
     config.pc_execution.native = native;
     config.pc_execution.asynchronous = false;
     config.pc_execution.hot_threshold = 0;
-    auto b = std::make_unique<XBOX::core>(config);
+    auto b = test_board(config);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
@@ -3022,7 +3029,7 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
 #if defined(PC_CI_RUNTIME_PROFILES)
     config.pc_execution.profiles.division = idiv;
 #endif
-    auto b = std::make_unique<XBOX::core>(config);
+    auto b = test_board(config);
     b->cpu.set_native_enabled(false);
     b->cpu.set_native_async(false);
     std::vector<u8> flash(256 * 1024, 0xff);
@@ -3293,7 +3300,7 @@ i32 io_stop_payload(void *p) {
 }
 #include "xbox_rom_tests.inc"
 i32 io_stop_test(bool native) {
-    auto b = std::make_unique<XBOX::core>(system_config{});
+    auto b = test_board(system_config{});
     b->cpu.set_native_enabled(false);
     b->cpu.set_native_async(false);
     std::vector<u8> flash(256 * 1024, 0xff);
@@ -3334,7 +3341,7 @@ i32 self_test(bool chain, bool native) {
             system_config config{};
             config.xbox_debug_serial = true;
             config.xbox_memory_overhead_percent = percent;
-            auto b = std::make_unique<XBOX::core>(config);
+            auto b = test_board(config);
             b->cpu.set_native_enabled(false);
             b->cpu.set_native_async(false);
             std::vector<u8> flash(256 * 1024, 0xff);
