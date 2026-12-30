@@ -363,6 +363,7 @@ i32 dc_lockstep(const run_config &cfg);
 std::string inspect_save(const char *dir, u32 count, long long last);
 i32 inspect_vertices(i32 argc, char **argv);
 i32 inspect_geometry(i32 argc, char **argv);
+i32 inspect_list(i32 argc, char **argv);
 i32 inspect_pick(i32 argc, char **argv);
 i32 inspect_replay(i32 argc, char **argv);
 i32 inspect_replay_many(i32 argc, char **argv);

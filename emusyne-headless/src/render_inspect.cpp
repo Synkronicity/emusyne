@@ -105,6 +105,25 @@ std::string inspect_save(const char *dir, u32 count, long long last) {
     return "frames " + written;
 }
 
+// Every command of a capture in words, a line or more each, with no GPU: what a set of captures uses is found by text.
+i32 inspect_list(i32 argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s inspect-list <capture.nvxf>\n", argv[0]);
+        return 2;
+    }
+    std::string error;
+    const auto frames = NVxx_inspector::load(argv[2], error);
+    if (frames.empty()) { fprintf(stderr, "inspect-list: %s\n", error.c_str()); return 1; }
+    for (const auto &frame : frames) {
+        u64 number = 0;
+        for (const auto &batch : frame->batches)
+            for (u32 c = batch.first; c < batch.end; ++c, ++number)
+                printf("frame %llu #%llu %s\n", static_cast<unsigned long long>(frame->number), static_cast<unsigned long long>(number),
+                       NVxx::inspect::describe(batch.work->commands[c]).c_str());
+    }
+    return 0;
+}
+
 i32 inspect_vertices(i32 argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s inspect-vertices <capture.nvxf> <command> [frame]\n", argv[0]);
