@@ -259,13 +259,13 @@ bool note_export_reads(u32 address, u32 bytes, i32 slot, render_command &out) {
         const auto &p = pending[n];
         if (!p.exported || u64{address} >= p.end || u64{address} + bytes <= p.begin) continue;
         if (p.begin > address || u64{address} + bytes > p.end) break;
-        out.export_reads.push_back({slot, address, 0, bytes, p.serial});
+        out.rare_to_set().export_reads.push_back({slot, address, 0, bytes, p.serial});
         return true;
     }
     for (const auto &p : pending) {
         if (!p.exported) continue;
         const u32 b = std::max(address, p.begin), e = static_cast<u32>(std::min<u64>(u64{address} + bytes, p.end));
-        if (b < e) out.export_reads.push_back({slot, b, b - address, e - b, p.serial});
+        if (b < e) out.rare_to_set().export_reads.push_back({slot, b, b - address, e - b, p.serial});
     }
     return true;
 }
@@ -1254,7 +1254,7 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
             // A memory export's: where one copy of the renderer's holds all of it, read there.
             if (out.what == render_command::kind::memory_export && gpu_memory_on() && in_one_copy(address, bytes)) {
                 out.vertex_bytes[slot] = bytes;
-                out.export_streams.emplace_back(slot, address);
+                out.rare_to_set().export_streams.emplace_back(slot, address);
                 return true;
             }
             if (note_export_reads(address, bytes, static_cast<i32>(slot), out)) {
@@ -3225,7 +3225,7 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
         out.export_memory = index;
         out.export_begin = begin;
         out.export_bytes = bytes;
-        out.export_indices = std::move(indices);
+        out.rare_to_set().export_indices = std::move(indices);
         return true;
     }
     if (overlaps_pending(begin, bytes) && !note_export_reads(begin, bytes, -1, out)) {
@@ -3239,7 +3239,7 @@ bool capture_export(const u32 *file, const u8 *ram, u64 ram_size, const std::sha
     out.export_memory = index;
     out.export_begin = begin;
     out.export_bytes = bytes;
-    out.export_indices = std::move(indices);
+    out.rare_to_set().export_indices = std::move(indices);
     return true;
 }
 

@@ -465,7 +465,7 @@ bool core::tidy_pending(render_command &next, char *why, size_t why_size) {
         // in Rise of the Tomb Raider's climb, half its late pictures.) XBOX360_TIDY_WAIT=1: so still.
         static const bool waits = test_env("XBOX360_TIDY_WAIT") != nullptr;
         if (!r.live && !waits) {
-            next.drop_kept.emplace_back(static_cast<u32>(r.lo), static_cast<u32>(std::min<u64>(r.hi, 0xffffffffu)));
+            next.rare_to_set().drop_kept.emplace_back(static_cast<u32>(r.lo), static_cast<u32>(std::min<u64>(r.hi, 0xffffffffu)));
             pending.change([&](std::vector<pending_surface> &list) {
                 for (auto &p : list)
                     if (p.region == r.region) p.hollow = true, p.end = p.begin;
@@ -564,12 +564,12 @@ void core::note_constant_reads(render_command &c) const {
                 if (row >= base + 4 * rows) return;
                 for (u32 w = row; w < row + 4; ++w) {
                     if (!constant_from[w]) continue;
-                    if (!c.constant_reads.empty())
-                        if (auto &last = c.constant_reads.back(); last.to + last.words == w && last.address + 4 * last.words == constant_from[w] - 1 && last.serial == constant_serial[w]) {
+                    if (!c.rare().constant_reads.empty())
+                        if (auto &last = c.rare_to_set().constant_reads.back(); last.to + last.words == w && last.address + 4 * last.words == constant_from[w] - 1 && last.serial == constant_serial[w]) {
                             ++last.words;
                             continue;
                         }
-                    c.constant_reads.push_back({w, 1, constant_from[w] - 1, constant_serial[w]});
+                    c.rare_to_set().constant_reads.push_back({w, 1, constant_from[w] - 1, constant_serial[w]});
                 }
             }
     };
@@ -583,7 +583,7 @@ bool core::constants_here(const shader *vs, const char *reason, char *why, size_
     render_command c;
     c.vs = std::shared_ptr<const shader>(std::shared_ptr<const shader>(), vs);
     note_constant_reads(c);
-    return c.constant_reads.empty() || settle_pending(reason, why, why_size);
+    return c.rare().constant_reads.empty() || settle_pending(reason, why, why_size);
 }
 
 bool core::land_pending(u32 address, u32 bytes, const char *reason, char *why, size_t why_size) {
@@ -2308,12 +2308,12 @@ bool core::gpu_export(u32 initiator, u32 dma_base, u32 dma_size, bool verify, bo
     }
     report_unmodelled("xenos CP", "a vertex shader's memory export run on the GPU: its stream's whole range (base, count times element size) "
                                   "pending until the batch retires");
-    ec.export_over = std::move(over);
+    ec.rare_to_set().export_over = std::move(over);
     ec.export_verify = verify;
     ec.retired_seen = retired_seen;
     ec.serial = ++resolve_serial;
     if (ec.gpu_memory) {
-        ec.export_over.clear(); // its copy carries on from theirs: none to let go
+        ec.rare_to_set().export_over.clear(); // its copy carries on from theirs: none to let go
         done = true;
         ++sampled->kept;
         return keep_export(ec, why, why_size);
@@ -2373,7 +2373,7 @@ bool core::keep_export(render_command &c, char *why, size_t why_size) {
     port.keep_pages(port.context, p.begin, p.end, p.serial, &taken);
     // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
     for (const u32 page : taken) {
-        auto &b = c.taken_pages.emplace_back();
+        auto &b = c.rare_to_set().taken_pages.emplace_back();
         b.address = page << 12;
         std::memcpy(b.bytes.data(), port.ram + b.address, b.bytes.size());
     }
@@ -2489,7 +2489,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
         if (export_to_verify) {
             // The destination as the CPU left it, for the renderer to compare with its own.
             render_command &v = *export_to_verify;
-            v.export_expected.assign(port.ram + v.export_begin, port.ram + v.export_begin + v.export_bytes);
+            v.rare_to_set().export_expected.assign(port.ram + v.export_begin, port.ram + v.export_begin + v.export_bytes);
             commands.push_back(std::move(v));
             export_to_verify.reset();
             batch_resolves = true;
@@ -3075,8 +3075,8 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
     if (constants_coming && c.what == render_command::kind::draw) note_constant_reads(c);
     // Textures the index dropped ride with this command; a resolve may write what this run
     // hashed.
-    if (!textures.dropped.empty()) c.drop_textures = std::move(textures.dropped), textures.dropped.clear();
-    if (!textures.buffers_dropped.empty()) c.drop_buffers = std::move(textures.buffers_dropped), textures.buffers_dropped.clear();
+    if (!textures.dropped.empty()) c.rare_to_set().drop_textures = std::move(textures.dropped), textures.dropped.clear();
+    if (!textures.buffers_dropped.empty()) c.rare_to_set().drop_buffers = std::move(textures.buffers_dropped), textures.buffers_dropped.clear();
     if (resolve && !jsm::g_ram_write_log.active()) textures.forget_reads();
     if (resolve && async_resolves.load(std::memory_order_relaxed)) {
         // Handed over, not waited for: its destination pending until it retires or the next wait.
@@ -3125,7 +3125,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             static const char strips_own = test_env("XBOX360_STRIP_OWN") ? test_env("XBOX360_STRIP_OWN")[0] : '0';
             c.strip_only = strip.of && strips_own != '1' && !strips_wanted.contains(p.begin) && !(strips_own == '2' && (resolve_serial & 1));
             if (c.strip_only) p.picture = false, p.spared = true, ++strips_spared;
-            if (c.recorded_tick && !c.keep && u64{p.end} <= port.ram_size) c.ram_then.assign(port.ram + p.begin, port.ram + p.end);
+            if (c.recorded_tick && !c.keep && u64{p.end} <= port.ram_size) c.rare_to_set().ram_then.assign(port.ram + p.begin, port.ram + p.end);
         }
         // Up to 8 resolves a batch (XBOX360_RESOLVE_BATCH=n), handed over earlier where a
         // CPU-visible write, a wait or a full batch needs it (flush_batch's callers): each
@@ -3146,7 +3146,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
             p.mixed = !taken.empty();
             for (const u32 page : taken) {
-                auto &b = c.taken_pages.emplace_back();
+                auto &b = c.rare_to_set().taken_pages.emplace_back();
                 b.address = page << 12;
                 std::memcpy(b.bytes.data(), port.ram + b.address, b.bytes.size());
             }

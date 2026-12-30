@@ -515,7 +515,7 @@ std::pair<u64, u64> place_resolve(std::map<u32, V> &copies, u32 base, u32 need, 
 bool export_cuts(const X::render_command &c, u32 base, u32 size) {
     const u64 end = u64{base} + size;
     return base < c.export_begin && end > c.export_begin && end <= u64{c.export_begin} + c.export_bytes &&
-           std::ranges::any_of(c.export_over, [&](const auto &o) { return o.first < end && o.second > c.export_begin; });
+           std::ranges::any_of(c.rare().export_over, [&](const auto &o) { return o.first < end && o.second > c.export_begin; });
 }
 
 // XBOX360_RENDER_JITTER=permille,max_us,seed: random pauses on the render worker, before a batch is
@@ -4053,7 +4053,7 @@ xenos_renderer::recipe xenos_renderer::recipe_of(const X::render_command &c, u32
     }
     // Whether the constants the pixel shader reads are all of an ordinary size (xenos_shader_generator::module). Not known of
     // those an export of the GPU's has still to write.
-    if (named && c.constant_reads.empty()) {
+    if (named && c.rare().constant_reads.empty()) {
         u32 largest = 0;
         if (c.taken_ps != c.ps.get()) largest = ~0u; // (its words are another's)
         else
@@ -7443,7 +7443,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // The textures the command processor dropped with a command, once that command's are bound
     // (a later one naming the key again brought its bytes): freed when the batch retires.
     const auto drop = [&](const X::render_command &c) {
-        for (u64 key : c.drop_textures)
+        for (u64 key : c.rare().drop_textures)
             if (const auto it = texture_cache.find(key); it != texture_cache.end()) {
                 texture_cache_bytes -= it->second.bytes;
                 made.images.push_back(it->second.img);
@@ -7596,7 +7596,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         commands.look_ahead_textures(n);
         if (what == X::render_command::kind::memory_export) bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         if (note.drops)
-            for (const auto &[from, to] : c.drop_kept)
+            for (const auto &[from, to] : c.rare().drop_kept)
                 if (std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; })) ++walked_version;
         if (note.copies && c.gpu_memory && !c.memory.empty()) {
             ++walked_version;
@@ -7608,7 +7608,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             auto written_too = decode_cache.end();
             u32 surface = c.memory[0].address, surface_x = 0, surface_y = 0; // the texture's address, and the destination's origin in it
             u64 version_before = 0;
-            if (decoded_resolves && partial_decodes && (c.keep_picture == c.depth_resolve()) && !c.traced && c.taken_pages.empty() && !overwritten_next(n)) {
+            if (decoded_resolves && partial_decodes && (c.keep_picture == c.depth_resolve()) && !c.traced && c.rare().taken_pages.empty() && !overwritten_next(n)) {
                 const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE), info = c.reg(CTX::RB_COPY_DEST_INFO), to = (info >> 7) & 0x3f;
                 const u32 from = c.depth_resolve() ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
                 const u32 pitch = ((c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff) + 31) & ~31u, log2 = X::texel_bytes_log2(to);
@@ -7637,7 +7637,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (in_place) {
                 range_write w{.begin = c.memory[0].address, .end = c.memory[0].address + c.dest_extent, .serial = walked_writes};
                 // (Not where pages the CPU had taken back go in with it, nor into a 3D texture's slice.)
-                if (const u32 info = c.reg(CTX::RB_COPY_DEST_INFO); c.taken_pages.empty() && !(info & 8)) {
+                if (const u32 info = c.reg(CTX::RB_COPY_DEST_INFO); c.rare().taken_pages.empty() && !(info & 8)) {
                     w.pitch = ((c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff) + 31) & ~31u, w.texel_log2 = X::texel_bytes_log2((info >> 7) & 0x3f);
                     w.x = c.rect_x, w.y = c.rect_y, w.w = c.rect_w, w.h = c.rect_h;
                 }
@@ -7708,11 +7708,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                               .end = in_place ? c.export_begin + c.export_bytes : static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), .serial = walked_writes});
         }
         // (A memory export's that takes over the copies within its destination: run_export frees them.)
-        if (note.drops && !c.export_over.empty() &&
+        if (note.drops && !c.rare().export_over.empty() &&
             std::erase_if(walked, [&](const auto &w) { return w.first >= c.export_begin && u64{w.first} + w.second.size <= u64{c.export_begin} + c.export_bytes; }))
             ++walked_version;
         // (And cuts off one that ends within it.)
-        if (note.drops && !c.export_over.empty())
+        if (note.drops && !c.rare().export_over.empty())
             for (auto &[b, w] : walked)
                 if (export_cuts(c, b, w.size)) w.size = c.export_begin - b, ++walked_version;
         if (note.copies && c.keep_picture && c.strip_only) {
@@ -8742,10 +8742,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // A copy just made or carried on for a resolve or a kept memory export, as [base, base + size): pages the CPU had taken back
     // from the ones it carries on, RAM's bytes over the copy's (after everything before it in the batch that reads the copy).
     const auto lay_taken = [&](const X::render_command &c, const gpu_memory &m, u32 base, u32 size) {
-        if (c.taken_pages.empty()) return;
+        if (c.rare().taken_pages.empty()) return;
         memory_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        for (const auto &p : c.taken_pages) {
+        for (const auto &p : c.rare().taken_pages) {
             const u64 b = std::max<u64>(p.address, base), e = std::min<u64>(u64{p.address} + p.bytes.size(), u64{base} + size) & ~u64{3};
             if (e > b) vkCmdUpdateBuffer(cb, m.bytes.handle, b - base, e - b, p.bytes.data() + (b - p.address));
         }
@@ -9469,7 +9469,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // whose first word of slot s is at word placed_at(s). Outside any pass.
     const auto lay_exports = [&](const X::render_command &c, bool destination, VkBuffer to, const auto &placed_at) {
         bool any = false;
-        for (const auto &r : c.export_reads) {
+        for (const auto &r : c.rare().export_reads) {
             if ((r.slot < 0) != destination) continue;
             const auto o = std::find_if(export_outputs.begin(), export_outputs.end(), [&](const export_output &e) { return e.serial == r.serial; });
             if (o == export_outputs.end() || r.address < o->begin || u64{r.address} + r.bytes > u64{o->begin} + o->bytes) {
@@ -9541,7 +9541,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     };
     const auto run_export = [&](const X::render_command &c, const bound_textures &sampled) -> bool {
         const VkPipeline pipeline_of = export_pipeline(*c.vs, export_error);
-        if (!pipeline_of || c.export_memory < 0 || c.export_indices.empty()) return false;
+        if (!pipeline_of || c.export_memory < 0 || c.rare().export_indices.empty()) return false;
         std::array<u32, 96> vertex_base{};
         std::vector<i32> placed(c.memory.size(), -1);
         u32 words = 0;
@@ -9562,7 +9562,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             VkBuffer from;
         };
         std::vector<held_stream> held;
-        for (const auto &[slot_index, address] : c.export_streams) {
+        for (const auto &[slot_index, address] : c.rare().export_streams) {
             const u32 bytes = c.vertex_bytes[slot_index];
             gpu_memory *home = nullptr;
             u32 base = 0;
@@ -9612,9 +9612,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         std::memcpy(k + GUARDS_HI_AT, met_hi, sizeof met_hi);
         std::memcpy(k + LOOPS_AT, c.loops.data(), sizeof c.loops);
         vmaFlushAllocation(vk->allocator, constants.allocation, 0, VK_WHOLE_SIZE);
-        if (!make_buffer(VkDeviceSize{c.export_indices.size()} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, indices)) return false;
+        if (!make_buffer(VkDeviceSize{c.rare().export_indices.size()} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, indices)) return false;
         made.buffers.push_back(indices);
-        std::memcpy(indices.mapped, c.export_indices.data(), c.export_indices.size() * 4);
+        std::memcpy(indices.mapped, c.rare().export_indices.data(), c.rare().export_indices.size() * 4);
         vmaFlushAllocation(vk->allocator, indices.allocation, 0, VK_WHOLE_SIZE);
         const auto &captured = c.memory[static_cast<size_t>(c.export_memory)].bytes;
         VkDeviceSize dest_at = 0;
@@ -9637,10 +9637,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             rb.serial = c.serial;
             rb.exported = true;
             rb.export_verify = c.export_verify;
-            if (c.export_verify) rb.export_expected = c.export_expected;
+            if (c.export_verify) rb.export_expected = c.rare().export_expected;
             else rb.export_base.assign(captured.begin(), captured.begin() + std::min<size_t>(captured.size(), c.export_bytes));
             rb.export_vs = c.vs->hash;
-            for (const auto &r : c.export_reads)
+            for (const auto &r : c.rare().export_reads)
                 if (r.slot < 0)
                     for (const auto &o : export_outputs)
                         if (o.serial == r.serial && r.address >= o.begin) rb.export_starts.push_back({static_cast<const u8 *>(o.data.mapped) + (r.address - o.begin), r.to, r.bytes});
@@ -9648,9 +9648,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         // Kept resolves there let go by the command processor (export_over): their bytes from their copies over the captured
         // ones, and the copies with nothing outside the destination freed with this batch.
-        if (!c.export_over.empty()) {
+        if (!c.rare().export_over.empty()) {
             const u64 dest_end = u64{c.export_begin} + c.export_bytes;
-            for (const auto &[lo, hi] : c.export_over)
+            for (const auto &[lo, hi] : c.rare().export_over)
                 for (auto &[b, m] : memories) {
                     const u64 from = std::max<u64>(lo, b), to = std::min<u64>(hi, u64{b} + m.size);
                     if (from >= to) continue;
@@ -9675,7 +9675,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     } else if (const auto k = kept_copies.find(it->first); k != kept_copies.end()) {
                         // One that goes on past the destination, or whose stream a draw is held for: the pages taken over are not
                         // its any more (as those the CPU took back).
-                        for (const auto &[lo, hi] : c.export_over)
+                        for (const auto &[lo, hi] : c.rare().export_over)
                             for (u64 page = std::max<u64>(lo, it->first) >> 12; page << 12 < std::min<u64>(hi, u64{it->first} + it->second.size); ++page)
                                 k->second.pages[page - (it->first >> 12)].taken = true;
                     }
@@ -9704,7 +9704,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             w.pImageInfo = sampled.images.data();
             vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
         }
-        const export_push push{static_cast<u32>(c.export_indices.size()), c.export_begin, c.export_bytes, 0};
+        const export_push push{static_cast<u32>(c.rare().export_indices.size()), c.export_begin, c.export_bytes, 0};
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_of);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, export_layout, 0, 2, sets, 0, nullptr);
         vkCmdPushConstants(cb, export_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
@@ -9739,12 +9739,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (!commands.note(n).reads_exports) continue;
             const auto &c = commands[n];
             if (c.what == X::render_command::kind::memory_export) exports.emplace_back(c.serial, n);
-            if (c.what != X::render_command::kind::draw || (c.export_reads.empty() && c.constant_reads.empty())) continue;
+            if (c.what != X::render_command::kind::draw || (c.rare().export_reads.empty() && c.rare().constant_reads.empty())) continue;
             if (gather_after.empty()) gather_after.resize(commands.size() + 1);
             size_t after = 0;
             for (const auto &[serial, m] : exports)
-                if (std::ranges::any_of(c.export_reads, [&](const auto &r) { return r.serial == serial; }) ||
-                    std::ranges::any_of(c.constant_reads, [&](const auto &r) { return r.serial == serial; }))
+                if (std::ranges::any_of(c.rare().export_reads, [&](const auto &r) { return r.serial == serial; }) ||
+                    std::ranges::any_of(c.rare().constant_reads, [&](const auto &r) { return r.serial == serial; }))
                     after = std::max(after, m + 1);
             gather_after[after].push_back(n);
         }
@@ -9758,7 +9758,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         std::vector<entry> entries;
         u32 blocks = 0;
         for (const size_t n : draws) {
-            const auto &reads = commands[n].constant_reads;
+            const auto &reads = std::as_const(commands)[n].rare().constant_reads;
             if (reads.empty()) continue;
             for (const auto &r : reads) entries.push_back({r.serial, r.address, static_cast<u32>(STRIDE / 4) * blocks + r.to, r.words});
             laid_blocks[n].at = STRIDE * blocks++;
@@ -9808,7 +9808,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         if (!lay_constants(gather_after[after])) return false;
         for (const size_t n : gather_after[after]) {
             const auto &c = commands[n];
-            if (c.export_reads.empty()) continue;
+            if (c.rare().export_reads.empty()) continue;
             gathered g;
             std::vector<u32> placed(c.memory.size(), ~0u);
             u32 words = 0;
@@ -9848,7 +9848,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // The kept buffers the command processor dropped with a command, once that command is recorded
     // (a later one naming the key again brought its bytes): freed when the batch retires.
     const auto drop_kept = [&](const X::render_command &c) {
-        for (u64 key : c.drop_buffers)
+        for (u64 key : c.rare().drop_buffers)
             if (const auto *k = kept_buffers.find(key)) {
                 for (const auto &o : k->also) made.slices.emplace_back(o.arena, o.slice);
                 if (k->arena >= 0) made.slices.emplace_back(static_cast<u32>(k->arena), k->slice);
@@ -9898,9 +9898,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         const auto &c = commands[n];
         const auto &note = commands.note(n);
         // Kept copies nothing needs any more (drop_kept): gone with this batch, its earlier draws and those in flight still theirs.
-        if (note.drops && !c.drop_kept.empty()) {
+        if (note.drops && !c.rare().drop_kept.empty()) {
             const std::lock_guard held_lock(kept_lock);
-            for (const auto &[from, to] : c.drop_kept)
+            for (const auto &[from, to] : c.rare().drop_kept)
                 for (auto it = memories.begin(); it != memories.end();) {
                     if (!it->second.kept || it->first < from || u64{it->first} + it->second.size > to) {
                         ++it;
@@ -11877,7 +11877,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         b.data = r.readback;
         b.extent = c.dest_extent;
         b.recorded = c.recorded_tick;
-        b.ram_then = std::move(c.ram_then);
+        b.ram_then = std::move(c.rare_to_set().ram_then);
         b.address = c.memory[0].address;
         b.info = c.reg(CTX::RB_COPY_DEST_INFO);
         b.pitch = c.reg(CTX::RB_COPY_DEST_PITCH) & 0x3fff;
