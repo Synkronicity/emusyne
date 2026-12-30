@@ -667,6 +667,7 @@ private:
     // With fast_linking: a draw's pipeline linked of its halves, once the compile threads are through with both (pipeline() has
     // asked for them, in front of all others). Null where they could not be built, are not the pack's to build, or took longer
     // than `most_ns` (0: waited for to the end).
+    void say_waited(const XBOX360::XENOS::render_command &c, const recipe &r, u64 ns, const char *const (&were)[2], bool came);
     VkPipeline linked_waited(const XBOX360::XENOS::render_command &c, u32 interpolators, u32 param_gen, const std::array<VkFormat, 4> *in_pass = nullptr,
                              bool rounds = false, u64 most_ns = 0);
     u64 linked_waits{}, linked_waits_ns{}, linked_late{}, linked_late_ns{};
