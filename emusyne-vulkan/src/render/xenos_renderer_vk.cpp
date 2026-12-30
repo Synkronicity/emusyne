@@ -1962,6 +1962,7 @@ void xenos_renderer::queue_idle() {
 void xenos_renderer::part_done(u32 which) {
     if (!std::exchange(part_fence_used[which], false)) return;
     const auto from = std::chrono::steady_clock::now();
+    await_submitted(part_handed[which], UINT64_MAX);
     if (wait_fence(part_fences[which])) vkResetFences(device, 1, &part_fences[which]);
     job_now.parts_ns += ns_since(from);
 }
@@ -1997,10 +1998,10 @@ void xenos_renderer::submit_drain() {
     submits->idle.wait(held, [this] { return submits->queue.empty() && !submits->busy; });
 }
 
-// A slot's batch submitted, waited for up to that long; false: not yet. Before it is, its fence is vkQueueSubmit's alone, on the
-// submissions' thread (Vulkan has the fence given to a submission synchronised by the caller): neither asked nor waited on.
-bool xenos_renderer::await_submitted(const in_flight &slot, u64 timeout_ns) {
-    const auto there = [&] { return submitted.load() >= slot.handed; };
+// What was handed over up to that number submitted, waited for up to that long; false: not yet. Before it is, a submission's fence
+// is vkQueueSubmit's alone, on the submissions' thread (Vulkan has the fence given to a submission synchronised by the caller): neither asked nor waited on.
+bool xenos_renderer::await_submitted(u64 number, u64 timeout_ns) {
+    const auto there = [&] { return submitted.load() >= number; };
     if (!submits || there()) return true;
     if (!timeout_ns) return false;
     std::unique_lock held(submits->lock);
@@ -5516,7 +5517,7 @@ void xenos_renderer::retire(in_flight &slot) {
     static const long memory_every = std::getenv("XBOX360_RENDER_MEMORY") ? std::max(1l, std::atol(std::getenv("XBOX360_RENDER_MEMORY"))) : 0;
     const auto t0 = job_times::clock::now();
     if (memory_every && t0 - memory_said >= std::chrono::seconds(memory_every)) memory_said = t0, say_memory("now");
-    await_submitted(slot, UINT64_MAX);
+    await_submitted(slot.handed, UINT64_MAX);
     wait_fence(slot.fence);
     fences->let_go(slot.fence);
     vkResetFences(device, 1, &slot.fence);
@@ -6584,7 +6585,7 @@ void xenos_renderer::complete(bool wait) {
         in_flight &slot = slots[(next_slot + i) % in_flight_most];
         if (!slot.used) continue;
         // (A lost device's batches are retired as they are: their fences need never signal.)
-        if (!wait && (!await_submitted(slot, 0) || (vkGetFenceStatus(device, slot.fence) != VK_SUCCESS && !vk->device_lost.load(std::memory_order_relaxed)))) break;
+        if (!wait && (!await_submitted(slot.handed, 0) || (vkGetFenceStatus(device, slot.fence) != VK_SUCCESS && !vk->device_lost.load(std::memory_order_relaxed)))) break;
         retire(slot);
     }
 }
@@ -6763,7 +6764,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
 bool xenos_renderer::watch_oldest() {
     for (u32 i = 0; i < in_flight_most; ++i)
         if (const in_flight &slot = slots[(next_slot + i) % in_flight_most]; slot.used) {
-            if (await_submitted(slot, 0)) fences->watch(device, slot.fence);
+            if (await_submitted(slot.handed, 0)) fences->watch(device, slot.fence);
             return true;
         }
     return false;
@@ -6774,7 +6775,7 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
         in_flight &slot = slots[(next_slot + i) % in_flight_most];
         if (!slot.used) continue;
         const auto t0 = job_times::clock::now();
-        if (await_submitted(slot, timeout_ns)) {
+        if (await_submitted(slot.handed, timeout_ns)) {
             const u64 gone = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(job_times::clock::now() - t0).count());
             vkWaitForFences(device, 1, &slot.fence, VK_TRUE, timeout_ns > gone ? timeout_ns - gone : 0);
         }
@@ -10484,7 +10485,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                             for (auto &r : resolves) free_buffer(r.readback), free_buffer(r.stencil), free_buffer(r.encoded);
                             return false;
                         }
-                        part_fence_used[mine] = paced;
+                        part_fence_used[mine] = paced, part_handed[mine] = handed;
                         // The GPU is let come to the last but one part before more is recorded (part_fences). (And every further
                         // command buffer used: the GPU done with them, then the first again.)
                         if (paced) part_done(mine ^ 1);

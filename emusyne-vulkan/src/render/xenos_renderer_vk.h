@@ -1701,7 +1701,7 @@ private:
     // each), printed each 600 batches.
     void census_pass(u32 kind, VkExtent2D extent, const target *const *attachments, u32 count);
     void submit_start();
-    bool await_submitted(const in_flight &slot, u64 timeout_ns);
+    bool await_submitted(u64 number, u64 timeout_ns);
     // A fence waited for without limit, on the render thread; false where the device is lost (vk_context::device_lost).
     // A lost device's fences need never signal, and on AMD's driver for Windows neither a wait for one nor its status
     // says that it is lost (VK_TIMEOUT, VK_NOT_READY): only a submission does. So a fence that has not passed in a quarter
@@ -1724,6 +1724,7 @@ private:
     // and held a Steam Deck's GPU for 2.4 s more, its halves long built.
     std::array<VkFence, 2> part_fences{};
     std::array<bool, 2> part_fence_used{};
+    std::array<u64, 2> part_handed{}; // `handed` as each was submitted
     void part_done(u32 which); // waited for and reset, where one is out
     void submit_stop();
     void submit_drain();
