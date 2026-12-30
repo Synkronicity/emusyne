@@ -3,6 +3,7 @@
 // in the steps buffer (push constants program.x, program.y), for a draw whose own pipeline is still
 // being built. Otherwise as xenos.vert, whose end it shares (xenos_vertex_main.glsl).
 #define XENOS_VERTEX 1
+#define XENOS_NUDGED 1 // (point-sampled reads moved a hair on, on every GPU: xenos_renderer_vk.cpp fetch_nudge)
 
 layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint words[]; } xenos_vertex_memory;
 

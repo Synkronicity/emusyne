@@ -3,6 +3,7 @@
 // xenos_generated()'s body, which writes the exports (x_pos, x_i0-x_i15). main() then does the
 // window transform PA_CL_VTE_CNTL asks for, into Vulkan's clip space over the render target.
 #define XENOS_VERTEX 1
+#define XENOS_NUDGED 1 // (point-sampled reads moved a hair on, on every GPU: xenos_renderer_vk.cpp fetch_nudge)
 
 layout(std430, set = 0, binding = 0) readonly buffer xenos_vertex_block { uint words[]; } xenos_vertex_memory;
 
