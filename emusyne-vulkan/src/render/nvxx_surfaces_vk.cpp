@@ -69,6 +69,17 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     return inserted ? &it->second : nullptr;
 }
 
+// A target's pixels lie as its draws lay them, not as the command that made it: a game may clear a swizzled target
+// as rows, the same memory (Need for Speed: Underground's cube map faces, issue 108).
+void NVxx_renderer::lay_out(gpu_surface &surface, u32 type) {
+    if (type != 1 && type != 2) return;
+    surface.type = type;
+    if (surface.twin) surface.twin->type = type;
+    find_zeta_pairs();
+    note_alias_sizes(surface.color_offset);
+    note_row_aliases();
+}
+
 NVxx_renderer::depth_target *NVxx_renderer::get_depth(const NVxx::graphics::surface_t &state, u32 width,
                                                       u32 height) {
     depth_target &depth = depth_targets[depth_key{state.zeta_offset, state.zeta_pitch, state.format & 0xf0u}];
