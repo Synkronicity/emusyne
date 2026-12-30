@@ -2136,7 +2136,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                                           ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
                 if (q && q->picture && q->rects_n && order && pictured_as(*q) && pitch == q->pitch &&
                     width <= q->pitch && height <= q->height) {
-                    if (rects_cover(*q, width, height)) {
+                    // (Else one resolved in part over what another surface left there: XBOX360_PART_LINKS=0: made from the bytes.)
+                    static const bool part_links = !(test_env("XBOX360_PART_LINKS") && test_env("XBOX360_PART_LINKS")[0] == '0');
+                    if (rects_cover(*q, width, height) || (part_links && rest_is_anothers(unsettled, *q))) {
                         link = q;
                         reversed = texture_endian != q->endian;
                     }
@@ -2972,7 +2974,9 @@ bool capture_resolve(const u8 *ram, u64 ram_size, render_command &out, bool &rec
         static const bool depth_pictures = !(test_env("XBOX360_DEPTH_PICTURES") && test_env("XBOX360_DEPTH_PICTURES")[0] == '0');
         const bool depth_picture = depth_source && depth_pictures && out.gpu_memory && !(out.reg(CTX::RB_COPY_DEST_INFO) & 8);
         out.strip_of = 0, out.strip_only = false;
-        out.keep_picture = (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
+        // (None of a 3D texture's slice: only flat textures read pictures. Rise of the Tomb Raider makes its 32x32x32 colour table anew
+        // each frame, a resolve a slice, each copied into a picture first.)
+        out.keep_picture = !slice3d && (!depth_source || depth_picture) && !wide_source && !pair_source && !half_dest && !four_dest && !eight_dest && height &&
                            out.rect_x + out.rect_w <= pitch && out.rect_y + out.rect_h <= height && u64{pitch} * height <= 2560ull * 2560ull;
     }
     out.what = render_command::kind::resolve;
@@ -3080,12 +3084,20 @@ strip_place place_strip(std::span<const pending_surface> pending, const pending_
 }
 
 static void add_rect(pending_surface &to, u32 x, u32 y, u32 w, u32 h, u32 end) {
+    // One within another adds nothing, and those within it go: a game that resolves a whole surface and then small parts of it again,
+    // more of them than the list holds, had the whole one dropped as the oldest, and its texture made from the bytes (Far Cry 3).
+    const auto within = [](const std::array<u16, 4> &a, const std::array<u16, 4> &b) {
+        return a[0] >= b[0] && a[1] >= b[1] && a[0] + a[2] <= b[0] + b[2] && a[1] + a[3] <= b[1] + b[3];
+    };
+    const std::array<u16, 4> own{static_cast<u16>(x), static_cast<u16>(y), static_cast<u16>(w), static_cast<u16>(h)};
+    to.rects_end = std::max(to.rects_end, end);
+    if (std::any_of(to.rects.begin(), to.rects.begin() + to.rects_n, [&](const auto &r) { return within(own, r); })) return;
+    to.rects_n = static_cast<u8>(std::remove_if(to.rects.begin(), to.rects.begin() + to.rects_n, [&](const auto &r) { return within(r, own); }) - to.rects.begin());
     if (to.rects_n == to.rects.size()) {
         std::copy(to.rects.begin() + 1, to.rects.end(), to.rects.begin());
         --to.rects_n;
     }
-    to.rects[to.rects_n++] = {static_cast<u16>(x), static_cast<u16>(y), static_cast<u16>(w), static_cast<u16>(h)};
-    to.rects_end = std::max(to.rects_end, end);
+    to.rects[to.rects_n++] = own;
 }
 
 static void drop_rects(pending_surface &q, u32 begin, u32 end) {
@@ -3111,7 +3123,7 @@ void note_rects(std::vector<pending_surface> &pending, pending_surface &p, const
         whole->unlike |= p.unlike;
     }
     p.rects_n = 0, p.rects_end = 0;
-    if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.rects_end = prior->rects_end, p.unlike |= prior->unlike;
+    if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.rects_end = prior->rects_end, p.unlike |= prior->unlike, p.mixed |= prior->mixed;
     if (p.picture) add_rect(p, p.rect_x, p.rect_y, p.rect_w, p.rect_h, written);
 }
 
@@ -3143,6 +3155,18 @@ bool rects_cover(const pending_surface &q, u32 width, u32 height) {
         }
     }
     return true;
+}
+
+bool rest_is_anothers(std::span<const pending_surface> pending, const pending_surface &q) {
+    if (q.mixed || !q.pitch || !q.height) return false;
+    const auto tiles = [](const pending_surface &p) { return u64{(p.pitch + 31) / 32} * ((p.height + 31) / 32); }; // (4 KB each, of 4-byte texels)
+    const u64 end = q.begin + (tiles(q) << 12);
+    const pending_surface *under = nullptr;
+    for (const auto &p : pending)
+        if (p.begin != q.begin && p.begin < end && p.end > q.begin && (!under || p.serial > under->serial)) under = &p;
+    if (!under || under->hollow || under->exported || under->mixed || under->serial >= q.serial || under->begin >= q.begin || under->end < end) return false;
+    const pending_surface &u = *under;
+    return !u.rect_x && !u.rect_y && u.rect_w >= u.pitch && u.rect_h >= u.height && (u.pitch != q.pitch || u.end - u.begin != tiles(u) << 12);
 }
 
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {

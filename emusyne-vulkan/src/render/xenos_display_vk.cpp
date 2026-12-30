@@ -3,6 +3,7 @@
 #ifdef JSM_VULKAN
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "render/vk_context.h"
@@ -18,8 +19,8 @@
 // The Xbox 360's scan-out composed on the GPU, as the OG Xbox's display is (nvxx_display_vk.cpp):
 // the front buffer read from the renderer's own copy of its memory where it holds one (a resolve's
 // destination, encoded on the GPU: memories), else from RAM's bytes, drawn through the viewport,
-// the scaler and the borders into a display slot the frontend shows (or imports), and copied into a
-// host-visible buffer for a frontend that wants pixels. A batch of its own in the renderer's ring:
+// the scaler and the borders into a display slot the frontend shows (or imports), and, for a frontend that
+// takes pixels, copied into a host-visible buffer. A batch of its own in the renderer's ring:
 // nothing waits for it; it is published at its retirement.
 namespace X = XBOX360::XENOS;
 
@@ -35,6 +36,7 @@ struct display_push {
     u32 base, limit, pitch, x, y, view_x, view_y, avail_w, avail_h, pic_x, pic_y, pic_w, pic_h;
     float h_ratio, v_ratio;
     u32 format; // present_request::format
+    u32 picture, picture_at;
 };
 
 void layout_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
@@ -62,11 +64,12 @@ bool xenos_renderer::make_display_pipeline() {
     if (!display_modules[0] && !module(xenos_display_vs_spv, sizeof xenos_display_vs_spv, display_modules[0])) return false;
     if (!display_modules[1] && !module(xenos_display_fs_spv, sizeof xenos_display_fs_spv, display_modules[1])) return false;
     if (!display_set_layout) {
-        // The surface's memory (0) and the display's lookup table (1).
-        const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-                                                   {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        // The surface's memory (0), the display's lookup table (1) and the surface's picture (2).
+        const VkDescriptorSetLayoutBinding b[3] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                   {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = 2;
+        li.bindingCount = 3;
         li.pBindings = b;
         if (vkCreateDescriptorSetLayout(device, &li, nullptr, &display_set_layout) != VK_SUCCESS) return false;
     }
@@ -252,10 +255,33 @@ xenos_renderer::display_image xenos_renderer::display_info(u32 slot) const {
     if (slot >= display_slots) return {};
     const display_slot &d = displays[slot];
     return {d.width, d.height, d.generation, d.texture, d.memory_fd, d.shared_size, d.shared_type, vk->device_uuid,
-            static_cast<const u32 *>(d.pixels.mapped)};
+            d.copied ? static_cast<const u32 *>(d.pixels.mapped) : nullptr};
 }
 
-bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool share, std::function<void()> ready, std::string &error) {
+bool xenos_renderer::read_display(u32 slot, std::vector<u32> &pixels) {
+    if (slot >= display_slots || !displays[slot].image || displays[slot].layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) return false;
+    const display_slot &d = displays[slot];
+    submit_drain();
+    VkCommandBuffer cb = vk->begin_oneshot();
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {d.width, d.height, 1};
+    vkCmdCopyImageToBuffer(cb, d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.pixels.handle, 1, &copy);
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    end_oneshot(cb);
+    vmaInvalidateAllocation(vk->allocator, d.pixels.allocation, 0, VK_WHOLE_SIZE);
+    const u32 *from = static_cast<const u32 *>(d.pixels.mapped);
+    pixels.assign(from, from + size_t{d.width} * d.height);
+    return true;
+}
+
+bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool share, bool pixels, std::function<void()> ready, std::string &error) {
     if (slot_index >= display_slots || !r.out_width || !r.out_height) {
         error = "xenos display: no picture to compose";
         return false;
@@ -287,12 +313,33 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     const u64 need = aligned * rows * 4;
     VkBuffer source = VK_NULL_HANDLE;
     u64 offset = 0, limit = 0;
+    VkImageView picture = VK_NULL_HANDLE;
+    display_push push{};
+    // Its picture as it is, where that is what its bytes would be made of: one conversion put off writes them, the whole
+    // window's. XBOX360_DISPLAY_PICTURE=0 (a test's): from the bytes always.
+    static const bool from_picture = !(test_env("XBOX360_DISPLAY_PICTURE") && test_env("XBOX360_DISPLAY_PICTURE")[0] == '0');
+    const auto picture_of = [&](const gpu_memory &m) {
+        const deferred_encode *only = nullptr;
+        for (const deferred_encode &e : m.pending)
+            if (writes_pages(e, r.address >> 12, (u64{r.address} + need + 0xfff) >> 12)) {
+                if (only) return;
+                only = &e;
+            }
+        if (!only || !cut_by_pages(*only) || only->dest != r.address || ((only->pitch + 31u) & ~31u) != aligned || r.format || only->rect_x > r.x ||
+            only->rect_y > r.y || only->rect_x + only->rect_w < r.x + r.width || only->rect_y + only->rect_h < r.y + r.height)
+            return;
+        if (!only->as_is) return;
+        picture = only->picture;
+        push.picture = 1u | (only->swapped ? 2u : 0u) | (only->info & 3u) << 2;
+        push.picture_at = only->picture_x | only->picture_y << 16;
+    };
     for (auto &[base, m] : memories)
         // (Not a kept copy of what is RAM's again: Dragon's Dogma's first front buffer was the dashboard's, cleared since, and
         // shown for 24 refreshes with the dashboard's last picture in it, read as 2:10:10:10.)
         if (base <= r.address && u64{r.address} + need <= base + m.size && !(r.in_ram && m.kept)) {
+            if (from_picture) picture_of(m);
             // The put-off encodes of its bytes first (the front buffer's resolve); the copy's others stay put off.
-            if (!flush_encodes(cb, slot.pool, made, m, false, r.address, u64{r.address} + need)) {
+            if (!picture && !flush_encodes(cb, slot.pool, made, m, false, r.address, u64{r.address} + need)) {
                 vkEndCommandBuffer(cb);
                 error = "xenos display: a put-off encode of the front buffer could not be recorded";
                 return false;
@@ -304,7 +351,8 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
         }
     if (source) {
         ++presents_from_gpu;
-        census_read(r.address, static_cast<u32>(std::min<u64>(u64{r.address} + need, 0xffffffffu)), census_reads_display);
+        presents_from_picture += picture != VK_NULL_HANDLE;
+        if (!picture) census_read(r.address, static_cast<u32>(std::min<u64>(u64{r.address} + need, 0xffffffffu)), census_reads_display);
     } else {
         // RAM's bytes (a picture the CPU wrote, or one whose resolve has reached RAM).
         buffer staged;
@@ -348,7 +396,8 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     made.buffers.push_back(lut);
     // Bound from its start (a storage buffer's offset must be aligned; the surface's word is pushed).
     const VkDescriptorBufferInfo bufinfo[2] = {{source, 0, VK_WHOLE_SIZE}, {lut.handle, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet w[2]{};
+    const VkDescriptorImageInfo picture_info{vk->sampler_nearest, picture ? picture : dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w[3]{};
     for (u32 k = 0; k < 2; ++k) {
         w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[k].dstSet = set;
@@ -357,7 +406,8 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
         w[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w[k].pBufferInfo = &bufinfo[k];
     }
-    vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
+    w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &picture_info, nullptr, nullptr};
+    vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
     layout_barrier(cb, d.image, d.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
@@ -371,7 +421,6 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     vkCmdSetScissor(cb, 0, 1, &rbi.renderArea);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, display_pipeline);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, display_layout, 0, 1, &set, 0, nullptr);
-    display_push push{};
     push.base = static_cast<u32>(offset / 4);
     push.limit = static_cast<u32>(std::min<u64>(limit / 4, 0xffffffffu));
     push.pitch = r.pitch;
@@ -391,19 +440,22 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
     vkCmdPushConstants(cb, display_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(cb);
-    // Its pixels for a frontend that wants them (headless's stills, a window not importing the image).
+    // Its pixels for a frontend that takes each picture's (a window not importing the image); read_display's else.
     layout_barrier(cb, d.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
     d.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    VkBufferImageCopy copy{};
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = {d.width, d.height, 1};
-    vkCmdCopyImageToBuffer(cb, d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.pixels.handle, 1, &copy);
-    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    d.copied = pixels;
+    if (pixels) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {d.width, d.height, 1};
+        vkCmdCopyImageToBuffer(cb, d.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.pixels.handle, 1, &copy);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    }
     vkEndCommandBuffer(cb);
     if (!submit(cb, slot.fence, error)) {
         for (auto &b : made.buffers) free_buffer(b);

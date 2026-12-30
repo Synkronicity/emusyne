@@ -1158,6 +1158,7 @@ private:
         u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         u32 picture_x{}, picture_y{}; // where the destination's origin lies in the picture (a strip's, in its surface's)
         u32 extent{}; // the bytes it writes: [dest, dest + extent)
+        bool as_is{}, swapped{}; // its picture's 8:8:8:8 texels are its words as they are (but for the endian swap), or with red and blue exchanged
     };
     struct gpu_memory {
         buffer bytes;
@@ -1190,6 +1191,19 @@ private:
     // timed batch (marked as encodes).
     // Given a range of addresses: those that write within it and every older one such a one writes over (they run oldest
     // first); the rest stay put off.
+    // One put off that may be cut by pages: its pixels a picture's, its destination a surface of 32-bit texels from a page's start,
+    // whose 32x32 tiles are pages one after another. (A game takes the memory of a large surface for a small one: the large one's
+    // conversion, which nobody reads, was run whole for the small one's few pages.)
+    static bool cut_by_pages(const deferred_encode &e);
+    // Whether it writes any of the pages from `first` to before `last`.
+    static bool writes_pages(const deferred_encode &e, u64 first, u64 last);
+    // Its parts in those pages into `in` (null: dropped), the others into `out`.
+    static void cut_encode(const deferred_encode &e, u64 first, u64 last, std::vector<deferred_encode> *in, std::vector<deferred_encode> &out);
+    // Those cut so out of a copy's: what they write in those pages (each range's first to before its last) is written over.
+    using page_ranges = std::vector<std::pair<u64, u64>>;
+    void drop_pages(gpu_memory &m, const page_ranges &over);
+    void mark_ready(gpu_memory &m);
+    u64 encodes_cut{};
     bool flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo = 0, u64 hi = ~0ull);
     // Every copy with a put-off encode reading this picture: its put-off encodes run (before the picture is remade, or
     // written by a resolve whose bytes are not kept).
@@ -1497,7 +1511,10 @@ public:
     // (at its retirement). `share`: the slot's image one the frontend imports (a Metal texture on
     // Apple, an exported memory handle elsewhere), as the OG Xbox's display slots are.
     static constexpr u32 display_slots = 6;
-    bool present(const XBOX360::XENOS::present_request &r, u32 slot, bool share, std::function<void()> ready, std::string &error);
+    // `pixels`: they are copied into display_image::pixels too; else read_display makes that copy where it is asked for.
+    bool present(const XBOX360::XENOS::present_request &r, u32 slot, bool share, bool pixels, std::function<void()> ready, std::string &error);
+    // A composed slot's pixels (0xAARRGGBB), copied out now: waits for the GPU.
+    bool read_display(u32 slot, std::vector<u32> &pixels);
     struct display_image {
         u32 width{}, height{};
         u64 generation{};
@@ -1510,7 +1527,7 @@ public:
     };
     [[nodiscard]] display_image display_info(u32 slot) const;
     // Composed pictures, and those whose source was the GPU's copy (not RAM).
-    u64 presents{}, presents_from_gpu{};
+    u64 presents{}, presents_from_gpu{}, presents_from_picture{};
     // XBOX360_ENCODE_CENSUS: of the resolves kept on the GPU, how many encodes into their copies are read (by a
     // texture's decode, the display, a release into RAM) before the next resolve into the same destination with the
     // same rectangle replaces them: those not read are work a lazy encode would skip. By destination address.
@@ -1556,7 +1573,7 @@ private:
         buffer pixels;
         u32 width{}, height{};
         u64 generation{};
-        bool shared{};
+        bool shared{}, copied{};
     };
     std::array<display_slot, display_slots> displays;
     u64 display_generation{};
@@ -1624,6 +1641,8 @@ private:
     };
     std::mutex kept_lock;
     std::map<u32, kept_copy> kept_copies;
+    // The pages in the range that an encode put off still writes marked so, in the copy's record (under the lock).
+    static void mark_put_off(const gpu_memory &m, kept_copy &k, u32 base, u64 first, u64 last);
     std::atomic<u64> finished_submission{0};
     // take_back's pages: taken, and not (none holds its newest resolve yet, an encode put off, still in flight).
     std::array<std::atomic<u64>, 4> take_counts{};
@@ -1820,6 +1839,10 @@ private:
     std::array<VkShaderModule, 25> copy_modules{}; // the vertex stage, then fragment by kind * 4 + MSAA * 2 + source MSAA (kind: colour, depth, depth into colour, colour into depth)
     std::map<std::tuple<bool, u32, VkFormat, bool, bool, bool, bool>, VkPipeline> copy_pipelines;
     std::map<std::pair<VkFormat, u32>, VkRenderPass> colour_passes;
+    // A pass that clears its one target as it begins (VK_FORMAT_UNDEFINED: the depth target): a GPU that keeps a target's blocks
+    // compressed marks them cleared and writes no pixel.
+    std::map<std::pair<VkFormat, u32>, VkRenderPass> clearing_passes;
+    VkRenderPass clearing_pass(const target &t);
     std::unordered_map<VkImage, VkImageView> stencil_views;
     // The pipeline drawing a copy into a depth target, or a colour target of `format`.
     // other_kind: the source's bits, it the other kind: a depth source's into a colour target, or an

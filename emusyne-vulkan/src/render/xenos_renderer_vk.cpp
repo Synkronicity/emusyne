@@ -1,6 +1,7 @@
 #include "render/xenos_renderer_vk.h"
 
 #ifdef JSM_VULKAN
+#include <cstdarg>
 #include <algorithm>
 #include <bit>
 #include <atomic>
@@ -2273,9 +2274,9 @@ void xenos_renderer::teardown() {
                      static_cast<unsigned long long>(view_pictures_made), static_cast<unsigned long long>(view_pictures_same));
     if (encodes_deferred || encodes_pictured_now)
         std::fprintf(stderr, "[xenos renderer] kept resolves' encodes put off %llu (%llu of them reading the destination's picture): run when read %llu, "
-                             "dropped unread %llu; %llu more made at once from the picture\n",
+                             "dropped unread %llu, cut by pages %llu; %llu more made at once from the picture\n",
                      static_cast<unsigned long long>(encodes_deferred), static_cast<unsigned long long>(encodes_pictured),
-                     static_cast<unsigned long long>(encodes_flushed), static_cast<unsigned long long>(encodes_dropped),
+                     static_cast<unsigned long long>(encodes_flushed), static_cast<unsigned long long>(encodes_dropped), static_cast<unsigned long long>(encodes_cut),
                      static_cast<unsigned long long>(encodes_pictured_now));
     if (owed_marked)
         std::fprintf(stderr, "[xenos renderer] views' trips owed (their owners' images hold more than EDRAM's words): %llu resolves left one; made %llu (%llu carried into "
@@ -2329,6 +2330,8 @@ void xenos_renderer::teardown() {
     for (auto &[key, p] : colour_passes)
         if (p) vkDestroyRenderPass(device, p, nullptr);
     colour_passes.clear();
+    for (auto &[key, p] : clearing_passes) vkDestroyRenderPass(device, p, nullptr);
+    clearing_passes.clear();
     for (auto &[key, p] : copy_pipelines)
         if (p) vkDestroyPipeline(device, p, nullptr);
     copy_pipelines.clear();
@@ -2729,21 +2732,32 @@ struct job_times {
     u64 jobs{}, commands{}, resolves{};
     using clock = std::chrono::steady_clock;
     static double ms(clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+    // (In one write: on the render thread, some hundred lines each written by itself took it 60 to 130 ms on Windows, every 500 jobs.)
+    std::string report;
+    void say(const char *format, ...) __attribute__((format(printf, 2, 3))) {
+        char line[1024];
+        va_list args;
+        va_start(args, format);
+        const int n = std::vsnprintf(line, sizeof line, format, args);
+        va_end(args);
+        if (n > 0) report.append(line, std::min<size_t>(static_cast<size_t>(n), sizeof line - 1));
+    }
     void print() {
+        report.clear();
         if (each && !by_shader.empty()) {
             std::vector<std::pair<std::pair<u64, u64>, shader_time>> v(by_shader.begin(), by_shader.end());
             std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
             double all = 0;
             for (const auto &e : v) all += e.second.ms;
-            std::fprintf(stderr, "[xenos draw times] draws' GPU time %.0f ms since the last, by shaders (pixel, vertex):\n", all);
+            say("[xenos draw times] draws' GPU time %.0f ms since the last, by shaders (pixel, vertex):\n", all);
             for (size_t i = 0; i < v.size() && i < 12; ++i)
-                std::fprintf(stderr, "[xenos draw times]   ps %016llx (%u words) vs %016llx: %.1f ms in %llu draws (%.3f ms each, the longest %.3f)\n",
+                say("[xenos draw times]   ps %016llx (%u words) vs %016llx: %.1f ms in %llu draws (%.3f ms each, the longest %.3f)\n",
                              static_cast<unsigned long long>(v[i].first.first), v[i].second.ps_words,
                              static_cast<unsigned long long>(v[i].first.second), v[i].second.ms,
                              static_cast<unsigned long long>(v[i].second.n), v[i].second.ms / std::max<u64>(1, v[i].second.n), v[i].second.longest);
             by_shader.clear();
         }
-        std::fprintf(stderr, "[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms (textures %.0f, passes and draws %.0f), submit %.0f ms, fence waits %.0f ms, readback %.0f ms, empty submits %.0f ms; "
+        say("[xenos times] %llu jobs, %llu commands, %llu resolves: targets %.0f ms, record %.0f ms (textures %.0f, passes and draws %.0f), submit %.0f ms, fence waits %.0f ms, readback %.0f ms, empty submits %.0f ms; "
                      "GPU: uploads %.0f ms, %llu draws %.0f ms, resolves %.0f ms, clears %.0f ms; EDRAM copy regions %llu\n",
                      (unsigned long long)jobs, (unsigned long long)commands, (unsigned long long)resolves, targets, record, rec_textures, rec_draws, gpu, waited, readback, empty_ms,
                      uploads_gpu, (unsigned long long)draws, draws_gpu, resolves_gpu, clears_gpu, (unsigned long long)edram_copies);
@@ -2751,25 +2765,25 @@ struct job_times {
             const auto now = clock::now();
             if (last_print.set) {
                 const double wall = ms(last_print.at, now), busy = batches_gpu - batches_gpu_printed;
-                std::fprintf(stderr, "[xenos times] the GPU busy %.0f ms of the last %.0f ms (%.0f%%)\n", busy, wall, wall > 0 ? 100.0 * busy / wall : 0.0);
+                say("[xenos times] the GPU busy %.0f ms of the last %.0f ms (%.0f%%)\n", busy, wall, wall > 0 ? 100.0 * busy / wall : 0.0);
             }
             last_print = {now, true};
             batches_gpu_printed = batches_gpu;
         }
         if (phases) {
             static const char *names[] = {"other", "passes", "clears", "EDRAM copies", "copies into resolves' pictures and buffers", "encodes", "decodes", "uploads"};
-            std::fprintf(stderr, "[xenos phases] GPU by kind since the last:");
-            for (u32 k = 0; k < 8; ++k) std::fprintf(stderr, " %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
-            std::fprintf(stderr, "; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu, "
+            say("[xenos phases] GPU by kind since the last:");
+            for (u32 k = 0; k < 8; ++k) say(" %s %.0f ms (%llu)", names[k], phase_ms[k], (unsigned long long)phase_n[k]);
+            say("; passes ended by a resolve %llu, a decode %llu, an EDRAM sync %llu, other targets %llu, the batch's end %llu, "
                          "a part's end %llu\n",
                          (unsigned long long)pass_ends[0], (unsigned long long)pass_ends[1], (unsigned long long)pass_ends[2],
                          (unsigned long long)pass_ends[3], (unsigned long long)pass_ends[4], (unsigned long long)pass_ends[5]);
             pass_ends.fill(0);
-            std::fprintf(stderr, "[xenos phases]   decodes from a resolve's GPU copy: %llu, %llu of them a key an earlier batch decoded\n",
+            say("[xenos phases]   decodes from a resolve's GPU copy: %llu, %llu of them a key an earlier batch decoded\n",
                          (unsigned long long)decodes_n, (unsigned long long)decodes_repeat);
             if (census_on) {
                 const auto &k = census_counts;
-                std::fprintf(stderr, "[xenos encode census] encodes %llu, kept %llu, kept and replaced unread %llu; reads: decodes %llu, display %llu, releases %llu\n",
+                say("[xenos encode census] encodes %llu, kept %llu, kept and replaced unread %llu; reads: decodes %llu, display %llu, releases %llu\n",
                              (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)k[3],
                              (unsigned long long)k[4], (unsigned long long)k[5]);
             }
@@ -2778,11 +2792,11 @@ struct job_times {
                 std::vector<std::pair<u64, std::tuple<u32, u32, u32, u32>>> by;
                 for (const auto &[k, n] : decode_shapes) by.emplace_back(n, k);
                 std::sort(by.rbegin(), by.rend());
-                std::fprintf(stderr, "[xenos phases]   their shapes (format width x height, tiled):");
+                say("[xenos phases]   their shapes (format width x height, tiled):");
                 for (size_t i = 0; i < by.size() && i < 10; ++i)
-                    std::fprintf(stderr, " %u %ux%u%s %llu;", std::get<0>(by[i].second), std::get<1>(by[i].second), std::get<2>(by[i].second),
+                    say(" %u %ux%u%s %llu;", std::get<0>(by[i].second), std::get<1>(by[i].second), std::get<2>(by[i].second),
                                  std::get<3>(by[i].second) ? " t" : "", (unsigned long long)by[i].first);
-                std::fprintf(stderr, "\n");
+                say("\n");
                 decode_shapes.clear();
             }
             std::vector<std::pair<double, std::tuple<u32, u32, u32, u32, u32>>> top;
@@ -2792,7 +2806,7 @@ struct job_times {
                 const auto &[w, h, samples, formats, draws] = top[i].second;
                 const auto &v = pass_ms[top[i].second];
                 static const char *what[] = {"pass", "clear", "EDRAM copy into"};
-                std::fprintf(stderr, "[xenos phases]   %s %ux%u x%u formats %08x, %u %s: %.1f ms in %llu (%.3f ms each)\n", what[std::min(w >> 16, 2u)],
+                say("[xenos phases]   %s %ux%u x%u formats %08x, %u %s: %.1f ms in %llu (%.3f ms each)\n", what[std::min(w >> 16, 2u)],
                              w & 0xffff, h, samples, formats, draws, w >> 16 == 2 ? "regions" : "draws", v.first, (unsigned long long)v.second,
                              v.first / double(v.second));
             }
@@ -2800,6 +2814,7 @@ struct job_times {
             phase_n.fill(0);
             pass_ms.clear();
         }
+        std::fwrite(report.data(), 1, report.size(), stderr);
     }
 } times;
 // At teardown: the jobs since the last report (every 500), so a replay's few are reported too (a benchmark).
@@ -3158,6 +3173,40 @@ bool xenos_renderer::fill_value(const target &t, const edram_fill &f, VkClearVal
     }
 }
 
+VkRenderPass xenos_renderer::clearing_pass(const target &t) {
+    const std::pair key{t.depth ? VK_FORMAT_UNDEFINED : t.img.format, t.msaa};
+    if (const auto found = clearing_passes.find(key); found != clearing_passes.end()) return found->second;
+    const VkImageLayout layout = t.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentDescription a{};
+    a.format = t.depth ? depth_format : t.img.format;
+    a.samples = t.samples;
+    a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.initialLayout = a.finalLayout = layout;
+    const VkAttachmentReference ref{0, layout};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    if (t.depth) subpass.pDepthStencilAttachment = &ref;
+    else subpass.colorAttachmentCount = 1, subpass.pColorAttachments = &ref;
+    constexpr VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    constexpr VkAccessFlags access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const VkSubpassDependency dependencies[2] = {
+        {VK_SUBPASS_EXTERNAL, 0, stages | VK_PIPELINE_STAGE_TRANSFER_BIT, stages, access | VK_ACCESS_TRANSFER_WRITE_BIT, access, 0},
+        {0, VK_SUBPASS_EXTERNAL, stages, stages | VK_PIPELINE_STAGE_TRANSFER_BIT, access, access | VK_ACCESS_TRANSFER_READ_BIT, 0}};
+    VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &a;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &subpass;
+    rpi.dependencyCount = 2;
+    rpi.pDependencies = dependencies;
+    VkRenderPass pass{};
+    if (vkCreateRenderPass(device, &rpi, nullptr, &pass) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return clearing_passes[key] = pass;
+}
+
 bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills) {
     const VkImageLayout kept = t.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     const VkAccessFlags kept_access = t.depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
@@ -3199,6 +3248,18 @@ bool xenos_renderer::clear_filled(VkCommandBuffer cb, const target &t, const std
     rbi.renderPass = t.depth ? pass_for(formats{}, t.msaa) : colour_pass(t.img.format, t.msaa);
     rbi.framebuffer = fb;
     rbi.renderArea = {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+    // XBOX360_LOAD_CLEAR=0 (a test's): a whole one by a rectangle within the pass too.
+    static const bool by_load = !(test_env("XBOX360_LOAD_CLEAR") && test_env("XBOX360_LOAD_CLEAR")[0] == '0');
+    if (const VkRenderPass clearing = whole && by_load ? clearing_pass(t) : VK_NULL_HANDLE; clearing && extent.width == t.width && extent.height == t.height) {
+        if (!fill_value(t, fills[0].first, value)) return false;
+        rbi.renderPass = clearing;
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &value;
+        vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(cb);
+        ++fill_clears_whole;
+        return true;
+    }
     vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     bool all_held = true;
     for (const auto &[f, rects] : fills) {
@@ -6088,9 +6149,19 @@ VkImageView xenos_renderer::picture_view(VkImage img, VkFormat format, bool swap
 bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u32 texel_log2, u32 width, u32 height, std::vector<VkRect2D> &parts) const {
     if (range_floor > serial) return false;
     u64 texels = 0;
+    // Another surface's resolve (texels of another size or another pitch) with this one written over it since: what is left of it
+    // here means nothing as this texture's texels, and the image keeps what it had there. Rise of the Tomb Raider's shadow atlas,
+    // 1024x1024, a few tiles of 256x256 resolved into it each picture where a surface of 1280 had been: all of it decoded, and that
+    // surface converted for it. Nothing of this one's since: all of it (it may be read so on purpose). XBOX360_PARTS_OVER=0: always.
+    static const bool over = !(std::getenv("XBOX360_PARTS_OVER") && std::getenv("XBOX360_PARTS_OVER")[0] == '0');
+    std::vector<std::pair<u32, u32>> own; // the bytes from the first to the last tile of each newer write of this one's
     for (auto w = range_writes.rbegin(); w != range_writes.rend() && w->serial > serial; ++w) {
         if (w->begin >= end || w->end <= begin) continue;
-        if (!w->pitch || w->pitch != pitch || w->texel_log2 != texel_log2) return false;
+        if (!w->pitch) return false;
+        if (w->pitch != pitch || w->texel_log2 != texel_log2) {
+            if (over && std::ranges::any_of(own, [&](const auto &o) { return o.first < w->end && o.second > w->begin; })) continue;
+            return false;
+        }
         // Surfaces of one pitch and texel size whole 32x32 tiles apart: the one's tiles are the other's (of 8- and 16-bit
         // texels a tile is no whole step of the banks: only from the same address).
         const i64 apart = i64{w->begin} - i64{begin}, tile = i64{1024} << texel_log2, per_row = pitch / 32;
@@ -6100,6 +6171,8 @@ bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u3
         if (x1 > i64{pitch}) return false; // (on into the next row of tiles)
         const i64 left = std::max<i64>(x0, 0), top = std::max<i64>(y0, 0), right = std::min<i64>(x1, width), bottom = std::min<i64>(y1, height);
         if (right <= left || bottom <= top) continue; // (past its edges)
+        if (texel_log2 >= 2)
+            own.emplace_back(begin + static_cast<u32>((top / 32 * per_row + left / 32) * tile), begin + static_cast<u32>(((bottom - 1) / 32 * per_row + (right - 1) / 32 + 1) * tile));
         const VkRect2D part{{static_cast<i32>(left), static_cast<i32>(top)}, {static_cast<u32>(right - left), static_cast<u32>(bottom - top)}};
         if (std::ranges::any_of(parts, [&](const VkRect2D &p) {
                 return p.offset.x <= part.offset.x && p.offset.y <= part.offset.y && p.offset.x + static_cast<i32>(p.extent.width) >= right &&
@@ -6451,12 +6524,111 @@ void xenos_renderer::write_after(u32 at, u32 stored) {
     later_writes.push_back({submissions, at, stored});
 }
 
+bool xenos_renderer::cut_by_pages(const deferred_encode &e) {
+    // XBOX360_CUT_ENCODES=0 (a test's): none.
+    static const bool on = !(test_env("XBOX360_CUT_ENCODES") && test_env("XBOX360_CUT_ENCODES")[0] == '0');
+    return on && e.picture && !e.words && e.extent && e.pitch && !(e.dest & 0xfff) && !(e.info & 8) && X::texel_bytes_log2((e.info >> 7) & 0x3f) == 2;
+}
+
+bool xenos_renderer::writes_pages(const deferred_encode &e, u64 first, u64 last) {
+    const u64 at = e.dest >> 12;
+    if (!cut_by_pages(e)) return !e.extent || (at < last && (u64{e.dest} + e.extent + 0xfff) >> 12 > first);
+    const u64 across = (e.pitch + 31) / 32, left = e.rect_x / 32, right = (e.rect_x + e.rect_w + 31) / 32;
+    const u64 top = e.rect_y / 32, bottom = (e.rect_y + e.rect_h + 31) / 32;
+    if (at + (bottom - 1) * across + right <= first || at + top * across + left >= last) return false;
+    for (u64 row = std::max(top, first > at ? (first - at) / across : 0); row < bottom && at + row * across + left < last; ++row)
+        if (at + row * across + right > first) return true;
+    return false;
+}
+
+void xenos_renderer::cut_encode(const deferred_encode &e, u64 first, u64 last, std::vector<deferred_encode> *in, std::vector<deferred_encode> &out) {
+    const u64 at = e.dest >> 12, across = (e.pitch + 31) / 32;
+    const u32 left = e.rect_x / 32, right = (e.rect_x + e.rect_w + 31) / 32, top = e.rect_y / 32, bottom = (e.rect_y + e.rect_h + 31) / 32;
+    const auto part = [&](u32 x0, u32 x1, u32 y0, u32 y1, bool inside) {
+        if (x0 >= x1 || y0 >= y1 || (inside && !in)) return;
+        deferred_encode p = e;
+        p.rect_x = std::max(e.rect_x, x0 * 32), p.rect_y = std::max(e.rect_y, y0 * 32);
+        p.rect_w = std::min(e.rect_x + e.rect_w, x1 * 32) - p.rect_x, p.rect_h = std::min(e.rect_y + e.rect_h, y1 * 32) - p.rect_y;
+        p.groups_x = (p.rect_w + 7) / 8, p.groups_y = (p.rect_h + 7) / 8;
+        const u32 rect[4] = {p.rect_x, p.rect_y, p.rect_w, p.rect_h}; // (resolve_push begins with them)
+        std::memcpy(p.push.data(), rect, sizeof rect);
+        (inside ? *in : out).push_back(std::move(p));
+    };
+    // Each row of tiles: what of it lies before the pages, in them and past them. Rows alike are one part.
+    u32 begun = top, from = 0, to = 0;
+    const auto rows = [&](u32 end) {
+        part(left, from, begun, end, false), part(from, to, begun, end, true), part(to, right, begun, end, false);
+        begun = end;
+    };
+    for (u32 row = top; row < bottom; ++row) {
+        const u64 begin = at + row * across;
+        const u32 a = static_cast<u32>(std::clamp<u64>(first > begin ? first - begin : 0, left, right));
+        const u32 b = static_cast<u32>(std::clamp<u64>(last > begin ? last - begin : 0, a, right));
+        if (row != top && (a != from || b != to)) rows(row);
+        from = a, to = b;
+    }
+    rows(bottom);
+}
+
+// The batch being recorded leaves the copy's bytes in it but for those of the encodes still put off.
+void xenos_renderer::mark_ready(gpu_memory &m) {
+    m.writer = submissions + 1; // the batch being recorded
+    // Its pages' bytes are there once this batch is done: not those one left put off still writes.
+    const std::lock_guard held(kept_lock);
+    for (auto &[base, k] : kept_copies)
+        if (k.bytes.handle == m.bytes.handle)
+            for (size_t i = 0; i < k.pages.size(); ++i) {
+                if (k.pages[i].ready != kept_copy::NOT_READY) continue;
+                const u64 page = ((u64{base} >> 12) + i) << 12;
+                if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return writes_pages(e, page >> 12, (page >> 12) + 1); }))
+                    k.pages[i].ready = m.writer;
+            }
+}
+
+void xenos_renderer::drop_pages(gpu_memory &m, const page_ranges &over) {
+    bool any = false;
+    for (const auto &[first, last] : over) {
+        if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return cut_by_pages(e) && writes_pages(e, first, last); })) continue;
+        std::vector<deferred_encode> stay;
+        for (deferred_encode &e : m.pending)
+            if (cut_by_pages(e) && writes_pages(e, first, last)) cut_encode(e, first, last, nullptr, stay), ++encodes_cut;
+            else stay.push_back(std::move(e));
+        m.pending = std::move(stay);
+        any = true;
+    }
+    if (any) mark_ready(m);
+}
+
+void xenos_renderer::mark_put_off(const gpu_memory &m, kept_copy &k, u32 base, u64 first, u64 last) {
+    const auto mark = [&](u64 from, u64 to) {
+        for (u64 page = std::max(from, first); page < std::min(to, last); ++page)
+            if (const u64 i = page - (base >> 12); i < k.pages.size()) k.pages[i].ready = kept_copy::NOT_READY;
+    };
+    for (const deferred_encode &e : m.pending) {
+        const u64 at = e.dest >> 12, across = (e.pitch + 31) / 32;
+        if (!cut_by_pages(e)) {
+            mark(at, e.extent ? (u64{e.dest} + e.extent + 0xfff) >> 12 : last);
+            continue;
+        }
+        for (u64 row = e.rect_y / 32; row * 32 < u64{e.rect_y} + e.rect_h; ++row) mark(at + row * across + e.rect_x / 32, at + row * across + (e.rect_x + e.rect_w + 31) / 32);
+    }
+}
+
 bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, batch_resources &made, gpu_memory &m, bool timed, u64 lo, u64 hi) {
     if (m.pending.empty()) return true;
     std::vector<deferred_encode> run;
+    const u64 page_lo = lo >> 12, page_hi = (std::min<u64>(hi, u64{1} << 32) + 0xfff) >> 12;
     if (lo == 0 && hi == ~0ull) {
         run = std::move(m.pending);
         m.pending.clear();
+    } else if (std::ranges::all_of(m.pending, [&](const deferred_encode &e) { return cut_by_pages(e) || !writes_pages(e, page_lo, page_hi); })) {
+        // Their parts in those pages alone.
+        if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return writes_pages(e, page_lo, page_hi); })) return true;
+        std::vector<deferred_encode> stay;
+        for (deferred_encode &e : m.pending)
+            if (writes_pages(e, page_lo, page_hi)) cut_encode(e, page_lo, page_hi, &run, stay), ++encodes_cut;
+            else stay.push_back(std::move(e));
+        m.pending = std::move(stay);
     } else {
         // (Newest first: one chosen adds its own bytes to what the older ones are looked at for. One whose extent is not
         // known counts as the whole copy.)
@@ -6473,19 +6645,8 @@ bool xenos_renderer::flush_encodes(VkCommandBuffer cb, VkDescriptorPool pool, ba
         for (size_t i = 0; i < m.pending.size(); ++i) (chosen[i] ? run : stay).push_back(std::move(m.pending[i]));
         m.pending = std::move(stay);
     }
-    m.writer = submissions + 1; // the batch being recorded
-    {
-        // Its pages' bytes are there once this batch is done: not those one left put off still writes.
-        const std::lock_guard held(kept_lock);
-        for (auto &[base, k] : kept_copies)
-            if (k.bytes.handle == m.bytes.handle)
-                for (size_t i = 0; i < k.pages.size(); ++i) {
-                    if (k.pages[i].ready != kept_copy::NOT_READY) continue;
-                    const u64 page = ((u64{base} >> 12) + i) << 12;
-                    if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return !e.extent || (e.dest < page + 0x1000 && u64{e.dest} + e.extent > page); }))
-                        k.pages[i].ready = m.writer;
-                }
-    }
+    mark_ready(m);
+    if (run.empty()) return true;
     const phase_note was = phase_now;
     if (timed && times.phases) phase(PHASE_ENCODE);
     // The pixels' copies and earlier writes into the copy before the encodes; each encode after the last (they may
@@ -8703,6 +8864,25 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             return covered;
         });
+        // Of those it writes over in part the tiles it writes whole are dropped (drop_pages). A 2D surface of 32-bit texels or wider
+        // from a page's start: each tile is whole pages of its own.
+        const bool paged = own_log2 >= 2 && !(info & 8) && !(dest & 0xfff) && c.rect_w && c.rect_h;
+        page_ranges written_whole, written;
+        if (paged) {
+            const u64 across = (push.pitch + 31) / 32, each = u64{1} << (own_log2 - 2);
+            const u32 x0 = c.rect_x / 32, x1 = (c.rect_x + c.rect_w + 31) / 32, f0 = (c.rect_x + 31) / 32, f1 = std::max(f0, (c.rect_x + c.rect_w) / 32);
+            const auto add = [](page_ranges &to, u64 first, u64 last) {
+                if (first >= last) return;
+                if (!to.empty() && to.back().second == first) to.back().second = last;
+                else to.emplace_back(first, last);
+            };
+            for (u32 y = c.rect_y / 32; y * 32 < c.rect_y + c.rect_h; ++y) {
+                const u64 row = (dest >> 12) + y * across * each;
+                add(written, row + x0 * each, row + x1 * each);
+                if (y * 32 >= c.rect_y && y * 32 + 32 <= c.rect_y + c.rect_h) add(written_whole, row + f0 * each, row + f1 * each);
+            }
+        } else if (full && !(dest & 0xfff)) written_whole.emplace_back(dest >> 12, (u64{dest} + full) >> 12);
+        drop_pages(mem, written_whole);
         if (direct && direct->dead) {
             ++resolves_dead;
             return true;
@@ -8721,7 +8901,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (reads_picture && !flush_encodes(cb, slot.pool, made, mem, false, dest, u64{dest} + need)) return false;
             // XBOX360_ENCODES_HELD=n (a test's): past n of any kind.
             static const size_t most = std::getenv("XBOX360_ENCODES_HELD") ? std::strtoul(std::getenv("XBOX360_ENCODES_HELD"), nullptr, 0) : 0;
+            // (The parts of one count once.)
             const auto holds = [&](const deferred_encode &e) {
+                if (&e != mem.pending.data() && e.picture && (&e - 1)->picture == e.picture) return false;
                 return e.pixels.handle || std::ranges::any_of(parked_pictures, [&](const picture &p) { return p.img.view == e.picture; });
             };
             const size_t holding = most ? mem.pending.size() : static_cast<size_t>(std::ranges::count_if(mem.pending, holds));
@@ -8732,6 +8914,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             r.readback = {};
             r.stencil = {};
             if (direct) e.picture = direct->view, e.words = direct->words, push.source = direct->source, ++encodes_pictured;
+            e.as_is = e.picture && !e.words && !push.kind && !push.source && !(push.flags & ~1u), e.swapped = push.flags & 1u;
             std::memcpy(e.push.data(), &push, sizeof push);
             e.groups_x = (c.rect_w + 7) / 8;
             e.groups_y = (c.rect_h + 7) / 8;
@@ -8746,13 +8929,21 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             // Its pages' bytes are not there until it runs (after any flush above, which readies the pages before it).
             const std::lock_guard held(kept_lock);
             if (const auto k = kept_copies.find(base); k != kept_copies.end())
-                for (u64 page = dest >> 12; page <= (u64{dest} + std::max(need, 1u) - 1) >> 12; ++page)
-                    if (const size_t i = page - (base >> 12); i < k->second.pages.size()) k->second.pages[i].ready = kept_copy::NOT_READY;
+                mark_put_off(mem, k->second, base, dest >> 12, ((u64{dest} + std::max(need, 1u) - 1) >> 12) + 1);
             return true;
         }
         // Encoded now: after the copy's put-off ones that write its pages (whole pages: theirs are marked as there with
         // this batch).
-        if (!flush_encodes(cb, slot.pool, made, mem, false, dest & ~0xfffu, (u64{dest} + need + 0xfff) & ~0xfffull)) return false;
+        // (Where its tiles are pages: those it writes alone. What it writes whole has been dropped, but for what cannot be cut. The
+        // others in its extent stay put off, and marked so.)
+        if (!paged) written.emplace_back(dest >> 12, (u64{dest} + need + 0xfff) >> 12);
+        for (const auto &[first, last] : written)
+            if (!flush_encodes(cb, slot.pool, made, mem, false, first << 12, last << 12)) return false;
+        if (paged && !mem.pending.empty()) {
+            const std::lock_guard held(kept_lock);
+            if (const auto k = kept_copies.find(base); k != kept_copies.end())
+                mark_put_off(mem, k->second, base, dest >> 12, ((u64{dest} + std::max(need, 1u) - 1) >> 12) + 1);
+        }
         VkDescriptorSet set = VK_NULL_HANDLE;
         const VkDescriptorImageInfo picture_image{VK_NULL_HANDLE, picture_out, VK_IMAGE_LAYOUT_GENERAL};
         if (direct) {
@@ -8973,7 +9164,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const bool all = d.seed.handle || d.push.tiled == 2;
                 const u64 from = u64{d.base} + d.push.offset;
                 const u64 bytes = u64{std::max(d.push.faces, 1u) - 1} * d.push.stride + ((u64{(d.push.pitch + 31) & ~31u} * ((d.rows + 31) & ~31u)) << d.push.texel_log2);
-                if (!flush_encodes(cb, slot.pool, made, m->second, true, all ? 0 : from, all ? ~0ull : from + bytes)) return false;
+                // (One brought up to date in part: the tiles of its parts alone, row by row.)
+                if (!all && d.again && d.push.faces <= 1 && d.push.texel_log2 >= 2 && !d.parts.empty()) {
+                    const u64 tile = u64{1024} << d.push.texel_log2, across = (d.push.pitch + 31) / 32;
+                    for (const VkRect2D &p : d.parts) {
+                        const u64 x = static_cast<u32>(p.offset.x) / 32, wide = (static_cast<u32>(p.offset.x) + p.extent.width + 31) / 32 - x;
+                        const u64 y0 = static_cast<u32>(p.offset.y) / 32, y1 = (static_cast<u32>(p.offset.y) + p.extent.height + 31) / 32, step = wide >= across ? y1 - y0 : 1;
+                        for (u64 y = y0; y < y1; y += step)
+                            if (const u64 at = from + (y * across + x) * tile; !flush_encodes(cb, slot.pool, made, m->second, true, at, at + (step > 1 ? step * across : wide) * tile)) return false;
+                    }
+                } else if (!flush_encodes(cb, slot.pool, made, m->second, true, all ? 0 : from, all ? ~0ull : from + bytes)) return false;
             }
             for (const auto &l : d.lays)
                 if (const auto m = memories.find(l.base); m != memories.end() && !flush_encodes(cb, slot.pool, made, m->second, true)) return false;

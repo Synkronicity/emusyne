@@ -1,3 +1,4 @@
+#include "helpers/test_env.h"
 #include "xenos_shader_spirv.h"
 #include <algorithm>
 #include <atomic>
@@ -22,7 +23,7 @@ enum : u32 {
     OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
     OpFunctionCall = 57, OpLoad = 61, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
-    OpFNegate = 127, OpLogicalAnd = 167, OpSelect = 169, OpFOrdEqual = 180, OpPhi = 245, OpLoopMerge = 246, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpReturn = 253
+    OpFNegate = 127, OpLogicalAnd = 167, OpSelect = 169, OpFOrdEqual = 180, OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpReturn = 253
 };
 constexpr std::string_view base_names[] = {
     "xenos_constant", "xenos_abs", "xenos_saturate", "xenos_vertex_fetch", "xenos_texture_2d", "xenos_interpolator",
@@ -33,7 +34,7 @@ constexpr std::string_view base_names[] = {
     "xenos_zero_by", "xenos_zero_by_scalar", "xenos_p_mul", "xenos_p_mad", "xenos_p_dp4", "xenos_p_dp3", "xenos_p_dp2add", "xenos_p_muls",
     "xenos_within", "xenos_within_scalar",
     "xenos_coord_texels", "xenos_coord_offset", "xenos_sample_2d", "xenos_sample_2d_level", "xenos_sample_2d_reg", "xenos_sample_2d_level_reg",
-    "xenos_result_plain", "xenos_result_gamma", "xenos_fetch_result",
+    "xenos_result_plain", "xenos_result_gamma", "xenos_fetch_result", "xenos_quad_any",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -949,6 +950,147 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         std::map<std::pair<u32, u32>, u32> conditions, together;
     };
     std::vector<open_loop> loops;
+    // The parts of the program its jumps on p0 leave out, and long runs of steps under one predicate, are branched over. (Each had been
+    // run by every pixel, each write a choice between its new value and the old: of the 86 steps of Rise of the Tomb Raider's
+    // sun 55 are for the pixels it lights.) A step's own choices stay, so a pixel that comes along changes nothing it would not;
+    // where no pixel does (none of its block of four, where a texture's level is worked out in there) those on the branch's
+    // condition go. XBOX360_JUMPS=n (tests'): the least worth a branch, about a step each and five for a texture; 0: none.
+    struct open_jump {
+        size_t end{};
+        u32 before{}, merge{};
+        u16 saved{}, saved_want{}; // the jumps it stands for (step::saved), met by every pixel in it (`alone`)
+        u32 p0{}, want{};          // or the predicate
+        bool alone{};
+        std::vector<u32> had;
+        std::unordered_map<u32, u32> constant_rows;
+        std::unordered_map<i32, u32> guard_values;
+        std::map<std::pair<u32, u32>, u32> conditions, together;
+    };
+    std::vector<open_jump> jumps;
+    static const u32 least = test_env("XBOX360_JUMPS") ? static_cast<u32>(std::strtoul(test_env("XBOX360_JUMPS"), nullptr, 0)) : 12u;
+    const bool jumping = least && !exporter && ids[quad_any];
+    const auto each_state = [&](auto &&f) {
+        for (u32 &v : r) f(v, type_vec4);
+        for (u32 &v : out) f(v, type_vec4);
+        for (u32 *v : {&grad_h, &grad_v, &tex_lod}) f(*v, type_vec4);
+        for (u32 *v : {&ps, &p0, &a0}) f(*v, type_float);
+        for (u32 &v : saved_p0) f(v, type_float);
+    };
+    const auto close_jump = [&] {
+        open_jump j = std::move(jumps.back());
+        jumps.pop_back();
+        const u32 from = block;
+        put(code, OpBranch, {j.merge});
+        put(code, OpLabel, {j.merge});
+        block = j.merge;
+        size_t at = 0;
+        each_state([&](u32 &v, u32 type) {
+            const u32 old = j.had[at++];
+            if (v == old) return;
+            const u32 id = bound++;
+            put(code, OpPhi, {type, id, v, from, old, j.before});
+            const range a = range_of(v), b = range_of(old);
+            range either;
+            for (u32 i = 0; i < 4; ++i) either.most[i] = std::max(a.most[i], b.most[i]), either.positive[i] = a.positive[i] && b.positive[i];
+            v = note(id, either);
+        });
+        constant_rows = std::move(j.constant_rows);
+        guard_values = std::move(j.guard_values);
+        conditions = std::move(j.conditions);
+        together = std::move(j.together);
+    };
+    // From step n up to `end`, where all of them are left out unless `met` holds.
+    const auto open_the_jump = [&](size_t n, open_jump j, u32 met, bool levels) {
+        for (size_t k = n; k < j.end; ++k)
+            if (const auto &a = program.steps[k].op; program.steps[k].what == UCODE::step::kind::alu && a.exporting && (pixel || a.vector_dest < 32 || a.vector_dest >= 62))
+                if (u32 &o = out[output_of(a.vector_dest)]; !o) o = initial_of(output_of(a.vector_dest));
+        u32 left_out = bound++;
+        const u32 as_float = bound++;
+        put(code, OpSelect, {type_float, as_float, met, one_float, zero_float});
+        const u32 any = levels ? call_typed(type_float, quad_any, {as_float}) : as_float;
+        left_out = bound++;
+        put(code, OpFOrdEqual, {type_bool, left_out, any, zero_float});
+        j.alone = !levels;
+        j.before = block;
+        const u32 body = bound++;
+        j.merge = bound++;
+        each_state([&](u32 &v, u32) { j.had.push_back(v); });
+        j.constant_rows = constant_rows, j.guard_values = guard_values, j.conditions = conditions, j.together = together;
+        put(code, OpSelectionMerge, {j.merge, 0});
+        put(code, OpBranchConditional, {left_out, j.merge, body});
+        put(code, OpLabel, {body});
+        block = body;
+        jumps.push_back(std::move(j));
+    };
+    // What a run of steps from n is worth, up to where `in` no longer holds or a loop begun before it ends; whether a texture's
+    // level is worked out in it. Its end is after its last step outside any loop of its own.
+    struct stretch {
+        size_t end{};
+        u32 worth{};
+        bool levels{};
+    };
+    const auto stretch_from = [&](size_t n, auto &&in) {
+        stretch s{n}, now{n};
+        for (size_t k = n, depth = 0; k < program.steps.size(); ++k) {
+            const auto &t = program.steps[k];
+            if (!in(t, k)) break;
+            switch (t.what) {
+                case UCODE::step::kind::loop_start: ++depth, now.worth += 8; break;
+                case UCODE::step::kind::loop_end:
+                    if (!depth) return s;
+                    --depth;
+                    break;
+                case UCODE::step::kind::texture_fetch:
+                    now.worth += t.tfetch.query >= 4 ? 1 : 5;
+                    now.levels |= pixel && (t.tfetch.query == 1 || t.tfetch.query == 3 || (!t.tfetch.query && !t.tfetch.explicit_lod && !t.tfetch.register_gradients));
+                    break;
+                case UCODE::step::kind::vertex_fetch: now.worth += 3; break;
+                case UCODE::step::kind::alu: ++now.worth; break;
+                default: break;
+            }
+            now.end = k + 1;
+            if (!depth) s = now;
+        }
+        return s;
+    };
+    const auto open_jumps = [&](size_t n) {
+        for (;;) {
+            const auto &st = program.steps[n];
+            u16 open = 0;
+            for (const open_jump &j : jumps) open |= j.saved;
+            // The jump over the most steps from here first: those inside it after.
+            stretch best{n};
+            u32 bit = 16;
+            for (u32 k = 0; k < 16; ++k)
+                if (((st.saved & ~open) >> k) & 1) {
+                    const stretch s = stretch_from(n, [&](const auto &t, size_t) { return ((t.saved >> k) & 1) && ((t.saved_want ^ st.saved_want) >> k & 1) == 0; });
+                    if (s.end > best.end) best = s, bit = k;
+                }
+            // (None may end past one it is in.)
+            if (bit < 16 && best.worth >= least && (jumps.empty() || best.end <= jumps.back().end)) {
+                open_jump j;
+                j.end = best.end, j.saved = static_cast<u16>(1u << bit), j.saved_want = static_cast<u16>(st.saved_want & j.saved);
+                const u32 met = condition(saved_p0[bit], j.saved_want ? one_float : zero_float);
+                open_the_jump(n, std::move(j), met, best.levels);
+                continue;
+            }
+            if (!st.predicated || (st.what != UCODE::step::kind::alu && st.what != UCODE::step::kind::texture_fetch && st.what != UCODE::step::kind::vertex_fetch)) return;
+            for (const open_jump &j : jumps)
+                if (j.p0 == p0 && j.want == (st.condition ? one_float : zero_float)) return;
+            bool changed = false;
+            const stretch s = stretch_from(n, [&](const auto &t, size_t) {
+                if (changed || !t.predicated || t.condition != st.condition || t.what == UCODE::step::kind::loop_start || t.what == UCODE::step::kind::loop_end) return false;
+                changed = t.what == UCODE::step::kind::alu && (UCODE::vector_sets_predicate(t.op.vector_op) || UCODE::scalar_sets_predicate(t.op.scalar_op));
+                return true;
+            });
+            if (s.worth < least || (!jumps.empty() && s.end > jumps.back().end)) return;
+            open_jump j;
+            j.end = s.end, j.p0 = p0, j.want = st.condition ? one_float : zero_float;
+            const u32 met = condition(p0, j.want);
+            open_the_jump(n, std::move(j), met, s.levels);
+            return;
+        }
+    };
     const ps_probe &probe = probe_named();
     const bool probing = pixel && probe.hash && hash == probe.hash && probe.reg < 64;
     for (size_t n = 0; n < program.steps.size(); ++n) {
@@ -960,6 +1102,8 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             out[0] = call(vector_first + UCODE::V_MAD, {r[probe.reg], scale, bias});
             break;
         }
+        while (!jumps.empty() && jumps.back().end == n) close_jump();
+        if (jumping) open_jumps(n);
         const auto &st = program.steps[n];
         // A predicated step's writes: the new value where p0 is its condition, the old elsewhere;
         // a guarded one's, the new value where its guard is met.
@@ -977,20 +1121,32 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
         }
         // The new value kept only where each saved predicate it asks for is that value (the jumps on
         // p0 over it not taken there), then its own predicate, then its guard.
+        // (Not asked again within a branch on them that no other pixel takes.)
+        u16 taken = 0;
+        bool p0_taken = false;
+        for (const open_jump &j : jumps)
+            if (j.alone) taken |= j.saved, p0_taken |= j.p0 && j.p0 == p_before && j.want == want;
         const auto jumps_met = [&] {
             u32 all = 0;
             for (u32 k = 0; k < 16; ++k)
-                if ((st.saved >> k) & 1) all = both(all, condition(saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float));
+                if (((st.saved & ~taken) >> k) & 1) all = both(all, condition(saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float));
             return all;
         };
         const auto runs_here = [&] {
             u32 all = jumps_met();
-            if (st.predicated) all = both(all, condition(p_before, want));
+            if (st.predicated && !p0_taken) all = both(all, condition(p_before, want));
             return met ? both(all, condition(met, one_float)) : all;
         };
         here.clear(), alike.clear();
         if (sparing && (st.what == UCODE::step::kind::alu || st.what == UCODE::step::kind::vertex_fetch || st.what == UCODE::step::kind::texture_fetch)) {
             if (const u32 all = runs_here()) here = parts_of(all);
+            if (taken || p0_taken) {
+                for (u32 k = 0; k < 16; ++k)
+                    if (((st.saved & taken) >> k) & 1) here.push_back(condition(saved_p0[k], ((st.saved_want >> k) & 1) ? one_float : zero_float));
+                if (st.predicated && p0_taken) here.push_back(condition(p_before, want));
+                std::ranges::sort(here);
+                here.erase(std::unique(here.begin(), here.end()), here.end());
+            }
             if (met) alike.push_back(condition(met, one_float));
         }
         const auto keep = [&](u32 old, u32 value) { return pick_if(runs_here(), type_vec4, value, old); };
@@ -1338,6 +1494,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             } break;
         }
     }
+    while (!jumps.empty()) close_jump();
     for (u32 o = 0; o < outputs; ++o)
         if (out[o] && output_ids[o]) put(code, OpStore, {output_ids[o], out[o]});
     put(code, OpReturn, {});

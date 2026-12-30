@@ -836,6 +836,9 @@ struct pending_surface {
     // host's own resolve of them, a step of 255 apart in some ties (an encode put off converts the picture instead).
     // Or an earlier resolve's in the same picture were so.
     bool unlike{};
+    // Pages the CPU had written lie among its bytes (render_command::taken_pages), its own resolve's or an earlier one's in the
+    // same picture.
+    bool mixed{};
     // A depth resolve's (its picture one float a texel, as a 24:8 texture of its bytes decodes them): 1 its depth
     // 24-bit unsigned normalised, 2 20e4 (D24FS8); 0 a colour resolve's.
     u8 depth{};
@@ -873,6 +876,9 @@ strip_place place_strip(std::span<const pending_surface> pending, const pending_
 // The pictures' rectangles once `p` is resolved: it goes on from the one at its address, a surface it is a strip of gets its
 // rectangle, and every other picture with bytes in its range stands for them no more.
 void note_rects(std::vector<pending_surface> &pending, pending_surface &p, const strip_place &strip);
+// Whether what lies outside q's rectangles, in its surface, is left from another surface: a resolve that began before it, with
+// texels of another size or another pitch, wrote all of it, and nothing but q's own rectangles since. Such texels mean nothing as q's.
+bool rest_is_anothers(std::span<const pending_surface> pending, const pending_surface &q);
 // The same after a write that has no picture.
 void written_over(std::vector<pending_surface> &pending, u32 begin, u32 end);
 // Whether a texture of this size at its address reads its picture's rectangles alone.

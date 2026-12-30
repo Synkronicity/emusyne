@@ -102,6 +102,65 @@ void strip_tests() {
         check(!resolve(list, AT + 27 * 4096, 1312, 704, 416, 704).of, "strips: another pitch");
         check(!linked(list, AT, 1280, 704), "strips: another pitch over the second alone");
     }
+    {
+        // A whole surface, then more small parts of it than are kept apart: whole still. Without it they are not the surface.
+        const auto part = [](std::vector<pending_surface> &list, u32 x, u32 y, u32 w, u32 h) {
+            pending_surface p;
+            p.begin = AT, p.end = AT + 11 * 20 * 4096;
+            p.pitch = 640, p.height = 352, p.rect_x = x, p.rect_y = y, p.rect_w = w, p.rect_h = h, p.endian = 2, p.picture = p.kept = p.gpu = true;
+            note_rects(list, p, {});
+            std::erase_if(list, [&](const pending_surface &q) { return q.begin == p.begin; });
+            list.push_back(p);
+        };
+        std::vector<pending_surface> list, parts;
+        part(list, 0, 0, 640, 352);
+        for (u32 n = 0; n < 20; ++n) part(list, n * 32, n % 5 * 64, 32, 64), part(parts, n * 32, n % 5 * 64, 32, 64);
+        check(linked(list, AT, 640, 352), "parts: a surface resolved whole, then twenty parts of it again");
+        check(!linked(parts, AT, 640, 352), "parts: the twenty parts alone");
+        for (u32 n = 0; n < 4; ++n) part(parts, n % 2 * 320, n / 2 * 176, 320, 176);
+        check(linked(parts, AT, 640, 352), "parts: its four quarters over them");
+        written_over(list, AT + 4096, AT + 8192);
+        check(!linked(list, AT, 640, 352), "parts: a write over it");
+        // One resolved in part within what a larger surface of another kind left there: the rest is that surface's.
+        constexpr u32 WHOLE = 11 * 20 * 4096; // 640x352 of 4 bytes a texel
+        u64 serial = 0;
+        const auto put = [&](std::vector<pending_surface> &list, u32 at, u32 end, u32 pitch, u32 w, u32 h, bool mixed = false) {
+            pending_surface p;
+            p.begin = at, p.end = end, p.serial = ++serial, p.mixed = mixed;
+            p.pitch = pitch, p.height = 352, p.rect_w = w, p.rect_h = h, p.endian = 2, p.picture = p.kept = p.gpu = true;
+            note_rects(list, p, {});
+            std::erase_if(list, [&](const pending_surface &q) { return q.begin == p.begin; });
+            list.push_back(p);
+        };
+        const auto left = [](const std::vector<pending_surface> &list) {
+            const auto q = std::find_if(list.rbegin(), list.rend(), [](const pending_surface &p) { return p.begin == AT; });
+            return q != list.rend() && !rects_cover(*q, 640, 352) && rest_is_anothers(list, *q);
+        };
+        std::vector<pending_surface> over;
+        put(over, AT, AT + WHOLE, 640, 424, 96);
+        check(!left(over), "leftovers: nothing known under it");
+        put(over, AT - WHOLE, AT + WHOLE, 640, 640, 352); // (8 bytes a texel)
+        check(!left(over), "leftovers: the other surface came after it");
+        put(over, AT, AT + WHOLE, 640, 424, 96);
+        check(left(over), "leftovers: a part over another surface's");
+        put(over, AT, AT + WHOLE, 640, 416, 192);
+        check(left(over), "leftovers: a second part");
+        auto then = over;
+        put(then, AT + WHOLE - 4096, AT + WHOLE, 32, 32, 32);
+        check(!left(then), "leftovers: a third surface over the rest");
+        then = over;
+        put(then, AT, AT + WHOLE, 640, 32, 32, true);
+        put(then, AT, AT + WHOLE, 640, 64, 32);
+        check(!left(then), "leftovers: the CPU's bytes among them");
+        then.clear();
+        put(then, AT - WHOLE, AT + WHOLE, 640, 640, 176); // (its own rows not all written)
+        put(then, AT, AT + WHOLE, 640, 424, 96);
+        check(!left(then), "leftovers: the other surface written in part");
+        then.clear();
+        put(then, AT - WHOLE, AT, 640, 640, 352);
+        put(then, AT, AT + WHOLE, 640, 424, 96);
+        check(!left(then), "leftovers: the other surface ends before it");
+    }
 }
 
 } // namespace
