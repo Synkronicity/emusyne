@@ -540,7 +540,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         }
         if (j.which != WHOLE) {
             const bool vertex = j.which == VERTEX_HALF, shaded = vertex || renderer.draws_pixels(j.r, j.unblended);
-            const VkShaderModule m = vertex && !j.r.vs ? renderer.interp_vs // (mixed_of)
+            const VkShaderModule m = vertex && !j.r.vs ? renderer.interp_vertex_any(j.r) // (mixed_of)
                                      : vertex ? module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN,
                                                          (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards)
                                      : shaded ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export & ~OPEN_STATE, j.r.fetches, j.r.ps_guards)
@@ -562,7 +562,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
         }
         if (j.interp) {
             // (Metal's own cache keeps what it compiled: none of ours there.)
-            p = renderer.make_pipeline(j.r, renderer.interp_vs, renderer.interp_pixel(j.r), j.pass,
+            p = renderer.make_pipeline(j.r, renderer.interp_vertex(j.r), renderer.interp_pixel(j.r), j.pass,
                                        j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which),
                                        renderer.interp_layout);
         } else {
@@ -854,6 +854,7 @@ void xenos_renderer::open_pack() {
         const char *e = std::getenv("XBOX360_INTERP_SEED");
         return e ? *e != '0' : INTERP_BUILT_AHEAD;
     }();
+    std::vector<recipe> seeded; // (their other sizes come behind: below)
     if (interp_mode && seed_on) {
         struct seed_state {
             u32 prim, mode, mask, depth, msaa, restart, depth_export;
@@ -877,6 +878,7 @@ void xenos_renderer::open_pack() {
             r.depth_export = s.depth_export;
             for (u32 i = 0; i < 4; ++i) r.blend[i] = s.blend[i], r.color[i] = s.color[i];
             if (interp_queue(interp_recipe(r), false)) ++interp_seeded;
+            if (interp_dynamic) seeded.push_back(r);
         }
         // Gamma-corrected targets, held as linear 16-bit ones: newer than the packs the list was made from.
         if (interp_dynamic)
@@ -1059,6 +1061,11 @@ void xenos_renderer::open_pack() {
     // Then, the machine running, every other one a game may ask for where their state is dynamic: the primitives' classes,
     // each format alone at each sample count, with and without a depth export, and the pairs games were seen to draw into.
     if (interp_mode && seed_on && interp_dynamic) {
+        // The states built above in the sizes most programs fit (interp_sizes): the code of each size is compiled once, 1 to 2 s, and
+        // is there for every other state in some ms. The one that runs every program draws meanwhile.
+        for (const std::array<u32, 2> sizes : {std::array{1u, 1u}, {2u, 2u}, {2u, 1u}, {1u, 2u}, {0u, 1u}, {0u, 2u}, {2u, 0u}, {1u, 0u}})
+            for (const recipe &r : seeded)
+                if (interp_queue(interp_recipe(r, sizes), false)) ++interp_seeded;
         const auto ask = [&](u32 prim, u32 msaa, u32 depth_export, std::initializer_list<u32> colours) {
             recipe r{};
             r.prim = prim, r.msaa = msaa, r.depth_export = depth_export;
@@ -1744,7 +1751,9 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     // Its state's interpreter pipeline in front of it (queued after it, both to the front): what draws
     // it while its own is built, a few ms where Metal has compiled the state before.
     const auto interp_ahead = [&] {
-        if (interp_mode && !interp_pipelines.count(interp_recipe(r).key())) interp_queue(interp_recipe(r), true, where);
+        if (!interp_mode) return;
+        if (!interp_pipelines.count(interp_recipe(r).key())) interp_queue(interp_recipe(r), true, where);
+        if (const recipe fitting = interp_recipe(r, interp_sizes(c)); !interp_pipelines.count(fitting.key())) interp_queue(fitting, true, where);
     };
     // Its two halves, or with open_states its program's open ones, asked for: true where both are built.
     const auto halves_ahead = [&] {

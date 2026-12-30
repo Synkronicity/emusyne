@@ -395,33 +395,47 @@ add_custom_command(OUTPUT "${_out}"
         COMMENT "glslc xenos.frag (depth-rounding skeleton${_nudged}) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
-# Xenos's shader interpreter (xenos_interp.glsl): a draw's shaders run from their steps while its own
-# pipeline is built. Unoptimised, as the skeletons: -O inlines the interpreter into each of a
-# rectangle's three vertex runs (1.1 MB of SPIR-V); the driver optimises it.
+# Xenos's shader interpreter (xenos_interp.glsl): a draw's shaders run from their steps while its own pipeline is built. Each in
+# three sizes (xenos_interpreter::size): `any` runs every program, `small` and `middle` those of up to 10 and 20 registers that do
+# nothing rare. Unoptimised, as the skeletons: -O inlines every pick of a register (up to 390 KB of SPIR-V each); the driver
+# optimises them, to the same code.
 foreach(_variant vert frag frag_depth frag_rounded)
-    if(_variant STREQUAL "frag_depth")
-        set(_src "xenos_interp.frag")
-        set(_def "-DXENOS_DEPTH")
-    elseif(_variant STREQUAL "frag_rounded")
-        set(_src "xenos_interp.frag")
-        set(_def "-DXENOS_DEPTH" "-DXENOS_ROUNDED")
-    else()
-        set(_src "xenos_interp.${_variant}")
+    foreach(_size any small middle rectangles)
+        if(_size STREQUAL "rectangles" AND NOT _variant STREQUAL "vert")
+            continue()
+        endif()
+        string(REGEX REPLACE "_.*" "" _stage "${_variant}")
+        set(_src "xenos_interp.${_stage}")
         set(_def "")
-    endif()
-    set(_out "${DC_SHADER_GEN_DIR}/xenos_interp_${_variant}.spv.inc")
-    add_custom_command(OUTPUT "${_out}"
-            COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num ${_def}
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}" -o "${_out}"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_interp.glsl"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_main.glsl"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
-            COMMENT "glslc ${_src} (the shader interpreter, ${_variant}) -> SPIR-V" VERBATIM)
-    list(APPEND DC_SHADER_OUTS "${_out}")
+        if(_variant STREQUAL "frag_depth")
+            list(APPEND _def "-DXENOS_DEPTH")
+        elseif(_variant STREQUAL "frag_rounded")
+            list(APPEND _def "-DXENOS_DEPTH" "-DXENOS_ROUNDED")
+        endif()
+        if(_size STREQUAL "small")
+            list(APPEND _def "-DXI_REGS=10")
+        elseif(_size STREQUAL "middle")
+            list(APPEND _def "-DXI_REGS=20")
+        else()
+            list(APPEND _def "-DXI_REGS=64" "-DXI_RARE")
+        endif()
+        if(_size STREQUAL "rectangles")
+            list(APPEND _def "-DXENOS_RECTANGLES")
+        endif()
+        set(_out "${DC_SHADER_GEN_DIR}/xenos_interp_${_variant}_${_size}.spv.inc")
+        add_custom_command(OUTPUT "${_out}"
+                COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num ${_def}
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}" -o "${_out}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/${_src}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_interp.glsl"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_ops.glsl"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_fetch.glsl"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_vertex_main.glsl"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_head.glsl"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/xenos_pixel_main.glsl"
+                COMMENT "glslc ${_src} (the shader interpreter, ${_variant}, ${_size}) -> SPIR-V" VERBATIM)
+        list(APPEND DC_SHADER_OUTS "${_out}")
+    endforeach()
 endforeach()
 add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
 

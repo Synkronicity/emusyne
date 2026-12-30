@@ -2,6 +2,7 @@
 // interpreter's): a vertex's exports from xenos_generated, the window transform, rectangle lists and
 // main. The including file declares xenos_draw (its first four members these), o_interpolators, the
 // exports x_pos, x_i0-x_i15 and x_psize, and xenos_generated.
+#ifndef XENOS_OWN_MAIN
 // One vertex's exports.
 struct xenos_vertex {
     vec4 pos;
@@ -23,6 +24,7 @@ xenos_vertex xenos_run(const float index) {
     v.psize = x_psize;
     return v;
 }
+#endif
 
 // PA_CL_VTE_CNTL: bits 0-5 the viewport's x, y, z scale and offset; bit 8 x and y already divided
 // by w, bit 9 z; bit 10 (VTX_W0_FMT) the shader's w is w itself, not its reciprocal (AMD's R6xx
@@ -77,6 +79,7 @@ vec4 xenos_window(const vec4 pos) {
     return vec4(p, w);
 }
 
+#ifndef XENOS_OWN_MAIN
 xenos_vertex xenos_combine(const xenos_vertex a, const xenos_vertex b, const xenos_vertex c) {
     xenos_vertex v;
     v.pos = -a.pos + b.pos + c.pos;
@@ -84,6 +87,7 @@ xenos_vertex xenos_combine(const xenos_vertex a, const xenos_vertex b, const xen
     v.psize = a.psize;
     return v;
 }
+#endif
 
 // The position the same in every shader that computes it the same way (Metal's preserveInvariance,
 // which MoltenVK turns on for an invariant position): a depth pre-pass and the pass that draws again
@@ -92,6 +96,7 @@ xenos_vertex xenos_combine(const xenos_vertex a, const xenos_vertex b, const xen
 // failed its G-buffer pass's GEQUAL everywhere and came out black.
 invariant gl_Position;
 
+#ifndef XENOS_OWN_MAIN
 void main() {
     // control.z 1: a rectangle list, drawn as two triangles per rectangle; control.w: the first
     // index (VGT_INDX_OFFSET).
@@ -128,3 +133,4 @@ void main() {
     gl_PointSize = v.psize.x > 0.0 ? clamp(v.psize.x, 1.0, 256.0) : 1.0;
     if (v.psize.z != 0.0) gl_Position = vec4(uintBitsToFloat(0x7fc00000u));
 }
+#endif

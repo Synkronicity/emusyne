@@ -28,6 +28,7 @@
 #include "render/fence_watch.h"
 #include "render/render_worker.h"
 #include "render/xenos_recorder_vk.h"
+#include "render/xenos_shader_interp.h"
 #include "render/xenos_shader_spirv.h"
 #include "system/xbox360/xenos_shader_scan.h"
 #include "system/xbox360/xenos_draw.h"
@@ -425,7 +426,6 @@ private:
     u64 mixed_draws{};
     [[nodiscard]] static recipe mixed_of(recipe open) {
         open.vs = 0;
-        if (open.prim == 8) open.prim = 4; // (a push constant tells the interpreter's of a rectangle list)
         return open;
     }
     // The open halves' layout is the interpreter's: the draw's own sets, its steps' and the longer push constants.
@@ -719,8 +719,15 @@ private:
         const char *v = std::getenv("XBOX360_SHADER_INTERP");
         return !v ? 1 : v[0] == '0' ? 0 : std::strcmp(v, "all") == 0 ? 2 : 1;
     }();
-    VkShaderModule interp_vs{}, interp_fs{}, interp_fs_depth{}, interp_fs_rounded{};
-    VkShaderModule interp_pixel(const recipe &r) const { return r.depth_export & ROUNDS_DEPTH ? interp_fs_rounded : r.depth_export & 3 ? interp_fs_depth : interp_fs; }
+    // Its modules, each built in three sizes (xenos_interpreter::size): the vertex shader's, the pixel shader's by what it does with
+    // the depth. A rectangle list's vertex shader, of a few vertices, is of the size that runs every program.
+    std::array<VkShaderModule, xenos_interpreter::SIZE_COUNT> interp_vs{};
+    std::array<std::array<VkShaderModule, 3>, xenos_interpreter::SIZE_COUNT> interp_fs{};
+    VkShaderModule interp_vs_rectangles{};
+    // An interpreter's recipe holds its sizes in the two fields it has no other use for (interp_recipe).
+    VkShaderModule interp_vertex(const recipe &r) const { return r.prim == 8 ? interp_vs_rectangles : interp_vs[r.interpolators]; }
+    VkShaderModule interp_vertex_any(const recipe &r) const { return r.prim == 8 ? interp_vs_rectangles : interp_vs[xenos_interpreter::ANY]; }
+    VkShaderModule interp_pixel(const recipe &r) const { return interp_fs[r.param_gen][r.depth_export & ROUNDS_DEPTH ? 2 : r.depth_export & 3 ? 1 : 0]; }
     VkDescriptorSetLayout interp_set_layout{};
     VkPipelineLayout interp_layout{};
     VkDescriptorPool interp_pool{};
@@ -731,6 +738,7 @@ private:
     struct interp_entry {
         u32 first{}, count{}, weight{};
         bool ok{}, counted_loops{}; // (counted_loops: its weight depends on the draw's loop constants)
+        xenos_interpreter::shape shape{};
     };
     std::unordered_map<u64, interp_entry> interp_programs; // by shader hash
     std::unordered_map<u64, VkPipeline> interp_pipelines;  // by recipe, its shaders left out
@@ -773,6 +781,13 @@ private:
     void interp_teardown();
     // A shader's steps in interp_steps: false where the interpreter cannot run it (reported).
     bool interp_program(const XBOX360::XENOS::shader &s, u32 &first, u32 &count, u32 &weight, const u32 *loops = nullptr);
+    // What a unit of cost (a step of one vertex or pixel) takes in each size, in 32nds of what INTERP_UNIT_NS and the bounds stand
+    // for: over Far Cry 3's programs on a Radeon Vega 6, where that was 3.1 ns, 1.9, 0.76 and 0.81 ns a vertex and 1.43, 0.37 and
+    // 0.54 ns a pixel.
+    static constexpr std::array<std::array<u32, xenos_interpreter::SIZE_COUNT>, 2> INTERP_SHARE{{{20, 8, 9}, {16, 4, 6}}};
+    // The sizes a draw's two programs fit (as an interpreter's recipe holds them): both of the size that runs every program where
+    // either is not known yet.
+    std::array<u32, 2> interp_sizes(const XBOX360::XENOS::render_command &c);
     // The interpreter's pipeline for a draw's state (as pipeline()'s, `in_pass` alike); `kills`: its
     // pixel shader's kills discard (the translator's). `not_ready` (given: a draw's own pass): one the
     // pack's compile threads have not built yet is left to them (queued first where new), null
@@ -787,16 +802,18 @@ private:
     bool interp_dynamic{};
     std::unordered_set<u64> interp_waited; // those a draw has waited for once, not built then
     recipe interp_state;
+    std::array<u32, 2> interp_state_sizes{}; // and its sizes (interp_sizes)
     // A recipe as the interpreter's pipeline is keyed: its state alone (the shaders, their inputs and
     // the kills left to the steps and push constants), what is dynamic left out.
-    [[nodiscard]] recipe interp_recipe(recipe r) const {
+    // `sizes`: the vertex's and the pixel shader's build.
+    [[nodiscard]] recipe interp_recipe(recipe r, std::array<u32, 2> sizes = {}) const {
         r.vs = r.ps = 0;
-        r.interpolators = r.param_gen = 0;
+        r.interpolators = r.prim == 8 ? u32{xenos_interpreter::ANY} : sizes[0], r.param_gen = sizes[1];
         r.depth_export = r.depth_export & ROUNDS_DEPTH ? ROUNDS_DEPTH : r.depth_export & 1; // (the rounding one takes a depth of the shader's own too)
         r.fetches = {};
         r.vs_guards = r.ps_guards = 0;
         if (interp_dynamic) {
-            r.prim = r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
+            r.prim = r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : r.prim == 8 ? 8 : 4; // (rectangles: a vertex shader of their own)
             r.mode &= 8;
             r.depth = r.mask = r.restart = r.wire = 0;
             r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
