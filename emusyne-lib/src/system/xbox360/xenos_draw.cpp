@@ -3082,12 +3082,20 @@ strip_place place_strip(std::span<const pending_surface> pending, const pending_
 }
 
 static void add_rect(pending_surface &to, u32 x, u32 y, u32 w, u32 h, u32 end) {
+    // One within another adds nothing, and those within it go: a game that resolves a whole surface and then small parts of it again,
+    // more of them than the list holds, had the whole one dropped as the oldest, and its texture made from the bytes (Far Cry 3).
+    const auto within = [](const std::array<u16, 4> &a, const std::array<u16, 4> &b) {
+        return a[0] >= b[0] && a[1] >= b[1] && a[0] + a[2] <= b[0] + b[2] && a[1] + a[3] <= b[1] + b[3];
+    };
+    const std::array<u16, 4> own{static_cast<u16>(x), static_cast<u16>(y), static_cast<u16>(w), static_cast<u16>(h)};
+    to.rects_end = std::max(to.rects_end, end);
+    if (std::any_of(to.rects.begin(), to.rects.begin() + to.rects_n, [&](const auto &r) { return within(own, r); })) return;
+    to.rects_n = static_cast<u8>(std::remove_if(to.rects.begin(), to.rects.begin() + to.rects_n, [&](const auto &r) { return within(r, own); }) - to.rects.begin());
     if (to.rects_n == to.rects.size()) {
         std::copy(to.rects.begin() + 1, to.rects.end(), to.rects.begin());
         --to.rects_n;
     }
-    to.rects[to.rects_n++] = {static_cast<u16>(x), static_cast<u16>(y), static_cast<u16>(w), static_cast<u16>(h)};
-    to.rects_end = std::max(to.rects_end, end);
+    to.rects[to.rects_n++] = own;
 }
 
 static void drop_rects(pending_surface &q, u32 begin, u32 end) {

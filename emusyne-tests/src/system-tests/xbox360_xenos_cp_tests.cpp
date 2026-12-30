@@ -102,6 +102,26 @@ void strip_tests() {
         check(!resolve(list, AT + 27 * 4096, 1312, 704, 416, 704).of, "strips: another pitch");
         check(!linked(list, AT, 1280, 704), "strips: another pitch over the second alone");
     }
+    {
+        // A whole surface, then more small parts of it than are kept apart: whole still. Without it they are not the surface.
+        const auto part = [](std::vector<pending_surface> &list, u32 x, u32 y, u32 w, u32 h) {
+            pending_surface p;
+            p.begin = AT, p.end = AT + 11 * 20 * 4096;
+            p.pitch = 640, p.height = 352, p.rect_x = x, p.rect_y = y, p.rect_w = w, p.rect_h = h, p.endian = 2, p.picture = p.kept = p.gpu = true;
+            note_rects(list, p, {});
+            std::erase_if(list, [&](const pending_surface &q) { return q.begin == p.begin; });
+            list.push_back(p);
+        };
+        std::vector<pending_surface> list, parts;
+        part(list, 0, 0, 640, 352);
+        for (u32 n = 0; n < 20; ++n) part(list, n * 32, n % 5 * 64, 32, 64), part(parts, n * 32, n % 5 * 64, 32, 64);
+        check(linked(list, AT, 640, 352), "parts: a surface resolved whole, then twenty parts of it again");
+        check(!linked(parts, AT, 640, 352), "parts: the twenty parts alone");
+        for (u32 n = 0; n < 4; ++n) part(parts, n % 2 * 320, n / 2 * 176, 320, 176);
+        check(linked(parts, AT, 640, 352), "parts: its four quarters over them");
+        written_over(list, AT + 4096, AT + 8192);
+        check(!linked(list, AT, 640, 352), "parts: a write over it");
+    }
 }
 
 } // namespace
