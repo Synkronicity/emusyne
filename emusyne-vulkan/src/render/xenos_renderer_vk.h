@@ -606,7 +606,7 @@ private:
         // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
         std::array<std::vector<program>, 5> all;
         std::array<bool, 5> again{};
-        std::atomic<bool> fresh{};
+        std::atomic<bool> fresh{}, missed{};
         u64 queued{}, taken{};
         std::unordered_set<u64> keys; // their pipelines'
     } early;
@@ -1586,9 +1586,11 @@ private:
 public:
     std::shared_ptr<void> batch_owner;
     // Programs of the game's found in its memory before it draws with them (the host renderer's program_watch), from its thread:
-    // `busy_ns` the pass's own time. Known until now for the report alone: how many of the programs whose pipelines a draw asked
-    // for first were found before it, and how long before.
-    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, u64 busy_ns);
+    // some of a pass's, or its last (`pass_done`), the pass's own time with it. For the report: how many of the programs whose
+    // pipelines a draw asked for first were found before it, and how long before.
+    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
+    // Whether a draw has asked for a pixel program that had not been found, since this was last asked.
+    bool program_missed() { return early.missed.exchange(false, std::memory_order_relaxed); }
     // Whether it builds any of them: their open halves with open_states (XBOX360_SHADERS_AHEAD=0: not), the long ones' general
     // variants without (=1 alone). Looking for them reads all of RAM again and again while a game loads.
     [[nodiscard]] bool wants_programs() const {

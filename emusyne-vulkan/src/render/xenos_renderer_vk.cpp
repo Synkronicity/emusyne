@@ -6731,10 +6731,10 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
     complete(false);
 }
 
-void xenos_renderer::programs_found(std::vector<X::found_program> &&found, u64 busy_ns) {
+void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool pass_done, u64 pass_ns) {
     const auto now = std::chrono::steady_clock::now();
     const std::lock_guard guard(early.lock);
-    ++early.passes, early.busy_ns += busy_ns, early.most_ns = std::max(early.most_ns, busy_ns);
+    if (pass_done) ++early.passes, early.busy_ns += pass_ns, early.most_ns = std::max(early.most_ns, pass_ns);
     for (const X::found_program &p : found)
         if (early.known.emplace(X::shader_hash(p.pixel, p.words), now).second) {
             early.pixel += p.pixel;
@@ -6756,7 +6756,10 @@ void xenos_renderer::program_asked(const X::shader &s) {
     if (!early.asked.insert(s.hash).second) return;
     ++(s.pixel ? early.asked_pixel : early.asked_vertex);
     const auto k = early.known.find(s.hash);
-    if (k == early.known.end()) return;
+    if (k == early.known.end()) {
+        if (s.pixel) early.missed.store(true, std::memory_order_relaxed);
+        return;
+    }
     if (!s.pixel) ++early.known_vertex;
     else early.ahead_s.push_back(std::chrono::duration<float>(std::chrono::steady_clock::now() - k->second).count());
 }
