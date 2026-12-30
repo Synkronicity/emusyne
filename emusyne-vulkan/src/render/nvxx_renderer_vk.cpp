@@ -995,6 +995,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     // culling would cost Apple's up to 8% of a frame (Jade Empire).
     range_by_pixel = ctx->props.vendorID == 0x10de || ctx->props.vendorID == 0x8086;
     if (const char *value = test_env("NVXX_RANGE_BY_PIXEL")) range_by_pixel = std::atoi(value) != 0;
+    if (const char *value = test_env("NVXX_W_PAST_FAR")) w_past_far = std::atoi(value) != 0;
     if (const char *value = test_env("NVXX_W_PLANE")) w_plane = ctx->fragment_barycentric && std::atoi(value) != 0;
     if (w_plane)
         plane_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv)
@@ -1651,7 +1652,7 @@ void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_captur
     if (state.w_buffer) push.flags |= 4u;
     push.flags |= through_w;
     // By the pixel's own z, unless the clip range reaches past the buffer, where depth is kept and clamped.
-    if ((range_by_pixel || state.w_buffer) && state.depth_clamp == 2 && !clip_past_buffer(draw)) push.flags |= 0x400000u;
+    if ((range_by_pixel || (w_past_far && state.w_buffer)) && state.depth_clamp == 2 && !clip_past_buffer(draw)) push.flags |= 0x400000u;
 }
 
 NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_gpu &state) {
@@ -1923,7 +1924,7 @@ void NVxx_renderer::look_ahead(std::vector<pipeline_compiler::job> &jobs) {
         NVxx::graphics::render_state_t state = draw.command->rs;
         if ((state.blend_equation & signed_equation) || (shows_both_faces(state) && state.front_polygon_mode != state.back_polygon_mode))
             continue;
-        if (!state.depth_clamp && (((range_by_pixel || state.w_buffer) && draw.assembly != topology::line_quads) || clip_past_buffer(*draw.command)))
+        if (!state.depth_clamp && (((range_by_pixel || (w_past_far && state.w_buffer)) && draw.assembly != topology::line_quads) || clip_past_buffer(*draw.command)))
             state.depth_clamp = 2;
         const fragment_words fragment = fragment_words_of((*recording.states)[draw.state_index]);
         const specialized_key key{generic_key(state, draw.assembly, NVxx::target_blend::none, true), fragment};
@@ -4169,7 +4170,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
-            if (!command.rs.depth_clamp && (((range_by_pixel || command.rs.w_buffer) && draw.assembly != topology::line_quads) || clip_past_buffer(command)))
+            if (!command.rs.depth_clamp && (((range_by_pixel || (w_past_far && command.rs.w_buffer)) && draw.assembly != topology::line_quads) || clip_past_buffer(command)))
                 passes[0].rs.depth_clamp = 2;
             u32 pass_count = 1;
             const bool two_sided = odd && draw.back_records;
