@@ -40,6 +40,13 @@ u32 DIAGNOSTICS::ram_dword(u32 at) const {
 
 // The kernel sits at physical 10000h (virtual 80010000h); its export table names each variable by
 // ordinal. Kernel memory is mapped at 80000000h plus its physical address.
+// A variable of the kernel's, 0 while it still holds what memory held at power-on: the kernel's image is there some
+// frames before it clears its variables.
+u32 DIAGNOSTICS::kernel_variable(u32 at) const {
+    const u32 value = ram_dword(at);
+    return value == core::power_on_ram_byte * 0x01010101u ? 0 : value;
+}
+
 void DIAGNOSTICS::resolve_kernel_watch() {
     auto &watch = kernel_watch;
     constexpr u32 kernel = 0x10000;
@@ -73,8 +80,8 @@ void DIAGNOSTICS::resolve_kernel_watch() {
     const char *pal60 = standard != 0x00800300 ? "" : (video & 0x00400000) ? ", 60 Hz allowed (PAL60)" : ", 50 Hz only";
     fprintf(stderr, "[xbox-kernel] frame %llu: the console's region is %s, its video %s (%08x)%s\n",
             static_cast<unsigned long long>(bus->frames), place, tv, standard, pal60);
-    watch.last_tick = ram_dword(watch.tick_at);
-    watch.last_launch = ram_dword(watch.launch_at);
+    watch.last_tick = kernel_variable(watch.tick_at);
+    watch.last_launch = kernel_variable(watch.launch_at);
 }
 
 // The TV encoder's active lines a field, register 84h with 86h bit 7 above it: 288 for PAL's
@@ -150,7 +157,7 @@ void DIAGNOSTICS::watch_kernel_launches() {
         if (!watch.resolved) return;
     }
     report_display_mode();
-    const u32 tick = ram_dword(watch.tick_at), launch = ram_dword(watch.launch_at);
+    const u32 tick = kernel_variable(watch.tick_at), launch = kernel_variable(watch.launch_at);
     say_guest_exceptions(tick < watch.last_tick);
     if (tick < watch.last_tick)
         fprintf(stderr, "[xbox-kernel] frame %llu: the kernel restarted (KeTickCount %u, was %u)\n",

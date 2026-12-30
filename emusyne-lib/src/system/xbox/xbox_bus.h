@@ -69,6 +69,10 @@ struct core final : jsm_system {
     static constexpr u32 dram_window_size = 128 * 1024 * 1024;
     // Unpopulated upper bank: no storage.
     static constexpr u8 absent_ram_byte = 0xff;
+    // What memory holds at power-on; a reset keeps what is there. Its chips do not come up as zeros, and a game may show
+    // it: Midway Arcade Treasures 3 reads a word of its stack that nothing has written, for which 0 means that one of its
+    // games has just returned to the menu. All ones here; what a console's chips hold has not been measured.
+    static constexpr u8 power_on_ram_byte = 0xff;
     std::vector<u8> ram;
     std::vector<u8> flash;
     std::array<u8, 512> mcpx{};

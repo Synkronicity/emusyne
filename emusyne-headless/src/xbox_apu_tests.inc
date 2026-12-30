@@ -4,7 +4,7 @@
 #include "xbox_voice_list_tests.inc"
 #include "xbox_voice_pcm_tests.inc"
 int apu_test() {
-    auto board=std::make_unique<XBOX::core>(system_config{});auto &b=*board;
+    auto board=test_board(system_config{});auto &b=*board;
     unsigned checks=0,failures=0;
     const auto check=[&](bool good,const char *name){++checks;if(!good){++failures;std::printf("APU FAIL %s\n",name);}};
     dsp_execution_tests(check);

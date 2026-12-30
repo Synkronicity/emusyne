@@ -78,6 +78,7 @@ struct DIAGNOSTICS {
     void report_display_mode();
     void report_launch(u32 launch);
     [[nodiscard]] u32 ram_dword(u32 at) const;
+    [[nodiscard]] u32 kernel_variable(u32 at) const;
     void say_guest_exceptions(bool kernel_restarted);
     void report_refused(const stop_record &record) const;
     void report_stop(const stop_record &record) const;
