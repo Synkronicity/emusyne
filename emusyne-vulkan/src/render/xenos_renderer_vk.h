@@ -58,7 +58,7 @@ struct xenos_shader_progress {
 // draws into the EDRAM's render targets and resolves them into guest memory's layout. A render
 // target is a Vulkan image per (EDRAM base, pitch), kept between batches as the EDRAM keeps its
 // contents. Each batch is one submission (several where the shader interpreter's draws would hold
-// the GPU too long: INTERP_BOUND), not waited for: up to IN_FLIGHT run at once, and each
+// the GPU too long: INTERP_BOUND), not waited for: up to in_flight_most run at once, and each
 // retires once its fence passes, its resolves' bytes written into RAM then (`memory`). The worker
 // counts a job finished only when its batch has retired, so a wait for a job is a wait for its
 // bytes in RAM.
@@ -1511,7 +1511,17 @@ public:
     }
 
 private:
-    static constexpr u32 IN_FLIGHT = 8;
+    // The batches handed to the GPU and not done yet, at most: the recording thread waits for the oldest past them. On Linux 32: a
+    // picture of many small batches (Saints Row: Gat out of Hell, 36) had it stand a fifth of the time at 8 with work it could do.
+    // Elsewhere 8: a Windows driver takes a device whose queue goes 2 s without an end from it. XBOX360_IN_FLIGHT=n (a test's).
+    static constexpr u32 IN_FLIGHT = 32;
+#if defined(__linux__) && !defined(__ANDROID__)
+    static constexpr u32 IN_FLIGHT_DEFAULT = 32;
+#else
+    static constexpr u32 IN_FLIGHT_DEFAULT = 8;
+#endif
+    const u32 in_flight_most =
+        std::getenv("XBOX360_IN_FLIGHT") ? std::clamp(static_cast<u32>(std::strtoul(std::getenv("XBOX360_IN_FLIGHT"), nullptr, 10)), 2u, IN_FLIGHT) : IN_FLIGHT_DEFAULT;
     // The display slots (present): each an image the size of the picture, its framebuffer, and a
     // host-visible copy of its pixels.
     struct display_slot {

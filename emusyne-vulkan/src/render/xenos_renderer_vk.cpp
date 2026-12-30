@@ -4842,7 +4842,7 @@ void xenos_renderer::trim_textures() {
     // over the limit; never one a batch in flight may read.
     if (batch_number % 64 == 0)
         for (auto it = texture_cache.begin(); it != texture_cache.end();) {
-            if (it->second.used + TEXTURE_IDLE + IN_FLIGHT < batch_number) {
+            if (it->second.used + TEXTURE_IDLE + in_flight_most < batch_number) {
                 texture_cache_bytes -= it->second.bytes;
                 free_image(it->second.img);
                 it = texture_cache.erase(it);
@@ -4854,7 +4854,7 @@ void xenos_renderer::trim_textures() {
         auto oldest = texture_cache.begin();
         for (auto it = texture_cache.begin(); it != texture_cache.end(); ++it)
             if (it->second.used < oldest->second.used) oldest = it;
-        if (oldest == texture_cache.end() || oldest->second.used + IN_FLIGHT >= batch_number) break;
+        if (oldest == texture_cache.end() || oldest->second.used + in_flight_most >= batch_number) break;
         texture_cache_bytes -= oldest->second.bytes;
         free_image(oldest->second.img);
         texture_cache.erase(oldest);
@@ -6549,8 +6549,8 @@ void xenos_renderer::drop_encodes(batch_resources &made, gpu_memory &m) {
 
 void xenos_renderer::complete(bool wait) {
     // Oldest first: the slots after the next one to be used, round the ring.
-    for (u32 i = 0; i < IN_FLIGHT; ++i) {
-        in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
+    for (u32 i = 0; i < in_flight_most; ++i) {
+        in_flight &slot = slots[(next_slot + i) % in_flight_most];
         if (!slot.used) continue;
         // (A lost device's batches are retired as they are: their fences need never signal.)
         if (!wait && (!await_submitted(slot, 0) || (vkGetFenceStatus(device, slot.fence) != VK_SUCCESS && !vk->device_lost.load(std::memory_order_relaxed)))) break;
@@ -6605,8 +6605,8 @@ bool xenos_renderer::wait_finished(u64 number, u32 most_us) const {
 }
 
 void xenos_renderer::complete_to(u64 number) {
-    for (u32 i = 0; i < IN_FLIGHT; ++i) {
-        in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
+    for (u32 i = 0; i < in_flight_most; ++i) {
+        in_flight &slot = slots[(next_slot + i) % in_flight_most];
         if (!slot.used) continue;
         if (slot.number > number) break;
         retire(slot);
@@ -6721,7 +6721,7 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
         lo = std::min<u64>(lo, base), hi = std::max<u64>(hi, u64{base} + m.size);
         census_read(base, base + m.size, census_reads_release);
         // (The newest batch in flight holds it until it retires, after every one before it.)
-        if (in_flight &newest = slots[(next_slot + IN_FLIGHT - 1) % IN_FLIGHT]; newest.used) newest.made.buffers.push_back(m.bytes), m.bytes = {};
+        if (in_flight &newest = slots[(next_slot + in_flight_most - 1) % in_flight_most]; newest.used) newest.made.buffers.push_back(m.bytes), m.bytes = {};
         else free_buffer(m.bytes);
         it = memories.erase(it);
     }
@@ -6730,8 +6730,8 @@ bool xenos_renderer::release_kept(u32 begin, u32 end, u32 &out_begin, u32 &out_e
 }
 
 bool xenos_renderer::watch_oldest() {
-    for (u32 i = 0; i < IN_FLIGHT; ++i)
-        if (const in_flight &slot = slots[(next_slot + i) % IN_FLIGHT]; slot.used) {
+    for (u32 i = 0; i < in_flight_most; ++i)
+        if (const in_flight &slot = slots[(next_slot + i) % in_flight_most]; slot.used) {
             if (await_submitted(slot, 0)) fences->watch(device, slot.fence);
             return true;
         }
@@ -6739,8 +6739,8 @@ bool xenos_renderer::watch_oldest() {
 }
 
 void xenos_renderer::complete_within(u64 timeout_ns) {
-    for (u32 i = 0; i < IN_FLIGHT; ++i) {
-        in_flight &slot = slots[(next_slot + i) % IN_FLIGHT];
+    for (u32 i = 0; i < in_flight_most; ++i) {
+        in_flight &slot = slots[(next_slot + i) % in_flight_most];
         if (!slot.used) continue;
         const auto t0 = job_times::clock::now();
         if (await_submitted(slot, timeout_ns)) {
@@ -11419,7 +11419,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     slot.used = true;
     slot.handed = handed;
     slot.number = ++submissions;
-    next_slot = (next_slot + 1) % IN_FLIGHT;
+    next_slot = (next_slot + 1) % in_flight_most;
     for (auto &r : resolves) {
         auto &c = commands[r.command];
         readback b;
