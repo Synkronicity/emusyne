@@ -1319,7 +1319,10 @@ VkPipeline xenos_renderer::linked_waited(const X::render_command &c, u32 interpo
     const char *were[2] = {"there", "there"};
     {
         std::unique_lock held(p.lock);
-        for (u32 i = 0; i < 2; ++i) were[i] = p.building.count(halves[i]) ? "being built" : p.pending.count(halves[i]) ? "queued" : "there";
+        for (u32 i = 0; i < 2; ++i) {
+            const auto half = p.halves.find(halves[i]);
+            were[i] = p.building.count(halves[i]) ? "being built" : p.pending.count(halves[i]) ? "queued" : half == p.halves.end() ? "never asked for" : half->second ? "there" : "failed";
+        }
         const auto through = [&] {
             for (const u64 k : halves)
                 if (p.pending.count(k) || p.building.count(k)) return false;
