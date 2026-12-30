@@ -6149,9 +6149,19 @@ VkImageView xenos_renderer::picture_view(VkImage img, VkFormat format, bool swap
 bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u32 texel_log2, u32 width, u32 height, std::vector<VkRect2D> &parts) const {
     if (range_floor > serial) return false;
     u64 texels = 0;
+    // Another surface's resolve (texels of another size or another pitch) with this one written over it since: what is left of it
+    // here means nothing as this texture's texels, and the image keeps what it had there. Rise of the Tomb Raider's shadow atlas,
+    // 1024x1024, a few tiles of 256x256 resolved into it each picture where a surface of 1280 had been: all of it decoded, and that
+    // surface converted for it. Nothing of this one's since: all of it (it may be read so on purpose). XBOX360_PARTS_OVER=0: always.
+    static const bool over = !(std::getenv("XBOX360_PARTS_OVER") && std::getenv("XBOX360_PARTS_OVER")[0] == '0');
+    std::vector<std::pair<u32, u32>> own; // the bytes from the first to the last tile of each newer write of this one's
     for (auto w = range_writes.rbegin(); w != range_writes.rend() && w->serial > serial; ++w) {
         if (w->begin >= end || w->end <= begin) continue;
-        if (!w->pitch || w->pitch != pitch || w->texel_log2 != texel_log2) return false;
+        if (!w->pitch) return false;
+        if (w->pitch != pitch || w->texel_log2 != texel_log2) {
+            if (over && std::ranges::any_of(own, [&](const auto &o) { return o.first < w->end && o.second > w->begin; })) continue;
+            return false;
+        }
         // Surfaces of one pitch and texel size whole 32x32 tiles apart: the one's tiles are the other's (of 8- and 16-bit
         // texels a tile is no whole step of the banks: only from the same address).
         const i64 apart = i64{w->begin} - i64{begin}, tile = i64{1024} << texel_log2, per_row = pitch / 32;
@@ -6161,6 +6171,8 @@ bool xenos_renderer::parts_written(u64 serial, u32 begin, u32 end, u32 pitch, u3
         if (x1 > i64{pitch}) return false; // (on into the next row of tiles)
         const i64 left = std::max<i64>(x0, 0), top = std::max<i64>(y0, 0), right = std::min<i64>(x1, width), bottom = std::min<i64>(y1, height);
         if (right <= left || bottom <= top) continue; // (past its edges)
+        if (texel_log2 >= 2)
+            own.emplace_back(begin + static_cast<u32>((top / 32 * per_row + left / 32) * tile), begin + static_cast<u32>(((bottom - 1) / 32 * per_row + (right - 1) / 32 + 1) * tile));
         const VkRect2D part{{static_cast<i32>(left), static_cast<i32>(top)}, {static_cast<u32>(right - left), static_cast<u32>(bottom - top)}};
         if (std::ranges::any_of(parts, [&](const VkRect2D &p) {
                 return p.offset.x <= part.offset.x && p.offset.y <= part.offset.y && p.offset.x + static_cast<i32>(p.extent.width) >= right &&
@@ -9152,7 +9164,16 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 const bool all = d.seed.handle || d.push.tiled == 2;
                 const u64 from = u64{d.base} + d.push.offset;
                 const u64 bytes = u64{std::max(d.push.faces, 1u) - 1} * d.push.stride + ((u64{(d.push.pitch + 31) & ~31u} * ((d.rows + 31) & ~31u)) << d.push.texel_log2);
-                if (!flush_encodes(cb, slot.pool, made, m->second, true, all ? 0 : from, all ? ~0ull : from + bytes)) return false;
+                // (One brought up to date in part: the tiles of its parts alone, row by row.)
+                if (!all && d.again && d.push.faces <= 1 && d.push.texel_log2 >= 2 && !d.parts.empty()) {
+                    const u64 tile = u64{1024} << d.push.texel_log2, across = (d.push.pitch + 31) / 32;
+                    for (const VkRect2D &p : d.parts) {
+                        const u64 x = static_cast<u32>(p.offset.x) / 32, wide = (static_cast<u32>(p.offset.x) + p.extent.width + 31) / 32 - x;
+                        const u64 y0 = static_cast<u32>(p.offset.y) / 32, y1 = (static_cast<u32>(p.offset.y) + p.extent.height + 31) / 32, step = wide >= across ? y1 - y0 : 1;
+                        for (u64 y = y0; y < y1; y += step)
+                            if (const u64 at = from + (y * across + x) * tile; !flush_encodes(cb, slot.pool, made, m->second, true, at, at + (step > 1 ? step * across : wide) * tile)) return false;
+                    }
+                } else if (!flush_encodes(cb, slot.pool, made, m->second, true, all ? 0 : from, all ? ~0ull : from + bytes)) return false;
             }
             for (const auto &l : d.lays)
                 if (const auto m = memories.find(l.base); m != memories.end() && !flush_encodes(cb, slot.pool, made, m->second, true)) return false;
