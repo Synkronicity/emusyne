@@ -905,6 +905,17 @@ static bool recent_keys_off() {
     return off;
 }
 
+// A region's name in texture_index::recent, and the two records that may hold it.
+static u64 region_name(u32 at, u32 n, u64 seed) { return (seed ^ (u64{at} * 0x9E3779B97F4A7C15ull)) + n; }
+static texture_index::recent_key *region_set(texture_index &idx, u64 where) {
+    return &idx.recent[2 * ((where * 0xD6E8FEB86659FD93ull) >> (64 - texture_index::RECENT_SETS_LOG2))];
+}
+// Those records asked of memory, for a question that comes later in the draw's capture (each had been waited for in its turn,
+// 7% of the command processor's time in Red Dead Redemption's town).
+static void region_ahead(texture_index &idx, u32 at, u32 n, u64 seed) {
+    if (!idx.recent.empty()) __builtin_prefetch(region_set(idx, region_name(at, n, seed)));
+}
+
 static u64 region_key_of(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                          u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
                          texture_index::recent_key **region, const std::vector<byte_range> *only) {
@@ -930,11 +941,11 @@ static u64 region_key_of(texture_index &idx, texture_index::seen_table &run, con
     constexpr u32 CHUNK = 64 * 1024;
     // Vouched for since the log last changed: as it was.
     const bool recent_off = recent_keys_off();
-    const u64 where = (seed ^ (u64{at} * 0x9E3779B97F4A7C15ull)) + n;
+    const u64 where = region_name(at, n, seed);
     const bool lasting = !recent_off && log.in_session();
     const u64 changes = lasting ? log.changes() : 0;
     if (lasting && idx.recent.empty()) idx.recent.resize(size_t{2} << texture_index::RECENT_SETS_LOG2);
-    texture_index::recent_key *const set = lasting ? &idx.recent[2 * ((where * 0xD6E8FEB86659FD93ull) >> (64 - texture_index::RECENT_SETS_LOG2))] : nullptr;
+    texture_index::recent_key *const set = lasting ? region_set(idx, where) : nullptr;
     if (set)
         for (auto *r = set; r < set + 2; ++r) {
             if (r->where != where || r->bytes != n || r->forgotten != idx.forgotten) continue;
@@ -1216,15 +1227,29 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
             return !reads_exports;
         });
-    return each([&](u32 slot) {
+    const auto part_of = [&](u32 slot, u32 &address, u32 &bytes) { // of its buffer, what the draw reaches: the words left out before it
         const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
-        if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
         const u64 words = (d1 >> 2) & 0xffffff;
         const bool part = !(whole[slot / 32] >> slot % 32 & 1);
         const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
-        const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
+        address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
+        return static_cast<u32>(a);
+    };
+    const auto seed_of = [](u32 bytes) { return XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; }; // "VERTEXBU"
+    if (held_textures && std::popcount(used[0]) + std::popcount(used[1]) + std::popcount(used[2]) > 1)
+        each([&](u32 slot) {
+            u32 address, bytes;
+            part_of(slot, address, bytes);
+            region_ahead(*held_textures, address, bytes, seed_of(bytes));
+            return true;
+        });
+    return each([&](u32 slot) {
+        const u32 d0 = out.fetch[2 * slot];
+        if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
+        u32 address, bytes;
+        const u32 left_out = part_of(slot, address, bytes);
         out.vertex_slots[slot / 32] |= 1u << slot % 32;
-        out.vertex_skip[slot] = static_cast<u32>(a);
+        out.vertex_skip[slot] = left_out;
         if (overlaps_pending(address, bytes)) {
             // A memory export's: where one copy of the renderer's holds all of it, read there.
             if (out.what == render_command::kind::memory_export && gpu_memory_on() && in_one_copy(address, bytes)) {
@@ -1246,10 +1271,9 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         // Kept by the renderer (texture_index's held_buffers): copied only where it lacks them.
         if (texture_index *idx = held_textures; idx && bytes && !reads_exports) {
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a vertex buffer outside RAM", address);
-            const u64 length_seed = XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; // "VERTEXBU"
             texture_index::recent_key *region = nullptr;
             const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, address, bytes,
-                                            length_seed, "a vertex buffer", idx->buffers_kept, idx->buffers_hashed, &region);
+                                            seed_of(bytes), "a vertex buffer", idx->buffers_kept, idx->buffers_hashed, &region);
             if (auto *const have = idx->held_of(idx->held_buffers, key, region)) {
                 out.vertex_keys[slot] = key;
                 idx->touch_buffer(*have);
@@ -1782,6 +1806,21 @@ static u64 texture_key(texture_index &idx, const u8 *ram, u64 ram_size, u32 addr
     return key ^ (mips * 0xC2B2AE3D27D4EB4Full + mip_count);
 }
 
+// A fetch constant whose texture was found to be the renderer's picture of a resolve, or its copy's bytes, while the pending
+// resolves stand as they were (pending_list's version) and the CPU has taken back no page of it: a scene's draws read the same few
+// shadow maps by the thousand, and each had gone through all of what tells one (6% of the command processor's time in Red Dead
+// Redemption's town).
+struct pictured_texture {
+    std::array<u32, 6> words{};
+    u32 dimension{}, version{};
+    u32 address{}, bytes{};
+    u32 link{}, view{}, copy{}; // as render_command's texture_links, texture_link_view and texture_pending
+};
+static pictured_texture &pictured_at(const u32 *words, u32 dimension) {
+    static std::array<pictured_texture, 256> all;
+    return all[((words[1] ^ words[2] * 0x9E3779B1u ^ words[0] >> 22 ^ dimension) * 0x85EBCA77u) >> 24];
+}
+
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     // The index's epoch (0: none: no session of the write log, a dump noting what is read, XBOX360_TEXTURE_EPOCH=0).
@@ -1791,6 +1830,15 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         return held_textures->epoch_now(jsm::g_ram_write_log.changes(), unsettled_list ? unsettled_list->version_now() : 0);
     };
     u64 epoch = epoch_now();
+    // The records its known textures' keys will be asked of (texture_key), all of them at once.
+    if (held_textures && !held_textures->known.empty())
+        for (const auto &t : s.texture_reads) {
+            const u32 *const c = &out.fetch[6 * t.slot];
+            const auto &known = held_textures->known_at(c, t.dimension);
+            if (!known.bytes || known.map || (epoch && known.epoch == epoch) || __builtin_memcmp(known.words.data(), c, sizeof known.words)) continue;
+            region_ahead(*held_textures, c[1] & ~0xfffu, known.bytes, known.seed);
+            if (known.mip_count) region_ahead(*held_textures, c[5] & ~0xfffu, known.mip_bytes, known.seed + 1);
+        }
     for (const auto &t : s.texture_reads) {
         if (!shader::runs(t.guard, met) || t.query >= 3) continue;
         const u32 slot = t.slot;
@@ -1842,6 +1890,18 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 }
             }
         }
+        // XBOX360_KNOWN_PICTURES=0 (a test switch): each asked anew.
+        static const bool known_pictures = !(test_env("XBOX360_KNOWN_PICTURES") && test_env("XBOX360_KNOWN_PICTURES")[0] == '0');
+        pictured_texture *const picture = known_pictures && unsettled_list && !texture_census_now.load(std::memory_order_relaxed) ? &pictured_at(c, t.dimension) : nullptr;
+        if (picture && picture->version == unsettled_list->version_now() && picture->dimension == t.dimension &&
+            !__builtin_memcmp(picture->words.data(), c, sizeof picture->words) && !partly_taken(picture->address, picture->bytes)) {
+            out.texture_links[slot] = picture->link, out.texture_link_view[slot] = picture->view, out.texture_pending[slot] = picture->copy;
+            continue;
+        }
+        const std::array<u32, 6> asked{c[0], c[1], c[2], c[3], c[4], c[5]}; // (a 1D texture's are rewritten below)
+        const auto pictured = [&](u32 address, u32 bytes) {
+            if (picture) *picture = {asked, t.dimension, unsettled_list->version_now(), address, bytes, out.texture_links[slot], out.texture_link_view[slot], out.texture_pending[slot]};
+        };
         if ((c[0] >> 2) & 0xff) {
             if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
                 report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
@@ -2140,6 +2200,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                     out.texture_pending[slot] = address + 1;
                     if (lo <= address && u64{address} + bytes <= hi) {
                         census("pending");
+                        if (dimension && !out.strip_wanted) pictured(address, bytes);
                         continue;
                     }
                     census("overlay");
@@ -2216,6 +2277,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             census(reversed ? "link reversed" : "link");
             out.texture_links[slot] = address + 1;
             out.texture_link_view[slot] = (width & 0x3fff) | (height & 0x3fff) << 14 | (reversed ? 1u << 31 : 0u);
+            if (!out.strip_wanted) pictured(address, bytes);
             continue;
         }
         // Its mip levels (a 2D, cube or stacked texture's, those stored on their own and a packed tail's;
@@ -3170,6 +3232,17 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     if (textures) textures->added.clear(), textures->buffers_added.clear();
     out.initiator = initiator;
     out.take_context(file);
+    // An index buffer's key's seed: its bytes, and how they are read.
+    const auto index_seed = [&](u32 bytes) {
+        const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
+        const u32 how[4] = {bytes, (initiator >> 11) & 1, (dma_size >> 30) & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
+        return XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
+    };
+    if (textures && ((initiator >> 6) & 3) == SOURCE_DMA) {
+        const bool wide = (initiator >> 11) & 1;
+        const u32 bytes = (initiator >> 16) * (wide ? 4u : 2u);
+        region_ahead(*textures, dma_base & ~(wide ? 3u : 1u), bytes, index_seed(bytes));
+    }
     // A colour target in format 0xA (Xenia's k_2_10_10_10_AS_10_10_10_10: 2:10:10:10 unsigned
     // normalised, the same bits, filtered at 10 bits; Halo 3's): kept as format 2 in the command, so
     // the renderer and resolves take it as that target. A shared EDRAM's bits are the same.
@@ -3311,6 +3384,9 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             u32 *c = &out.fetch[6 * slot];
             if (f && (c[0] & 3) == 2) UCODE::apply_fetch_filters(c, f);
         }
+        if (textures && !textures->known.empty()) // (copy_textures's records)
+            for (const shader *s : {ps.get(), vs.get()})
+                for (const auto &t : s->texture_reads) __builtin_prefetch(&textures->known_at(&out.fetch[6 * t.slot], t.dimension));
         // A render target counts only where the pixel shader writes its colour (Xenia's
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
         // The command keeps the normalised mask in RB_COLOR_MASK's place.
@@ -3343,11 +3419,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             // XBOX360_KEEP_INDICES=0: copied for every draw, as before 2026-12-19.
             static const bool keep_indices = !(test_env("XBOX360_KEEP_INDICES") && test_env("XBOX360_KEEP_INDICES")[0] == '0');
             if (texture_index *idx = held_textures; keep_indices && idx && bytes && (initiator & 0x3f) != 13 && u64{at} + bytes <= ram_size) {
-                const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
-                const u32 how[4] = {bytes, out.index_32, out.index_endian & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
-                const u64 seed = XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
                 texture_index::recent_key *region = nullptr;
-                const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, seed, "an index buffer",
+                const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, index_seed(bytes), "an index buffer",
                                                 idx->buffers_kept, idx->buffers_hashed, &region);
                 if (auto *const have = idx->held_of(idx->held_buffers, key, region)) {
                     out.index_key = key;

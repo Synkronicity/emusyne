@@ -590,6 +590,8 @@ bool core::land_pending(u32 address, u32 bytes, const char *reason, char *why, s
     if (pending.empty() || !bytes) return true;
     const u64 b = address & 0x1ffffffcu, e = b + bytes;
     if (!pending.covers(b, e)) return true; // nothing pending there
+    // (Nor where all that reaches in is kept and its pages there are RAM's again: each draw's constants, in Red Dead Redemption.)
+    if ((!pending.any_unkept() || b >= pending.unkept_to() || e <= pending.unkept_from()) && !any_page_kept(b, e)) return true;
     const auto over = [&](const pending_list::slim &p) { return b < p.end && e > p.begin; };
     // The entries reaching in: the list's answer for the range (all of them where it lists only some).
     const auto reaching = [&](auto &&each) {

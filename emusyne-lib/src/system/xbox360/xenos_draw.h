@@ -386,6 +386,7 @@ public:
     [[nodiscard]] size_t size() const { return count; }
     [[nodiscard]] bool empty() const { return !count; }
     void clear() { count = 0; }
+    [[nodiscard]] size_t capacity() const { return room; }
 
 private:
     std::unique_ptr<u32[]> words;
@@ -586,6 +587,17 @@ struct command_fields {
     bool count{};
 };
 
+// A line asked of memory to be written: this core's alone when it comes. (A compiler without the processor's word for it makes a
+// read's of `__builtin_prefetch(at, 1)`: the line comes shared with the core that read it last, and the first store waits for that
+// one to let go of it. Every x86-64 processor takes the instruction; the oldest do nothing for it.)
+inline void ahead_to_write_line(const void *at) {
+#if defined(__x86_64__)
+    __asm__ volatile("prefetchw %0" : : "m"(*static_cast<const char *>(at)));
+#else
+    __builtin_prefetch(at, 1);
+#endif
+}
+
 struct render_command : command_slots, command_registers, command_fields {
     // The colour targets it uses, bit i for target i: a draw's target 0 and each its colour mask
     // writes; a resolve's source (RB_COPY_CONTROL bits 0-2).
@@ -648,20 +660,25 @@ struct render_command : command_slots, command_registers, command_fields {
     // For the capture: what it writes of any draw.
     void ahead_to_write() const {
         ask<1>(&context, sizeof context), ask<1>(&loops, sizeof loops);
-        for (const u32 n : {0u, 16u, 32u, 160u, 176u}) __builtin_prefetch(&fetch[n], 1); // (where most draws' are)
+        for (const u32 n : {0u, 16u, 32u, 160u, 176u}) ahead_to_write_line(&fetch[n]); // (where most draws' are)
         ask<1>(static_cast<const command_fields *>(this), sizeof(command_fields));
         ask<1>(&vertex_slots, 64);
         for (const void *at : std::initializer_list<const void *>{&vertices[80], &vertex_skip[80], &vertex_keys[88], &vertex_bytes[80], &textures, &texture_mips, &texture_keys,
                                                                   &texture_keys[8], &texture_links, &texture_link_view, &texture_pending, &texture_overlay_begin, &texture_overlay_end})
-            __builtin_prefetch(at, 1);
-        __builtin_prefetch(&next_spare, 1);
+            ahead_to_write_line(at);
+        ahead_to_write_line(&next_spare);
+    }
+    // The constants' own place: known once the lines above have come, so asked for as the capture is about to begin.
+    void ahead_to_write_constants() const {
+        for (size_t n = 0; n < std::min<size_t>(alu.capacity(), 128); n += 16) ahead_to_write_line(alu.data() + n);
     }
 
 private:
     template <int Write = 0>
     static void ask(const void *from, size_t bytes) {
         for (auto at = reinterpret_cast<uintptr_t>(from) & ~uintptr_t{63}, end = reinterpret_cast<uintptr_t>(from) + bytes; at < end; at += 64)
-            __builtin_prefetch(reinterpret_cast<const void *>(at), Write);
+            if constexpr (Write) ahead_to_write_line(reinterpret_cast<const void *>(at));
+            else __builtin_prefetch(reinterpret_cast<const void *>(at));
     }
 };
 
@@ -713,6 +730,7 @@ class command_list {
         render_command *c = spares;
         spares = std::exchange(c->next_spare, nullptr);
         if (spares) spares->ahead_to_write();
+        c->ahead_to_write_constants();
         return c;
     }
     void give_back(size_t from) {
