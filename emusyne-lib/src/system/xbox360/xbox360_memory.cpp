@@ -943,7 +943,15 @@ bool core::sata_paced(SATA::port &port) {
     // own flaw, there on a console too, where the read cannot end inside those few microseconds.
     // XBOX360_DVD_MIN_US=n (a test switch; 0: none).
     static const u64 dvd_floor = (test_env("XBOX360_DVD_MIN_US") ? std::strtoull(test_env("XBOX360_DVD_MIN_US"), nullptr, 0) : 250) * 3200;
-    if (delay || dvd_paced) {
+    // The hard disk's: every command took none. Red Dead Redemption copies its disc to the disk's cache partition as it is
+    // played, 4 KB a command with a SHA-1 of each, in bursts of some 700 on its main thread, each command given as the one
+    // before it ends: 54 ms of system code within one picture of 98 ms, three times a second. With a drive's time between
+    // them the thread does its other work meanwhile, and the burst lies over more pictures (the walk to Armadillo: 22-25
+    // pictures a second at none, 29 at 200 us, the longest picture 133 ms and 50-67; the loading before it no longer).
+    // XBOX360_HDD_MIN_US=n (a test switch; 0: none). DVD timing "Instant" has none either.
+    static const u64 disk_floor = (test_env("XBOX360_HDD_MIN_US") ? std::strtoull(test_env("XBOX360_HDD_MIN_US"), nullptr, 0) : 200) * 3200;
+    const bool disk_paced = &port == &sata_hdd && drive_timing_mode && disk_floor;
+    if (delay || dvd_paced || disk_paced) {
         sata_delay &d = sata_delays[&port == &sata_dvd ? 0 : 1];
         if (!(port.dma.command & 1)) {
             d.due = 0;
@@ -958,9 +966,9 @@ bool core::sata_paced(SATA::port &port) {
                 }
                 const bool free = device_thread && free_running.load(std::memory_order_acquire);
                 u64 from = machine_cycles;
-                if (&port == &sata_dvd && dvd_paced) {
-                    hold = std::max(hold, dvd_floor);
-                    if (free && dvd_floor) from = std::max(from, rt_machine_at(host_clock.counter()));
+                if (const u64 floor = dvd_paced ? dvd_floor : disk_paced ? disk_floor : 0) {
+                    hold = std::max(hold, floor);
+                    if (free) from = std::max(from, rt_machine_at(host_clock.counter()));
                 }
                 d.due = from + std::max<u64>(hold, 1);
                 d.released = false;
