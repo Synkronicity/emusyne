@@ -11,6 +11,8 @@ layout(set = 0, binding = 0) readonly buffer Source { uint words[]; };
 // The display's colour lookup table (present_request::lut): 10-bit red in bits 20-29, green 10-19,
 // blue 0-9, by each 8-bit channel; before the scaler.
 layout(set = 0, binding = 1) readonly buffer Lut { uint lut[256]; };
+// The surface's picture, where the renderer holds one and has not made its bytes yet (p.picture).
+layout(set = 0, binding = 2) uniform sampler2D surface_picture;
 
 layout(push_constant) uniform Push {
     uint base;      // the surface's first word in `words`
@@ -22,6 +24,8 @@ layout(push_constant) uniform Push {
     uint pic_x, pic_y, pic_w, pic_h;
     float h_ratio, v_ratio; // 0: 1:1
     uint format;            // 0 ARGB8888, 1 ARGB2101010 (D1GRPH_CONTROL bits 8-10)
+    uint picture;           // 0: `words`; else 1, bit 1 the resolve's red and blue swap, bits 2-3 its endian swap
+    uint picture_at;        // where the surface begins in the picture: x, y << 16
 } p;
 
 layout(location = 0) out vec4 colour;
@@ -35,12 +39,25 @@ uint tiled_offset_2d(uint x, uint y, uint pitch, uint log2b) {
             (((((y & 8u) >> 2) + (x >> 3)) & 3u) << 6)) >> log2b;
 }
 
+// The word a resolve of the picture's texel puts into memory (xenos_resolve.comp's kind 0).
+uint picture_word(uint x, uint y) {
+    const vec4 t = texelFetch(surface_picture, ivec2(x + (p.picture_at & 0xffffu), y + (p.picture_at >> 16)), 0);
+    const uint v = packUnorm4x8((p.picture & 2u) != 0u ? t.bgra : t), mode = p.picture >> 2;
+    const uint w = mode == 1u || mode == 2u ? ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu) : v;
+    return mode == 2u || mode == 3u ? (w << 16) | (w >> 16) : w;
+}
+
 // A source pixel of the window from the viewport's start (each index clamped to the window).
 vec3 texel(int sx, int sy) {
     const uint x = p.view_x + uint(clamp(sx, 0, int(p.avail_w) - 1)), y = p.view_y + uint(clamp(sy, 0, int(p.avail_h) - 1));
-    const uint at = p.base + tiled_offset_2d(p.x + x, p.y + y, p.pitch, 2u);
-    if (at >= p.limit) return vec3(0.0);
-    const uint v = words[at];
+    uint v;
+    if (p.picture != 0u) {
+        v = picture_word(p.x + x, p.y + y);
+    } else {
+        const uint at = p.base + tiled_offset_2d(p.x + x, p.y + y, p.pitch, 2u);
+        if (at >= p.limit) return vec3(0.0);
+        v = words[at];
+    }
     if (p.format == 1u) {
         // ARGB2101010: each 10-bit channel through the table between its two 8-bit entries.
         const uvec3 c = uvec3((v >> 20) & 1023u, (v >> 10) & 1023u, v & 1023u), i = c >> 2u, j = min(i + 1u, uvec3(255u));

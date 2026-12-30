@@ -355,10 +355,12 @@ X::present_result xenos_host_renderer::present_hook(void *context, const X::pres
         // Numbered with the hand-overs (the scan-out's job queues this while the CP hands over).
         const std::lock_guard numbering(s->submit_lock);
         ++s->queued;
-        s->worker->run([s, slot, sequence, share, r = q.r, core = s->cp](xenos_renderer &renderer) {
+        // (A window that shows the image itself takes no pixels but for a screenshot: read_display. XBOX360_FILM takes each picture's.)
+        const bool pixels = !share || !s->film.path.empty();
+        s->worker->run([s, slot, sequence, share, pixels, r = q.r, core = s->cp](xenos_renderer &renderer) {
             renderer.memory = &core->port;
             std::string error;
-            const bool ok = renderer.present(r, static_cast<u32>(slot), share, [s, slot, &renderer, hold = r.hold, f = flip{r.ticket, sequence, r.flips, r.flip_at, r.due, r.frame}] {
+            const bool ok = renderer.present(r, static_cast<u32>(slot), share, pixels, [s, slot, &renderer, hold = r.hold, f = flip{r.ticket, sequence, r.flips, r.flip_at, r.due, r.frame}] {
                 {
                     std::lock_guard guard(s->display_lock);
                     display_record &d = s->displays[slot];
@@ -564,12 +566,18 @@ bool xenos_host_renderer::read_display(u32 slot, std::vector<u32> &rgba, u32 &wi
         if (slot >= displays.size() || !displays[slot].held) return false;
         image = displays[slot].image;
     }
-    if (!image.pixels || !image.width || !image.height) return false;
-    // Held, so nothing is composed into it. Its words 0xAARRGGBB.
+    if (!image.width || !image.height) return false;
+    // Held, so nothing is composed into it. Its words 0xAARRGGBB, copied from the image now where they were not with the picture.
     width = image.width, height = image.height;
+    std::vector<u32> read;
+    if (!image.pixels) {
+        std::string error;
+        if (!run_waited([&](xenos_renderer &renderer, std::string &) { return renderer.read_display(slot, read); }, error) || read.size() < size_t{width} * height) return false;
+    }
+    const u32 *const from = image.pixels ? image.pixels : read.data();
     rgba.resize(size_t{width} * height);
     for (size_t i = 0; i < rgba.size(); ++i) {
-        const u32 v = image.pixels[i];
+        const u32 v = from[i];
         rgba[i] = 0xff000000u | (v & 0xff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
     }
     return true;

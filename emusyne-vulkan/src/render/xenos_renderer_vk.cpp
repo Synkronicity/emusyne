@@ -8804,6 +8804,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             r.readback = {};
             r.stencil = {};
             if (direct) e.picture = direct->view, e.words = direct->words, push.source = direct->source, ++encodes_pictured;
+            e.as_is = e.picture && !e.words && !push.kind && !push.source && !(push.flags & ~1u), e.swapped = push.flags & 1u;
             std::memcpy(e.push.data(), &push, sizeof push);
             e.groups_x = (c.rect_w + 7) / 8;
             e.groups_y = (c.rect_h + 7) / 8;

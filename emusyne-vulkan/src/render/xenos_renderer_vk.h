@@ -1158,6 +1158,7 @@ private:
         u32 dest{}, pitch{}, info{}, rect_x{}, rect_y{}, rect_w{}, rect_h{};
         u32 picture_x{}, picture_y{}; // where the destination's origin lies in the picture (a strip's, in its surface's)
         u32 extent{}; // the bytes it writes: [dest, dest + extent)
+        bool as_is{}, swapped{}; // its picture's 8:8:8:8 texels are its words as they are (but for the endian swap), or with red and blue exchanged
     };
     struct gpu_memory {
         buffer bytes;
@@ -1509,7 +1510,10 @@ public:
     // (at its retirement). `share`: the slot's image one the frontend imports (a Metal texture on
     // Apple, an exported memory handle elsewhere), as the OG Xbox's display slots are.
     static constexpr u32 display_slots = 6;
-    bool present(const XBOX360::XENOS::present_request &r, u32 slot, bool share, std::function<void()> ready, std::string &error);
+    // `pixels`: they are copied into display_image::pixels too; else read_display makes that copy where it is asked for.
+    bool present(const XBOX360::XENOS::present_request &r, u32 slot, bool share, bool pixels, std::function<void()> ready, std::string &error);
+    // A composed slot's pixels (0xAARRGGBB), copied out now: waits for the GPU.
+    bool read_display(u32 slot, std::vector<u32> &pixels);
     struct display_image {
         u32 width{}, height{};
         u64 generation{};
@@ -1522,7 +1526,7 @@ public:
     };
     [[nodiscard]] display_image display_info(u32 slot) const;
     // Composed pictures, and those whose source was the GPU's copy (not RAM).
-    u64 presents{}, presents_from_gpu{};
+    u64 presents{}, presents_from_gpu{}, presents_from_picture{};
     // XBOX360_ENCODE_CENSUS: of the resolves kept on the GPU, how many encodes into their copies are read (by a
     // texture's decode, the display, a release into RAM) before the next resolve into the same destination with the
     // same rectangle replaces them: those not read are work a lazy encode would skip. By destination address.
@@ -1568,7 +1572,7 @@ private:
         buffer pixels;
         u32 width{}, height{};
         u64 generation{};
-        bool shared{};
+        bool shared{}, copied{};
     };
     std::array<display_slot, display_slots> displays;
     u64 display_generation{};
