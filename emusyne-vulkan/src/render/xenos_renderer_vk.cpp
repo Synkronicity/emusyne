@@ -7164,14 +7164,12 @@ void xenos_renderer::unready_plan(const X::command_list &commands, std::vector<u
     }
     // Bounded: a game that streams its surfaces' addresses would grow it (those of old batches are no use).
     if (resolved_to.size() > 4096) std::erase_if(resolved_to, [&](const auto &r) { return batches_drawn - r.second.batch > REMADE_WITHIN; });
-    const auto target_of = [](const X::render_command &c) {
-        return c.depth_resolve() ? (c.reg(CTX::RB_DEPTH_INFO) & 0xfff) | 0x10000 : c.reg(CTX::color_info(c.resolve_source() & 3)) & 0xfff;
-    };
+    const auto target_of = [](const X::command_note &c) { return c.source == 4 ? (c.depth & 0xfff) | 0x10000 : c.colors[c.source & 3] & 0xfffu; };
     std::vector<u8> goes_to(commands.size(), 0);
     for (size_t n = 0; n < commands.size(); ++n) {
-        const auto &c = commands[n];
-        if (c.what != X::render_command::kind::resolve || !c.copy) continue;
-        remade &r = resolved_to[c.reg(CTX::RB_COPY_DEST_BASE)];
+        const auto &c = commands.note(n);
+        if (!c.copies) continue;
+        remade &r = resolved_to[commands[n].reg(CTX::RB_COPY_DEST_BASE)];
         const bool often = r.times >= REMADE_TIMES && batches_drawn - r.batch <= REMADE_WITHIN;
         r.times = batches_drawn - r.batch <= REMADE_WITHIN ? r.times + 1 : 1;
         r.batch = batches_drawn;
@@ -7188,14 +7186,14 @@ void xenos_renderer::unready_plan(const X::command_list &commands, std::vector<u
         return last == target_remade.end() ? unknown : last->second;
     };
     for (size_t n = commands.size(); n-- > 0;) {
-        const auto &c = commands[n];
+        const auto &c = commands.note(n);
         if (c.what == X::render_command::kind::resolve) {
-            if (c.copy) next[target_of(c)] = goes_to[n];
-        } else if (c.what == X::render_command::kind::draw) {
+            if (c.copies) next[target_of(c)] = goes_to[n];
+        } else if (c.draws()) {
             // (A depth target never resolved is this picture's own; a colour target never seen resolved is not known.)
-            bool may = remade_target((c.reg(CTX::RB_DEPTH_INFO) & 0xfff) | 0x10000, true);
+            bool may = remade_target((c.depth & 0xfff) | 0x10000, true);
             for (u32 i = 0; i < 4 && may; ++i)
-                if (c.color_targets() >> i & 1) may = remade_target(c.reg(CTX::color_info(i)) & 0xfff, false);
+                if (c.targets >> i & 1) may = remade_target(c.colors[i] & 0xfff, false);
             may_leave[n] = may;
         }
     }
@@ -7225,53 +7223,44 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     struct {
         u64 made{~u64{}};
         u32 surface{}, used{}, depth_info{}, rows{};
-        std::array<u32, 4> infos{};
+        std::array<u16, 4> infos{};
         colors color{};
         target *depth{};
     } last;
-    const auto targets_of = [&](const X::render_command &c, colors &color, target *&depth) {
-        const u32 pitch = c.reg(CTX::RB_SURFACE_INFO) & 0x3fff, msaa = (c.reg(CTX::RB_SURFACE_INFO) >> 16) & 3;
-        u32 rows = c.rect_y + c.rect_h;
-        if (c.what == X::render_command::kind::draw) {
-            rows = (c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff;
-            if (c.extent_y1 && (extent_use() & 1)) rows = std::min(rows, c.extent_y1);
-        }
-        const bool drawn = c.what == X::render_command::kind::draw;
-        const std::array<u32, 4> infos{c.reg(CTX::color_info(0)), c.reg(CTX::color_info(1)), c.reg(CTX::color_info(2)), c.reg(CTX::color_info(3))};
-        const auto same_target = [](u32 a, u32 b) { return !((a ^ b) & 0xf0fff); }; // the base and the format
-        if (drawn && last.made == targets_made && last.surface == c.reg(CTX::RB_SURFACE_INFO) && last.used == c.color_targets() && rows <= last.rows &&
-            !((last.depth_info ^ c.reg(CTX::RB_DEPTH_INFO)) & 0xfff) && same_target(last.infos[0], infos[0]) && same_target(last.infos[1], infos[1]) &&
-            same_target(last.infos[2], infos[2]) && same_target(last.infos[3], infos[3])) {
+    const auto targets_of = [&](const X::command_note &c, colors &color, target *&depth) {
+        const u32 pitch = c.surface & 0x3fff, msaa = (c.surface >> 16) & 3;
+        const bool drawn = c.draws();
+        const u32 rows = drawn && c.extent_y1 && (extent_use() & 1) ? std::min(c.rows, c.extent_y1) : c.rows;
+        if (drawn && last.made == targets_made && last.surface == c.surface && last.used == c.targets && rows <= last.rows && !((last.depth_info ^ c.depth) & 0xfff) &&
+            last.infos == c.colors) {
             color = last.color, depth = last.depth;
-            depth->depth_format = (c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1;
+            depth->depth_format = (c.depth >> 16) & 1;
             return true;
         }
         color = {};
         u32 height = ~0u;
         for (u32 i = 0; i < 4; ++i) {
-            if (!((c.color_targets() >> i) & 1)) continue;
-            const u32 info = c.reg(CTX::color_info(i));
+            if (!((c.targets >> i) & 1)) continue;
             // A resolve of an 8:8:8:8 gamma target reads its 8:8:8:8 alias: EDRAM's bytes, the linear values
             // a gamma target holds (gamma_as_linear) encoded on their way there (edram_sync), as a resolve
             // copies them (the 8:8:8:8 paths). (Xenia's notes have the chip's resolve of a gamma source decode
             // it to linear instead; the games seen so far re-alias their gamma targets as 8:8:8:8 to resolve.)
-            const u32 format = (info >> 16) & 0xf;
-            const bool alias = c.what == X::render_command::kind::resolve && format == 1 && i == c.resolve_source();
-            color[i] = target_for(false, info & 0xfff, pitch, msaa, alias ? 0 : format, rows, error);
+            const u32 base = c.colors[i] & 0xfff, format = c.colors[i] >> 12;
+            const bool alias = c.what == X::render_command::kind::resolve && format == 1 && i == c.source;
+            color[i] = target_for(false, base, pitch, msaa, alias ? 0 : format, rows, error);
             if (!color[i]) return false;
             height = std::min(height, color[i]->height);
         }
-        depth = target_for(true, c.reg(CTX::RB_DEPTH_INFO) & 0xfff, pitch, msaa, 0, height, error);
-        if (depth) depth->depth_format = (c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1;
-        if (drawn && depth) last = {targets_made, c.reg(CTX::RB_SURFACE_INFO), c.color_targets(), c.reg(CTX::RB_DEPTH_INFO), rows, infos, color, depth};
+        depth = target_for(true, c.depth & 0xfff, pitch, msaa, 0, height, error);
+        if (depth) depth->depth_format = (c.depth >> 16) & 1;
+        if (drawn && depth) last = {targets_made, c.surface, c.targets, c.depth, rows, c.colors, color, depth};
         else last.made = ~u64{};
         return depth != nullptr;
     };
     // The draws counted for occlusion queries (render_command::count), whose writes stand beside the commands.
     std::vector<X::query_write> &zpd_writes = commands.queries;
     std::vector<std::pair<u64, u64>> encodes_wanted; // kind::encode's ranges, given theirs at the batch's end
-    // What the batch holds, for those below who had each gone over the commands for it (a round over a batch's is ~2% of this
-    // thread's time in Red Dead Redemption's town: they are more than its caches hold).
+    // What the batch holds, for those below who had each gone over the commands for it.
     u32 counted = 0, draws = 0, copying = 0;
     u64 retired_seen = 0;
     bool reads_exports = false;
@@ -7280,16 +7269,15 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         size_t kept = 0;
         auto w = zpd_writes.begin();
         for (size_t n = 0; n < commands.size(); ++n) {
-            commands.look_ahead(n);
             for (; w != zpd_writes.end() && w->before <= n; ++w) w->before = static_cast<u32>(kept);
-            auto &c = commands[n];
+            const auto &c = commands.note(n);
             if (c.what == X::render_command::kind::encode) {
-                encodes_wanted.emplace_back(c.export_begin, u64{c.export_begin} + c.export_bytes);
+                encodes_wanted.emplace_back(commands[n].export_begin, u64{commands[n].export_begin} + commands[n].export_bytes);
                 continue;
             }
-            counted += c.count, draws += c.what == X::render_command::kind::draw, copying += c.what == X::render_command::kind::resolve && c.copy;
+            counted += c.count, draws += c.draws(), copying += c.copies;
             retired_seen = std::max(retired_seen, c.retired_seen);
-            reads_exports |= c.what == X::render_command::kind::memory_export || !c.export_reads.empty() || !c.constant_reads.empty();
+            reads_exports |= c.reads_exports;
             colors color{};
             target *depth = nullptr;
             if (!targets_of(c, color, depth)) return false;
@@ -7310,7 +7298,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     if (pack)
         beside.run([this, &commands, &ahead] {
             for (size_t n = 0; n < ahead.size(); ++n)
-                if (const auto &c = std::as_const(commands)[n]; c.what == X::render_command::kind::draw) ahead[n] = pipeline_there(c);
+                if (std::as_const(commands).note(n).draws()) ahead[n] = pipeline_there(std::as_const(commands)[n]);
         });
 
     // The slot: free once the batch that used it last has retired.
@@ -7603,10 +7591,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         bound.used = 0;
         bound.binding.fill(0);
         const auto &c = commands[n];
-        if (c.what == X::render_command::kind::memory_export) bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
-        for (const auto &[from, to] : c.drop_kept)
-            if (std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; })) ++walked_version;
-        if (c.what == X::render_command::kind::resolve && c.copy && c.gpu_memory && !c.memory.empty()) {
+        const auto &note = commands.note(n);
+        const auto what = note.what;
+        commands.look_ahead_textures(n);
+        if (what == X::render_command::kind::memory_export) bound.images.fill({dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        if (note.drops)
+            for (const auto &[from, to] : c.drop_kept)
+                if (std::erase_if(walked, [&](const auto &w) { return w.first >= from && u64{w.first} + w.second.size <= to; })) ++walked_version;
+        if (note.copies && c.gpu_memory && !c.memory.empty()) {
             ++walked_version;
             // The image of the texture its destination was last decoded for, where a draw read that since a resolve last wrote it: this
             // one may write it itself (by_resolve). A texture of the same surface, its pitch, texel size and byte order, tiled, 2D,
@@ -7706,7 +7698,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
             }
         }
-        if (c.what == X::render_command::kind::memory_export && c.keep) {
+        if (what == X::render_command::kind::memory_export && c.keep) {
             ++walked_version;
             const auto [lo, hi] = place_resolve(walked, c.export_begin, c.export_bytes, true, walked_joined);
             walked[static_cast<u32>(lo)] = {static_cast<u32>(hi - lo), ++walked_writes, n};
@@ -7716,14 +7708,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                               .end = in_place ? c.export_begin + c.export_bytes : static_cast<u32>(std::min<u64>(hi, 0xffffffffu)), .serial = walked_writes});
         }
         // (A memory export's that takes over the copies within its destination: run_export frees them.)
-        if (!c.export_over.empty() &&
+        if (note.drops && !c.export_over.empty() &&
             std::erase_if(walked, [&](const auto &w) { return w.first >= c.export_begin && u64{w.first} + w.second.size <= u64{c.export_begin} + c.export_bytes; }))
             ++walked_version;
         // (And cuts off one that ends within it.)
-        if (!c.export_over.empty())
+        if (note.drops && !c.export_over.empty())
             for (auto &[b, w] : walked)
                 if (export_cuts(c, b, w.size)) w.size = c.export_begin - b, ++walked_version;
-        if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture && c.strip_only) {
+        if (note.copies && c.keep_picture && c.strip_only) {
             // Into its surface's picture, at its place there. None that fits (not expected: said): no picture, its bytes from the target.
             const bool depth = c.depth_resolve();
             const u32 sf = depth ? 0 : (c.reg(CTX::color_info(c.resolve_source())) >> 16) & 0xf;
@@ -7741,7 +7733,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             // (One of its own from before: its pixels are not its destination's any more.)
             if (const auto own = pictures.find(c.reg(CTX::RB_COPY_DEST_BASE)); own != pictures.end()) let_go_picture(own->second, made), pictures.erase(own);
-        } else if (c.what == X::render_command::kind::resolve && c.copy && c.keep_picture) {
+        } else if (note.copies && c.keep_picture) {
             const u32 dest = c.reg(CTX::RB_COPY_DEST_BASE);
             const u32 surface = c.reg(CTX::RB_COPY_DEST_PITCH);
             // (A depth resolve's: one float a texel, its red and blue swap in the values its conversion writes.)
@@ -7790,11 +7782,11 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 }
             }
         }
-        const bool export_textured = c.what == X::render_command::kind::memory_export && std::ranges::any_of(c.vs->program.steps, [](const auto &st) {
+        const bool export_textured = what == X::render_command::kind::memory_export && std::ranges::any_of(c.vs->program.steps, [](const auto &st) {
             return st.what == X::UCODE::step::kind::texture_fetch;
         });
-        if (c.what != X::render_command::kind::draw && !export_textured) {
-            drop(c);
+        if (what != X::render_command::kind::draw && !export_textured) {
+            if (note.drops) drop(c);
             continue;
         }
         u32 &used = bound.used;
@@ -8624,7 +8616,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             bound.images[used] = {sampler(f, !filterable(host)), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             bound.binding[slot] = in_order(slot, used++);
         }
-        drop(c);
+        if (note.drops) drop(c);
     }
     const auto tr1 = job_times::clock::now();
 
@@ -9744,6 +9736,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     if (reads_exports) {
         std::vector<std::pair<u64, size_t>> exports; // this batch's, by serial
         for (size_t n = 0; n < commands.size(); ++n) {
+            if (!commands.note(n).reads_exports) continue;
             const auto &c = commands[n];
             if (c.what == X::render_command::kind::memory_export) exports.emplace_back(c.serial, n);
             if (c.what != X::render_command::kind::draw || (c.export_reads.empty() && c.constant_reads.empty())) continue;
@@ -9880,7 +9873,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     if (pack) {
         const u64 asked = ahead_queued;
         for (size_t n = commands.size(); n-- > 0;)
-            if (!ahead[n] && commands[n].what == X::render_command::kind::draw) ahead[n] = pack_ahead(commands[n]);
+            if (!ahead[n] && commands.note(n).draws()) ahead[n] = pack_ahead(commands[n]);
         if (ahead_queued != asked) look_further();
     }
     const auto tr2 = job_times::clock::now();
@@ -9892,7 +9885,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 if (soon.vertex_slots[w]) kept_buffers.ahead(soon.vertex_keys[32 * w + static_cast<u32>(std::countr_zero(soon.vertex_slots[w]))]);
             kept_index_buffers.ahead(soon.index_key);
         }
-        if (n) drop_kept(commands[n - 1]);
+        if (n && commands.note(n - 1).drops) drop_kept(commands[n - 1]);
         last_drops.n = n + 1;
         struct stamp_after {
             VkCommandBuffer cb;
@@ -9903,8 +9896,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
         } stamp{cb, queries, static_cast<u32>(n) + 2};
         const auto &c = commands[n];
+        const auto &note = commands.note(n);
         // Kept copies nothing needs any more (drop_kept): gone with this batch, its earlier draws and those in flight still theirs.
-        if (!c.drop_kept.empty()) {
+        if (note.drops && !c.drop_kept.empty()) {
             const std::lock_guard held_lock(kept_lock);
             for (const auto &[from, to] : c.drop_kept)
                 for (auto it = memories.begin(); it != memories.end();) {
@@ -9933,7 +9927,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (!decode_textures(decodes[n])) return fail("xenos renderer: a pending texture's decode");
             phase(PHASE_OTHER);
         }
-        if (c.what == X::render_command::kind::memory_export) {
+        if (note.what == X::render_command::kind::memory_export) {
             if (current) {
                 vkCmdEndRenderPass(cb);
                 current = VK_NULL_HANDLE;
@@ -9946,10 +9940,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         colors ts{};
         target *zt = nullptr;
-        if (!targets_of(c, ts, zt)) return fail("xenos renderer: a render target");
+        if (!targets_of(commands.note(n), ts, zt)) return fail("xenos renderer: a render target");
         // A resolve's source (none for a depth resolve: its depth target); a draw's target 0.
         target *t = c.depth_resolve() ? nullptr : ts[c.what == X::render_command::kind::resolve ? c.resolve_source() : 0];
-        if (c.what == X::render_command::kind::resolve) {
+        if (note.what == X::render_command::kind::resolve) {
             if (current) {
                 vkCmdEndRenderPass(cb);
                 current = VK_NULL_HANDLE;
@@ -11173,9 +11167,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             };
             const auto exact_depth = [&] {
                 for (size_t m = n + 1; m < commands.size(); ++m) {
-                    const auto &next = commands[m];
-                    if (next.what != X::render_command::kind::draw || next.flat || (next.reg(CTX::RB_DEPTH_INFO) & 0xfff) != zt->base) continue;
-                    return ((next.reg(CTX::RB_SURFACE_INFO) >> 16) & 3) && ((next.reg(CTX::RB_DEPTH_INFO) >> 16) & 1);
+                    const auto &next = commands.note(m);
+                    if (!next.draws() || next.flat || (next.depth & 0xfff) != zt->base) continue;
+                    return ((next.surface >> 16) & 3) && ((next.depth >> 16) & 1);
                 }
                 return std::ranges::any_of(targets, [&](const auto &e) {
                     const target &t = e.second;
@@ -11333,11 +11327,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 // passes a second at BioShock Infinite's title screen).
                 i32 ax = 0, ay = 0;
                 for (size_t m = n; m < commands.size(); ++m) {
-                    const auto &d = commands[m];
-                    if (d.what != X::render_command::kind::draw || (m > n && !decodes[m].empty()) ||
-                        d.reg(CTX::RB_DEPTH_INFO) != c.reg(CTX::RB_DEPTH_INFO) || d.reg(CTX::RB_SURFACE_INFO) != c.reg(CTX::RB_SURFACE_INFO))
-                        break;
-                    const u32 dtl = d.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), dbr = d.reg(CTX::PA_SC_WINDOW_SCISSOR_BR), doff = d.reg(CTX::PA_SC_WINDOW_OFFSET);
+                    const auto &d = commands.note(m);
+                    if (!d.draws() || (m > n && !decodes[m].empty()) || d.depth != note.depth || d.surface != note.surface) break;
+                    const u32 dtl = d.scissor_tl, dbr = d.scissor_br, doff = d.offset;
                     const i32 dx = (dtl >> 31) ? 0 : signed15(doff), dy = (dtl >> 31) ? 0 : signed15(doff >> 16);
                     const bool use = extent_use() & 4;
                     ax = std::max(ax, std::min(static_cast<i32>(dbr & 0x7fff) + dx, d.extent_x1 && use ? static_cast<i32>(d.extent_x1) : 1 << 30));

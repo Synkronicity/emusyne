@@ -640,20 +640,23 @@ struct render_command : command_slots, command_registers, command_fields {
     }
     void ahead() const {
         ask(&context, sizeof context);
-        for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
         for (u32 w = 0; w < 3; ++w)
             if (vertex_slots[w])
                 for (const u32 n : {32 * w + static_cast<u32>(std::countr_zero(vertex_slots[w])), 32 * w + 31 - static_cast<u32>(std::countl_zero(vertex_slots[w]))})
                     __builtin_prefetch(&vertices[n]), __builtin_prefetch(&vertex_skip[n]), __builtin_prefetch(&vertex_keys[n]), __builtin_prefetch(&vertex_bytes[n]);
-        if (texture_slots) {
-            const u32 top = 31 - static_cast<u32>(std::countl_zero(texture_slots));
-            for (u32 n = 0; n <= top; n += 8) __builtin_prefetch(&texture_keys[n]);
-            for (u32 n = 0; n <= top; n += 16)
-                for (const void *at : std::initializer_list<const void *>{&textures[n], &texture_mips[n], &texture_links[n], &texture_link_view[n], &texture_pending[n],
-                                                                          &texture_overlay_begin[n], &texture_overlay_end[n]})
-                    __builtin_prefetch(at);
-        }
         if (!memory.empty()) __builtin_prefetch(memory.data());
+    }
+    // What binding its textures reads: the masks, then the slots and their fetch constants.
+    void ahead_texture_masks() const { __builtin_prefetch(&vertex_slots), __builtin_prefetch(&fetch_taken); }
+    void ahead_textures() const {
+        for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
+        if (!texture_slots) return;
+        const u32 top = 31 - static_cast<u32>(std::countl_zero(texture_slots));
+        for (u32 n = 0; n <= top; n += 8) __builtin_prefetch(&texture_keys[n]);
+        for (u32 n = 0; n <= top; n += 16)
+            for (const void *at : std::initializer_list<const void *>{&textures[n], &texture_mips[n], &texture_links[n], &texture_link_view[n], &texture_pending[n],
+                                                                      &texture_overlay_begin[n], &texture_overlay_end[n]})
+                __builtin_prefetch(at);
     }
     // For whoever writes a draw's constants block (by the renderer's commands' thread, long after they were captured and on another
     // core than the one that goes through the rest): first its fields, a few draws later the constants they point at.
@@ -707,6 +710,39 @@ struct query_write {
     std::array<u32, 8> was{};
 };
 
+// What a round over a whole list asks of each of its commands, beside them, one line each and one after another. (A record's
+// own lines are in memory when the renderer comes to them, and a batch's are more than its caches hold: gone through for its
+// targets, for its textures and to be drawn, and from each pass begun on to the last draw that may share it, each was fetched
+// from memory every time, 76 lines a draw in all in Red Dead Redemption's town.)
+struct alignas(64) command_note {
+    command_fields::kind what{};
+    u8 targets{}, source{};                // color_targets(); resolve_source()
+    bool count{}, copies{}, flat{};        // a draw counted for a query; a resolve that copies; command_fields::flat
+    bool reads_exports{};                  // a memory export, or a draw that reads one's result
+    bool drops{};                          // any of drop_textures, drop_buffers, drop_kept, export_over
+    u32 surface{}, depth{};                // RB_SURFACE_INFO, RB_DEPTH_INFO
+    std::array<u16, 4> colors{};           // each RB_COLOR_INFO's base, and its format in bits 12-15
+    u32 rows{};                            // to the end of the window scissor, or of a resolve's rectangle
+    u32 extent_x1{}, extent_y1{};          // command_fields'
+    u32 scissor_tl{}, scissor_br{}, offset{}; // PA_SC_WINDOW_SCISSOR_TL and _BR, PA_SC_WINDOW_OFFSET
+    u32 texture_slots{};
+    u64 retired_seen{};
+    command_note() = default;
+    explicit command_note(const render_command &c)
+        : what(c.what), targets(static_cast<u8>(c.color_targets())), source(static_cast<u8>(c.resolve_source())), count(c.count),
+          copies(c.what == command_fields::kind::resolve && c.copy), flat(c.flat != 0),
+          reads_exports(c.what == command_fields::kind::memory_export || !c.export_reads.empty() || !c.constant_reads.empty()),
+          drops(!c.drop_textures.empty() || !c.drop_buffers.empty() || !c.drop_kept.empty() || !c.export_over.empty()), surface(c.reg(CTX::RB_SURFACE_INFO)),
+          depth(c.reg(CTX::RB_DEPTH_INFO)), rows(c.what == command_fields::kind::draw ? (c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x7fff : c.rect_y + c.rect_h),
+          extent_x1(c.extent_x1), extent_y1(c.extent_y1), scissor_tl(c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL)), scissor_br(c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR)),
+          offset(c.reg(CTX::PA_SC_WINDOW_OFFSET)), texture_slots(c.texture_slots), retired_seen(c.retired_seen) {
+        const u32 infos[4] = {c.reg(CTX::color_info(0)), c.reg(CTX::color_info(1)), c.reg(CTX::color_info(2)), c.reg(CTX::color_info(3))};
+        for (u32 i = 0; i < 4; ++i) colors[i] = static_cast<u16>((infos[i] & 0xfff) | ((infos[i] >> 16) & 0xf) << 12);
+    }
+    [[nodiscard]] bool draws() const { return what == command_fields::kind::draw; }
+};
+static_assert(sizeof(command_note) == 64);
+
 // Commands in order, each in a place of its own that it is captured into and never moved from; places are used again once
 // whoever took the list (the renderer) is done with them. The queries' writes among them stand beside.
 class command_list {
@@ -720,6 +756,7 @@ class command_list {
     };
     std::shared_ptr<given> back_of;
     std::vector<render_command *> list;
+    std::vector<command_note> notes; // each one's, as it was put into the list
     render_command *spares{}, *next{};
     // What was left of the spares when newer ones were taken: used once those are gone, the newest first. (Gone through in one
     // round, all the places a loading screen's longest queue had made were used by turns: each capture and each reading of it
@@ -748,7 +785,7 @@ class command_list {
             if (n + 4 < list.size()) list[n + 4]->ahead_masks();
             list[n]->clear(), list[n]->fresh = true, list[n]->next_spare = first, first = list[n];
         }
-        list.resize(from);
+        list.resize(from), notes.resize(from);
         render_command *old = back_of->first.load(std::memory_order_relaxed);
         do last->next_spare = old;
         while (!back_of->first.compare_exchange_weak(old, first, std::memory_order_release, std::memory_order_relaxed));
@@ -774,8 +811,8 @@ public:
     using iterator = place<render_command, render_command *const *>;
     using const_iterator = place<const render_command, render_command *const *>;
     command_list() = default;
-    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)), queries(std::move(from.queries)) {
-        from.list.clear(), from.queries.clear();
+    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)), notes(std::move(from.notes)), queries(std::move(from.queries)) {
+        from.list.clear(), from.notes.clear(), from.queries.clear();
     }
     command_list &operator=(command_list &&) = delete;
     ~command_list() {
@@ -793,6 +830,7 @@ public:
     }
     render_command &operator[](size_t n) { return *list[n]; }
     const render_command &operator[](size_t n) const { return *list[n]; }
+    [[nodiscard]] const command_note &note(size_t n) const { return notes[n]; }
     render_command &back() { return *list.back(); }
     iterator begin() { return {list.data()}; }
     iterator end() { return {list.data() + list.size()}; }
@@ -806,20 +844,27 @@ public:
         return *next;
     }
     void push_next() {
-        if (!list.capacity()) list.reserve(256);
+        if (!list.capacity()) list.reserve(256), notes.reserve(256);
+        notes.emplace_back(*next);
         list.push_back(std::exchange(next, nullptr));
     }
     void push_back(render_command &&c) {
         render_command *const to = take();
         *to = std::move(c);
         to->next_spare = nullptr, to->fresh = false;
+        notes.emplace_back(*to);
         list.push_back(to);
     }
-    void swap_places(size_t a, size_t b) { std::swap(list[a], list[b]); }
+    void swap_places(size_t a, size_t b) { std::swap(list[a], list[b]), std::swap(notes[a], notes[b]); }
     // For whoever goes through them in order, at command n: those to come asked for (render_command::ahead).
     void look_ahead(size_t n) const {
         if (n + 8 < list.size()) list[n + 8]->ahead_masks();
         if (n + 4 < list.size()) list[n + 4]->ahead();
+    }
+    // For whoever asks of each only its textures.
+    void look_ahead_textures(size_t n) const {
+        if (n + 8 < list.size() && notes[n + 8].texture_slots) list[n + 8]->ahead_texture_masks();
+        if (n + 4 < list.size() && notes[n + 4].texture_slots) list[n + 4]->ahead_textures();
     }
     void cut(size_t size) { give_back(size); } // those from `size` on given back
     void clear() { give_back(0), queries.clear(); }
