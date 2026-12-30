@@ -78,6 +78,10 @@ struct title_quirks {
     // its own 30 a second. Held in the push buffer, the frame reads to the title as a GPU over its time and its
     // dynamic resolution falls to its floor.
     u32 flip_interval{};
+    // It presents without waiting for the display, many pictures a vblank where the GPU takes no time (LLE), and all but
+    // one of them are drawn for nothing: the most it gets where the player chose no frame limit. More than one for a
+    // game that loads a piece with each picture of its loading screens.
+    u8 pictures_a_vblank{};
     // Where its fixes put 0F FF 01 ahead of a HLT in a loop that polls with nothing to wait on: that HLT wakes after the
     // next device event, an interrupt or not, and the loop looks at its variables again.
     u32 halt_call{};

@@ -154,6 +154,7 @@ constexpr title_entry titles[] = {
     {0x45530008, {.widescreen = true}}, // Commandos 2
     {0x5343000a, {.widescreen = true}}, // Conflict: Vietnam
     {0x5655001f, {.widescreen = true}}, // Crash Nitro Kart
+    {0x56550041, {.pictures_a_vblank = 4}}, // Crash Tag Team Racing
     {0x56550036, {.widescreen = true}}, // Crash Twinsanity
     {0x4b4e0019, {.widescreen = true}}, // Dance Dance Revolution Ultramix
     {0x4b4e0021, {.widescreen = true}}, // Dance Dance Revolution Ultramix 2
@@ -317,8 +318,8 @@ constexpr title_entry titles[] = {
     {0x4c410011, {.widescreen = true}}, // Star Wars: Battlefront
     {0x4c41001a, {.widescreen = true}}, // Star Wars: Battlefront II
     {0x4c410014, {.drive_timing = 2}}, // Star Wars: Knights of the Old Republic II
-    {0x4c410013, {.widescreen = true}}, // Star Wars: Republic Commando
-    {0x4c410019, {.widescreen = true}}, // Star Wars: Republic Commando
+    {0x4c410013, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
+    {0x4c410019, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
     {0x54540006, {.widescreen = true}}, // State of Emergency
     {0x43430002, {.widescreen = true}}, // Steel Battalion
     {0x43430009, {.widescreen = true}}, // Steel Battalion: Line of Contact
@@ -609,6 +610,7 @@ void core::set_disc_title(const title_info &title) {
     title_fixes_request.store(title.id, std::memory_order_release);
     title_drive_timing = quirks_of(title.id).drive_timing;
     title_flip_interval = quirks_of(title.id).flip_interval;
+    title_pictures_a_vblank.store(quirks_of(title.id).pictures_a_vblank, std::memory_order_relaxed);
     title_clock_edges_owed = quirks_of(title.id).clock_edges_owed;
     lpc.clock_edges_owed = 0;
     title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
@@ -621,11 +623,12 @@ void core::set_disc_title(const title_info &title) {
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
                      title_flip_interval ? ", paces its own flips" : "",
+                     title_pictures_a_vblank.load(std::memory_order_relaxed) ? ", its pictures a vblank limited" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
                      quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",

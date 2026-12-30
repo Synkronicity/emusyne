@@ -614,7 +614,8 @@ u32 core::finish_frame() {
     take_display_sync();
     apply_network_request();
     apply_title_fixes();
-    gpu.present_interval = title_loaded() ? static_cast<u32>(std::max(0, frame_limit.load(std::memory_order_relaxed))) : 0;
+    gpu.present_interval = title_loaded() ? held_frame_limit() : 0;
+    gpu.pictures_a_vblank = frame_limit.load(std::memory_order_relaxed) ? 1 : std::max(1u, title_pictures_a_vblank.load(std::memory_order_relaxed));
     gpu.title_paces_flips = gpu.present_interval && title_flip_interval;
     update_display_aspect();
     latch_input();

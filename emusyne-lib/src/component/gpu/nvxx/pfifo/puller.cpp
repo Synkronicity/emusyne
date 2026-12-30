@@ -509,7 +509,7 @@ bool core::present_holds(u32 subchannel, u32 method, u32 word) {
     if (present_passed) return false;
     const bool limited = present_interval && present_vblank && (kind == 1 || (!title_paces_flips && self_flipped && callback_streak >= 4));
     const u64 due = present_waiting ? present_due : present_vblank + present_interval;
-    if (limited && !(present_waiting && present_go) && (present_waiting || vblanks < due)) {
+    if (limited && !(present_waiting && present_go) && (present_waiting || (vblanks < due && presents_in_vblank >= pictures_a_vblank))) {
         if (!present_waiting) {
             present_waiting = true;
             present_due = due;
@@ -518,6 +518,7 @@ bool core::present_holds(u32 subchannel, u32 method, u32 word) {
         return true;
     }
     present_waiting = present_go = false;
+    presents_in_vblank = present_vblank == vblanks ? presents_in_vblank + limited : 1;
     present_vblank = vblanks;
     if (kind == 2) ++callbacks_since_change;
     present_passed = true;

@@ -5617,7 +5617,8 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         }
         else if (action == frame_limit)
             value = xbox_frame_limit_name(xbox_frame_limit_setting(app.settings, game_id),
-                                          app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0);
+                                          app.fsys && app.fsys->output.display ? app.fsys->output.display->fps : 0.0,
+                                          xbox_title_pictures_a_vblank(app.fsys));
         else if (action == picture_shape) value = xbox_picture_shape_name(xbox_picture_shape_setting(app.settings, game_id));
         else if (action == tiny_targets) value = xbox_tiny_targets_name(app.settings, xbox_tiny_targets_setting(app.settings, game_id));
         else if (action == game_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, game_id));

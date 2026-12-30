@@ -623,7 +623,15 @@ struct core final : jsm_system {
     u32 title_fixes_for{~0u};
     bool title_entered{};
     // The kernel's animation runs a frame a Present.
+    // The vblanks each picture is held for at least: the frontend's (0: nothing chosen; -1: none, whatever the title).
+    // Where nothing is chosen the title's own limit stands, if it has one: a vblank for so many pictures together
+    // (title_quirks::pictures_a_vblank).
     std::atomic<i32> frame_limit{0};
+    std::atomic<u32> title_pictures_a_vblank{0};
+    [[nodiscard]] u32 held_frame_limit() const {
+        const i32 chosen = frame_limit.load(std::memory_order_relaxed);
+        return chosen ? static_cast<u32>(std::max(0, chosen)) : title_pictures_a_vblank.load(std::memory_order_relaxed) ? 1 : 0;
+    }
     u64 title_entry_frame{~static_cast<u64>(0)};
     bool title_entry_unwatched{};
     void enter_title(bool watched);

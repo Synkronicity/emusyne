@@ -1594,15 +1594,24 @@ int xbox_display_frame_limit(double machine_fps)
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps)
 {
     const int choice = xbox_frame_limit_setting(settings, game_id);
-    return choice == 0 ? xbox_display_frame_limit(machine_fps) : choice == 3 ? 0 : choice;
+    return choice == 0 ? xbox_display_frame_limit(machine_fps) : choice == 3 ? -1 : choice;
 }
-std::string xbox_frame_limit_name(int value, double machine_fps)
+int xbox_title_pictures_a_vblank([[maybe_unused]] const full_system *fsys)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX)
+        return static_cast<int>(static_cast<const XBOX::core *>(fsys->sys)->title_pictures_a_vblank.load(std::memory_order_relaxed));
+#endif
+    return 0;
+}
+std::string xbox_frame_limit_name(int value, double machine_fps, int title_pictures)
 {
     if (machine_fps <= 0.0) machine_fps = 60.0;
     const auto rate = [&](int vblanks) { return std::to_string(int(machine_fps / vblanks + 0.5)) + " fps"; };
     if (value >= 3) return "Off";
     if (value > 0) return rate(value);
     const int vblanks = xbox_display_frame_limit(machine_fps);
+    if (!vblanks && title_pictures > 0) return "Automatic (" + std::to_string(int(machine_fps * title_pictures + 0.5)) + " fps)";
     return vblanks ? "Display (" + rate(vblanks) + ")" : "Display";
 }
 
@@ -2971,9 +2980,11 @@ void imgui_emusyne_app::follow_xbox_render_scale()
     // The game's frame limit goes with it (the machine takes it at its next frame's start).
     u32 frame_limit = 0;
     if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX) {
-        frame_limit = u32(std::max(0, xbox_frame_limit_vblanks(settings, xbox_game_id(fsys),
-                                                               fsys->output.display ? fsys->output.display->fps : 0.0)));
-        static_cast<XBOX::core *>(fsys->sys)->frame_limit.store(i32(frame_limit), std::memory_order_relaxed);
+        auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+        xbox.frame_limit.store(xbox_frame_limit_vblanks(settings, xbox_game_id(fsys),
+                                                        fsys->output.display ? fsys->output.display->fps : 0.0),
+                               std::memory_order_relaxed);
+        frame_limit = xbox.held_frame_limit();
         static_cast<XBOX::core *>(fsys->sys)->picture_shape.store(
             static_cast<XBOX::core::picture_shapes>(xbox_picture_shape_setting(settings, xbox_game_id(fsys))),
             std::memory_order_relaxed);
@@ -20715,7 +20726,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                     if (!std::strcmp(opt.key, "xbox_timing") || !std::strcmp(opt.key, "pc_timing")) pace |= i64(opt.value + 1) << 1;
 #if EMUSYNE_HAS_CORE(xbox)
                 if (fsys->sys->kind == jsm::systems::XBOX)
-                    pace |= i64(static_cast<XBOX::core *>(fsys->sys)->frame_limit.load(std::memory_order_relaxed) + 1) << 16;
+                    pace |= i64(static_cast<XBOX::core *>(fsys->sys)->held_frame_limit() + 1) << 16;
 #endif
             }
             if (pace != pace_seen) {
