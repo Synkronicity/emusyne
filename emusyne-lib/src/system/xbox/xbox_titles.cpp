@@ -816,9 +816,16 @@ void core::apply_title_fixes() {
         }
         if (all_now) {
             if (!fix.applied) std::fprintf(stderr, "[xbox] title fix in place: %s\n", fix.what.c_str());
-            fix.applied = true;
+            fix.applied = fix.in_place = true;
             if (fix.user) network_held_by_patch = true;
             continue;
+        }
+        // It was there a moment ago: the title starts itself again (NASCAR Heat 2002, 8 s in), its image being loaded over the
+        // one that ran, whose header may stand all the while. Looked at anew from here on, as before a first start.
+        if (fix.in_place) {
+            title_entered = false;
+            for (title_fix_state &each : title_fixes) each.in_place = false;
+            return;
         }
         const bool unmapped = mismatch && !std::strcmp(mismatch, "is not mapped");
         if (mismatch && !unmapped) {
@@ -851,7 +858,7 @@ void core::apply_title_fixes() {
             }
         std::fprintf(stderr, "[xbox] title fix applied as the title started: %s (%zu sites, frame %llu)%s\n", fix.what.c_str(), fix.sites.size(),
                      static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
-        fix.applied = true;
+        fix.applied = fix.in_place = true;
         if (fix.user) network_held_by_patch = true;
     }
     bool wide = false;
@@ -896,7 +903,7 @@ void core::apply_fixes_before_entry() {
             }
         std::fprintf(stderr, "[xbox] title fix applied before the title started: %s (%zu sites, frame %llu)%s\n", fix.what.c_str(),
                      fix.sites.size(), static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
-        fix.applied = true;
+        fix.applied = fix.in_place = true;
         if (fix.user) network_held_by_patch = true;
     }
 }
