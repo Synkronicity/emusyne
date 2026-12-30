@@ -234,7 +234,8 @@ vec2 cube_2d_coord(vec3 p) {
     if(a.y>=a.z)return vec2(p.x,p.y>=0.0?-p.z:p.z)/a.y;
     return vec2(p.z>=0.0?p.x:-p.x,p.y)/a.z;
 }
-float sign3(float x){x*=255.0;return x>=128.0?(x-256.0)/127.0:x/127.0;}
+// A byte read as a signed one, x/127. One the filter blended is rounded first: between 7Fh and 80h it turns negative halfway.
+float sign3(float x){x*=255.0;return x>=127.5?(x-256.0)/127.0:x/127.0;}
 // A dot-product stage's input texel, expanded per SET_DOT_RGBMAPPING: 0 as is, 1 Direct3D's
 // (x-128)/127, 2 OpenGL's signed bytes as (2x+1)/255, 3 NVIDIA's signed bytes as x/127. The HILO
 // mappings (4-7) read the texel's word as two 16-bit values, HI its upper half, alpha and red, and
@@ -242,7 +243,7 @@ float sign3(float x){x*=255.0;return x>=128.0?(x-256.0)/127.0:x/127.0;}
 // ones, Direct3D's, OpenGL's and NVIDIA's as 1-3 for bytes, on the unit hemisphere, the third
 // sqrt(1 - HI^2 - LO^2).
 float sign1(float x){x*=255.0;return (x-128.0)/127.0;}
-float sign2(float x){x*=255.0;return x>=128.0?(x-255.5)/127.5:(x+0.5)/127.5;}
+float sign2(float x){x*=255.0;return x>=127.5?(x-255.5)/127.5:(x+0.5)/127.5;}
 // A Y16 texel (32h swizzled, 35h linear: one 16-bit word, the zeta read as Y16 among them) is filtered whole and then shown as
 // the bytes A = R = FFh, G = the word's high byte and B its low one, so in a dot product a constant x term carries an offset
 // and the y and z terms the depth (Midtown Madness 3's headlight cones, light offset x 1 + ray x depth, and its fog row). One
@@ -257,6 +258,9 @@ vec4 word_texel(vec4 c,uint s,uint m){
     return vec4(word_byte(pair?word_of(c.r,g.r)&255u:255u,g.r),word_byte(word_of(c.g,g.g)>>8u,g.g),
                 word_byte(word_of(c.b,g.b)&255u,g.b),word_byte(pair?word_of(c.a,g.a)>>8u:255u,g.a));
 }
+// The byte, over 255, that a channel the filter read as signed came from. (80h and 81h both read as -1: taken as 80h.)
+float byte_of(float v){return v<=-1.0?128.0/255.0:v<0.0?v*(127.0/255.0)+256.0/255.0:v*(127.0/255.0);}
+vec4 bytes_of(vec4 c,uint m){return vec4((m&1u)!=0u?byte_of(c.r):c.r,(m&2u)!=0u?byte_of(c.g):c.g,(m&4u)!=0u?byte_of(c.b):c.b,(m&8u)!=0u?byte_of(c.a):c.a);}
 vec3 dot_input(vec4 c,uint mapping){
     if(mapping==1u)return vec3(sign1(c.r),sign1(c.g),sign1(c.b));
     if(mapping==2u)return vec3(sign2(c.r),sign2(c.g),sign2(c.b));
@@ -644,18 +648,22 @@ void main(){
         float w=dots[st];gl_FragDepth=w==0.0?1.0:clamp(dots[st-1u]/w,0.0,1.0);
     }
 #endif
-    // Alpha kill (TEX_CONTROL0 bit 2) culls the fragment where a stage's texel has no alpha; a colour
-    // key (bits 1:0, SET_COLOR_KEY_COLOR) matched under the stage's channels clears the texel's alpha
-    // (1), the whole texel (2) or culls the fragment (3).
+    // A colour key (TEX_CONTROL0 bits 1:0, SET_COLOR_KEY_COLOR) matched under the stage's channels clears the texel's alpha
+    // (1), the whole texel (2) or culls the fragment (3); alpha kill (bit 2) then culls it where the texel's alpha, rounded to
+    // its byte, is 0.
     if(SPECIALIZED!=1u||SPEC_KEY_MODES!=0u)for(uint st=0u;st<4u;++st){
         uint ctl=(key_modes()>>(st*4u))&7u;
-        if((ctl&4u)!=0u&&t[st].a==0.0)discard;
-        if((ctl&3u)==0u)continue;
-        uvec4 c=uvec4(clamp(t[st],0.0,1.0)*255.0+0.5);
-        uint argb=(c.a<<24)|(c.r<<16)|(c.g<<8)|c.b,mask=sw(132u+(4u+st));
-        if((argb&mask)!=(sw(132u+(st))&mask))continue;
-        if((ctl&3u)==3u)discard;
-        if((ctl&3u)==1u)t[st].a=0.0;else t[st]=vec4(0);
+        if(ctl==0u)continue;
+        const uint read_signed=signed_channels(st);
+        if((ctl&3u)!=0u){
+            uvec4 c=uvec4(clamp(read_signed!=0u?bytes_of(t[st],read_signed):t[st],0.0,1.0)*255.0+0.5);
+            uint argb=(c.a<<24)|(c.r<<16)|(c.g<<8)|c.b,mask=sw(132u+(4u+st));
+            if((argb&mask)==(sw(132u+(st))&mask)){
+                if((ctl&3u)==3u)discard;
+                if((ctl&3u)==1u)t[st].a=0.0;else t[st]=vec4(0);
+            }
+        }
+        if((ctl&4u)!=0u&&abs(t[st].a)<((read_signed&8u)!=0u?0.5/127.0:0.5/255.0))discard;
     }
 #ifdef NVXX_TARGET_BLEND
     uint ds=(pc.flags>>11)&3u;
