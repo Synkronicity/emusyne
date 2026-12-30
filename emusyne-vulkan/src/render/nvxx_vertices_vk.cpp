@@ -258,13 +258,14 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     out.scene = row4(state.scene, state.alpha);
     out.factor = row4(state.factor, 0);
     const bool local_viewer = state.light_model & 0x10000;
-    // The shininess' curve: the second, over the cosine's square, with a local viewer (nvxx_curve).
-    const f32 *const shininess = &state.shininess[local_viewer ? 3 : 0];
-    out.shininess = {shininess[0], shininess[1], shininess[2], 0};
+    // The shininess' two curves (nvxx_curve).
+    out.shininess = {state.shininess[0], state.shininess[1], state.shininess[2], state.texgen_view ? 1.0f : 0.0f};
+    out.local_shininess = {state.shininess[3], state.shininess[4], state.shininess[5], 0};
+    // The viewer's position, or its direction at infinity.
     const f32 eye_w = state.eye[3];
-    out.eye = eye_w != 0.0f ? std::array<f32, 4>{state.eye[0] / eye_w, state.eye[1] / eye_w, state.eye[2] / eye_w, 0}
-                            : std::array<f32, 4>{};
-    out.eye[3] = local_viewer ? 1.0f : 0.0f;
+    if (!local_viewer) out.eye = row4(state.eye_direction, 0);
+    else if (eye_w != 0.0f) out.eye = {state.eye[0] / eye_w, state.eye[1] / eye_w, state.eye[2] / eye_w, 1};
+    else out.eye = {0, 0, 0, 1};
     for (u32 stage = 0; stage < 4; ++stage) {
         out.texgen[stage] = state.texgen[stage];
         for (u32 k = 0; k < 4; ++k) {

@@ -39,6 +39,10 @@ struct fixed_function_state {
     std::array<f32, 3> fog_coefficients{}; // 9C0h
     std::array<f32, 4> fog_plane{}; // 9D0h: planar fog's distance, its value at the eye position
     u32 skin_mode{}; // 328h: 0 off; 1-6 blend two to four modelview matrices
+    // 17E0h: what a viewer at infinity adds to a local light's direction for its half vector. 0 at power on, and no
+    // Direct3D game seen writes it: such a highlight lies around the light's own direction.
+    std::array<f32, 3> eye_direction{};
+    u32 texgen_view{}; // 9CCh: 1 has sphere and reflection maps seen from infinity, along z, 0 from the eye
 };
 
 

@@ -38,11 +38,14 @@ vec4 transform(const std::array<vec4, 4> &rows, const vec4 &v) {
     return {dot4(rows[0], v), dot4(rows[1], v), dot4(rows[2], v), dot4(rows[3], v)};
 }
 
-// The shininess and spot falloff reach the hardware as curves of three coefficients: (x + k0) / (k1 x + k2) between 0 and
-// 1, measured on a console (18 curves of 129 points each, the ones no driver sends too). Direct3D fits a power with them.
+// What divides by nothing in the lighting unit stops here instead of at infinity: two such factors still have a product.
+constexpr f32 lighting_most = 0x1p62f;
+
+// The shininess and spot falloff reach the hardware as curves of three coefficients: (x + k0) / (k1 x + k2), none below 0,
+// measured on a console (18 curves of 129 points each, the ones no driver sends too). Direct3D fits a power with them.
 f32 curve(const f32 *k, f32 x) {
-    const f32 above = x + k[0];
-    return above > 0.0f ? std::clamp(above / (k[1] * x + k[2]), 0.0f, 1.0f) : 0.0f;
+    const f32 above = x + k[0], of = above / (k[1] * x + k[2]);
+    return above <= 0.0f || of < 0.0f ? 0.0f : std::min(of, lighting_most);
 }
 
 enum : u32 { texgen_eye_linear = 0x2400, texgen_object_linear = 0x2401, texgen_sphere_map = 0x2402,
@@ -141,6 +144,10 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         state.back_shininess[slot(0x1e28)] = value;
         return true;
     }
+    if (in_range(0x17e0, 3)) {
+        state.eye_direction[slot(0x17e0)] = value;
+        return true;
+    }
     if (in_range(0x0a50, 4)) {
         state.eye[slot(0x0a50)] = value;
         put(56, slot(0x0a50));
@@ -156,6 +163,7 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         return true;
     }
     switch (method) {
+        case 0x09cc: state.texgen_view = parameter; return true;
         case 0x0294: state.light_model = parameter; return true;
         case 0x0298: state.color_material = parameter; return true;
         case 0x029c: state.fog_mode = parameter; return true;
@@ -269,7 +277,7 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
     out.position = {clip[0] / w + offset[0], clip[1] / w + offset[1], clip[2] / w + offset[2], w};
     const bool local_viewer = state.light_model & 0x10000;
     const vec3 viewer = state.eye[3] != 0.0f ? scaled(xyz(state.eye), 1.0f / state.eye[3]) : vec3{};
-    const vec3 to_viewer = local_viewer ? normalized(add(viewer, scaled(eye3, -1.0f))) : vec3{0, 0, 1};
+    const vec3 to_viewer = local_viewer ? normalized(add(viewer, scaled(eye3, -1.0f))) : state.eye_direction;
 
     const vec4 &vertex_diffuse = attributes[back ? 7 : 3], &vertex_specular = attributes[back ? 8 : 4];
     const vec3 facing = back ? scaled(normal, -1.0f) : normal;
@@ -314,21 +322,24 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
                 half = normalized(add(to_light, to_viewer));
                 const f32 divisor = light.attenuation[0] + light.attenuation[1] * distance +
                                       light.attenuation[2] * distance * distance;
-                attenuation = divisor > 0.0f ? 1.0f / divisor : 1.0f;
+                attenuation = divisor > 0.0f ? 1.0f / divisor : std::numeric_limits<f32>::max();
                 if (type == 3) {
-                    // The cone as a ramp: 1 at the inner cone, 0 at the edge, then the falloff curve.
+                    // The cone as a ramp: 1 at the inner cone and in it, 0 at the edge, then the falloff curve. A cone
+                    // of no width gives no number, which is inside.
                     const f32 ramp = dot3({light.spot[3], light.spot[4], light.spot[5]}, to_light) + light.spot[6];
                     if (ramp <= 0.0f) continue;
-                    attenuation *= curve(&light.spot[0], ramp);
+                    attenuation *= curve(&light.spot[0], ramp < 1.0f ? ramp : 1.0f);
                 }
+                attenuation = std::min(attenuation, lighting_most);
             }
             const f32 n_dot_l = std::max(0.0f, dot3(facing, to_light));
             const f32 n_dot_h = std::max(0.0f, dot3(facing, half));
-            // The shininess' first curve over the cosine, or with a local viewer its second, for half the power, over
-            // the cosine's square, which needs no root.
-            const f32 power = n_dot_l <= 0.0f ? 0.0f
-                              : local_viewer  ? curve(&state.shininess[3], n_dot_h * n_dot_h)
-                                              : curve(&state.shininess[0], n_dot_h);
+            // An infinite light's half vector comes ready made from the driver for a viewer at infinity: the shininess'
+            // first curve over the cosine. One made here takes the second, for half the power, over the cosine's
+            // square, which needs no root.
+            const f32 power = n_dot_l <= 0.0f            ? 0.0f
+                              : local_viewer || type != 1 ? curve(&state.shininess[3], n_dot_h * n_dot_h)
+                                                          : curve(&state.shininess[0], n_dot_h);
             primary = add(primary, scaled(add(times(light.ambient, ambient),
                                               scaled(times(light.diffuse, diffuse), n_dot_l)), attenuation));
             secondary = add(secondary, scaled(times(light.specular, specular), power * attenuation));
@@ -347,7 +358,7 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
     }
     if (state.lighting || !back) out.specular = specular_register(state, out.specular);
 
-    const vec3 eye_direction = normalized(eye3);
+    const vec3 eye_direction = state.texgen_view ? vec3{0, 0, 1} : normalized(eye3);
     const vec3 reflection = add(eye_direction, scaled(normal, -2.0f * dot3(normal, eye_direction)));
     for (u32 stage = 0; stage < 4; ++stage) {
         vec4 coordinate = attributes[9 + stage];
