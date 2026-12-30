@@ -1,5 +1,6 @@
 #include "fixed_function.h"
 
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -187,39 +188,58 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
 }
 
 fog_curve fog_curve_of(u32 fog_mode) {
-    return fog_mode == fog_exp || fog_mode == fog_exp_abs     ? fog_curve::exp
-           : fog_mode == fog_exp2 || fog_mode == fog_exp2_abs ? fog_curve::exp2
-                                                              : fog_curve::linear;
+    switch (fog_mode) {
+        case fog_exp: return fog_curve::exp;
+        case fog_exp2: case fog_exp2_abs: return fog_curve::exp2;
+        case fog_exp_abs: return fog_curve::exp_abs;
+        case fog_linear_abs: return fog_curve::linear_abs;
+        default: return fog_curve::linear;
+    }
 }
 
-// The factor curves over x = k0 + k1·d, measured on a console: linear x - 1, exponential 2^(16 (x - 1.5)) and
-// 2^(-32 (x - 1.5)²) (the drivers' k0 is 2 + start/(end - start) or 1.5).
 f32 fog_term(const fixed_function_state &state, f32 distance) {
     const fog_curve curve = fog_curve_of(state.fog_mode);
-    if (!std::isfinite(distance)) return nonfinite_fog_term(state.fog_mode);
-    if (state.fog_mode == fog_exp_abs || state.fog_mode == fog_exp2_abs || state.fog_mode == fog_linear_abs) distance = std::fabs(distance);
-    return state.fog_coefficients[0] + state.fog_coefficients[1] * distance - (curve == fog_curve::linear ? 1.0f : 1.5f);
+    const bool linear = curve == fog_curve::linear || curve == fog_curve::linear_abs;
+    const f32 k0 = state.fog_coefficients[0], k1 = state.fog_coefficients[1];
+    if (!std::isfinite(distance)) {
+        // An exponential curve's multiplier of 0 makes 0 of an infinity and of a signaling NaN, not of a quiet one.
+        const u32 bits = std::bit_cast<u32>(distance);
+        const bool quiet = std::isnan(distance) && (bits & 0x400000);
+        if (linear || k1 != 0.0f || quiet) return nonfinite_fog_term(state.fog_mode);
+        distance = 0.0f;
+    }
+    const f32 term = curve == fog_curve::linear_abs ? k1 * distance : k0 + k1 * distance - (linear ? 1.0f : 1.5f);
+    return std::fmin(std::fmax(term, -1e20f), 1e20f); // (a NaN coefficient's: all fog)
+}
+
+f32 fog_factor(const fixed_function_state &state, f32 term) {
+    f32 factor = 0.0f;
+    switch (fog_curve_of(state.fog_mode)) {
+        case fog_curve::linear: factor = term; break;
+        case fog_curve::linear_abs:
+            factor = std::fabs(term) > 1e25f ? 1.0f : state.fog_coefficients[0] - 1.0f + std::copysign(std::fabs(term), state.fog_coefficients[1]);
+            break;
+        case fog_curve::exp: factor = std::exp2(16.0f * term); break;
+        case fog_curve::exp2: factor = std::exp2(-32.0f * term * term); break;
+        case fog_curve::exp_abs: factor = std::exp2(-16.0f * std::fabs(term)); break;
+    }
+    return std::fmin(std::fmax(factor, 0.0f), 1.0f);
+}
+
+std::array<f32, 4> fog_varying(const fixed_function_state &state, f32 distance) {
+    return {static_cast<f32>(state.fog_color & 0xff) / 255.0f, static_cast<f32>((state.fog_color >> 8) & 0xff) / 255.0f,
+            static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, state.fog_enable ? fog_term(state, distance) : 1.0f};
 }
 
 std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance) {
-    f32 factor = 1.0f;
-    if (state.fog_enable) {
-        const f32 term = fog_term(state, distance);
-        switch (fog_curve_of(state.fog_mode)) {
-            case fog_curve::exp: factor = std::exp2(16.0f * term); break;
-            case fog_curve::exp2: factor = std::exp2(-32.0f * term * term); break;
-            case fog_curve::linear: factor = term; break;
-        }
-        // A finite distance with finite coefficients makes no NaN; a NaN coefficient's lands on 0.
-        factor = std::fmin(std::fmax(factor, 0.0f), 1.0f);
-    }
-    return {static_cast<f32>(state.fog_color & 0xff) / 255.0f, static_cast<f32>((state.fog_color >> 8) & 0xff) / 255.0f,
-            static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, factor};
+    std::array<f32, 4> fog = fog_varying(state, distance);
+    if (state.fog_enable) fog[3] = fog_factor(state, fog[3]);
+    return fog;
 }
 
 f32 nonfinite_fog_term(u32 fog_mode) {
-    const bool all = fog_mode == fog_exp2 || fog_mode == fog_exp_abs || fog_mode == fog_exp2_abs;
-    return all ? -1024.0f : fog_curve_of(fog_mode) == fog_curve::linear ? 1.0f : 0.0f;
+    const fog_curve curve = fog_curve_of(fog_mode);
+    return curve == fog_curve::exp2 || curve == fog_curve::exp_abs ? -1e30f : 1e30f;
 }
 
 std::array<f32, 4> specular_register(const fixed_function_state &state, const std::array<f32, 4> &specular) {
@@ -401,14 +421,20 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
     f32 distance;
     switch (state.fog_coord) {
         case 0: distance = attributes[4][3]; break;
-        case 1: distance = std::sqrt(dot3(eye3, eye3)); break;
+        case 1:
+            // (A w of 0 makes the square an infinity, whose reciprocal root, 0, times it is 0.)
+            distance = eye[3] != 0.0f ? std::sqrt(dot3(eye3, eye3)) : 0.0f;
+            break;
         case 2: case 3:
             // Planar: the distance is the fog plane's value at the eye-space position, 3's too, which is no absolute one.
             distance = dot3({state.fog_plane[0], state.fog_plane[1], state.fog_plane[2]}, eye3) + state.fog_plane[3];
+            // (The divide by a w of 0 is an infinity, but for a 0's.)
+            if (eye[3] == 0.0f && (state.fog_plane[0] * eye[0] != 0.0f || state.fog_plane[1] * eye[1] != 0.0f || state.fog_plane[2] * eye[2] != 0.0f))
+                distance = std::numeric_limits<f32>::infinity();
             break;
         default: distance = attributes[5][0]; break;
     }
-    out.fog = fog_register(state, distance);
+    out.fog = fog_varying(state, distance);
     return out;
 }
 }

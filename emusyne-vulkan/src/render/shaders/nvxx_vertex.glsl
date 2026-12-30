@@ -109,21 +109,25 @@ vec4 nvxx_rows(uint constants, uint first, vec4 v) {
                 dot(constant_rows[constants + first + 2u], v), dot(constant_rows[constants + first + 3u], v));
 }
 
-// The fog register the combiners read: FOG_COLOR (red in the low byte) and the term of the fog unit's factor for distance,
-// 1 while fog is off: k0 + k1·d less 1 in the linear modes, which is the factor, less 1.5 in the exponential ones. The
-// fixed-function stage measures the distance as FOG_GEN_MODE says; a program gives it in oFog.x. The card takes the factor
-// per pixel from the perspective-correct distance (tx_fog): the term goes on unclamped and the pixel takes the curve and
-// clamps it (nvxx.frag). A triangle reaching behind the eye, whose vertex there clamped to 1, fogged the whole of Combat:
-// Task Force 121's sea.
+// The fog register the combiners read: FOG_COLOR (red in the low byte) and the term of the fog unit's factor for distance
+// (fixed_function.h fog_term), 1 while fog is off. The fixed-function stage measures the distance as FOG_GEN_MODE says; a
+// program gives it in oFog.x. The card takes the factor per pixel from the perspective-correct distance (tx_fog): the term
+// goes on unclamped and the pixel takes the curve and clamps it (nvxx.frag). A triangle reaching behind the eye, whose
+// vertex there clamped to 1, fogged the whole of Combat: Task Force 121's sea.
 vec4 nvxx_fog_register(uint f, float distance) {
     const uvec4 fog = fixed_states[f].fog;
     float factor = 1.0;
     if (fog.z != 0u) {
         const float k0 = fixed_states[f].fog_coefficients.x, k1 = fixed_states[f].fog_coefficients.y;
-        if (fog.x == 0x802u || fog.x == 0x803u || fog.x == 0x804u) distance = abs(distance);
         const bool linear = fog.x != 0x800u && fog.x != 0x801u && fog.x != 0x802u && fog.x != 0x803u;
-        // A distance that is no finite number gives its mode's term, whatever the coefficients (w, from the CPU).
-        factor = abs(distance) <= 3.40282347e38 ? k0 + k1 * distance - (linear ? 1.0 : 1.5) : fixed_states[f].fog_coefficients.w;
+        // A distance that is no finite number gives its mode's term (w, from the CPU), unless an exponential curve's
+        // multiplier of 0 makes 0 of it, which a quiet NaN stays through.
+        const uint bits = floatBitsToUint(distance) & 0x7fffffffu;
+        if (bits >= 0x7f800000u && (linear || k1 != 0.0 || bits >= 0x7fc00000u)) factor = fixed_states[f].fog_coefficients.w;
+        else {
+            if (bits >= 0x7f800000u) distance = 0.0;
+            factor = clamp(fog.x == 0x804u ? k1 * distance : k0 + k1 * distance - (linear ? 1.0 : 1.5), -1e20, 1e20);
+        }
     }
     return vec4(float(fog.w & 0xffu) / 255.0, float((fog.w >> 8) & 0xffu) / 255.0,
                 float((fog.w >> 16) & 0xffu) / 255.0, factor);
@@ -291,8 +295,13 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
     float distance;
     switch (fixed_states[f].fog.y) {
         case 0u: distance = front_specular.w; break;
-        case 1u: distance = sqrt(dot(eye3, eye3)); break;
-        case 2u: case 3u: distance = dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w; break;
+        // A w of 0 makes the square an infinity, whose reciprocal root, 0, times it is 0.
+        case 1u: distance = eye.w != 0.0 ? sqrt(dot(eye3, eye3)) : 0.0; break;
+        case 2u: case 3u:
+            distance = dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w;
+            // (The divide by a w of 0 is an infinity, but for a 0's.)
+            if (eye.w == 0.0 && any(notEqual(fixed_states[f].fog_plane.xyz * eye.xyz, vec3(0.0)))) distance = uintBitsToFloat(0x7f800000u);
+            break;
         default: distance = v[5].x; break;
     }
     outs.fog = nvxx_fog_register(f, distance);

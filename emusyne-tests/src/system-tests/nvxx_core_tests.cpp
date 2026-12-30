@@ -790,6 +790,29 @@ void fixed_function() {
         require(near(NVxx::fog_register(fog, 100)[3], 0.5025f) && NVxx::fog_register(fog, 1000)[3] == 0, "ff", "linear fog at 100 and 1000");
         fog.fog_coefficients = {1, 1, 0};
         require(NVxx::fog_register(fog, -inf)[3] == 1, "ff", "a program's fog of minus infinity is clear (linear, k0 = k1 = 1)");
+        // What a console shows of each curve, in 255ths, multiplier -1/60, at distances -24, -12, 0, 12 and 24.
+        const struct { u32 mode; float bias; int at[5]; } shown[] = {
+            {0x2601, 1.375f, {197, 146, 95, 44, 0}}, {0x2601, 1.625f, {255, 210, 159, 108, 57}},
+            {0x804, 1.375f, {0, 44, 95, 44, 0}},     {0x804, 1.625f, {57, 108, 159, 108, 57}},
+            {0x800, 1.375f, {255, 255, 65, 7, 0}},   {0x800, 1.625f, {255, 255, 255, 112, 12}},
+            {0x801, 1.375f, {47, 225, 181, 25, 0}},  {0x801, 1.625f, {0, 24, 179, 226, 48}},
+            {0x802, 1.375f, {12, 110, 65, 7, 0}},    {0x802, 1.625f, {0, 7, 64, 112, 12}},
+            {0x803, 1.375f, {47, 225, 181, 25, 0}},  {0x803, 1.625f, {0, 24, 179, 226, 48}}};
+        for (const auto &c : shown) {
+            fog.fog_mode = c.mode;
+            fog.fog_coefficients = {c.bias, -1 / 60.f, 0};
+            for (int i = 0; i < 5; ++i)
+                require(std::fabs(NVxx::fog_register(fog, static_cast<float>(i * 12 - 24))[3] * 255 - c.at[i]) < 2.5f, "ff", "a console's fog curve");
+        }
+        // A multiplier of 0 makes 0 of an infinity in the exponential modes, not of a quiet NaN, and not in the linear ones.
+        fog.fog_coefficients = {1.375f, 0, 0};
+        for (u32 mode : {0x800u, 0x801u, 0x802u, 0x803u}) {
+            fog.fog_mode = mode;
+            require(NVxx::fog_register(fog, inf) == NVxx::fog_register(fog, 0), "ff", "an infinity times 0");
+            require(NVxx::fog_register(fog, nan)[3] == (mode == 0x800 ? 1 : 0), "ff", "a quiet NaN times 0");
+        }
+        fog.fog_mode = 0x2601;
+        require(NVxx::fog_register(fog, inf)[3] == 1, "ff", "an infinity times 0, linear");
     }
     state.specular = false;
     state.light_model = 0;
@@ -833,7 +856,7 @@ void fixed_function() {
     send(0x09c0, {2.0f, -0.1f, 0.0f});
     send(0x09d0, {0, 0, 1, 0});
     v = NVxx::run_fixed_function(state, constants, attributes);
-    require(near(v.fog[3], 0.7f), "ff", "linear fog factor");
+    require(near(NVxx::fog_factor(state, v.fog[3]), 0.7f), "ff", "linear fog factor");
     send_word(0x029c, 0x2601);
     send_word(0x02a0, 2);
     send(0x09d0, {0, 0, 1, 5});

@@ -204,7 +204,8 @@ i32 inspect_geometry(i32 argc, char **argv) {
                     for (u32 k = 0; k < 4; ++k) printf(" %.9g", row(8 + r, k));
                 f32 fog_low = 1e30f, fog_high = -1e30f;
                 for (u32 record = first; record < first + records; ++record) {
-                    const f32 factor = NVxx_renderer::transform_vertex(*draw, record).fog[3];
+                    const f32 term = NVxx_renderer::transform_vertex(*draw, record).fog[3];
+                    const f32 factor = draw->fixed_function->fog_enable ? NVxx::fog_factor(*draw->fixed_function, term) : 1.f;
                     fog_low = std::min(fog_low, factor);
                     fog_high = std::max(fog_high, factor);
                 }
