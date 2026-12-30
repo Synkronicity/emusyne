@@ -109,26 +109,21 @@ vec4 nvxx_rows(uint constants, uint first, vec4 v) {
                 dot(constant_rows[constants + first + 2u], v), dot(constant_rows[constants + first + 3u], v));
 }
 
-// The fog register the combiners read: FOG_COLOR (red in the low byte) and the fog unit's factor
-// for distance, 1 while fog is off. Linear k0 + k1·d - 1; exponential k0 + 2^(16·k1·d) - 1.5 and
-// k0 + 2^(-32·(k1·d)²) - 1.5. The fixed-function stage measures the distance as FOG_GEN_MODE says; a
-// program gives it in oFog.x. The card takes the factor per pixel from the perspective-correct distance
-// (tx_fog). A linear factor is that distance's, so it goes on unclamped and the pixel clamps it (nvxx.frag):
-// a triangle reaching behind the eye, whose vertex there clamped to 1, fogged the whole of Combat: Task Force
-// 121's sea.
+// The fog register the combiners read: FOG_COLOR (red in the low byte) and the term of the fog unit's factor for distance,
+// 1 while fog is off: k0 + k1·d less 1 in the linear modes, which is the factor, less 1.5 in the exponential ones. The
+// fixed-function stage measures the distance as FOG_GEN_MODE says; a program gives it in oFog.x. The card takes the factor
+// per pixel from the perspective-correct distance (tx_fog): the term goes on unclamped and the pixel takes the curve and
+// clamps it (nvxx.frag). A triangle reaching behind the eye, whose vertex there clamped to 1, fogged the whole of Combat:
+// Task Force 121's sea.
 vec4 nvxx_fog_register(uint f, float distance) {
     const uvec4 fog = fixed_states[f].fog;
     float factor = 1.0;
     if (fog.z != 0u) {
         const float k0 = fixed_states[f].fog_coefficients.x, k1 = fixed_states[f].fog_coefficients.y;
         if (fog.x == 0x802u || fog.x == 0x803u || fog.x == 0x804u) distance = abs(distance);
-        if (fog.x == 0x800u || fog.x == 0x802u) factor = k0 + exp2(16.0 * k1 * distance) - 1.5;
-        else if (fog.x == 0x801u || fog.x == 0x803u) factor = k0 + exp2(-32.0 * (k1 * distance) * (k1 * distance)) - 1.5;
-        else factor = k0 + k1 * distance - 1.0;
-        // A distance that is no finite number gives its mode's factor, whatever the coefficients (w, from the CPU).
         const bool linear = fog.x != 0x800u && fog.x != 0x801u && fog.x != 0x802u && fog.x != 0x803u;
-        factor = abs(distance) <= 3.40282347e38 ? (linear ? factor : clamp(factor, 0.0, 1.0))
-                                                : fixed_states[f].fog_coefficients.w;
+        // A distance that is no finite number gives its mode's term, whatever the coefficients (w, from the CPU).
+        factor = abs(distance) <= 3.40282347e38 ? k0 + k1 * distance - (linear ? 1.0 : 1.5) : fixed_states[f].fog_coefficients.w;
     }
     return vec4(float(fog.w & 0xffu) / 255.0, float((fog.w >> 8) & 0xffu) / 255.0,
                 float((fog.w >> 16) & 0xffu) / 255.0, factor);
