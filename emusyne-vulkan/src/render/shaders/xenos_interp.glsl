@@ -69,7 +69,9 @@ XI_EACH(XI_VARIABLE)
 
 void xi_start() {
 #if XI_REGS > 32
-    for (uint i = 0u; i < uint(XI_REGS); ++i) xi_r[i] = vec4(0.0);
+    // (At once: a loop over them Apple's compiler got wrong in the pixel stage, and programs that count on zeros read what was there.)
+#define XI_ZEROS_8 vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)
+    xi_r = vec4[XI_REGS](XI_ZEROS_8, XI_ZEROS_8, XI_ZEROS_8, XI_ZEROS_8, XI_ZEROS_8, XI_ZEROS_8, XI_ZEROS_8, XI_ZEROS_8);
 #else
 #define XI_ZERO(n) xi_r##n = vec4(0.0);
     XI_EACH(XI_ZERO)
