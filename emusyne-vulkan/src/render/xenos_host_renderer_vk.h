@@ -30,6 +30,8 @@ struct vk_context;
 // call_host (the host-call service), as NV2X's go through its flush service.
 struct xenos_host_renderer {
     ~xenos_host_renderer();
+    // Whether it looks for the game's shader programs in RAM (program_watch); set before attach.
+    bool looks_for_programs = true;
     // False where there is no Vulkan device: the slots stay empty and draws are reported, not drawn.
     // `background`: it returns while the game's saved shaders are still being read; the machine must not run until
     // shader_progress says they are in.

@@ -301,6 +301,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     if (test_env("XBOX360_REPLAY_PACK"))
         if (const char *folder = test_env("XBOX360_SHADER_PACK")) cp->shader_pack_folder = folder;
     xenos_host_renderer renderer;
+    renderer.looks_for_programs = false; // (pages of this RAM are locked, for what reads them too soon to be known)
     if (!renderer.attach(*cp)) {
         error = "no renderer";
         return 1;
