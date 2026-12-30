@@ -65,7 +65,7 @@ int pic_test() {
     p.raise(3,false);p.raise(3,true);check(p.ack()==0x3b,"edge rearmed after initialization");
     p.reset();check(!p.icw[0] && !p.level_mask && !p.level && !p.initialized,"full reset");
 
-    auto b=std::make_unique<XBOX::core>(system_config{});
+    auto b=test_board(system_config{});
     const auto board_init=[&](bool automatic=false) {
         b->reset();
         for(u16 port:{0x20,0xa0}) {
