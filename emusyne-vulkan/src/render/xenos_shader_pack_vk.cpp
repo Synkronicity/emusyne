@@ -296,7 +296,13 @@ struct xenos_renderer::shader_pack {
             if (longest == queues.size() || queues[k].size() > queues[longest].size()) longest = k;
         }
         if (queues[which].empty() && longest == queues.size() && owed < queues.size() && !queues[owed].empty()) return owed;
-        return queues[which].empty() ? longest : which;
+        const size_t next = queues[which].empty() ? longest : which;
+        // The interpreter's states nobody asked for (702 at a first start, for its three sizes, 0.3 s each and more) behind the halves of
+        // the programs found in memory: theirs is the longest queue, and the one thread for spare jobs was on them nearly all the time.
+        if (next < queues.size() && queues[next].front().interp && queues[next].front().spare)
+            for (size_t k = 0; k < queues.size(); ++k)
+                if (!queues[k].empty() && queues[k].front().found) return k;
+        return next;
     }
     bool shared_cache{}; // every thread's caches[] is the one
     std::unordered_set<u64> pending, building;
