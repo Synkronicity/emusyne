@@ -943,7 +943,12 @@ bool core::sata_paced(SATA::port &port) {
     // own flaw, there on a console too, where the read cannot end inside those few microseconds.
     // XBOX360_DVD_MIN_US=n (a test switch; 0: none).
     static const u64 dvd_floor = (test_env("XBOX360_DVD_MIN_US") ? std::strtoull(test_env("XBOX360_DVD_MIN_US"), nullptr, 0) : 250) * 3200;
-    if (delay || dvd_paced) {
+    // The hard disk's, where the game's row in titles[] has one; the others' commands take none.
+    // XBOX360_HDD_MIN_US=n (a test switch): for any game. DVD timing "Instant" has none either.
+    static const char *const forced_disk = test_env("XBOX360_HDD_MIN_US");
+    const u64 disk_floor = (forced_disk ? std::strtoull(forced_disk, nullptr, 0) : title_disk_us) * 3200;
+    const bool disk_paced = &port == &sata_hdd && drive_timing_mode && disk_floor;
+    if (delay || dvd_paced || disk_paced) {
         sata_delay &d = sata_delays[&port == &sata_dvd ? 0 : 1];
         if (!(port.dma.command & 1)) {
             d.due = 0;
@@ -958,9 +963,9 @@ bool core::sata_paced(SATA::port &port) {
                 }
                 const bool free = device_thread && free_running.load(std::memory_order_acquire);
                 u64 from = machine_cycles;
-                if (&port == &sata_dvd && dvd_paced) {
-                    hold = std::max(hold, dvd_floor);
-                    if (free && dvd_floor) from = std::max(from, rt_machine_at(host_clock.counter()));
+                if (const u64 floor = dvd_paced ? dvd_floor : disk_paced ? disk_floor : 0) {
+                    hold = std::max(hold, floor);
+                    if (free) from = std::max(from, rt_machine_at(host_clock.counter()));
                 }
                 d.due = from + std::max<u64>(hold, 1);
                 d.released = false;
