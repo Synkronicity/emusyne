@@ -191,9 +191,10 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
     }
     if (method == 0x1d7c) {
         pgraph.raster.antialiasing_control = parameter;
-        // SAMPLE_ALPHA_TO_COVERAGE, SAMPLE_ALPHA_TO_ONE and the mask of the samples drawn.
-        if ((parameter & 0x110) || (parameter & 1 && parameter >> 16 != 0xffff)) [[unlikely]]
-            report_unmodelled("NVxx", "alpha to coverage, alpha to one or a sample mask (SET_ANTI_ALIASING_CONTROL)", parameter);
+        // SAMPLE_ALPHA_TO_COVERAGE and SAMPLE_ALPHA_TO_ONE. (Not the mask of the samples drawn, bits 16 on: Halo 2 and Gunvalkyrie
+        // write 1, a mask of none, as they start, and draw with a mask of all.)
+        if (parameter & 0x110) [[unlikely]]
+            report_unmodelled("NVxx", "alpha to coverage or alpha to one (SET_ANTI_ALIASING_CONTROL)", parameter);
         return method_outcome::applied;
     }
     if (method == 0x09f8) {
