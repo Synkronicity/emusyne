@@ -161,6 +161,8 @@ struct program {
     bool memory_export{};
     // A pixel shader that exports the fragment's depth (export 61, in x).
     bool exports_depth{};
+    // The colours it exports, a bit each: a game may bind targets for only the first of them.
+    u32 colors{};
     std::vector<step> steps;
     // The steps' guards (at most 64, a draw's guards_met one bit each).
     std::vector<guard> guards;

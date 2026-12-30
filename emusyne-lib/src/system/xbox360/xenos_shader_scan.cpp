@@ -35,9 +35,9 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
         if (place > ram_bytes || physical_bytes > ram_bytes - place) continue;
         const u8 *code = ram + place + offset;
         found_program p{pixel, std::vector<u32>(bytes / 4)};
-        if (description + 0x20 <= virtual_bytes) {
+        if (description + 0x10 <= virtual_bytes) {
             const u8 *const says = ram + magic_at + description;
-            p.program_control = word(says + 8), p.context_misc = word(says + 12), p.outputs = word(says + 0x1c) & 15;
+            p.program_control = word(says + 8), p.context_misc = word(says + 12);
         }
         for (size_t i = 0; i < p.words.size(); ++i) p.words[i] = word(code + 4 * i);
         const u64 hash = shader_hash(pixel, p.words);

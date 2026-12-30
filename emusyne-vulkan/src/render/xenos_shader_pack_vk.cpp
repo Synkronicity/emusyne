@@ -876,8 +876,14 @@ void xenos_renderer::open_pack() {
             if (const auto parsed = X::parse_shader(true, s->second.words); parsed->parsed && has_general(*parsed)) at->second = true;
         return at->second;
     };
+    std::unordered_map<u64, u32> outputs;
+    const auto outputs_in = [&](u64 hash) {
+        const auto [at, fresh] = outputs.try_emplace(hash, 1);
+        if (const auto s = p.shaders.find(hash); fresh && s != p.shaders.end() && s->second.pixel) at->second = outputs_of(*X::parse_shader(true, s->second.words));
+        return at->second;
+    };
     for (const recipe &r : p.recipes)
-        if (open_states) note_targets(r);
+        if (open_states) note_targets(r, outputs_in(r.ps));
         else if (is_long(r.ps)) note_long_state(r);
     if (general_mode() == 1 && !open_states) {
         std::unordered_map<u64, std::pair<recipe, u32>> variants;
@@ -1264,7 +1270,7 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     shader_pack &p = *pack;
     const std::lock_guard held(p.lock);
     if (!p.known.insert(r.key()).second) return;
-    if (open_states) note_targets(r);
+    if (open_states) note_targets(r, outputs_of(ps));
     else if (has_general(ps)) note_long_state(r);
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
@@ -1360,27 +1366,36 @@ void xenos_renderer::note_long_state(const recipe &r) {
     if (++times >= (of.seen.count(of.best) ? of.seen[of.best].first : 0)) of.best = key;
 }
 
-void xenos_renderer::note_targets(const recipe &r) {
-    if (r.wire || !r.color[0]) return;
-    const size_t n = static_cast<size_t>(std::count_if(r.color.begin(), r.color.end(), [](u32 format) { return format != 0; }));
-    std::vector<target_set> &sets = target_sets[n];
+void xenos_renderer::note_targets(const recipe &r, u32 outputs) {
+    if (r.wire) return;
+    recipe into{};
+    into.msaa = r.msaa, into.color = r.color, into.mode = r.mode & 8;
+    if (targets_met.insert(into.key()).second) {
+        const std::lock_guard guard(early.lock);
+        targets_new.push_back(into);
+        early.fresh.store(true, std::memory_order_release);
+    }
+    if (!r.color[0] || !open_of(r).ps) return; // (no program of it is built for these)
+    std::vector<target_set> &sets = target_sets[outputs];
     size_t at = 0;
-    while (at < sets.size() && (sets[at].msaa != r.msaa || sets[at].color != r.color)) ++at;
-    if (at == sets.size()) sets.push_back({r.msaa, r.color, 0});
+    while (at < sets.size() && (sets[at].msaa != r.msaa || sets[at].coverage != (r.mode & 8) || sets[at].color != r.color)) ++at;
+    if (at == sets.size()) sets.push_back({r.msaa, r.mode & 8, r.color, 0});
     const bool before = at < SETS_AHEAD && sets[at].times;
     ++sets[at].times;
     for (; at && sets[at].times > sets[at - 1].times; --at) std::swap(sets[at], sets[at - 1]);
     if (before || at >= SETS_AHEAD) return;
     const std::lock_guard guard(early.lock);
-    early.again[n] = true;
+    early.again[outputs] = true;
     early.fresh.store(true, std::memory_order_release);
 }
 
 void xenos_renderer::build_open_ahead() {
     shader_pack &p = *pack;
     std::vector<early_programs::program> some;
+    std::vector<recipe> into_new;
     {
         const std::lock_guard guard(early.lock);
+        into_new.swap(targets_new);
         for (size_t n = 1; n < early.again.size(); ++n)
             if (std::exchange(early.again[n], false)) early.to_build.insert(early.to_build.end(), early.all[n].begin(), early.all[n].end());
         // (A few a batch.)
@@ -1390,6 +1405,30 @@ void xenos_renderer::build_open_ahead() {
         early.fresh.store(!early.to_build.empty(), std::memory_order_relaxed);
     }
     u64 queued = 0;
+    for (const recipe &into : into_new) {
+        formats color{};
+        for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(into.color[i]);
+        const VkRenderPass pass = pass_for(color, into.msaa);
+        if (!pass) continue;
+        const auto ask = [&](const recipe &r, part which) {
+            const u64 key = part_key(r, which);
+            const u32 unblended = unblended_of(r);
+            const std::lock_guard held(p.lock);
+            if (p.queues.empty() || !p.halves.try_emplace(key).second) return;
+            p.pending.insert(key);
+            p.queue_of(key, false).push_front({r, key, pass, unblended, true, false, false, false, which});
+            ++queued;
+        };
+        recipe r = into;
+        r.param_gen = xenos_shader_generator::NO_PARAM_GEN;
+        // Triangles and points: what new effects are drawn as (lines wait for a draw).
+        for (const u32 prim : {4u, 1u}) {
+            r.prim = prim, r.depth_export = 0;
+            if (open_mixed) ask(mixed_of(open_of(r)), VERTEX_HALF);
+        }
+        r.prim = 4, r.depth_export = EARLY_TESTS;
+        if (no_pixel_stage && !r.mode) ask(open_of(r), PIXEL_HALF);
+    }
     for (const auto &program : some) {
         const std::vector<target_set> &known = target_sets[program.outputs];
         target_set usual{};
@@ -1398,7 +1437,7 @@ void xenos_renderer::build_open_ahead() {
             const target_set &into = known.empty() ? usual : known[i];
             recipe r{};
             r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
-            r.prim = 4, r.msaa = into.msaa, r.color = into.color;
+            r.prim = 4, r.msaa = into.msaa, r.mode = into.coverage, r.color = into.color;
             r.depth_export = program.ps->program.exports_depth ? 1 : 0;
             r = open_of(r);
             formats color{};

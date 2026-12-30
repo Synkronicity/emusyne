@@ -399,6 +399,15 @@ private:
         r.depth = r.mask = r.restart = r.wire = 0;
         r.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
         r.depth_export |= OPEN_STATE;
+        // A draw that writes no colour and drops no pixel has no pixel stage (draws_pixels), whatever its program: one variant for
+        // all of them. (Rise of the Tomb Raider's first visit: 40 of the 456 pixel halves its draws asked for, each compiled for
+        // nothing.)
+        u32 written = 0;
+        for (u32 i = 0; i < 4; ++i)
+            if (from.color[i]) written |= from.mask >> (4 * i) & 0xf;
+        if (no_pixel_stage && (from.depth_export & EARLY_TESTS) && !written)
+            r.ps = 0, r.interpolators = 0, r.param_gen = xenos_shader_generator::NO_PARAM_GEN,
+            r.depth_export = OPEN_STATE | EARLY_TESTS;
         return r;
     }
     // The last pipeline that pipeline() or linked_waited() gave is an open one: the state to set with it (set_state).
@@ -590,7 +599,7 @@ private:
         struct program {
             std::shared_ptr<XBOX360::XENOS::shader> ps;
             u32 interpolators{}, param_gen{};
-            u32 outputs{}; // its colour outputs' number, one at least (what an unwritten target takes)
+            u32 outputs{}; // outputs_of
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
@@ -607,17 +616,30 @@ private:
         u64 best{};
     } long_states_of[2];
     void note_long_state(const recipe &r);
-    // What targets the game draws into, by their number: their formats and samples, the likeliest first. A program found in memory
-    // is built as its open variant (open_of), which needs no more of a draw than that, for the first SETS_AHEAD of them: by eleven
-    // games' lists 91 in a hundred of a game's pixel programs draw into one of those three (Fable II: 84), 44 to 95 into the first.
+    // What targets the game draws into, by the number of colours its programs write: their formats and samples, and whether the
+    // pixels' alpha goes to their coverage (recipe::mode's bit 3: 77 of the 254 pixel halves Red Dead Redemption's first town asked
+    // for), the likeliest first. (Not by the number of targets: Far Cry 3's materials write four colours and it binds three.) A
+    // program found in memory is built as its open variant (open_of), which needs no more of a draw than that, for the first
+    // SETS_AHEAD of them. Of what the draws of a first visit asked for, that much was known a second and more before, with three
+    // sets by the number of targets and with six so: Rise of the Tomb Raider 69 and 92 in a hundred, Far Cry 3 48 and 90, Red Dead
+    // Redemption 33 and 60.
     struct target_set {
-        u32 msaa{};
+        u32 msaa{}, coverage{};
         std::array<u32, 4> color{};
         u32 times{};
     };
     std::array<std::vector<target_set>, 5> target_sets;
-    static constexpr size_t SETS_AHEAD = 3;
-    void note_targets(const recipe &r);
+    static constexpr size_t SETS_AHEAD = 6;
+    // The colours a pixel program writes, up to its last; one at least (what an unwritten target takes).
+    static u32 outputs_of(const XBOX360::XENOS::shader &ps) {
+        return std::clamp(static_cast<u32>(std::bit_width(ps.program.colors)), 1u, 4u);
+    }
+    // Those met at all, and of them the ones build_open_ahead has yet to see: what a draw into one needs of no program is built as
+    // the first recipe that names it is noted (the interpreter's vertex half, for a vertex program not built yet, and the pixel
+    // half without a stage).
+    std::unordered_set<u64> targets_met;
+    std::vector<recipe> targets_new;
+    void note_targets(const recipe &r, u32 outputs);
     void build_open_ahead();
     // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
     // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
