@@ -72,6 +72,15 @@ constexpr code_site driver_sites[] = {
 };
 constexpr title_fix driver_fixes[] = {{"its main loop waits for the next event", driver_sites}};
 
+// Dark Summit, USA; title 54510004. After each picture its main loop, 60310 to the back branch at 60358, asks Direct3D
+// whether the GPU is still at work (15C430) and does its small jobs, its sound among them, over and over until the picture
+// is shown: it never waits, and takes all of the CPU's time (issue 78). The back branch now goes to 0F FF 01 and a HLT in the
+// six bytes of padding before the loop's head, 6030A, a HLT that wakes after the next device event.
+constexpr u8 summit_pad_was[] = {0x8d, 0x9b, 0x00, 0x00, 0x00, 0x00}, summit_pad_now[] = {0x0f, 0xff, 0x01, 0xf4, 0x90, 0x90};
+constexpr u8 summit_back_was[] = {0x85, 0xc0, 0x75, 0xb6}, summit_back_now[] = {0x85, 0xc0, 0x75, 0xb0};
+constexpr code_site summit_sites[] = {{0x6030a, summit_pad_was, summit_pad_now}, {0x60356, summit_back_was, summit_back_now}};
+constexpr title_fix summit_fixes[] = {{"its wait for the GPU sleeps until the next event", summit_sites}};
+
 // DreamWorks Over the Hedge, USA and Europe; title 41560058. Direct3D's vblank handler, 214A20, shows a flip only in the
 // vblank its count (21E278) equals the flip's target, and Reset, 210C20, adds one to that count when its parity matches
 // the encoder's field. On the console the handler takes every vblank and the two never drift apart; a vblank the CPU
@@ -159,6 +168,7 @@ constexpr title_entry titles[] = {
     {0x4b4e0019, {.widescreen = true}}, // Dance Dance Revolution Ultramix
     {0x4b4e0021, {.widescreen = true}}, // Dance Dance Revolution Ultramix 2
     {0x4b4e0029, {.widescreen = true}}, // Dance Dance Revolution Ultramix 3
+    {0x54510004, {.fixes = summit_fixes, .halt_call = 0x6030a}}, // Dark Summit
     {0x4d53002d, {.widescreen = true}}, // Dead or Alive 3
     {0x54430001, {.widescreen = true}}, // Dead or Alive 3
     {0x54430006, {.widescreen_file = "DOA2/datadvd.afs"}}, // Dead or Alive Ultimate
