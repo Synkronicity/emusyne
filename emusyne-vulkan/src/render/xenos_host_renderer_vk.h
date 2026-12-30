@@ -80,11 +80,12 @@ private:
         std::string error;
         std::vector<XBOX360::XENOS::ram_store> stores;
     };
-    // The game's shader programs looked for in its memory while it loads (xenos_shader_scan.h), on a low-priority thread of its
-    // own, and handed to the renderer (xenos_renderer::programs_found) before the game draws with them. A pass over RAM follows
-    // what the drives read, never the clock alone: the next one 2 s later at the earliest, twice as long after each that
-    // found nothing, a minute at most; and 2 s again once the drives have rested. Only where the renderer builds what is found
-    // (wants_programs). XBOX360_SHADER_SCAN=0: off; 1: wherever, to count them.
+    // The game's shader programs looked for in its memory while it loads (xenos_shader_scan.h), on a thread of its own, and handed
+    // to the renderer (xenos_renderer::programs_found) as they are found, before the game draws with them. A pass over RAM follows
+    // what the drives read, never the clock alone: the next one 2 s later at the earliest, twice as long after each that found
+    // nothing, 8 s at most; and 2 s again once the drives have rested. And one follows a draw with a program that had not been
+    // found (program_missed): a game that makes its programs as it needs them (Dishonored) is making the next ones now. Only where
+    // the renderer builds what is found (wants_programs). XBOX360_SHADER_SCAN=0: off; 1: wherever, to count them.
     struct program_watch {
         std::thread thread;
         std::mutex lock;

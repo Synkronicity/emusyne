@@ -118,6 +118,12 @@ struct vk_context {
     bool dynamic_topology{};
     PFN_vkCmdSetPrimitiveTopologyEXT CmdSetPrimitiveTopology{};
     PFN_vkCmdSetPrimitiveRestartEnableEXT CmdSetPrimitiveRestartEnable{};
+    // And how many samples a pixel has, where Xenos's 2x ones lie (sample_locations_2x) and whether alpha goes to the coverage.
+    bool dynamic_samples{};
+    PFN_vkCmdSetRasterizationSamplesEXT CmdSetRasterizationSamples{};
+    PFN_vkCmdSetAlphaToCoverageEnableEXT CmdSetAlphaToCoverageEnable{};
+    PFN_vkCmdSetSampleLocationsEnableEXT CmdSetSampleLocationsEnable{};
+    PFN_vkCmdSetSampleLocationsEXT CmdSetSampleLocations{};
 
     // VK_GOOGLE_display_timing, Gamescope's layer offers it: how often the display takes a frame
     // from the window's swapchain, and when each present reached the screen.

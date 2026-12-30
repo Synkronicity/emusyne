@@ -12,7 +12,7 @@
 // magic (102A1100 a pixel shader, 102A1101 a vertex shader), +4 the bytes of its virtual part (this header, the constants
 // by name), +8 those of its physical part (literal constants, then the code), +18h the offset of the program's description
 // in the virtual part, whose first two words are the code's offset in the physical part and its bytes. In an object the
-// word 16 bytes before the magic points at the physical part, in one of the views of RAM at A0000000-DFFFFFFF; in a file
+// word 16 bytes before the magic points at the physical part, in one of the views of RAM at A0000000-FFFFFFFF; in a file
 // read whole the physical part follows the virtual one. (Found in the 17559 system's memory with Far Cry 3 and Deus Ex: Human
 // Revolution at their loading screens: 89 and 93% of the pixel programs they went on to draw with came out word for word.
 // A vertex program is written over when it is bound, its fetches made for the vertices' layout, so it is not the one drawn with.)
@@ -22,8 +22,8 @@ struct found_program {
     bool pixel{};
     std::vector<u32> words; // as the command processor would load them, in the host's byte order
     // From its description: SQ_PROGRAM_CNTL and SQ_CONTEXT_MISC as Direct3D sets them for it (the interpolators, the register of the
-    // generated parameters; Far Cry 3: right for 318 of 343 pixel programs it drew with), and its colour outputs, one bit each.
-    u32 program_control{}, context_misc{}, outputs{};
+    // generated parameters; Far Cry 3: right for 318 of 343 pixel programs it drew with).
+    u32 program_control{}, context_misc{};
 };
 
 // A pass over RAM in pieces, read beside the running machine: what is torn is not taken (each program is read twice and must
