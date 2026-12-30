@@ -55,7 +55,7 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     vsh.o[5][0] = fog;
     vsh.run(*draw.program, draw.prog_start);
     output.position = vsh.o[0]; output.diffuse = vsh.o[back ? 7 : 3];
-    output.specular = vsh.o[back ? 8 : 4]; output.fog = NVxx::fog_register(*draw.fixed_function, vsh.o[5][0]);
+    output.specular = vsh.o[back ? 8 : 4]; output.fog = NVxx::fog_varying(*draw.fixed_function, vsh.o[5][0]);
     for (auto *colour : {&output.diffuse, &output.specular})
         for (f32 &c : *colour) c = std::isnan(c) ? 1.f : std::clamp(c, 0.f, 1.f);
     output.specular = NVxx::specular_register(*draw.fixed_function, output.specular);

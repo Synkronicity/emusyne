@@ -146,10 +146,15 @@ uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 #else
 #define draw_bits() SPEC_ALPHA_TEST
 #endif
-#define fog_curves() ((SPECIALIZED==0u?sw(63u):SPEC_ALPHA_TEST)&0x60000u)
+// (fixed_function.h fog_curve; linear_abs has its bias less 1 and its multiplier's sign in the draw's state)
+#define fog_curves() (((SPECIALIZED==0u?sw(63u):SPEC_ALPHA_TEST)>>17)&7u)
 vec4 fog_here(){
     vec4 fog=q_fog*v_w;const uint curve=fog_curves();
-    if(curve!=0u)fog.w=curve==0x20000u?exp2(16.0*fog.w):exp2(-32.0*fog.w*fog.w);
+    if(curve==4u)fog.w=abs(fog.w)>1e25?1.0:uintBitsToFloat(sw(85u))+uintBitsToFloat(sw(86u))*abs(fog.w);
+    else if(curve!=0u){
+        const float t=clamp(fog.w,-16.0,16.0);
+        fog.w=exp2(curve==1u?16.0*min(t,0.0):curve==2u?-32.0*t*t:-16.0*abs(t));
+    }
     return clamp(fog,0.0,1.0);
 }
 #define biased() ((draw_bits()&0x200u)!=0u)

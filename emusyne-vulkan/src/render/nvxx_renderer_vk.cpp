@@ -1396,12 +1396,19 @@ constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u 
               wrap_bit = 1u << 13, screen_bit = 1u << 14, // screen_bit: screen_shape_draw, nvxx_stage.glsl screen_2d
               border_bit = 1u << 15, // a stage reads a cube map with a border of its own (stage_border)
               step_bit = 1u << 16,   // while shrinking, a screen-shaped draw into a small target, which may be a console_step
-              fog_exp_bit = 1u << 17, fog_exp2_bit = 1u << 18; // the fog's curve where it is no line (nvxx.frag fog_here)
+              fog_shift = 17;        // bits 19:17, the fog's curve (nvxx.frag fog_here)
 
-u32 fog_curve_bits(const NVxx::fixed_function_state *state) {
-    if (!state || !state->fog_enable) return 0;
+// What a draw's pixels take of its fog: the curve, and for linear_abs its bias less 1 and its multiplier's sign.
+struct pixel_fog {
+    NVxx::fog_curve curve{};
+    f32 base{}, sign{};
+    bool operator==(const pixel_fog &) const = default;
+};
+pixel_fog pixel_fog_of(const NVxx::fixed_function_state *state) {
+    if (!state || !state->fog_enable) return {};
     const NVxx::fog_curve curve = NVxx::fog_curve_of(state->fog_mode);
-    return curve == NVxx::fog_curve::linear ? 0 : curve == NVxx::fog_curve::exp ? fog_exp_bit : fog_exp2_bit;
+    if (curve != NVxx::fog_curve::linear_abs) return {curve};
+    return {curve, state->fog_coefficients[0] - 1.f, std::copysign(1.f, state->fog_coefficients[1])};
 }
 }
 
@@ -1425,7 +1432,11 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
     state.params[14] = draw.blend_color;
     static_assert(signed_equation >> 4 == signed_bit);
     state.params[15] = (draw.rs.alpha_test_enable ? 0x100 | (draw.rs.alpha_func & 7) : 0) | (draw.rs.blend_equation & signed_equation) >> 4 |
-                       (draw.rs.color_space_convert ? color_space_bit : 0) | fog_curve_bits(draw.fixed_function.get());
+                       (draw.rs.color_space_convert ? color_space_bit : 0);
+    const pixel_fog fog = pixel_fog_of(draw.fixed_function.get());
+    state.params[15] |= static_cast<u32>(fog.curve) << fog_shift;
+    state.shader[5] = std::bit_cast<u32>(fog.base);
+    state.shader[6] = std::bit_cast<u32>(fog.sign);
     state.shader[0] = draw.dot_rgbmapping;
     for (u32 i = 0; i < 3; ++i) state.shader[1 + i] = draw.eye_vector[i];
     state.shader[4] = draw.clip_plane_mode;
@@ -3268,7 +3279,7 @@ bool renders_alike(const NVxx::graphics::draw_capture_t &a, const NVxx::graphics
     };
     return a.prim == b.prim && a.count_zpass == b.count_zpass && same(a.stages, a.eye_vector) &&
            same(a.blend_color, a.raster) &&
-           (a.fixed_function == b.fixed_function || fog_curve_bits(a.fixed_function.get()) == fog_curve_bits(b.fixed_function.get()));
+           (a.fixed_function == b.fixed_function || pixel_fog_of(a.fixed_function.get()) == pixel_fog_of(b.fixed_function.get()));
 }
 
 bool culls_one_face(const NVxx::graphics::draw_capture_t &draw) {
