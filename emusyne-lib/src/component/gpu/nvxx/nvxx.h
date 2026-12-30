@@ -90,6 +90,9 @@ extern job_wait_row job_waits[4];
 u64 job_wait_now();
 #endif
 
+// Which zeta memory gets its depths back (core::zeta_stores).
+enum class zeta_store : u8 { none, uncompressed, copied };
+
 struct core {
     core(const chip &model, u32 installed_ram) : model(model), memory_size(installed_ram) {}
     const chip model;
@@ -603,9 +606,15 @@ struct core {
     // CRTC's depth and timing a frame before START, which is 0 until then: scanned, that frame would show the
     // kernel's code and data from address 0.
     bool dark_until_start{};
-    // Zeta memory outside compressed tiles gets the depths and stencils the draws wrote when something reads it
-    // (note_recorded, the host renderer's zeta stores): a title's quirk, for what a CPU read of one costs.
-    std::atomic<bool> zeta_stores{};
+    // Zeta memory gets the depths and stencils the draws wrote when something reads it (note_recorded, the host
+    // renderer's zeta stores): a title's quirk, for what a CPU read of one costs. In a compressed tile the CPU would find
+    // compressed words, but the GPU's own copies find the depths: `copied` is for a title that copies those.
+    std::atomic<zeta_store> zeta_stores{};
+    [[nodiscard]] bool stores_zeta(const graphics::surface_t &surface) const {
+        const zeta_store which = zeta_stores.load(std::memory_order_relaxed);
+        return which != zeta_store::none && (surface.format >> 4 & 3) &&
+               (which == zeta_store::copied || !pfb.tiles.compressed_zeta(surface.zeta_offset));
+    }
     // A CPU write over a texture recorded draws read keeps its bytes for them instead of handing the draws over
     // (keep_texture_reads): a title's quirk, the titles that stream sprites through one texture.
     std::atomic<bool> keep_texture_versions{};
