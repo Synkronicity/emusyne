@@ -688,6 +688,7 @@ void core::reset() {
 }
 
 core::~core() {
+    if (xenos_gpu.cp.stop_readers) xenos_gpu.cp.stop_readers();
     if (PPC::store_wake_ctx == this) {
         PPC::store_wake_mask = nullptr;
         PPC::store_wake_ctx = nullptr;

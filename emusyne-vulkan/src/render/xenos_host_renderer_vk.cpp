@@ -85,6 +85,8 @@ bool xenos_host_renderer::attach(X::core &core, void (*host_call)(int (*fn)(void
         worker->settled_renderer().console_programs(cp->own_programs());
     if (const char *scan = test_env("XBOX360_SHADER_SCAN"); looks_for_programs && (scan ? scan[0] != '0' : worker->settled_renderer().wants_exports()))
         program_watcher.start(core, worker->settled_renderer());
+    machine_gone = false;
+    cp->stop_readers = [this] { program_watcher.stop(), machine_gone = true; };
     cp_core.start("Xenos command processor");
     return true;
 }
@@ -675,7 +677,7 @@ void xenos_host_renderer::detach() {
     flip_times.print(" (at the end)");
     program_watcher.stop();
     cp_core.stop();
-    if (cp) cp->renderer = {};
+    if (cp && !machine_gone) cp->renderer = {}, cp->stop_readers = {};
     cp = nullptr;
     worker.reset();
     if (vk) vk->destroy();

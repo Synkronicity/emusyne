@@ -32,6 +32,7 @@ struct xenos_host_renderer {
     ~xenos_host_renderer();
     // Whether it looks for the game's shader programs in RAM (program_watch); set before attach.
     bool looks_for_programs = true;
+    bool machine_gone{}; // its core was destroyed before detach
     // False where there is no Vulkan device: the slots stay empty and draws are reported, not drawn.
     // `background`: it returns while the game's saved shaders are still being read; the machine must not run until
     // shader_progress says they are in.

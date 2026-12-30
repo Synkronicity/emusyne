@@ -93,6 +93,9 @@ struct core {
     // xenos_shader_scan.h). ram_moves: held while RAM is made anew, and by a host thread that reads it on its own account.
     std::atomic<u64> drives_read{0};
     std::mutex ram_moves;
+    // Stops those threads: the machine calls it before it goes (core::~core), as an app quitting lets its machine go before the host
+    // renderer, whose look for programs then read RAM that was gone (a crash at the exit, 2026-12-30).
+    std::function<void()> stop_readers;
     // For a frontend's metrics, read from its own thread: draws and resolves recorded, and the
     // resolves into the surface the display shows (front_address, its 4 KB-aligned base, set by the
     // machine at each frame's scan-out): the guest's frames, as its Present lands there.
