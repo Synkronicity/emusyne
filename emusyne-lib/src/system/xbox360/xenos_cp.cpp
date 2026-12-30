@@ -3144,6 +3144,7 @@ bool core::draw_packet(u32 initiator, u32 dma_base, u32 dma_size, char *why, siz
             std::vector<u32> taken;
             port.keep_pages(port.context, p.begin, static_cast<u32>(std::min<u64>(p.end, 0xffffffffu)), p.serial, &taken);
             // Pages the CPU had taken back from the copy this one is carried on from: RAM's bytes go over the copy's.
+            p.mixed = !taken.empty();
             for (const u32 page : taken) {
                 auto &b = c.taken_pages.emplace_back();
                 b.address = page << 12;

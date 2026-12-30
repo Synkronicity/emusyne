@@ -2136,7 +2136,9 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                                           ((texture_endian == 2 && q->endian == 0) || (texture_endian == 0 && q->endian == 2))));
                 if (q && q->picture && q->rects_n && order && pictured_as(*q) && pitch == q->pitch &&
                     width <= q->pitch && height <= q->height) {
-                    if (rects_cover(*q, width, height)) {
+                    // (Else one resolved in part over what another surface left there: XBOX360_PART_LINKS=0: made from the bytes.)
+                    static const bool part_links = !(test_env("XBOX360_PART_LINKS") && test_env("XBOX360_PART_LINKS")[0] == '0');
+                    if (rects_cover(*q, width, height) || (part_links && rest_is_anothers(unsettled, *q))) {
                         link = q;
                         reversed = texture_endian != q->endian;
                     }
@@ -3121,7 +3123,7 @@ void note_rects(std::vector<pending_surface> &pending, pending_surface &p, const
         whole->unlike |= p.unlike;
     }
     p.rects_n = 0, p.rects_end = 0;
-    if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.rects_end = prior->rects_end, p.unlike |= prior->unlike;
+    if (prior && one_picture(*prior)) p.rects = prior->rects, p.rects_n = prior->rects_n, p.rects_end = prior->rects_end, p.unlike |= prior->unlike, p.mixed |= prior->mixed;
     if (p.picture) add_rect(p, p.rect_x, p.rect_y, p.rect_w, p.rect_h, written);
 }
 
@@ -3153,6 +3155,18 @@ bool rects_cover(const pending_surface &q, u32 width, u32 height) {
         }
     }
     return true;
+}
+
+bool rest_is_anothers(std::span<const pending_surface> pending, const pending_surface &q) {
+    if (q.mixed || !q.pitch || !q.height) return false;
+    const auto tiles = [](const pending_surface &p) { return u64{(p.pitch + 31) / 32} * ((p.height + 31) / 32); }; // (4 KB each, of 4-byte texels)
+    const u64 end = q.begin + (tiles(q) << 12);
+    const pending_surface *under = nullptr;
+    for (const auto &p : pending)
+        if (p.begin != q.begin && p.begin < end && p.end > q.begin && (!under || p.serial > under->serial)) under = &p;
+    if (!under || under->hollow || under->exported || under->mixed || under->serial >= q.serial || under->begin >= q.begin || under->end < end) return false;
+    const pending_surface &u = *under;
+    return !u.rect_x && !u.rect_y && u.rect_w >= u.pitch && u.rect_h >= u.height && (u.pitch != q.pitch || u.end - u.begin != tiles(u) << 12);
 }
 
 std::shared_ptr<shader> load_shader(bool pixel, std::vector<u32> words) {
