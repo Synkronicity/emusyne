@@ -28,7 +28,7 @@ layout(location=7) noperspective out float v_q;
 layout(location=8) flat out vec4 v_diffuse_flat;
 layout(location=9) flat out vec4 v_specular_flat;
 layout(location=10) noperspective out float v_line;
-#ifdef NVXX_EYE_CUT
+#if defined(NVXX_EYE_CUT) || defined(NVXX_W_PLANE)
 out gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[1]; };
 #endif
 // The position the same in every pipeline, to the bit: a light pass at EQUAL has to land on the depth of the first pass, and a
@@ -347,6 +347,8 @@ void main() {
     v_q = q;
 #ifdef NVXX_W_PLANE
     v_plane = vec3(gl_Position.xy / gl_Position.w * w, w);
+    // The rasteriser's clip by depth is off for a w-buffer's draws, which reach past the far plane; this is its near one.
+    gl_ClipDistance[0] = (pc.flags & 0x400000u) != 0u ? gl_Position.z : 1.0;
 #endif
     // Points take SET_POINT_SIZE, a POINT polygon mode's too, or with SET_POINT_PARAMS_ENABLE the
     // transform's size for the vertex.

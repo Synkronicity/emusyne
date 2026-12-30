@@ -519,6 +519,7 @@ private:
     // interpolated w.
     bool w_plane{};
     bool range_by_pixel{}; // NVIDIA, Intel: depth outside the range is culled by the shader, never clipped (setup)
+    bool w_past_far{true}; // a w-buffer's draws past the far plane of z are drawn, as on the console
     // The values a draw hands its pixels are interpolated through the position's w and not straight across the screen: push flag
     // bit 29 (nvxx.vert), or 0.
     u32 through_w{};

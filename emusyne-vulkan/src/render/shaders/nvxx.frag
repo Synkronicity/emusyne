@@ -610,7 +610,12 @@ void main(){
     // Where the rasteriser clips nothing by depth (range_by_pixel), the pixel's own z, v_line, for a gl_FragCoord.z that
     // may come clamped; a w-buffer's draws, whose range is of w, stay behind the near plane by it too (Brothers in Arms: Earned
     // in Blood, a wall between the eye and the near plane), and are drawn past the far one.
+    // (AMD's w-buffer draws have the near plane cut by nvxx.vert: a pixel before it would be shaded for nothing.)
+#ifdef NVXX_W_PLANE
+    const bool by_pixel=false;
+#else
     const bool by_pixel=(pc.flags&0x400000u)!=0u;
+#endif
 #ifdef NVXX_WRITES_DEPTH
     if(by_pixel&&(pc.flags&4u)!=0u){
         const float unit=1.0/pc.depth_scale;
