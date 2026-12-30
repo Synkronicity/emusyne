@@ -9,7 +9,9 @@
 #include <vector>
 
 #include <bit>
+#include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "system/xbox360/xenos_draw.h"
 #include "system/xbox360/xenos_export.h"
@@ -215,6 +217,89 @@ void fetch_index_kinds() {
         two.vfetch.format = 25, two.vfetch.integer = true;
         check(kinds({two, fetch(4, 2, 2), fetch(4, 3, 2), fetch(4, 1, 2)}) == K{V, F, F, FETCH_BY_FETCHED}, "fetches by the components 16:16 lacks, and one it has");
         check(kinds({fetch(0, 0, 4, {U::ZERO, U::ONE, 0, 1}), fetch(4, 0, 2), fetch(4, 1, 2)}) == K{V, F, F}, "fetches by a swizzle's 0 and 1");
+    }
+    // Other arithmetic on the index (BY_TERM), as instances are told apart: c0 = {0.5, 1 / vertices, vertices, first}.
+    // r1.x = index + c0.x; r1.x = r1.x * c0.y; r2.x = trunc(r1.x) (the instance); r0.w = index + c0.w; r0.z = r0.w - r2.x * c0.z.
+    {
+        const auto temp = [](u32 index, u8 component, bool negate = false) {
+            U::alu::source r;
+            r.temporary = true, r.index = index, r.component = component, r.swizzle = {component, component, component, component}, r.negate = negate;
+            return r;
+        };
+        const auto held = [](u8 component, u32 index = 0) {
+            U::alu::source r;
+            r.index = index, r.component = component, r.swizzle = {component, component, component, component};
+            return r;
+        };
+        const auto scalar_of = [&](u32 op, u32 to_reg, u32 mask, U::alu::source a, U::alu::source b) {
+            U::step s = scalar(op, to_reg, mask);
+            s.op.scalar_a = a, s.op.scalar_b = b, s.op.scalar_operands = 2;
+            return s;
+        };
+        const auto vector_of = [&](u32 op, u32 to_reg, u32 mask, U::alu::source a, U::alu::source b, U::alu::source c) {
+            U::step s = vector(op, to_reg, mask);
+            s.op.src = {a, b, c};
+            return s;
+        };
+        const auto traced = [](std::vector<U::step> steps, std::vector<index_term> &terms) {
+            U::program p;
+            p.steps = std::move(steps);
+            std::vector<fetch_index> k;
+            fetch_indices(p, 0, k, &terms);
+            return k;
+        };
+        const std::vector<U::step> program{scalar_of(44, 1, 1, held(0), temp(0, 0)), scalar_of(42, 1, 1, held(1), temp(1, 0)), vector_of(U::V_TRUNC, 2, 1, temp(1, 0), {}, {}),
+                                           vector_of(U::V_ADD, 0, 8, temp(0, 0), held(3), {}), vector_of(U::V_MAD, 0, 4, temp(2, 0, true), held(2), temp(0, 3)),
+                                           fetch(0, 2, 5), fetch(2, 0, 6), fetch(0, 0, 7), fetch(5, 0, 7)};
+        std::vector<index_term> terms;
+        const auto k = traced(program, terms);
+        check(k.size() == 4 && k[0].kind == FETCH_BY_TERM && k[1].kind == FETCH_BY_TERM && k[2].kind == V && k[3].kind == O, "an instance and its vertex from the index");
+        check(kinds(program) == K{O, O, V, O}, "no terms asked for: not known");
+        const auto spans = [](const std::vector<index_term> &of, const std::array<float, 4> &c, u32 from, u32 to) {
+            std::vector<float> values(of.size());
+            for (size_t i = 0; i < of.size(); ++i)
+                if (of[i].what == index_term::op::CONSTANT) values[i] = c[of[i].component];
+            std::vector<index_span> spans(of.size());
+            index_ranges(of, values, from, to, spans);
+            return spans;
+        };
+        // Every index's own instance and vertex, as floats, lie within the bounds; and the bounds are not much wider.
+        bool within = true, narrow = true;
+        for (const u32 vertices : {3u, 4u, 18u, 69u, 449u, 1000u, 4096u})
+            for (const u32 from : {0u, 2002u, 90000u})
+                for (const u32 count : {1u, 7u, 449u, 5000u}) {
+                    const std::array<float, 4> c{0.5f, 1.0f / static_cast<float>(vertices), static_cast<float>(vertices), 0.0f};
+                    const auto s = spans(terms, c, from, from + count - 1);
+                    if (k[0].from >= s.size() || k[1].from >= s.size() || !s[k[0].from].known || !s[k[1].from].known) {
+                        within = false;
+                        continue;
+                    }
+                    const index_span &vertex = s[k[0].from], &instance = s[k[1].from];
+                    for (u32 i = from; i < from + count; ++i) {
+                        const float at = static_cast<float>(i), n = std::trunc((at + c[0]) * c[1]), v = at - n * c[2];
+                        within &= n >= instance.least && n <= instance.most && v >= vertex.least && v <= vertex.most;
+                    }
+                    narrow &= vertex.least > -1.0 && vertex.most < vertices + 1.0 && instance.most - instance.least <= std::trunc(count / vertices) + 1.0;
+                }
+        check(within, "the bounds hold every index's instance and vertex");
+        check(narrow, "a mesh drawn many times keeps to its own vertices");
+        check(!spans(terms, {0.5f, std::numeric_limits<float>::infinity(), 4.0f, 0.0f}, 0, 9)[k[0].from].known, "a constant that is no number: not known");
+        // A constant by a0 is not known; a subtraction, a clamp, a choice and an absolute value are.
+        U::step relative = vector_of(U::V_ADD, 0, 1, temp(0, 0), held(0), {});
+        relative.op.src[1].relative = true;
+        check(traced({relative, fetch(0, 0, 1)}, terms)[0].kind == O, "a constant by the address register");
+        U::step clamped = vector_of(U::V_ADD, 3, 1, temp(0, 0), held(0), {});
+        clamped.op.vector_clamp = true;
+        U::alu::source size = temp(1, 0);
+        size.absolute = true;
+        const auto m = traced({scalar_of(46, 1, 1, held(0), temp(0, 0)), clamped, vector_of(U::V_CND_GT, 2, 1, temp(3, 0), temp(1, 0), held(1)), vector_of(U::V_MAX, 4, 1, size, held(1), {}),
+                               fetch(1, 0, 5), fetch(3, 0, 5), fetch(2, 0, 5), fetch(4, 0, 5)}, terms);
+        const auto r = spans(terms, {10.0f, 30.0f, 0.0f, 0.0f}, 2, 25);
+        const auto near = [&](size_t n, double least, double most) {
+            if (n >= m.size() || m[n].kind != FETCH_BY_TERM || !r[m[n].from].known) return false;
+            return std::fabs(r[m[n].from].least - least) < 0.01 && std::fabs(r[m[n].from].most - most) < 0.01;
+        };
+        check(near(0, -15, 8) && near(1, 1, 1) && near(2, -15, 30) && near(3, 30, 30), "a subtraction, a clamp, a choice and an absolute value");
     }
     // The least and greatest of a stream's component (fetched_extent), as the shader's fetch decodes it.
     {

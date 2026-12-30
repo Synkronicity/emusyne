@@ -417,7 +417,7 @@ bool xenos_renderer::present(const X::present_request &r, u32 slot_index, bool s
         vmaInvalidateAllocation(vk->allocator, displays[slot_index].pixels.allocation, 0, VK_WHOLE_SIZE);
         if (ready) ready();
     });
-    next_slot = (next_slot + 1) % IN_FLIGHT;
+    next_slot = (next_slot + 1) % in_flight_most;
     ++presents;
     return true;
 }

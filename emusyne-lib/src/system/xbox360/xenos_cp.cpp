@@ -89,7 +89,7 @@ void core::reset() {
     batch_resolves = false;
     zpd_count = zpd_draws = 0;
     zpd_open = zpd_missed = zpd_unhanded = false;
-    zpd_waiting.clear();
+    zpd_waiting.clear(), zpd_lines = {};
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     keep_resolves = !(test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '1');
     keep_paused = false;
@@ -151,10 +151,7 @@ bool core::batch_has_sync() const {
 }
 
 bool core::batch_writes_ram() const {
-    return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && !c.keep) || (c.what == render_command::kind::memory_export && !c.keep) ||
-               c.what == render_command::kind::zpd;
-    });
+    return !commands.queries.empty() || batch_has_sync();
 }
 
 bool core::batch_full() const {
@@ -167,10 +164,45 @@ bool core::batch_full() const {
         return e ? std::clamp<size_t>(std::strtoul(e, nullptr, 0), 256, 1024) : size_t{1024};
     }();
     const size_t n = commands.size();
+    if (commands.queries.size() >= 4 * most) return true;
     if (n < 256 || (n < most && n % 256)) return false;
-    if (n >= most || !renderer.recorded || !renderer.finished || !handed_job) return true;
-    const bool behind = !renderer.recorded(renderer.context, handed_job) || (handed_job > 1 && !renderer.finished(renderer.context, handed_job - 1));
-    return !behind;
+    return n >= most || !renderer_behind();
+}
+
+bool core::renderer_behind() const {
+    if (!renderer.recorded || !renderer.finished || !handed_job) return false;
+    return !renderer.recorded(renderer.context, handed_job) || (handed_job > 1 && !renderer.finished(renderer.context, handed_job - 1));
+}
+
+// A fence's word after nothing in the batch being recorded but queries' results, while the renderer has work waiting: it need not
+// end the batch, which would only wait behind the others. (Saints Row: Gat out of Hell writes ~30 such words a picture among its
+// queries: ~36 batches a picture, each with its passes' ends.) XBOX360_HOLD_FENCES=0 (a test's): each ends its batch.
+bool core::fence_can_wait() const {
+    static const bool off = test_env("XBOX360_HOLD_FENCES") && test_env("XBOX360_HOLD_FENCES")[0] == '0';
+    return !off && !batch_resolves && commands.size() < 512 && !batch_has_sync() && renderer_behind();
+}
+
+// Whether a query's result still to be written lies over the block at `at`.
+bool core::zpd_waits_over(u32 at) const {
+    const auto over = [&](const zpd_wait &w) { return w.at < at + 32 && at < w.at + 32; };
+    for (u32 line = at / 32; line <= (at + 28) / 32; ++line)
+        if (const auto *l = zpd_lines.find(line)) {
+            if (over({l->last})) return true;
+            // (Blocks at places that are no multiple of 32, beside each other in the line.)
+            if (std::any_of(zpd_waiting.begin(), zpd_waiting.end(), over)) return true;
+        }
+    return false;
+}
+
+void core::zpd_waits(u32 at) {
+    zpd_waiting.push_back({at, 0});
+    for (u32 line = at / 32; line <= (at + 28) / 32; ++line) zpd_lines.add(line, at);
+}
+
+void core::zpd_waits_no_more() {
+    const u32 at = zpd_waiting.front().at;
+    zpd_waiting.pop_front();
+    for (u32 line = at / 32; line <= (at + 28) / 32; ++line) zpd_lines.take(line);
 }
 
 bool core::flush_batch(u32 why) {
@@ -182,7 +214,7 @@ bool core::flush_batch(u32 why) {
         static std::array<u64, 8> count{}, open{};
         static u64 total = 0;
         ++count[why & 7];
-        if (commands.back().what == render_command::kind::draw) ++open[why & 7];
+        if (commands.size() && commands.back().what == render_command::kind::draw) ++open[why & 7];
         if (++total % 3000 == 0) {
             static const char *names[8] = {"other", "a release of kept resolves", "a settle", "a memory write after the renderer",
                                            "query writes at the ring's end", "resolves or exports held", "an interrupt", "a hand-over"};
@@ -201,9 +233,12 @@ bool core::flush_batch(u32 why) {
         sync_kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export && !c->keep ? 2 : 0;
     u8 kind = 0;
     if (writes_ram)
-        for (auto c = commands.rbegin(); c != commands.rend() && !kind; ++c)
-            kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export && !c->keep ? 2
-                 : c->what == render_command::kind::zpd ? 3 : 0;
+        for (size_t n = commands.size(); !kind; --n) {
+            if (!commands.queries.empty() && commands.queries.back().before >= n) kind = 3;
+            if (kind || !n) break;
+            const render_command &c = commands[n - 1];
+            kind = c.what == render_command::kind::resolve && !c.keep ? 1 : c.what == render_command::kind::memory_export && !c.keep ? 2 : 0;
+        }
     pending_job = renderer.flush(renderer.context, commands);
     handed_job = std::max(handed_job, pending_job);
     if (writes_ram) ram_job = data_job = pending_job, ram_job_kind = data_job_kind = kind;
@@ -215,9 +250,9 @@ bool core::flush_batch(u32 why) {
     commands.clear();
     batch_resolves = false;
     if (zpd_unhanded)
-        for (zpd_wait &w : zpd_waiting)
-            if (!w.job) w.job = pending_job;
+        for (auto w = zpd_waiting.rbegin(); w != zpd_waiting.rend() && !w->job; ++w) w->job = pending_job;
     zpd_unhanded = false;
+    for (auto w = late_writes.rbegin(); w != late_writes.rend() && !w->job; ++w) w->job = pending_job;
     resolves_held = 0;
     return true;
 }
@@ -555,6 +590,8 @@ bool core::land_pending(u32 address, u32 bytes, const char *reason, char *why, s
     if (pending.empty() || !bytes) return true;
     const u64 b = address & 0x1ffffffcu, e = b + bytes;
     if (!pending.covers(b, e)) return true; // nothing pending there
+    // (Nor where all that reaches in is kept and its pages there are RAM's again: each draw's constants, in Red Dead Redemption.)
+    if ((!pending.any_unkept() || b >= pending.unkept_to() || e <= pending.unkept_from()) && !any_page_kept(b, e)) return true;
     const auto over = [&](const pending_list::slim &p) { return b < p.end && e > p.begin; };
     // The entries reaching in: the list's answer for the range (all of them where it lists only some).
     const auto reaching = [&](auto &&each) {
@@ -657,8 +694,16 @@ bool core::ram_write(u32 address, u32 value, char *why, size_t why_size, bool no
         // before it, 3.5 ms.
         static const bool after_all = test_env("XBOX360_FENCES_AFTER_ALL") && test_env("XBOX360_FENCES_AFTER_ALL")[0] == '1';
         if (!after_all && async_resolves.load(std::memory_order_relaxed) && renderer.finished) {
-            if (batch_resolves || zpd_unhanded || batch_writes_ram()) flush_batch(3);
             const u32 word = gpu_swap(value, address);
+            if (batch_resolves || zpd_unhanded || batch_writes_ram()) {
+                if (fence_can_wait()) {
+                    late_writes.push_back({0, at, word}); // (its job's number once the batch goes: flush_batch)
+                    if (deferred_writes.size() < DEFERRED_LIMIT || deferred_writes.contains(at & ~3u)) deferred_writes[at & ~3u] = word;
+                    else deferred_overflow = true;
+                    return true;
+                }
+                flush_batch(3);
+            }
             if (late_writes.empty() && (!data_job || renderer.finished(renderer.context, data_job))) {
                 // None pending: made now (below).
             } else {
@@ -1002,7 +1047,7 @@ void core::print_interrupt_waits(double seconds) {
 
 void core::apply_late_writes(bool all) {
     bool any = false;
-    while (!late_writes.empty() && (all || !renderer.finished || renderer.finished(renderer.context, late_writes.front().job))) {
+    while (!late_writes.empty() && (all || (late_writes.front().job && (!renderer.finished || renderer.finished(renderer.context, late_writes.front().job))))) {
         const late_write &w = late_writes.front();
         u8 *p = port.ram + w.at;
         for (u32 i = 0; i < 4; ++i) p[i] = static_cast<u8>(w.word >> (8 * i));
@@ -1554,7 +1599,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     // Total and Z pass the samples the renderer counted (none fail, the stencil's
                     // nor Z's: not counted), written by the host GPU after the draws before it, as
                     // the Xenos writes them (the renderer's count pass, guest RAM imported), else at
-                    // the draws' retirement (render_command::zpd_at).
+                    // the draws' retirement (query_write).
                     u32 at = 0;
                     if (!physical(block, at, why, why_size)) return false;
                     // The CP's own writes into the block still waiting (late_writes) made now: Direct3D marks a query's
@@ -1568,25 +1613,24 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                         deferred_writes.erase(w.at & ~3u);
                         return true;
                     });
-                    render_command z;
-                    z.what = render_command::kind::zpd;
-                    z.zpd_at = at;
-                    z.zpd_endian = block & 3;
-                    z.zpd_extra = zpd_missed ? SAMPLES : 0;
-                    z.zpd_frame = static_cast<u32>(frame.load(std::memory_order_relaxed));
+                    query_write &z = commands.query();
+                    z.at = at;
+                    z.endian = block & 3;
+                    z.extra = zpd_missed ? SAMPLES : 0;
+                    z.frame = static_cast<u32>(frame.load(std::memory_order_relaxed));
                     // XBOX360_ZPD_COMPARE=0: written whatever stands there.
                     static const bool compare = !(test_env("XBOX360_ZPD_COMPARE") && test_env("XBOX360_ZPD_COMPARE")[0] == '0');
-                    std::erase_if(zpd_waiting, [&](const zpd_wait &w) { return w.job && (!renderer.finished || renderer.finished(renderer.context, w.job)); });
-                    z.zpd_compare = compare && u64{at} + 32 <= port.ram_size;
-                    z.zpd_earlier = std::any_of(zpd_waiting.begin(), zpd_waiting.end(), [&](const zpd_wait &w) { return w.at < at + 32 && at < w.at + 32; });
-                    if (z.zpd_compare) {
+                    while (!zpd_waiting.empty() && (zpd_lines.full() || (zpd_waiting.front().job && (!renderer.finished || renderer.finished(renderer.context, zpd_waiting.front().job)))))
+                        zpd_waits_no_more();
+                    z.compare = compare && u64{at} + 32 <= port.ram_size;
+                    z.earlier = zpd_waits_over(at);
+                    if (z.compare) {
                         // (Read as the CP reads: what a kept resolve still owes these bytes is in RAM then.)
                         for (u32 n = 0, v = 0; n < 8; ++n)
                             if (!ram_read((block & ~3u) + 4 * n, v, why, why_size)) return false;
-                        std::memcpy(z.zpd_was.data(), port.ram + at, 32);
+                        std::memcpy(z.was.data(), port.ram + at, 32);
                     }
-                    zpd_waiting.push_back({at, 0});
-                    commands.push_back(std::move(z));
+                    zpd_waits(at);
                     zpd_open = zpd_unhanded = jobs_unsettled = true;
                     zpd_missed = false;
                     zpd_draws = 0;
@@ -1647,6 +1691,10 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (opcode == SET_CONSTANT) return write_registers(s, index, count - 1, why, why_size);
             if (base == 0x4000 && load_coming(address, index - base, dwords & 0xfff)) return skip_rest();
             if (!land_pending(address, 4 * (dwords & 0xfff), "constants loaded from memory", why, why_size)) return false;
+            if (const u32 n = dwords & 0xfff; n && !(address & 3) && port.ram && u64{address} + 4ull * n <= port.ram_size) {
+                stream there{address, 0, 0, n, 2, false, words_of(address, n)}; // (all at once, as the ring's)
+                return write_registers(there, index, n, why, why_size) && skip_rest();
+            }
             for (u32 n = 0; n < (dwords & 0xfff); ++n, ++index) {
                 u32 v = 0;
                 if (!ram_read((address + 4 * n) | 2, v, why, why_size) || !write_register(index, v, why, why_size)) return false;
@@ -1684,19 +1732,8 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             if (swap_as != 2 || !length_words) lies = nullptr;
             met_shader &met = met_shaders[lies ? ((static_cast<u64>(lies - port.ram) >> 2) * 0x9E3779B97F4A7C15ull ^ type) >> 54 : 0];
             if (lies && met.shader && met.lies == lies && met.type == type && met.shader->words.size() == length_words) {
-                bool same = true;
-                for (u32 n = 0; n < length_words && same; n += 64) {
-                    const u32 some = std::min(64u, length_words - n);
-                    u32 differ = 0;
-                    for (u32 k = 0; k < some; ++k) {
-                        u32 v;
-                        std::memcpy(&v, lies + 4 * (n + k), 4);
-                        differ |= gpu_swap(v, 2) ^ met.shader->words[n + k];
-                    }
-                    same = !differ;
-                }
-                if (same) {
-                    loaded[type] = met.shader;
+                if (!std::memcmp(lies, met.bytes.get(), size_t{4} * length_words)) {
+                    if (loaded[type] != met.shader) loaded[type] = met.shader;
                     if (opcode == IM_LOAD_IMMEDIATE) s.at = s.ring ? (s.at + length_words) % s.size : s.at + length_words;
                     return skip_rest();
                 }
@@ -1714,7 +1751,13 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
             for (size_t i = 0; i < head.size() && i < words.size(); ++i) head[i] = words[i];
             const size_t length = words.size();
             loaded[type] = load_shader(type == 1, std::move(words));
-            if (lies) met = {lies, type, loaded[type]};
+            if (lies) {
+                met = {lies, type, loaded[type], std::make_unique_for_overwrite<u8[]>(size_t{4} * length_words)};
+                for (u32 n = 0; loaded[type] && n < length_words; ++n) { // (the words read above, not memory again: it may have been written since)
+                    const u32 v = gpu_swap(loaded[type]->words[n], 2);
+                    std::memcpy(met.bytes.get() + 4 * n, &v, 4);
+                }
+            }
             // A shader that does not parse: where it came from, said at its load (the draw that meets it stops the
             // machine later). Far Cry 3 now and then loads one of zeros or garbage words.
             if (loaded[type] && !loaded[type]->parsed) {

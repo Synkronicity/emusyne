@@ -594,6 +594,8 @@ set(SOURCE_LIST
         "src/helpers/work_pool.cpp"
         "src/helpers/xbe_patch.cpp"
         "src/helpers/work_pool.h"
+        "src/helpers/own_core.cpp"
+        "src/helpers/own_core.h"
         "src/helpers/ram_write_log.cpp"
         "src/helpers/ram_write_log.h"
         "src/helpers/host_info.cpp"

@@ -58,7 +58,7 @@ struct xenos_shader_progress {
 // draws into the EDRAM's render targets and resolves them into guest memory's layout. A render
 // target is a Vulkan image per (EDRAM base, pitch), kept between batches as the EDRAM keeps its
 // contents. Each batch is one submission (several where the shader interpreter's draws would hold
-// the GPU too long: INTERP_BOUND), not waited for: up to IN_FLIGHT run at once, and each
+// the GPU too long: INTERP_BOUND), not waited for: up to in_flight_most run at once, and each
 // retires once its fence passes, its resolves' bytes written into RAM then (`memory`). The worker
 // counts a job finished only when its batch has retired, so a wait for a job is a wait for its
 // bytes in RAM.
@@ -608,6 +608,9 @@ private:
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
+        // The vertex programs found that write memory, not queued yet: nothing stands in for a memory export (export_pipeline).
+        std::vector<std::shared_ptr<XBOX360::XENOS::shader>> exports;
+        u64 exports_queued{};
         // With open_states every pixel program found, by its outputs: looked at again when the likeliest targets change.
         std::array<std::vector<program>, 5> all;
         std::array<bool, 5> again{};
@@ -664,6 +667,13 @@ private:
     std::vector<recipe> targets_new;
     void note_targets(const recipe &r, u32 outputs);
     void build_open_ahead();
+    void build_exports_ahead();
+    // Whether the game draws a scene or loads one (shader_pack::spare_full): so many commands in a quarter of a second are a scene's,
+    // 130 a picture at 30 a second (a loading screen's are 10 to 60).
+    static constexpr u64 SCENE_COMMANDS = 1000;
+    u64 scene_commands{};
+    std::chrono::steady_clock::time_point scene_from{};
+    void note_scene(size_t commands);
     // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
     // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
     // has the driver's own cache of its code. Not in the pack: they are found again.
@@ -1427,14 +1437,14 @@ private:
         std::vector<phase_note> phases;
         // Run once it is done, at its retirement (a composed picture's publication).
         std::vector<std::function<void()>> on_retire;
-        // Occlusion queries (render_command::count, kind::zpd): the batch's pool and its size, and
+        // Occlusion queries (render_command::count, query_write): the batch's pool and its size, and
         // in order each counted draw's query and each query block to write (settle_samples).
         VkQueryPool samples{};
         u32 samples_capacity{};
         struct zpd_step {
             bool write{}; // a query block written (else a draw's samples added)
             u32 query{}, at{}, endian{}, extra{}, frame{}; // (extra: samples added with it; of a draw, those its query should give, or 0, and in endian its kind)
-            bool compare{}, earlier{}; // (render_command::zpd_compare, zpd_earlier)
+            bool compare{}, earlier{}; // (query_write::compare, earlier)
             std::array<u32, 8> was{};
             std::vector<std::pair<u32, u32>> marks; // the CP's own words still to be written there first (later_writes): word, value
             std::shared_ptr<zpd_reused> reused{}; // XBOX360_ZPD_REUSE's (a test's)
@@ -1511,7 +1521,17 @@ public:
     }
 
 private:
-    static constexpr u32 IN_FLIGHT = 8;
+    // The batches handed to the GPU and not done yet, at most: the recording thread waits for the oldest past them. On Linux 32: a
+    // picture of many small batches (Saints Row: Gat out of Hell, 36) had it stand a fifth of the time at 8 with work it could do.
+    // Elsewhere 8: a Windows driver takes a device whose queue goes 2 s without an end from it. XBOX360_IN_FLIGHT=n (a test's).
+    static constexpr u32 IN_FLIGHT = 32;
+#if defined(__linux__) && !defined(__ANDROID__)
+    static constexpr u32 IN_FLIGHT_DEFAULT = 32;
+#else
+    static constexpr u32 IN_FLIGHT_DEFAULT = 8;
+#endif
+    const u32 in_flight_most =
+        std::getenv("XBOX360_IN_FLIGHT") ? std::clamp(static_cast<u32>(std::strtoul(std::getenv("XBOX360_IN_FLIGHT"), nullptr, 10)), 2u, IN_FLIGHT) : IN_FLIGHT_DEFAULT;
     // The display slots (present): each an image the size of the picture, its framebuffer, and a
     // host-visible copy of its pixels.
     struct display_slot {
@@ -1552,7 +1572,34 @@ private:
     // A query's eight-word count block, its pass counts last and whole (xenos_renderer_vk.cpp).
     bool write_count_block(u32 at, const u32 (&w)[8], const std::array<u32, 8> *seen, zpd_reused *reused = nullptr);
     // By block, the result last written there by the CPU (zpd_step::earlier).
-    std::unordered_map<u32, std::array<u32, 8>> zpd_results_written;
+    // (The last KEPT of all: no more than the command processor holds waiting when it says that an earlier one is to come.)
+    class written_results {
+    public:
+        void put(u32 at, const u32 (&words)[8]) {
+            if (all_.empty()) all_.resize(KEPT);
+            result &to = all_[next_ % KEPT];
+            to.at = at, std::copy_n(words, 8, to.words.begin());
+            last_[slot(at)] = next_++;
+        }
+        [[nodiscard]] const std::array<u32, 8> *find(u32 at) const {
+            if (all_.empty()) return nullptr;
+            if (const result &r = all_[last_[slot(at)] % KEPT]; r.at == at) return &r.words;
+            for (u32 n = 1; n <= std::min(next_, KEPT); ++n)
+                if (const result &r = all_[(next_ - n) % KEPT]; r.at == at) return &r.words;
+            return nullptr;
+        }
+
+    private:
+        static constexpr u32 KEPT = 8192, SLOTS = 4096;
+        static u32 slot(u32 at) { return (at * 0x9E3779B1u) >> 20; }
+        struct result {
+            u32 at{~0u};
+            std::array<u32, 8> words{};
+        };
+        std::vector<result> all_;
+        std::array<u32, SLOTS> last_{};
+        u32 next_{};
+    } zpd_results_written;
     std::array<in_flight, IN_FLIGHT> slots{};
     // The kept copies (memories) by 4 KB page, for take_back: changed by the render worker under the lock. A page's
     // newest resolve, the submission after which its bytes are in the copy (NOT_READY: an encode put off), and whether the
@@ -1676,6 +1723,10 @@ private:
     std::unordered_map<u64, VkShaderModule> modules;
     std::unordered_map<u64, VkPipeline> pipelines;
     std::unordered_map<u32, VkSampler> samplers;
+    std::array<std::pair<u32, VkSampler>, 256> samplers_recent{}; // (asked for several times a draw)
+    // The indices of quads drawn in their vertices' order, two triangles each: one buffer for every such draw, for so many.
+    buffer quads_in_order{};
+    u32 quads_in_order_count{};
     std::map<u64, target> targets;
     // EDRAM is one memory of 2048 tiles (5120 bytes each: 80x16 samples of 32 bits), and every
     // target is a view of it from its base: targets at overlapping tiles alias. Here each target
@@ -1730,15 +1781,16 @@ private:
     // The whole tiles of a target in `area`, or false where it holds part of one.
     static bool whole_tiles(const target &t, const pixel_rect &area);
     void fill_tiles(const target &t, const pixel_rect &area, const edram_fill &f);
-    // The stencil of whole tiles of a depth target set to one value, their depth left: done in the targets that hold them,
-    // whatever their own sizes and samples, and nothing carried over. False, and nothing done, where one is not a depth's.
-    template <typename F> bool fill_stencil(VkCommandBuffer cb, const target &t, const pixel_rect &area, u32 value, F &&end_pass);
+    // The stencil of whole tiles of a depth target set to one value and their depth left, or the depth set and the stencil left
+    // (`aspect`: which, its value in `f`): done in the targets that hold them, whatever their own sizes and samples, and nothing
+    // carried over. False, and nothing done, where one is not a depth's.
+    template <typename F> bool fill_half(VkCommandBuffer cb, const target &t, const pixel_rect &area, VkImageAspectFlags aspect, const edram_fill &f, F &&end_pass);
     VkFramebuffer own_framebuffer(const target &t, VkExtent2D &extent); // the target alone
     // What a target is cleared to for a tile so filled (false: no way known to hold it).
     bool fill_value(const target &t, const edram_fill &f, VkClearValue &value) const;
     bool colour_fill(u32 format, const std::array<float, 4> &v, edram_fill &f) const;
     bool clear_filled(VkCommandBuffer cb, const target &t, const std::vector<std::pair<edram_fill, std::vector<VkRect2D>>> &fills);
-    u64 flat_draws{}, fill_clears{}, fill_clears_whole{}, stencil_fills{}, fills_counted{};
+    u64 flat_draws{}, fill_clears{}, fill_clears_whole{}, stencil_fills{}, depth_fills{}, fills_counted{};
     std::array<u64, 8> fills_checked{}, fills_wrong{}; // by MSAA mode, and from 4 those a scissor cut
     // Bumped where every tile's owner is forgotten (target::synced_at).
     u64 edram_generation = 1;

@@ -8,8 +8,8 @@
 
 namespace XBOX360::XENOS {
 namespace {
-// The magics as a host reads them (little-endian), the stage's bit (the last byte's) aside.
-constexpr u32 MAGIC = 0x00112a10, MAGIC_STAGE = 0x01000000;
+// The magics as a host reads them (little-endian), the last byte's bits for the stage and for a memory export aside.
+constexpr u32 MAGIC = 0x00112a10, MAGIC_BITS = 0x11000000;
 constexpr u32 HEADER_BYTES = 0x24, MOST_VIRTUAL = 0x10000, MOST_PHYSICAL = 0x20000;
 
 u32 word(const u8 *at) { return u32(at[0]) << 24 | u32(at[1]) << 16 | u32(at[2]) << 8 | at[3]; }
@@ -64,10 +64,10 @@ bool shader_scan::step(const u8 *ram, u64 ram_bytes, u64 bytes, std::vector<foun
         u32 words[RUN];
         std::memcpy(words, ram + at, size_t{n} * 4);
         u32 any = 0;
-        for (u32 i = 0; i < n; ++i) any |= (words[i] & ~MAGIC_STAGE) == MAGIC;
+        for (u32 i = 0; i < n; ++i) any |= (words[i] & ~MAGIC_BITS) == MAGIC;
         if (any)
             for (u32 i = 0; i < n; ++i)
-                if ((words[i] & ~MAGIC_STAGE) == MAGIC) look(ram, ram_bytes, at + 4ull * i, out);
+                if ((words[i] & ~MAGIC_BITS) == MAGIC) look(ram, ram_bytes, at + 4ull * i, out);
         at += 4ull * n;
     }
     if (at < (ram_bytes & ~3ull)) return false;

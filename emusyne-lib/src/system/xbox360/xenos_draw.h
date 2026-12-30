@@ -109,6 +109,7 @@ struct shader {
     mutable u64 fetch_index_met{};
     mutable bool fetch_index_known{};
     mutable std::vector<struct fetch_index> fetch_index;
+    mutable std::vector<struct index_term> index_terms; // (BY_TERM's)
     u64 hash{};
 };
 // How a vertex fetch's index is known, for the part of its buffer a draw can reach.
@@ -131,16 +132,46 @@ struct shader {
 //    (mul r0.yz, r0.xxxx, c255.xxyy, then three fetches by r0.y), each draw's fetch constant pointing at its records in
 //    a 512 KB buffer with what is left of the buffer as its size: 40 records wanted, up to 512 KB copied, 80 times a
 //    picture (623 MB a second in its first scene).
-//  - BY_OTHER: not known (other arithmetic, a float, a fetch in a loop): the buffer whole.
-enum : u8 { FETCH_BY_VERTEX, FETCH_BY_FLAG, FETCH_BY_FETCHED, FETCH_BY_OTHER, FETCH_BY_SCALED };
+//  - BY_TERM: other arithmetic on the vertex's own index, comparisons and float constants (index_term): between the bounds
+//    index_ranges works out for the draw. Saints Row: Gat out of Hell (and IV) draws many of a mesh at once: the instance is
+//    trunc((index + 0.5) * (1 / vertices)), the vertex what is left of it (index - instance * vertices), and its instances'
+//    records and the scene's particles lie in rings of 0.5 and 5 MB whose fetch constants reach to their ends. Taken whole,
+//    a picture's thousand draws copied 1 GB, a third of the command processor's thread's 70 ms.
+//  - BY_OTHER: not known (a value fetched as a float, a fetch in a loop, a constant by a0 or aL): the buffer whole.
+enum : u8 { FETCH_BY_VERTEX, FETCH_BY_FLAG, FETCH_BY_FETCHED, FETCH_BY_OTHER, FETCH_BY_SCALED, FETCH_BY_TERM };
 struct fetch_index {
     u8 kind{FETCH_BY_OTHER};
     u8 component{}; // BY_FETCHED: which of the earlier fetch's own components (0 x to 3 w); BY_SCALED: which of the constant's
-    u16 from{};     // BY_FETCHED: that fetch's number among the program's vertex fetches; BY_SCALED: the constant's number
+    u16 from{};     // BY_FETCHED: that fetch's number among the program's vertex fetches; BY_SCALED: the constant's number; BY_TERM: its term
     bool operator==(const fetch_index &) const = default;
 };
+// A value a fetch's index is made of: the vertex's own index, a flag (0 to 1), a constant's component, or an operation on
+// earlier terms.
+struct index_term {
+    enum class op : u8 { INDEX, FLAG, CONSTANT, ADD, MUL, MAD, MAX, MIN, FLOOR, TRUNC, EITHER } what{};
+    struct operand {
+        u8 at{}; // the term
+        bool negate{}, absolute{};
+        bool operator==(const operand &) const = default;
+    };
+    std::array<operand, 3> in{};
+    bool clamp{};   // to 0..1
+    u8 component{}; // CONSTANT's
+    u16 constant{};
+    bool operator==(const index_term &) const = default;
+};
+// A term's bounds over a draw's vertices, and the same about a line through them (value = slope * index + rest), which keeps
+// what is left of a division (index - floor(index / n) * n) within n however many vertices the draw has.
+struct index_span {
+    double least{}, most{}, slope{}, rest_least{}, rest_most{};
+    bool known{};
+};
+// The bounds of `terms` over the vertex indices lo to hi; `constants` a value a term (a CONSTANT's; not finite: not known).
+void index_ranges(std::span<const index_term> terms, std::span<const float> constants, u32 lo, u32 hi, std::span<index_span> out);
+constexpr size_t INDEX_TERMS = 48; // at most, a program
 // Each vertex fetch step's index, in the program's order (one a step, those that do not run under `met` too: BY_OTHER).
-void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds);
+// `terms`: BY_TERM's, those the fetches need alone; none is traced without it.
+void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds, std::vector<index_term> *terms = nullptr);
 // The least and greatest of component `component` of a stream's elements lo to hi, as the vertex shader's fetch reads them
 // (xenos_vertex_fetch.glsl: integers, x from the first word's low end; past the stream's `words`, 0): the stream at `ram`,
 // its fetch constant's endian mode. False where the format is not one of BY_FETCHED's or the elements are too many.
@@ -355,6 +386,7 @@ public:
     [[nodiscard]] size_t size() const { return count; }
     [[nodiscard]] bool empty() const { return !count; }
     void clear() { count = 0; }
+    [[nodiscard]] size_t capacity() const { return room; }
 
 private:
     std::unique_ptr<u32[]> words;
@@ -363,11 +395,9 @@ private:
 
 // The rest, put back to these values for each use.
 struct command_fields {
-    // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
-    // (renderer_port::counts_samples); it draws nothing.
     // encode: the kept copies from export_begin on for export_bytes given their put-off conversions with this batch (a
     // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
-    enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
+    enum class kind : u8 { draw, resolve, memory_export, encode } what{};
     std::shared_ptr<const shader> vs, ps;
     u32 fetch_taken{}; // the parts of the fetch constants it has (command_registers::take_fetch)
     // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
@@ -555,18 +585,18 @@ struct command_fields {
     // A draw inside an occlusion query (core::zpd_open): the renderer counts the samples that pass
     // its depth and stencil tests into the running count the next query write writes.
     bool count{};
-    // A query write (kind::zpd): its block's RAM offset, the GPU's endian swap for it (the block
-    // address's low bits), and samples added to the running count before it, for draws since the
-    // last write that the renderer did not count (every query they are in ends visible); the
-    // frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
-    u32 zpd_at{}, zpd_endian{}, zpd_extra{}, zpd_frame{};
-    // The block's words as the command processor met the event, and whether the result is written only where they still stand
-    // (`zpd_compare`): the GPU here writes it later than the Xenos, and a game told of the work's end by an interrupt, which does not
-    // wait for a query's result, may have the memory in use for something else by then (Far Cry 3: a vertex shader).
-    // `zpd_earlier`: another result for the block was still to come at the event, which then is no change either.
-    bool zpd_compare{}, zpd_earlier{};
-    std::array<u32, 8> zpd_was{};
 };
+
+// A line asked of memory to be written: this core's alone when it comes. (A compiler without the processor's word for it makes a
+// read's of `__builtin_prefetch(at, 1)`: the line comes shared with the core that read it last, and the first store waits for that
+// one to let go of it. Every x86-64 processor takes the instruction; the oldest do nothing for it.)
+inline void ahead_to_write_line(const void *at) {
+#if defined(__x86_64__)
+    __asm__ volatile("prefetchw %0" : : "m"(*static_cast<const char *>(at)));
+#else
+    __builtin_prefetch(at, 1);
+#endif
+}
 
 struct render_command : command_slots, command_registers, command_fields {
     // The colour targets it uses, bit i for target i: a draw's target 0 and each its colour mask
@@ -611,7 +641,6 @@ struct render_command : command_slots, command_registers, command_fields {
     void ahead() const {
         ask(&context, sizeof context);
         for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
-        ask(&loops, sizeof loops);
         for (u32 w = 0; w < 3; ++w)
             if (vertex_slots[w])
                 for (const u32 n : {32 * w + static_cast<u32>(std::countr_zero(vertex_slots[w])), 32 * w + 31 - static_cast<u32>(std::countl_zero(vertex_slots[w]))})
@@ -624,30 +653,62 @@ struct render_command : command_slots, command_registers, command_fields {
                                                                           &texture_overlay_begin[n], &texture_overlay_end[n]})
                     __builtin_prefetch(at);
         }
-        ask(alu.data(), std::min<size_t>(4 * alu.size(), 1024));
         if (!memory.empty()) __builtin_prefetch(memory.data());
+    }
+    // For whoever writes a draw's constants block (by the renderer's commands' thread, long after they were captured and on another
+    // core than the one that goes through the rest): first its fields, a few draws later the constants they point at.
+    void ahead_of_block() const {
+        ask(&context, sizeof context), ask(&loops, sizeof loops);
+        __builtin_prefetch(&fetch_taken), __builtin_prefetch(&alu), __builtin_prefetch(&vs_met);
+    }
+    void ahead_constants() const {
+        for (u32 left = fetch_taken; left; left &= left - 1) __builtin_prefetch(&fetch[FETCH_PART * static_cast<u32>(std::countr_zero(left))]);
+        ask(alu.data(), std::min<size_t>(4 * alu.size(), 1024));
     }
     // For the capture: what it writes of any draw.
     void ahead_to_write() const {
         ask<1>(&context, sizeof context), ask<1>(&loops, sizeof loops);
-        for (const u32 n : {0u, 16u, 32u, 160u, 176u}) __builtin_prefetch(&fetch[n], 1); // (where most draws' are)
+        for (const u32 n : {0u, 16u, 32u, 160u, 176u}) ahead_to_write_line(&fetch[n]); // (where most draws' are)
         ask<1>(static_cast<const command_fields *>(this), sizeof(command_fields));
         ask<1>(&vertex_slots, 64);
         for (const void *at : std::initializer_list<const void *>{&vertices[80], &vertex_skip[80], &vertex_keys[88], &vertex_bytes[80], &textures, &texture_mips, &texture_keys,
                                                                   &texture_keys[8], &texture_links, &texture_link_view, &texture_pending, &texture_overlay_begin, &texture_overlay_end})
-            __builtin_prefetch(at, 1);
+            ahead_to_write_line(at);
+        ahead_to_write_line(&next_spare);
+    }
+    // The constants' own place: known once the lines above have come, so asked for as the capture is about to begin.
+    void ahead_to_write_constants() const {
+        for (size_t n = 0; n < std::min<size_t>(alu.capacity(), 128); n += 16) ahead_to_write_line(alu.data() + n);
     }
 
 private:
     template <int Write = 0>
     static void ask(const void *from, size_t bytes) {
         for (auto at = reinterpret_cast<uintptr_t>(from) & ~uintptr_t{63}, end = reinterpret_cast<uintptr_t>(from) + bytes; at < end; at += 64)
-            __builtin_prefetch(reinterpret_cast<const void *>(at), Write);
+            if constexpr (Write) ahead_to_write_line(reinterpret_cast<const void *>(at));
+            else __builtin_prefetch(reinterpret_cast<const void *>(at));
     }
 };
 
+// An occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples (renderer_port::counts_samples): after the first
+// `before` commands of its list. (A command of its own once, 5 KB captured and gone through: Saints Row: Gat out of Hell asks
+// about each of a picture's 2,300 draws, one write before it and one after.)
+struct query_write {
+    u32 before{};
+    // Its block's RAM offset, the GPU's endian swap for it (the block address's low bits), and samples added to the running
+    // count before it, for draws since the last write that the renderer did not count (every query they are in ends visible);
+    // the frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
+    u32 at{}, endian{}, extra{}, frame{};
+    // The block's words as the command processor met the event, and whether the result is written only where they still stand
+    // (`compare`): the GPU here writes it later than the Xenos, and a game told of the work's end by an interrupt, which does not
+    // wait for a query's result, may have the memory in use for something else by then (Far Cry 3: a vertex shader).
+    // `earlier`: another result for the block was still to come at the event, which then is no change either.
+    bool compare{}, earlier{};
+    std::array<u32, 8> was{};
+};
+
 // Commands in order, each in a place of its own that it is captured into and never moved from; places are used again once
-// whoever took the list (the renderer) is done with them.
+// whoever took the list (the renderer) is done with them. The queries' writes among them stand beside.
 class command_list {
     // The places given back, linked by next_spare; any thread gives, the capturing one takes them all.
     struct given {
@@ -660,14 +721,24 @@ class command_list {
     std::shared_ptr<given> back_of;
     std::vector<render_command *> list;
     render_command *spares{}, *next{};
+    // What was left of the spares when newer ones were taken: used once those are gone, the newest first. (Gone through in one
+    // round, all the places a loading screen's longest queue had made were used by turns: each capture and each reading of it
+    // missed the caches at every line.)
+    std::vector<render_command *> older;
 
     render_command *take() {
         if (!back_of) back_of = std::make_shared<given>();
-        if (!spares) spares = back_of->first.exchange(nullptr, std::memory_order_acquire);
+        if (!spares || (list.empty() && back_of->first.load(std::memory_order_relaxed))) {
+            render_command *const newer = back_of->first.exchange(nullptr, std::memory_order_acquire);
+            if (newer && spares) older.push_back(spares);
+            if (newer) spares = newer;
+        }
+        if (!spares && !older.empty()) spares = older.back(), older.pop_back();
         if (!spares) return new render_command;
         render_command *c = spares;
         spares = std::exchange(c->next_spare, nullptr);
         if (spares) spares->ahead_to_write();
+        c->ahead_to_write_constants();
         return c;
     }
     void give_back(size_t from) {
@@ -703,15 +774,23 @@ public:
     using iterator = place<render_command, render_command *const *>;
     using const_iterator = place<const render_command, render_command *const *>;
     command_list() = default;
-    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)) { from.list.clear(); }
+    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)), queries(std::move(from.queries)) {
+        from.list.clear(), from.queries.clear();
+    }
     command_list &operator=(command_list &&) = delete;
     ~command_list() {
         clear();
         given::free_all(spares);
+        for (render_command *c : older) given::free_all(c);
         delete next;
     }
     [[nodiscard]] size_t size() const { return list.size(); }
-    [[nodiscard]] bool empty() const { return list.empty(); }
+    [[nodiscard]] bool empty() const { return list.empty() && queries.empty(); }
+    std::vector<query_write> queries;
+    query_write &query() {
+        queries.emplace_back().before = static_cast<u32>(list.size());
+        return queries.back();
+    }
     render_command &operator[](size_t n) { return *list[n]; }
     const render_command &operator[](size_t n) const { return *list[n]; }
     render_command &back() { return *list.back(); }
@@ -743,7 +822,7 @@ public:
         if (n + 4 < list.size()) list[n + 4]->ahead();
     }
     void cut(size_t size) { give_back(size); } // those from `size` on given back
-    void clear() { give_back(0); }
+    void clear() { give_back(0), queries.clear(); }
 };
 
 // A resolve handed to the renderer and not waited for (real time): the bytes its store will write,
@@ -870,7 +949,8 @@ public:
     // (overlaps_pending, partly_taken, land_pending: each had walked the whole list, ~13% of the command processor's
     // thread in Red Dead Redemption's town).
     struct answer {
-        u32 address{}, bytes{}, version{};
+        u32 address{}, bytes{};
+        u64 version{};
         u32 region{};
         bool one{}, more{}, over_more{};
         u8 starts_n{}, over_n{};
@@ -903,7 +983,7 @@ public:
         return a;
     }
     // Counted up as the list changes: what was asked of it stands while this does.
-    [[nodiscard]] u32 version_now() const {
+    [[nodiscard]] u64 version_now() const {
         if (stale) derive();
         return version;
     }
@@ -933,13 +1013,14 @@ private:
     mutable u64 first_word{1}, last_word{0};  // the words of `covered` with bits set (first > last: none)
     mutable bool unkept{}, exports{};
     mutable u64 unkept_lo{}, unkept_hi{}, least_serial{~0ull};
-    mutable u32 version{}; // counted up as the list's derived things are made again: an answer is of one version
+    // Another as the list's derived things are made again: an answer is of one version. Of one count for every list, so that what
+    // is kept outside one (pictured_at) never takes an ended machine's for this one's: each list had counted from 0, and a
+    // replay's second round read the first one's shadow maps.
+    mutable u64 version{};
+    static inline std::atomic<u64> versions{};
     mutable std::array<answer, 256> answers{};
     void derive() const {
-        if (!++version) {
-            for (auto &a : answers) a = {};
-            version = 1;
-        }
+        version = versions.fetch_add(1, std::memory_order_relaxed) + 1;
         for (u64 w = first_word; w <= last_word; ++w) covered[w] = 0;
         first_word = 1, last_word = 0;
         slims_.clear();
@@ -1079,7 +1160,7 @@ struct renderer_port {
     void (*take_back)(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for){};
     // Waits for that submission alone, from any thread: false where it had not finished after `most_us`.
     bool (*wait_finished)(void *context, u64 submission, u32 most_us){};
-    // The renderer counts occlusion queries' samples (render_command::count, kind::zpd): it writes
+    // The renderer counts occlusion queries' samples (render_command::count, query_write): it writes
     // each query block's running counts once the draws before it are done. Else the CP writes them.
     bool counts_samples{};
     // The renderer keeps the formats of texture_bc as blocks: they are counted so (texture_index).
@@ -1283,8 +1364,8 @@ struct texture_index {
     // let go. Between most draws nothing does, and each texture of each draw had asked the pending resolves, the log and the
     // regions' records again, waiting for memory each time.
     u64 epoch{1}, epoch_changes{~u64{}};
-    u32 epoch_pending{};
-    u64 epoch_now(u64 changes, u32 pending) {
+    u64 epoch_pending{};
+    u64 epoch_now(u64 changes, u64 pending) {
         if (changes != epoch_changes || pending != epoch_pending) epoch_changes = changes, epoch_pending = pending, ++epoch;
         return epoch;
     }

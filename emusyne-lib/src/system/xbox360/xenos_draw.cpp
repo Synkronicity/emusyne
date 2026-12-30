@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -445,7 +446,73 @@ static constexpr u32 fetch_components(u32 format) {
 }
 static constexpr bool fetch_whole_numbers(u32 format) { return format == 6 || format == 25 || format == 26 || (format >= 33 && format <= 35); }
 
-void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds) {
+void index_ranges(std::span<const index_term> terms, std::span<const float> constants, u32 lo, u32 hi, std::span<index_span> out) {
+    using op = index_term::op;
+    const double first = lo, last = hi;
+    // (A float operation's rounding, the GPU's or the Xenos's: four times a float's.)
+    const auto rounded = [](index_span v) {
+        const double by = std::max(std::fabs(v.least), std::fabs(v.most)) * 0x1p-22;
+        v.least -= by, v.most += by, v.rest_least -= by, v.rest_most += by;
+        return v;
+    };
+    const auto flat = [](double least, double most) { return index_span{least, most, 0, least, most, true}; };
+    // The tighter of a term's own bounds and those its line gives.
+    const auto tight = [&](index_span v) {
+        const double a = v.slope * first, b = v.slope * last;
+        v.least = std::max(v.least, std::min(a, b) + v.rest_least), v.most = std::min(v.most, std::max(a, b) + v.rest_most);
+        return v;
+    };
+    const auto minus = [](const index_span &v) { return index_span{-v.most, -v.least, -v.slope, -v.rest_most, -v.rest_least, v.known}; };
+    const auto sum = [](const index_span &a, const index_span &b) {
+        return index_span{a.least + b.least, a.most + b.most, a.slope + b.slope, a.rest_least + b.rest_least, a.rest_most + b.rest_most, true};
+    };
+    const auto times = [&](const index_span &a, const index_span &b) {
+        const auto by = [](const index_span &v, double k) {
+            return k >= 0 ? index_span{v.least * k, v.most * k, v.slope * k, v.rest_least * k, v.rest_most * k, true}
+                          : index_span{v.most * k, v.least * k, v.slope * k, v.rest_most * k, v.rest_least * k, true};
+        };
+        if (a.least == a.most) return by(b, a.least);
+        if (b.least == b.most) return by(a, b.least);
+        const double p[4] = {a.least * b.least, a.least * b.most, a.most * b.least, a.most * b.most};
+        return flat(*std::min_element(p, p + 4), *std::max_element(p, p + 4));
+    };
+    for (size_t n = 0; n < terms.size() && n < out.size(); ++n) {
+        const index_term &t = terms[n];
+        index_span v{};
+        const auto in = [&](u32 k) {
+            const auto &o = t.in[k];
+            index_span x = o.at < n ? out[o.at] : index_span{};
+            if (o.absolute && x.least < 0) x = x.most <= 0 ? minus(x) : index_span{0, std::max(-x.least, x.most), 0, 0, std::max(-x.least, x.most), x.known};
+            return o.negate ? minus(x) : x;
+        };
+        const auto both = [&](u32 i, u32 j) { return in(i).known && in(j).known; };
+        switch (t.what) {
+            case op::INDEX: v = {first, last, 1, 0, 0, true}; break;
+            case op::FLAG: v = flat(0, 1); break;
+            case op::CONSTANT:
+                if (n < constants.size() && std::isfinite(constants[n])) v = flat(constants[n], constants[n]);
+                break;
+            case op::ADD: if (both(0, 1)) v = rounded(sum(in(0), in(1))); break;
+            case op::MUL: if (both(0, 1)) v = rounded(times(in(0), in(1))); break;
+            case op::MAD: if (both(0, 1) && in(2).known) v = rounded(sum(rounded(times(in(0), in(1))), in(2))); break;
+            case op::MAX: if (both(0, 1)) v = flat(std::max(in(0).least, in(1).least), std::max(in(0).most, in(1).most)); break;
+            case op::MIN: if (both(0, 1)) v = flat(std::min(in(0).least, in(1).least), std::min(in(0).most, in(1).most)); break;
+            case op::EITHER: if (both(1, 2)) v = flat(std::min(in(1).least, in(2).least), std::max(in(1).most, in(2).most)); break;
+            case op::FLOOR: case op::TRUNC:
+                if (v = in(0); v.known) {
+                    const bool down = t.what == op::FLOOR || v.most >= 0, up = t.what == op::TRUNC && v.least < 0;
+                    v.least = t.what == op::FLOOR ? std::floor(v.least) : std::trunc(v.least), v.most = t.what == op::FLOOR ? std::floor(v.most) : std::trunc(v.most);
+                    v.rest_least -= down, v.rest_most += up;
+                }
+                break;
+        }
+        if (v.known) v = tight(v);
+        if (v.known && t.clamp) v = flat(std::clamp(v.least, 0.0, 1.0), std::clamp(v.most, 0.0, 1.0));
+        out[n] = v;
+    }
+}
+
+void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &kinds, std::vector<index_term> *terms) {
     kinds.clear();
     // What each temporary's component holds, as far as a fetch's index goes.
     std::array<std::array<fetch_index, 4>, 64> held{};
@@ -470,6 +537,86 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
             return {FETCH_BY_SCALED, static_cast<u8>(q.swizzle[c] & 3), static_cast<u16>(q.index)};
         }
         return {};
+    };
+    // BY_TERM: the values made of the index, flags and constants, each once.
+    using term_op = index_term::op;
+    if (terms) *terms = {index_term{term_op::INDEX}, index_term{term_op::FLAG}};
+    constexpr int NONE = -1;
+    const auto term = [&](const index_term &t) -> int {
+        if (const auto at = std::find(terms->begin(), terms->end(), t); at != terms->end()) return static_cast<int>(at - terms->begin());
+        if (terms->size() >= INDEX_TERMS) return NONE;
+        terms->push_back(t);
+        return static_cast<int>(terms->size() - 1);
+    };
+    const auto constant = [&](u32 index, u32 component) {
+        index_term t{term_op::CONSTANT};
+        t.component = static_cast<u8>(component), t.constant = static_cast<u16>(index);
+        return term(t);
+    };
+    const auto operand = [&](const UCODE::alu::source &s, u32 component) -> int {
+        if (!s.temporary) return s.relative || s.loop_relative || s.index > 0xff ? NONE : constant(s.index, component);
+        const fetch_index h = s.index < held.size() ? held[s.index][component] : fetch_index{};
+        switch (h.kind) {
+            case FETCH_BY_VERTEX: return 0;
+            case FETCH_BY_FLAG: return 1;
+            case FETCH_BY_TERM: return h.from;
+            case FETCH_BY_SCALED:
+                if (const int c = constant(h.from, h.component); c != NONE) {
+                    index_term t{term_op::MUL};
+                    t.in[1].at = static_cast<u8>(c);
+                    return term(t);
+                }
+                return NONE;
+            default: return NONE;
+        }
+    };
+    // An operation's result: `component` picks each source's.
+    const auto made = [&](term_op what, std::initializer_list<std::pair<const UCODE::alu::source *, u32>> of, bool clamp, bool less = false) -> fetch_index {
+        if (!terms) return {};
+        index_term t{what};
+        t.clamp = clamp;
+        u32 n = 0;
+        for (const auto &[s, component] : of) {
+            if (what == term_op::EITHER && !n) { // (the operand compared: only which of the others it picks)
+                ++n;
+                continue;
+            }
+            const int at = operand(*s, component);
+            if (at == NONE) return {};
+            t.in[n] = {static_cast<u8>(at), s->negate != (less && n == 1), s->absolute}, ++n;
+        }
+        const int at = term(t);
+        return at == NONE ? fetch_index{} : fetch_index{FETCH_BY_TERM, 0, static_cast<u16>(at)};
+    };
+    const auto vector_result = [&](const UCODE::alu &op, u32 c) -> fetch_index {
+        const auto &a = op.src[0], &b = op.src[1], &d = op.src[2];
+        const std::pair<const UCODE::alu::source *, u32> x{&a, a.swizzle[c] & 3}, y{&b, b.swizzle[c] & 3}, z{&d, d.swizzle[c] & 3};
+        switch (op.vector_op) {
+            case UCODE::V_ADD: return made(term_op::ADD, {x, y}, op.vector_clamp);
+            case UCODE::V_MUL: return made(term_op::MUL, {x, y}, op.vector_clamp);
+            case UCODE::V_MAX: return made(term_op::MAX, {x, y}, op.vector_clamp);
+            case UCODE::V_MIN: return made(term_op::MIN, {x, y}, op.vector_clamp);
+            case UCODE::V_FRC: return FLAG;
+            case UCODE::V_TRUNC: return made(term_op::TRUNC, {x}, op.vector_clamp);
+            case UCODE::V_FLOOR: return made(term_op::FLOOR, {x}, op.vector_clamp);
+            case UCODE::V_MAD: return made(term_op::MAD, {x, y, z}, op.vector_clamp);
+            case UCODE::V_CND_EQ: case UCODE::V_CND_GE: case UCODE::V_CND_GT: return made(term_op::EITHER, {x, y, z}, op.vector_clamp);
+            default: return {};
+        }
+    };
+    const auto scalar_result = [&](const UCODE::alu &op) -> fetch_index {
+        const std::pair<const UCODE::alu::source *, u32> x{&op.scalar_a, op.scalar_a.component & 3}, y{&op.scalar_b, op.scalar_b.component & 3};
+        switch (op.scalar_op) { // (UCODE's numbers: adds, muls, maxs, mins, frcs, truncs, floors, subs, and with a constant)
+            case 0: case 44: case 45: return made(term_op::ADD, {x, y}, op.scalar_clamp);
+            case 2: case 42: case 43: return made(term_op::MUL, {x, y}, op.scalar_clamp);
+            case 5: return made(term_op::MAX, {x, y}, op.scalar_clamp);
+            case 6: return made(term_op::MIN, {x, y}, op.scalar_clamp);
+            case 11: return FLAG;
+            case 12: return made(term_op::TRUNC, {x}, op.scalar_clamp);
+            case 13: return made(term_op::FLOOR, {x}, op.scalar_clamp);
+            case 25: case 46: case 47: return made(term_op::ADD, {x, y}, op.scalar_clamp, true);
+            default: return {};
+        }
     };
     for (const auto &st : p.steps) {
         const bool runs = UCODE::runs(st, met);
@@ -506,19 +653,42 @@ void fetch_indices(const UCODE::program &p, u64 met, std::vector<fetch_index> &k
                 {
                     // (Every component reads the registers as they were before the instruction.)
                     std::array<fetch_index, 4> to{};
-                    for (u32 c = 0; c < 4; ++c)
+                    for (u32 c = 0; c < 4; ++c) {
+                        if (!((st.op.vector_mask >> c) & 1)) continue;
                         to[c] = flag_vector(st.op.vector_op) ? FLAG : st.op.vector_op == UCODE::V_MUL && !st.op.vector_clamp ? scaled(st.op, c) : fetch_index{};
+                        if (to[c].kind == FETCH_BY_OTHER && terms) to[c] = vector_result(st.op, c);
+                    }
+                    const fetch_index scalar = flag_scalar(st.op.scalar_op) ? FLAG : terms && st.op.scalar_mask ? scalar_result(st.op) : fetch_index{};
                     for (u32 c = 0; c < 4; ++c)
                         if ((st.op.vector_mask >> c) & 1) write(st.op.vector_dest, c, to[c], sure);
+                    for (u32 c = 0; c < 4; ++c)
+                        if ((st.op.scalar_mask >> c) & 1) write(st.op.scalar_dest, c, scalar, sure);
                 }
-                for (u32 c = 0; c < 4; ++c)
-                    if ((st.op.scalar_mask >> c) & 1) write(st.op.scalar_dest, c, flag_scalar(st.op.scalar_op) ? FLAG : fetch_index{}, sure);
                 break;
             case UCODE::step::kind::loop_start: ++depth; break;
             case UCODE::step::kind::loop_end: --depth; break;
             default: break;
         }
     }
+    if (!terms) return;
+    // Those the fetches need alone, in their order (an operation's come before it).
+    std::vector<u8> needed(terms->size());
+    for (const fetch_index &k : kinds)
+        if (k.kind == FETCH_BY_TERM) needed[k.from] = 1;
+    for (size_t n = terms->size(); n--;)
+        if (needed[n])
+            for (const auto &o : (*terms)[n].in) needed[o.at] = 1; // (an unused operand's names term 0, the index)
+    std::vector<u8> now(terms->size());
+    u32 left = 0;
+    for (size_t n = 0; n < terms->size(); ++n) {
+        if (!needed[n]) continue;
+        index_term t = (*terms)[n];
+        for (auto &o : t.in) o.at = now[o.at];
+        now[n] = static_cast<u8>(left), (*terms)[left++] = t;
+    }
+    terms->resize(left);
+    for (fetch_index &k : kinds)
+        if (k.kind == FETCH_BY_TERM) k.from = now[k.from];
 }
 
 bool fetched_extent(const u8 *ram, u64 ram_bytes, u32 words, u32 endian, u32 stride, u32 offset, u32 format, bool is_signed, u32 component, u32 lo, u32 hi,
@@ -735,6 +905,17 @@ static bool recent_keys_off() {
     return off;
 }
 
+// A region's name in texture_index::recent, and the two records that may hold it.
+static u64 region_name(u32 at, u32 n, u64 seed) { return (seed ^ (u64{at} * 0x9E3779B97F4A7C15ull)) + n; }
+static texture_index::recent_key *region_set(texture_index &idx, u64 where) {
+    return &idx.recent[2 * ((where * 0xD6E8FEB86659FD93ull) >> (64 - texture_index::RECENT_SETS_LOG2))];
+}
+// Those records asked of memory, for a question that comes later in the draw's capture (each had been waited for in its turn,
+// 7% of the command processor's time in Red Dead Redemption's town).
+static void region_ahead(texture_index &idx, u32 at, u32 n, u64 seed) {
+    if (!idx.recent.empty()) __builtin_prefetch(region_set(idx, region_name(at, n, seed)));
+}
+
 static u64 region_key_of(texture_index &idx, texture_index::seen_table &run, const u8 *ram,
                          u64 ram_size, u32 at, u32 n, u64 seed, const char *what, u64 &kept, u64 &hashed,
                          texture_index::recent_key **region, const std::vector<byte_range> *only) {
@@ -758,13 +939,13 @@ static u64 region_key_of(texture_index &idx, texture_index::seen_table &run, con
     // hashed whole at each draw that read them: 30 GB a second, three quarters of the command
     // processor's time, ~5 pictures a second.
     constexpr u32 CHUNK = 64 * 1024;
-    // Vouched for since the log last changed: as it was.
+    // Vouched for since the log last changed there: as it was.
     const bool recent_off = recent_keys_off();
-    const u64 where = (seed ^ (u64{at} * 0x9E3779B97F4A7C15ull)) + n;
+    const u64 where = region_name(at, n, seed);
     const bool lasting = !recent_off && log.in_session();
-    const u64 changes = lasting ? log.changes() : 0;
+    const u64 changes = lasting ? log.changes(ram + at, n) : 0;
     if (lasting && idx.recent.empty()) idx.recent.resize(size_t{2} << texture_index::RECENT_SETS_LOG2);
-    texture_index::recent_key *const set = lasting ? &idx.recent[2 * ((where * 0xD6E8FEB86659FD93ull) >> (64 - texture_index::RECENT_SETS_LOG2))] : nullptr;
+    texture_index::recent_key *const set = lasting ? region_set(idx, where) : nullptr;
     if (set)
         for (auto *r = set; r < set + 2; ++r) {
             if (r->where != where || r->bytes != n || r->forgotten != idx.forgotten) continue;
@@ -893,7 +1074,7 @@ static bool draw_extent(texture_index *idx, const u8 *ram, u64 ram_size, u32 bas
     const u64 where = XXH3_64bits(what, sizeof what) | 1; // (never 0: an empty place's)
     if (idx->extents.empty()) idx->extents.resize(size_t{2} << texture_index::EXTENT_SETS_LOG2);
     texture_index::known_extent *const set = &idx->extents[2 * (where >> (64 - texture_index::EXTENT_SETS_LOG2))];
-    const u64 changes = log.changes(); // (read before the question, as an answer kept with it needs)
+    const u64 changes = log.changes(ram + at, n); // (read before the question, as an answer kept with it needs)
     for (auto *r = set; r < set + 2; ++r) {
         if (r->where != where || r->forgotten != idx->forgotten) continue;
         if (r->changes != changes && !(r->stamp && log.unwritten(ram + at, n, r->stamp))) break;
@@ -933,7 +1114,7 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                    size_t why_size) {
     u32 lo = 0, hi = 0;
     if (!s.fetch_index_known || s.fetch_index_met != met) {
-        fetch_indices(s.program, met, s.fetch_index);
+        fetch_indices(s.program, met, s.fetch_index, &s.index_terms);
         s.fetch_index_met = met, s.fetch_index_known = true;
     }
     // XBOX360_FETCH_FLAGS=0 (a test switch): a fetch by a comparison's result or by a fetched integer takes its buffer whole.
@@ -963,6 +1144,9 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
     };
     std::array<extent, 4> extents;
     u32 extent_count = 0;
+    // The bounds of the fetches' terms for this draw (BY_TERM), worked out at the first.
+    std::array<index_span, INDEX_TERMS> spans;
+    bool spans_known = false;
     for (size_t n = 0; n < s.vertex_reads.size(); ++n) {
         const auto &f = s.vertex_reads[n];
         if (!shader::runs(f.guard, met)) continue;
@@ -984,6 +1168,19 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 const double least = std::floor(std::min(a, b)) - 1, most = std::ceil(std::max(a, b)) + 1;
                 if (most >= 0 && most < 16777216.0) known = true, from = least > 0 ? static_cast<u64>(least) : 0, to = static_cast<u64>(most);
             }
+        }
+        else if (by.kind == FETCH_BY_TERM && flags && ranged && by.from < s.index_terms.size()) {
+            if (!spans_known) {
+                std::array<float, INDEX_TERMS> values{};
+                for (size_t k = 0; k < s.index_terms.size(); ++k)
+                    if (const index_term &t = s.index_terms[k]; t.what == index_term::op::CONSTANT && !vertex_constant(out, s, t.constant, t.component, values[k]))
+                        values[k] = std::numeric_limits<float>::quiet_NaN();
+                index_ranges(s.index_terms, values, lo, hi, spans);
+                spans_known = true;
+            }
+            // (Either way the fetch makes a whole number of it.)
+            if (const index_span &v = spans[by.from]; v.known && v.most >= 0 && v.most < 16777215.0 && v.least <= v.most)
+                known = true, from = v.least > 0 ? static_cast<u64>(v.least) : 0, to = static_cast<u64>(std::ceil(v.most));
         }
         else if (by.kind == FETCH_BY_FETCHED && flags && ranged && by.from < s.vertex_reads.size() && by.from < s.vertex_steps.size()) {
             const extent *e = nullptr;
@@ -1030,15 +1227,29 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
                 for (const auto &p : slims()) reads_exports |= p.exported && at < p.end && to > p.begin;
             return !reads_exports;
         });
-    return each([&](u32 slot) {
+    const auto part_of = [&](u32 slot, u32 &address, u32 &bytes) { // of its buffer, what the draw reaches: the words left out before it
         const u32 d0 = out.fetch[2 * slot], d1 = out.fetch[2 * slot + 1];
-        if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
         const u64 words = (d1 >> 2) & 0xffffff;
         const bool part = !(whole[slot / 32] >> slot % 32 & 1);
         const u64 a = part ? std::min(first[slot], words) : 0, b = part ? std::min(end[slot], words) : words;
-        const u32 address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
+        address = (d0 & ~3u) + static_cast<u32>(4 * a), bytes = static_cast<u32>(4 * (b > a ? b - a : 0));
+        return static_cast<u32>(a);
+    };
+    const auto seed_of = [](u32 bytes) { return XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; }; // "VERTEXBU"
+    if (held_textures && std::popcount(used[0]) + std::popcount(used[1]) + std::popcount(used[2]) > 1)
+        each([&](u32 slot) {
+            u32 address, bytes;
+            part_of(slot, address, bytes);
+            region_ahead(*held_textures, address, bytes, seed_of(bytes));
+            return true;
+        });
+    return each([&](u32 slot) {
+        const u32 d0 = out.fetch[2 * slot];
+        if ((d0 & 3) != 3) return fail(why, why_size, "a vertex fetch constant not of the vertex type", d0);
+        u32 address, bytes;
+        const u32 left_out = part_of(slot, address, bytes);
         out.vertex_slots[slot / 32] |= 1u << slot % 32;
-        out.vertex_skip[slot] = static_cast<u32>(a);
+        out.vertex_skip[slot] = left_out;
         if (overlaps_pending(address, bytes)) {
             // A memory export's: where one copy of the renderer's holds all of it, read there.
             if (out.what == render_command::kind::memory_export && gpu_memory_on() && in_one_copy(address, bytes)) {
@@ -1060,10 +1271,9 @@ bool copy_vertices(const shader &s, u64 met, const shader *ps, u64 ps_met, const
         // Kept by the renderer (texture_index's held_buffers): copied only where it lacks them.
         if (texture_index *idx = held_textures; idx && bytes && !reads_exports) {
             if (u64{address} + bytes > ram_size) return fail(why, why_size, "a vertex buffer outside RAM", address);
-            const u64 length_seed = XXH3_64bits(&bytes, sizeof bytes) ^ 0x5645525445584255ull; // "VERTEXBU"
             texture_index::recent_key *region = nullptr;
             const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, address, bytes,
-                                            length_seed, "a vertex buffer", idx->buffers_kept, idx->buffers_hashed, &region);
+                                            seed_of(bytes), "a vertex buffer", idx->buffers_kept, idx->buffers_hashed, &region);
             if (auto *const have = idx->held_of(idx->held_buffers, key, region)) {
                 out.vertex_keys[slot] = key;
                 idx->touch_buffer(*have);
@@ -1596,6 +1806,22 @@ static u64 texture_key(texture_index &idx, const u8 *ram, u64 ram_size, u32 addr
     return key ^ (mips * 0xC2B2AE3D27D4EB4Full + mip_count);
 }
 
+// A fetch constant whose texture was found to be the renderer's picture of a resolve, or its copy's bytes, while the pending
+// resolves stand as they were (pending_list's version) and the CPU has taken back no page of it: a scene's draws read the same few
+// shadow maps by the thousand, and each had gone through all of what tells one (6% of the command processor's time in Red Dead
+// Redemption's town).
+struct pictured_texture {
+    std::array<u32, 6> words{};
+    u32 dimension{};
+    u32 address{}, bytes{};
+    u64 version{};
+    u32 link{}, view{}, copy{}; // as render_command's texture_links, texture_link_view and texture_pending
+};
+static pictured_texture &pictured_at(const u32 *words, u32 dimension) {
+    static std::array<pictured_texture, 256> all;
+    return all[((words[1] ^ words[2] * 0x9E3779B1u ^ words[0] >> 22 ^ dimension) * 0x85EBCA77u) >> 24];
+}
+
 // The textures a shader's fetches read: 2D, 8, 8:8:8:8, DXT or 32-bit float, unsigned and normalised so far.
 bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render_command &out, char *why, size_t why_size) {
     // The index's epoch (0: none: no session of the write log, a dump noting what is read, XBOX360_TEXTURE_EPOCH=0).
@@ -1605,6 +1831,15 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
         return held_textures->epoch_now(jsm::g_ram_write_log.changes(), unsettled_list ? unsettled_list->version_now() : 0);
     };
     u64 epoch = epoch_now();
+    // The records its known textures' keys will be asked of (texture_key), all of them at once.
+    if (held_textures && !held_textures->known.empty())
+        for (const auto &t : s.texture_reads) {
+            const u32 *const c = &out.fetch[6 * t.slot];
+            const auto &known = held_textures->known_at(c, t.dimension);
+            if (!known.bytes || known.map || (epoch && known.epoch == epoch) || __builtin_memcmp(known.words.data(), c, sizeof known.words)) continue;
+            region_ahead(*held_textures, c[1] & ~0xfffu, known.bytes, known.seed);
+            if (known.mip_count) region_ahead(*held_textures, c[5] & ~0xfffu, known.mip_bytes, known.seed + 1);
+        }
     for (const auto &t : s.texture_reads) {
         if (!shader::runs(t.guard, met) || t.query >= 3) continue;
         const u32 slot = t.slot;
@@ -1656,6 +1891,18 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 }
             }
         }
+        // XBOX360_KNOWN_PICTURES=0 (a test switch): each asked anew.
+        static const bool known_pictures = !(test_env("XBOX360_KNOWN_PICTURES") && test_env("XBOX360_KNOWN_PICTURES")[0] == '0');
+        pictured_texture *const picture = known_pictures && unsettled_list && !texture_census_now.load(std::memory_order_relaxed) ? &pictured_at(c, t.dimension) : nullptr;
+        if (picture && picture->version == unsettled_list->version_now() && picture->dimension == t.dimension &&
+            !__builtin_memcmp(picture->words.data(), c, sizeof picture->words) && !partly_taken(picture->address, picture->bytes)) {
+            out.texture_links[slot] = picture->link, out.texture_link_view[slot] = picture->view, out.texture_pending[slot] = picture->copy;
+            continue;
+        }
+        const std::array<u32, 6> asked{c[0], c[1], c[2], c[3], c[4], c[5]}; // (a 1D texture's are rewritten below)
+        const auto pictured = [&](u32 address, u32 bytes) {
+            if (picture) *picture = {asked, t.dimension, address, bytes, unsettled_list->version_now(), out.texture_links[slot], out.texture_link_view[slot], out.texture_pending[slot]};
+        };
         if ((c[0] >> 2) & 0xff) {
             if (!texture_float_texels(c[1] & 0x3f) && !texture_float_vector(c[1] & 0x3f) && !texture_normalised(c[1] & 0x3f))
                 report_unmodelled("xenos draw", "a texture's signed, biased or gamma components: from its 8-bit unsigned texels after "
@@ -1954,6 +2201,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                     out.texture_pending[slot] = address + 1;
                     if (lo <= address && u64{address} + bytes <= hi) {
                         census("pending");
+                        if (dimension && !out.strip_wanted) pictured(address, bytes);
                         continue;
                     }
                     census("overlay");
@@ -2030,6 +2278,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             census(reversed ? "link reversed" : "link");
             out.texture_links[slot] = address + 1;
             out.texture_link_view[slot] = (width & 0x3fff) | (height & 0x3fff) << 14 | (reversed ? 1u << 31 : 0u);
+            if (!out.strip_wanted) pictured(address, bytes);
             continue;
         }
         // Its mip levels (a 2D, cube or stacked texture's, those stored on their own and a packed tail's;
@@ -2984,6 +3233,17 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
     if (textures) textures->added.clear(), textures->buffers_added.clear();
     out.initiator = initiator;
     out.take_context(file);
+    // An index buffer's key's seed: its bytes, and how they are read.
+    const auto index_seed = [&](u32 bytes) {
+        const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
+        const u32 how[4] = {bytes, (initiator >> 11) & 1, (dma_size >> 30) & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
+        return XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
+    };
+    if (textures && ((initiator >> 6) & 3) == SOURCE_DMA) {
+        const bool wide = (initiator >> 11) & 1;
+        const u32 bytes = (initiator >> 16) * (wide ? 4u : 2u);
+        region_ahead(*textures, dma_base & ~(wide ? 3u : 1u), bytes, index_seed(bytes));
+    }
     // A colour target in format 0xA (Xenia's k_2_10_10_10_AS_10_10_10_10: 2:10:10:10 unsigned
     // normalised, the same bits, filtered at 10 bits; Halo 3's): kept as format 2 in the command, so
     // the renderer and resolves take it as that target. A shared EDRAM's bits are the same.
@@ -3125,6 +3385,9 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             u32 *c = &out.fetch[6 * slot];
             if (f && (c[0] & 3) == 2) UCODE::apply_fetch_filters(c, f);
         }
+        if (textures && !textures->known.empty()) // (copy_textures's records)
+            for (const shader *s : {ps.get(), vs.get()})
+                for (const auto &t : s->texture_reads) __builtin_prefetch(&textures->known_at(&out.fetch[6 * t.slot], t.dimension));
         // A render target counts only where the pixel shader writes its colour (Xenia's
         // GetNormalizedColorMask): Direct3D leaves RB_COLOR_MASK at 0xFFFF with one target bound.
         // The command keeps the normalised mask in RB_COLOR_MASK's place.
@@ -3157,11 +3420,8 @@ bool capture(const u32 *file, const u8 *ram, u64 ram_size, const std::shared_ptr
             // XBOX360_KEEP_INDICES=0: copied for every draw, as before 2026-12-19.
             static const bool keep_indices = !(test_env("XBOX360_KEEP_INDICES") && test_env("XBOX360_KEEP_INDICES")[0] == '0');
             if (texture_index *idx = held_textures; keep_indices && idx && bytes && (initiator & 0x3f) != 13 && u64{at} + bytes <= ram_size) {
-                const bool restart = (out.reg(CTX::PA_SU_SC_MODE_CNTL) >> 21) & 1;
-                const u32 how[4] = {bytes, out.index_32, out.index_endian & 3, restart ? out.reg(CTX::VGT_MULTI_PRIM_IB_RESET_INDX) & 0xffffff : 0xffffffffu};
-                const u64 seed = XXH3_64bits(how, sizeof how) ^ 0x494E444558425546ull; // "INDEXBUF"
                 texture_index::recent_key *region = nullptr;
-                const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, seed, "an index buffer",
+                const u64 key = kept_region_key(*idx, idx->buffer_run, ram, ram_size, at, bytes, index_seed(bytes), "an index buffer",
                                                 idx->buffers_kept, idx->buffers_hashed, &region);
                 if (auto *const have = idx->held_of(idx->held_buffers, key, region)) {
                     out.index_key = key;

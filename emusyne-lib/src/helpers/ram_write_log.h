@@ -56,11 +56,21 @@ public:
     // Moved on by whatever may turn an unwritten() that said yes into a no (a store caught or noted, a session's folding in):
     // while it stands still, such a yes stands. Read before the question, for an answer kept with it.
     [[nodiscard]] uint64_t changes() const { return changed.load(std::memory_order_acquire); }
+    // The same of these bytes alone: moved on by what touched their megabytes, or everything. (Red Dead Redemption stores to its
+    // vertex buffers all the time: by changes() every texture's yes was asked for again at each draw.)
+    [[nodiscard]] uint64_t changes(const uint8_t *p, size_t bytes) const {
+        size_t first, last;
+        uint64_t sum = changed_whole.load(std::memory_order_acquire);
+        if (range(p, bytes, first, last))
+            for (size_t a = first >> AREA_LOG2; a <= last >> AREA_LOG2; ++a) sum += areas[a].load(std::memory_order_acquire);
+        return sum;
+    }
     // The host's protection caught a store to page `page` (armed marks): untrusted until armed again.
     void stored(size_t page) {
         if (host.armed_marks && page < pages) {
             marks[page].store(WRITTEN, std::memory_order_release);
             last_stored[page].store(clock.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            change_at(page);
             changed.fetch_add(1, std::memory_order_acq_rel);
             // Seen by every core before the store the caller lets through: a release orders only what came
             // before it, and the guest's store, made after the fault returns, could show before the mark.
@@ -72,13 +82,25 @@ public:
     [[nodiscard]] stats_t stats() const;
 
 private:
-    bool range(const uint8_t *p, size_t bytes, size_t &first, size_t &last) const;
+    bool range(const uint8_t *p, size_t bytes, size_t &first, size_t &last) const {
+        if (!bytes || p < base || static_cast<size_t>(p - base) >= (pages << 12) || bytes > (pages << 12) - static_cast<size_t>(p - base)) return false;
+        first = static_cast<size_t>(p - base) >> 12;
+        last = (static_cast<size_t>(p - base) + bytes - 1) >> 12;
+        return true;
+    }
+    static constexpr unsigned AREA_LOG2 = 8; // (pages of an area: a megabyte)
+    void change_at(size_t page) { areas[page >> AREA_LOG2].fetch_add(1, std::memory_order_acq_rel); }
+    void change_all() {
+        changed_whole.fetch_add(1, std::memory_order_acq_rel);
+        changed.fetch_add(1, std::memory_order_acq_rel);
+    }
     void raise(size_t page, uint64_t value);
     host_log host{};
     const uint8_t *base{};
     size_t pages{}, words{};
     bool open{};
-    std::atomic<uint64_t> clock{1}, changed{0};
+    std::atomic<uint64_t> clock{1}, changed{0}, changed_whole{0};
+    std::unique_ptr<std::atomic<uint64_t>[]> areas;
     uint32_t session_index{};
     std::unique_ptr<std::atomic<uint64_t>[]> marks;
     // Each page's last note, fold, arming and caught store (page_history's).

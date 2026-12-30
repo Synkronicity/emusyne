@@ -277,7 +277,50 @@ public:
         u32 at{};
         u64 job{};
     };
-    std::vector<zpd_wait> zpd_waiting;
+    std::deque<zpd_wait> zpd_waiting; // (in the order of their jobs, those not handed over last)
+    // Those waiting by the 32-byte lines their blocks lie in (one, or two): how many, and the place of the last, which is the
+    // last of them to go. A scene of hundreds asks each event whether one before it lies over its own block. Open addressing.
+    class zpd_line_table {
+    public:
+        struct line {
+            u32 key{}, count{}, last{}; // key: the line + 1, 0 none
+        };
+        [[nodiscard]] const line *find(u32 of) const {
+            for (size_t i = home(of);; i = (i + 1) & (SIZE - 1)) {
+                if (lines_[i].key == of + 1) return &lines_[i];
+                if (!lines_[i].key) return nullptr;
+            }
+        }
+        [[nodiscard]] bool full() const { return size_ > SIZE / 2; }
+        void add(u32 of, u32 at) {
+            size_t i = home(of);
+            while (lines_[i].key && lines_[i].key != of + 1) i = (i + 1) & (SIZE - 1);
+            size_ += !lines_[i].key;
+            lines_[i] = {of + 1, lines_[i].count + 1, at};
+        }
+        void take(u32 of) {
+            size_t i = home(of);
+            while (lines_[i].key != of + 1) {
+                if (!lines_[i].key) return;
+                i = (i + 1) & (SIZE - 1);
+            }
+            if (--lines_[i].count) return;
+            --size_;
+            // Those after it that would no longer be reached move back.
+            for (size_t j = (i + 1) & (SIZE - 1); lines_[j].key; j = (j + 1) & (SIZE - 1))
+                if (((j - home(lines_[j].key - 1)) & (SIZE - 1)) >= ((j - i) & (SIZE - 1))) lines_[i] = lines_[j], i = j;
+            lines_[i] = {};
+        }
+
+    private:
+        static constexpr size_t SIZE = 8192;
+        static size_t home(u32 of) { return (of * 0x9E3779B1u) >> 19; }
+        std::array<line, SIZE> lines_{};
+        size_t size_{};
+    } zpd_lines;
+    [[nodiscard]] bool zpd_waits_over(u32 at) const;
+    void zpd_waits(u32 at);
+    void zpd_waits_no_more(); // the first of them
     u32 zpd_draws{};
     bool keep_paused{};
     u64 keep_budget{};
@@ -300,6 +343,9 @@ public:
     void untrap(u64 lo, u64 hi);
     // Whether the commands recorded so far go to the renderer now (looked at after each).
     [[nodiscard]] bool batch_full() const;
+    // The last batch handed over is not recorded yet, or the GPU is two behind.
+    [[nodiscard]] bool renderer_behind() const;
+    [[nodiscard]] bool fence_can_wait() const;
     // Pending kept entries whose every page a newer resolve or the CPU has taken over, merged into one for their region
     // (hollow); a region with no page kept let go.
     bool tidy_pending(render_command &next, char *why, size_t why_size);
@@ -383,7 +429,7 @@ private:
     u8 sync_job_kind{};
     [[nodiscard]] bool batch_has_sync() const;
     // The CP's memory writes waiting for the GPU's writes into RAM before them (a fence's word written
-    // after the resolves, exports and query results before it): each its job (data_job then), its
+    // after the resolves, exports and query results before it): each its job (data_job then; 0: the batch being recorded), its
     // physical address and word (swapped as RAM holds it). Made in order once their jobs are done
     // (apply_late_writes, from raise_late and settle_pending); a write with none pending is made at once.
     struct late_write {
@@ -502,6 +548,7 @@ private:
         const u8 *lies{};
         u32 type{};
         std::shared_ptr<const XENOS::shader> shader;
+        std::unique_ptr<u8[]> bytes; // (its words as they lie there)
     };
     std::array<met_shader, 1024> met_shaders{};
     [[nodiscard]] u32 left(const stream &s) const;

@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "helpers/own_core.h"
 #include "render/host_display.h"
 
 #include "render/xenos_renderer_vk.h"
@@ -41,8 +42,9 @@ struct xenos_host_renderer {
     // For a frontend's metrics: the render worker's time drawing jobs, and the machine's time
     // waiting on them to settle (host nanoseconds), and the jobs drawn.
     std::atomic<u64> busy_ns{0}, wait_ns{0}, jobs_done{0};
-    // The last resolve (render_command::serial) whose bytes are in RAM (xenos_renderer::retire).
-    std::atomic<u64> retired_serial{0};
+    // The last resolve (render_command::serial) whose bytes are in RAM (xenos_renderer::retire). In a line of its own: the
+    // command processor reads it at every draw, and the counts above change with every job.
+    alignas(64) std::atomic<u64> retired_serial{0};
     // A replay's (the 360 Render Inspector's, xenos-replay's), before its first draw: EDRAM from a
     // dump's seeds, and draws as their edges (xenos_renderer::wireframe). Waited for.
     bool seed(std::shared_ptr<const XBOX360::XENOS::edram_seeds> seeds, std::string &error);
@@ -95,6 +97,7 @@ private:
         void stop();
         ~program_watch() { stop(); }
     } program_watcher;
+    own_core cp_core; // the command processor's, while it is the busiest
     static u64 flush_hook(void *context, XBOX360::XENOS::command_list &commands);
     static bool settle_hook(void *context, u64 job, u8 *ram, u64 ram_size, char *why, size_t why_size);
     static u64 write_later_hook(void *context, u32 at, u32 stored);
