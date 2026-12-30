@@ -4890,6 +4890,12 @@ VkPipeline xenos_renderer::make_part(const recipe &r, part which, VkShaderModule
     dynamic.pDynamicStates = states.data();
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &library};
     gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    // A pixel half stands in until the draw's own whole pipeline is there, and a draw may stand still for it: without the driver's
+    // optimizations it is there sooner. 732 of them in Rise of the Tomb Raider's first start on a Steam Deck: 48 s of work for 69, and
+    // draws waited 0.9 s for 1.8. (Not a vertex half: its positions would differ in their last bits from the whole one's.)
+    // XBOX360_HALVES_QUICK=0: optimized.
+    static const char *quick = test_env("XBOX360_HALVES_QUICK");
+    if (which == PIXEL_HALF && open && !with && !(quick && *quick == '0')) gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     gi.pDynamicState = &dynamic;
     switch (which) {
         case VERTEX_INPUT:
