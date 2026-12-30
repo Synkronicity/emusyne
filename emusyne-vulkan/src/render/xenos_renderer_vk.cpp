@@ -6805,7 +6805,7 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
             if (!ps->parsed || (!open_states && !has_general(*ps))) continue;
             early.to_build.push_back({ps, std::min(16u, ((p.program_control >> 8) & 0x3f) + 1),
                                       (p.program_control >> 18) & 1 ? (p.context_misc >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN,
-                                      outputs_of(*ps)});
+                                      outputs_of(*ps), early.passes + 1});
             if (open_states) early.all[early.to_build.back().outputs].push_back(early.to_build.back());
             early.fresh.store(true, std::memory_order_release);
         }

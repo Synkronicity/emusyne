@@ -605,6 +605,7 @@ private:
             std::shared_ptr<XBOX360::XENOS::shader> ps;
             u32 interpolators{}, param_gen{};
             u32 outputs{}; // outputs_of
+            u64 pass{};    // the pass that found it
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
@@ -640,8 +641,10 @@ private:
     std::array<std::vector<target_set>, 5> target_sets;
     static constexpr size_t SETS_AHEAD = 6;
     // The open pixel halves of found programs that are still to be queued, the first to be built on top (a heap): every program's
-    // for its likeliest targets before any program's second, and of those the longest program, whose build is the longest wait for
-    // a draw (Rise of the Tomb Raider's on a Steam Deck: 19 ms at the median, 800 the longest). Then, where the samples and the
+    // for its likeliest targets before any program's second, of those what the last pass over the memory found (a game draws with
+    // what it loaded last: of 1,500 Rise of the Tomb Raider brings in the 7 s before its first menu a Steam Deck builds 450, and the
+    // menu draws with 166), and of those the longest program, whose build is the longest wait for a draw (19 ms at the median there,
+    // 800 the longest; the shortest first left twice as long a pause). Then, where the samples and the
     // coverage are part of a half's code (without vk_context::dynamic_samples), the likely sets that differ in those; those that
     // differ in formats alone last, as the driver has their code by then (0.03 ms each on RADV). Handed to the compile threads
     // FOUND_WAITING at a time, so what is found or learned of the targets meanwhile still takes its place. The worker's.
@@ -651,7 +654,9 @@ private:
         u32 steps{};
         early_programs::program program;
         target_set into;
-        [[nodiscard]] bool operator<(const open_wish &o) const { return when != o.when ? when > o.when : steps < o.steps; }
+        [[nodiscard]] bool operator<(const open_wish &o) const {
+            return when != o.when ? when > o.when : program.pass != o.program.pass ? program.pass < o.program.pass : steps < o.steps;
+        }
     };
     std::vector<open_wish> open_wishes;
     static constexpr size_t FOUND_WAITING = 64;

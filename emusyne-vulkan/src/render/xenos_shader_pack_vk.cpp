@@ -188,8 +188,14 @@ struct xenos_renderer::shader_pack {
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
         bool general{}; // a half of a pair's general variant (stands_in)
         bool found{};   // an open half of a program found in memory that no draw has asked for (build_open_ahead)
+        u64 scan{};     // the pass over the memory that found it
     };
     size_t found_waiting{}; // those not begun
+    u64 found_scan{};       // the last pass one of them is of, and how many of that pass's
+    size_t found_newest{};
+    void found_left(const job &j) {
+        if (j.found) --found_waiting, found_newest -= j.scan == found_scan;
+    }
     // The threads on spare jobs now, and how many may be at once (0: any number). A pack of before the early tests gets a
     // twin for nearly every recipe at its first opening, minutes of compiling; on a host with few cores the threads doing
     // that took the emulation's cores and its power with them (a Steam Deck, four cores at 15 W: the first 90 s of that
@@ -495,7 +501,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             queues[from].erase(queues[from].begin() + static_cast<std::ptrdiff_t>(at));
             pending.erase(j.key);
             building.insert(j.key);
-            found_waiting -= j.found;
+            found_left(j);
             fast = j.ahead || (j.interp && !j.spare) || (hurry && (!renderer.fast_linking || j.which != WHOLE || j.opening));
             if (j.spare) ++spare_running;
         }
@@ -1497,16 +1503,18 @@ void xenos_renderer::build_open_ahead() {
             const u32 unblended = unblended_of(r);
             const u64 key = part_key(r, PIXEL_HALF);
             const std::lock_guard held(p.lock);
-            if (p.queues.empty() || p.found_waiting >= FOUND_WAITING) break;
+            if (wish.program.pass > p.found_scan) p.found_scan = wish.program.pass, p.found_newest = 0;
+            if (p.queues.empty() || (wish.program.pass == p.found_scan ? p.found_newest : p.found_waiting) >= FOUND_WAITING) break;
             if (p.halves.try_emplace(key).second) {
                 p.pending.insert(key);
                 // (Its words where a draw that asks for the half looks for them: pack_half. Not in the pack's file, no draw had it.)
                 p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, wish.program.ps->words});
-                // Behind what draws wait for, in front of the whole pipelines built behind the game.
+                // Behind what draws wait for, in front of those an earlier pass found and of the whole pipelines built behind the game.
                 auto &queue = p.queue_of(key, false);
-                queue.insert(std::find_if(queue.begin(), queue.end(), [](const shader_pack::job &j) { return j.spare && j.which == WHOLE; }),
-                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true});
+                queue.insert(std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return (wish.when == LIKELIEST && j.found && j.scan < wish.program.pass) || (j.spare && j.which == WHOLE); }),
+                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, wish.program.pass});
                 ++p.found_waiting, ++queued, ++by_turn[wish.when];
+                p.found_newest += wish.program.pass == p.found_scan;
             }
         }
         std::pop_heap(open_wishes.begin(), open_wishes.end());
@@ -1825,7 +1833,8 @@ VkPipeline xenos_renderer::pack_half(const recipe &r, part which, VkRenderPass p
             shader_pack::job j = *it;
             j.ahead = true;
             if (j.spare) j.spare = false;
-            if (std::exchange(j.found, false)) --p.found_waiting;
+            p.found_left(j);
+            j.found = false;
             queue.erase(it);
             p.put(queue, j, where);
             p.half_asked();
