@@ -394,11 +394,9 @@ private:
 
 // The rest, put back to these values for each use.
 struct command_fields {
-    // zpd: an occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples
-    // (renderer_port::counts_samples); it draws nothing.
     // encode: the kept copies from export_begin on for export_bytes given their put-off conversions with this batch (a
     // CPU or the command processor wants pages of them: core::take_back); it draws nothing.
-    enum class kind : u8 { draw, resolve, zpd, memory_export, encode } what{};
+    enum class kind : u8 { draw, resolve, memory_export, encode } what{};
     std::shared_ptr<const shader> vs, ps;
     u32 fetch_taken{}; // the parts of the fetch constants it has (command_registers::take_fetch)
     // The float constants the shaders read (shader::constants): the vertex shader's, alu_vs words, then the pixel shader's.
@@ -586,17 +584,6 @@ struct command_fields {
     // A draw inside an occlusion query (core::zpd_open): the renderer counts the samples that pass
     // its depth and stencil tests into the running count the next query write writes.
     bool count{};
-    // A query write (kind::zpd): its block's RAM offset, the GPU's endian swap for it (the block
-    // address's low bits), and samples added to the running count before it, for draws since the
-    // last write that the renderer did not count (every query they are in ends visible); the
-    // frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
-    u32 zpd_at{}, zpd_endian{}, zpd_extra{}, zpd_frame{};
-    // The block's words as the command processor met the event, and whether the result is written only where they still stand
-    // (`zpd_compare`): the GPU here writes it later than the Xenos, and a game told of the work's end by an interrupt, which does not
-    // wait for a query's result, may have the memory in use for something else by then (Far Cry 3: a vertex shader).
-    // `zpd_earlier`: another result for the block was still to come at the event, which then is no change either.
-    bool zpd_compare{}, zpd_earlier{};
-    std::array<u32, 8> zpd_was{};
 };
 
 struct render_command : command_slots, command_registers, command_fields {
@@ -677,8 +664,25 @@ private:
     }
 };
 
+// An occlusion query's write (EVENT_WRITE_ZPD), where the renderer counts samples (renderer_port::counts_samples): after the first
+// `before` commands of its list. (A command of its own once, 5 KB captured and gone through: Saints Row: Gat out of Hell asks
+// about each of a picture's 2,300 draws, one write before it and one after.)
+struct query_write {
+    u32 before{};
+    // Its block's RAM offset, the GPU's endian swap for it (the block address's low bits), and samples added to the running
+    // count before it, for draws since the last write that the renderer did not count (every query they are in ends visible);
+    // the frame the CP met it in (XBOX360_ZPD_COUNTS's lines).
+    u32 at{}, endian{}, extra{}, frame{};
+    // The block's words as the command processor met the event, and whether the result is written only where they still stand
+    // (`compare`): the GPU here writes it later than the Xenos, and a game told of the work's end by an interrupt, which does not
+    // wait for a query's result, may have the memory in use for something else by then (Far Cry 3: a vertex shader).
+    // `earlier`: another result for the block was still to come at the event, which then is no change either.
+    bool compare{}, earlier{};
+    std::array<u32, 8> was{};
+};
+
 // Commands in order, each in a place of its own that it is captured into and never moved from; places are used again once
-// whoever took the list (the renderer) is done with them.
+// whoever took the list (the renderer) is done with them. The queries' writes among them stand beside.
 class command_list {
     // The places given back, linked by next_spare; any thread gives, the capturing one takes them all.
     struct given {
@@ -734,7 +738,9 @@ public:
     using iterator = place<render_command, render_command *const *>;
     using const_iterator = place<const render_command, render_command *const *>;
     command_list() = default;
-    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)) { from.list.clear(); }
+    command_list(command_list &&from) noexcept : back_of(from.back_of), list(std::move(from.list)), queries(std::move(from.queries)) {
+        from.list.clear(), from.queries.clear();
+    }
     command_list &operator=(command_list &&) = delete;
     ~command_list() {
         clear();
@@ -742,7 +748,12 @@ public:
         delete next;
     }
     [[nodiscard]] size_t size() const { return list.size(); }
-    [[nodiscard]] bool empty() const { return list.empty(); }
+    [[nodiscard]] bool empty() const { return list.empty() && queries.empty(); }
+    std::vector<query_write> queries;
+    query_write &query() {
+        queries.emplace_back().before = static_cast<u32>(list.size());
+        return queries.back();
+    }
     render_command &operator[](size_t n) { return *list[n]; }
     const render_command &operator[](size_t n) const { return *list[n]; }
     render_command &back() { return *list.back(); }
@@ -774,7 +785,7 @@ public:
         if (n + 4 < list.size()) list[n + 4]->ahead();
     }
     void cut(size_t size) { give_back(size); } // those from `size` on given back
-    void clear() { give_back(0); }
+    void clear() { give_back(0), queries.clear(); }
 };
 
 // A resolve handed to the renderer and not waited for (real time): the bytes its store will write,
@@ -1110,7 +1121,7 @@ struct renderer_port {
     void (*take_back)(void *context, u8 *ram, const u32 *pages, const u64 *serials, u32 count, bool *done, u64 *wait_for){};
     // Waits for that submission alone, from any thread: false where it had not finished after `most_us`.
     bool (*wait_finished)(void *context, u64 submission, u32 most_us){};
-    // The renderer counts occlusion queries' samples (render_command::count, kind::zpd): it writes
+    // The renderer counts occlusion queries' samples (render_command::count, query_write): it writes
     // each query block's running counts once the draws before it are done. Else the CP writes them.
     bool counts_samples{};
     // The renderer keeps the formats of texture_bc as blocks: they are counted so (texture_index).

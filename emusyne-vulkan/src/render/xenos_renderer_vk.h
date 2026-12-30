@@ -1427,14 +1427,14 @@ private:
         std::vector<phase_note> phases;
         // Run once it is done, at its retirement (a composed picture's publication).
         std::vector<std::function<void()>> on_retire;
-        // Occlusion queries (render_command::count, kind::zpd): the batch's pool and its size, and
+        // Occlusion queries (render_command::count, query_write): the batch's pool and its size, and
         // in order each counted draw's query and each query block to write (settle_samples).
         VkQueryPool samples{};
         u32 samples_capacity{};
         struct zpd_step {
             bool write{}; // a query block written (else a draw's samples added)
             u32 query{}, at{}, endian{}, extra{}, frame{}; // (extra: samples added with it; of a draw, those its query should give, or 0, and in endian its kind)
-            bool compare{}, earlier{}; // (render_command::zpd_compare, zpd_earlier)
+            bool compare{}, earlier{}; // (query_write::compare, earlier)
             std::array<u32, 8> was{};
             std::vector<std::pair<u32, u32>> marks; // the CP's own words still to be written there first (later_writes): word, value
             std::shared_ptr<zpd_reused> reused{}; // XBOX360_ZPD_REUSE's (a test's)
@@ -1552,7 +1552,34 @@ private:
     // A query's eight-word count block, its pass counts last and whole (xenos_renderer_vk.cpp).
     bool write_count_block(u32 at, const u32 (&w)[8], const std::array<u32, 8> *seen, zpd_reused *reused = nullptr);
     // By block, the result last written there by the CPU (zpd_step::earlier).
-    std::unordered_map<u32, std::array<u32, 8>> zpd_results_written;
+    // (The last KEPT of all: no more than the command processor holds waiting when it says that an earlier one is to come.)
+    class written_results {
+    public:
+        void put(u32 at, const u32 (&words)[8]) {
+            if (all_.empty()) all_.resize(KEPT);
+            result &to = all_[next_ % KEPT];
+            to.at = at, std::copy_n(words, 8, to.words.begin());
+            last_[slot(at)] = next_++;
+        }
+        [[nodiscard]] const std::array<u32, 8> *find(u32 at) const {
+            if (all_.empty()) return nullptr;
+            if (const result &r = all_[last_[slot(at)] % KEPT]; r.at == at) return &r.words;
+            for (u32 n = 1; n <= std::min(next_, KEPT); ++n)
+                if (const result &r = all_[(next_ - n) % KEPT]; r.at == at) return &r.words;
+            return nullptr;
+        }
+
+    private:
+        static constexpr u32 KEPT = 8192, SLOTS = 4096;
+        static u32 slot(u32 at) { return (at * 0x9E3779B1u) >> 20; }
+        struct result {
+            u32 at{~0u};
+            std::array<u32, 8> words{};
+        };
+        std::vector<result> all_;
+        std::array<u32, SLOTS> last_{};
+        u32 next_{};
+    } zpd_results_written;
     std::array<in_flight, IN_FLIGHT> slots{};
     // The kept copies (memories) by 4 KB page, for take_back: changed by the render worker under the lock. A page's
     // newest resolve, the submission after which its bytes are in the copy (NOT_READY: an encode put off), and whether the

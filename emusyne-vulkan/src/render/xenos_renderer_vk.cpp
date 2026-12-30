@@ -6330,10 +6330,10 @@ void xenos_renderer::settle_samples(in_flight &slot) {
         } else {
             if (s.reused) zpd_reuse->at(*s.reused, zpd_reuse_test::BEFORE_LOOK);
             for (u32 n = 0; n < 8; ++n) now[n] = std::atomic_ref<u32>(*reinterpret_cast<u32 *>(memory->ram + s.at + 4 * n)).load(std::memory_order_acquire);
-            const auto earlier = s.earlier ? zpd_results_written.find(s.at) : zpd_results_written.end();
+            const std::array<u32, 8> *const earlier = s.earlier ? zpd_results_written.find(s.at) : nullptr;
             bool changed = false;
             for (u32 n = 0; n < 8; ++n)
-                changed |= now[n] != s.was[n] && now[n] != ZPD_MARK && !(earlier != zpd_results_written.end() && now[n] == earlier->second[n]) &&
+                changed |= now[n] != s.was[n] && now[n] != ZPD_MARK && !(earlier && now[n] == (*earlier)[n]) &&
                            std::ranges::none_of(s.marks, [&](const auto &m) { return m.first == n && m.second == now[n]; });
             zpd_early_again += s.earlier, zpd_early_changed += s.earlier && changed;
             if (changed) {
@@ -6344,7 +6344,7 @@ void xenos_renderer::settle_samples(in_flight &slot) {
             }
             if (s.reused) zpd_reuse->check(*s.reused, out);
         }
-        std::ranges::copy(out, zpd_results_written[s.at].begin());
+        zpd_results_written.put(s.at, out);
     }
     slot.zpd.clear();
 }
@@ -6867,26 +6867,17 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         deferred_error.clear();
         return false;
     }
-    // Occlusion query writes (kind::zpd) taken out of the batch, each with the number of commands
-    // before it; the draws counted (render_command::count).
-    struct zpd_write {
-        size_t before{};
-        u32 at{}, endian{}, extra{}, frame{};
-        bool compare{}, earlier{};
-        std::array<u32, 8> was{};
-    };
-    std::vector<zpd_write> zpd_writes;
+    // The draws counted for occlusion queries (render_command::count), whose writes stand beside the commands.
+    std::vector<X::query_write> &zpd_writes = commands.queries;
     std::vector<std::pair<u64, u64>> encodes_wanted; // kind::encode's ranges, given theirs at the batch's end
     u32 counted = 0;
     {
         size_t kept = 0;
+        auto w = zpd_writes.begin();
         for (size_t n = 0; n < commands.size(); ++n) {
             commands.look_ahead(n);
+            for (; w != zpd_writes.end() && w->before <= n; ++w) w->before = static_cast<u32>(kept);
             auto &c = commands[n];
-            if (c.what == X::render_command::kind::zpd) {
-                zpd_writes.push_back({kept, c.zpd_at, c.zpd_endian, c.zpd_extra, c.zpd_frame, c.zpd_compare, c.zpd_earlier, c.zpd_was});
-                continue;
-            }
             if (c.what == X::render_command::kind::encode) {
                 encodes_wanted.emplace_back(c.export_begin, u64{c.export_begin} + c.export_bytes);
                 continue;
@@ -6895,6 +6886,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (kept != n) commands.swap_places(kept, n);
             ++kept;
         }
+        for (; w != zpd_writes.end(); ++w) w->before = static_cast<u32>(kept);
         commands.cut(kept);
     }
     const auto t0 = job_times::clock::now();
@@ -7041,7 +7033,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     // The query writes before command n (all of them past the last), in order with its query.
     const auto writes_before = [&](size_t n) {
         for (; next_write < zpd_writes.size() && zpd_writes[next_write].before <= n; ++next_write) {
-            const zpd_write &w = zpd_writes[next_write];
+            const X::query_write &w = zpd_writes[next_write];
             slot.zpd.push_back({true, 0, w.at, w.endian, w.extra, w.frame, w.compare, w.earlier, w.was, {}});
         }
     };

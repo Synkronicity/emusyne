@@ -89,7 +89,7 @@ void core::reset() {
     batch_resolves = false;
     zpd_count = zpd_draws = 0;
     zpd_open = zpd_missed = zpd_unhanded = false;
-    zpd_waiting.clear();
+    zpd_waiting.clear(), zpd_lines = {};
     resolve_trace = test_env("XBOX360_RESOLVE_TRACE") != nullptr;
     keep_resolves = !(test_env("XBOX360_RESOLVE_READBACK") && test_env("XBOX360_RESOLVE_READBACK")[0] == '1');
     keep_paused = false;
@@ -151,10 +151,7 @@ bool core::batch_has_sync() const {
 }
 
 bool core::batch_writes_ram() const {
-    return std::any_of(commands.begin(), commands.end(), [](const render_command &c) {
-        return (c.what == render_command::kind::resolve && !c.keep) || (c.what == render_command::kind::memory_export && !c.keep) ||
-               c.what == render_command::kind::zpd;
-    });
+    return !commands.queries.empty() || batch_has_sync();
 }
 
 bool core::batch_full() const {
@@ -167,10 +164,34 @@ bool core::batch_full() const {
         return e ? std::clamp<size_t>(std::strtoul(e, nullptr, 0), 256, 1024) : size_t{1024};
     }();
     const size_t n = commands.size();
+    if (commands.queries.size() >= 4 * most) return true;
     if (n < 256 || (n < most && n % 256)) return false;
     if (n >= most || !renderer.recorded || !renderer.finished || !handed_job) return true;
     const bool behind = !renderer.recorded(renderer.context, handed_job) || (handed_job > 1 && !renderer.finished(renderer.context, handed_job - 1));
     return !behind;
+}
+
+// Whether a query's result still to be written lies over the block at `at`.
+bool core::zpd_waits_over(u32 at) const {
+    const auto over = [&](const zpd_wait &w) { return w.at < at + 32 && at < w.at + 32; };
+    for (u32 line = at / 32; line <= (at + 28) / 32; ++line)
+        if (const auto *l = zpd_lines.find(line)) {
+            if (over({l->last})) return true;
+            // (Blocks at places that are no multiple of 32, beside each other in the line.)
+            if (std::any_of(zpd_waiting.begin(), zpd_waiting.end(), over)) return true;
+        }
+    return false;
+}
+
+void core::zpd_waits(u32 at) {
+    zpd_waiting.push_back({at, 0});
+    for (u32 line = at / 32; line <= (at + 28) / 32; ++line) zpd_lines.add(line, at);
+}
+
+void core::zpd_waits_no_more() {
+    const u32 at = zpd_waiting.front().at;
+    zpd_waiting.pop_front();
+    for (u32 line = at / 32; line <= (at + 28) / 32; ++line) zpd_lines.take(line);
 }
 
 bool core::flush_batch(u32 why) {
@@ -182,7 +203,7 @@ bool core::flush_batch(u32 why) {
         static std::array<u64, 8> count{}, open{};
         static u64 total = 0;
         ++count[why & 7];
-        if (commands.back().what == render_command::kind::draw) ++open[why & 7];
+        if (commands.size() && commands.back().what == render_command::kind::draw) ++open[why & 7];
         if (++total % 3000 == 0) {
             static const char *names[8] = {"other", "a release of kept resolves", "a settle", "a memory write after the renderer",
                                            "query writes at the ring's end", "resolves or exports held", "an interrupt", "a hand-over"};
@@ -201,9 +222,12 @@ bool core::flush_batch(u32 why) {
         sync_kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export && !c->keep ? 2 : 0;
     u8 kind = 0;
     if (writes_ram)
-        for (auto c = commands.rbegin(); c != commands.rend() && !kind; ++c)
-            kind = c->what == render_command::kind::resolve && !c->keep ? 1 : c->what == render_command::kind::memory_export && !c->keep ? 2
-                 : c->what == render_command::kind::zpd ? 3 : 0;
+        for (size_t n = commands.size(); !kind; --n) {
+            if (!commands.queries.empty() && commands.queries.back().before >= n) kind = 3;
+            if (kind || !n) break;
+            const render_command &c = commands[n - 1];
+            kind = c.what == render_command::kind::resolve && !c.keep ? 1 : c.what == render_command::kind::memory_export && !c.keep ? 2 : 0;
+        }
     pending_job = renderer.flush(renderer.context, commands);
     handed_job = std::max(handed_job, pending_job);
     if (writes_ram) ram_job = data_job = pending_job, ram_job_kind = data_job_kind = kind;
@@ -215,8 +239,7 @@ bool core::flush_batch(u32 why) {
     commands.clear();
     batch_resolves = false;
     if (zpd_unhanded)
-        for (zpd_wait &w : zpd_waiting)
-            if (!w.job) w.job = pending_job;
+        for (auto w = zpd_waiting.rbegin(); w != zpd_waiting.rend() && !w->job; ++w) w->job = pending_job;
     zpd_unhanded = false;
     resolves_held = 0;
     return true;
@@ -1554,7 +1577,7 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                     // Total and Z pass the samples the renderer counted (none fail, the stencil's
                     // nor Z's: not counted), written by the host GPU after the draws before it, as
                     // the Xenos writes them (the renderer's count pass, guest RAM imported), else at
-                    // the draws' retirement (render_command::zpd_at).
+                    // the draws' retirement (query_write).
                     u32 at = 0;
                     if (!physical(block, at, why, why_size)) return false;
                     // The CP's own writes into the block still waiting (late_writes) made now: Direct3D marks a query's
@@ -1568,25 +1591,24 @@ bool core::type3(stream &s, u32 header, bool &held, char *why, size_t why_size) 
                         deferred_writes.erase(w.at & ~3u);
                         return true;
                     });
-                    render_command z;
-                    z.what = render_command::kind::zpd;
-                    z.zpd_at = at;
-                    z.zpd_endian = block & 3;
-                    z.zpd_extra = zpd_missed ? SAMPLES : 0;
-                    z.zpd_frame = static_cast<u32>(frame.load(std::memory_order_relaxed));
+                    query_write &z = commands.query();
+                    z.at = at;
+                    z.endian = block & 3;
+                    z.extra = zpd_missed ? SAMPLES : 0;
+                    z.frame = static_cast<u32>(frame.load(std::memory_order_relaxed));
                     // XBOX360_ZPD_COMPARE=0: written whatever stands there.
                     static const bool compare = !(test_env("XBOX360_ZPD_COMPARE") && test_env("XBOX360_ZPD_COMPARE")[0] == '0');
-                    std::erase_if(zpd_waiting, [&](const zpd_wait &w) { return w.job && (!renderer.finished || renderer.finished(renderer.context, w.job)); });
-                    z.zpd_compare = compare && u64{at} + 32 <= port.ram_size;
-                    z.zpd_earlier = std::any_of(zpd_waiting.begin(), zpd_waiting.end(), [&](const zpd_wait &w) { return w.at < at + 32 && at < w.at + 32; });
-                    if (z.zpd_compare) {
+                    while (!zpd_waiting.empty() && (zpd_lines.full() || (zpd_waiting.front().job && (!renderer.finished || renderer.finished(renderer.context, zpd_waiting.front().job)))))
+                        zpd_waits_no_more();
+                    z.compare = compare && u64{at} + 32 <= port.ram_size;
+                    z.earlier = zpd_waits_over(at);
+                    if (z.compare) {
                         // (Read as the CP reads: what a kept resolve still owes these bytes is in RAM then.)
                         for (u32 n = 0, v = 0; n < 8; ++n)
                             if (!ram_read((block & ~3u) + 4 * n, v, why, why_size)) return false;
-                        std::memcpy(z.zpd_was.data(), port.ram + at, 32);
+                        std::memcpy(z.was.data(), port.ram + at, 32);
                     }
-                    zpd_waiting.push_back({at, 0});
-                    commands.push_back(std::move(z));
+                    zpd_waits(at);
                     zpd_open = zpd_unhanded = jobs_unsettled = true;
                     zpd_missed = false;
                     zpd_draws = 0;
