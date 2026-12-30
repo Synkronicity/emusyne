@@ -79,7 +79,7 @@ struct core final : jsm_system {
     u8 forced_fences{};
     void apply_fence_policy();
     // What the game sees the GPU take: no time, a console's over its commands, or what this computer's GPU takes over
-    // its drawing (honest fences), which a fixed clock has no measure of. Automatic: the title's own, or by the timing.
+    // its drawing (honest fences). Automatic: the title's own, or this computer's for HLE timing and none for LLE.
     std::atomic<gpu_timing> gpu_timing_option{gpu_timing::automatic}, title_gpu_timing{gpu_timing::automatic};
     std::atomic<bool> gpu_timing_changed{};
     gpu_timing gpu_timing_in_use{gpu_timing::automatic};
@@ -470,6 +470,18 @@ struct core final : jsm_system {
     u64 gpu_renderer_poll_at{};
     u64 gpu_present_at{};
     static constexpr u64 renderer_poll_ns = 50'000, renderer_fallback_ns = 10'000'000;
+    // On the fixed clock: the completion the machine waits for (their count so far) and since when.
+    static constexpr u64 renderer_overdue_ns = 15'000'000;
+    u64 renderer_waits_for{~static_cast<u64>(0)}, renderer_waits_since{};
+    [[nodiscard]] bool renderer_overdue(u64 now) {
+        if (renderer_waits_for != gpu.completions_done() || now < renderer_waits_since) {
+            renderer_waits_for = gpu.completions_done();
+            renderer_waits_since = now;
+        }
+        if (now - renderer_waits_since < timing_hz / 1'000'000 * (renderer_overdue_ns / 1000)) return false;
+        renderer_waits_since = now;
+        return true;
+    }
     [[nodiscard]] bool dynamic_renderer_woke(bool guest_code) {
         dynamic.woken = true;
         const bool job_done = pull_job.on && pull_job.state.load(std::memory_order_acquire) == 3;

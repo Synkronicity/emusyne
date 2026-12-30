@@ -164,6 +164,7 @@ constexpr title_entry titles[] = {
     {0x5343000a, {.widescreen = true}}, // Conflict: Vietnam
     {0x5655001f, {.widescreen = true}}, // Crash Nitro Kart
     {0x56550041, {.pictures_a_vblank = 4}}, // Crash Tag Team Racing
+    {0x45530004, {.pictures_a_vblank = 4}}, // Thief: Deadly Shadows
     {0x56550036, {.widescreen = true}}, // Crash Twinsanity
     {0x4b4e0019, {.widescreen = true}}, // Dance Dance Revolution Ultramix
     {0x4b4e0021, {.widescreen = true}}, // Dance Dance Revolution Ultramix 2
@@ -328,8 +329,8 @@ constexpr title_entry titles[] = {
     {0x4c410011, {.widescreen = true}}, // Star Wars: Battlefront
     {0x4c41001a, {.widescreen = true}}, // Star Wars: Battlefront II
     {0x4c410014, {.drive_timing = 2}}, // Star Wars: Knights of the Old Republic II
-    {0x4c410013, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
-    {0x4c410019, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
+    {0x4c410013, {.widescreen = true, .gpu_time = gpu_timing::host, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
+    {0x4c410019, {.widescreen = true, .gpu_time = gpu_timing::host, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
     {0x54540006, {.widescreen = true}}, // State of Emergency
     {0x43430002, {.widescreen = true}}, // Steel Battalion
     {0x43430009, {.widescreen = true}}, // Steel Battalion: Line of Contact

@@ -86,15 +86,19 @@ void GPU_PORT::bind() {
     };
     p.renderer_wait = [](void *b) {
         auto &board = *static_cast<core *>(b);
-        if (!board.dynamic.enabled) {
-            board.gpu.finish_renderer();
+        // LLE looks again every 50 us of the board's time, as the machine runs on, and stops where one completion has
+        // taken most of a frame: a game with nothing else to do gets there in no time of the host's.
+        const bool too_long = !board.dynamic.enabled && board.renderer_overdue(board.now());
+        if (too_long) {
+            board.gpu.finish_oldest_completion();
             board.gpu_renderer_poll_at = board.now();
             board.schedule_deadline(board.gpu_renderer_poll_at);
             board.cpu.refresh_scheduler_deadline();
             return;
         }
         if (board.gpu_renderer_poll_at) return;
-        const i32 woken = board.dynamic.host.wake ? board.gpu.request_renderer_wake(board.dynamic.host.wake) : -1;
+        const bool wakes = board.dynamic.enabled && board.dynamic.host.wake;
+        const i32 woken = wakes ? board.gpu.request_renderer_wake(board.dynamic.host.wake) : -1;
         const u64 ns = woken > 0 ? core::renderer_fallback_ns : core::renderer_poll_ns;
         board.gpu_renderer_poll_at = board.now() + core::timing_hz / 1'000'000 * (ns / 1000);
         board.schedule_deadline(board.gpu_renderer_poll_at);
