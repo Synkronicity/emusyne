@@ -1757,6 +1757,7 @@ public:
     void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
     // The console's own (core::own_programs), before the machine starts: built for the targets its boot animation draws into.
     void console_programs(std::vector<XBOX360::XENOS::found_program> &&found);
+    [[nodiscard]] bool takes_console_programs() const { return pack && open_states; }
     // The same between two passes, from the places they come at alone (shader_scan::look_again).
     void programs_looked_for(std::vector<XBOX360::XENOS::found_program> &&found, u32 pages, u64 ns) {
         {

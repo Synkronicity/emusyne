@@ -327,7 +327,7 @@ file flash_file(std::span<const u8> flash, const char *name) {
         if (!of_files || !entry || be32(entry + 24) > flash.size()) continue;
         const u32 size = be32(entry + 24);
         file out;
-        for (u32 at = be16(entry + 22); out.size() < size && (at + 1) * BLOCK <= flash.size(); at = be16(table + at / 256 * 0x400 + at % 256 * 2) & 0x7fff)
+        for (u32 at = be16(entry + 22); out.size() < size && at < 0x1000 && (at + 1) * BLOCK <= flash.size(); at = be16(table + at / 256 * 0x400 + at % 256 * 2) & 0x7fff)
             out.insert(out.end(), flash.begin() + static_cast<ptrdiff_t>(at * BLOCK), flash.begin() + static_cast<ptrdiff_t>((at + 1) * BLOCK));
         if (out.size() >= size) out.resize(size), newest = std::move(out);
     }

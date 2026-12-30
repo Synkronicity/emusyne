@@ -1612,7 +1612,7 @@ void xenos_renderer::wish_open(const early_programs::program &program) {
 }
 
 void xenos_renderer::console_programs(std::vector<X::found_program> &&found) {
-    if (!pack || !open_states || found.empty()) return;
+    if (!takes_console_programs() || found.empty()) return;
     for (const u32 msaa : {0u, 2u}) {
         recipe into{};
         into.msaa = msaa, into.color[0] = color_format(0);

@@ -191,7 +191,7 @@ private:
                 pos += n, left -= n;
             }
         }
-        return p - have / 8 <= end + 2;
+        return p - have / 8 <= end + (type == 3); // (the byte behind an odd number of them may be missing)
     }
 
     u32 slots;
