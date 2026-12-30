@@ -86,11 +86,14 @@ std::string xbox_render_scale_name(AppSettings &settings, const std::string &gam
 // The Xbox's scaling to the window: 0 Sharp bilinear, 1 Bilinear, 2 Nearest neighbour (xbox_catalog.cpp).
 int xbox_scaling_setting(AppSettings &settings);
 void set_xbox_scaling_setting(AppSettings &settings, int value);
-// A game's frame limit, kept per game: 0 the display's (xbox_display_frame_limit), 1 60 a second, 2 30, 3 none.
+// A game's frame limit, kept per game: 0 the display's (xbox_display_frame_limit), else its own where it has one
+// (XBOX::core::title_pictures_a_vblank); 1 60 a second, 2 30, 3 none.
 int xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id);
 void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id, int value);
 // That setting's value as the menus name it, by the machine's frame rate: "60 fps" is "50 fps" in a 50 Hz mode.
-std::string xbox_frame_limit_name(int value, double machine_fps);
+std::string xbox_frame_limit_name(int value, double machine_fps, int title_pictures);
+// The limit the running game has of its own, in pictures a vblank (0 none).
+int xbox_title_pictures_a_vblank(const full_system *fsys);
 // The shape a game's picture is shown in, kept per game: 0 Automatic, 1 always 4:3, 2 always 16:9
 // (XBOX::core::picture_shapes).
 int xbox_picture_shape_setting(AppSettings &settings, const std::string &game_id);
@@ -105,7 +108,7 @@ std::string xbox_tiny_targets_name(AppSettings &settings, int value);
 // The vblanks a frame the display's own limit holds a machine of that frame rate to: 0 unless the display takes
 // a frame every two to four vblanks (Gamescope's frame limit at 30 over a 60 Hz machine; only Gamescope says).
 int xbox_display_frame_limit(double machine_fps);
-// The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
+// A game's setting as XBOX::core::frame_limit takes it: the vblanks a frame, 0 nothing chosen, -1 none.
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
 // The frame-time graph's game frames (application.cpp): a system's GUI glue notes each of its game's frames, by its
 // own time between them, where the window can't see them (an Xbox's come from its frame stats).

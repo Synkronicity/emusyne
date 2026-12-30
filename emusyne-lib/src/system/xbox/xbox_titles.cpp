@@ -72,6 +72,15 @@ constexpr code_site driver_sites[] = {
 };
 constexpr title_fix driver_fixes[] = {{"its main loop waits for the next event", driver_sites}};
 
+// Dark Summit, USA; title 54510004. After each picture its main loop, 60310 to the back branch at 60358, asks Direct3D
+// whether the GPU is still at work (15C430) and does its small jobs, its sound among them, over and over until the picture
+// is shown: it never waits, and takes all of the CPU's time (issue 78). The back branch now goes to 0F FF 01 and a HLT in the
+// six bytes of padding before the loop's head, 6030A, a HLT that wakes after the next device event.
+constexpr u8 summit_pad_was[] = {0x8d, 0x9b, 0x00, 0x00, 0x00, 0x00}, summit_pad_now[] = {0x0f, 0xff, 0x01, 0xf4, 0x90, 0x90};
+constexpr u8 summit_back_was[] = {0x85, 0xc0, 0x75, 0xb6}, summit_back_now[] = {0x85, 0xc0, 0x75, 0xb0};
+constexpr code_site summit_sites[] = {{0x6030a, summit_pad_was, summit_pad_now}, {0x60356, summit_back_was, summit_back_now}};
+constexpr title_fix summit_fixes[] = {{"its wait for the GPU sleeps until the next event", summit_sites}};
+
 // DreamWorks Over the Hedge, USA and Europe; title 41560058. Direct3D's vblank handler, 214A20, shows a flip only in the
 // vblank its count (21E278) equals the flip's target, and Reset, 210C20, adds one to that count when its parity matches
 // the encoder's field. On the console the handler takes every vblank and the two never drift apart; a vblank the CPU
@@ -154,10 +163,12 @@ constexpr title_entry titles[] = {
     {0x45530008, {.widescreen = true}}, // Commandos 2
     {0x5343000a, {.widescreen = true}}, // Conflict: Vietnam
     {0x5655001f, {.widescreen = true}}, // Crash Nitro Kart
+    {0x56550041, {.pictures_a_vblank = 4}}, // Crash Tag Team Racing
     {0x56550036, {.widescreen = true}}, // Crash Twinsanity
     {0x4b4e0019, {.widescreen = true}}, // Dance Dance Revolution Ultramix
     {0x4b4e0021, {.widescreen = true}}, // Dance Dance Revolution Ultramix 2
     {0x4b4e0029, {.widescreen = true}}, // Dance Dance Revolution Ultramix 3
+    {0x54510004, {.fixes = summit_fixes, .halt_call = 0x6030a}}, // Dark Summit
     {0x4d53002d, {.widescreen = true}}, // Dead or Alive 3
     {0x54430001, {.widescreen = true}}, // Dead or Alive 3
     {0x54430006, {.widescreen_file = "DOA2/datadvd.afs"}}, // Dead or Alive Ultimate
@@ -317,8 +328,8 @@ constexpr title_entry titles[] = {
     {0x4c410011, {.widescreen = true}}, // Star Wars: Battlefront
     {0x4c41001a, {.widescreen = true}}, // Star Wars: Battlefront II
     {0x4c410014, {.drive_timing = 2}}, // Star Wars: Knights of the Old Republic II
-    {0x4c410013, {.widescreen = true}}, // Star Wars: Republic Commando
-    {0x4c410019, {.widescreen = true}}, // Star Wars: Republic Commando
+    {0x4c410013, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
+    {0x4c410019, {.widescreen = true, .pictures_a_vblank = 1}}, // Star Wars: Republic Commando
     {0x54540006, {.widescreen = true}}, // State of Emergency
     {0x43430002, {.widescreen = true}}, // Steel Battalion
     {0x43430009, {.widescreen = true}}, // Steel Battalion: Line of Contact
@@ -608,6 +619,7 @@ void core::set_disc_title(const title_info &title) {
     title_fixes_request.store(title.id, std::memory_order_release);
     title_drive_timing = quirks_of(title.id).drive_timing;
     title_flip_interval = quirks_of(title.id).flip_interval;
+    title_pictures_a_vblank.store(quirks_of(title.id).pictures_a_vblank, std::memory_order_relaxed);
     title_clock_edges_owed = quirks_of(title.id).clock_edges_owed;
     lpc.clock_edges_owed = 0;
     title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
@@ -620,11 +632,12 @@ void core::set_disc_title(const title_info &title) {
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
                      title_flip_interval ? ", paces its own flips" : "",
+                     title_pictures_a_vblank.load(std::memory_order_relaxed) ? ", its pictures a vblank limited" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
                      quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",

@@ -516,8 +516,9 @@ struct core {
     bool drawing_front{};
     void note_color_surface();
     u64 guest_frames() const { return guest_flips + front_presents; }
-    // A write callback is a trapping NOP 6 or 7.
-    u32 present_interval{};
+    // The frame limit: a picture is held until this many vblanks after the last one (0: no limit), once as many of them
+    // as pictures_a_vblank have gone within a vblank. A write callback is a trapping NOP 6 or 7.
+    u32 present_interval{}, pictures_a_vblank{1}, presents_in_vblank{};
     u64 present_vblank{};
     u64 present_due{};
     u64 scanout_vblank{}, scanout_flips{};

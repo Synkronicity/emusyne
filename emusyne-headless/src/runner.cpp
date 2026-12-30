@@ -792,7 +792,7 @@ i32 run_game(const run_config &input_config)
         static_cast<XBOX::core *>(sys)->exact_frame_output = run_option_value(cfg, "exact_frames", 1) != 0;
     if (cfg.kind == jsm::XBOX)
         static_cast<XBOX::core *>(sys)->frame_limit.store(
-            run_option_value(cfg, "frame_limit_from", 0) > 0 ? 0 : std::max(0, run_option_value(cfg, "frame_limit", 0)));
+            run_option_value(cfg, "frame_limit_from", 0) > 0 ? -1 : run_option_value(cfg, "frame_limit", 0));
 #endif
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
@@ -1442,7 +1442,7 @@ i32 run_game(const run_config &input_config)
 #if EMUSYNE_HAS_CORE(xbox) && defined(JSM_VULKAN)
         if (cfg.kind == jsm::XBOX && (cfg.auto_scale || cfg.gpu_load) && f == 0) g_gf3_live.time_gpu.store(true);
         if (cfg.kind == jsm::XBOX && f && f == static_cast<u64>(std::max(0, run_option_value(cfg, "frame_limit_from", 0))))
-            static_cast<XBOX::core *>(sys)->frame_limit.store(std::max(0, run_option_value(cfg, "frame_limit", 0)));
+            static_cast<XBOX::core *>(sys)->frame_limit.store(run_option_value(cfg, "frame_limit", 0));
         if (cfg.kind == jsm::XBOX && cfg.auto_scale) {
             XBOX::auto_scale::counts counts;
             counts.now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1464,7 +1464,7 @@ i32 run_game(const run_config &input_config)
             counts.overlay = gpu.pvideo.frames_shown;
             counts.pipelines = jsm::render_census.pipelines.load(std::memory_order_relaxed);
             const u32 sixths = auto_scale.follow(counts, cfg.auto_scale,
-                                                 static_cast<u32>(std::max(0, static_cast<XBOX::core *>(sys)->frame_limit.load(std::memory_order_relaxed))));
+                                                 static_cast<XBOX::core *>(sys)->held_frame_limit());
             if (sixths != g_gf3_live.render_sixths.load(std::memory_order_relaxed))
                 g_gf3_live.render_sixths.store(sixths, std::memory_order_relaxed);
         }
