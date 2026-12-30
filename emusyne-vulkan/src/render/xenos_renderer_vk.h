@@ -689,13 +689,18 @@ private:
     // differ in formats alone last, as the driver has their code by then (0.03 ms each on RADV). Handed to the compile threads
     // FOUND_WAITING at a time, so what is found or learned of the targets meanwhile still takes its place. The worker's.
     enum turn : u8 { LIKELIEST, OTHER_SAMPLES, OTHER_FORMATS };
+    static constexpr u32 LONG_STEPS = 256;
     struct open_wish {
         turn when{};
         u32 steps{};
         early_programs::program program;
         target_set into;
+        // Too long for the interpreter to draw with in passing: a draw waits for its half, so it goes before every shorter one, whatever
+        // pass found it (Rise of the Tomb Raider's first start on a Steam Deck stood 0.9 and 0.8 s for programs of 641 and 602 steps
+        // found 7 and 13 s before, behind the short ones of later passes).
+        [[nodiscard]] bool is_long() const { return steps >= LONG_STEPS; }
         [[nodiscard]] bool operator<(const open_wish &o) const {
-            return when != o.when ? when > o.when : program.pass != o.program.pass ? program.pass < o.program.pass : steps < o.steps;
+            return when != o.when ? when > o.when : is_long() != o.is_long() ? o.is_long() : program.pass != o.program.pass ? program.pass < o.program.pass : steps < o.steps;
         }
     };
     std::vector<open_wish> open_wishes;

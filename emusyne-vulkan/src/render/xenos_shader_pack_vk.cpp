@@ -190,7 +190,7 @@ struct xenos_renderer::shader_pack {
         part which{WHOLE}; // or one of the recipe's halves (fast_linking), its key the half's
         bool general{}; // a half of a pair's general variant (stands_in)
         bool found{};   // an open half of a program found in memory that no draw has asked for (build_open_ahead)
-        u64 scan{};     // the pass over the memory that found it
+        u64 scan{};     // the pass over the memory that found it; its top bit: a program too long for the interpreter (open_wish::is_long)
         // What it is worth, among those draws wait for (weigh): the GPU time the interpreter spends on its draws a batch, over
         // the time it takes to build. And the last batch it was drawn in so.
         u64 weight{}, drawn{};
@@ -1639,17 +1639,20 @@ void xenos_renderer::build_open_ahead() {
             const u64 key = part_key(r, PIXEL_HALF);
             const std::lock_guard held(p.lock);
             if (wish.program.pass > p.found_scan) p.found_scan = wish.program.pass, p.found_newest = 0;
-            if (p.queues.empty() || (wish.program.pass == p.found_scan ? p.found_newest : p.found_waiting) >= FOUND_WAITING) break;
+            // (The long ones all, however many wait: in front of every other found.)
+            const bool first = wish.is_long() && wish.when == LIKELIEST;
+            const u64 rank = wish.program.pass | (first ? 1ull << 63 : 0);
+            if (p.queues.empty() || (!first && (wish.program.pass == p.found_scan ? p.found_newest : p.found_waiting) >= FOUND_WAITING)) break;
             if (p.halves.try_emplace(key).second) {
                 p.pending.insert(key);
                 // (Its words where a draw that asks for the half looks for them: pack_half. Not in the pack's file, no draw had it.)
                 p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, wish.program.ps->words});
                 // Behind what draws wait for, in front of those an earlier pass found and of the whole pipelines built behind the game.
                 auto &queue = p.queue_of(key, false);
-                queue.insert(std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return (wish.when == LIKELIEST && j.found && j.scan < wish.program.pass) || (j.spare && j.which == WHOLE); }),
-                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, wish.program.pass});
+                queue.insert(std::find_if(queue.begin(), queue.end(), [&](const shader_pack::job &j) { return (wish.when == LIKELIEST && j.found && j.scan < rank) || (j.spare && j.which == WHOLE); }),
+                             {r, key, pass, unblended, false, false, false, true, PIXEL_HALF, false, true, rank});
                 ++p.found_waiting, ++queued, ++by_turn[wish.when];
-                p.found_newest += wish.program.pass == p.found_scan;
+                p.found_newest += rank == p.found_scan;
             }
         }
         std::pop_heap(open_wishes.begin(), open_wishes.end());
