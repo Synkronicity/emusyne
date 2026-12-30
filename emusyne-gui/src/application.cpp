@@ -3187,6 +3187,9 @@ void imgui_emusyne_app::stop_sharing_host_display()
     if (fsys) fsys->host_display = false;
 }
 
+static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
+static u64 g_window_backlog; // presents for a refresh another present was already for: one queued behind it
+
 // The host renderer's newest display frame, copied from its own device through the slot image's
 // Metal texture into the window's image (record_host_display_copy), which is what the window samples.
 // A slot this window copied from three frames ago is done on the GPU: it goes back.
@@ -3343,8 +3346,6 @@ void imgui_emusyne_app::show_host_display()
     host_display_ds = copy.descriptor;
 }
 
-static std::chrono::steady_clock::time_point g_latch; // real time: the window's picture is chosen here
-static u64 g_window_backlog; // presents for a refresh another present was already for: one queued behind it
 
 // `use` with the renderer whose pictures the window paces, the Xbox's or the Xbox 360's; `none` where neither runs.
 template<class R, class F> R imgui_emusyne_app::with_paced_renderer(R none, [[maybe_unused]] F &&use) const
