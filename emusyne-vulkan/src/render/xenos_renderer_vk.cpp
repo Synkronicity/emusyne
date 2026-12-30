@@ -1385,11 +1385,13 @@ bool xenos_renderer::setup(vk_context *context) {
             (driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE))
             unpack_family = vk->queue_family ? 0 : 1;
         // AMD's compiler on Windows takes most of a pipeline's build to inline and fold the helpers: 223 s of its time for Far
-        // Cry 3's 793 pipelines, 152 s with these two. MoltenVK gains nothing, and Metal's pictures change in a few last bits.
+        // Cry 3's 793 pipelines, 152 s with these two. RADV's less too: a first start of Rise of the
+        // Tomb Raider to its ridge on a Steam Deck, 186 s for 2,900 pipelines and 63 for the halves, 126 and 38 with them. MoltenVK gains nothing, and Metal's pictures change in a few last bits.
         // XBOX360_FETCH_PIECES, XBOX360_HELPER_COPIES=1 or 0: each on any driver.
         const char *in_pieces = std::getenv("XBOX360_FETCH_PIECES"), *copied = std::getenv("XBOX360_HELPER_COPIES");
-        fetch_pieces = in_pieces ? in_pieces[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
-        helper_copies = copied ? copied[0] != '0' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+        const bool gains = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_MESA_RADV;
+        fetch_pieces = in_pieces ? in_pieces[0] != '0' : gains;
+        helper_copies = copied ? copied[0] != '0' : gains;
         // A point-sampled read between two texels (fetch_nudge): NVIDIA's and Intel's GPUs take the other one. Seen with both
         // makers' drivers for Windows; Mesa's for the same chips are taken in unseen, as it is the chip that rounds.
         // XBOX360_NUDGE=1 or 0: on any driver.
