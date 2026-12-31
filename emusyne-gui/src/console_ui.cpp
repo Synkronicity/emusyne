@@ -1410,8 +1410,7 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
     if (!app.xbox_disk_choice.open || app.app_notice_open()) { disk_panel_shown = false; return; }
     using answer_t = imgui_emusyne_app::xbox_disk_answer;
     const bool change = app.xbox_disk_choice.change;
-    std::vector<answer_t> answers{answer_t::new_or_keep, answer_t::use_xemu};
-    if (!change) answers.push_back(answer_t::cancel);
+    const std::vector<answer_t> answers = imgui_emusyne_app::xbox_disk_answers(change, app.xbox_disk_choice.x360);
     const int count = static_cast<int>(answers.size());
     const nav_input nav = read_nav();
     const bool first = !disk_panel_shown;
