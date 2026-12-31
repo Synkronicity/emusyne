@@ -1355,6 +1355,7 @@ struct core final : jsm_system {
     u64 hitch_at{}, hitch_switch{}, hitch_fronts{}; // the last picture's time, the last switch and the resolves seen
     bool hitch_by_front{};                          // ... that picture was a resolve
     u64 hitch_render_busy{}, hitch_render_jobs{}, hitch_render_queue{}, hitch_holds{};
+    u64 hitch_draws{}, hitch_draws_before{}; // ... the draws done as the picture before came, and that picture's own (few: a loading screen)
     u64 hitch_gpu{}, hitch_ring{}, hitch_ring_wait{}; // ... the host GPU's time, the ring's and its waits for the renderer
     std::array<u64, THREADS> hitch_run{}, hitch_cycles{};
     void rt_hitch(u64 now);
