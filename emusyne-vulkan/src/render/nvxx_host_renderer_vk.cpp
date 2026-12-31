@@ -261,6 +261,13 @@ void NVxx_host_renderer::wait_pipelines() const {
     while (pipeline_progress(total) < total) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }
 
+void NVxx_host_renderer::wait_shader_pack() const {
+    if (!ready) return;
+    // The pack is queued by the thread that built the last generic pipeline, a moment after the count is complete.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    while (worker.shader_pack_left()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
 void NVxx_host_renderer::flush(NVxx::core &gpu) {
     start();
     if (observe) observe(observe_context, gpu);

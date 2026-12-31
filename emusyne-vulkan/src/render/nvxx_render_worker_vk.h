@@ -13,6 +13,7 @@ struct NVxx_render_worker : render_worker<NVxx_renderer> {
     [[nodiscard]] const NVxx::report_ring &report_results() const { return reports; }
     void render(NVxx::render_batch &&batch);
     u32 prebuild_progress(u32 &total) const { return renderer.prebuild_progress(total); }
+    [[nodiscard]] size_t shader_pack_left() const { return renderer.shader_pack_left(); }
     [[nodiscard]] u64 gpu_wait_ns() const { return renderer.gpu_wait_ns.load(); }
     [[nodiscard]] u64 gpu_busy_ns() const { return renderer.gpu_busy_ns.load(); }
     [[nodiscard]] u64 gpu_timed_renders() const { return renderer.gpu_timed_renders.load(); }

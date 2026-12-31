@@ -158,6 +158,11 @@ void NVxx_renderer::queue_shader_pack() {
         }
 }
 
+size_t NVxx_renderer::shader_pack_left() const {
+    std::lock_guard guard(compiler->lock);
+    return compiler->preloading ? compiler->preload_left : 0;
+}
+
 // The caller holds compiler->lock. A job a draw queued, kept for the pack where its pipeline is new to it.
 // The program without instructions is built at every start (warm_transforms).
 void NVxx_renderer::note_in_pack(const pipeline_compiler::job &job, pipeline_compiler::kind kind) {
