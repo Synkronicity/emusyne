@@ -1380,6 +1380,9 @@ bool xenos_renderer::setup(vk_context *context) {
         open_states = fast_linking == 1 && general_mode() == 1 && vk->dynamic_topology ? static_cast<u8>(open && *open ? std::atoi(open) : 1) : 0;
         const char *layouts = test_env("XBOX360_OPEN_LAYOUT");
         open_layouts = open_states && !(layouts && layouts[0] == '0');
+        // Where every pipeline is built whole (general_first, below): by itself on AMD's Windows driver alone, where its modules'
+        // compile times and its pictures have been seen (Rise of the Tomb Raider). XBOX360_OPEN_LAYOUT=1 or 0.
+        open_layouts_whole = layouts ? layouts[0] == '1' : driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
         // A view's picture of four 8:8:8:8 samples averaged is written as the host's own resolve averages them (xenos_resolve.comp):
@@ -1474,8 +1477,8 @@ bool xenos_renderer::setup(vk_context *context) {
     general_keeps = general_first && tests_early && !(test_env("XBOX360_GENERAL_EARLY") && test_env("XBOX360_GENERAL_EARLY")[0] == '0') ? EARLY_TESTS : 0;
     // There a pair's general variant takes its vertex program's open layout as well (general_at): one module for all the layouts
     // the game binds that program with, compiled from the program as it is on the game's disc or in its memory, before its draw
-    // (warm_ahead). XBOX360_OPEN_LAYOUT=1 (a test's, so far).
-    if (general_first && test_env("XBOX360_OPEN_LAYOUT") && test_env("XBOX360_OPEN_LAYOUT")[0] == '1') open_layouts = true;
+    // (warm_ahead). Without it a module for each layout, compiled at its first draw.
+    if (general_first && open_layouts_whole) open_layouts = true;
     open_rectangles = general_first && open_layouts && !open_states && test_env("XBOX360_OPEN_RECTANGLES") && test_env("XBOX360_OPEN_RECTANGLES")[0] == '1';
     open_mixed = open_states == 1 && interp_mode == 1 && interp_layout && interp_vs[xenos_interpreter::ANY] && [] {
         const char *e = test_env("XBOX360_MIXED");
@@ -2955,6 +2958,7 @@ void xenos_renderer::copies_ahead() {
             }
     copy_pipelines_late = copy_pipelines_late_ns = 0;
     copies_made_ahead = true;
+    job_now.copies = job_now.copies_ns = 0;
     std::fprintf(stderr, "[xenos] the %u pipelines that copy between targets built in %.0f ms, before the machine starts\n", made,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 }
@@ -3035,8 +3039,8 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
     const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - made_from).count());
     ++copy_pipelines_late, copy_pipelines_late_ns += took;
     ++job_now.copies, job_now.copies_ns += took;
-    // (One made at a copy, each said: none should be once all are made ahead.)
-    if (copies_made_ahead || times.phases)
+    // (One made at a copy after those made ahead, each said: there should be none.)
+    if (copies_made_ahead)
         std::fprintf(stderr, "[xenos] a pipeline that copies between targets made at its copy, %.1f ms: %s, msaa %u, host format %u, source %s, %s%s\n", static_cast<double>(took) / 1e6,
                      depth ? "depth" : "colour", msaa, static_cast<unsigned>(format), source_ms ? "multisampled" : "single", other_kind ? "of the other kind" : "of its kind",
                      stencil_bit ? ", a stencil bit" : "");

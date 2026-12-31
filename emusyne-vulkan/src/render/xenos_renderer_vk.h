@@ -472,7 +472,7 @@ private:
     // it, before its draw. Its recipe's vertex program is the form's hash. The first ridge of Rise of the Tomb Raider brings 108 vertex
     // programs in one picture: a half for each, on all four compile threads at once, were three pauses of 0.2 s on a Steam Deck.
     // XBOX360_OPEN_LAYOUT=0 (tests'): none.
-    bool open_layouts{};
+    bool open_layouts{}, open_layouts_whole{};
     std::unordered_map<u64, u64> forms; // by a bound program's hash. The worker's.
     void note_form(const XBOX360::XENOS::shader &vs);
     // Where every pipeline is built whole (general_first), a general variant's pixel module reads every interpolator
