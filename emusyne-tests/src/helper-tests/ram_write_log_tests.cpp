@@ -18,6 +18,11 @@ void check(bool ok, const char *what) {
 struct host {
     std::vector<uint64_t> written = std::vector<uint64_t>(4);
     unsigned rearms = 0, armed_pages = 0;
+    // A host that arms later (attach_later): the pages rearm was given, and those armed since the log last asked.
+    std::vector<uint64_t> wanted = std::vector<uint64_t>(4), in_effect = std::vector<uint64_t>(4);
+    void arm_wanted() {
+        for (size_t w = 0; w < wanted.size(); ++w) in_effect[w] |= wanted[w], written[w] &= ~wanted[w], wanted[w] = 0;
+    }
 } h;
 
 constexpr size_t PAGES = 256;
@@ -42,6 +47,31 @@ void attach() {
                     return true;
                 },
                 true});
+}
+// A host that only takes the pages at rearm and arms them when the test says (host_log::armed_since).
+void attach_later() {
+    h = {};
+    log.detach();
+    log.attach(ram.data(), ram.size(),
+               {&h,
+                [](void *c, uint64_t *bits, size_t pages, bool *all) {
+                    auto &m = *static_cast<host *>(c);
+                    *all = false;
+                    std::memcpy(bits, m.written.data(), (pages + 63) / 64 * 8);
+                    return true;
+                },
+                [](void *c, const uint64_t *bits, size_t pages) {
+                    auto &m = *static_cast<host *>(c);
+                    ++m.rearms;
+                    for (size_t w = 0; w < (pages + 63) / 64; ++w) m.wanted[w] |= bits[w];
+                    return true;
+                },
+                true, false,
+                [](void *c, uint64_t *bits, size_t pages) {
+                    auto &m = *static_cast<host *>(c);
+                    for (size_t w = 0; w < (pages + 63) / 64; ++w) bits[w] = m.in_effect[w], m.in_effect[w] = 0;
+                    return true;
+                }});
 }
 // The game stores to a page the log armed.
 void store(size_t page) {
@@ -187,6 +217,29 @@ int main() {
     check(always, "a 48 KB read vouched for five times between stores to one of its pages: that page armed every time");
     check(wide_then_stored(80, 4) && wide_then_stored(80, 4) && !wide_then_stored(80, 4), "vouched for four times: the page stored to cools at the third");
     check(read_then_stored(41, 2) && read_then_stored(41, 2) && !read_then_stored(41, 2), "a page whose armings vouch for two reads cools at the third");
+    // A host that arms later: no read is trusted before the host says the page's arming is in effect.
+    attach_later();
+    const uint8_t *const later = ram.data() + (5 << 12);
+    const auto read = [&] {
+        log.begin_session();
+        const bool trusted = log.unwritten(later, 4096, stamp);
+        log.watch(later, 4096), stamp = log.stamp();
+        log.end_session();
+        return trusted;
+    };
+    stamp = 0;
+    check(!read() && h.rearms == 1 && (h.wanted[0] >> 5 & 1), "arming later: the first read's page is given to the host");
+    check(!read(), "arming later: not trusted while the arming waits");
+    h.arm_wanted();
+    check(!read(), "arming later: what was read before the arming came into effect is not trusted");
+    check(read() && read(), "arming later: read again after it, trusted");
+    store(5);
+    check(!read(), "arming later: a caught store, not trusted");
+    // A store caught on a page armed since the last session: it stays written when that session takes the arming.
+    read();
+    h.arm_wanted();
+    store(5);
+    check(!read() && !read(), "arming later: a store caught before the log took the arming is not lost");
     if (failures) {
         std::printf("%d failures\n", failures);
         return 1;
