@@ -2401,16 +2401,27 @@ void core::free_stop() {
 // The blocks the cached interpreter dropped are freed once every thread inside a block when they
 // were counted has left it (its free_seq moved on); the machine thread is outside one here.
 void core::free_collect() {
+    // With a compile thread the freeing is that thread's, and this one never waits for the interpreter's lock: at a game's
+    // start the freeing of its loader's blocks took the timeline's thread 7 to 40 ms, and vertical blanks went out up to
+    // 33 ms late. Counted again only once the compile thread has done the last.
+    const bool elsewhere = compile_thread && device_timeline;
+    if (elsewhere && ci.collect_asked.load(std::memory_order_acquire)) return;
     if (free_dead) {
         // The device thread collects while thread 0 runs too: its blocks are checked then.
         for (u32 t = device_timeline ? 0 : 1; t < THREADS; ++t) {
             const u32 seq = free_seq[t].load(std::memory_order_acquire);
             if ((seq & 1) && seq == free_dead_seq[t]) return;
         }
+        if (elsewhere) {
+            ci.collect_asked.store(free_dead, std::memory_order_release);
+            free_dead = 0;
+            wake_compiler();
+            return;
+        }
         ci.collect_first(free_dead);
         free_dead = 0;
     }
-    const size_t n = ci.dropped();
+    const size_t n = elsewhere ? ci.dropped_soon() : ci.dropped();
     if (!n) return;
     for (u32 t = 0; t < THREADS; ++t) free_dead_seq[t] = free_seq[t].load(std::memory_order_acquire);
     free_dead = n;

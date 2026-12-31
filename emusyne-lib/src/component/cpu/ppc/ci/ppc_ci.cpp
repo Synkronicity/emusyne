@@ -3252,6 +3252,11 @@ void engine::enqueue(core &c, block *b, u64 store_key, jit::region::found around
 }
 
 bool engine::work_one() {
+    // The dropped blocks the machine's timeline left to this thread (collect_asked).
+    if (collect_asked.load(std::memory_order_acquire)) {
+        collect_asked_now();
+        return true;
+    }
     compile_job job;
     {
         const std::lock_guard held(jobs_lock);
@@ -4143,6 +4148,7 @@ void engine::collect() {
     natives_gone.fetch_add(1, std::memory_order_acq_rel);
     forget_returns();
     graveyard.clear();
+    collect_asked.store(0, std::memory_order_release); // (all of them gone: none left for the compile thread)
 }
 
 size_t engine::dropped() {
@@ -4155,6 +4161,21 @@ void engine::collect_first(size_t n) {
     natives_gone.fetch_add(1, std::memory_order_acq_rel);
     forget_returns();
     graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
+}
+
+size_t engine::dropped_soon() {
+    const std::unique_lock held(lock, std::try_to_lock);
+    return held.owns_lock() ? graveyard.size() : 0;
+}
+
+void engine::collect_asked_now() {
+    const std::lock_guard held(lock);
+    if (const size_t n = collect_asked.load(std::memory_order_acquire)) {
+        natives_gone.fetch_add(1, std::memory_order_acq_rel);
+        forget_returns();
+        graveyard.erase(graveyard.begin(), graveyard.begin() + static_cast<std::ptrdiff_t>(std::min(n, graveyard.size())));
+    }
+    collect_asked.store(0, std::memory_order_release);
 }
 
 // XBOX360_SLOW_DEMOTE=1: a device's access demoted after four slow accesses, as before rule 3.
