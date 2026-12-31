@@ -6772,16 +6772,35 @@ void xenos_renderer::cut_encode(const deferred_encode &e, u64 first, u64 last, s
 // The batch being recorded leaves the copy's bytes in it but for those of the encodes still put off.
 void xenos_renderer::mark_ready(gpu_memory &m) {
     m.writer = submissions + 1; // the batch being recorded
+    // The pages those put off still write (writes_pages), as runs in order: looked for once, and each copy's pages walked beside them.
+    // (Each open page asked every encode until 2026-12-31: a quarter of the render thread's work on Rise of the Tomb Raider's ridge.)
+    std::vector<std::pair<u64, u64>> put_off;
+    for (const deferred_encode &e : m.pending) {
+        const u64 at = e.dest >> 12;
+        if (!e.extent) put_off.emplace_back(0, ~0ull);
+        else if (!cut_by_pages(e)) put_off.emplace_back(at, (u64{e.dest} + e.extent + 0xfff) >> 12);
+        else {
+            const u64 across = (e.pitch + 31) / 32, left = e.rect_x / 32, right = (e.rect_x + e.rect_w + 31) / 32;
+            for (u64 row = e.rect_y / 32; row < (e.rect_y + e.rect_h + 31) / 32; ++row) {
+                const std::pair<u64, u64> run{at + row * across + left, at + row * across + right};
+                if (!put_off.empty() && put_off.back().second == run.first) put_off.back().second = run.second;
+                else put_off.push_back(run);
+            }
+        }
+    }
+    std::ranges::sort(put_off);
     // Its pages' bytes are there once this batch is done: not those one left put off still writes.
     const std::lock_guard held(kept_lock);
-    for (auto &[base, k] : kept_copies)
-        if (k.bytes.handle == m.bytes.handle)
-            for (size_t i = 0; i < k.pages.size(); ++i) {
-                if (k.pages[i].ready != kept_copy::NOT_READY) continue;
-                const u64 page = ((u64{base} >> 12) + i) << 12;
-                if (std::ranges::none_of(m.pending, [&](const deferred_encode &e) { return writes_pages(e, page >> 12, (page >> 12) + 1); }))
-                    k.pages[i].ready = m.writer;
-            }
+    for (auto &[base, k] : kept_copies) {
+        if (k.bytes.handle != m.bytes.handle) continue;
+        const u64 first = u64{base} >> 12;
+        u64 until = 0; // where the runs that begin at or before the page end
+        for (size_t i = 0, next = 0; i < k.pages.size(); ++i) {
+            if (k.pages[i].ready != kept_copy::NOT_READY) continue;
+            for (; next < put_off.size() && put_off[next].first <= first + i; ++next) until = std::max(until, put_off[next].second);
+            if (until <= first + i) k.pages[i].ready = m.writer;
+        }
+    }
 }
 
 void xenos_renderer::drop_pages(gpu_memory &m, const page_ranges &over) {
