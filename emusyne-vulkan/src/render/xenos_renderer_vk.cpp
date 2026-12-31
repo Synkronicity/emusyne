@@ -829,6 +829,7 @@ bool xenos_render_worker::start(vk_context *context, const std::string &shader_p
     if (running()) return true;
     renderer.set_shader_pack(shader_pack);
     if (!renderer.setup(context)) return false;
+    renderer.copies_ahead();
     if (!background) renderer.wait_pack(), renderer.wait_interp();
     launch("xenos-render");
     return true;
@@ -2048,11 +2049,12 @@ void xenos_renderer::job_ended(u64 ns) {
                  "further parts), %.0f ms for its own earlier parts, %.0f ms taking results into RAM; %.0f ms building %u pipelines here, %.0f ms "
                  "waiting for %u, %.0f ms in %u moments for pipelines a compile thread had (%u ended without), %.0f ms for %u of the interpreter's "
                  "states; %.0f ms for the textures' helpers; the rest %.0f ms. %u commands, %u draws by the interpreter at cost %llu in %u further parts, %u "
-                 "too costly for it, %u left out\n",
+                 "too costly for it, %u left out. Its phases: %.0f ms before recording, %.0f ms textures, %.0f ms looking ahead for pipelines, %.0f ms "
+                 "for %u a thread had in some ms, %.0f ms passes and draws, %.0f ms making %u pipelines for copies between targets\n",
                  stamp, ms(ns), ms(j.fence_ns), j.fences, static_cast<unsigned long long>(j.fence_cost), j.fence_parts, ms(j.parts_ns), ms(j.results_ns),
                  ms(j.built_ns), j.built, ms(j.waited_ns), j.waited, ms(j.moment_ns), j.moments, j.moments_without, ms(j.state_ns), j.states,
                  ms(j.helpers_ns), ms(ns > known ? ns - known : 0), j.commands, j.interpreted, static_cast<unsigned long long>(j.cost), j.parts, j.costly,
-                 j.left_out);
+                 j.left_out, ms(j.before_ns), ms(j.textures_ns), ms(j.ahead_ns), ms(j.settle_ns), j.settled, ms(j.draws_ns), ms(j.copies_ns), j.copies);
 }
 
 // Every batch handed over submitted: before anything else is submitted to the queue.
@@ -2937,10 +2939,31 @@ VkRenderPass xenos_renderer::colour_pass(VkFormat format, u32 msaa) {
     return colour_passes[{format, msaa}] = pass;
 }
 
+void xenos_renderer::copies_ahead() {
+    if (test_env("XBOX360_COPIES_AHEAD") && test_env("XBOX360_COPIES_AHEAD")[0] == '0') return;
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<VkFormat> colours;
+    for (u32 format = 0; format < 16; ++format)
+        if (const VkFormat host = color_format(format); std::ranges::find(colours, host) == colours.end()) colours.push_back(host);
+    u32 made = 0;
+    for (const u32 msaa : {0u, 1u, 2u})
+        for (const bool source_ms : {false, true})
+            for (const bool other_kind : {false, true}) {
+                made += copy_pipeline(true, msaa, VK_FORMAT_UNDEFINED, source_ms, other_kind) != VK_NULL_HANDLE;
+                if (stencil_by_bits) made += copy_pipeline(true, msaa, VK_FORMAT_UNDEFINED, source_ms, other_kind, true) != VK_NULL_HANDLE;
+                for (const VkFormat colour : colours) made += copy_pipeline(false, msaa, colour, source_ms, other_kind) != VK_NULL_HANDLE;
+            }
+    copy_pipelines_late = copy_pipelines_late_ns = 0;
+    copies_made_ahead = true;
+    std::fprintf(stderr, "[xenos] the %u pipelines that copy between targets built in %.0f ms, before the machine starts\n", made,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+}
+
 VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind, bool stencil_bit) {
     const bool by_bits = depth && stencil_by_bits;
     const auto key = std::make_tuple(depth, msaa, depth ? VK_FORMAT_UNDEFINED : format, source_ms, other_kind, stencil_bit, by_bits);
     if (const auto found = copy_pipelines.find(key); found != copy_pipelines.end()) return found->second;
+    const auto made_from = std::chrono::steady_clock::now();
     const VkRenderPass pass = depth ? pass_for(formats{}, msaa) : colour_pass(format, msaa);
     if (!pass) return VK_NULL_HANDLE;
     const bool ms = msaa != 0;
@@ -3009,6 +3032,14 @@ VkPipeline xenos_renderer::copy_pipeline(bool depth, u32 msaa, VkFormat format, 
         // takes its pipelines anew).
         if (depth && !by_bits) stencil_by_bits = true;
     }
+    const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - made_from).count());
+    ++copy_pipelines_late, copy_pipelines_late_ns += took;
+    ++job_now.copies, job_now.copies_ns += took;
+    // (One made at a copy, each said: none should be once all are made ahead.)
+    if (copies_made_ahead || times.phases)
+        std::fprintf(stderr, "[xenos] a pipeline that copies between targets made at its copy, %.1f ms: %s, msaa %u, host format %u, source %s, %s%s\n", static_cast<double>(took) / 1e6,
+                     depth ? "depth" : "colour", msaa, static_cast<unsigned>(format), source_ms ? "multisampled" : "single", other_kind ? "of the other kind" : "of its kind",
+                     stencil_bit ? ", a stencil bit" : "");
     return copy_pipelines[key] = p;
 }
 
@@ -10092,10 +10123,12 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     batch_builds = pack_builds();
     if (fast_linking) link_commands += commands.size(), say_links();
     if (pack) {
+        const auto looked_from = std::chrono::steady_clock::now();
         const u64 asked = ahead_queued;
         for (size_t n = commands.size(); n-- > 0;)
             if (!ahead[n] && commands.note(n).draws()) ahead[n] = pack_ahead(commands[n]);
         if (ahead_queued != asked) look_further();
+        job_now.ahead_ns += ns_since(looked_from);
         // (Not with the player's choice that nothing waits for a pipeline: leave_out_unready.)
         if (quick_asked && !leave_out_unready) pack_settle();
         quick_asked = false;
@@ -12153,6 +12186,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     batch_done = true;
     // What the cache keeps is the command processor's choice (texture_index, drop_textures):
     // trim_textures is not used while it keeps count.
+    {
+        const auto ns = [](auto from, auto to) { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count()); };
+        job_now.before_ns += ns(t0, t1), job_now.textures_ns += ns(tr0, tr1), job_now.draws_ns += ns(tr2, tr3);
+    }
     if (times.on) {
         times.targets += job_times::ms(t0, t1);
         times.record += job_times::ms(t1, t2);

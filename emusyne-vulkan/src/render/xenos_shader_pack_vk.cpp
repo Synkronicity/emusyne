@@ -2765,6 +2765,7 @@ void xenos_renderer::pack_settle() {
     }
     const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock_type::now() - from).count());
     ++settles, settled += asked - p.quick.size(), settle_left += p.quick.size(), settle_ns += ns, settle_most_ns = std::max(settle_most_ns, ns);
+    job_now.settle_ns += ns, job_now.settled += static_cast<u32>(asked);
     // (XBOX360_PIPELINE_TIMES=1)
     static const bool each = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
     if (each) {

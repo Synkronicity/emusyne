@@ -746,6 +746,11 @@ private:
         u32 fences{}, fence_parts{}, built{}, waited{}, moments{}, moments_without{}, states{};
         u32 commands{}, interpreted{}, parts{}, costly{}, left_out{};
         u64 cost{};
+        // Its phases (they hold the waits above): before recording, the textures, looking ahead for the batch's pipelines, the
+        // wait for those a thread has in some ms (pack_settle), recording its passes and draws, the copies' pipelines made at
+        // a copy (copy_pipeline).
+        u64 before_ns{}, textures_ns{}, ahead_ns{}, settle_ns{}, draws_ns{}, copies_ns{};
+        u32 settled{}, copies{};
     } job_now;
     u64 job_lines{};
     static u64 ns_between(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
@@ -1980,6 +1985,10 @@ public:
         disc_bytes.store(done, std::memory_order_relaxed), disc_size.store(total, std::memory_order_relaxed), disc_reading.store(!ended, std::memory_order_release);
     }
     void wait_disc();
+    // The pipelines that copy between targets (copy_pipeline), all of them before the machine starts: one is made at the first
+    // copy into a target of its kind, on the render thread, and a scene's first picture has several such targets.
+    // XBOX360_COPIES_AHEAD=0 (a test's): each at its first use.
+    void copies_ahead();
     [[nodiscard]] bool takes_disc_programs() const { return pack && wants_programs(); }
     // A disc of as many bytes was read through at an earlier start, and what it held is in the driver's saved caches.
     [[nodiscard]] bool disc_was_read(u64 bytes) const;
@@ -2162,6 +2171,8 @@ private:
     // other_kind: the source's bits, it the other kind: a depth source's into a colour target, or an
     // 8:8:8:8 colour source's into a depth target (its depth and stencil).
     VkPipeline copy_pipeline(bool depth, u32 msaa, VkFormat format, bool source_ms, bool other_kind = false, bool stencil_bit = false);
+    u64 copy_pipelines_late{}, copy_pipelines_late_ns{}; // made at a copy after all, and what that took
+    bool copies_made_ahead{};
     // A render pass of one colour target alone (an EDRAM copy into it).
     VkRenderPass colour_pass(VkFormat format, u32 msaa);
     // A depth target's stencil, for sampling.
