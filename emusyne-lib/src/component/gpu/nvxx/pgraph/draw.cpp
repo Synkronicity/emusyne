@@ -756,6 +756,11 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
     s.final_factor0 = pgraph.comb_spec_fog_factor0;
     s.final_factor1 = pgraph.comb_spec_fog_factor1;
     s.stage_program = pgraph.shader_stage_program;
+    // A stage whose program is NONE fetches no texel, whatever texture it is left with: the draw is recorded with it
+    // off, so nothing is read, kept or copied for it. (Stubbs the Zombie draws what casts its shadows with stage 3 left
+    // on the shadow's texture, the target of those very draws: a copy of it and a pass ended for each, 17 a frame.)
+    for (u32 n = 0; n < 4; ++n)
+        if (!((s.stage_program >> (n * 5)) & 31)) s.stages[n].control0 &= ~(1u << 30);
     s.stage_input = pgraph.other_stage_input;
     s.shadow_func = pgraph.shadow_depth_func;
     s.dot_rgbmapping = pgraph.dot_rgbmapping;
