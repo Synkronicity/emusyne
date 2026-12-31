@@ -7459,6 +7459,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
     u32 left_wait_ms = left_out_wait_ms;
     std::vector<u8> may_leave;
     note_scene(commands);
+    machine_draws = true;
     build_ahead();
     unready_plan(commands, may_leave);
     // On a failure before the submission: what the batch made, freed now.

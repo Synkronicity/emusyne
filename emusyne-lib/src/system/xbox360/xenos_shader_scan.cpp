@@ -29,6 +29,19 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
     const u32 offset = word(ram + magic_at + description), bytes = word(ram + magic_at + description + 4);
     if (!bytes || bytes % 12 || offset % 4 || offset > physical_bytes || bytes > physical_bytes - offset) return;
     ++containers;
+    if (met_again) {
+        if (virtual_bytes > ram_bytes - magic_at || physical_bytes > ram_bytes - magic_at - virtual_bytes) return;
+        const u8 *code = ram + magic_at + virtual_bytes + offset, *const says = ram + magic_at + description;
+        found_program p{pixel, std::vector<u32>(bytes / 4)};
+        if (description + 0x10 <= virtual_bytes) p.program_control = word(says + 8), p.context_misc = word(says + 12);
+        for (size_t i = 0; i < p.words.size(); ++i) p.words[i] = word(code + 4 * i);
+        const u64 hash = shader_hash(pixel, p.words);
+        if (!seen.insert(hash).second) return met_again->push_back(hash);
+        UCODE::program parsed;
+        char why[160];
+        if (UCODE::parse(p.words, pixel, parsed, why, sizeof why)) ++programs, out.push_back(std::move(p));
+        return;
+    }
     if (warm.size() != (ram_bytes >> PAGE_LOG2) + 1) warm.assign((ram_bytes >> PAGE_LOG2) + 1, false), warm_pages = 0;
     if (const u64 page = magic_at >> PAGE_LOG2; !warm[page]) warm[page] = true, ++warm_pages;
     // Its physical part: where the object points, else right behind.
@@ -149,6 +162,12 @@ void shader_scan::look_object(const u8 *ram, u64 ram_bytes, u64 flush_at, std::v
     if (!seen.insert(known).second) return;
     ++programs;
     out.push_back(std::move(p));
+}
+
+void shader_scan::look_on_disc(std::span<const u8> image, u64 from, u64 end, std::vector<found_program> &out, std::vector<u64> &again) {
+    met_again = &again;
+    look_at(image.data(), image.size(), from & ~u64{3}, std::min<u64>(end, image.size()) & ~u64{3}, out);
+    met_again = nullptr;
 }
 
 void shader_scan::look_at(const u8 *ram, u64 ram_bytes, u64 from, u64 end, std::vector<found_program> &out) {

@@ -50,11 +50,13 @@ using VmaVirtualBlock = VmaVirtualBlock_T *;
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaVirtualAllocation) // as vk_mem_alloc.h defines it
 
 // A game's saved shaders as it starts: first the driver's caches read (bytes), then its pipelines built (a count), the shader
-// interpreter's in front of them (`general`: some are left, and the machine is not to start without).
+// interpreter's in front of them (`general`: some are left, and the machine is not to start without). `disc`: the game's disc
+// is being read for its programs (bytes); what it holds is built with the others.
 struct xenos_shader_progress {
     bool reading{};
     u64 done{}, total{};
     bool general{};
+    bool disc{};
 };
 
 // Xenos's renderer (XENOS_GPU_PLAN.md, "The renderer"): draws the command processor's recorded
@@ -688,6 +690,10 @@ private:
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
+        // Vertex programs of the disc: one stands beside a found pixel program where no state it may be drawn in is known yet
+        // (warm_ahead), and is compiled with it.
+        std::vector<u64> beside;
+        size_t beside_next{};
         // The vertex programs found that write memory, not queued yet: nothing stands in for a memory export (export_pipeline).
         std::vector<std::shared_ptr<XBOX360::XENOS::shader>> exports;
         // With open_layouts the vertex programs found, each form once, to be built open (build_forms_ahead), the newest last.
@@ -1851,6 +1857,22 @@ public:
     void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
     // The console's own (core::own_programs), before the machine starts: built for the targets its boot animation draws into.
     void console_programs(std::vector<XBOX360::XENOS::found_program> &&found);
+    // The programs on the game's disc, read before the machine starts (xenos_host_renderer::program_watch::look_at_disc), on the
+    // worker: as those found in memory, and their jobs queued at once, all of them while the machine waits. disc_read: how far
+    // the reading is (shader_progress). wait_disc (XBOX360_DISC_WAIT=1, a headless run's): until all of it is built.
+    void programs_on_disc(std::vector<XBOX360::XENOS::found_program> &&found, bool last);
+    void disc_read(u64 done, u64 total, bool ended) {
+        disc_bytes.store(done, std::memory_order_relaxed), disc_size.store(total, std::memory_order_relaxed), disc_reading.store(!ended, std::memory_order_release);
+    }
+    void wait_disc();
+    [[nodiscard]] bool takes_disc_programs() const { return pack && wants_programs(); }
+    // A disc of as many bytes was read through at an earlier start, and what it held is in the driver's saved caches.
+    [[nodiscard]] bool disc_was_read(u64 bytes) const;
+    // The machine's first commands are in: what is found from here on is built a few at a time (warm_ahead), behind the game.
+    bool machine_draws{};
+    std::atomic<u64> disc_bytes{}, disc_size{};
+    std::atomic<bool> disc_reading{};
+    u64 disc_found{}, disc_queued{};
     [[nodiscard]] bool takes_console_programs() const { return pack && open_states; }
     // The same between two passes, from the places they come at alone (shader_scan::look_again).
     void programs_looked_for(std::vector<XBOX360::XENOS::found_program> &&found, u32 pages, u64 ns) {

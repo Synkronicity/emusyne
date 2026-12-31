@@ -83,6 +83,15 @@ struct cache_header {
     u64 bytes[MAX_CACHES]{};
 };
 
+// Beside the driver's caches' file (its name and ".disc"): how many programs of the game's disc were compiled into them, and
+// the size of the disc where all of it was read and compiled, so that it is not read at every start. (AMD's Windows driver keeps
+// about 17 KB for a pipeline: the caches' size is allowed for these too, see open_pack.)
+struct disc_mark {
+    char magic[8]{'X', 'E', 'N', 'O', 'S', 'D', '0', '1'};
+    u64 stamp{}; // xenos_renderer::translator_stamp
+    u64 bytes{}, programs{};
+};
+
 std::string cache_folder() {
     std::string base;
 #if defined(_WIN32)
@@ -230,6 +239,9 @@ struct xenos_renderer::shader_pack {
     bool weighed{};
     bool states_few{}; // (interp_dynamic: a few states for all draws, their smaller sizes worth the front)
     size_t warming{}; // those of the jobs that warm, not done yet
+    // The game's disc (disc_mark): the size of one read through before the machine started, at this start (disc_read_bytes) or at
+    // an earlier one (disc_marked, with as many programs compiled then); what the file holds now.
+    u64 disc_read_bytes{}, disc_marked{}, disc_programs_before{}, disc_written_bytes{}, disc_written_programs{};
     u64 warmed{}, warm_ns{};
     size_t found_waiting{}; // those not begun
     u64 found_scan{};       // the last pass one of them is of, and how many of that pass's
@@ -1045,11 +1057,16 @@ std::vector<u8> xenos_renderer::shader_pack::contents() {
 
 void xenos_renderer::shader_pack::save(VkDevice device, VkPipelineCache worker_cache, u64 stamp, bool caches_too) {
     std::vector<u8> data;
+    disc_mark mark;
+    bool marks = false;
     {
         const std::lock_guard held(lock);
         if (dirty && !path.empty()) data = contents();
         dirty = false;
         if (caches_too) unsaved = waited = false;
+        mark.stamp = stamp, mark.programs = std::max(disc_programs_before, warmed);
+        mark.bytes = disc_marked ? disc_marked : warming ? 0 : disc_read_bytes;
+        marks = caches_too && (mark.bytes != disc_written_bytes || mark.programs != disc_written_programs);
     }
     if (!data.empty()) write_file(path, data);
     if (!caches_too || cache_path.empty()) return;
@@ -1067,12 +1084,20 @@ void xenos_renderer::shader_pack::save(VkDevice device, VkPipelineCache worker_c
         out.insert(out.end(), part.begin(), part.end());
     }
     std::memcpy(out.data(), &header, sizeof header);
-    if (out.size() == caches_bytes) return; // (a cache only grows)
-    write_file(cache_path, out);
-    caches_bytes = out.size();
-    if (report)
-        std::fprintf(stderr, "[xenos] the driver's caches written: %.1f MB in %.0f ms\n", static_cast<double>(out.size()) / 1e6,
-                     std::chrono::duration<double, std::milli>(clock_type::now() - from).count());
+    if (out.size() != caches_bytes) { // (a cache only grows)
+        write_file(cache_path, out);
+        caches_bytes = out.size();
+        if (report)
+            std::fprintf(stderr, "[xenos] the driver's caches written: %.1f MB in %.0f ms\n", static_cast<double>(out.size()) / 1e6,
+                         std::chrono::duration<double, std::milli>(clock_type::now() - from).count());
+    }
+    // (After the caches: a mark without them would leave the disc unread and its programs to the game's draws.)
+    if (!marks) return;
+    std::vector<u8> marked(sizeof mark);
+    std::memcpy(marked.data(), &mark, sizeof mark);
+    write_file(cache_path + ".disc", marked);
+    const std::lock_guard held(lock);
+    disc_written_bytes = mark.bytes, disc_written_programs = mark.programs;
 }
 
 void xenos_renderer::open_pack() {
@@ -1177,8 +1202,13 @@ void xenos_renderer::open_pack() {
     const size_t threads = std::clamp<size_t>(wanted && *wanted ? std::strtoull(wanted, nullptr, 10)
                                                                 : std::max<size_t>(2, std::thread::hardware_concurrency() / 2),
                                               1, MAX_CACHES - 1);
-    std::vector<u8> cached;
+    std::vector<u8> cached, marked;
     cache_header ch;
+    disc_mark mark;
+    if (!p.cache_path.empty() && read_file(p.cache_path + ".disc", marked) && marked.size() == sizeof mark) {
+        std::memcpy(&mark, marked.data(), sizeof mark);
+        if (std::memcmp(mark.magic, disc_mark{}.magic, sizeof mark.magic) || mark.stamp != translator_stamp) mark = {};
+    }
     bool cache_good = !p.cache_path.empty() && read_file(p.cache_path, cached) && cached.size() >= sizeof ch;
     if (cache_good) {
         std::memcpy(&ch, cached.data(), sizeof ch);
@@ -1190,11 +1220,12 @@ void xenos_renderer::open_pack() {
         // and MoltenVK reads them all at the start: past 128 MB, dropped and grown again. Elsewhere a pack's own
         // pipelines can need more than that (AMD's Windows driver keeps 17 KB for each, 123 MB for the 7,000 of Rise
         // of the Tomb Raider's first hour, and a cache dropped for its size grows to that size again): 64 KB for each.
-        if (cache_good && cached.size() > (own_caches ? size_t{128} << 20 : std::max(size_t{128} << 20, p.recipes.size() * (size_t{64} << 10)))) {
+        if (cache_good && cached.size() > (own_caches ? size_t{128} << 20 : std::max(size_t{128} << 20, (p.recipes.size() + mark.programs) * (size_t{64} << 10)))) {
             std::fprintf(stderr, "[xenos] the driver caches have grown to %.0f MB: dropped, grown again from this run\n", cached.size() / 1048576.0);
             cache_good = false;
         }
     }
+    if (cache_good) p.disc_marked = p.disc_written_bytes = mark.bytes, p.disc_programs_before = p.disc_written_programs = mark.programs;
     const size_t cached_bytes = cached.size();
     if (cache_good) p.caches_bytes = cached_bytes;
     struct span {
@@ -1654,6 +1685,8 @@ xenos_shader_progress xenos_renderer::shader_progress() const {
     if (!pack) return {};
     const std::lock_guard held(pack->lock);
     if (pack->parts_left) return {true, pack->part_bytes_done, pack->part_bytes};
+    if (disc_reading.load(std::memory_order_acquire))
+        return {false, disc_bytes.load(std::memory_order_relaxed), disc_size.load(std::memory_order_relaxed), pack->interp_waiting != 0, true};
     // With fast_linking the halves alone would do to draw with, but a game then shares the processor with the whole ones' building
     // and draws with linked pipelines meanwhile: Rise of the Tomb Raider on a Steam Deck after an update, 25 pictures a second for 29.
     const size_t left = std::min(pack->opened_with, fast_linking ? pack->interp_waiting + pack->exports_opening + pack->general_opening + (fast_linking == 1 ? pack->whole_opening : pack->halves_opening)
@@ -1929,6 +1962,46 @@ void xenos_renderer::console_programs(std::vector<X::found_program> &&found) {
     build_open_ahead();
 }
 
+void xenos_renderer::programs_on_disc(std::vector<X::found_program> &&found, bool last) {
+    if (!takes_disc_programs()) return disc_read(0, 0, true);
+    disc_found += found.size();
+    // (A pixel program's pipeline needs a vertex program: AMD's Windows driver keeps each program's code by itself, so any does.)
+    if (general_first && !open_states)
+        for (const X::found_program &p : found)
+            if (const u64 hash = X::shader_hash(false, p.words); !p.pixel)
+                if (const auto vs = X::parse_shader(false, p.words); vs->parsed && !vs->program.memory_export) {
+                    {
+                        const std::lock_guard held(pack->lock);
+                        pack->ahead_shaders.try_emplace(hash, shader_pack::packed_shader{false, p.words});
+                    }
+                    const std::lock_guard guard(early.lock);
+                    early.beside.push_back(hash);
+                }
+    if (!found.empty()) programs_found(std::move(found), false, 0);
+    build_ahead();
+    if (!last) return;
+    const u64 size = disc_size.load(std::memory_order_relaxed);
+    // (All of it before the machine started: so marked once its programs are compiled, and not read at the next start.)
+    if (const std::lock_guard held(pack->lock); !machine_draws) pack->disc_read_bytes = size;
+    disc_read(size, size, true);
+}
+
+bool xenos_renderer::disc_was_read(u64 bytes) const { return pack && bytes && pack->disc_marked == bytes; }
+
+void xenos_renderer::wait_disc() {
+    if (!pack) return;
+    shader_pack &p = *pack;
+    const auto start = clock_type::now();
+    std::unique_lock held(p.lock);
+    p.hurry = true;
+    p.changed.notify_all();
+    while (!p.stopping && (disc_reading.load(std::memory_order_acquire) || !p.pending.empty() || !p.building.empty())) p.changed.wait_for(held, std::chrono::milliseconds(100));
+    p.hurry = false;
+    p.changed.notify_all();
+    std::fprintf(stderr, "[xenos] the game's disc read and what it holds built %.1f s after the wait began, before the machine starts: %llu programs on it, %llu compiled\n",
+                 std::chrono::duration<double>(clock_type::now() - start).count(), static_cast<unsigned long long>(disc_found), static_cast<unsigned long long>(p.warmed));
+}
+
 void xenos_renderer::note_form(const X::shader &vs) {
     if (!open_layouts || !vs.layout.bound || forms.contains(vs.hash)) return;
     u64 form = vs.layout.hash;
@@ -2142,21 +2215,31 @@ void xenos_renderer::note_scene(const X::command_list &commands) {
 void xenos_renderer::warm_ahead() {
     shader_pack &p = *pack;
     static constexpr size_t AT_ONCE = 12;
+    // The machine has not started (the disc's programs, behind the progress bar): all there are, counted for the bar.
+    bool waits = !machine_draws;
     {
         const std::lock_guard held(p.lock);
-        if (p.queues.empty() || p.warming >= AT_ONCE) return;
+        waits |= p.hurry;
+        if (p.queues.empty() || (!waits && p.warming >= AT_ONCE)) return;
     }
+    // No state a program may be drawn in is known before the first draw: a target for each it writes then, and a vertex program
+    // of the disc beside it.
+    const bool seen = long_states_of[0].best || long_states_of[1].best;
     std::vector<early_programs::program> some;
+    std::vector<u64> beside;
     {
         const std::lock_guard guard(early.lock);
-        if (!long_states_of[0].best && !long_states_of[1].best) return;
-        while (!early.to_build.empty() && some.size() < AT_ONCE) {
+        if (!seen && early.beside.empty()) return;
+        if (!seen)
+            for (size_t n = 0; n < std::min<size_t>(early.to_build.size(), early.beside.size()); ++n) beside.push_back(early.beside[early.beside_next++ % early.beside.size()]);
+        while (!early.to_build.empty() && (waits || some.size() < AT_ONCE)) {
             if (!early.asked.contains(early.to_build.back().ps->hash)) some.push_back(std::move(early.to_build.back()));
             early.to_build.pop_back();
         }
         if (early.to_build.empty()) early.fresh.store(false, std::memory_order_relaxed);
     }
-    for (const auto &program : some) {
+    for (size_t at = 0; at < some.size(); ++at) {
+        const auto &program = some[at];
         // In the state programs that write as many targets are drawn in most; one that writes several, in the state with several
         // targets such are drawn in most. Where none was yet, in that of the others with its own number of targets, at most as many
         // as any state had. (Far Cry 3's 356 programs for its world write four and are drawn into three. While it loads, two of them
@@ -2165,8 +2248,16 @@ void xenos_renderer::warm_ahead() {
         // 294 to 355 pictures, 430 to 469 with them compiled for three, 669 at a second start.)
         const u32 outputs = std::clamp<u32>(program.outputs, 1, 4);
         const long_states &same = states_writing[outputs - 1], &other = long_states_of[long_states_of[0].best ? 0 : 1];
-        const recipe *like = outputs > 1 ? several_of(same) : same.best ? &same.seen.at(same.best).second : nullptr;
-        recipe r = general_of(like ? *like : other.seen.at(other.best).second);
+        const recipe *like = !seen ? nullptr : outputs > 1 ? several_of(same) : same.best ? &same.seen.at(same.best).second : nullptr;
+        recipe plain{};
+        if (!seen) {
+            // (As build_ahead's: a program that writes one target mostly draws a scene's picture, one that writes several its parts.)
+            plain.prim = 4, plain.mode = 2, plain.color[0] = color_format(outputs > 1 ? 0 : 3);
+            plain.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
+            plain.vs = beside.empty() ? 0 : beside[at % beside.size()];
+            if (!plain.vs) continue;
+        }
+        recipe r = general_of(like ? *like : seen ? other.seen.at(other.best).second : plain);
         if (!like) {
             const u32 targets = targets_most > 1 ? std::min(outputs, targets_most) : outputs;
             for (u32 i = 0; i < 4; ++i) r.color[i] = i < targets ? r.color[0] : 0;
@@ -2187,7 +2278,8 @@ void xenos_renderer::warm_ahead() {
         j.warms = true;
         auto &queue = p.queue_of(key, false);
         queue.insert(std::ranges::find_if(queue, [](const shader_pack::job &other) { return shader_pack::rank_of(other) == shader_pack::rank::OTHER && !other.interp; }), j);
-        ++p.warming;
+        ++p.warming, ++disc_queued;
+        if (waits) ++p.opened_with;
         p.changed.notify_all();
     }
 }
@@ -2594,6 +2686,8 @@ void xenos_renderer::close_pack() {
     p.threads.clear();
     drop_interp_cache();
     p.save(device, pipeline_cache, translator_stamp, !p.skipped);
+    if (disc_found)
+        std::fprintf(stderr, "[xenos] %llu programs read from the game's disc\n", static_cast<unsigned long long>(disc_found));
     if (p.warmed)
         std::fprintf(stderr, "[xenos] %llu programs found in the game's memory compiled before a draw had them, %.0f ms of work\n",
                      static_cast<unsigned long long>(p.warmed), static_cast<double>(p.warm_ns) / 1e6);

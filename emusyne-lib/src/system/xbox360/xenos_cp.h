@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <span>
 
 #include <memory>
 #include <mutex>
@@ -93,6 +94,9 @@ struct core {
     // xenos_shader_scan.h). ram_moves: held while RAM is made anew, and by a host thread that reads it on its own account.
     std::atomic<u64> drives_read{0};
     std::mutex ram_moves;
+    // The disc's image, mapped, while it is in the drive; disc_moves the same for it.
+    std::span<const u8> disc_image;
+    std::mutex disc_moves;
     // Stops those threads: the machine calls it before it goes (core::~core), as an app quitting lets its machine go before the host
     // renderer, whose look for programs then read RAM that was gone (a crash at the exit, 2026-12-30).
     std::function<void()> stop_readers;

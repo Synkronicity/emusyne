@@ -37,6 +37,10 @@ bool core::insert_disc(read_file_buf &file) {
         return false;
     }
     sata_dvd.optical.attach_mapped(dvd_mapping.ptr, dvd_mapping.sz, true);
+    {
+        const std::lock_guard still(xenos_gpu.cp.disc_moves);
+        xenos_gpu.cp.disc_image = {static_cast<const u8 *>(dvd_mapping.ptr), static_cast<size_t>(dvd_mapping.sz)};
+    }
     // XBOX360_DISC_THREAD=0: every read copied out of the mapping as it is asked for, as before 2026-12-22.
     if (!(test_env("XBOX360_DISC_THREAD") && test_env("XBOX360_DISC_THREAD")[0] == '0')) {
         disc_reads.open(static_cast<const u8 *>(dvd_mapping.ptr), dvd_mapping.sz,
@@ -89,6 +93,10 @@ bool core::insert_disc(read_file_buf &file) {
 }
 
 void core::eject_disc() {
+    {
+        const std::lock_guard still(xenos_gpu.cp.disc_moves);
+        xenos_gpu.cp.disc_image = {};
+    }
     disc_reads.close();
     disc_came.store(false, std::memory_order_relaxed);
     sata_dvd.optical.close();
