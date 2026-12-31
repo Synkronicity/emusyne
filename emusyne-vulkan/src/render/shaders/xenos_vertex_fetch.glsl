@@ -107,6 +107,60 @@ XENOS_FETCH(xenos_vertex_fetch_6) {
     return mix(mix(v / 255.0, v, whole), mix(max(t / 127.0, vec4(-1.0)), t, whole), bvec4((flags & 2u) != 0u));
 }
 
+// A fetch whose format, address and destination swizzle the draw gives (UCODE::open_layout has the table's words): every format's
+// arithmetic at once, the fetch's kept. `old`: its destination register, for the components it keeps. The same results as its own
+// function's above, but a normalised component may differ in the last bit (divided by a number the compiler does not know).
+vec4 xenos_vertex_fetch_open(const float index, const uint rank, const vec4 old) {
+    const uvec4 a = xenos_constants.open_layout[2u * rank];
+    const vec4 most = uintBitsToFloat(xenos_constants.open_layout[2u * rank + 1u]);
+    const bvec4 how = notEqual(uvec4(a.y) & uvec4(1u << 15, 1u << 16, 1u << 17, 1u << 18), uvec4(0u)); // rounded, signed, half floats, floats
+    const bvec4 more = notEqual(uvec4(a.y) & uvec4(1u << 19, 1u << 20, 1u << 21, 0u), uvec4(0u));       // a word a component, half a word, not normalised
+    const uint slot = (a.y >> 8) & 127u, d1 = xenos_constants.fetch[2u * slot + 1u];
+    const uint base = xenos_constants.vertex_base[slot], size = (d1 >> 2) & 0xffffffu, endian = d1 & 3u;
+    const uint at = uint(int(floor(mix(index, index + 0.5, how.x)))) * (a.y & 255u) + a.x;
+    const uvec4 w = uvec4(xenos_stream_word(base, at, size, endian), xenos_stream_word(base, at + 1u, size, endian), xenos_stream_word(base, at + 2u, size, endian),
+                          xenos_stream_word(base, at + 3u, size, endian));
+    const uvec4 word = mix(mix(w.xxxx, w.xxyy, bvec4(more.y)), w, bvec4(more.x));
+    const uvec4 left = word << ((uvec4(a.z) >> uvec4(0u, 5u, 10u, 15u)) & 31u), down = (uvec4(a.w) >> uvec4(0u, 5u, 10u, 15u)) & 31u, bits = left >> down;
+    const vec4 whole = mix(vec4(bits), vec4(ivec4(left) >> ivec4(down)), bvec4(how.y));
+    const vec4 part = mix(max(whole / most, vec4(-1.0)), whole, bvec4(more.z));
+    const vec4 halves = vec4(unpackHalf2x16(bits.x).x, unpackHalf2x16(bits.y).x, unpackHalf2x16(bits.z).x, unpackHalf2x16(bits.w).x);
+    const vec4 v = mix(mix(part, halves, bvec4(how.z)), uintBitsToFloat(word), bvec4(how.w));
+    const uvec4 from = (uvec4(a.z) >> uvec4(20u, 23u, 26u, 29u)) & 7u;
+    vec4 r = mix(old, vec4(0.0), equal(from, uvec4(4u)));
+    r = mix(r, vec4(1.0), equal(from, uvec4(5u)));
+    r = mix(r, v.xxxx, equal(from, uvec4(0u)));
+    r = mix(r, v.yyyy, equal(from, uvec4(1u)));
+    r = mix(r, v.zzzz, equal(from, uvec4(2u)));
+    return mix(r, v.wwww, equal(from, uvec4(3u)));
+}
+
+// All of a program's fetches side by side by one loop: written at each fetch, that was most of the program, and AMD's Windows driver
+// took 425 ms to compile one of Rise of the Tomb Raider's at the mean. What each gives stands in an array of the size the program
+// needs. The number of rounds is the table's: a driver would write a known number out one after another again.
+#ifdef XENOS_OPENS_LAYOUTS
+#define XENOS_OPEN_RUN(size)                                                                                       \
+    vec4 x_open_##size[size];                                                                                       \
+    void xenos_open_run_##size(const vec4 indices, const uint first) {                                              \
+        const uint last = first + ((xenos_constants.open_layout[2u * first].y >> 24) & 63u);                        \
+        for (uint n = first; n < last; ++n)                                                                         \
+            x_open_##size[n] = xenos_vertex_fetch_open(indices[(xenos_constants.open_layout[2u * n].y >> 22) & 3u], n, vec4(0.0)); \
+    }                                                                                                               \
+    vec4 xenos_open_got_##size(const uint rank) { return x_open_##size[rank]; }
+XENOS_OPEN_RUN(8)
+XENOS_OPEN_RUN(16)
+XENOS_OPEN_RUN(32)
+// Where the register held something before: the components the fetch keeps.
+vec4 xenos_open_kept(const uint rank, const vec4 got, const vec4 old) {
+    const uvec4 from = (uvec4(xenos_constants.open_layout[2u * rank].z) >> uvec4(20u, 23u, 26u, 29u)) & 7u;
+    return mix(got, old, equal(from, uvec4(7u)));
+}
+vec4 xenos_open_every(const float index) {
+    xenos_open_run_8(vec4(index), 0u), xenos_open_run_16(vec4(index), 0u), xenos_open_run_32(vec4(index), 0u);
+    return xenos_open_got_8(0u) + xenos_open_got_16(0u) + xenos_open_kept(0u, xenos_open_got_32(0u), vec4(0.0));
+}
+#endif
+
 // By a format known only as it runs (the interpreter's; and what keeps each function in the skeletons).
 vec4 xenos_vertex_fetch(const float index, const uint slot, const uint offset, const uint stride, const uint format,
                         const uint flags) {

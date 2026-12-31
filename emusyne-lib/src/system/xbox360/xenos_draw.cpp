@@ -3004,6 +3004,7 @@ std::shared_ptr<shader> parse_shader(bool pixel, std::vector<u32> words) {
     s->words = std::move(words);
     s->hash = shader_hash(pixel, s->words);
     s->parsed = UCODE::parse(s->words, pixel, s->program, s->refused, sizeof s->refused);
+    if (s->parsed && !pixel) s->layout = UCODE::open_layout_of(s->words, s->program);
     if (s->parsed)
         for (size_t n = 0; n < s->program.steps.size(); ++n) {
             const auto &st = s->program.steps[n];

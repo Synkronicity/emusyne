@@ -35,6 +35,7 @@ struct vertex_fetch {
     u32 format{};                   // Xenia's VertexFormat numbering
     bool is_signed{}, integer{}, index_rounded{};
     i32 exp_adjust{};
+    u16 at{}; // the instruction it is, of the shader's
 };
 
 struct texture_fetch {
@@ -213,6 +214,33 @@ constexpr bool runs(const step &s, u64 met) { return s.guard < 0 || ((met >> s.g
 
 // Parses a shader's words: false with `why` where it uses what is not parsed.
 bool parse(std::span<const u32> words, bool pixel, program &out, char *why, size_t why_size);
+
+// Direct3D writes a vertex layout into a vertex program as the game binds the two: the fields of its vertex fetches (format, stride,
+// offset, signs, destination swizzle) and which of those side by side comes first. All else stands in RAM long before a draw, in the
+// program as the game loaded it: of 239 vertex programs Rise of the Tomb Raider drew with 231 were found there but for those fields.
+// So a program with them left open can be compiled ahead of its draws, each fetch taking its fields from a table by its rank: among
+// those side by side by how many others lead to its index, then by its destination register, which both have.
+struct open_layout {
+    static constexpr u32 FETCHES = 32, INDICES = 4;
+    static constexpr u8 NONE = 0xff;
+    u64 hash{}; // the program without those fields, the same for the loaded one and each bound one; 0: it has no such form
+    // The fetches side by side that as many others lead to, in the order of their ranks: `count` places of the table from `first` on,
+    // their indices from up to four registers' components.
+    struct group {
+        u8 first{}, count{}, sources{};
+        std::array<std::pair<u8, u8>, INDICES> source{}; // register, component
+        std::vector<u16> steps;                          // by rank
+        bool goes_on{};                                  // of the same run as the one before it
+    };
+    std::vector<group> groups;
+    std::vector<u8> group_of; // by step: the first group of its run (NONE: no vertex fetch)
+    u32 fetches{};
+    // The table of a bound program, eight words a fetch (xenos_vertex_fetch.glsl xenos_vertex_fetch_open).
+    std::vector<std::array<u32, 8>> table;
+    bool bound{};          // the table is whole: every format known (a program as the game loaded it names none)
+    const char *why_not{}; // where it has no such form, or no table
+};
+open_layout open_layout_of(std::span<const u32> words, const program &p);
 
 // A parsed program as text, a step a line (a disassembly, for reading a game's shaders): fetches,
 // each ALU instruction's vector and scalar halves with their operands (r temporaries, c constants,

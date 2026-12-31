@@ -20,7 +20,7 @@ enum : u32 {
     OpExtInst = 12, OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpArrayLength = 68, OpDecorate = 71, OpVectorExtractDynamic = 77,
     OpCompositeInsert = 82, OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpImageFetch = 95,
     OpImage = 100, OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLevels = 106, OpReturnValue = 254,
-    OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
+    OpName = 5, OpMemberName = 6, OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43,
     OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56,
     OpFunctionCall = 57, OpLoad = 61, OpStore = 62, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpFNegate = 127, OpLogicalAnd = 167, OpSelect = 169, OpFOrdEqual = 180, OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpReturn = 253
@@ -34,7 +34,8 @@ constexpr std::string_view base_names[] = {
     "xenos_zero_by", "xenos_zero_by_scalar", "xenos_p_mul", "xenos_p_mad", "xenos_p_dp4", "xenos_p_dp3", "xenos_p_dp2add", "xenos_p_muls",
     "xenos_within", "xenos_within_scalar",
     "xenos_coord_texels", "xenos_coord_offset", "xenos_sample_2d", "xenos_sample_2d_level", "xenos_sample_2d_reg", "xenos_sample_2d_level_reg",
-    "xenos_result_plain", "xenos_result_gamma", "xenos_result_common", "xenos_fetch_result", "xenos_quad_any",
+    "xenos_result_plain", "xenos_result_gamma", "xenos_result_common", "xenos_fetch_result", "xenos_quad_any", "xenos_open_run_8", "xenos_open_run_16", "xenos_open_run_32", "xenos_open_got_8",
+    "xenos_open_got_16", "xenos_open_got_32", "xenos_open_kept",
 };
 // The vector operations by their opcode (UCODE::V_*); empty where not translated.
 constexpr std::string_view vector_names[UCODE::V_COUNT] = {
@@ -148,6 +149,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                 }
             } break;
             case OpTypeBool: type_bool = w[1]; break;
+            case OpTypeVoid: type_void = w[1]; break;
             case OpTypeInt:
                 if (w[2] == 32 && !w[3]) type_uint = w[1];
                 if (w[2] == 32) int_types.push_back(w[1]);
@@ -240,7 +242,7 @@ bool each_id(const u32 *w, F &&f) {
     switch (op) {
         case 10: case 14: case 17: case 56: case 252: case 253: case 255: return true; // extension, memory model, capability, ends
         case 11: case 16: case 19: case 20: case 21: case 22: case 26: case 71: case 72: case 247: return ids(1, 2);
-        case 23: case 24: case 25: case 27: case 41: case 42: case 43: case 46: return ids(1, 3);
+        case 23: case 24: case 25: case 27: case 41: case 42: case 43: case 46: case 48: case 49: case 50: return ids(1, 3); // (types, constants)
         case 32: ids(1, 2); return ids(3, 4);                 // a pointer type's storage class
         case 12: ids(1, 4); return ids(5, count);             // an extended instruction's number
         case 54: ids(1, 3); return ids(4, 5);                 // a function's control
@@ -607,8 +609,9 @@ u32 xenos_shader_generator::copy_in(std::vector<u32> &code, u32 &bound, const st
 }
 
 std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u32 interpolators, u32 param_gen, bool kills, u64 hash,
-                                                const u16 *fetch_codes, sizes constants_are, const u64 *guards) const {
+                                                const u16 *fetch_codes, sizes constants_are, const u64 *guards, const UCODE::open_layout *layout) const {
     if (exporter && UCODE::exports_in_loop(program)) return {};
+    if (layout && (layout->group_of.size() != program.steps.size() || !ids[open_run_8] || !ids[open_kept] || !type_void)) return {};
     u32 bound = skeleton[3];
     std::vector<u32> constants, code;
     const auto put = [](std::vector<u32> &to, u32 op, std::initializer_list<u32> operands) {
@@ -1278,6 +1281,33 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
             } break;
             case UCODE::step::kind::vertex_fetch: {
                 const auto &f = st.vfetch;
+                if (layout) {
+                    // A run of them at once, at its first: none loads what another does, and each group's indices are what the ones
+                    // before it loaded, or were there before the run.
+                    const size_t step = static_cast<size_t>(&st - program.steps.data()), first = layout->group_of[step];
+                    if (step && layout->group_of[step - 1] == first) break;
+                    const u32 size = layout->fetches <= 8 ? 0 : layout->fetches <= 16 ? 1 : 2;
+                    const std::array<u32, 64> before = r;
+                    for (size_t g = first; g < layout->groups.size() && (g == first || layout->groups[g].goes_on); ++g) {
+                        const auto &group = layout->groups[g];
+                        std::array<u32, 4> index;
+                        index.fill(zero_float);
+                        for (u32 k = 0; k < group.sources; ++k) {
+                            index[k] = bound++;
+                            put(code, OpCompositeExtract, {type_float, index[k], now((g == first ? before : r)[group.source[k].first]), group.source[k].second});
+                        }
+                        const u32 indices = bound++;
+                        put(code, OpCompositeConstruct, {type_vec4, indices, index[0], index[1], index[2], index[3]});
+                        put(code, OpFunctionCall, {type_void, bound++, ids[open_run_8 + size], indices, uint_constant(group.first)});
+                        for (size_t n = 0; n < group.steps.size(); ++n) {
+                            const u32 to = program.steps[group.steps[n]].vfetch.dst_reg, rank = uint_constant(static_cast<u32>(group.first + n)), old = now(r[to]);
+                            u32 got = call(open_got_8 + size, {rank});
+                            if (old != zero) got = call(open_kept, {rank, got, old});
+                            r[to] = keep(r[to], got);
+                        }
+                    }
+                    break;
+                }
                 const u32 index = bound++;
                 put(code, OpCompositeExtract, {type_float, index, now(r[f.src_reg]), f.src_component});
                 const u32 flags = (f.index_rounded ? 1u : 0u) | (f.is_signed ? 2u : 0u) | (f.integer ? 4u : 0u);

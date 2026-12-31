@@ -271,7 +271,7 @@ constexpr VkFormat PACKED10_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH_AT + 192 * 4,
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
               WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, GUARDS_HI_AT = CLAMP_AT + 4, FETCH_FAST_AT = (GUARDS_HI_AT + 8 + 15) & ~15u,
-              CONSTANT_BYTES = FETCH_FAST_AT + 32 * 16;
+              OPEN_LAYOUT_AT = FETCH_FAST_AT + 32 * 16, CONSTANT_BYTES = OPEN_LAYOUT_AT + X::UCODE::open_layout::FETCHES * 32;
 // As many textures as the console has fetch constants (32): Rise of the Tomb Raider draws a Syrian rock with 18, and with 16
 // here its light buffer, the last, was read from whichever texture had the first binding (black, or bright, by the frame).
 // (texture_bindings: how many of them the device takes.)
@@ -383,7 +383,7 @@ i32 signed15(u32 v) { return static_cast<i32>(v << 17) >> 17; }
 
 // A draw's constants block, at `k` (mapped, write-combined: written once, in order, never read): what its shaders read of the
 // constants, the fetch constants and what the renderer adds.
-void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, const u32 *binding, bool gamma_as_linear, bool nudged) {
+void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, const u32 *binding, bool gamma_as_linear, bool nudged, bool open_layouts) {
     c.put_constants(k);
     for (u32 left = c.fetch_taken; left; left &= left - 1) {
         const u32 at = X::render_command::FETCH_PART * static_cast<u32>(std::countr_zero(left));
@@ -399,6 +399,7 @@ void write_constants(u8 *k, const X::render_command &c, const u32 *vertex_base, 
     // (Above the alpha test's bits the depth target's format, for a pixel shader that rounds: xenos_rounded.)
     const u32 alpha[2] = {(c.reg(CTX::RB_COLORCONTROL) & 0xf) | ((c.reg(CTX::RB_DEPTH_INFO) >> 16) & 1) << 4, c.reg(CTX::RB_ALPHA_REF)};
     std::memcpy(k + ALPHA_AT, alpha, sizeof alpha);
+    if (open_layouts && c.vs && c.vs->layout.bound) std::memcpy(k + OPEN_LAYOUT_AT, c.vs->layout.table.data(), c.vs->layout.table.size() * sizeof c.vs->layout.table[0]);
     // The guards met: each stage's first 32, then (at the block's end) its next 32.
     const u32 met[2] = {static_cast<u32>(c.vs_met), static_cast<u32>(c.ps_met)};
     std::memcpy(k + GUARDS_AT, met, sizeof met);
@@ -1367,6 +1368,8 @@ bool xenos_renderer::setup(vk_context *context) {
         fast_linking = !vk->fast_link || (link ? link[0] == '0' : driver.driverID != VK_DRIVER_ID_MESA_RADV) ? 0 : link && link[0] == 'o' ? 2 : 1;
         const char *open = test_env("XBOX360_OPEN");
         open_states = fast_linking == 1 && general_mode() == 1 && vk->dynamic_topology ? static_cast<u8>(open && *open ? std::atoi(open) : 1) : 0;
+        const char *layouts = test_env("XBOX360_OPEN_LAYOUT");
+        open_layouts = open_states && !(layouts && layouts[0] == '0');
         const char *no_pixel = std::getenv("XBOX360_NO_PIXEL");
         no_pixel_stage = tests_early && (no_pixel ? no_pixel[0] != '0' : driver.driverID != VK_DRIVER_ID_MOLTENVK);
         // A view's picture of four 8:8:8:8 samples averaged is written as the host's own resolve averages them (xenos_resolve.comp):
@@ -7125,6 +7128,9 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
                 if (auto vs = X::parse_shader(false, p.words); vs->parsed && vs->program.memory_export) {
                     early.exports.push_back(std::move(vs));
                     early.fresh.store(true, std::memory_order_release);
+                } else if (open_layouts && vs->parsed && vs->layout.hash && early.forms_known.insert(vs->layout.hash).second) {
+                    early.forms_new.push_back(std::move(vs));
+                    early.fresh.store(true, std::memory_order_release);
                 }
                 continue;
             }
@@ -7153,6 +7159,11 @@ void xenos_renderer::program_asked(const X::shader &s) {
     const std::lock_guard guard(early.lock);
     if (!early.asked.insert(s.hash).second) return;
     ++(s.pixel ? early.asked_pixel : early.asked_vertex);
+    if (open_layouts && !s.pixel) {
+        const bool known = s.layout.hash && early.forms_known.contains(s.layout.hash);
+        if (s.layout.hash) ++early.forms_asked, early.forms_asked_known += known;
+        if (!known || !s.layout.bound) early.forms_missed.push_back({s.hash, s.layout.hash, s.layout.bound ? nullptr : s.layout.why_not ? s.layout.why_not : "not parsed"});
+    }
     const auto k = early.known.find(s.hash);
     if (k == early.known.end()) {
         if (s.pixel) {
@@ -7179,6 +7190,12 @@ void xenos_renderer::print_early() {
                  static_cast<double>(early.busy_ns) / 1e6 / static_cast<double>(early.passes), static_cast<double>(early.most_ns) / 1e6,
                  static_cast<unsigned long long>(early.asked_pixel), a.size(), at(.5), at(.1), static_cast<unsigned long long>(early.asked_vertex),
                  static_cast<unsigned long long>(early.known_vertex));
+    if (open_layouts)
+        std::fprintf(stderr, "[xenos] vertex programs but for their layout: %zu found, %llu halves built ahead; of %llu new to a draw here %llu were known\n", early.forms_known.size(),
+                     static_cast<unsigned long long>(early.forms_queued), static_cast<unsigned long long>(early.forms_asked), static_cast<unsigned long long>(early.forms_asked_known));
+    for (const auto &m : early.forms_missed)
+        std::fprintf(stderr, "[xenos] vertex program %016llx not built ahead: %s\n", static_cast<unsigned long long>(m.hash),
+                     m.why ? m.why : early.forms_known.contains(m.form) ? "found after its draw" : "not found");
     if (early.looks)
         std::fprintf(stderr, "[xenos] %llu looks between the passes at the places they come at (%llu pages of 64 KB at the end), %.1f ms each, %.1f at most: %llu programs first seen there\n",
                      static_cast<unsigned long long>(early.looks), static_cast<unsigned long long>(early.looks_pages),
@@ -11100,14 +11117,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (kept_for_batch.empty()) kept_for_batch.push_back(batch_owner);
             const u32 *base = recorder->keep(vertex_base.data(), vertex_base.size()), *binding = recorder->keep(textures[n].binding.data(), 32);
             const X::render_command *const soon = n + 2 < commands.size() ? &commands[n + 2] : nullptr, *const later = n + 5 < commands.size() ? &commands[n + 5] : nullptr;
-            recorder->put([k, base, binding, from = &c, soon, later, gamma = gamma_as_linear, nudged = nudged_reads, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
+            recorder->put([k, base, binding, from = &c, soon, later, gamma = gamma_as_linear, nudged = nudged_reads, layouts = open_layouts, allocator = vk->allocator, allocation = constants.allocation, constants_at](VkCommandBuffer) {
                 if (later) later->ahead_of_block();
                 if (soon) soon->ahead_constants();
-                write_constants(k, *from, base, binding, gamma, nudged);
+                write_constants(k, *from, base, binding, gamma, nudged, layouts);
                 vmaFlushAllocation(allocator, allocation, constants_at, CONSTANT_BYTES);
             });
         } else {
-            write_constants(k, c, vertex_base.data(), textures[n].binding.data(), gamma_as_linear, nudged_reads);
+            write_constants(k, c, vertex_base.data(), textures[n].binding.data(), gamma_as_linear, nudged_reads, open_layouts);
             vmaFlushAllocation(vk->allocator, constants.allocation, constants_at, CONSTANT_BYTES);
         }
 
