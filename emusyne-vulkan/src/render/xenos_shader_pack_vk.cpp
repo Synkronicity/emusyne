@@ -439,15 +439,14 @@ struct xenos_renderer::shader_pack {
     static constexpr u64 QUICK = ~u64{}; // such a job's weight: before all others a draw has nothing for
     // Threads kept for those: some ms each, and their batch waits for them, while the other threads are on compiles of hundreds
     // of ms. (The first batch of Rise of the Tomb Raider's opening film asked for 41: all seven threads were on jobs of 270 to
-    // 530 ms, the first of the 41 was begun 56 ms later, and the batch was the interpreter's, a pause of 0.8 s.) Thread 1 from the
-    // first such job on, thread 2 with it while a scene is drawn (not while the game loads: LOADING_AFTER); not while the machine
-    // waits for the threads (hurry). XBOX360_QUICK_THREADS=n (a test's): n of them, 0 none.
+    // 530 ms, the first of the 41 was begun 56 ms later, and the batch was the interpreter's, a pause of 0.8 s.) From the first
+    // such job on, while the game loads as well: a scene's first picture comes out of a loading screen, when every thread not kept
+    // is on a draw's replacement (SPARE_LOADING_WHOLE). (With one thread kept while it loaded, the first batch of that film
+    // waited 262 ms for 44 of them, the next 198 ms for 41.) Not while the machine waits for the threads (hurry).
+    // XBOX360_QUICK_THREADS=n (a test's): n of them, 0 none.
     u32 quick_threads{};
     bool quick_seen{};
-    [[nodiscard]] bool kept_for_quick(size_t which) const {
-        if (!quick_seen || hurry || which < 1 || which > quick_threads) return false;
-        return which == 1 || clock_type::now().time_since_epoch() - std::chrono::nanoseconds(scene_at.load(std::memory_order_relaxed)) < LOADING_AFTER;
-    }
+    [[nodiscard]] bool kept_for_quick(size_t which) const { return quick_seen && !hurry && which >= 1 && which <= quick_threads; }
     bool next_quick(size_t &from, size_t &at) const {
         for (size_t k = 0; k < queues.size(); ++k)
             for (size_t n = 0; n < queues[k].size() && queues[k][n].ahead; ++n)
@@ -475,8 +474,12 @@ struct xenos_renderer::shader_pack {
         }
         return {r.ps ? module_key(r.ps, r.interpolators, r.param_gen, r.depth_export, r.fetches, r.ps_guards) : 0,
                 // (Beside a pixel program that reads every interpolator, INPUTS_KEPT, it is one code; beside others, theirs each.)
-                r.vs ? module_key(r.vs, r.prim == 8, r.depth_export & INPUTS_KEPT ? 1 : 0, r.depth_export & GUARDS_KNOWN, {}, r.vs_guards) : 0};
+                r.vs ? module_key(r.vs, r.prim == 8, r.depth_export & INPUTS_KEPT ? 1 : 0, r.depth_export & GUARDS_KNOWN, {}, r.vs_guards)
+                     : r.ps ? mixed_vertex(r.prim == 8) : 0};
     }
+    // The interpreter's vertex stage beside a general variant's pixel program (xenos_renderer::general_mixed): one code, or the
+    // rectangles' one.
+    static u64 mixed_vertex(bool rectangles) { return u64{0x56534d58u} << 32 | (rectangles ? 9 : 1); }
     // The job of most weight that draws wait for and no other thread is on a program of. WAIT: there are some, all such.
     enum class pick : u8 { NONE, TAKE, WAIT };
     pick next_weighed(size_t which, size_t &from, size_t &at) const {
@@ -1003,10 +1006,12 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             p = renderer.make_interp(j.r, j.pass, j.unblended, renderer.interp_cache ? renderer.interp_cache : cache_for(which));
         } else {
             bool own = false;
-            const VkShaderModule vs = module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards),
+            const bool mixed = !j.r.vs && j.r.ps; // (general_mixed: the interpreter's vertex stage, in a pipeline of its layout)
+            const VkShaderModule vs = mixed ? renderer.interp_vertex_any(j.r)
+                                            : module_for(renderer, j.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (j.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (j.r.depth_export & GUARDS_KNOWN), {}, j.r.vs_guards),
                                  ps = vs ? module_for(renderer, j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards, j.warms ? &own : nullptr) : VK_NULL_HANDLE;
             moduled = clock_type::now();
-            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, cache_for(which))
+            p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, cache_for(which), mixed ? renderer.interp_layout : VK_NULL_HANDLE)
                    : VK_NULL_HANDLE;
             if (own) vkDestroyShaderModule(renderer.device, ps, nullptr);
             // The driver has compiled the program: a draw's pipeline with it is some ms from now on, in a state with as many targets.
@@ -1328,7 +1333,7 @@ void xenos_renderer::open_pack() {
     // The jobs, each recipe to a thread by its key: its render pass made here, before the worker runs.
     p.lanes = threads;
     if (const char *kept = test_env("XBOX360_QUICK_THREADS"); kept) p.quick_threads = static_cast<u32>(std::strtoul(kept, nullptr, 10));
-    else p.quick_threads = !inputs_kept || threads < 3 ? 0 : threads < 6 ? 1 : 2;
+    else p.quick_threads = !inputs_kept || threads < 3 ? 0 : threads < 5 ? 1 : threads < 7 ? 2 : 3;
     // XBOX360_PACK_WEIGHED=0 (tests'): the one drawn last first.
     p.weighed = interp_mode && !fast_linking && !(test_env("XBOX360_PACK_WEIGHED") && test_env("XBOX360_PACK_WEIGHED")[0] == '0');
     p.shared_cache = !own_caches;
@@ -1947,7 +1952,8 @@ VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &
     static const bool settles_on = !(test_env("XBOX360_SETTLE") && test_env("XBOX360_SETTLE")[0] == '0');
     const bool no_pixels = p.weighed && !draws_pixels(general, unblended);
     const bool quick = settles_on && !spare && inputs_kept &&
-                       p.compiled.contains(module_key(general.vs, general.prim == 8, no_pixels ? 2 : 1, general.depth_export & GUARDS_KNOWN, {}, general.vs_guards)) &&
+                       p.compiled.contains(general.vs ? module_key(general.vs, general.prim == 8, no_pixels ? 2 : 1, general.depth_export & GUARDS_KNOWN, {}, general.vs_guards)
+                                                      : shader_pack::mixed_vertex(general.prim == 8)) &&
                        (no_pixels || ((general.depth_export & INPUTS_KEPT) && p.compiled_for.contains(shader_pack::code_of(general))));
     if (quick) p.quick.insert(key), p.quick_seen = true, quick_asked = true;
     if (spare) p.queue_of(key, false).push_back({general, key, pass, unblended, false, false, false, true});
@@ -2386,22 +2392,43 @@ void xenos_renderer::warm_ahead() {
         r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
         r.depth_export = (program.ps->program.exports_depth ? 1u : 0u) | (inputs_kept ? INPUTS_KEPT : 0u);
         if (!seen) bare_too(r), rectangles_too(r); // (its vertex program is a form then)
-        formats color{};
-        for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
-        const VkRenderPass pass = pass_for(color, r.msaa);
-        if (!pass) continue;
-        const u32 unblended = unblended_of(r);
-        const u64 key = (r.key() ^ 0x7761726du) * 0x100000001b3ull; // (its own: a draw that asks for the pipeline itself does not wait for this one's turn)
-        const std::lock_guard held(p.lock);
-        if (p.queues.empty() || !p.pending.insert(key).second) continue;
-        p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, program.ps->words});
-        shader_pack::job j{r, key, pass, unblended, false, false, false, true};
-        j.warms = true;
-        auto &queue = p.queue_of(key, false);
-        queue.insert(std::ranges::find_if(queue, [](const shader_pack::job &other) { return shader_pack::rank_of(other) == shader_pack::rank::OTHER && !other.interp; }), j);
-        ++p.warming, ++disc_queued;
-        if (waits) ++p.opened_with;
-        p.changed.notify_all();
+        general_opened(r); // (the pipeline a draw's general variant is: its state the draw's)
+        // The interpreter's vertex stage beside such a pixel program, once for each of its two kinds (general_mixed).
+        for (const u32 prim : {4u, 8u})
+            if (general_mixed && !std::exchange(mixed_warmed[prim == 8], true)) {
+                recipe mixed = mixed_of(r);
+                mixed.prim = prim;
+                bare.push_back(mixed);
+            }
+        const auto queued = [&](const recipe &r) {
+            formats color{};
+            for (u32 i = 0; i < 4; ++i) color[i] = static_cast<VkFormat>(r.color[i]);
+            const VkRenderPass pass = pass_for(color, r.msaa);
+            if (!pass) return;
+            const u32 unblended = unblended_of(r);
+            const u64 key = (r.key() ^ 0x7761726du) * 0x100000001b3ull; // (its own: a draw that asks for the pipeline itself does not wait for this one's turn)
+            const std::lock_guard held(p.lock);
+            if (p.queues.empty() || !p.pending.insert(key).second) return;
+            p.ahead_shaders.try_emplace(r.ps, shader_pack::packed_shader{true, program.ps->words});
+            shader_pack::job j{r, key, pass, unblended, false, false, false, true};
+            j.warms = true;
+            auto &queue = p.queue_of(key, false);
+            queue.insert(std::ranges::find_if(queue, [](const shader_pack::job &other) { return shader_pack::rank_of(other) == shader_pack::rank::OTHER && !other.interp; }), j);
+            ++p.warming, ++disc_queued;
+            if (waits) ++p.opened_with;
+            p.changed.notify_all();
+        };
+        queued(r);
+        // And before any state is known, once more with its first target a k_8_8_8_8_GAMMA's (color_format): the target games draw
+        // their scenes into, of another group of export_group where it is held as 16 bits (gamma_as_linear), so its pixel code is
+        // compiled again. (The first picture of Rise of the Tomb Raider's first scene: its twelve programs that fill such a target
+        // and a second one, compiled for two of the other group, took 93 to 174 ms each at their draws, and the interpreter
+        // 0.56 s of the GPU for those draws meanwhile.)
+        if (const u32 gamma = color_format(1); !seen && export_group(gamma) != export_group(r.color[0])) {
+            recipe second = r;
+            second.color[0] = gamma;
+            queued(second);
+        }
     }
     for (const recipe &s : bare) {
         formats color{};
@@ -2410,7 +2437,7 @@ void xenos_renderer::warm_ahead() {
         if (!pass) continue;
         const u32 unblended = unblended_of(s);
         const bool no_pixels = !draws_pixels(s, unblended);
-        if (s.prim != 8 && !no_pixels) continue;
+        if (s.vs && s.prim != 8 && !no_pixels) continue;
         const u64 key = (s.key() ^ 0x7761726du) * 0x100000001b3ull;
         const std::lock_guard held(p.lock);
         if (p.queues.empty() || !p.pending.insert(key).second) continue;
@@ -2662,6 +2689,11 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
                          p.compiled.contains(module_key(any.ps, any.interpolators, any.param_gen, any.depth_export, any.fetches, any.ps_guards));
             }
             if (const VkPipeline made = pack_general(any, *c.vs, *c.ps, false, behind ? cost : 0, !behind)) pipelines[any_key] = made;
+            // Its vertex program still to compile: its pixel program beside the interpreter's vertex stage meanwhile (general_mixed),
+            // asked for here so that the batch waits for it (pack_settle).
+            if (general_mixed && general_open && !stageless && !pipelines.count(any_key) && !pack_vertex_compiled(any))
+                if (const recipe mixed = mixed_of(any); !pipelines.count(mixed.key()))
+                    if (const VkPipeline made = pack_general(mixed, *c.vs, *c.ps, false, cost)) pipelines[mixed.key()] = made;
         }
     }
     {
@@ -2693,6 +2725,12 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     if (fast_linking && halves_ahead()) return VK_NULL_HANDLE; // linked at its draw
     interp_ahead();
     return VK_NULL_HANDLE;
+}
+
+bool xenos_renderer::pack_vertex_compiled(const recipe &general) const {
+    if (!pack) return true;
+    const std::lock_guard held(pack->lock);
+    return pack->compiled.contains(module_key(general.vs, general.prim == 8, 1, general.depth_export & GUARDS_KNOWN, {}, general.vs_guards));
 }
 
 void xenos_renderer::pack_settle() {

@@ -429,6 +429,8 @@ private:
     // That variant where the compile threads have built it; asked for, behind what draws wait for, where they do not know it.
     VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false, u64 cost = 0,
                             bool spare = false);
+    // Whether the driver has compiled a general variant's vertex program, beside any pixel program (the pack's `compiled`).
+    [[nodiscard]] bool pack_vertex_compiled(const recipe &general) const;
     // With fast_linking its halves alone, the pipeline linked of them at the draw.
     void general_halves(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // With fast_linking a general variant costs two halves, so every program may have one, not the long ones alone: its next
@@ -472,11 +474,41 @@ private:
     // before its start: 86 had a pixel program compiled so, beside a vertex program compiled with another.)
     // XBOX360_INPUTS_KEPT=0 (a test's): as the program reads them.
     bool inputs_kept{};
+    // Such a general variant leaves its state to the draw as well (general_open; set_state, as an open pipeline's of open_of):
+    // one pipeline for every state its pair of programs is drawn in. Of the 958 that a first start of Rise of the Tomb Raider
+    // asked for with both programs compiled before, 464 differed from another in their depth test and culling alone: some 4 ms
+    // of a compile thread each while the batch waited for them (pack_settle), 0.86 s of the 1.1 s that the first picture of its
+    // opening film took. Its write mask with them: AMD's Windows driver compiles the pixel program again for a mask that is
+    // part of the pipeline, not for one the draw sets. XBOX360_GENERAL_OPEN=0 (a test's): a pipeline for each state.
+    bool general_open{};
+    u32 general_mode_kept{8}; // what of a recipe's mode such a pipeline keeps: alpha to coverage; depth clamping where the draw cannot set it
+    void general_opened(recipe &any) const { // (as open_of's)
+        if (!general_open) return;
+        any.prim = any.prim == 8 ? 8 : any.prim == 1 ? 1 : any.prim == 2 || any.prim == 3 ? 2 : 4;
+        any.mode &= general_mode_kept;
+        any.depth = any.restart = 0;
+        any.mask = 0xffff;
+        any.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
+    }
     [[nodiscard]] recipe general_whole(const recipe &r) const {
         recipe any = general_of(r);
         if (inputs_kept) any.depth_export |= INPUTS_KEPT;
+        general_opened(any);
         return any;
     }
+    // (with open_given) the open one given is a whole pipeline: such a general variant, of the draws' own layout; or, with
+    // mixed_given, of the interpreter's
+    bool whole_given{};
+    // Where the general variant's vertex program is not compiled yet (a rectangle list's, which no form stands for; one found
+    // on no disc): its pixel program, compiled, beside the interpreter's vertex stage, as open_mixed's linked halves. The
+    // interpreter runs the vertices, a few of a rectangle; every pixel is compiled code's. (The first picture of Rise of the
+    // Tomb Raider's first scene: twelve rectangle lists' vertex programs new to the driver, 0.3 s each for a thread, their passes
+    // over the whole picture the interpreter's meanwhile: 1.2 s of the GPU.) The recipe's vertex program is 0 (mixed_of).
+    // XBOX360_GENERAL_MIXED=0 (a test's): none. Every general variant is then a pipeline of the interpreter's layout, as the
+    // open halves are (open_layout): AMD's Windows driver compiles a pixel program again for another layout (50 to 70 ms for
+    // each beside the interpreter's vertex stage, compiled before in the draws' own layout; 4 ms in one layout).
+    bool general_mixed{};
+    std::array<bool, 2> mixed_warmed{}; // the interpreter's vertex stage compiled ahead beside such a pixel program: plain, rectangles'
     // The general variant a draw asks for. Where every pipeline is built whole and layouts are open (open_layouts without
     // open_states), its vertex program is the form's: the module that takes the layout from the draw's constants, the same for
     // every layout the game binds the program with, and so one the driver can have compiled before the first draw, from the
@@ -602,6 +634,7 @@ private:
         bool stageless{}; // that one without a pixel stage
         needed_mark *mark{}; // its whole one's, not built yet
         u64 cost{};          // of one draw with it, for that
+        bool states{};       // without fast_linking: it leaves its state to the draw (general_open)
     };
     void open_drawn(linked_one &l, u64 key, const XBOX360::XENOS::render_command &c);
     std::unordered_map<u64, linked_one> linked;

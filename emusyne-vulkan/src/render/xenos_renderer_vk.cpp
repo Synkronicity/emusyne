@@ -1468,6 +1468,8 @@ bool xenos_renderer::setup(vk_context *context) {
     general_first = interp_mode && !fast_linking && general_mode() == 1 && !(test_env("XBOX360_GENERAL_FIRST") && test_env("XBOX360_GENERAL_FIRST")[0] == '0');
     general_always = general_first && !(test_env("XBOX360_GENERAL_ALWAYS") && test_env("XBOX360_GENERAL_ALWAYS")[0] == '0');
     inputs_kept = general_first && !(test_env("XBOX360_INPUTS_KEPT") && test_env("XBOX360_INPUTS_KEPT")[0] == '0');
+    general_open = inputs_kept && !fast_linking && vk->dynamic_topology && !(test_env("XBOX360_GENERAL_OPEN") && test_env("XBOX360_GENERAL_OPEN")[0] == '0');
+    general_mode_kept = vk->depth_clamp ? 8 : 0x18;
     // There a pair's general variant takes its vertex program's open layout as well (general_at): one module for all the layouts
     // the game binds that program with, compiled from the program as it is on the game's disc or in its memory, before its draw
     // (warm_ahead). XBOX360_OPEN_LAYOUT=1 (a test's, so far).
@@ -1477,6 +1479,8 @@ bool xenos_renderer::setup(vk_context *context) {
         const char *e = test_env("XBOX360_MIXED");
         return !e || *e != '0';
     }();
+    general_mixed = general_open && interp_mode == 1 && interp_dynamic && interp_layout && interp_vs[xenos_interpreter::ANY] && interp_vs_rectangles &&
+                    !(test_env("XBOX360_GENERAL_MIXED") && test_env("XBOX360_GENERAL_MIXED")[0] == '0');
     // The compute passes over resolve destinations' GPU copies: storage buffers only.
     const auto compute = [&](const u32 *code, size_t code_bytes, u32 buffers, u32 push_bytes, VkDescriptorSetLayout &set_out,
                              VkPipelineLayout &layout_out, VkPipeline &pipeline_out) {
@@ -4206,7 +4210,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     const recipe r = recipe_of(c, interpolators, param_gen, in_pass, rounds);
     const u64 key = r.key();
     pipeline_not_ready = false;
-    open_given = mixed_given = false;
+    open_given = mixed_given = whole_given = false;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     // Built ahead by the shader pack's threads (from an earlier run's pack, or this batch's lookahead,
     // whose recipe the pack keeps now).
@@ -4224,6 +4228,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
                 at->second.seen = batch_builds;
             }
             general_draws += at->second.open;
+            if (at->second.states) open_given = whole_given = true, open_state = r;
             open_drawn(at->second, key, c);
             return at->second.p;
         }
@@ -4316,8 +4321,10 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     const bool general = with_general || stageless;
     const recipe any = stageless ? stageless_at(r) : general ? general_at(r) : recipe{};
     const u64 any_key = general ? any.key() : 0;
+    const bool any_open = with_general && general_open; // (it takes this draw's state: set_state)
+    bool plain_open = false;
     if (general && !plain_pipeline && any_key != key)
-        if (const auto found = pipelines.find(any_key); found != pipelines.end()) plain_pipeline = found->second;
+        if (const auto found = pipelines.find(any_key); found != pipelines.end()) plain_pipeline = found->second, plain_open = any_open;
     // One a compile thread is building is waited for a moment only where the draw would be left out. With the interpreter
     // it is drawn meanwhile: a pipeline takes tens to hundreds of ms to build, so the moment ended without it for nearly
     // every draw, and each draw of a state being built waited one (2 ms asked last 13-16 ms on Windows: five draws of
@@ -4343,6 +4350,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         if (plain_pipeline) {
             general_draws += general;
             linked[key] = {plain_pipeline, batch_builds, general};
+            if (plain_open) linked[key].states = true, open_given = whole_given = true, open_state = r;
             return plain_pipeline;
         }
         if (r.depth_export & EARLY_TESTS) {
@@ -4355,7 +4363,22 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
             if (const VkPipeline p = general_always ? pack_general(any, *c.vs, *c.ps, false, likely) : pack_built(any_key)) {
                 ++general_draws;
                 linked[key] = {p, batch_builds, true};
+                if (any_open) linked[key].states = true, open_given = whole_given = true, open_state = r;
                 return pipelines[any_key] = p;
+            }
+            // Its vertex program still to compile: the interpreter's vertex stage beside its pixel program until then (general_mixed).
+            if (general_mixed && any_open && !pack_vertex_compiled(any)) {
+                const recipe mixed = mixed_of(any);
+                const u64 mixed_key = mixed.key();
+                VkPipeline p = VK_NULL_HANDLE;
+                if (const auto found = pipelines.find(mixed_key); found != pipelines.end()) p = found->second;
+                else if ((p = pack_general(mixed, *c.vs, *c.ps, false, likely))) pipelines[mixed_key] = p;
+                u32 first, count, weight;
+                if (p && interp_program(*c.vs, first, count, weight)) {
+                    ++general_draws, ++mixed_draws;
+                    open_given = mixed_given = whole_given = true, open_state = r;
+                    return p;
+                }
             }
         }
         pipeline_not_ready = true;
@@ -4837,6 +4860,8 @@ std::vector<VkDynamicState> xenos_renderer::dynamic_states(bool open, bool colou
 
 VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
                                          VkPipelineCache cache, VkPipelineLayout with, bool only_held) const {
+    // (Every general variant in the interpreter's layout where one may stand beside its vertex stage: general_mixed.)
+    if (!with && general_mixed && (r.depth_export & INPUTS_KEPT)) with = interp_layout;
     const bool of_interpreter = with && with == interp_layout;
     const fixed_state fixed = fixed_state_of(r, unblended);
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -4853,7 +4878,9 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = fixed.attachment_count;
     blending.pAttachments = fixed.attachments.data();
-    const std::vector<VkDynamicState> states = dynamic_states(of_interpreter && interp_dynamic, fixed.attachment_count != 0, false);
+    // (A general variant's state the draw's, where general_open: every one with INPUTS_KEPT, those compiled ahead for the driver too.)
+    const std::vector<VkDynamicState> states = dynamic_states((of_interpreter && interp_dynamic) || (general_open && !with && (r.depth_export & INPUTS_KEPT)),
+                                                              fixed.attachment_count != 0, false);
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = static_cast<u32>(states.size());
     dynamic.pDynamicStates = states.data();
@@ -10052,7 +10079,9 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         for (size_t n = commands.size(); n-- > 0;)
             if (!ahead[n] && commands.note(n).draws()) ahead[n] = pack_ahead(commands[n]);
         if (ahead_queued != asked) look_further();
-        if (quick_asked) pack_settle();
+        // (Not with the player's choice that nothing waits for a pipeline: leave_out_unready.)
+        if (quick_asked && !leave_out_unready) pack_settle();
+        quick_asked = false;
     }
     const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
@@ -10912,7 +10941,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         pipeline_async = true;
         pipeline_not_ready = false;
         leaving_out = !may_leave.empty() && may_leave[n];
-        open_given = mixed_given = false; // (pipeline() says so of what it gives; not of `ahead`'s)
+        open_given = mixed_given = whole_given = false; // (pipeline() says so of what it gives; not of `ahead`'s)
         bool rounds = depth_rounds(c, zt);
         VkPipeline own_pipeline = interp_mode == 2 ? VK_NULL_HANDLE : ahead[n] && !rounds ? ahead[n] : pipeline(c, interpolators, param_gen, error, nullptr, rounds);
         pipeline_async = false;
@@ -11555,10 +11584,10 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         // one is at hand; else this once as it is.
         if (!rounds && !interpreted && depth_rounds(c, zt)) {
             pipeline_async = true;
-            const bool open = open_given, mixed = mixed_given;
+            const bool open = open_given, mixed = mixed_given, whole = whole_given;
             const recipe state = open ? open_state : recipe{};
             if (const VkPipeline q = pipeline(c, interpolators, param_gen, error, nullptr, true)) p = own_pipeline = q, rounds = true;
-            else if (open) open_given = true, mixed_given = mixed, open_state = state;
+            else if (open) open_given = true, mixed_given = mixed, whole_given = whole, open_state = state;
             pipeline_async = false;
         } else if (!rounds && interpreted && depth_rounds(c, zt)) {
             bool waiting = false;
@@ -11590,7 +11619,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     bool state_waits = false;
                     p = interp_pipeline(c, kills_here, error, &current_formats, INTERP_BUILT_AHEAD ? &state_waits : nullptr, rounds);
                     if (p) {
-                        interpreted = true, open_given = mixed_given = false;
+                        interpreted = true, open_given = mixed_given = whole_given = false;
                         const u64 cost = interp_estimate(c, !pixels_idle(interp_state, c));
                         ++interp_draws, ++job_now.interpreted, job_now.cost += cost, interp_cost += cost, interp_cost_all += cost;
                     }
@@ -11613,14 +11642,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         }
         if (!p) return fail("xenos renderer: a draw's pipeline in a pass of other targets");
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        if (open_given && !interpreted) set_state(cb, open_state, vk->dynamic_samples);
+        if (open_given && !interpreted) set_state(cb, open_state, !whole_given && vk->dynamic_samples);
         if (interpreted) {
             if (interp_dynamic) set_state(cb, interp_state, false);
             // The interpreter's layout: the draw's two sets, the steps (set 2).
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 0, 2, sets, 1, &constants_offset);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);
         } else if (open_given) {
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, open_layout(), 0, 2, sets, 1, &constants_offset);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, whole_given && !general_mixed ? layout : open_layout(), 0, 2, sets, 1, &constants_offset);
             if (mixed_given) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, interp_layout, 2, 1, &interp_set, 0, nullptr);
         } else {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 1, &constants_offset);
@@ -11710,7 +11739,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             ip.inputs[2] = (kills_here ? 1u : 0u) | vs.exports << 8;
             ip.inputs[3] = ps.first;
             vkCmdPushConstants(cb, interp_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof ip, &ip);
-        } else if (open_given && interp_layout) {
+        } else if (open_given && !(whole_given && !general_mixed) && interp_layout) {
             interp_push_block ip{};
             ip.draw = push;
             u32 weight;
