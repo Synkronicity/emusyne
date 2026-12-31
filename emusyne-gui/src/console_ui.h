@@ -77,6 +77,7 @@ struct console_ui {
     // the console built in a thread into the system's BIOS folder, and how that went.
     void open_xbox360_package_page();
     void choose_xbox360_package(imgui_emusyne_app &app);
+    void choose_xbox360_folder(imgui_emusyne_app &app);
     void build_xbox360(imgui_emusyne_app &app, const std::string &zip);
     void poll_xbox360_build(imgui_emusyne_app &app);
     [[nodiscard]] bool xbox360_building() const { return xbox360_build.valid(); }

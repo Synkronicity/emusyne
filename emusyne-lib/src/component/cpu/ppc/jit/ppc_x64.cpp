@@ -40,6 +40,7 @@
 #include "component/cpu/ppc/ppc.h"
 #include "helpers/jit_guards.h"
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "helpers/window_segment.h"
 
 namespace PPC::ci {
@@ -163,7 +164,7 @@ struct exit_counts {
 };
 exit_counts g_exits;
 bool exit_census() {
-    static const bool on = std::getenv("XBOX360_JIT_X64_EXITS") != nullptr;
+    static const bool on = test_env("XBOX360_JIT_X64_EXITS") != nullptr;
     return on;
 }
 u64 *exits_taken(u64 trace, u64 target, u32 kind) {
@@ -362,7 +363,7 @@ void *mode_stub(const layout &L) {
 // native code, the last such one's address, the note's code and the aperture's; no native code there.
 u64 note_checks[7]{};
 static bool notes_checked() {
-    static const bool on = std::getenv("XBOX360_RETURN_NOTES") && std::getenv("XBOX360_RETURN_NOTES")[0] == '2';
+    static const bool on = test_env("XBOX360_RETURN_NOTES") && test_env("XBOX360_RETURN_NOTES")[0] == '2';
     return on;
 }
 const void *by_table_stub() {
@@ -1187,7 +1188,7 @@ struct tier {
         // The PC for the aperture's way alone: the block a link enters has its address in the header before its code, for the one
         // thing there that asks before it writes the PC itself, its entry's guard (on_guard). A keyed exit writes it for its key.
         // XBOX360_JIT_LINKS_WRITE_PC=1 (a test switch): before every exit.
-        static const bool always = std::getenv("XBOX360_JIT_LINKS_WRITE_PC") != nullptr;
+        static const bool always = test_env("XBOX360_JIT_LINKS_WRITE_PC") != nullptr;
         const bool late = links_there && !t.keyed && !always;
         if (absolute && t.keyed) a.store_imm(true, at(CPU, L.pc), static_cast<i32>(target));
         else if (!late) store_pc(target);
@@ -4205,12 +4206,12 @@ struct tier {
         // XBOX360_JIT_X64_SKIP=name,name...: those instructions left to the MIR tier (bisecting); with
         // XBOX360_JIT_X64_SKIP_AT=lo-hi (hex) only the ones at those addresses, each printed.
         static const std::string list = [] {
-            const char *v = std::getenv("XBOX360_JIT_X64_SKIP");
+            const char *v = test_env("XBOX360_JIT_X64_SKIP");
             return v ? "," + std::string(v) + "," : std::string();
         }();
         if (list.empty() || list.find("," + std::string(name) + ",") == std::string::npos) return false;
         static const std::pair<u64, u64> range = [] {
-            const char *v = std::getenv("XBOX360_JIT_X64_SKIP_AT");
+            const char *v = test_env("XBOX360_JIT_X64_SKIP_AT");
             char *end = nullptr;
             const u64 lo = v ? std::strtoull(v, &end, 16) : 0;
             return std::pair<u64, u64>{lo, v && *end == '-' ? std::strtoull(end + 1, nullptr, 16) : 0};
@@ -4225,7 +4226,7 @@ struct tier {
 
 bool x64_tier() {
     static const bool on = [] {
-        const char *v = std::getenv("XBOX360_JIT_X64");
+        const char *v = test_env("XBOX360_JIT_X64");
         if (v && *v == '0') return false;
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
                __builtin_cpu_supports("movbe") && __builtin_cpu_supports("lzcnt") && __builtin_cpu_supports("f16c");
@@ -4240,7 +4241,7 @@ struct tallies {
     // By op_id, 0 a word the decoder has no entry for.
     std::array<std::atomic<u32>, static_cast<size_t>(op_id::count)> ends{}, handlers{};
     ~tallies() {
-        if (!std::getenv("XBOX360_JIT_X64_REPORT")) return;
+        if (!test_env("XBOX360_JIT_X64_REPORT")) return;
         const u64 n = instructions.load();
         std::fprintf(stderr, "[ppc-x64] made %llu blocks, %llu instructions in %llu bytes (%.1f each) in %.1f ms; %llu given up on\n",
                      static_cast<unsigned long long>(blocks.load()), static_cast<unsigned long long>(n), static_cast<unsigned long long>(bytes.load()),
@@ -4300,7 +4301,7 @@ std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t,
     // XBOX360_JIT_X64_KEEP=a,b: only this tier's compiles a to b - 1, the rest MIR's (bisecting, with XBOX360_JIT_SYNC=1).
     static std::atomic<u32> serial{0};
     static const std::pair<u32, u32> keep = [] {
-        const char *v = std::getenv("XBOX360_JIT_X64_KEEP");
+        const char *v = test_env("XBOX360_JIT_X64_KEEP");
         if (!v || !*v) return std::pair<u32, u32>{0, ~0u};
         char *end = nullptr;
         const u32 from = static_cast<u32>(std::strtoul(v, &end, 0));
@@ -4314,7 +4315,7 @@ std::unique_ptr<native_block> compile_trace_x64(const layout &L, const trace &t,
     struct leave_range { std::string name; u64 lo{}, hi{}; };
     static const leave_range leave = [] {
         leave_range r;
-        const char *v = std::getenv("XBOX360_JIT_X64_LEAVE"), *colon = v ? std::strchr(v, ':') : nullptr;
+        const char *v = test_env("XBOX360_JIT_X64_LEAVE"), *colon = v ? std::strchr(v, ':') : nullptr;
         if (!colon) return r;
         r.name.assign(v, colon);
         char *end = nullptr;
@@ -4371,7 +4372,7 @@ kept:
         for (const auto &sg : c.segs) c.counts.push_back(sg.n);
         c.fp_used = c.uses_fp, c.vec_used = c.uses_vec;
         // XBOX360_JIT_X64_UNIT_GUARDS=0: one guard at the trace's entry for the units it uses, as before 2026-12-22.
-        static const bool entry_only = std::getenv("XBOX360_JIT_X64_UNIT_GUARDS") && std::getenv("XBOX360_JIT_X64_UNIT_GUARDS")[0] == '0';
+        static const bool entry_only = test_env("XBOX360_JIT_X64_UNIT_GUARDS") && test_env("XBOX360_JIT_X64_UNIT_GUARDS")[0] == '0';
         c.unit_guards = !entry_only && (c.fp_used || c.vec_used);
         if (!c.unit_guards) {
             c.guarded = c.guarded || c.fp_used || c.vec_used;
@@ -4379,7 +4380,7 @@ kept:
         }
         c.sort_uses();
         c.final = true;
-        static const bool no_links = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
+        static const bool no_links = test_env("XBOX360_JIT_NO_LINKS") != nullptr;
         c.linking = can_link() && !no_links && !cycle_tally;
         // A loop's repeating round apart from its first, where it is not too long to have twice.
         constexpr u32 PEEL_MAX = 300;
@@ -4436,7 +4437,7 @@ kept:
     // XBOX360_JIT_X64_DUMP_AT=address,address (hex): the code of the traces starting there, as bytes.
     static const std::vector<u64> dump_at = [] {
         std::vector<u64> out;
-        const char *v = std::getenv("XBOX360_JIT_X64_DUMP_AT");
+        const char *v = test_env("XBOX360_JIT_X64_DUMP_AT");
         for (char *end = nullptr; v && *v; v = *end == ',' ? end + 1 : nullptr) {
             out.push_back(std::strtoull(v, &end, 16));
             if (end == v) break;

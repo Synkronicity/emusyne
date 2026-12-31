@@ -592,7 +592,7 @@ VkShaderModule xenos_renderer::shader_pack::module_for(const xenos_renderer &ren
         if (read_file(path, bytes) && bytes.size() >= 20 && !(bytes.size() & 3)) code.resize(bytes.size() / 4), std::memcpy(code.data(), bytes.data(), bytes.size());
     }
     // XBOX360_SPIRV_DUMP=folder[,hash]: as the renderer's own (xenos_renderer::shader_module).
-    if (static const char *dump = std::getenv("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
+    if (static const char *dump = test_env("XBOX360_SPIRV_DUMP"); dump && !code.empty()) {
         const char *comma = std::strchr(dump, ',');
         const std::string folder(dump, comma ? static_cast<size_t>(comma - dump) : std::strlen(dump));
         if (!comma || std::strtoull(comma + 1, nullptr, 16) == s->hash) {
@@ -1214,7 +1214,7 @@ void xenos_renderer::open_pack() {
     // XBOX360_INTERP_SEED=1 or 0: on or off (by default where they are built ahead: every host now; on macOS a compile each at
     // the first start after the interpreter changed, ~1 ms each after, Metal's cache).
     static const bool seed_on = [] {
-        const char *e = std::getenv("XBOX360_INTERP_SEED");
+        const char *e = test_env("XBOX360_INTERP_SEED");
         return e ? *e != '0' : INTERP_BUILT_AHEAD;
     }();
     std::vector<recipe> seeded; // (their other sizes come behind: below)

@@ -1,4 +1,5 @@
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "xbox360_sata.h"
 #include <cstdlib>
 
@@ -13,7 +14,7 @@ port::port(const char *port_name, bool optical_drive) : name(port_name) {
         optical.block_size = 2048;
         optical.ident = SCSI::personality::xbox360;
         link.device_attached = true;
-        drive.trace_packets = std::getenv("XBOX360_DVD_TRACE") != nullptr;
+        drive.trace_packets = test_env("XBOX360_DVD_TRACE") != nullptr;
     } else {
         // No hard disk image is attached yet: the port shows no device.
         drive.endpoint = ATA::core::endpoint_kind::disk;

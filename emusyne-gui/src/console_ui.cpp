@@ -1164,6 +1164,8 @@ void console_ui::find_bios() {
 // J-Runner with Extras' release whose files the builder knows, and its zip's name.
 static constexpr char xbox360_package_page[] = "https://github.com/J-Runner-With-Extras/J-Runner-with-Extras/releases/tag/V3.4.0-r8";
 static constexpr char xbox360_package_name[] = "J-Runner-with-Extras.zip";
+// The folder it unpacks to: Safari unpacks a download by itself and leaves no zip.
+static constexpr char xbox360_unpacked_name[] = "J-Runner-with-Extras";
 
 static std::string downloads_folder() {
     const char *folder = SDL_GetUserFolder(SDL_FOLDER_DOWNLOADS);
@@ -1185,6 +1187,11 @@ void console_ui::choose_xbox360_package(imgui_emusyne_app &app) {
         zip = picked ? picked : "";
     }
     if (!zip.empty()) build_xbox360(app, zip);
+}
+
+void console_ui::choose_xbox360_folder(imgui_emusyne_app &app) {
+    const char *folder = select_folder_dialog("The folder J-Runner with Extras was unpacked into", downloads_folder().c_str());
+    if (folder && folder[0]) build_xbox360(app, folder);
 }
 
 void console_ui::build_xbox360(imgui_emusyne_app &app, const std::string &zip) {
@@ -1215,11 +1222,17 @@ void console_ui::poll_xbox360_build(imgui_emusyne_app &app) {
         // put an empty file of the name there first, and write the download beside it).
         xbox360_looked = ImGui::GetTime();
         std::error_code ec;
-        const std::filesystem::path zip = std::filesystem::path(downloads_folder()) / xbox360_package_name;
-        const std::uintmax_t bytes = std::filesystem::file_size(zip, ec);
-        if (ec || bytes < (64u << 20)) xbox360_seen_bytes = 0;
-        else if (bytes == xbox360_seen_bytes) build_xbox360(app, zip.string());
-        else xbox360_seen_bytes = bytes;
+        const std::string downloads = downloads_folder();
+        const std::filesystem::path in(std::u8string(downloads.begin(), downloads.end()));
+        const std::uintmax_t bytes = std::filesystem::file_size(in / xbox360_package_name, ec);
+        if (!ec && bytes >= (64u << 20)) {
+            if (bytes == xbox360_seen_bytes) build_xbox360(app, downloads + "/" + xbox360_package_name);
+            else xbox360_seen_bytes = bytes;
+            return;
+        }
+        xbox360_seen_bytes = 0;
+        if (std::filesystem::is_directory(in / xbox360_unpacked_name / "xeBuild", ec))
+            build_xbox360(app, downloads + "/" + xbox360_unpacked_name);
     }
 }
 
@@ -1238,6 +1251,8 @@ void console_ui::xbox360_setup_section(imgui_emusyne_app &app) {
         if (ImGui::Button("Open Download Page", ImVec2(180, 0))) open_xbox360_package_page();
         ImGui::SameLine();
         if (ImGui::Button("Choose the Zip File...", ImVec2(180, 0))) choose_xbox360_package(app);
+        ImGui::SameLine();
+        if (ImGui::Button("Choose the Folder...", ImVec2(180, 0))) choose_xbox360_folder(app);
         if (xbox360_watch) ImGui::TextDisabled("Waiting for %s in your Downloads folder...", xbox360_package_name);
         if (!xbox360_error.empty()) {
             ImGui::PushTextWrapPos(560.0f);
@@ -1410,8 +1425,7 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
     if (!app.xbox_disk_choice.open || app.app_notice_open()) { disk_panel_shown = false; return; }
     using answer_t = imgui_emusyne_app::xbox_disk_answer;
     const bool change = app.xbox_disk_choice.change;
-    std::vector<answer_t> answers{answer_t::new_or_keep, answer_t::use_xemu};
-    if (!change) answers.push_back(answer_t::cancel);
+    const std::vector<answer_t> answers = imgui_emusyne_app::xbox_disk_answers(change, app.xbox_disk_choice.x360);
     const int count = static_cast<int>(answers.size());
     const nav_input nav = read_nav();
     const bool first = !disk_panel_shown;
