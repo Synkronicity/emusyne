@@ -673,6 +673,8 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 }
                 return v;
             }();
+            static const long only = std::getenv("XBOX360_REPLAY_PSCONST_AT") ? std::atol(std::getenv("XBOX360_REPLAY_PSCONST_AT")) : -1; // (that event alone)
+            if (only < 0 || static_cast<size_t>(only) == n)
             for (const auto &[i, f] : overrides)
                 for (u32 k = 0; k < 4; ++k) cp->file[X::render_command::ALU_BASE + 4 * (256 + i) + k] = std::bit_cast<u32>(f[k]);
         }
