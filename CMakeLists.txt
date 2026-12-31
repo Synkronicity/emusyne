@@ -186,6 +186,28 @@ if(EMUSYNE_LINUX_DIST AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PR
     add_link_options(-nostdlib++ -Wl,--exclude-libs=libc++.a:libc++abi.a)
     string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " -Wl,-Bstatic -lc++ -lc++abi -Wl,-Bdynamic")
 endif()
+# The C driver given as the C++ compiler (-DCMAKE_CXX_COMPILER=clang or gcc, not clang++ or g++) compiles C++ but names
+# neither the C++ standard library nor the maths library at the link: every program ends in thousands of undefined references
+# to std:: (Arch Linux, clang with libc++). The library the sources are compiled against is named at each link's end then.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EMUSYNE_LINUX_DIST_ACTIVE)
+    set(_emusyne_cxx_library_named OFF)
+    foreach(_emusyne_library IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+        if(_emusyne_library MATCHES "c\\+\\+")
+            set(_emusyne_cxx_library_named ON)
+        endif()
+    endforeach()
+    if(NOT _emusyne_cxx_library_named)
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles("#include <version>\n#ifndef _LIBCPP_VERSION\n#error not libc++\n#endif\nint main() { return 0; }"
+                                  EMUSYNE_COMPILES_AGAINST_LIBCXX)
+        if(EMUSYNE_COMPILES_AGAINST_LIBCXX)
+            string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " -lc++ -lm")
+        else()
+            string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " -lstdc++ -lm")
+        endif()
+        message(STATUS "emusyne: ${CMAKE_CXX_COMPILER} links no C++ standard library by itself (a C driver?):${CMAKE_CXX_STANDARD_LIBRARIES} named at each link")
+    endif()
+endif()
 # An executable built EMUSYNE_LINUX_DIST needs no glibc newer than this: a newer one fails the build
 # (cmake/glibc_floor.cmake, after each link) rather than the systems it is for.
 set(EMUSYNE_LINUX_DIST_GLIBC_FLOOR "2.38")
