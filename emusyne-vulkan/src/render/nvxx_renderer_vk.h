@@ -54,8 +54,6 @@ struct NVxx_renderer {
     void teardown();
     [[nodiscard]] bool ready() const { return initialized; }
     u32 prebuild_progress(u32 &total) const;
-    // The shader pack's pipelines still to build (0: none queued, or all built). For a test run that waits for them.
-    [[nodiscard]] size_t shader_pack_left() const;
 
     void render(NVxx::render_batch &batch);
     void render(NVxx::core &gpu) {
@@ -152,6 +150,7 @@ struct NVxx_renderer {
     std::string shader_pack_folder, shader_pack_path;
     void open_shader_pack();
     void queue_shader_pack();
+    void help_shader_pack();
     void save_shader_pack();
     void close_shader_pack();
     struct timed_ns {
@@ -472,6 +471,11 @@ private:
         std::deque<job> preload[2]{};
         bool preloading{};
         size_t preload_left{};
+        // The machine starts once the pack is built (prebuild_progress counts it: preload_total of its pipelines on this
+        // device), so its draws' pipelines are built by these threads as well as the draws' own.
+        size_t preload_total{};
+        std::vector<pthread_t> helpers{};
+        std::mutex generating{}; // one transform module made at a time (build_program)
         std::chrono::steady_clock::time_point preload_started{};
         // What the file holds (pack_draws, pack_transforms: under pack_saving), what draws asked for since
         // (new_draws, new_transforms), the keys on this device of both (each held once), and how many of
