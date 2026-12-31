@@ -1,5 +1,5 @@
 // The computer's drive filling up under a running machine's hard disk. The disk's file grows as the console writes
-// (qcow2: only what was written takes room), so an 80 GB disk can meet a full drive, and then the console's writes fail
+// (qcow2: only what was written takes room), so a 120 GB disk can meet a full drive, and then the console's writes fail
 // and what it was saving is lost. Said once below 2 GB free, and once more below 512 MB.
 #include <atomic>
 #include <filesystem>

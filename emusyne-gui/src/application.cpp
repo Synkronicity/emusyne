@@ -18885,7 +18885,7 @@ const char *imgui_emusyne_app::xbox_disk_choice_text(bool change, bool x360)
 std::vector<imgui_emusyne_app::xbox_disk_answer> imgui_emusyne_app::xbox_disk_answers(bool change, bool x360)
 {
     std::vector<xbox_disk_answer> answers{xbox_disk_answer::new_or_keep};
-    if (x360) answers.insert(answers.end(), {xbox_disk_answer::new_40gb, xbox_disk_answer::new_20gb});
+    if (x360) answers.insert(answers.end(), {xbox_disk_answer::new_60gb, xbox_disk_answer::new_20gb});
     answers.push_back(xbox_disk_answer::use_xemu);
     if (!change) answers.push_back(xbox_disk_answer::cancel);
     return answers;
@@ -18895,8 +18895,8 @@ const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, b
 {
     if (x360) {
         switch (answer) {
-        case xbox_disk_answer::new_or_keep: return "Make an 80 GB hard drive (recommended)";
-        case xbox_disk_answer::new_40gb: return "Make a 40 GB hard drive";
+        case xbox_disk_answer::new_or_keep: return "Make a 120 GB hard drive (recommended)";
+        case xbox_disk_answer::new_60gb: return "Make a 60 GB hard drive";
         case xbox_disk_answer::new_20gb: return "Make a 20 GB hard drive";
         case xbox_disk_answer::use_xemu: return "Use another hard drive (.qcow2)…";
         case xbox_disk_answer::cancel: return "Cancel";
@@ -18905,7 +18905,7 @@ const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, b
     switch (answer) {
     case xbox_disk_answer::new_or_keep:
         return change ? "Keep this hard disk" : "Make a new hard disk";
-    case xbox_disk_answer::new_40gb: case xbox_disk_answer::new_20gb: break; // the 360's
+    case xbox_disk_answer::new_60gb: case xbox_disk_answer::new_20gb: break; // the 360's
     case xbox_disk_answer::use_xemu: return "Use an xemu hard disk (.qcow2 or .bin)…";
     case xbox_disk_answer::cancel: return "Cancel";
     }
@@ -19075,7 +19075,7 @@ void imgui_emusyne_app::answer_x360_disk_choice(xbox_disk_answer answer)
         path = pick_xbox_machine_path("Save the new Xbox 360 hard drive", suggested.string(), u64(64) << 20, choice.error);
         if (path.empty()) return;
         // The sectors real drives of these sizes have.
-        const u64 sectors = answer == xbox_disk_answer::new_20gb ? 39070080 : answer == xbox_disk_answer::new_40gb ? 78140160 : 156301488;
+        const u64 sectors = answer == xbox_disk_answer::new_20gb ? 39070080 : answer == xbox_disk_answer::new_60gb ? 117210240 : 234441648;
         std::string why;
         if (!qcow2_host::create_disk(path, sectors * 512, {}, why)) {
             choice.error = "The hard drive could not be made: " + why + ".";

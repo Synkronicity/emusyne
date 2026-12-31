@@ -217,8 +217,8 @@ struct imgui_emusyne_app {
     void do_play();
     void start_machine_import(std::string source, std::string destination, std::string slot_id, u64 disk_size);
     bool tick_machine_import();
-    // The 360 is asked which size too: new_or_keep is the recommended 80 GB.
-    enum class xbox_disk_answer { new_or_keep, new_40gb, new_20gb, use_xemu, cancel };
+    // The 360 is asked which size too: new_or_keep is the recommended 120 GB.
+    enum class xbox_disk_answer { new_or_keep, new_60gb, new_20gb, use_xemu, cancel };
     static std::vector<xbox_disk_answer> xbox_disk_answers(bool change, bool x360); // in the order they are listed
     void render_xbox_disk_choice();
     void answer_xbox_disk_choice(xbox_disk_answer answer);

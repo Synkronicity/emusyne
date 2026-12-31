@@ -48,13 +48,13 @@ CT_PORTS(ports,
     CT_PORT("usb.front.1", "Front USB port 1", "xbox360.usb_port", XBOX360::USB::bind_controller_port),
     CT_PORT("usb.front.2", "Front USB port 2", "xbox360.usb_port", XBOX360::USB::bind_controller_port),
     CT_PORT("usb.rear", "Rear USB port", "xbox360.usb_port", XBOX360::USB::bind_controller_port));
-// The hard disk: a raw image of the drive, from sector 0 (a new one: 80 GB, or the 20 GB of the launch drive).
+// The hard disk: a raw image of the drive, from sector 0 (a new one: 120 GB, or the smaller retail drives' 60 and 20).
 // The hard drive: a QCOW2 image (as the Xbox's), opened by the frontend and written in place; a new
 // one is prepared at its first start (its security sector and FATX volumes: xbox360_hdd.cpp).
 CT_EXTENSIONS(hard_disk_extensions, ".qcow2");
 CT_BLANK_MEDIA_PROFILES(hard_disk_blank_media,
-    CT_SPARSE_BLANK_MEDIA("80g", "80 GB hard drive", ".qcow2", 156301488ull * 512, 512),
-    CT_SPARSE_BLANK_MEDIA("40g", "40 GB hard drive", ".qcow2", 78140160ull * 512, 512),
+    CT_SPARSE_BLANK_MEDIA("120g", "120 GB hard drive", ".qcow2", 234441648ull * 512, 512),
+    CT_SPARSE_BLANK_MEDIA("60g", "60 GB hard drive", ".qcow2", 117210240ull * 512, 512),
     CT_SPARSE_BLANK_MEDIA("20g", "20 GB hard drive", ".qcow2", 39070080ull * 512, 512));
 // A game disc: a full image (a Redump dump) or its game partition alone (an XISO).
 CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso");
