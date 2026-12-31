@@ -171,6 +171,8 @@ vec4 fog_here(){
 #define console_step() ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x10000u)!=0u)&&(pc.flags&0x2000000u)!=0u)
 // A cube map with a border of its own (stage_border), in pipelines of its own, so no other cube map carries the work.
 #define worded() (SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x100000u)!=0u)
+// A stage's convolution kernel (1 quincunx, 2 gaussian, 0 none), in pipelines of its own.
+#define kernel_of(s) ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x200000u)!=0u)?(tex_info(s).z>>22u)&3u:0u)
 #define bordered(s) ((SPECIALIZED==0u||(SPEC_ALPHA_TEST&0x8000u)!=0u)&&(tex_info(s).z&0x200000u)!=0u)
 // A stage read through the nearest filter (tex_info bit 24; snapped() says the draw has one): the card picks the texel
 // whose coordinate, on its 1/256 grid, it floors to. An interpolation can leave a hair either side of a texel edge the
