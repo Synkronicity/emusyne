@@ -2054,7 +2054,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
             for (const auto &[from, to] : parts) out.gathered.push_back({slot, from, to});
             out.texture_pending[slot] = address + 1;
             out.texture_overlay_begin[slot] = address, out.texture_overlay_end[slot] = static_cast<u32>(address + bytes);
-            hold_decoded(*idx, key, u64{width} * height * faces * host_texel_bytes(format));
+            hold_decoded(*idx, key, u64{width} * height * faces * host_texel_bytes(c));
             ++textures_gathered;
             return 1;
         };
@@ -2248,7 +2248,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                             continue;
                         }
                         if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
-                        hold_decoded(*idx, key, u64{width} * height * faces * host_texel_bytes(format));
+                        hold_decoded(*idx, key, u64{width} * height * faces * host_texel_bytes(c));
                         continue;
                     }
                     if (!copy_memory(ram, ram_size, address, bytes, out, out.textures[slot], "an overlaid texture", why, why_size)) return false;
@@ -2355,7 +2355,7 @@ bool copy_textures(const shader &s, u64 met, const u8 *ram, u64 ram_size, render
                 return false;
             // The renderer's from this draw on; the least recently used dropped past the limit.
             const u32 bc = idx->blocks ? texture_bc(format) : 0;
-            const u64 decoded = (u64{width} * height * faces * host_texel_bytes(format) * (mip_count ? 4 : 3) / 3) >> (!bc ? 0 : bc == 1 || bc == 4 ? 3 : 2);
+            const u64 decoded = (u64{width} * height * faces * host_texel_bytes(c) * (mip_count ? 4 : 3) / 3) >> (!bc ? 0 : bc == 1 || bc == 4 ? 3 : 2);
             idx->hold(key, decoded);
             ++idx->textures_copied, idx->texture_bytes_copied += bytes + mip_bytes;
             continue;
