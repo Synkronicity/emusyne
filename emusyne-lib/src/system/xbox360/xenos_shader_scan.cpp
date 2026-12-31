@@ -13,7 +13,7 @@ namespace {
 constexpr u32 MAGIC = 0x00112a10, MAGIC_BITS = 0x11000000;
 constexpr u32 HEADER_BYTES = 0x24, MOST_VIRTUAL = 0x10000, MOST_PHYSICAL = 0x20000;
 // A Direct3D object's BaseFlush as a host reads it, and where a vertex shader's object has its type, pointer and fetches.
-constexpr u32 FLUSH = 0x0000ffff, FLUSH_AT = 0x14, OBJECT_VERTEX = 6, POINTER_AT = 0x20, FETCHES_AT = 0x44, MOST_LITERALS = 96, MOST_STEPS = 1024;
+constexpr u32 FLUSH = 0x0000ffff, FLUSH_AT = 0x14, OBJECT_VERTEX = 6, OBJECT_TYPE = 0xffef000f, TRAILER = 0x4e4a0000, POINTER_AT = 0x20, FETCHES_AT = 0x44, MOST_LITERALS = 96, MOST_STEPS = 1024;
 
 u32 word(const u8 *at) { return u32(at[0]) << 24 | u32(at[1]) << 16 | u32(at[2]) << 8 | at[3]; }
 } // namespace
@@ -71,7 +71,8 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
 
 // A vertex shader object's program (look_object): false with why not.
 static bool object_program(const u8 *ram, u64 ram_bytes, u64 object, std::vector<u32> &words, u32 &pointer, u64 &mark, const char *&why) {
-    if (object + FETCHES_AT + 12 > ram_bytes || word(ram + object) != OBJECT_VERTEX) return why = "no vertex shader's object", false;
+    // (Its type in the low four bits; Red Dead Redemption's have a flag at bit 20 besides.)
+    if (object + FETCHES_AT + 12 > ram_bytes || (word(ram + object) & OBJECT_TYPE) != OBJECT_VERTEX) return why = "no vertex shader's object", false;
     const u32 references = word(ram + object + 4);
     pointer = word(ram + object + POINTER_AT);
     const u32 fetch[3] = {word(ram + object + FETCHES_AT), word(ram + object + FETCHES_AT + 4), word(ram + object + FETCHES_AT + 8)};
@@ -97,8 +98,9 @@ static bool object_program(const u8 *ram, u64 ram_bytes, u64 object, std::vector
             }
         }
         if (!flow || flow >= 64 || end <= flow || end > MOST_STEPS || start + 12ull * (end + 1) > ram_bytes) continue;
-        // (The compiler ends a program with a step of zeros behind its last run, and the game loads it with that.)
-        if (!word(ram + start + 12ull * end) && !word(ram + start + 12ull * end + 4) && !word(ram + start + 12ull * end + 8)) ++end;
+        // (The compiler ends a program with a step behind its last run, and the game loads it with that: zeros, or 4E4A0000 and
+        // two words that say which program it is.)
+        if (const u32 last = word(ram + start + 12ull * end); last == TRAILER || (!last && !word(ram + start + 12ull * end + 4) && !word(ram + start + 12ull * end + 8))) ++end;
         bool holds = false;
         for (u32 t = flow; t < end && !holds; ++t)
             holds = word(ram + start + 12ull * t) == fetch[0] && word(ram + start + 12ull * t + 4) == fetch[1] && word(ram + start + 12ull * t + 8) == fetch[2];
@@ -125,7 +127,7 @@ static bool object_program(const u8 *ram, u64 ram_bytes, u64 object, std::vector
 void shader_scan::look_object(const u8 *ram, u64 ram_bytes, u64 flush_at, std::vector<found_program> &out) {
     if (flush_at < FLUSH_AT) return;
     const u64 object = flush_at - FLUSH_AT;
-    if (object + 4 > ram_bytes || word(ram + object) != OBJECT_VERTEX) return;
+    if (object + 4 > ram_bytes || (word(ram + object) & OBJECT_TYPE) != OBJECT_VERTEX) return;
     if (const auto r = read_at.find(static_cast<u32>(object)); r != read_at.end() && r->second == (u64{word(ram + object + POINTER_AT)} << 32 | word(ram + object + FETCHES_AT + 4))) return;
     found_program p{};
     u32 pointer = 0;

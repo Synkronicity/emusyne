@@ -27,7 +27,9 @@
 // parses to its end, the end by its control flow's block runs and the step of zeros the compiler puts behind the last (the
 // game loads it with that step). Vertex programs known by their form before their first draw, a first start's first minutes:
 // Just Cause 2 10 of 81, with these 71 of 82; Dragon's Dogma 10 of 244, 123 of 199; Mirror's Edge 16 of 44, 90 of 99.
-// (Saints Row IV's and Red Dead Redemption's stay unknown: there a bound program differs from the stored one in more.)
+// Red Dead Redemption's objects have a flag beside the type, and its programs end with 4E4A0000 and two words that Direct3D
+// writes anew for each bound one (UCODE::open_layout_of leaves them out of the form): 12 of 249, with both 181 of 189.
+// (Saints Row IV's and Unreal Engine 3's stay unknown: there a bound program differs from the stored one in more.)
 namespace XBOX360::XENOS {
 
 struct found_program {

@@ -910,6 +910,10 @@ open_layout open_layout_of(std::span<const u32> words, const program &p) {
             rest[at + 1] = (words[from + 1] >> 31) | (words[from + 2] >> 31) << 1, rest[at + 2] = 0;
         }
     }
+    // A last step that is no fetch and begins 4E4A0000 holds two words that say which program this is (Red Dead Redemption's):
+    // Direct3D writes others as it binds one, and no block run reaches it.
+    if (const size_t last = words.size() / 3; last && words[3 * (last - 1)] == 0x4e4a0000u && !fetches.contains(static_cast<u16>(last - 1)))
+        rest[3 * (last - 1) + 1] = rest[3 * (last - 1) + 2] = 0;
     u64 h = 0xcbf29ce484222325ull ^ 0x6f70656eu;
     for (const u32 w : rest) h = (h ^ w) * 0x100000001b3ull;
     out.hash = h ? h : 1;
