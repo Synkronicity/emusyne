@@ -1916,6 +1916,10 @@ void core::free_stop() {
         ci.free_running = false;
         return;
     }
+    // The shared jobs still queued or running (a held hard disk transfer: advance_machine), done while the machine's lock is
+    // one: below, `threaded` off, a guard takes none, and what follows a stop may be the drive's own end.
+    while (work.unfinished.load(std::memory_order_acquire))
+        if (!work_one()) emu_cpu_relax();
     // A write pointer posted after the device thread's last turn: its ring run here.
     if (device_thread && xenos_gpu.cp.has_posted()) {
         char why[200];
