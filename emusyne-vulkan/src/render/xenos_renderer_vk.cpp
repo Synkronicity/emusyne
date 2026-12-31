@@ -7217,7 +7217,7 @@ void xenos_renderer::complete_within(u64 timeout_ns) {
     complete(false);
 }
 
-void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool pass_done, u64 pass_ns) {
+void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool pass_done, u64 pass_ns, bool disc) {
     const auto now = std::chrono::steady_clock::now();
     const std::lock_guard guard(early.lock);
     if (pass_done) ++early.passes, early.busy_ns += pass_ns, early.most_ns = std::max(early.most_ns, pass_ns);
@@ -7248,7 +7248,7 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
             if (!ps->parsed || (!every && !is_long(*ps))) continue;
             early.to_build.push_back({ps, std::min(16u, ((p.program_control >> 8) & 0x3f) + 1),
                                       (p.program_control >> 18) & 1 ? (p.context_misc >> 8) & 0xff : xenos_shader_generator::NO_PARAM_GEN,
-                                      outputs_of(*ps), early.passes + 1});
+                                      outputs_of(*ps), early.passes + 1, disc});
             if (open_states) early.all[early.to_build.back().outputs].push_back(early.to_build.back());
             early.fresh.store(true, std::memory_order_release);
             // (XBOX360_PIPELINE_TIMES=1)

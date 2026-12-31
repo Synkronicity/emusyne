@@ -797,6 +797,9 @@ private:
             u32 interpolators{}, param_gen{};
             u32 outputs{}; // outputs_of
             u64 pass{};    // the pass that found it
+            // Read from the game's disc or an executable, not found in its memory: the game has not loaded it, so the states
+            // drawn so far are not its own (the console's start-up pictures, the scene before).
+            bool disc{};
             [[nodiscard]] bool several() const { return outputs > 1; }
         };
         std::vector<program> to_build;
@@ -1966,7 +1969,7 @@ public:
     // Programs of the game's found in its memory before it draws with them (the host renderer's program_watch), from its thread:
     // some of a pass's, or its last (`pass_done`), the pass's own time with it. For the report: how many of the programs whose
     // pipelines a draw asked for first were found before it, and how long before.
-    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns);
+    void programs_found(std::vector<XBOX360::XENOS::found_program> &&found, bool pass_done, u64 pass_ns, bool disc = false);
     // The console's own (core::own_programs), before the machine starts: built for the targets its boot animation draws into.
     void console_programs(std::vector<XBOX360::XENOS::found_program> &&found);
     // The programs on the game's disc, read before the machine starts (xenos_host_renderer::program_watch::look_at_disc), on the

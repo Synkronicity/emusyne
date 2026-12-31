@@ -2045,7 +2045,7 @@ void xenos_renderer::programs_on_disc(std::vector<X::found_program> &&found, boo
                     const std::lock_guard guard(early.lock);
                     early.beside.push_back(hash);
                 }
-    if (!found.empty()) programs_found(std::move(found), false, 0);
+    if (!found.empty()) programs_found(std::move(found), false, 0, true);
     build_ahead();
     if (!last) return;
     const u64 size = disc_size.load(std::memory_order_relaxed);
@@ -2317,7 +2317,9 @@ void xenos_renderer::warm_ahead() {
             if (early.beside_has)
                 // (Those left stand beside the pixel program last queued: its code the driver has, or soon.)
                 for (; early.beside_warmed < early.beside.size(); ++early.beside_warmed) beside.push_back(early.beside[early.beside_warmed]), some.push_back(early.beside_ps);
-        }
+        } else if (!early.beside.empty())
+            // (One read from the disc after the first draw is warmed as before it: `placed` below.)
+            for (const auto &program : some) beside.push_back(program.disc ? early.beside[early.beside_next++ % early.beside.size()] : 0);
         if (early.to_build.empty() && early.forms_new.empty()) early.fresh.store(false, std::memory_order_relaxed);
     }
     if (!seen && !laid.empty()) {
@@ -2374,16 +2376,20 @@ void xenos_renderer::warm_ahead() {
         // 294 to 355 pictures, 430 to 469 with them compiled for three, 669 at a second start.)
         const u32 outputs = std::clamp<u32>(program.outputs, 1, 4);
         const long_states &same = states_writing[outputs - 1], &other = long_states_of[long_states_of[0].best ? 0 : 1];
-        const recipe *like = !seen ? nullptr : outputs > 1 ? several_of(same) : same.best ? &same.seen.at(same.best).second : nullptr;
+        // (A program of the disc that the game has not loaded: no state drawn so far is one of its own. The executable of Rise of
+        // the Tomb Raider, read as the console's start-up pictures ran: its 472 pixel programs compiled for those pictures' target,
+        // and the first scene's again at their draws, for the target of another export group the game draws them into.)
+        const bool placed = seen && !program.disc;
+        const recipe *like = !placed ? nullptr : outputs > 1 ? several_of(same) : same.best ? &same.seen.at(same.best).second : nullptr;
         recipe plain{};
-        if (!seen) {
+        if (!placed) {
             // (As build_ahead's: a program that writes one target mostly draws a scene's picture, one that writes several its parts.)
             plain.prim = 4, plain.mode = 2, plain.color[0] = color_format(outputs > 1 ? 0 : 3);
             plain.blend = {0x00010001, 0x00010001, 0x00010001, 0x00010001};
             plain.vs = at < beside.size() ? beside[at] : 0;
             if (!plain.vs) continue;
         }
-        recipe r = general_of(like ? *like : seen ? other.seen.at(other.best).second : plain);
+        recipe r = general_of(like ? *like : placed ? other.seen.at(other.best).second : plain);
         if (!like) {
             const u32 targets = targets_most > 1 ? std::min(outputs, targets_most) : outputs;
             for (u32 i = 0; i < 4; ++i) r.color[i] = i < targets ? r.color[0] : 0;
@@ -2393,7 +2399,7 @@ void xenos_renderer::warm_ahead() {
         r.depth_export = (program.ps->program.exports_depth ? 1u : 0u) | (inputs_kept ? INPUTS_KEPT : 0u);
         // (With the early tests where its draws can have them: the alpha test, which takes them away, is the draw's.)
         if (general_keeps && writes_colour(r) && early_possible(r.depth_export, r.mode, program.ps->kills)) r.depth_export |= EARLY_TESTS;
-        if (!seen) bare_too(r), rectangles_too(r); // (its vertex program is a form then)
+        if (!placed) bare_too(r), rectangles_too(r); // (its vertex program is a form then)
         general_opened(r); // (the pipeline a draw's general variant is: its state the draw's)
         // The interpreter's vertex stage beside such a pixel program, once for each of its two kinds (general_mixed).
         for (const u32 prim : {4u, 8u})
@@ -2426,7 +2432,7 @@ void xenos_renderer::warm_ahead() {
         // compiled again. (The first picture of Rise of the Tomb Raider's first scene: its twelve programs that fill such a target
         // and a second one, compiled for two of the other group, took 93 to 174 ms each at their draws, and the interpreter
         // 0.56 s of the GPU for those draws meanwhile.)
-        if (const u32 gamma = color_format(1); !seen && export_group(gamma) != export_group(r.color[0])) {
+        if (const u32 gamma = color_format(1); !placed && export_group(gamma) != export_group(r.color[0])) {
             recipe second = r;
             second.color[0] = gamma;
             queued(second);
