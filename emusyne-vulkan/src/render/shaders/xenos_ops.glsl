@@ -17,7 +17,7 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uint color_clamp;         // target i held as half floats, its colour as its own format holds it: bit i 2:10:10:10 unsigned normalised, 4 + i 7e3, 8 + i 16:16:16:16 fixed; 12 + i an 8:8:8:8 gamma target's (its colour gamma-encoded)
     uint guards_met_hi[2];    // each stage's guards 32-63 met (guards_met: 0-31)
     uvec4 fetch_fast[32];     // each texture slot's fetch worked out once a draw (xenos_fetch_result, xenos_lod)
-    uvec4 open_layout[64];    // a vertex program's fetches where its module leaves them open, two each (UCODE::open_layout)
+    uvec4 open_layout[128];   // a vertex program's fetches where its module leaves them open, two each (UCODE::open_layout)
     uvec4 open_outs[8];       // ... and its interpolators' numbers, a byte a place (UCODE::open_layout::outs)
 } xenos_constants;
 

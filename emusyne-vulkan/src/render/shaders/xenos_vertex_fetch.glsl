@@ -150,14 +150,15 @@ vec4 xenos_vertex_fetch_open(const float index, const uint rank, const vec4 old)
 XENOS_OPEN_RUN(8)
 XENOS_OPEN_RUN(16)
 XENOS_OPEN_RUN(32)
+XENOS_OPEN_RUN(64)
 // Where the register held something before: the components the fetch keeps.
 vec4 xenos_open_kept(const uint rank, const vec4 got, const vec4 old) {
     const uvec4 from = (uvec4(xenos_constants.open_layout[2u * rank].z) >> uvec4(20u, 23u, 26u, 29u)) & 7u;
     return mix(got, old, equal(from, uvec4(7u)));
 }
 vec4 xenos_open_every(const float index) {
-    xenos_open_run_8(vec4(index), 0u), xenos_open_run_16(vec4(index), 0u), xenos_open_run_32(vec4(index), 0u);
-    return xenos_open_got_8(0u) + xenos_open_got_16(0u) + xenos_open_kept(0u, xenos_open_got_32(0u), vec4(0.0));
+    xenos_open_run_8(vec4(index), 0u), xenos_open_run_16(vec4(index), 0u), xenos_open_run_32(vec4(index), 0u), xenos_open_run_64(vec4(index), 0u);
+    return xenos_open_got_8(0u) + xenos_open_got_16(0u) + xenos_open_got_64(0u) + xenos_open_kept(0u, xenos_open_got_32(0u), vec4(0.0));
 }
 #endif
 

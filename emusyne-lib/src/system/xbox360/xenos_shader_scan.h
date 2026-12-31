@@ -53,6 +53,8 @@ struct shader_scan {
     void look_through(std::span<const u8> image, std::vector<found_program> &out) { look_at(image.data(), image.size(), 0, image.size() & ~size_t{3}, out); }
     // A part of a disc's image, where a container's code stands right behind it. `again`: the hash of each met once more.
     void look_on_disc(std::span<const u8> image, u64 from, u64 end, std::vector<found_program> &out, std::vector<u64> &again);
+    // Another image from here on (one inflated from the disc's): what was read where was the last one's.
+    void forget_places() { read_at.clear(); }
     // Pages it looks at, and programs found by it since the shader_scan was made.
     u32 warm_pages{};
     u64 found_again{};

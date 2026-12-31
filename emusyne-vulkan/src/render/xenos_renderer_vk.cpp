@@ -1467,6 +1467,12 @@ bool xenos_renderer::setup(vk_context *context) {
     }
     general_first = interp_mode && !fast_linking && general_mode() == 1 && !(test_env("XBOX360_GENERAL_FIRST") && test_env("XBOX360_GENERAL_FIRST")[0] == '0');
     general_always = general_first && !(test_env("XBOX360_GENERAL_ALWAYS") && test_env("XBOX360_GENERAL_ALWAYS")[0] == '0');
+    inputs_kept = general_first && !(test_env("XBOX360_INPUTS_KEPT") && test_env("XBOX360_INPUTS_KEPT")[0] == '0');
+    // There a pair's general variant takes its vertex program's open layout as well (general_at): one module for all the layouts
+    // the game binds that program with, compiled from the program as it is on the game's disc or in its memory, before its draw
+    // (warm_ahead). XBOX360_OPEN_LAYOUT=1 (a test's, so far).
+    if (general_first && test_env("XBOX360_OPEN_LAYOUT") && test_env("XBOX360_OPEN_LAYOUT")[0] == '1') open_layouts = true;
+    open_rectangles = general_first && open_layouts && !open_states && test_env("XBOX360_OPEN_RECTANGLES") && test_env("XBOX360_OPEN_RECTANGLES")[0] == '1';
     open_mixed = open_states == 1 && interp_mode == 1 && interp_layout && interp_vs[xenos_interpreter::ANY] && [] {
         const char *e = test_env("XBOX360_MIXED");
         return !e || *e != '0';
@@ -3981,7 +3987,7 @@ VkShaderModule xenos_renderer::shader_module(const X::shader &s, u32 interpolato
     if (const auto found = modules.find(key); found != modules.end()) return found->second;
     const auto &generator = !s.pixel ? (depth_export & VERTEX_RECTANGLES ? *rectangle_generator : *vertex_generator) : depth_export & ROUNDS_DEPTH ? *rounded_pixel_generator : s.program.exports_depth && (depth_export & 1) ? *depth_pixel_generator : *pixel_generator;
     std::vector<u32> code = generator.module(s.program, interpolators, param_gen, !(depth_export & 2), s.hash, slot_codes(s, fetches, depth_export).data(), constant_sizes(depth_export),
-                                             depth_export & GUARDS_KNOWN ? &guards : nullptr);
+                                             depth_export & GUARDS_KNOWN ? &guards : nullptr, nullptr, s.pixel && (depth_export & INPUTS_KEPT));
     if (s.pixel && (depth_export & EARLY_TESTS) && !code.empty()) early_tests(code);
     // XBOX360_SPIRV_DUMP=folder[,hash] (a debugging aid): each translated shader (or the one of that hash) written as
     // folder/<hash>.spv, to read with spirv-dis or spirv-cross.
@@ -4303,8 +4309,12 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         if (const auto found = pipelines.find(plain_key); found != pipelines.end()) plain_pipeline = found->second;
     }
     // A long program's general variant: the same pixels too, whatever this draw's guards, conversions and constants.
-    const bool general = async && general_for(r, c);
-    const recipe any = general ? general_of(r) : recipe{};
+    const bool with_general = async && general_for(r, c);
+    if (async && (with_general || (open_layouts && !open_states))) note_form(*c.vs); // (general_at's, stageless_for's)
+    // (One with no pixel stage: its own with its vertex program's form stands in, as a general variant does.)
+    const bool stageless = async && !with_general && stageless_for(r, c);
+    const bool general = with_general || stageless;
+    const recipe any = stageless ? stageless_at(r) : general ? general_at(r) : recipe{};
     const u64 any_key = general ? any.key() : 0;
     if (general && !plain_pipeline && any_key != key)
         if (const auto found = pipelines.find(any_key); found != pipelines.end()) plain_pipeline = found->second;
@@ -10042,6 +10052,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
         for (size_t n = commands.size(); n-- > 0;)
             if (!ahead[n] && commands.note(n).draws()) ahead[n] = pack_ahead(commands[n]);
         if (ahead_queued != asked) look_further();
+        if (quick_asked) pack_settle();
     }
     const auto tr2 = job_times::clock::now();
     for (size_t n = 0; n < commands.size(); ++n) {
@@ -10980,7 +10991,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     if (pack && !fast_linking) {
                         const recipe own = recipe_of(c, interpolators, param_gen, nullptr, rounds);
                         const u64 likely = interp_estimate(c, !pixels_idle(own, c));
-                        batch_interpreted[(general_for(own, c) ? general_of(own) : own).key()] += likely;
+                        batch_interpreted[(general_for(own, c) ? general_at(own) : own).key()] += likely;
                     }
                     if (times.each) was_interpreted.resize(std::max(was_interpreted.size(), n + 1)), was_interpreted[n] = 1;
                     // Over the bound with those before it: they are submitted, and this draw is the first of a further part.

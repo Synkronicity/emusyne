@@ -19,8 +19,53 @@
 
 #include "helpers/test_env.h"
 #include "render/vk_context.h"
+#ifdef EMUSYNE_VULKAN_INFLATES
+#include "miniz.h"
+#endif
 
 namespace X = XBOX360::XENOS;
+
+#ifdef EMUSYNE_VULKAN_INFLATES
+// A game's archives hold much of what it loads compressed, shader programs with it: of the 10,902 containers on Rise of the
+// Tomb Raider's disc 2,195 stand in zlib streams alone, 507 of them pixel programs, and those were the programs of its first
+// scene that nothing had compiled. Each stream that begins in [from, end) is inflated and looked through as the disc is, at
+// each of the four places a word can begin. A zlib header's two bytes are common (333,546 on that disc); a stream that inflates
+// to its end with its checksum right is one (57,148, 2.2 GB inflated). `after`: where the last one ended, its bytes not looked
+// at for more. Returns how many there were.
+static u64 look_in_streams(X::shader_scan &scan, std::span<const u8> image, u64 from, u64 end, u64 &after, std::vector<u8> &out,
+                           std::vector<X::found_program> &found, std::vector<u64> &again) {
+    constexpr size_t FIRST = 256u << 10, MOST = 64u << 20;
+    const u8 *const data = image.data();
+    u64 streams = 0;
+    for (u64 at = std::max(from, after); at + 2 <= end; ++at) {
+        if (data[at] != 0x78 || (data[at + 1] != 0x01 && data[at + 1] != 0x5e && data[at + 1] != 0x9c && data[at + 1] != 0xda)) continue;
+        tinfl_decompressor inflater;
+        tinfl_init(&inflater);
+        if (out.size() < FIRST) out.resize(FIRST);
+        const size_t there = static_cast<size_t>(std::min<u64>(image.size() - at, MOST));
+        size_t taken = 0, made = 0;
+        for (;;) {
+            size_t in = there - taken, room = out.size() - made;
+            const tinfl_status status = tinfl_decompress(&inflater, data + at + taken, &in, out.data(), out.data() + made, &room,
+                                                         TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32 | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+            taken += in, made += room;
+            if (status == TINFL_STATUS_DONE) break;
+            if (status != TINFL_STATUS_HAS_MORE_OUTPUT || out.size() >= MOST) {
+                made = 0;
+                break;
+            }
+            out.resize(out.size() * 2);
+        }
+        if (made < 64) continue;
+        ++streams;
+        // (What the scan read where is the disc's, or the last stream's.)
+        for (size_t shift = 0; shift < 4; ++shift) scan.forget_places(), scan.look_on_disc(std::span<const u8>(out.data() + shift, made - shift), 0, made - shift, found, again);
+        after = at + taken;
+        at = after - 1;
+    }
+    return streams;
+}
+#endif
 
 xenos_host_renderer::~xenos_host_renderer() { detach(); }
 
@@ -256,6 +301,12 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
         X::shader_scan scan;
         const auto began = std::chrono::steady_clock::now();
         u64 programs = 0;
+#ifdef EMUSYNE_VULKAN_INFLATES
+        // XBOX360_DISC_STREAMS=0 (a test's): the disc as it is alone.
+        static const bool in_streams = !(test_env("XBOX360_DISC_STREAMS") && test_env("XBOX360_DISC_STREAMS")[0] == '0');
+        std::vector<u8> inflated;
+        u64 stream_end = 0, streams = 0, in_them = 0;
+#endif
         bool whole = true;
         for (u64 from = 0; from < size && whole; from += STEP) {
             for (u32 waited = 0;; ++waited) {
@@ -271,7 +322,16 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
             {
                 const std::lock_guard still(cp.disc_moves);
                 if (cp.disc_image.data() != image || cp.disc_image.size() != size) whole = false;
-                else scan.look_on_disc(cp.disc_image, from, from + STEP, found, again);
+                else {
+                    scan.look_on_disc(cp.disc_image, from, from + STEP, found, again);
+#ifdef EMUSYNE_VULKAN_INFLATES
+                    if (in_streams) {
+                        const size_t plain = found.size();
+                        streams += look_in_streams(scan, cp.disc_image, from, std::min(from + STEP, size), stream_end, inflated, found, again);
+                        in_them += found.size() - plain;
+                    }
+#endif
+                }
             }
             if (!whole) break;
             programs += found.size();
@@ -289,6 +349,10 @@ void xenos_host_renderer::program_watch::look_at_disc(X::core &cp, xenos_host_re
         read_image = image, read_bytes = size;
         std::fprintf(stderr, "[xenos disc] %llu programs in the %llu MB of the game's disc, read in %.1f s\n", static_cast<unsigned long long>(programs),
                      static_cast<unsigned long long>(size >> 20), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+#ifdef EMUSYNE_VULKAN_INFLATES
+        if (streams)
+            std::fprintf(stderr, "[xenos disc] %llu of them in the %llu zlib streams on it\n", static_cast<unsigned long long>(in_them), static_cast<unsigned long long>(streams));
+#endif
         host.run_aside([](xenos_renderer &r) { r.programs_on_disc({}, true); });
     }
 }

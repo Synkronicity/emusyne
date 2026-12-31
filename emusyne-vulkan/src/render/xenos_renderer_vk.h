@@ -316,6 +316,9 @@ private:
     static constexpr u32 CONSTANTS_ANY = 512;
     // In a draw's recipe and its general variant's: a slot whose conversion is none of the common ones (xenos_result_common).
     static constexpr u32 SLOTS_ANY = 1024;
+    // In a general variant's pixel module where every pipeline is built whole (inputs_kept): every interpolator read
+    // (xenos_inputs_kept), so that the driver's code for the vertex program beside it is the same with every pixel program.
+    static constexpr u32 INPUTS_KEPT = 2048;
     static xenos_shader_generator::sizes constant_sizes(u32 depth_export) {
         using enum xenos_shader_generator::sizes;
         return depth_export & CONSTANTS_BOUNDED ? BOUNDED : depth_export & CONSTANTS_ANY ? ANY : KEPT;
@@ -403,6 +406,25 @@ private:
         return has_general(*c.ps) && !(no_pixel_stage && pixels_idle(own, c));
     }
     u64 interp_idle{}; // interpreted draws of pixels_idle
+    // Such a draw's own pipeline with its vertex program's form (open_layouts) stands in for it instead: one the driver has
+    // compiled behind the progress bar, each form once with no stage behind it (warm_ahead), so some ms at the draw. Its own, with
+    // the program as bound, is built behind as a general variant's is. (The opening film of Rise of the Tomb Raider begins with
+    // its shadows' draws, some 25 vertex programs bound for the first time with a pixel program that shows nothing: 200 to 530 ms
+    // each on every compile thread at once, and the pipelines of the pictures' draws behind them.) Not a rectangle list's: its
+    // vertex module is another.
+    [[nodiscard]] bool stageless_for(const recipe &own, const XBOX360::XENOS::render_command &c) const {
+        return inputs_kept && open_layouts && !open_states && no_pixel_stage && own.vs && own.prim != 8 && (own.depth_export & EARLY_TESTS) &&
+               pixels_idle(own, c) && forms.contains(own.vs);
+    }
+    [[nodiscard]] recipe stageless_at(const recipe &r) const {
+        recipe any = r;
+        any.vs = forms.at(r.vs);
+        any.depth_export &= ~GUARDS_KNOWN;
+        any.vs_guards = {};
+        return any;
+    }
+    std::unordered_set<u64> stageless_warmed; // the forms compiled so, or queued to be
+    u64 bare_queued{};
     u64 general_asked{}, general_draws{}, general_waits{}, general_waits_ns{};
     // That variant where the compile threads have built it; asked for, behind what draws wait for, where they do not know it.
     VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false, u64 cost = 0,
@@ -441,6 +463,39 @@ private:
     bool open_layouts{};
     std::unordered_map<u64, u64> forms; // by a bound program's hash. The worker's.
     void note_form(const XBOX360::XENOS::shader &vs);
+    // Where every pipeline is built whole (general_first), a general variant's pixel module reads every interpolator
+    // (INPUTS_KEPT). AMD's Windows driver compiles a pipeline's vertex program again for each set of interpolators the pixel
+    // program beside it reads: one vertex program with eight pixel programs it had compiled, 135 to 242 ms each; 214 ms once and
+    // 1 to 2 ms after with pixel programs that read them all. A pair's general variant is then of two programs the driver has
+    // compiled wherever each was drawn, or compiled behind the progress bar, with any other. (Of the 131 pipelines of 50 ms and
+    // more that the opening film of Rise of the Tomb Raider's draws had nothing for, with every program of its disc compiled
+    // before its start: 86 had a pixel program compiled so, beside a vertex program compiled with another.)
+    // XBOX360_INPUTS_KEPT=0 (a test's): as the program reads them.
+    bool inputs_kept{};
+    [[nodiscard]] recipe general_whole(const recipe &r) const {
+        recipe any = general_of(r);
+        if (inputs_kept) any.depth_export |= INPUTS_KEPT;
+        return any;
+    }
+    // The general variant a draw asks for. Where every pipeline is built whole and layouts are open (open_layouts without
+    // open_states), its vertex program is the form's: the module that takes the layout from the draw's constants, the same for
+    // every layout the game binds the program with, and so one the driver can have compiled before the first draw, from the
+    // program as it is on the game's disc. The draw's own pipeline, built behind, has the program as bound. (A game binds a
+    // vertex program to a layout at its first draw with it: of the 191 Rise of the Tomb Raider drew up to its film, 5 were in
+    // its memory before their draws, and none as drawn on its disc.)
+    [[nodiscard]] recipe general_at(const recipe &r) const {
+        recipe any = general_whole(r);
+        if (open_layouts && !open_states && any.vs && (any.prim != 8 || open_rectangles))
+            if (const auto form = forms.find(any.vs); form != forms.end()) any.vs = form->second;
+        return any;
+    }
+    // A rectangle list's as well (XBOX360_OPEN_RECTANGLES=1, a test's): its vertex module is another (three corners' programs
+    // and the fourth from them), compiled for each form behind the progress bar too (warm_ahead). Off: with the layout open
+    // AMD's Windows driver took 3.4 s at the median for one such module, 6.3 s for one in ten (713 of them 2,600 s of the
+    // threads), against 0.3 s with the program as bound. (The first picture of Rise of the Tomb Raider's first scene asked for
+    // 15 pipelines of rectangle lists whose vertex programs nothing had compiled.)
+    bool open_rectangles{};
+    std::unordered_set<u64> rectangles_warmed; // the forms compiled so, or queued to be
     [[nodiscard]] recipe open_of(const recipe &from) const {
         recipe r = general_of(from);
         r.prim = r.prim == 8 ? 8 : r.prim == 1 ? 1 : r.prim == 2 || r.prim == 3 ? 2 : 4;
@@ -595,6 +650,16 @@ private:
     // taken from the threads as the pack's (pack_take).
     VkPipeline pack_ahead(const XBOX360::XENOS::render_command &c, const std::array<VkFormat, 4> *in_pass = nullptr, bool rounds = false,
                           place where = place::FRONT);
+    // The general variants asked for whose two programs the driver has compiled (quick_asked: there are some): each some ms on
+    // a compile thread, and waited for before the batch's draws, which would be the interpreter's for it. The first picture of
+    // Rise of the Tomb Raider's first scene: 697 of its 724 draws were, most of them of programs compiled behind the progress
+    // bar, a pause of 1.6 to 3.1 s. While they come (threads are kept for them, shader_pack::quick_threads): until none came for
+    // SETTLE_STALL_US, and SETTLE_MOST_US in all: one the
+    // driver compiles after all is the interpreter's as before. XBOX360_SETTLE=0 (a test's): not waited for.
+    void pack_settle();
+    bool quick_asked{};
+    static constexpr u64 SETTLE_STALL_US = 40'000, SETTLE_MOST_US = 500'000;
+    u64 settles{}, settled{}, settle_left{}, settle_ns{}, settle_most_ns{};
     // The pipelines of the batches still to come (coming) asked for, each batch once: on the worker, where a batch asked for new
     // ones itself and while a draw waits for one. A new scene's batches each met a state of the interpreter's not built yet, and
     // waited for theirs one after the other (three times 200 ms in a pause of 870, Dragon's Dogma's opening on Metal). Where their state is dynamic: not, until it is timed
@@ -693,7 +758,9 @@ private:
         // Vertex programs of the disc: one stands beside a found pixel program where no state it may be drawn in is known yet
         // (warm_ahead), and is compiled with it.
         std::vector<u64> beside;
-        size_t beside_next{};
+        size_t beside_next{}, beside_warmed{}; // (the first so many of them stood beside one at least)
+        program beside_ps{};                   // the pixel program last queued so: beside those no other is left for
+        bool beside_has{};
         // The vertex programs found that write memory, not queued yet: nothing stands in for a memory export (export_pipeline).
         std::vector<std::shared_ptr<XBOX360::XENOS::shader>> exports;
         // With open_layouts the vertex programs found, each form once, to be built open (build_forms_ahead), the newest last.
