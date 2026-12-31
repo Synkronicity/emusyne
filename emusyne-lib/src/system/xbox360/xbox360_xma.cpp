@@ -110,15 +110,15 @@ void xma_decoder::reset() {
     left = left_to_job = left_to_cpu = 0;
     for (auto &c : contexts) c.reset();
     frames = broken = subframes = hits = 0;
-    trace = std::getenv("XBOX360_XMA_TRACE") != nullptr;
-    trace_from = trace ? static_cast<u64>(std::strtod(std::getenv("XBOX360_XMA_TRACE"), nullptr) * 3.2e9) : 0;
+    trace = test_env("XBOX360_XMA_TRACE") != nullptr;
+    trace_from = trace ? static_cast<u64>(std::strtod(test_env("XBOX360_XMA_TRACE"), nullptr) * 3.2e9) : 0;
     if (trace_from <= 3'200'000'000ull) trace_from = 0;
-    dump_dir = std::getenv("XBOX360_XMA_DUMP");
-    cache_trace = std::getenv("XBOX360_XMA_CACHE_TRACE") != nullptr;
+    dump_dir = test_env("XBOX360_XMA_DUMP");
+    cache_trace = test_env("XBOX360_XMA_CACHE_TRACE") != nullptr;
     // The decoded frames are kept across resets: they are keyed by content, not by place.
     if (!frame_cache) {
         size_t limit = size_t{128} << 20;
-        if (const char *mb = std::getenv("XBOX360_XMA_CACHE_MB")) limit = size_t{std::strtoull(mb, nullptr, 10)} << 20;
+        if (const char *mb = test_env("XBOX360_XMA_CACHE_MB")) limit = size_t{std::strtoull(mb, nullptr, 10)} << 20;
         frame_cache = std::make_unique<::XMA::cache>(limit);
     }
     cache_printed = 0;

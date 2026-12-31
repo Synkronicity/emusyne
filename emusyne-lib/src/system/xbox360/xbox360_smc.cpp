@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "xbox360_smc.h"
 
 namespace XBOX360::SMC {
@@ -40,7 +41,7 @@ void core::reset() {
     smi_enable_written = smi_raise = false;
     clock_enable_written = clock_status_written = false;
     elapsed_ms = 0;
-    if (const char *env = std::getenv("XBOX360_RTC")) {
+    if (const char *env = test_env("XBOX360_RTC")) {
         rtc_power_on_ms = std::strtoull(env, nullptr, 10);
     } else {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -155,7 +156,7 @@ bool core::handle(const message &m, char *why, size_t why_size) {
             // cable is the machine's set-up, not a value to find: the video output option's
             // (av_pack: component HD by default), unless XBOX360_AVPACK (hex) names another.
             u8 pack = av_pack;
-            if (const char *env = std::getenv("XBOX360_AVPACK")) pack = static_cast<u8>(std::strtoul(env, nullptr, 16));
+            if (const char *env = test_env("XBOX360_AVPACK")) pack = static_cast<u8>(std::strtoul(env, nullptr, 16));
             report_unmodelled("xbox360 SMC", "AV pack (0Fh): the cable is a set-up choice (the video output option, XBOX360_AVPACK)", pack);
             message reply{0x0f, pack};
             print_message("->", reply);

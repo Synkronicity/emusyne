@@ -14,6 +14,7 @@
 #include <csetjmp>
 #include <map>
 #include "helpers/patient_lock.h"
+#include "helpers/test_env.h"
 #include <mutex>
 #include <atomic>
 #include <memory>
@@ -485,7 +486,7 @@ struct engine {
     // x86-64, free running: a block native from its first run, compiled alone as it is built, and its trace compiled after this
     // many entries. XBOX360_JIT_FIRST=n; 0: the CI's cells until HOT, as before 2026-12-26.
     static inline const i32 first_runs = [] {
-        const char *v = std::getenv("XBOX360_JIT_FIRST");
+        const char *v = test_env("XBOX360_JIT_FIRST");
         return !jit::x64_tier() ? 0 : v && *v ? static_cast<i32>(std::strtol(v, nullptr, 0)) : 300;
     }();
     // One queued compile, on the calling thread: false where the queue is empty.
@@ -544,7 +545,7 @@ struct engine {
     // Native code built now takes free running's entry layout (the engine shared between threads;
     // XBOX360_JIT_EXACT_LAYOUT=1: never).
     bool free_layouts() const {
-        static const bool exact = std::getenv("XBOX360_JIT_EXACT_LAYOUT") != nullptr;
+        static const bool exact = test_env("XBOX360_JIT_EXACT_LAYOUT") != nullptr;
         return free_running && !exact;
     }
     // Set by the machine while its threads free run (real time: counts need not be exact); not by
@@ -661,7 +662,7 @@ struct engine {
         u32 instructions{}, entries{}, before{};
     };
     static bool jobs_told() {
-        static const bool on = std::getenv("XBOX360_JIT_JOBS") != nullptr;
+        static const bool on = test_env("XBOX360_JIT_JOBS") != nullptr;
         return on;
     }
     std::vector<job_row> job_rows; // (jobs_lock's)

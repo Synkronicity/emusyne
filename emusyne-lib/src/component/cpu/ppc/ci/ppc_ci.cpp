@@ -1375,7 +1375,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false, bool keye
         out.uses_extension = out.terminator = true;
         // Rule 7: a static branch's link cells; a target in this instruction's own page links (the
         // same physical page, so the same block in every context, dropped with this one).
-        static const bool no_links = std::getenv("XBOX360_CI_NO_LINKS") != nullptr;
+        static const bool no_links = test_env("XBOX360_CI_NO_LINKS") != nullptr;
         const auto link_init = [&](u64 to) { return !no_links && (to >> 12) == (cia >> 12) ? 0ull : 1ull; };
         out.link_init[0] = link_init(target);
         out.link_init[1] = link_init(next);
@@ -1479,14 +1479,14 @@ void *engine::entry_of(void *fn) {
 // XBOX360_CI_WATCH=lo,hi (hex): blocks built there and their HOT exits printed (at most 200 lines).
 static bool ci_watched(u64 ea) {
     static const std::pair<u64, u64> range = [] {
-        const char *v = std::getenv("XBOX360_CI_WATCH");
+        const char *v = test_env("XBOX360_CI_WATCH");
         if (!v || !*v) return std::pair<u64, u64>{1, 0};
         char *end = nullptr;
         const u64 a = std::strtoull(v, &end, 16);
         return std::pair<u64, u64>{a, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : a + 4};
     }();
     // XBOX360_CI_WATCH_SKIP=n: the first n watched events passed over (a later part of the run).
-    static const long long skip = std::getenv("XBOX360_CI_WATCH_SKIP") ? std::atoll(std::getenv("XBOX360_CI_WATCH_SKIP")) : 0;
+    static const long long skip = test_env("XBOX360_CI_WATCH_SKIP") ? std::atoll(test_env("XBOX360_CI_WATCH_SKIP")) : 0;
     static std::atomic<long long> said{0};
     const u64 low = ea & 0xffffffffull;
     if (low < range.first || low >= range.second) return false;
@@ -1496,7 +1496,7 @@ static bool ci_watched(u64 ea) {
 
 // XBOX360_CI_WATCH_JOB=address (hex): that block's compile jobs, what each returned and what adopt did.
 static bool job_watched(u64 ea) {
-    static const u64 at = std::getenv("XBOX360_CI_WATCH_JOB") ? std::strtoull(std::getenv("XBOX360_CI_WATCH_JOB"), nullptr, 16) : ~0ull;
+    static const u64 at = test_env("XBOX360_CI_WATCH_JOB") ? std::strtoull(test_env("XBOX360_CI_WATCH_JOB"), nullptr, 16) : ~0ull;
     return (ea & 0xffffffffull) == (at & 0xffffffffull);
 }
 
@@ -1533,7 +1533,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         const bool flagged = io_page(physical + offset) && io_instructions.contains(physical + offset), io = flagged && io_capable(op);
         if (flagged && !io) {
             // XBOX360_DEMOTE_TRACE=1: a flag left on an instruction that cannot be an I/O cell.
-            static const bool trace = std::getenv("XBOX360_DEMOTE_TRACE") != nullptr;
+            static const bool trace = test_env("XBOX360_DEMOTE_TRACE") != nullptr;
             static std::unordered_set<u32> said;
             if (trace && said.insert(physical + offset).second) {
                 const op_entry *e = decode(op);
@@ -1671,7 +1671,7 @@ void engine::finish_slice(core &c, run_state &rs) {
 // raised: a storage interrupt at that instruction, DAR the native access's address (=12: every register, against the site's
 // own delivery, with XBOX360_FAULT_DIRECT=1). What differs is printed.
 static bool fault_verify() {
-    static const bool on = std::getenv("XBOX360_FAULT_VERIFY") && std::getenv("XBOX360_FAULT_VERIFY")[0] == '1';
+    static const bool on = test_env("XBOX360_FAULT_VERIFY") && test_env("XBOX360_FAULT_VERIFY")[0] == '1';
     return on;
 }
 static thread_local struct { u64 pc; u64 ea; u32 word; bool write, armed, delivered; } fault_check{};
@@ -1745,7 +1745,7 @@ thread_local bool guards_attached{};
 // in that mode (engine::enter; XBOX360_JIT_RN_OFF=1: such a chain's FP blocks leave, as before).
 // VMX's: MSR[VEC] clear, or VSCR[NJ] clear (below).
 bool rn_off() {
-    static const bool off = std::getenv("XBOX360_JIT_RN_OFF") != nullptr;
+    static const bool off = test_env("XBOX360_JIT_RN_OFF") != nullptr;
     return off;
 }
 bool fp_off(const core &c) { return !(c.regs.msr & MSR_FP) || (c.regs.fpscr & (rn_off() ? 7 : 4)); }
@@ -2389,7 +2389,7 @@ void engine::leave_soon() {
 // with their TLB invalidations: 0.05 of a host core. Now the thread is given the exit context instead. XBOX360_JIT_LEAVE_PAGES=1 (a
 // test's): by the pages, as before.
 static void call_out() {
-    static const bool pages = std::getenv("XBOX360_JIT_LEAVE_PAGES") != nullptr;
+    static const bool pages = test_env("XBOX360_JIT_LEAVE_PAGES") != nullptr;
     engine_thread_state &t = engine::thread_state();
     t.handing = !pages && t.free && t.in_chain, t.asked = false;
 }
@@ -2616,13 +2616,13 @@ void engine::note_built(u32 page) {
 }
 
 static bool code_check() {
-    static const bool on = std::getenv("XBOX360_JIT_CODE_CHECK") && std::getenv("XBOX360_JIT_CODE_CHECK")[0] == '1';
+    static const bool on = test_env("XBOX360_JIT_CODE_CHECK") && test_env("XBOX360_JIT_CODE_CHECK")[0] == '1';
     return on;
 }
 
 // Whether hot code is compiled by regions: where the x86-64 tier runs (XBOX360_JIT_REGIONS=0: by traces alone).
 static bool regions_on() {
-    static const bool on = !(std::getenv("XBOX360_JIT_REGIONS") && std::getenv("XBOX360_JIT_REGIONS")[0] == '0') && jit::x64_tier();
+    static const bool on = !(test_env("XBOX360_JIT_REGIONS") && test_env("XBOX360_JIT_REGIONS")[0] == '0') && jit::x64_tier();
     return on;
 }
 
@@ -2828,10 +2828,10 @@ jit::trace engine::build_trace(core &c, const block &b) {
     };
     // Whether a trace starts at an address already, and the code there is more than a few instructions up to a branch taken
     // always: that much is sooner run here than jumped to.
-    static const bool through = std::getenv("XBOX360_JIT_THROUGH") != nullptr;
+    static const bool through = test_env("XBOX360_JIT_THROUGH") != nullptr;
     // So is a small function where its return is one the trace expects (`comes_back`): out and back are two jumps, the second by a
     // register. XBOX360_JIT_SMALL=n (a test switch): how small, in instructions.
-    static const u32 small = std::getenv("XBOX360_JIT_SMALL") ? static_cast<u32>(std::strtoul(std::getenv("XBOX360_JIT_SMALL"), nullptr, 0)) : 16;
+    static const u32 small = test_env("XBOX360_JIT_SMALL") ? static_cast<u32>(std::strtoul(test_env("XBOX360_JIT_SMALL"), nullptr, 0)) : 16;
     const auto starts_one = [&](u64 addr, bool comes_back = false) {
         constexpr u32 FEW = 8;
         u32 at{};
@@ -2947,7 +2947,7 @@ jit::trace engine::build_trace(core &c, const block &b) {
     // a few integer instructions ending in an unconditional b, bclr or bcctr, all in the first
     // segment's page (whose code goes with the block), none the CI's or a device access.
     // XBOX360_JIT_NO_TAILS=1: none, as before 2026-12-12. (The x86-64 tier makes no use of them.)
-    static const bool no_tails = jit::x64_tier() || std::getenv("XBOX360_JIT_NO_TAILS") != nullptr;
+    static const bool no_tails = jit::x64_tier() || test_env("XBOX360_JIT_NO_TAILS") != nullptr;
     if (!no_tails && !t.segments.empty()) {
         const jit::trace_segment &first = t.segments.front();
         const std::vector<u64> exits = static_exits(t, b.sf);
@@ -2986,7 +2986,7 @@ static const jit::region::limits &region_limits() {
         jit::region::limits l;
         u32 after_calls = 1;
         l.callee_instructions = 24;
-        if (const char *v = std::getenv("XBOX360_JIT_REGIONS")) std::sscanf(v, "%*u,%u,%u,%u,%u", &l.instructions, &l.blocks, &after_calls, &l.callee_instructions);
+        if (const char *v = test_env("XBOX360_JIT_REGIONS")) std::sscanf(v, "%*u,%u,%u,%u,%u", &l.instructions, &l.blocks, &after_calls, &l.callee_instructions);
         l.after_calls = after_calls;
         return l;
     }();
@@ -3071,7 +3071,7 @@ jit::trace engine::make_region(const jit::region::found &f, const jit::trace &t,
     if (u.blocks.size() < 2 || (!loop && !meets) || (t.loops && !loop)) return {};
     // XBOX360_JIT_REGIONS_AT=from,to (hex; a test switch): those that start there alone, each told.
     static const std::pair<u64, u64> only = [] {
-        const char *v = std::getenv("XBOX360_JIT_REGIONS_AT");
+        const char *v = test_env("XBOX360_JIT_REGIONS_AT");
         char *end = nullptr;
         const u64 from = v ? std::strtoull(v, &end, 16) : 0;
         return std::pair<u64, u64>{from, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : ~0ull};
@@ -3081,7 +3081,7 @@ jit::trace engine::make_region(const jit::region::found &f, const jit::trace &t,
     jit::trace r = jit::region::as_trace(u);
     for (auto &seg : r.segments) seg.io.assign(seg.words.size(), false);
     // XBOX360_JIT_REGIONS_KEEP=file (a test): each region as the compiler gets it, for ppc-xenia-tests --regions-from.
-    static std::FILE *const keep = std::getenv("XBOX360_JIT_REGIONS_KEEP") ? std::fopen(std::getenv("XBOX360_JIT_REGIONS_KEEP"), "wb") : nullptr;
+    static std::FILE *const keep = test_env("XBOX360_JIT_REGIONS_KEEP") ? std::fopen(test_env("XBOX360_JIT_REGIONS_KEEP"), "wb") : nullptr;
     if (keep) {
         static std::mutex one;
         const std::lock_guard held(one);
@@ -3258,7 +3258,7 @@ bool engine::work_one() {
         if (jobs.empty()) return false;
         // Newest first: what got hot last is what runs now (a boot's thousands of jobs, mostly code that has run its
         // course, ahead of it cost seconds); XBOX360_JIT_FIFO=1: oldest first, as before.
-        static const bool fifo = std::getenv("XBOX360_JIT_FIFO") != nullptr;
+        static const bool fifo = test_env("XBOX360_JIT_FIFO") != nullptr;
         if (fifo) {
             job = std::move(jobs.front());
             jobs.erase(jobs.begin());
@@ -3275,7 +3275,7 @@ bool engine::work_one() {
     {
         const compile_timer timed{compile_ns};
         // XBOX360_JIT_SLOW_MS=n (a test switch): each compile that took that long, told.
-        static const char *slow_env = std::getenv("XBOX360_JIT_SLOW_MS");
+        static const char *slow_env = test_env("XBOX360_JIT_SLOW_MS");
         const auto slow_from = slow_env ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (!job.region.runs.empty())
             if (jit::trace r = make_region(job.region, job.t, &left_out); !r.segments.empty()) {
@@ -3408,7 +3408,7 @@ void engine::adopt() {
 
 void engine::write_jobs() {
     const std::lock_guard rows(jobs_lock);
-    if (FILE *f = std::fopen(std::getenv("XBOX360_JIT_JOBS"), "w")) {
+    if (FILE *f = std::fopen(test_env("XBOX360_JIT_JOBS"), "w")) {
         for (const job_row &j : job_rows)
             std::fprintf(f, "%llx %llu %llu %llu %llu %llu %llu %u %u %u\n", static_cast<unsigned long long>(j.ea), static_cast<unsigned long long>(j.asked), static_cast<unsigned long long>(j.read),
                          static_cast<unsigned long long>(j.begun), static_cast<unsigned long long>(j.made), static_cast<unsigned long long>(j.attached), static_cast<unsigned long long>(j.published),
@@ -3465,7 +3465,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.rs_native = rs_at(&rs.native);
     L.rs_calls = rs_at(&rs.calls[0]);
     L.rs_count = rs_at(&rs.count);
-    if (const char *dc = std::getenv("XBOX360_DEVICE_CYCLES")) device_cycles = static_cast<u32>(std::strtoul(dc, nullptr, 10));
+    if (const char *dc = test_env("XBOX360_DEVICE_CYCLES")) device_cycles = static_cast<u32>(std::strtoul(dc, nullptr, 10));
     device_cycles = std::min<u32>(device_cycles, 4095);
     L.device_cycles = device_cycles;
     L.census = census && L.rs_native % 8 == 0 && L.rs_native < 32768 && jit::executions_offset() % 8 == 0 &&
@@ -3474,17 +3474,17 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.profile_pc = at(&c.profile_pc);
     L.irq_hint = at(&c.irq_hint);
     // XBOX360_JIT_EE_EXIT=1: native mtmsrd leaves at every EE set, as before the hint.
-    if (L.irq_hint >= 4096 || std::getenv("XBOX360_JIT_EE_EXIT")) L.irq_hint = 0;
+    if (L.irq_hint >= 4096 || test_env("XBOX360_JIT_EE_EXIT")) L.irq_hint = 0;
     // XBOX360_NO_SPIN_YIELD=1: native code never leaves at the spin hint.
     L.spin_yield = at(&c.spin_yield);
-    if (L.spin_yield >= 4096 || std::getenv("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
+    if (L.spin_yield >= 4096 || test_env("XBOX360_NO_SPIN_YIELD")) L.spin_yield = 0;
     // Noted only for the machine's real-time report (XBOX360_RT_STATS): without it the hints compile to nothing.
     L.smt_priority = test_env("XBOX360_RT_STATS") ? at(&c.smt_priority) : 0;
     if (L.smt_priority >= 4096) L.smt_priority = 0;
     L.leave = at(&c.leave_ask);
     // XBOX360_RETURN_NOTES=1: a return jumps to the code its call noted; =2: checked against the aperture too. Otherwise by the
     // aperture: the notes' code, ~50 bytes a call, cost a host of 4 MB L3 3% more cycles a picture in Tomb Raider than they saved.
-    if (const char *notes = std::getenv("XBOX360_RETURN_NOTES"); notes && notes[0] != '0' && jit::x64_tier() && jit::by_table_stub())
+    if (const char *notes = test_env("XBOX360_RETURN_NOTES"); notes && notes[0] != '0' && jit::x64_tier() && jit::by_table_stub())
         L.notes = at(&c.notes[0]), L.note_at = at(&c.note_at);
     L.profile = profile && L.profile_pc % 4 == 0 && L.profile_pc < 16384;
     if (profile && !L.profile) std::fprintf(stderr, "[ppc-jit] XBOX360_GUEST_PROFILE: core::profile_pc out of reach (%u)\n", L.profile_pc);
@@ -3508,7 +3508,7 @@ jit::layout make_layout(core &c, run_state &rs, bool guards, bool census, bool p
     L.go_mode = engine::go_mode_p();
     static_assert(sizeof(bool) == 1 && offsetof(run_state, fold_pc) == offsetof(run_state, fold) + 1 && offsetof(jit::mode_entry, fold_pc) == offsetof(jit::mode_entry, fold) + 1);
     if (engine::in_place() && L.guards && !L.census && L.srr0 && L.srr1 && L.hsrr0 && L.hsrr1 && L.vscr && L.hrmor_staged != ~0u && !c.hv_trace &&
-        !tlb_census_on.load(std::memory_order_relaxed) && !std::getenv("XBOX360_EXC_LOG") &&
+        !tlb_census_on.load(std::memory_order_relaxed) && !test_env("XBOX360_EXC_LOG") &&
         !(test_env("XBOX360_JIT_MODES") && test_env("XBOX360_JIT_MODES")[0] == '0'))
         L.modes = at(&c.modes);
     L.exit_ee = static_cast<u8>(exit_kind::ee), L.exit_interp = static_cast<u8>(exit_kind::interp);
@@ -3553,7 +3553,7 @@ u64 engine::run(core &c, u64 budget) {
     // The cached interpreter's kicks too (no JIT: x86-64 hosts, XBOX360_NO_JIT): its cells charge the run state's budget,
     // which a kick takes, so the chain leaves at its next block. Without it a kick armed event pages it has none of, and
     // a running thread saw its interrupt only when its chain ended by itself.
-    if (!g_jit_guards.kick_budget && (!jit || !std::getenv("XBOX360_JIT_KICK_PAGES"))) g_jit_guards.kick_budget = &engine::kick_budget;
+    if (!g_jit_guards.kick_budget && (!jit || !test_env("XBOX360_JIT_KICK_PAGES"))) g_jit_guards.kick_budget = &engine::kick_budget;
     g_jit_guards.describe = &engine::describe;
     if (jit && !jit_layout.ready) {
         jit_layout = make_layout(c, rs, guards_attached, census, profile);
@@ -3641,7 +3641,7 @@ u64 engine::run(core &c, u64 budget) {
         // Rule 4's test (XBOX360_JIT_UNMAP_EVERY=n): every nth chain the windows' mappings dropped,
         // so native accesses fault everywhere (with XBOX360_JIT_FAULT_SLOW_EVERY, some take the
         // slow path).
-        static const u64 unmap_every = std::getenv("XBOX360_JIT_UNMAP_EVERY") ? std::strtoull(std::getenv("XBOX360_JIT_UNMAP_EVERY"), nullptr, 10) : 0;
+        static const u64 unmap_every = test_env("XBOX360_JIT_UNMAP_EVERY") ? std::strtoull(test_env("XBOX360_JIT_UNMAP_EVERY"), nullptr, 10) : 0;
         static u64 chain_count = 0;
         if (unmap_every && ++chain_count % unmap_every == 0) {
             PPC::host_mmu::invalidate_all();
@@ -3843,14 +3843,14 @@ u64 engine::run(core &c, u64 budget) {
                         // Another context may still hold the CI's P: its next entry leaves once too.
                         if (b->cells) b->cells[0].p.entry.unused = HOT - 1;
                     } else if (b->native ? !b->wanted : !b->native_tried) {
-                        static const bool fragments = std::getenv("XBOX360_JIT_FRAGMENTS") != nullptr;
+                        static const bool fragments = test_env("XBOX360_JIT_FRAGMENTS") != nullptr;
                         if (auto covered = pending_cover.find(physical); !fragments && covered != pending_cover.end() && covered->second != store_key) {
                             // Inside a queued trace: hot again later, once that is in (it will not be entered then, mostly).
                             if (b->cells) b->cells[0].p.entry.unused = 0;
                             b->runs = first_runs;
                             ++stats.covered_waits;
                             static std::atomic<int> told{0};
-                            if (std::getenv("XBOX360_CI_WATCH") && (at & 0xffffffffull) == (std::strtoull(std::getenv("XBOX360_CI_WATCH"), nullptr, 16) & 0xffffffffull) &&
+                            if (test_env("XBOX360_CI_WATCH") && (at & 0xffffffffull) == (std::strtoull(test_env("XBOX360_CI_WATCH"), nullptr, 16) & 0xffffffffull) &&
                                 told.fetch_add(1) < 400) {
                                 size_t position = ~size_t{0}, length = 0;
                                 {
@@ -4008,7 +4008,7 @@ void engine::invalidate_page(u32 physical_page, gone why, u32 word) {
     // instructions it held: the traces through it from others are right as they are, and what is being compiled of it too. Dropping
     // those as well went on from page to page, through nearly all of a program at once where its traces are many (XBOX360_COVER_CHAIN=1:
     // so, a test's).
-    static const bool chain = std::getenv("XBOX360_COVER_CHAIN") && std::getenv("XBOX360_COVER_CHAIN")[0] == '1';
+    static const bool chain = test_env("XBOX360_COVER_CHAIN") && test_env("XBOX360_COVER_CHAIN")[0] == '1';
     const bool changed = chain || (why != gone::COVER && why != gone::MAPPING);
     if (chain) word = ~0u;
     built_pages[(physical_page >> 6) & ((1u << 14) - 1)].fetch_and(~(1ull << (physical_page & 63)), std::memory_order_acq_rel);
@@ -4159,12 +4159,12 @@ void engine::collect_first(size_t n) {
 
 // XBOX360_SLOW_DEMOTE=1: a device's access demoted after four slow accesses, as before rule 3.
 static bool slow_demote() {
-    static const bool on = std::getenv("XBOX360_SLOW_DEMOTE") != nullptr;
+    static const bool on = test_env("XBOX360_SLOW_DEMOTE") != nullptr;
     return on;
 }
 // XBOX360_DEMOTE_TRACE=1: each instruction demoted to an I/O cell printed (where, what, the address).
 static void demote_trace(const char *by, u32 at_physical, u32 word, u64 pc, u32 linear, bool write) {
-    static const bool on = std::getenv("XBOX360_DEMOTE_TRACE") != nullptr;
+    static const bool on = test_env("XBOX360_DEMOTE_TRACE") != nullptr;
     if (!on) return;
     const op_entry *e = decode(word);
     std::fprintf(stderr, "[demote] %s: pc %08llx (physical %08x) %08x %s, %s %08x\n", by, static_cast<unsigned long long>(pc), at_physical,
@@ -4225,12 +4225,12 @@ bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         const u64 key = (static_cast<u64>(write) << 63) | ((ea & ~0xfffull) & ~(1ull << 63)) | ((ea >> 63) << 62);
         if (stats.slow_pages.size() < 512 || stats.slow_pages.count(key)) ++stats.slow_pages[key];
         // XBOX360_FOLD_TRACE=n: the first n slow accesses above 4 GB, with the run state's fold flags.
-        static const long fold_trace = std::getenv("XBOX360_FOLD_TRACE") ? std::atol(std::getenv("XBOX360_FOLD_TRACE")) : 0;
+        static const long fold_trace = test_env("XBOX360_FOLD_TRACE") ? std::atol(test_env("XBOX360_FOLD_TRACE")) : 0;
         static long fold_traced = 0;
         // XBOX360_FOLD_TRACE_PC=pc: only that instruction's.
-        static const u64 fold_trace_pc = std::getenv("XBOX360_FOLD_TRACE_PC") ? std::strtoull(std::getenv("XBOX360_FOLD_TRACE_PC"), nullptr, 0) : ~0ull;
+        static const u64 fold_trace_pc = test_env("XBOX360_FOLD_TRACE_PC") ? std::strtoull(test_env("XBOX360_FOLD_TRACE_PC"), nullptr, 0) : ~0ull;
         // XBOX360_FOLD_TRACE_EVERY=n: every nth of them instead of the first (n traced at most still).
-        static const u64 fold_every = std::getenv("XBOX360_FOLD_TRACE_EVERY") ? std::strtoull(std::getenv("XBOX360_FOLD_TRACE_EVERY"), nullptr, 0) : 0;
+        static const u64 fold_every = test_env("XBOX360_FOLD_TRACE_EVERY") ? std::strtoull(test_env("XBOX360_FOLD_TRACE_EVERY"), nullptr, 0) : 0;
         static u64 fold_seen = 0;
         if (outside && fold_traced < fold_trace && (fold_trace_pc == ~0ull || fold_trace_pc == static_cast<u32>(b->ea + 4ull * instruction)) &&
             (!fold_every || ++fold_seen % fold_every == 0)) {
@@ -4308,7 +4308,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     // Rule 4's test (XBOX360_JIT_FAULT_SLOW_EVERY=n): every nth native fault takes the slow path
     // (the interpreter runs the instruction from its start), as a device's would: where an emitter
     // changed guest state before its access, the run leaves the CI's.
-    static const u64 slow_every = std::getenv("XBOX360_JIT_FAULT_SLOW_EVERY") ? std::strtoull(std::getenv("XBOX360_JIT_FAULT_SLOW_EVERY"), nullptr, 10) : 0;
+    static const u64 slow_every = test_env("XBOX360_JIT_FAULT_SLOW_EVERY") ? std::strtoull(test_env("XBOX360_JIT_FAULT_SLOW_EVERY"), nullptr, 10) : 0;
     static u64 fault_count = 0;
     const bool forced_slow = slow_every && ++fault_count % slow_every == 0;
     if (forced_slow) ++stats.forced_slow;
@@ -4322,7 +4322,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
     else ++stats.slow_refused;
     // XBOX360_JIT_REFUSED_LOG=n (a debugging aid): the first n native accesses that left for the interpreter, then one in 16384.
     {
-        static const u64 log_n = std::getenv("XBOX360_JIT_REFUSED_LOG") ? std::strtoull(std::getenv("XBOX360_JIT_REFUSED_LOG"), nullptr, 10) : 0;
+        static const u64 log_n = test_env("XBOX360_JIT_REFUSED_LOG") ? std::strtoull(test_env("XBOX360_JIT_REFUSED_LOG"), nullptr, 10) : 0;
         static std::atomic<u64> logged{0};
         if (const u64 at_count = log_n ? logged.fetch_add(1, std::memory_order_relaxed) : 1; log_n && (at_count < log_n || at_count % 16384 == 0)) {
             const jit::native_block::segment sg0 =
@@ -4351,7 +4351,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
             const u32 at_physical = sg.physical + 4 * instruction;
             fault_check = {c.regs.pc, linear, ram ? load_be32(ram + at_physical) : 0, write, true, false};
             // =12: the site's delivery made on the registers, kept, and undone for the interpreter's run.
-            static const bool full = std::getenv("XBOX360_FAULT_VERIFY")[0] == '1' && std::getenv("XBOX360_FAULT_VERIFY")[1] == '2';
+            static const bool full = test_env("XBOX360_FAULT_VERIFY")[0] == '1' && test_env("XBOX360_FAULT_VERIFY")[1] == '2';
             if (full && m.data_fault) {
                 const regs_t before = c.regs;
                 if (m.data_fault(m.opaque, c, linear, write)) fault_direct_regs = c.regs, fault_check.delivered = true;
@@ -4370,17 +4370,17 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         lock.unlock();
         // XBOX360_FAULT_DIRECT_SPIN_US=n (a test switch): the site's delivery held n us, as long as the interpreter's run with its
         // throw took (a timing race told from a semantic one).
-        static const u64 spin_us = std::getenv("XBOX360_FAULT_DIRECT_SPIN_US") ? std::strtoull(std::getenv("XBOX360_FAULT_DIRECT_SPIN_US"), nullptr, 10) : 0;
+        static const u64 spin_us = test_env("XBOX360_FAULT_DIRECT_SPIN_US") ? std::strtoull(test_env("XBOX360_FAULT_DIRECT_SPIN_US"), nullptr, 10) : 0;
         // XBOX360_FAULT_DIRECT_SPIN_WHERE=title or kernel: held only for faults at the title's code (0x82000000-0x8fffffff) or the rest.
         static const int spin_where = [] {
-            const char *w = std::getenv("XBOX360_FAULT_DIRECT_SPIN_WHERE");
+            const char *w = test_env("XBOX360_FAULT_DIRECT_SPIN_WHERE");
             return !w ? 0 : w[0] == 't' ? 1 : w[0] == 'k' ? 2 : 0;
         }();
         const bool title_pc = static_cast<u32>(c.regs.srr0) >= 0x82000000u && static_cast<u32>(c.regs.srr0) < 0x90000000u;
         // XBOX360_FAULT_DIRECT_FENCE=1 (a test switch): a full barrier where the site takes the interrupt, in place of a hold
         // (a store of this thread's, or one it saw, made visible to every core before its handler runs: a memory-order race told
         // from a timing one).
-        static const bool fence = std::getenv("XBOX360_FAULT_DIRECT_FENCE") != nullptr;
+        static const bool fence = test_env("XBOX360_FAULT_DIRECT_FENCE") != nullptr;
         if (fence) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__aarch64__)
@@ -4389,7 +4389,7 @@ bool engine::native_fault(u32 linear, bool write, bool outside, const u64 *gprs,
         }
         // XBOX360_FAULT_DIRECT_SPIN_EA=lo-hi (hex): held only for faults whose address is in [lo, hi).
         static const std::pair<u32, u32> spin_ea = [] {
-            const char *v = std::getenv("XBOX360_FAULT_DIRECT_SPIN_EA");
+            const char *v = test_env("XBOX360_FAULT_DIRECT_SPIN_EA");
             char *end{};
             const u32 lo = v ? static_cast<u32>(std::strtoull(v, &end, 16)) : 0;
             return v && *end == '-' ? std::pair<u32, u32>{lo, static_cast<u32>(std::strtoull(end + 1, nullptr, 16))} : std::pair<u32, u32>{0, ~0u};
@@ -4470,12 +4470,12 @@ void engine::dump_native_map(const char *path) {
     }
     // XBOX360_JIT_MAP_CODE=ea[,ea...]: those blocks' code too, as path.EA.bin; =all: every block's, one after another in
     // the map's order, as path.code.bin.
-    const char *code_of = std::getenv("XBOX360_JIT_MAP_CODE");
+    const char *code_of = test_env("XBOX360_JIT_MAP_CODE");
     const std::lock_guard held(lock);
     FILE *all = nullptr;
     if (code_of && !std::strcmp(code_of, "all")) all = std::fopen((std::string(path) + ".code.bin").c_str(), "wb");
     // XBOX360_JIT_MAP_SEGMENTS=1: every block's segments (address, place in RAM, instructions) as path.segments, to count copies.
-    FILE *segments = std::getenv("XBOX360_JIT_MAP_SEGMENTS") ? std::fopen((std::string(path) + ".segments").c_str(), "w") : nullptr;
+    FILE *segments = test_env("XBOX360_JIT_MAP_SEGMENTS") ? std::fopen((std::string(path) + ".segments").c_str(), "w") : nullptr;
     for (const auto &[code, nb] : by_code) {
         if (all) std::fwrite(nb->code, 1, nb->code_bytes, all);
         if (segments)
