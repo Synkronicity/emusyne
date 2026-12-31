@@ -1,6 +1,6 @@
 // An Xbox 360 built for an install (xbox360_setup.h, xbox360_console_setup.h): a seed's keyvault is the one
-// tools/x360_nand.py makes for it, and, where EMUSYNE_X360_PACKAGE names J-Runner with Extras' zip (V3.4.0
-// r8), the whole console is byte for byte the one tools/x360_inputs.py makes.
+// tools/x360_nand.py makes for it, and, where EMUSYNE_X360_PACKAGE names J-Runner with Extras' zip (or its
+// folder), the whole console is byte for byte the one tools/x360_inputs.py makes.
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -49,8 +49,10 @@ int main() {
     // A package with nothing in it says which file it wanted first.
     setup::console_files none;
     const std::string refused = setup::build([](std::string_view, setup::bytes &) { return false; }, 5, none);
-    check(refused.find("xeBuild/options.ini") != std::string::npos, "an empty package names the file it lacks");
-    check(!setup::known_package(std::vector<u8>(64)), "64 zero bytes are not the package");
+    check(refused.find("no xeBuild/common/cb_1888.bin") != std::string::npos, "an empty package names the file it lacks");
+    // A file that is not the known one is named, and nothing is built from it.
+    const std::string other = setup::build([](std::string_view, setup::bytes &out) { out.assign(0x400, 0); return true; }, 5, none);
+    check(other.find("xeBuild/common/cb_1888.bin is not the file") != std::string::npos, "a file of another content is refused by name");
 
     const char *package = std::getenv("EMUSYNE_X360_PACKAGE");
     if (!package || !package[0]) {

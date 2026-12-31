@@ -13,6 +13,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
+fs::path utf8_path(const std::string &path) { return fs::path(std::u8string(path.begin(), path.end())); }
+
 bool read_file(const fs::path &path, std::vector<u8> &out) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return false;
@@ -28,28 +30,23 @@ bool write_file(const fs::path &path, const void *data, size_t size) {
 
 } // namespace
 
-bool install(const std::string &zip_path, const std::string &folder, const options &wanted, std::string &error) {
-    const fs::path into = fs::path(folder);
+bool install(const std::string &package_path, const std::string &folder, const options &wanted, std::string &error) {
+    const fs::path into = utf8_path(folder), from = utf8_path(package_path);
     std::error_code ec;
     if (fs::exists(into / "nand.bin", ec)) {
-        error = "there is a console here already (" + (into / "nand.bin").string() + "); it is left as it is";
+        error = "there is a console here already (" + folder + "/nand.bin); it is left as it is";
         return false;
     }
+    // The package: a zip, or the folder one was unpacked into.
     std::vector<u8> zip;
-    if (!read_file(zip_path, zip)) {
-        error = zip_path + " could not be read";
-        return false;
-    }
-    if (!wanted.any_version && !XBOX360::setup::known_package(zip)) {
-        error = zip_path + " is not J-Runner-with-Extras.zip, release V3.4.0 r8";
-        return false;
-    }
     mz_zip_archive archive{};
-    if (!mz_zip_reader_init_mem(&archive, zip.data(), zip.size(), 0)) {
-        error = zip_path + " is not a zip file";
+    const bool unpacked = fs::is_directory(from, ec);
+    if (!unpacked && (!read_file(from, zip) || !mz_zip_reader_init_mem(&archive, zip.data(), zip.size(), 0))) {
+        error = package_path + " is not a zip file or a folder";
         return false;
     }
     const XBOX360::setup::package_reader reader = [&](std::string_view path, XBOX360::setup::bytes &out) {
+        if (unpacked) return read_file(from / utf8_path(std::string(path)), out);
         const int index = mz_zip_reader_locate_file(&archive, std::string(path).c_str(), nullptr, MZ_ZIP_FLAG_CASE_SENSITIVE);
         mz_zip_archive_file_stat stat{};
         if (index < 0 || !mz_zip_reader_file_stat(&archive, static_cast<mz_uint>(index), &stat)) return false;
@@ -69,8 +66,8 @@ bool install(const std::string &zip_path, const std::string &folder, const optio
         }
     }
     XBOX360::setup::console_files console;
-    error = XBOX360::setup::build(reader, seed, console);
-    mz_zip_reader_end(&archive);
+    error = XBOX360::setup::build(reader, seed, console, wanted.any_version);
+    if (!unpacked) mz_zip_reader_end(&archive);
     if (!error.empty()) return false;
 
     fs::create_directories(into, ec);
@@ -82,7 +79,7 @@ bool install(const std::string &zip_path, const std::string &folder, const optio
         !write_file(into / "fuses.bin", console.fuses.data(), console.fuses.size()) ||
         !write_file(into / "nand.bin", console.nand.data(), console.nand.size())) {
         fs::remove(into / "nand.bin", ec);
-        error = "the console's files could not be written into " + into.string();
+        error = "the console's files could not be written into " + folder;
         return false;
     }
     return true;

@@ -657,28 +657,39 @@ std::string lower(std::string text) {
     return text;
 }
 
-// The names xeBuild's list for a version keeps in the flash: its [flashfs] and [security]
-// sections, a name a line up to a comma.
-std::set<std::string> flash_list(const bytes &ini) {
-    std::set<std::string> kept;
-    std::string section;
-    const std::string text(ini.begin(), ini.end());
-    const std::string_view blank = " \t\r\n\v\f";
-    for (size_t at = 0; at < text.size();) {
-        const size_t end = std::min(text.find('\n', at), text.size());
-        std::string line = text.substr(at, end - at);
-        at = end + 1;
-        line.erase(0, std::min(line.find_first_not_of(blank), line.size()));
-        line.erase(line.find_last_not_of(blank) + 1);
-        if (line.starts_with('[')) {
-            line.erase(0, std::min(line.find_first_not_of("[]"), line.size()));
-            line.erase(line.find_last_not_of("[]") + 1);
-            section = lower(line);
-        } else if (!line.empty() && (section == "flashfs" || section == "security") && !line.starts_with("..")) {
-            kept.insert(lower(line.substr(0, line.find(','))));
-        }
-    }
-    return kept;
+// The update's flash files a 17559 console keeps, lower case: xeBuild's list for the version (the
+// [flashfs] and [security] sections of its 17559/xl_both/_jtag.ini).
+constexpr std::string_view FLASH_FILES[] = {
+    "aac.xexp", "bootanim.xex", "createprofile.xex", "crl.bin", "dae.bin", "dash.xex", "deviceselector.xex",
+    "extended.bin", "gamerprofile.xex", "hud.xex", "huduiskin.xex", "mfgbootlauncher.xex", "minimediaplayer.xex",
+    "nomni.xexp", "nomnifwk.xexp", "nomnifwm.xexp", "secdata.bin", "segoexbox-light.xtt", "signin.xex",
+    "updater.xex", "vk.xex", "xam.xex", "xenonclatin.xtt", "xenonclatin.xttp", "xenonjklatin.xtt",
+    "xenonjklatin.xttp", "ximecore.xex", "ximedic.xex", "ximedic.xexp"};
+
+// The package's files a console is built from, each by its SHA-256 in release V3.4.0 r8.
+struct package_file {
+    const char *path, *sha256;
+};
+constexpr package_file CB_LAUNCH{"xeBuild/common/cb_1888.bin", "743ceb0429006cdb1373f5c55ac7a2e4cac24674ef6c0f0ebe55cacb4d406204"};
+constexpr package_file CB_A{"xeBuild/common/cba_1942.bin", "c14f8556bf1b5fe82bc784bb42f893cd6012dd87fc4487aafb971877d69c02c0"};
+constexpr package_file CB_B{"xeBuild/common/cbb_1942.bin", "8a3bcb37e4f0129a93f0af8a3dd707b810df5bddd57c34ac24aa7e6a8805b43c"};
+constexpr package_file CD{"xeBuild/common/cd_1942.bin", "63810074cac8271d9bd1b630028000341c77482d8578ee222f806626d51d4c62"};
+constexpr package_file JTAG{"common/xell-images/jtag/xenon.bin", "f10761238bbdbf835d0bba7c08b3713c1e7daef2a8f967efde86a8f7a8bec89a"};
+constexpr package_file SMC_CONFIG{"xeBuild/Donor Files/smc_config/Xenon.bin", "13eed73742e4c082aa263b227927ffea3feed73664be063b756c323f577e33e5"};
+constexpr package_file UPDATE{"xeBuild/17559/su20076000_00000000", "8119312192ad3ac41345336c6302a97bc471af2ab6689f04ffe92e9e07bc7c45"};
+// The files an update's patches (.xexp, .xttp) apply to, which it does not carry: xeBuild keeps copies.
+constexpr package_file PATCH_BASES[] = {
+    {"xeBuild/common/ximedic.xex", "d677bd35349c9567e12fd9099fb8803301e2a6f9d9cb21c619feea89e6a7e24e"},
+    {"xeBuild/common/xenonclatin.xtt", "977bbe13d5545d300e57dacf9dff492476452f50880ef3868d3aa308d041187d"},
+    {"xeBuild/common/xenonjklatin.xtt", "9f20409bbe22ca92d483c24aa0930ac8ec761712c16d00c477f145071e707425"}};
+// The boot ROM's key, as xeBuild/options.ini gives it (a settings file, so the key is what is known).
+constexpr char KEY_1BL_SHA256[] = "d59238767d1bde5b98c35c6bb48a4f5a48fc7e0d2d187a0715b897aa86af8bc1";
+
+std::string sha256_hex(std::span<const u8> data) {
+    std::string text;
+    constexpr char digits[] = "0123456789abcdef";
+    for (const u8 b : sha256(data)) text += digits[b >> 4], text += digits[b & 0xf];
+    return text;
 }
 
 // The flash file system (Free60's NAND_File_System): files in whole 16 KiB blocks from
@@ -761,14 +772,6 @@ bool options_key(const bytes &ini, bytes &key) {
 
 } // namespace
 
-bool known_package(std::span<const u8> zip) {
-    // J-Runner-with-Extras.zip of release V3.4.0 r8.
-    constexpr std::array<u8, 32> release{0xe8, 0xb0, 0x1b, 0x60, 0x82, 0x7f, 0x30, 0x12, 0xf4, 0xc3, 0xd7,
-                                         0xa5, 0xe6, 0xdc, 0x7f, 0x09, 0xdc, 0xe3, 0xbd, 0x02, 0x8e, 0xae,
-                                         0x67, 0xac, 0x34, 0xca, 0x8e, 0x1e, 0xfe, 0x81, 0x94, 0x1b};
-    return sha256(zip) == release;
-}
-
 bytes keyvault(u64 seed) {
     python_random rng(seed);
     bytes kv(KV_BYTES);
@@ -802,24 +805,25 @@ bytes keyvault(u64 seed) {
     return kv;
 }
 
-std::string build(const package_reader &package, u64 seed, console_files &out) {
-    std::string missing;
-    const auto file = [&](std::string_view path) {
+std::string build(const package_reader &package, u64 seed, console_files &out, bool unknown_files) {
+    std::string problem;
+    const auto file = [&](const package_file &wanted) {
         bytes data;
-        if (!package(path, data) && missing.empty()) missing = path;
+        if (!problem.empty()) return data;
+        if (!package(wanted.path, data)) problem = std::string("the package has no ") + wanted.path;
+        else if (!unknown_files && sha256_hex(data) != wanted.sha256)
+            problem = std::string("the package's ") + wanted.path + " is not the file this was written for";
         return data;
     };
-    const bytes options = file("xeBuild/options.ini"), cb_launch = file("xeBuild/common/cb_1888.bin"),
-                cb_a = file("xeBuild/common/cba_1942.bin"), cb_b_file = file("xeBuild/common/cbb_1942.bin"),
-                cd_file = file("xeBuild/common/cd_1942.bin"), jtag = file("common/xell-images/jtag/xenon.bin"),
-                smc_config = file("xeBuild/Donor Files/smc_config/Xenon.bin"),
-                update = file("xeBuild/17559/su20076000_00000000"), list = file("xeBuild/17559/xl_both/_jtag.ini");
-    // The files an update's patches (.xexp, .xttp) apply to, which it does not carry: xeBuild keeps copies.
+    const bytes cb_launch = file(CB_LAUNCH), cb_a = file(CB_A), cb_b_file = file(CB_B), cd_file = file(CD), jtag = file(JTAG),
+                smc_config = file(SMC_CONFIG), update = file(UPDATE);
     std::map<std::string, bytes> patch_bases;
-    for (const char *base : {"ximedic.xex", "xenonclatin.xtt", "xenonjklatin.xtt"})
-        patch_bases[base] = file(std::string("xeBuild/common/") + base);
-    if (!missing.empty()) return "the package has no " + missing + ": is it J-Runner with Extras V3.4.0 r8?";
+    for (const package_file &base : PATCH_BASES) patch_bases[std::string(base.path).substr(std::strlen("xeBuild/common/"))] = file(base);
+    bytes options;
+    if (problem.empty() && !package("xeBuild/options.ini", options)) problem = "the package has no xeBuild/options.ini";
+    if (!problem.empty()) return problem + ": is it J-Runner with Extras (V3.4.0 r8)?";
     if (!options_key(options, out.key_1bl)) return "the package's xeBuild/options.ini has no 1blkey line";
+    if (!unknown_files && sha256_hex(out.key_1bl) != KEY_1BL_SHA256) return "the package's xeBuild/options.ini does not hold the boot ROM's key";
     const std::span<const u8> key_1bl = out.key_1bl;
     for (const bytes *stage : {&cb_launch, &cb_a, &cb_b_file, &cd_file})
         if (stage->size() < 0x3c0 || stage->size() % 16) return "one of the package's boot loaders is not a boot loader";
@@ -947,7 +951,7 @@ std::string build(const package_reader &package, u64 seed, console_files &out) {
     for (u32 b = slot / SMALL_BLOCK; b < (slot + UPDATE_SLOTS) / SMALL_BLOCK; ++b) reserved.push_back(b);
     // The update's flash files ($flash_NAME as NAME, crl.bin, dae.bin) that xeBuild's list for the
     // version keeps, and the files its patches apply to.
-    const std::set<std::string> kept = flash_list(list);
+    const std::set<std::string_view> kept(std::begin(FLASH_FILES), std::end(FLASH_FILES));
     std::map<std::string, bytes> files;
     for (auto &[name, body] : packed) {
         const std::string leaf = name.starts_with("$flash_") ? name.substr(7) : name == "crl.bin" || name == "dae.bin" ? name : "";

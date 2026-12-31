@@ -167,7 +167,8 @@ int main(int argc, char **argv)
         }
         std::string error;
         if (paths.size() != 2) {
-            std::fprintf(stderr, "usage: %s --x360-setup J-Runner-with-Extras.zip FOLDER [--seed N] [--any-version]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s --x360-setup PACKAGE FOLDER [--seed N] [--any-version]; PACKAGE is "
+                                 "J-Runner-with-Extras.zip or the folder it was unpacked into\n", argv[0]);
             return 2;
         }
         if (!xbox360_console_setup::install(paths[0], paths[1], wanted, error)) {
