@@ -1965,8 +1965,9 @@ void core::free_stop() {
             std::fprintf(stderr, "[xbox360] the clock's %s: %llu, %.3f ms late on average, %llu over 1 ms, %llu over 5 ms, the worst %.2f ms (frame %llu)\n", what,
                          static_cast<unsigned long long>(l.count), l.total / 3.2e6 / l.count, static_cast<unsigned long long>(l.over_1ms),
                          static_cast<unsigned long long>(l.over_5ms), l.worst / 3.2e6, static_cast<unsigned long long>(l.worst_frame));
-    std::fprintf(stderr, "[xbox360] vertical blanks raised with the last one not acknowledged yet: %llu; interrupts taken in the middle of a wait for the GPU: %llu\n",
-                 static_cast<unsigned long long>(xenos_gpu.vblanks_unseen), static_cast<unsigned long long>(gave_way.load()));
+    std::fprintf(stderr, "[xbox360] vertical blanks raised with the last one not acknowledged yet: %llu; interrupts taken in the middle of a wait for the GPU: %llu; "
+                         "display events sent while another thread held the machine's lock: %llu\n",
+                 static_cast<unsigned long long>(xenos_gpu.vblanks_unseen), static_cast<unsigned long long>(gave_way.load()), static_cast<unsigned long long>(blanks_ahead));
     if (const u64 n = turns_passed.load())
         std::fprintf(stderr, "[xbox360] waits for the GPU's copies that gave the core's turn to its other thread: %llu, ms parked by thread %.0f %.0f %.0f %.0f %.0f %.0f\n",
                      static_cast<unsigned long long>(n), take_park_ticks[0] * 1e3 / host_clock.counter_hz, take_park_ticks[1] * 1e3 / host_clock.counter_hz,
@@ -3817,14 +3818,16 @@ void core::note_flip(u32 address, bool changed, bool resolve) {
 }
 
 // The display's events due at the timeline's time (gpu_thread: on the clock's thread, as each comes, none behind the GPU).
-bool core::clock_display() {
+bool core::clock_display(bool ahead) {
     const u64 before = xenos_gpu.vblanks, unseen = xenos_gpu.vblanks_unseen;
     char why[200];
-    if (!xenos_gpu.display_events(machine_cycles, why, sizeof why)) {
+    if (!xenos_gpu.display_events(ahead ? rt_machine_at(host_clock.counter()) : machine_cycles, why, sizeof why, ahead)) {
+        if (ahead) return false; // (nothing fails there: the timeline's own event says it)
         cpu().stop("%s", why);
         return false;
     }
     if (xenos_gpu.vblanks != before) {
+        blanks_ahead += ahead;
         const u64 real = rt_machine_at(host_clock.counter());
         // The field this blank leads into: when its picture is to be seen, the grid the window paces to.
         if (auto *grid = xenos_gpu.cp.renderer.field_due) {
@@ -3851,6 +3854,19 @@ bool core::clock_display() {
                          static_cast<unsigned long long>(frames));
         }
         if (log) std::fprintf(stderr, "[vblank] %llu due %.5f out %.5f\n", static_cast<unsigned long long>(xenos_gpu.vblanks), xenos_gpu.vblank_at / 3.2e6, real / 3.2e6);
+        static const bool trail = log && test_env("XBOX360_VBLANK_LOG")[0] == '2';
+        if (trail && real > xenos_gpu.vblank_at + CLOCK_PERIOD) {
+            const blank_trail &b = blank_trail_now;
+            const u64 due = rt_counter_at(xenos_gpu.vblank_at), now = host_clock.counter();
+            const auto ms = [&](u64 at) { return (static_cast<double>(at) - static_cast<double>(due)) * 1e3 / static_cast<double>(host_clock.counter_hz); };
+            std::fprintf(stderr, "[late blank] %llu frame %llu: out %.2f ms late; the device thread: asked to wake at %+.2f ms, its step before did other work "
+                                 "from %+.2f to %+.2f, it rose at %+.2f, had the machine's lock at %+.2f (the holder before: %d, where %u), raised the blank at %+.2f\n",
+                         static_cast<unsigned long long>(xenos_gpu.vblanks), static_cast<unsigned long long>(frames), ms(now), b.asked ? ms(b.asked) : 0.0, ms(b.tail_from),
+                         ms(b.tail_to), ms(b.rose), ms(b.got), b.owner, b.owner_where, ms(now));
+            std::fprintf(stderr, "[late blank]   that other work: late interrupts to %+.2f, the round's waits to %+.2f, audio to %+.2f, the dropped blocks to %+.2f; "
+                                 "the lock's holder took it at code %llx (this function at %llx)\n", ms(b.tail_parts[0]), ms(b.tail_parts[1]), ms(b.tail_parts[2]), ms(b.tail_to),
+                         static_cast<unsigned long long>(b.owner_pc), static_cast<unsigned long long>(reinterpret_cast<u64>(+[] {})));
+        }
     }
     return true;
 }
@@ -3860,6 +3876,9 @@ bool core::clock_display() {
 // audio's millisecond where no idle thread took it within 2 ms, the dropped blocks freed. `until`:
 // the host counter at its next event (0: the frame's end reached, asleep until run_free's next).
 bool core::device_timeline_step(u64 &until) {
+    // XBOX360_VBLANK_LOG=2: this thread's steps noted for a late vertical blank's line (clock_display).
+    static const bool blank_trail = test_env("XBOX360_VBLANK_LOG") && test_env("XBOX360_VBLANK_LOG")[0] == '2';
+    blank_trail_now.on = blank_trail;
     free_where[DEVICE].store(4, std::memory_order_relaxed);
     const u64 frame_end = free_end.load(std::memory_order_acquire);
     const u64 end = clock_runs_on && !free_hold.load(std::memory_order_acquire) ? frame_end + CLOCK_PAST : frame_end;
@@ -3869,9 +3888,22 @@ bool core::device_timeline_step(u64 &until) {
     {
         const u64 rose = host_clock.counter();
         const int owner = mutex_owner.load(std::memory_order_relaxed);
-        const machine_guard guard(*this);
+        if (blank_trail) blank_trail_now.owner_pc = machine_mutex.taken_pc;
+        // The display's events are under its own lock, not the machine's: one whose time comes while another thread holds the
+        // machine's (a device's write, a change of the memory map: 14 and 20 ms each at a game's start) goes out from here, at
+        // its time, its interrupt raised as the command processor raises its own. XBOX360_BLANKS_AHEAD=0 (a test switch): not.
+        static const bool ahead_on = !(test_env("XBOX360_BLANKS_AHEAD") && test_env("XBOX360_BLANKS_AHEAD")[0] == '0');
+        bool ahead_ok = gpu_thread && real_time && ahead_on;
+        const machine_guard guard(*this, [&] {
+            if (ahead_ok && rt_machine_at(host_clock.counter()) >= xenos_gpu.display_due.load(std::memory_order_relaxed)) ahead_ok = clock_display(true);
+        });
         {
-            const u64 real = rt_machine_at(rose), got = rt_machine_at(host_clock.counter()), due = (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD;
+            const u64 got_at = host_clock.counter();
+            if (blank_trail) {
+                blank_trail_now.rose = rose, blank_trail_now.got = got_at, blank_trail_now.owner = owner;
+                blank_trail_now.owner_where = owner >= 0 && owner < static_cast<int>(HOST_THREADS) ? free_where[static_cast<u32>(owner)].load(std::memory_order_relaxed) : 0;
+            }
+            const u64 real = rt_machine_at(rose), got = rt_machine_at(got_at), due = (machine_cycles / CLOCK_PERIOD + 1) * CLOCK_PERIOD;
             if (real >= due) late_rise.note(real - due, frames);
             late_lock.note(got > real ? got - real : 0, frames);
             if (got > real + CLOCK_PERIOD) ++late_lock_owner[owner >= 0 && owner < static_cast<int>(THREADS) ? static_cast<u32>(owner) : THREADS];
@@ -3898,13 +3930,18 @@ bool core::device_timeline_step(u64 &until) {
     const u64 reached = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire);
     if (!ok || (reached >= frame_end && (began < frame_end || !clock_runs_on))) free_wake(0);
     if (!ok) return false;
+    if (blank_trail) blank_trail_now.tail_from = host_clock.counter();
     late_interrupts();
+    if (blank_trail) blank_trail_now.tail_parts[0] = host_clock.counter();
     wait_round();
+    if (blank_trail) blank_trail_now.tail_parts[1] = host_clock.counter();
     until = std::atomic_ref<u64>(machine_cycles).load(std::memory_order_acquire) >= end ? 0 : std::max<u64>(rt_counter_at(event), 1);
     free_where[DEVICE].store(11, std::memory_order_relaxed);
     if (audio_queued.load(std::memory_order_acquire) && host_clock.counter() - audio_queued_at > host_clock.counter_hz / 500) audio_work(true);
+    if (blank_trail) blank_trail_now.tail_parts[2] = host_clock.counter();
     free_where[DEVICE].store(5, std::memory_order_relaxed);
     free_collect();
+    if (blank_trail) blank_trail_now.asked = until, blank_trail_now.tail_to = host_clock.counter();
     return true;
 }
 
@@ -4058,7 +4095,9 @@ bool core::advance_machine(u64 step) {
     if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
     const u64 before = machine_cycles;
     std::atomic_ref<u64>(machine_cycles).store(before + step, std::memory_order_release);
+    if (blank_trail_now.on) blank_trail_now.step_marks[0] = host_clock.counter();
     if (disc_came.load(std::memory_order_relaxed) && disc_came.exchange(false, std::memory_order_acquire)) disc_data_came();
+    if (blank_trail_now.on) blank_trail_now.step_marks[1] = host_clock.counter();
     // XBOX360_SATA_DELAY_US: a held transfer whose time has come moves now.
     for (u32 n = 0; n < 2; ++n)
         if (sata_delay &d = sata_delays[n]; d.due && !d.released && machine_cycles >= d.due) {
@@ -4067,6 +4106,7 @@ bool core::advance_machine(u64 step) {
         }
     for (u32 n = 0; n < 2; ++n)
         if (const u64 due = sata_lines[n].due; due && machine_cycles >= due) sata_answer(n);
+    if (blank_trail_now.on) blank_trail_now.step_marks[2] = host_clock.counter();
     // The SMC's clock interrupt, each millisecond of machine time (smc.h).
     if (machine_cycles / CLOCK_PERIOD != before / CLOCK_PERIOD) {
         // XBOX360_CLOCK_OWED=0: the milliseconds of a late step lost but one, as before 2026-12-15.
@@ -4090,6 +4130,16 @@ bool core::advance_machine(u64 step) {
     // The GPU's steps, under its lock: the millisecond's tick, the display's vertical blank and line
     // compare after they fall, a ring held by a WAIT_REG_MEM polled (GPU::core::WAIT_POLL). The
     // fixed clock takes them here, in that order, so every step is exact.
+    if (blank_trail_now.on) {
+        // XBOX360_VBLANK_LOG=2: a step of the timeline that took over a millisecond, and which part of it.
+        const u64 now = host_clock.counter();
+        blank_trail_now.step_marks[3] = now;
+        const auto ms = [&](u64 a, u64 b) { return static_cast<double>(b - a) * 1e3 / static_cast<double>(host_clock.counter_hz); };
+        const u64 *k = blank_trail_now.step_marks;
+        if (now - k[0] > host_clock.counter_hz / 1000)
+            std::fprintf(stderr, "[long step] frame %llu: %.2f ms: the disc's data %.2f, the drives' transfers %.2f, the millisecond's work (clock, USB, audio queued, patches) %.2f\n",
+                         static_cast<unsigned long long>(frames), ms(k[0], now), ms(k[0], k[1]), ms(k[1], k[2]), ms(k[2], now));
+    }
     const bool poll_crossed = machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL;
     const bool display_now = machine_cycles >= xenos_gpu.display_due;
     // Free running, all of them after the timeline's steps, with the machine's lock let go

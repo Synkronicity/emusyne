@@ -188,7 +188,9 @@ struct core {
     // The vertical blanks raised, the machine time the last was due at (frame_origin + n periods + its line's offset), and
     // those that fell together with a later one (two due between two looks: one interrupt for both).
     u64 vblanks{}, vblank_at{}, vblanks_merged{}, vblanks_unseen{}; // unseen: raised with the last not acknowledged yet
-    bool display_events(u64 now, char *why, size_t why_size);
+    // `ahead`: by the machine's timeline thread before it has the machine's lock (the GPU's clock and the renderer's loss left to
+    // its next event in turn).
+    bool display_events(u64 now, char *why, size_t why_size, bool ahead = false);
     [[nodiscard]] bool crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const;
     // The field a flip at `now` is for: the one whose hard deadline (halfway through its active scanout) is the next to come,
     // so begun already where the flip is late for it. False before a mode is set.

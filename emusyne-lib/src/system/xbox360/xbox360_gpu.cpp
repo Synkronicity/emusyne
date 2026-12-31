@@ -144,8 +144,8 @@ bool core::crtc_lines(u64 &lines, u64 &first_active, u64 &blank_start) const {
 // Its interrupt where D1MODE_INT_MASK bit 4. The 1888 kernel's graphics DPC (0x8009DB88) starts
 // each processor's system time slice from it (0x8005E8A0). Both are taken at the end of the slice
 // they fall in (1024 cycles; a parallel quantum, 65,536): the board asks at display_due.
-bool core::display_events(u64 now, char *why, size_t why_size) {
-    clock = now;
+bool core::display_events(u64 now, char *why, size_t why_size, bool ahead) {
+    if (!ahead) clock = now;
     // The events under the display's lock; their interrupts raised after it is let go.
     bool vblank_raise = false, vline_raise = false, blank = false;
     {
@@ -188,7 +188,7 @@ bool core::display_events(u64 now, char *why, size_t why_size) {
         return graphics_interrupt(machine, why, why_size);
     };
     // The host GPU's device lost: the machine stops, at a vertical blank, with the renderer's word for it.
-    if (blank && cp.renderer.lost && cp.renderer.lost(cp.renderer.context, why, why_size)) return false;
+    if (blank && !ahead && cp.renderer.lost && cp.renderer.lost(cp.renderer.context, why, why_size)) return false;
     if (vblank_raise && !raise("vertical blank")) return false;
     if (vline_raise && !raise("line compare")) return false;
     return true;
