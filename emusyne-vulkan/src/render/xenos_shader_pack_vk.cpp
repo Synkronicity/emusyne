@@ -876,7 +876,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             p = ps ? renderer.make_pipeline(j.r, vs, ps, j.pass, j.unblended, cache_for(which))
                    : VK_NULL_HANDLE;
             if (own) vkDestroyShaderModule(renderer.device, ps, nullptr);
-            // The driver has compiled the program: a draw's pipeline with it is some ms from now on, whatever its state.
+            // The driver has compiled the program: a draw's pipeline with it is some ms from now on, in a state with as many targets.
             if (j.warms) {
                 if (p) vkDestroyPipeline(renderer.device, p, nullptr);
                 const auto end = clock_type::now();
@@ -890,6 +890,11 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                     wall_stamp(stamp);
                     std::fprintf(stderr, "[xenos ahead] %s %.1f ms thread %zu ps %016llx, %u threads on such jobs, %zu more queued\n", stamp, nanoseconds(end - start) / 1e6, which,
                                  static_cast<unsigned long long>(j.r.ps), spare_running, warming);
+                    std::fprintf(stderr, "[xenos made] %s warm ps %016llx module %016llx beside %016llx: %u interpolators, gen %u, flags %x, targets %x %x %x %x, msaa %u, mask %x\n", stamp,
+                                 static_cast<unsigned long long>(j.r.ps),
+                                 static_cast<unsigned long long>(module_key(j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards)),
+                                 static_cast<unsigned long long>(module_key(j.r.vs, j.r.prim == 8, 0, j.r.depth_export & GUARDS_KNOWN, {}, j.r.vs_guards)), j.r.interpolators, j.r.param_gen,
+                                 j.r.depth_export, j.r.color[0], j.r.color[1], j.r.color[2], j.r.color[3], j.r.msaa, j.r.mask);
                 }
                 if (j.spare) --spare_running;
                 finished = end;
@@ -909,6 +914,12 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                          "%zu more wait\n", stamp, nanoseconds(end - start) / 1e6, which, j.interp ? "state" : j.ahead ? "ahead" : "found",
                          static_cast<unsigned long long>(j.r.vs), words(j.r.vs), static_cast<unsigned long long>(j.r.ps), words(j.r.ps),
                          nanoseconds(start - j.asked) / 1e6, static_cast<unsigned long long>(j.weight), static_cast<unsigned long long>(j.drawn), pending.size());
+            if (!j.interp && j.which == WHOLE)
+                std::fprintf(stderr, "[xenos made] %s %s ps %016llx module %016llx beside %016llx: %u interpolators, gen %u, flags %x, targets %x %x %x %x, msaa %u, mask %x\n", stamp,
+                             j.ahead ? "ahead" : "found", static_cast<unsigned long long>(j.r.ps),
+                             static_cast<unsigned long long>(module_key(j.r.ps, j.r.interpolators, j.r.param_gen, j.r.depth_export, j.r.fetches, j.r.ps_guards)),
+                             static_cast<unsigned long long>(module_key(j.r.vs, j.r.prim == 8, 0, j.r.depth_export & GUARDS_KNOWN, {}, j.r.vs_guards)), j.r.interpolators, j.r.param_gen,
+                             j.r.depth_export, j.r.color[0], j.r.color[1], j.r.color[2], j.r.color[3], j.r.msaa, j.r.mask);
         }
         bool opened = false; // the last of the states an opening pack built ahead: their cache saved now, not only at the end
         {
@@ -1782,6 +1793,7 @@ void xenos_renderer::note_long_state(const recipe &r, u32 outputs) {
     state.ps = state.vs = 0, state.interpolators = state.param_gen = 0, state.depth_export = 0;
     if (!long_states_of[r.color[1] != 0].best) early.fresh.store(true, std::memory_order_release); // (those that waited for one)
     const u64 key = state.key();
+    targets_most = std::max<u32>(targets_most, (r.color[0] != 0) + (r.color[1] != 0) + (r.color[2] != 0) + (r.color[3] != 0));
     for (long_states *of : {&long_states_of[r.color[1] != 0], &states_writing[std::clamp<u32>(outputs, 1, 4) - 1]}) {
         auto &[times, like] = of->seen.try_emplace(key, 0u, r).first->second;
         if (++times >= (of->seen.count(of->best) ? of->seen[of->best].first : 0)) of->best = key;
@@ -2043,15 +2055,20 @@ void xenos_renderer::warm_ahead() {
         if (early.to_build.empty()) early.fresh.store(false, std::memory_order_relaxed);
     }
     for (const auto &program : some) {
-        // In the state programs that write as many targets are drawn in most; where none was yet, in that of the others with its own
-        // number of them. (Far Cry 3 draws into one target while it loads its world, whose programs write three: compiled for one, 62
-        // of the first 100 drawn were compiled again in full.)
+        // In the state programs that write as many targets are drawn in most; one that writes several, in the state with several
+        // targets such are drawn in most. Where none was yet, in that of the others with its own number of targets, at most as many
+        // as any state had. (Far Cry 3's 356 programs for its world write four and are drawn into three. While it loads, two of them
+        // are drawn into one target, and others into a set of three. Compiled for one target or for four, 115 of the 362 programs
+        // its first scene drew were compiled again in full, 38 of the 110 s of its six threads' work there; its first 30 s showed
+        // 294 to 355 pictures, 430 to 469 with them compiled for three, 669 at a second start.)
         const u32 outputs = std::clamp<u32>(program.outputs, 1, 4);
         const long_states &same = states_writing[outputs - 1], &other = long_states_of[long_states_of[0].best ? 0 : 1];
-        recipe r = general_of(same.best ? same.seen.at(same.best).second : other.seen.at(other.best).second);
-        if (!same.best) {
-            for (u32 i = 0; i < 4; ++i) r.color[i] = i < outputs ? r.color[0] : 0;
-            r.mask = (1u << 4 * outputs) - 1;
+        const recipe *like = outputs > 1 ? several_of(same) : same.best ? &same.seen.at(same.best).second : nullptr;
+        recipe r = general_of(like ? *like : other.seen.at(other.best).second);
+        if (!like) {
+            const u32 targets = targets_most > 1 ? std::min(outputs, targets_most) : outputs;
+            for (u32 i = 0; i < 4; ++i) r.color[i] = i < targets ? r.color[0] : 0;
+            r.mask = (1u << 4 * targets) - 1;
         }
         r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
         r.depth_export = program.ps->program.exports_depth ? 1 : 0;
