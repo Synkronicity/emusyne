@@ -320,9 +320,8 @@ void render_source::add_snapshots(core &gpu, render_batch &batch) {
             record->second.resend = true;
             continue;
         }
-        u64 content = hash_memory(memory, gpu.memory_size, read.physical, read.bytes, 0);
-        if (read.palette_bytes) content = hash_memory(memory, gpu.memory_size, read.palette, read.palette_bytes, content);
-        record->second.content = content;
+        record->second.content = texture_parts(memory, gpu.memory_size, read);
+        record->second.parts = std::move(read.parts);
         record->second.resend = false;
         render_batch::texture_image image{key, {}};
         image.bytes.resize(read.bytes + read.palette_bytes);
@@ -333,6 +332,39 @@ void render_source::add_snapshots(core &gpu, render_batch &batch) {
     }
     std::stable_sort(batch.texture_switches.begin(), batch.texture_switches.end(),
                      [](const auto &a, const auto &b) { return a.command < b.command; });
+}
+
+// A texture's content: the hashes of the 4 KB pages of RAM its bytes lie in and of its palette (read.parts), folded together.
+// A part the RAM write log vouches for (read.vouched) keeps the hash it has.
+u64 render_source::texture_parts(const u8 *memory, u64 memory_size, texture_read &read) {
+    const u64 first = read.physical >> 12, pages = read.bytes ? ((read.physical + read.bytes - 1) >> 12) - first + 1 : 0;
+    const size_t count = static_cast<size_t>(pages) + (read.palette_bytes ? 1 : 0);
+    if (read.parts.size() != count || read.vouched.size() != count) {
+        read.parts.assign(count, 0);
+        read.vouched.assign(count, 0);
+    }
+    const auto part = [&](size_t n, u64 from, u64 bytes) {
+        if (read.vouched[n] && !coherence::source_check::verify) return;
+        const u64 hash = hash_memory(memory, memory_size, from, bytes, 0);
+        if (read.vouched[n] && hash != read.parts[n]) {
+            ++coherence::source_check::count.missed;
+            std::fprintf(stderr, "[nvxx] write log missed a write: texture %08llx + %llu, part %08llx + %llu\n",
+                         static_cast<unsigned long long>(read.physical), static_cast<unsigned long long>(read.bytes),
+                         static_cast<unsigned long long>(from), static_cast<unsigned long long>(bytes));
+        }
+        read.parts[n] = hash;
+    };
+    for (u64 n = 0; n < pages; ++n) {
+        const u64 from = std::max(read.physical, (first + n) << 12);
+        part(static_cast<size_t>(n), from, std::min(read.physical + read.bytes, (first + n + 1) << 12) - from);
+    }
+    if (read.palette_bytes) part(static_cast<size_t>(pages), read.palette, read.palette_bytes);
+    u64 content = 0xcbf29ce484222325ull;
+    for (const u64 hash : read.parts) {
+        content = (content ^ hash) * 0x100000001b3ull;
+        content ^= content >> 29;
+    }
+    return content;
 }
 
 void render_source::read_textures(core &gpu, render_batch &batch) {
@@ -347,9 +379,8 @@ void render_source::read_textures(core &gpu, render_batch &batch) {
                 (read.palette_bytes && !log.unwritten(memory + read.palette, read.palette_bytes, found->second.stamp)))
                 return false;
             if (coherence::source_check::verify) {
-                u64 content = hash_memory(memory, gpu.memory_size, read.physical, read.bytes, 0);
-                if (read.palette_bytes) content = hash_memory(memory, gpu.memory_size, read.palette, read.palette_bytes, content);
-                if (content != found->second.content) {
+                texture_read whole = read;
+                if (texture_parts(memory, gpu.memory_size, whole) != found->second.content) {
                     std::fprintf(stderr, "[nvxx] write log missed a write: texture %08llx + %llu\n",
                                  static_cast<unsigned long long>(read.physical), static_cast<unsigned long long>(read.bytes));
                     return false;
@@ -359,27 +390,40 @@ void render_source::read_textures(core &gpu, render_batch &batch) {
             ++log_unhashed;
             return true;
         });
-        for (const texture_read &read : reads) {
+        // The pages of the others that the log does vouch for keep their hashes. (NASCAR Heat 2002 stores a few bytes just
+        // before each texture as it binds it: its first page was written, the rest of it was not, and all of it was hashed
+        // at every hand-over, 39 MB a frame.)
+        for (texture_read &read : reads) {
+            const auto found = textures.find(read.key);
+            const u64 first = read.physical >> 12, pages = ((read.physical + read.bytes - 1) >> 12) - first + 1;
+            if (read.bytes && found != textures.end() && !found->second.resend && found->second.stamp &&
+                found->second.parts.size() == pages + (read.palette_bytes ? 1 : 0)) {
+                read.parts = found->second.parts;
+                read.vouched.assign(read.parts.size(), 0);
+                for (u64 n = 0; n < pages; ++n) {
+                    const u64 from = std::max(read.physical, (first + n) << 12);
+                    read.vouched[n] = log.unwritten(memory + from, std::min(read.physical + read.bytes, (first + n + 1) << 12) - from,
+                                                    found->second.stamp);
+                }
+                if (read.palette_bytes)
+                    read.vouched[pages] = log.unwritten(memory + read.palette, read.palette_bytes, found->second.stamp);
+            }
             log.watch(memory + read.physical, read.bytes);
             if (read.palette_bytes) log.watch(memory + read.palette, read.palette_bytes);
         }
         if (!reads.empty()) stamp = log.stamp();
     }
-    const auto hash = [&](size_t n) {
-        texture_read &read = reads[n];
-        read.content = hash_memory(memory, gpu.memory_size, read.physical, read.bytes, 0);
-        if (read.palette_bytes)
-            read.content = hash_memory(memory, gpu.memory_size, read.palette, read.palette_bytes, read.content);
-    };
+    const auto hash = [&](size_t n) { reads[n].content = texture_parts(memory, gpu.memory_size, reads[n]); };
     u64 total = 0;
     for (const texture_read &read : reads) total += read.bytes;
-    if (reads.size() > 1 && total >= parallel_read_bytes && g_work_pool.active())
+    if (reads.size() > 1 && total >= parallel_read_bytes && g_work_pool.active() && !coherence::source_check::verify)
         g_work_pool.parallel_for(static_cast<i32>(reads.size()), [&](i32 n) { hash(static_cast<size_t>(n)); });
     else for (size_t n = 0; n < reads.size(); ++n) hash(n);
-    for (const texture_read &read : reads) {
+    for (texture_read &read : reads) {
         auto [record, added] = textures.try_emplace(read.key);
         record->second.used = generation;
         record->second.stamp = stamp;
+        record->second.parts = std::move(read.parts);
         if (added) {
             record->second.bytes = read.bytes + read.palette_bytes;
             kept_bytes += record->second.bytes;
