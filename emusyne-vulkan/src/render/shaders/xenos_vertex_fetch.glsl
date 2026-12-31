@@ -118,8 +118,10 @@ vec4 xenos_vertex_fetch_open(const float index, const uint rank, const vec4 old)
     const uint slot = (a.y >> 8) & 127u, d1 = xenos_constants.fetch[2u * slot + 1u];
     const uint base = xenos_constants.vertex_base[slot], size = (d1 >> 2) & 0xffffffu, endian = d1 & 3u;
     const uint at = uint(int(floor(mix(index, index + 0.5, how.x)))) * (a.y & 255u) + a.x;
-    const uvec4 w = uvec4(xenos_stream_word(base, at, size, endian), xenos_stream_word(base, at + 1u, size, endian), xenos_stream_word(base, at + 2u, size, endian),
-                          xenos_stream_word(base, at + 3u, size, endian));
+    // (Only the words the format holds are read: one, two for half a word a component, four for a word each.)
+    uvec4 w = uvec4(xenos_stream_word(base, at, size, endian), 0u, 0u, 0u);
+    if (more.x || more.y) w.y = xenos_stream_word(base, at + 1u, size, endian);
+    if (more.x) w.z = xenos_stream_word(base, at + 2u, size, endian), w.w = xenos_stream_word(base, at + 3u, size, endian);
     const uvec4 word = mix(mix(w.xxxx, w.xxyy, bvec4(more.y)), w, bvec4(more.x));
     const uvec4 left = word << ((uvec4(a.z) >> uvec4(0u, 5u, 10u, 15u)) & 31u), down = (uvec4(a.w) >> uvec4(0u, 5u, 10u, 15u)) & 31u, bits = left >> down;
     const vec4 whole = mix(vec4(bits), vec4(ivec4(left) >> ivec4(down)), bvec4(how.y));

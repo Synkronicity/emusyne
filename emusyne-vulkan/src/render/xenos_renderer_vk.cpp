@@ -4227,7 +4227,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
                 }
                 at->second.seen = batch_builds;
             }
-            general_draws += at->second.open;
+            general_draws += at->second.open, stageless_draws += at->second.stageless;
             if (at->second.states) open_given = whole_given = true, open_state = r;
             open_drawn(at->second, key, c);
             return at->second.p;
@@ -4349,7 +4349,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         if (plain_pipeline) {
             general_draws += general;
-            linked[key] = {plain_pipeline, batch_builds, general};
+            linked[key] = {plain_pipeline, batch_builds, general, stageless};
             if (plain_open) linked[key].states = true, open_given = whole_given = true, open_state = r;
             return plain_pipeline;
         }
@@ -4362,7 +4362,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
             // (Built among the spare jobs meanwhile, or asked for in front by pack_ahead: not asked for here.)
             if (const VkPipeline p = general_always ? pack_general(any, *c.vs, *c.ps, false, likely) : pack_built(any_key)) {
                 ++general_draws;
-                linked[key] = {p, batch_builds, true};
+                linked[key] = {p, batch_builds, true, stageless};
                 if (any_open) linked[key].states = true, open_given = whole_given = true, open_state = r;
                 return pipelines[any_key] = p;
             }
@@ -12149,6 +12149,14 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                 times.census_on = true;
                 times.census_counts = {census_encodes, census_kept, census_dead, census_reads_decode, census_reads_display, census_reads_release};
                 census_encodes = census_kept = census_dead = census_reads_decode = census_reads_display = census_reads_release = 0;
+            }
+            if (times.phases) {
+                // The draws a stand-in drew for since the last (a general variant, or one with no pixel stage), and the interpreter's.
+                static u64 stood{}, bare{}, mixed{}, slow{};
+                std::fprintf(stderr, "[xenos phases] draws since the last with a stand-in: %llu (%llu of them with no pixel stage, %llu with the interpreter's vertices); the interpreter's: %llu\n",
+                             (unsigned long long)(general_draws + open_draws - stood), (unsigned long long)(stageless_draws - bare), (unsigned long long)(mixed_draws - mixed),
+                             (unsigned long long)(interp_draws - slow));
+                stood = general_draws + open_draws, bare = stageless_draws, mixed = mixed_draws, slow = interp_draws;
             }
             times.print();
         }
