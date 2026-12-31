@@ -48,6 +48,26 @@ vec4 STAGE(fetch_volume)(STAGE_AND vec3 c) {
     }
     return v;
 }
+// The convolution filters, as a console's texels came out: whole texels around the one the nearest filter picks (at uv's
+// centre), one apart in the image that is read, so above 1x a finer picture is resolved by its finer texels. Quincunx, half
+// the texel and an eighth each of its left and right and of those two a row below, the shape of a resolve of two samples
+// side by side; gaussian, (1 2 1) x (1 2 1) / 16. Rounded half up to the byte. One read in a loop, not nine of fetch_tex:
+// inlined at every place that samples a stage, those took Metal's compiler past its time (convolution_kernel leaves out
+// what only fetch_tex reads: signed bytes, 16-bit words, a border color).
+vec4 STAGE(kernel_texels)(STAGE_AND vec3 uv,uint kernel) {
+    STAGE_DECLARE
+    ivec3 n=s==0u?textureSize(image0,0):s==1u?textureSize(image1,0):s==2u?textureSize(image2,0):textureSize(image3,0);
+    vec2 d=1.0/vec2(n.xy);
+    uv.z+=eye_layer(s);
+    vec4 sum=vec4(0);
+    for(int i=0;i<9;++i){
+        int x=i%3-1,y=i/3-1;
+        float w=kernel==2u?float((2-abs(x))*(2-abs(y)))/16.0:i==4?0.5:i==3||i==5||i==6||i==8?0.125:0.0;
+        vec3 at=vec3(uv.xy+vec2(x,y)*d,uv.z);
+        sum+=w*(s==0u?textureLod(image0,at,0.0):s==1u?textureLod(image1,at,0.0):s==2u?textureLod(image2,at,0.0):textureLod(image3,at,0.0));
+    }
+    return floor(sum*255.0+0.5)/255.0;
+}
 vec4 STAGE(sample_stage)(STAGE_AND vec2 uv,float layer) { return STAGE(fetch_tex)(PASS_AND vec3(uv,layer)); }
 vec4 STAGE(fetch_tex_grad)(STAGE_AND vec3 uv,vec2 dx,vec2 dy) {
     STAGE_DECLARE
@@ -264,6 +284,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         }
         // A volume read as PROJECT2D or PROJECT3D: (s, t, r) / q.
         else if(volume)t[s]=STAGE(fetch_volume)(PASS_AND p.xyz/(abs(p.w)>1e-30?p.w:1.0));
+        else if(kernel_of(s)!=0u)t[s]=STAGE(kernel_texels)(PASS_AND vec3(uv,0.0),kernel_of(s));
         else t[s]=STAGE(sample_stage)(PASS_AND uv,0.0);
     } else if(mode==3u){
         if(cube)t[s]=STAGE(fetch_cube)(PASS_AND p.xyz);

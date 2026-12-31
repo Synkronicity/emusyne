@@ -16382,7 +16382,8 @@ bool imgui_emusyne_app::preparing_shaders()
         u32 total = 0;
         const u32 built = xbox_host_renderer->pipeline_progress(total);
         done = built >= total;
-        title = "Preparing shaders...", note = "Only the first time after an update.";
+        // And each time, the pipelines the game drew with before (its shader pack), which the driver's cache makes quick.
+        title = "Preparing shaders...", note = "Longest the first time after an update.";
         snprintf(count, sizeof(count), "%u / %u", built, total);
         part = total ? float(built) / float(total) : 0.0f;
     }

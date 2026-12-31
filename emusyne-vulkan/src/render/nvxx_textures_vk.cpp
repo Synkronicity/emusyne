@@ -769,7 +769,8 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             (depth_bits && ((stage.filter >> 24) & 15) != 1 ? 128u : 0u) | // a shadow map's MAG filter is not nearest
             (layout.volume ? 16u | (stage.format >> 28) << 16 : 0u) | // a volume's log2 depth
             (nearest_reads(stage) ? stage_nearest : 0u) | (render_sixths != scale_one ? scale_one << stage_finer_shift : 0u) |
-            (((stage.filter >> 16) & 0x3f) >= 3 && ((stage.format >> 16) & 0xf) > 1 ? stage_mipmapped : 0u),
+            (((stage.filter >> 16) & 0x3f) >= 3 && ((stage.format >> 16) & 0xf) > 1 ? stage_mipmapped : 0u) |
+            convolution_kernel(stage) << stage_kernel_shift,
         color};
     if (layout.border) [[unlikely]] {
         state.tex_info[slot][0] = layout.inner_width;
@@ -991,9 +992,11 @@ VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &s
     const VkBorderColor border_color = custom_border(border) || border == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
                                        : border == 0xff000000u                                             ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
                                                                : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    // The shader weighs a convolution filter's texels, each read alone.
+    const u32 filter = convolution_kernel(stage) ? 0x01010000u : stage.filter;
     const u64 key = static_cast<u64>(stage.address & 0xf) | static_cast<u64>(stage.address >> 4 & 0xf0) | static_cast<u64>(stage.address >> 8 & 0xf00) |
-                    static_cast<u64>(bias_bits) << 12 | static_cast<u64>(stage.filter >> 16 & 0x3f) << 25 |
-                    static_cast<u64>(stage.filter >> 24 & 0xf) << 31 | static_cast<u64>(stage.control0 >> 6 & 0xffffff) << 35 |
+                    static_cast<u64>(bias_bits) << 12 | static_cast<u64>(filter >> 16 & 0x3f) << 25 |
+                    static_cast<u64>(filter >> 24 & 0xf) << 31 | static_cast<u64>(stage.control0 >> 6 & 0xffffff) << 35 |
                     static_cast<u64>(border_color) << 59 | static_cast<u64>(stage.control0 >> 4 & 3) << 62;
     if (auto found = samplers.find(key); found != samplers.end()) return found->second;
     const auto address = [](u32 mode) {
@@ -1004,7 +1007,7 @@ VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &s
             default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
         }
     };
-    const u32 minify = stage.filter >> 16 & 0x3f, magnify = stage.filter >> 24 & 0xf;
+    const u32 minify = filter >> 16 & 0x3f, magnify = filter >> 24 & 0xf;
     const bool mipmapped = minify >= 3 && minify <= 6;
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     info.magFilter = magnify == 1 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
@@ -1013,18 +1016,26 @@ VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &s
     info.addressModeU = address(stage.address & 0xf);
     info.addressModeV = address(stage.address >> 8 & 0xf);
     info.addressModeW = address(stage.address >> 16 & 0xf);
+    info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
+    // Without mipmaps the texture's first level, still with a level of detail over 0 for the host to take MIN's
+    // filter by: one clamped to 0 is magnified.
+    info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.25f;
     // Metal's samplers have an LOD bias on its newest GPUs only: nvxx.frag adds it on the others.
     if (ctx->sampler_lod_bias) {
         const f32 bias = static_cast<f32>(static_cast<i32>(bias_bits ^ 0x1000) - 0x1000) / 256.0f,
                   limit = ctx->props.limits.maxSamplerLodBias;
         info.mipLodBias = std::clamp(bias, -limit, limit);
-        if (info.mipLodBias != bias)
-            report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", bias_bits);
+        if (info.mipLodBias != bias) {
+            // A bias of -12 or less takes the level of detail to the least one allowed wherever a pixel covers fewer than
+            // 4,096 texels across, the largest texture whole: the sampler is held at that level, which needs no bias and
+            // is the same on every device. (Enter the Matrix sets -16, FILTER's least; M4 and NVIDIA samplers stop short.)
+            if (bias <= -12.0f) {
+                info.mipLodBias = 0.0f;
+                info.maxLod = info.minLod;
+            } else
+                report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", bias_bits);
+        }
     }
-    info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
-    // Without mipmaps the texture's first level, still with a level of detail over 0 for the host to take MIN's
-    // filter by: one clamped to 0 is magnified.
-    info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.25f;
     info.borderColor = border_color;
     if (const u32 aniso = stage.control0 >> 4 & 3; aniso && ctx->sampler_anisotropy) {
         info.anisotropyEnable = VK_TRUE;
