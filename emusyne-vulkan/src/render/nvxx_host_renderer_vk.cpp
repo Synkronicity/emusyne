@@ -1920,6 +1920,9 @@ NVxx_host_renderer::~NVxx_host_renderer() {
     }
     if (const char *report = std::getenv("NVXX_HOST_REPORT"); report ? std::strcmp(report, "0") != 0 : console_diagnostics)
         if (const auto log = jsm::g_ram_write_log.stats(); log.sessions) {
+            std::fprintf(stderr, "[nvxx-host] RAM write log: textures' bytes hashed=%llu MB, spared=%llu MB\n",
+                static_cast<unsigned long long>(source.texture_bytes_hashed >> 20),
+                static_cast<unsigned long long>(source.texture_bytes_spared >> 20));
             std::fprintf(stderr, "[nvxx-host] RAM write log: hashes spared=%llu (+%llu textures) hashed=%llu "
                                  "missed=%llu%s; sessions=%llu folded=%llu cooled=%llu watched=%llu pages\n",
                 static_cast<unsigned long long>(coherence::source_check::count.unhashed), static_cast<unsigned long long>(source.log_unhashed),

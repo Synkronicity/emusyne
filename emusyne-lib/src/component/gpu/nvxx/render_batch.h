@@ -311,6 +311,8 @@ struct render_source {
         for (auto &[key, record] : textures) record.resend = true;
     }
     u64 log_unhashed{};
+    // The bytes of the textures read at hand-overs that were hashed, and that the RAM write log spared (the end's report).
+    u64 texture_bytes_hashed{}, texture_bytes_spared{};
     u64 draws{}, same_state_joins{}, compared_joins{}, kept_textures{};
     void resend_texture(const texture_key &key) {
         if (auto found = textures.find(key); found != textures.end()) found->second.resend = true;

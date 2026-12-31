@@ -388,6 +388,7 @@ void render_source::read_textures(core &gpu, render_batch &batch) {
             }
             found->second.used = generation;
             ++log_unhashed;
+            texture_bytes_spared += read.bytes + read.palette_bytes;
             return true;
         });
         // The pages of the others that the log does vouch for keep their hashes. (NASCAR Heat 2002 stores a few bytes just
@@ -420,6 +421,13 @@ void render_source::read_textures(core &gpu, render_batch &batch) {
         g_work_pool.parallel_for(static_cast<i32>(reads.size()), [&](i32 n) { hash(static_cast<size_t>(n)); });
     else for (size_t n = 0; n < reads.size(); ++n) hash(n);
     for (texture_read &read : reads) {
+        const u64 first = read.physical >> 12;
+        for (size_t n = 0; n < read.vouched.size(); ++n) {
+            const u64 from = std::max(read.physical, (first + n) << 12);
+            const u64 bytes = read.palette_bytes && n + 1 == read.vouched.size()
+                                  ? read.palette_bytes : std::min(read.physical + read.bytes, (first + n + 1) << 12) - from;
+            (read.vouched[n] ? texture_bytes_spared : texture_bytes_hashed) += bytes;
+        }
         auto [record, added] = textures.try_emplace(read.key);
         record->second.used = generation;
         record->second.stamp = stamp;
