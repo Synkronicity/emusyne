@@ -3827,7 +3827,12 @@ bool core::clock_display(bool ahead) {
     const u64 before = xenos_gpu.vblanks, unseen = xenos_gpu.vblanks_unseen;
     char why[200];
     if (!xenos_gpu.display_events(ahead ? rt_machine_at(host_clock.counter()) : machine_cycles, why, sizeof why, ahead)) {
-        if (ahead) return false; // (nothing fails there: the timeline's own event says it)
+        if (ahead) {
+            // (Nothing fails there today; if something comes to, the event is used up: said once.)
+            static bool said = false;
+            if (!said) said = true, std::fprintf(stderr, "[xbox360] a display event sent ahead of the machine's lock failed, and is not sent again: %s\n", why);
+            return false;
+        }
         cpu().stop("%s", why);
         return false;
     }
@@ -3868,6 +3873,9 @@ bool core::clock_display(bool ahead) {
                                  "from %+.2f to %+.2f, it rose at %+.2f, had the machine's lock at %+.2f (the holder before: %d, where %u), raised the blank at %+.2f\n",
                          static_cast<unsigned long long>(xenos_gpu.vblanks), static_cast<unsigned long long>(frames), ms(now), b.asked ? ms(b.asked) : 0.0, ms(b.tail_from),
                          ms(b.tail_to), ms(b.rose), ms(b.got), b.owner, b.owner_where, ms(now));
+            if (b.ahead_seen)
+                std::fprintf(stderr, "[late blank]   while it waited for the lock a display event was due at %+.2f (the due time it saw %+.2f), its sending returned at %+.2f, "
+                                     "the blanks then %llu\n", ms(b.ahead_seen), ms(rt_counter_at(b.ahead_due)), ms(b.ahead_done), static_cast<unsigned long long>(b.ahead_blanks));
             std::fprintf(stderr, "[late blank]   that other work: late interrupts to %+.2f, the round's waits to %+.2f, audio to %+.2f, the dropped blocks to %+.2f; "
                                  "the lock's holder took it at code %llx (this function at %llx)\n", ms(b.tail_parts[0]), ms(b.tail_parts[1]), ms(b.tail_parts[2]), ms(b.tail_to),
                          static_cast<unsigned long long>(b.owner_pc), static_cast<unsigned long long>(reinterpret_cast<u64>(+[] {})));
@@ -3899,8 +3907,15 @@ bool core::device_timeline_step(u64 &until) {
         // its time, its interrupt raised as the command processor raises its own. XBOX360_BLANKS_AHEAD=0 (a test switch): not.
         static const bool ahead_on = !(test_env("XBOX360_BLANKS_AHEAD") && test_env("XBOX360_BLANKS_AHEAD")[0] == '0');
         bool ahead_ok = gpu_thread && real_time && ahead_on;
+        if (blank_trail) blank_trail_now.ahead_seen = blank_trail_now.ahead_done = 0;
         const machine_guard guard(*this, [&] {
-            if (ahead_ok && rt_machine_at(host_clock.counter()) >= xenos_gpu.display_due.load(std::memory_order_relaxed)) ahead_ok = clock_display(true);
+            if (ahead_ok && rt_machine_at(host_clock.counter()) >= xenos_gpu.display_due.load(std::memory_order_relaxed)) {
+                if (blank_trail && !blank_trail_now.ahead_seen)
+                    blank_trail_now.ahead_seen = host_clock.counter(), blank_trail_now.ahead_due = xenos_gpu.display_due.load(std::memory_order_relaxed),
+                    blank_trail_now.ahead_blanks = xenos_gpu.vblanks;
+                ahead_ok = clock_display(true);
+                if (blank_trail) blank_trail_now.ahead_done = host_clock.counter();
+            }
         });
         {
             const u64 got_at = host_clock.counter();

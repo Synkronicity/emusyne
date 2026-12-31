@@ -248,8 +248,10 @@ struct core final : jsm_system {
     struct blank_trail {
         u64 asked{}, tail_from{}, tail_to{}, rose{}, got{};
         u64 tail_parts[3]{}; // after its late interrupts, its round's waits, the audio
-        u64 step_marks[4]{}; // advance_machine: begun, after the disc's data, after the drives' transfers, after the millisecond's work
+        u64 step_marks[5]{}; // advance_machine: begun, after the disc's data, the drives' held transfers, their interrupts, the millisecond's work
         bool on{};
+        u64 ahead_seen{}, ahead_done{}, ahead_due{}; // the wait for the lock: when a display event was first due, when sending it returned, the due time it saw
+        u64 ahead_blanks{};
         u64 owner_pc{};      // (XBOX360_LOCK_PROFILE=1: where the holder took the lock)
         int owner{-1};
         u32 owner_where{};
