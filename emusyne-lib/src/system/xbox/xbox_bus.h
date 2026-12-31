@@ -836,13 +836,8 @@ struct core final : jsm_system {
     // there becomes a checked access and the following stores come by the bus too. beside_stores of them a page until
     // the recording is handed over: a page stored to more often (a buffer filled beside a texture) is handed to the CPU
     // as before, with the recording's hand-over, a store by the bus being a call where the CPU's own is an instruction.
-    // Where x86 code runs as it is (WHP, KVM) each such store is a fault and an instruction interpreted, not a call:
-    // none there until it is measured.
-#if defined(EMUSYNE_X64_PARA)
-    static constexpr u16 beside_stores = 0;
-#else
+    // Where x86 code runs as it is (WHP, KVM) each such store is a fault and an instruction interpreted, not a call.
     static constexpr u16 beside_stores = 256;
-#endif
     static constexpr u32 beside_widest = 16;
     // One such store a vblank still hands the recording over, where it holds this many commands (settle_pending_ram_now).
     static constexpr size_t beside_feed = 96;
