@@ -3926,7 +3926,10 @@ std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_c
 }
 
 std::span<const u32> xenos_renderer::with_textures(std::span<const u32> code) {
-    // The array's length as a plain constant: a specialization constant left in a module is a driver's to look at with each pipeline.
+    // The array's length as a plain constant. AMD's Windows driver (31.0.21925.1001, a Vega 6) takes 25 to 35 ms more for every
+    // pipeline of a module that holds an OpSpecConstant, also one whose shaders it has compiled before: 40 ms for 4, and
+    // Rise of the Tomb Raider's first start 28 s of pauses for 20. The array of 32 itself costs it nothing. No shader of
+    // this renderer's should keep a specialization constant.
     std::vector<u32> &fit = fitted.emplace_back(code.begin(), code.begin() + 5);
     fit.reserve(code.size());
     u32 length = 0;
