@@ -730,11 +730,13 @@ private:
     void build_exports_ahead();
     void warm_ahead();
     // Whether the game draws a scene or loads one (shader_pack::spare_full): so many commands in a quarter of a second are a scene's,
-    // 130 a picture at 30 a second (a loading screen's are 10 to 60).
-    static constexpr u64 SCENE_COMMANDS = 1000;
-    u64 scene_commands{};
+    // 130 a picture at 30 a second (a loading screen's are 10 to 60). And some of its draws are tested against depth: Far Cry 3's
+    // loading screen draws its words letter by letter, 1,200 commands in that time, and half of them ask for a depth test that always
+    // passes. One command in SCENE_STRIDE is looked at, and only while programs wait to be compiled ahead.
+    static constexpr u64 SCENE_COMMANDS = 1000, SCENE_STRIDE = 8, SCENE_TESTED = 8;
+    u64 scene_commands{}, scene_tested{};
     std::chrono::steady_clock::time_point scene_from{};
-    void note_scene(size_t commands);
+    void note_scene(const XBOX360::XENOS::command_list &commands);
     // On the worker, before a batch: the general variants of long programs found in the game's memory (programs_found) queued behind
     // everything a draw asked for, each in the likeliest state (a pixel half alone with fast_linking). A draw with one takes it, or
     // has the driver's own cache of its code. Not in the pack: they are found again.
