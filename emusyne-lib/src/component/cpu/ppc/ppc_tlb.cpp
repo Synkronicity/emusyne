@@ -1,4 +1,5 @@
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "ppc.h"
 #include <algorithm>
 #include <array>
@@ -55,7 +56,7 @@ u8 lru_touch(u8 lru, u32 way) {
 // On by default (XBOX360_TLB_VICTIMS=0 turns it off): Dishonored's boat ran at a quarter of its
 // speed without it (2026-12-09).
 const bool victims_on = [] {
-    const char *v = std::getenv("XBOX360_TLB_VICTIMS");
+    const char *v = test_env("XBOX360_TLB_VICTIMS");
     return !v || *v != '0';
 }();
 // A writer of the shared TLB (tlb_commit, tlb_invalidate): the writers' lock, then the sequence made
@@ -455,7 +456,7 @@ void core::tlb_commit_held() {
     census_commit(e, ti);
     // XBOX360_TLB_RETURNS=1: how many commits bring back an entry this class lost to an earlier
     // commit, among the last 32 it lost (what a larger TLB would have kept), now and then.
-    static const bool victim_stats = std::getenv("XBOX360_TLB_RETURNS") != nullptr;
+    static const bool victim_stats = test_env("XBOX360_TLB_RETURNS") != nullptr;
     if (victim_stats) {
         struct lost { u64 vsid; u32 offset_page; u8 shift, lpid, used; };
         // Each core's TLB its own (the pairs' writers hold their own TLB's lock only).

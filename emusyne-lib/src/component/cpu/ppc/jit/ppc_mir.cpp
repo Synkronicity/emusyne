@@ -51,6 +51,7 @@
 #include "helpers/jit_guards.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/mir_code_allocator.h"
+#include "helpers/test_env.h"
 #include "vendor/mir/mir.h"
 #include "vendor/mir/mir-gen.h"
 
@@ -93,7 +94,7 @@ constexpr u64 HOST_RMODE = X86_HOST ? 3ull << 13 : 3ull << 22;
 bool host_vmx_lowering() {
     // XBOX360_JIT_X86_VMX=0 (a test switch): VMX the interpreter's.
     static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
-                           !(std::getenv("XBOX360_JIT_X86_VMX") && *std::getenv("XBOX360_JIT_X86_VMX") == '0');
+                           !(test_env("XBOX360_JIT_X86_VMX") && *test_env("XBOX360_JIT_X86_VMX") == '0');
     return ok;
 }
 #else
@@ -106,7 +107,7 @@ u32 mir_prologue_guard_bytes(bool) { return PROLOGUE_GUARD_BYTES; } // (free run
 
 int mir_tier_mode() {
     static const int mode = [] {
-        const char *v = std::getenv("XBOX360_JIT_MIR");
+        const char *v = test_env("XBOX360_JIT_MIR");
 #if defined(__aarch64__)
         if (!v || !*v) return 0;
 #else
@@ -167,7 +168,7 @@ struct mir_thread {
             MIR_gen_init(ctx);
             // XBOX360_JIT_MIR_OPT=n (a test switch, 0-3): MIR's optimization level (default 2).
             static const unsigned level = [] {
-                const char *v = std::getenv("XBOX360_JIT_MIR_OPT");
+                const char *v = test_env("XBOX360_JIT_MIR_OPT");
                 return v && *v >= '0' && *v <= '3' ? static_cast<unsigned>(*v - '0') : 2u;
             }();
             MIR_gen_set_optimize_level(ctx, level);
@@ -682,7 +683,7 @@ struct front {
 // update form's rA read back from there. Where it does not complete, out at the instruction for
 // the interpreter (it and everything after it refunded).
 front::result front::emit_io(u32 op, u32 index) {
-    static const bool no_call = std::getenv("XBOX360_JIT_NO_IO_CALL") != nullptr;
+    static const bool no_call = test_env("XBOX360_JIT_NO_IO_CALL") != nullptr;
     access_desc k;
     if (no_call || !L.io_access || !describe_access(op, k)) return result::end_before;
     const u32 rd = f_rd(op), ra = f_ra(op), rb = f_rb(op);
@@ -703,7 +704,7 @@ front::result front::emit_io(u32 op, u32 index) {
     // XBOX360_JIT_MIR_SPEC=mask: only these kinds (bit 1 READ, 2 PRIORITY, 4 ACK, 8 EOI) take the
     // fast path (to bisect); default all.
     static const u32 spec_kinds = [] {
-        const char *v = std::getenv("XBOX360_JIT_MIR_SPEC");
+        const char *v = test_env("XBOX360_JIT_MIR_SPEC");
         return v ? static_cast<u32>(std::strtoul(v, nullptr, 0)) : 0xfu;
     }();
     const bool kind_on = spec.kind != io_spec::NONE && (spec_kinds >> (spec.kind - 1) & 1);
@@ -1075,7 +1076,7 @@ front::result front::emit_branch(u32 op, std::string_view name) {
     }
     // XBOX360_JIT_MIR_BRANCH_CLEAN=1: a trace's branch stores the dirty FPRs and VRs first (the
     // direct tier's default since CoD2's screen-bounds loop, its cause not found), to compare.
-    static const bool branch_clean = std::getenv("XBOX360_JIT_MIR_BRANCH_CLEAN") != nullptr;
+    static const bool branch_clean = test_env("XBOX360_JIT_MIR_BRANCH_CLEAN") != nullptr;
     if (branch_clean && (has_follow || back)) {
         for (u32 r = 0; r < 32; ++r)
             if (fdirty >> r & 1) I2(MIR_DMOV, M(MIR_T_D, L.fpr + 8 * r, cpu), R(fr[r]));
@@ -1248,7 +1249,7 @@ u64 interpret_from_mir(core *c, u64 op, u64 exec) {
 
 bool refused_by_name(std::string_view name) {
     static const std::string list = [] {
-        const char *v = std::getenv("XBOX360_JIT_MIR_REFUSE");
+        const char *v = test_env("XBOX360_JIT_MIR_REFUSE");
         return v ? "," + std::string(v) + "," : std::string();
     }();
     return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
@@ -1938,7 +1939,7 @@ front::result front::emit_fp(u32 op, std::string_view name, u32 index) {
 // XBOX360_JIT_SKIP=name,name,... (the direct tier's too): native code stops before those instructions.
 bool mir_skipped(std::string_view name) {
     static const std::string list = [] {
-        const char *v = std::getenv("XBOX360_JIT_SKIP");
+        const char *v = test_env("XBOX360_JIT_SKIP");
         return v ? "," + std::string(v) + "," : std::string();
     }();
     return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
@@ -2766,7 +2767,7 @@ front::result front::emit_vmx(u32 op, std::string_view name, u32 index) {
     // and result through the register file: every dirty register written back first, and each VR
     // MIR holds read again after (the handler writes vD, and may write VSCR and CR6).
     if (name[0] == 'v' && !name.starts_with("vpkd") && !name.starts_with("vupkd") && e->exec &&
-        !std::getenv("XBOX360_JIT_NO_VMX_CALLS")) {
+        !test_env("XBOX360_JIT_NO_VMX_CALLS")) {
         uses_vec = true;
         // vD's variable made now (its load at the entry, before this): read again after the call.
         // One made later would load at the entry, before the handler wrote it.
@@ -2798,7 +2799,7 @@ struct tallies {
         ++ends[key];
     }
     ~tallies() {
-        if (std::getenv("XBOX360_JIT_MIR_REPORT") && !ends.empty()) {
+        if (test_env("XBOX360_JIT_MIR_REPORT") && !ends.empty()) {
             std::vector<std::pair<u64, std::string>> v;
             for (const auto &[k, n] : ends) v.push_back({n, k});
             std::sort(v.rbegin(), v.rend());
@@ -2806,13 +2807,13 @@ struct tallies {
             for (size_t i = 0; i < v.size() && i < 30; ++i) std::fprintf(stderr, " %s %llu", v[i].second.c_str(), static_cast<unsigned long long>(v[i].first));
             std::fprintf(stderr, "\n");
         }
-        if (std::getenv("XBOX360_JIT_MIR_REPORT"))
+        if (test_env("XBOX360_JIT_MIR_REPORT"))
             std::fprintf(stderr, "[ppc-mir] made %llu; declined: MIR refused %llu, a relocation %llu, a recipe %llu, a site's "
                                  "registers moved across its access %llu, nothing %llu\n",
                          static_cast<unsigned long long>(made.load()), static_cast<unsigned long long>(refused.load()),
                          static_cast<unsigned long long>(framed.load()), static_cast<unsigned long long>(recipe.load()),
                          static_cast<unsigned long long>(moved.load()), static_cast<unsigned long long>(empty.load()));
-        if (std::getenv("XBOX360_JIT_MIR_REPORT"))
+        if (test_env("XBOX360_JIT_MIR_REPORT"))
             std::fprintf(stderr, "[ppc-mir] native code's calls into C: %llu host calls, %llu VMX handlers\n",
                          static_cast<unsigned long long>(mir_host_calls.load()), static_cast<unsigned long long>(mir_interpreter_calls.load()));
             std::fprintf(stderr, "[ppc-mir] compiling took %.1f ms (both passes, made or declined)\n",
@@ -2848,7 +2849,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     return nullptr; // its pinned registers and preserve-none functions: AArch64's and x86-64's
 #endif
     if (!L.ready || L.census || t.segments.empty() || t.segments[0].words.empty() || !ret_stub()) return nullptr;
-    static const bool all_guarded = std::getenv("XBOX360_JIT_ALL_GUARDED") != nullptr;
+    static const bool all_guarded = test_env("XBOX360_JIT_ALL_GUARDED") != nullptr;
     // No FP or VMX in this tier yet: a guard only for free running's events, or where kicks do not
     // take the budget (as compile_trace decides it, less FP and VMX's contexts).
     const bool guarded = free_layout || all_guarded || !g_jit_guards.kick_budget;
@@ -2868,7 +2869,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     // (Several ranges: lo,hi;lo,hi.)
     static const std::vector<std::pair<u64, u64>> watch = [] {
         std::vector<std::pair<u64, u64>> ranges;
-        const char *v = std::getenv("XBOX360_JIT_MIR_WATCH");
+        const char *v = test_env("XBOX360_JIT_MIR_WATCH");
         while (v && *v) {
             char *end = nullptr;
             const u64 a = std::strtoull(v, &end, 16);
@@ -2908,7 +2909,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             std::fprintf(stderr, "\n");
             // The first few watched compiles' code (XBOX360_JIT_MIR_WATCH_DIS=n: that many).
             static std::atomic<int> shown{0};
-            static const int show = std::getenv("XBOX360_JIT_MIR_WATCH_DIS") ? std::atoi(std::getenv("XBOX360_JIT_MIR_WATCH_DIS")) : 0;
+            static const int show = test_env("XBOX360_JIT_MIR_WATCH_DIS") ? std::atoi(test_env("XBOX360_JIT_MIR_WATCH_DIS")) : 0;
             if (shown.fetch_add(1) < show)
                 for (const trace_segment &sg : tr.segments)
                     for (size_t i = 0; i < sg.words.size(); ++i) {
@@ -2923,18 +2924,18 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     // Bisecting (XBOX360_JIT_SYNC=1 keeps the compiles' order from run to run): XBOX360_JIT_MIR_KEEP=a,b
     // keeps compiles a to b-1 only (by this number); XBOX360_JIT_MIR_LOG=1 prints each one made.
     static const std::pair<u32, u32> keep = [] {
-        const char *v = std::getenv("XBOX360_JIT_MIR_KEEP");
+        const char *v = test_env("XBOX360_JIT_MIR_KEEP");
         if (!v || !*v) return std::pair<u32, u32>{0, ~0u};
         char *end = nullptr;
         const u32 a = static_cast<u32>(std::strtoul(v, &end, 0));
         const u32 b = end && *end == ',' ? static_cast<u32>(std::strtoul(end + 1, nullptr, 0)) : a + 1;
         return std::pair<u32, u32>{a, b};
     }();
-    static const bool log_made = std::getenv("XBOX360_JIT_MIR_LOG") != nullptr;
+    static const bool log_made = test_env("XBOX360_JIT_MIR_LOG") != nullptr;
     // XBOX360_JIT_MIR_DUMP=n: compile n's MIR (each pass), its machine code's words and its sites to
     // stderr.
     static const i64 dump_id = [] {
-        const char *v = std::getenv("XBOX360_JIT_MIR_DUMP");
+        const char *v = test_env("XBOX360_JIT_MIR_DUMP");
         return v && *v ? static_cast<i64>(std::strtoll(v, nullptr, 0)) : -1;
     }();
     // XBOX360_JIT_MIR_DUMP=-2: the first 12 free-running compiles with a specialized device access.
@@ -2944,11 +2945,11 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     static std::atomic<u32> spec_dumps{0};
     // XBOX360_JIT_MIR_DUMP_AT=address (hex): the compiles of the trace starting there (free running's numbers vary).
     static const u64 dump_at = [] {
-        const char *v = std::getenv("XBOX360_JIT_MIR_DUMP_AT");
+        const char *v = test_env("XBOX360_JIT_MIR_DUMP_AT");
         return v && *v ? std::strtoull(v, nullptr, 16) : ~0ull;
     }();
     // XBOX360_JIT_MIR_DUMP_OP=name: the first 3 compiles of traces holding that instruction.
-    static const char *const dump_op = std::getenv("XBOX360_JIT_MIR_DUMP_OP");
+    static const char *const dump_op = test_env("XBOX360_JIT_MIR_DUMP_OP");
     static std::atomic<u32> dump_op_count{0};
     bool has_dump_op = false;
     if (dump_op)
@@ -3012,7 +3013,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
     // Its link words (front::dispatch), at a fixed address the code holds: the native block keeps
     // them. Not under the cycle tally (a MIR block keeps no count to carry across a link).
     static constexpr u32 LINK_WORDS = 16;
-    static const bool no_links = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
+    static const bool no_links = test_env("XBOX360_JIT_NO_LINKS") != nullptr;
     const bool linking = can_link() && !no_links && !cycle_tally;
     std::unique_ptr<u64[]> link_words;
     if (linking) link_words.reset(new u64[LINK_WORDS]());
@@ -3052,7 +3053,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
             // call the copy. XBOX360_JIT_MIR_SEAMS=1 prints each (its words).
             c.fn->machine_code_seam_data = &tls_mir.seams;
             c.fn->machine_code_seam = [](void *data, void *code, size_t bytes, uint64_t live, size_t stack_args) {
-                static const bool log_seams = std::getenv("XBOX360_JIT_MIR_SEAMS") != nullptr;
+                static const bool log_seams = test_env("XBOX360_JIT_MIR_SEAMS") != nullptr;
                 void *kept = pool_keep(code, bytes);
                 (*static_cast<std::unordered_map<void *, void *> *>(data))[code] = kept;
                 if (!log_seams) return;
@@ -3139,7 +3140,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                 c.follow_ea = c.has_follow ? t.segments[s + 1].ea : 0;
                 // XBOX360_JIT_MIR_NO_LOOPS=1: no back edges (a branch to the start leaves), to look for
                 // a fault in free running's back-edge events.
-                static const bool no_loops = std::getenv("XBOX360_JIT_MIR_NO_LOOPS") != nullptr;
+                static const bool no_loops = test_env("XBOX360_JIT_MIR_NO_LOOPS") != nullptr;
                 c.loop_back = t.loops && !c.has_follow && !no_loops;
                 cia = ts.ea;
                 segs.push_back({ts.ea, ts.physical, 0});
@@ -3174,7 +3175,7 @@ std::unique_ptr<native_block> compile_trace_mir(const layout &L, const trace &t,
                     c.cia = cia;
                     // XBOX360_JIT_MIR_FIND=name: each compile holding that instruction printed (to pick one
                     // for XBOX360_JIT_MIR_DUMP); "io" for a device access.
-                    static const char *find = std::getenv("XBOX360_JIT_MIR_FIND");
+                    static const char *find = test_env("XBOX360_JIT_MIR_FIND");
                     if (find && !dry) {
                         const op_entry *fe = PPC::decode(ts.words[i]);
                         if ((io && !std::strcmp(find, "io")) || (fe && fe->name && !std::strcmp(find, fe->name)))

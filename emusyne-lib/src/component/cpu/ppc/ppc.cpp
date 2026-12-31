@@ -7,6 +7,7 @@
 #include <cstdlib>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "ppc.h"
 
 namespace PPC {
@@ -82,7 +83,7 @@ void core::deliver(u32 vector, u64 srr0, u64 cause, bool to_hypervisor) {
     if (tell_interrupts) std::fprintf(stderr, "[ppc interrupt] t%u: vector %llx at %llx, dar %llx\n", static_cast<unsigned>(regs.pir), static_cast<unsigned long long>(vector), static_cast<unsigned long long>(srr0), static_cast<unsigned long long>(regs.dar));
     // XBOX360_EXC_LOG=1 (a debugging aid): each program or alignment exception (0x700, 0x600) taken,
     // the first 200: traps, illegal instructions, a guest's crash.
-    static long exc_left = std::getenv("XBOX360_EXC_LOG") ? 200 : 0;
+    static long exc_left = test_env("XBOX360_EXC_LOG") ? 200 : 0;
     if (exc_left > 0 && (vector == 0x700 || vector == 0x600)) {
         --exc_left;
         std::fprintf(stderr, "[ppc exception] %03x at %016llx (thread %llu), cause %016llx, lr %016llx, msr %016llx\n", vector,

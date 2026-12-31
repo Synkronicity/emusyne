@@ -2329,7 +2329,7 @@ void core::free_stop() {
                          1e6 * static_cast<double>(top[i].ticks) / static_cast<double>(freq) / static_cast<double>(top[i].count));
         }
     }
-    if (std::getenv("XBOX360_IO_HIST")) {
+    if (test_env("XBOX360_IO_HIST")) {
         std::vector<std::pair<u64, u64>> top;
         for (const auto &[at, n] : io_hist()) top.push_back({n, at});
         std::sort(top.rbegin(), top.rend());
@@ -5924,7 +5924,7 @@ void core::profile_begin() {
     profile_thread = std::thread([this] {
         const auto every = std::chrono::microseconds(profile_us);
         auto next = std::chrono::steady_clock::now() + every;
-        const char *const line = std::getenv("XBOX360_TIMELINE");
+        const char *const line = test_env("XBOX360_TIMELINE");
         if (line) profile_line.reserve(400'000);
         const auto &r = xenos_gpu.cp.renderer;
         u64 done = 0;
@@ -5981,7 +5981,7 @@ void core::profile_end() {
     profile_thread.join();
     if (g_vcpu_sampling) g_vcpu_sampling(false);
     // XBOX360_TIMELINE=path: the samples one by one (line_sample), for who runs and who waits within a picture.
-    if (const char *line = std::getenv("XBOX360_TIMELINE"); line && !profile_line.empty())
+    if (const char *line = test_env("XBOX360_TIMELINE"); line && !profile_line.empty())
         if (FILE *f = std::fopen(line, "wb")) {
             std::fwrite(profile_line.data(), sizeof(line_sample), profile_line.size(), f);
             std::fclose(f);
@@ -5989,7 +5989,7 @@ void core::profile_end() {
         }
     // XBOX360_JIT_MAP=path: the JIT's native blocks as the profile ends (code, bytes, guest address),
     // for the host sampler's addresses.
-    if (const char *map = std::getenv("XBOX360_JIT_MAP")) ci.dump_native_map(map);
+    if (const char *map = test_env("XBOX360_JIT_MAP")) ci.dump_native_map(map);
     {
         u64 hz;
         hz = emu_rdtsc_hz();

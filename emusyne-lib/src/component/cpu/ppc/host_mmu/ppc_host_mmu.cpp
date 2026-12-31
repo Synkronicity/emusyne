@@ -177,6 +177,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical, void *ent
 #include "helpers/host_memory/window_set.inc"
 #include "helpers/host_memory/fault.inc"
 #include "helpers/host_memory/lifecycle.inc"
+#include "helpers/test_env.h"
 
 bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out) {
     u8 *read{}, *write{};
@@ -274,7 +275,7 @@ bool select_context(u64 key) {
     window_context *context = nullptr;
     // PPC_HOST_CONTEXTS=n: at most n (up to 64, the layer's own limit), for measuring.
     static const size_t most = [] {
-        const char *n = std::getenv("PPC_HOST_CONTEXTS");
+        const char *n = test_env("PPC_HOST_CONTEXTS");
         return n ? std::min<size_t>(64, std::max<size_t>(1, std::strtoull(n, nullptr, 10))) : MAX_CONTEXTS;
     }();
     if (g_context_set.all.size() < most) {

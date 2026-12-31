@@ -17,6 +17,7 @@
 #include "helpers/report_unmodelled.h"
 #include "component/cpu/ppc/ppc.h"
 #include "helpers/mir_code_allocator.h"
+#include "helpers/test_env.h"
 #include "vendor/mir/mir-code-alloc.h"
 
 // The PowerPC JIT's compiler: X360_PPC_JIT_DESIGN.md. The semantics are the cached interpreter's
@@ -72,7 +73,7 @@ constexpr u32 CRSNAP = 14;
 // XBOX360_JIT_LAZY_CR=0: each compare builds its CR byte at once, as before 2026-12-12.
 bool lazy_cr() {
     static const bool on = [] {
-        const char *v = std::getenv("XBOX360_JIT_LAZY_CR");
+        const char *v = test_env("XBOX360_JIT_LAZY_CR");
         return !v || *v != '0';
     }();
     return on;
@@ -122,7 +123,7 @@ bool keeps_cr(op_id id, u32 op) {
 // XBOX360_JIT_CR_AS_WAS=1: a pending CR field written to memory before a branch reads it, by record forms at once, and before
 // any FP or VMX instruction, as before 2026-12-28 (a test's).
 bool cr_as_was() {
-    static const bool off = std::getenv("XBOX360_JIT_CR_AS_WAS") != nullptr;
+    static const bool off = test_env("XBOX360_JIT_CR_AS_WAS") != nullptr;
     return off;
 }
 // The FP and vector instructions it stays pending over: all but those that read or write a CR field (compares, record forms)
@@ -137,16 +138,16 @@ bool keeps_cr_unit(std::string_view name, u32 op) {
 // address now. A page whose TLB entry was evicted has none until the miss is taken, which code the engine follows passes by: the one
 // thing in which it differs from the cached interpreter's on the fixed clock (Far Cry 3 to 80 G cycles: with this nothing does).
 bool looks_at_pages() {
-    static const bool on = std::getenv("XBOX360_JIT_LOOK_AT_PAGES") != nullptr;
+    static const bool on = test_env("XBOX360_JIT_LOOK_AT_PAGES") != nullptr;
     return on;
 }
 // (Test switches, looked up once: the environment has a lock of its own on macOS, and a trace asks some of them for each segment.)
 bool no_links() {
-    static const bool on = std::getenv("XBOX360_JIT_NO_LINKS") != nullptr;
+    static const bool on = test_env("XBOX360_JIT_NO_LINKS") != nullptr;
     return on;
 }
 bool no_vmx_calls() {
-    static const bool on = std::getenv("XBOX360_JIT_NO_VMX_CALLS") != nullptr;
+    static const bool on = test_env("XBOX360_JIT_NO_VMX_CALLS") != nullptr;
     return on;
 }
 // The guest GPRs' host registers, in order of assignment.
@@ -1011,7 +1012,7 @@ struct compiler {
         pieces_words += static_cast<u32>(p.code.size());
         pieces.push_back(std::move(p));
         // XBOX360_JIT_EXITS_IN_LINE=1 (a test's): where they arise, jumped over.
-        static const bool in_line = std::getenv("XBOX360_JIT_EXITS_IN_LINE") != nullptr;
+        static const bool in_line = test_env("XBOX360_JIT_EXITS_IN_LINE") != nullptr;
         if (in_line) place_pieces(true);
     }
     void place_pieces(bool jumped_over) {
@@ -1038,7 +1039,7 @@ struct compiler {
     void effective(u32 op, const access &k, bool whole = true) {
         const u32 ra = f_ra(op), rb = f_rb(op);
         const bool zero = !k.update && ra == 0;
-        static const bool two = std::getenv("XBOX360_JIT_WHOLE_EA") != nullptr; // (a test's: as before 2026-12-28)
+        static const bool two = test_env("XBOX360_JIT_WHOLE_EA") != nullptr; // (a test's: as before 2026-12-28)
         if (!sf && !whole && !two) {
             if (k.indexed) {
                 if (zero) a.uxtw(T1, R(rb));
@@ -1206,7 +1207,7 @@ struct compiler {
     result emit_io(u32 op, u64 cia, u32 index) {
         access k;
         const op_entry *e = PPC::decode(op);
-        static const bool no_call = std::getenv("XBOX360_JIT_NO_IO_CALL") != nullptr;
+        static const bool no_call = test_env("XBOX360_JIT_NO_IO_CALL") != nullptr;
         if (no_call || !L.io_access || !e || !access_of(e->id, k)) return result::end_before;
         cr_sync(); // the device's call clobbers CRSNAP
         const u32 rd = f_rd(op), ra = f_ra(op);
@@ -1442,7 +1443,7 @@ struct compiler {
     // write takes it back (vset_dirty, vst's), and whoever knows better says so after it.
     u64 vr_flat[2]{};
     static bool no_flat() {
-        static const bool off = std::getenv("XBOX360_JIT_VMX_AS_WAS") != nullptr; // (a test's: every flush, and the permutes, as before 2026-12-28)
+        static const bool off = test_env("XBOX360_JIT_VMX_AS_WAS") != nullptr; // (a test's: every flush, and the permutes, as before 2026-12-28)
         return off;
     }
     bool vflat(u32 k) const { return vr_flat[k >> 6] >> (k & 63) & 1; }
@@ -1586,7 +1587,7 @@ struct compiler {
 
 // XBOX360_JIT_NO_FLAGS: a bc always reads its CR bit from memory (to bisect the flags' reuse).
 bool no_flag_fusion() {
-    static const bool off = std::getenv("XBOX360_JIT_NO_FLAGS") != nullptr;
+    static const bool off = test_env("XBOX360_JIT_NO_FLAGS") != nullptr;
     return off;
 }
 
@@ -1594,7 +1595,7 @@ bool no_flag_fusion() {
 // emitter against the CI).
 bool skipped(std::string_view name) {
     static const std::string list = [] {
-        const char *v = std::getenv("XBOX360_JIT_SKIP");
+        const char *v = test_env("XBOX360_JIT_SKIP");
         return v ? "," + std::string(v) + "," : std::string();
     }();
     return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
@@ -2656,7 +2657,7 @@ compiler::result compiler::emit(u32 op, u64 cia, u32 index) {
             // when f0 was stored only on the side exit, though the code emitted for both looks
             // equivalent (X360_NIGHT_2026-12-07.md; the cause not found). XBOX360_JIT_BRANCH_DIRTY=1:
             // as before, to look for it.
-            static const bool dirty_exits = std::getenv("XBOX360_JIT_BRANCH_DIRTY") != nullptr;
+            static const bool dirty_exits = test_env("XBOX360_JIT_BRANCH_DIRTY") != nullptr;
             if (!dirty_exits) vclean();
         }
         if (kind == 3) {
@@ -3047,7 +3048,7 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
     if (id == op_id::fcmpu || id == op_id::fcmpo) {
         uses_fp = true;
         // XBOX360_JIT_FCMP_CALL=1: the interpreter's compare, called (to bisect).
-        static const bool by_call = std::getenv("XBOX360_JIT_FCMP_CALL") != nullptr;
+        static const bool by_call = test_env("XBOX360_JIT_FCMP_CALL") != nullptr;
         if (by_call)
             if (const op_entry *e = PPC::decode(op); e && e->exec) return call_interpreter(op, e);
         fld(0, fa);
@@ -3067,17 +3068,17 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
         a.str_off(T1, CPU, L.fpscr, 4);
         // XBOX360_JIT_FCMP_FLUSH=v: the FP and vector cache cleaned and forgotten after it; =g: the
         // dirty GPRs stored and counted clean (the host registers kept). To bisect.
-        static const char *flush = std::getenv("XBOX360_JIT_FCMP_FLUSH");
+        static const char *flush = test_env("XBOX360_JIT_FCMP_FLUSH");
         // XBOX360_JIT_FCMP_FLUSH_RANGE=lo,hi (hex): the flush only at sites in [lo, hi).
         static const std::pair<u64, u64> range = [] {
-            const char *r = std::getenv("XBOX360_JIT_FCMP_FLUSH_RANGE");
+            const char *r = test_env("XBOX360_JIT_FCMP_FLUSH_RANGE");
             if (!r) return std::pair<u64, u64>{0, ~0ull};
             char *end = nullptr;
             const u64 lo = std::strtoull(r, &end, 16);
             return std::pair<u64, u64>{lo, end && *end == ',' ? std::strtoull(end + 1, nullptr, 16) : ~0ull};
         }();
         // XBOX360_JIT_FCMP_LIST=1: each native fcmpu site printed as it is compiled.
-        static const bool list = std::getenv("XBOX360_JIT_FCMP_LIST") != nullptr;
+        static const bool list = test_env("XBOX360_JIT_FCMP_LIST") != nullptr;
         if (list) std::fprintf(stderr, "[jit fcmp site] %08llx\n", static_cast<unsigned long long>(cia_now));
         const bool in_range = cia_now >= range.first && cia_now < range.second;
         if (flush && flush[0] == 'v' && in_range) {
@@ -3091,11 +3092,11 @@ compiler::result compiler::emit_fp(u32 op, std::string_view name, op_id id, u32 
                 if (dirty >> r & 1) a.str_off(host[r], CPU, L.gpr + 8 * r, 8);
             dirty = 0;
         }
-        static const bool check = std::getenv("XBOX360_JIT_FCMP_CHECK") != nullptr;
+        static const bool check = test_env("XBOX360_JIT_FCMP_CHECK") != nullptr;
         if (check) {
             // The operands as native code compared them, on the stack for the check; =2 also every
             // FPR the cache holds clean.
-            static const bool cache_check = std::getenv("XBOX360_JIT_FCMP_CHECK")[0] == '2';
+            static const bool cache_check = test_env("XBOX360_JIT_FCMP_CHECK")[0] == '2';
             u32 held = 0;
             a.sub_imm(SP, SP, 304);
             a.str_d(0, SP, 16);
@@ -4722,7 +4723,7 @@ bool lead_on(native_block &from, const native_block &to, bool leave) {
 }
 
 bool link(native_block &b, u32 offset, const native_block &to) {
-    static const bool dry = std::getenv("XBOX360_JIT_LINK_DRY") != nullptr;
+    static const bool dry = test_env("XBOX360_JIT_LINK_DRY") != nullptr;
     if (dry) return false;
     // Where to enter. Exact: always past the budget's load (live in x15); the guard skipped where
     // the source runs only in contexts the target's guard passes (its class at least the target's:
@@ -4914,7 +4915,7 @@ std::unique_ptr<native_block> compile_trace(const layout &L, const trace &t, boo
     if (mir == 2 && x64_tier()) {
         u32 x64_end = 0;
         auto nb = compile_trace_x64(L, t, sf, &x64_end, free_layout);
-        static const bool both = std::getenv("XBOX360_JIT_MIR") && std::string_view(std::getenv("XBOX360_JIT_MIR")) == "both";
+        static const bool both = test_env("XBOX360_JIT_MIR") && std::string_view(test_env("XBOX360_JIT_MIR")) == "both";
         if (!both || (nb && !x64_end)) {
             if (ends_at_op) *ends_at_op = x64_end;
             return nb;
@@ -4949,7 +4950,7 @@ std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace 
     // XBOX360_JIT_DUMP_SITE=address (hex): a trace holding that address printed, instruction by
     // instruction, each time one is compiled (to read what native code was made from).
     static const u64 dump_at = [] {
-        const char *v = std::getenv("XBOX360_JIT_DUMP_SITE");
+        const char *v = test_env("XBOX360_JIT_DUMP_SITE");
         return v ? std::strtoull(v, nullptr, 16) : 0ull;
     }();
     bool dump_hit = false;
@@ -4977,11 +4978,11 @@ std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace 
     }
     // A loop: built once to learn its registers, then for real with them held across its back edges
     // where they all fit in the pool (XBOX360_JIT_NO_LOOP_REGS=1: never).
-    static const bool no_loop_regs = std::getenv("XBOX360_JIT_NO_LOOP_REGS") != nullptr;
+    static const bool no_loop_regs = test_env("XBOX360_JIT_NO_LOOP_REGS") != nullptr;
     // The exact layout, no FP or VMX anywhere in it: no guard stores (XBOX360_JIT_ALL_GUARDED=1:
     // every block has them, as before); kicks take the budget, which reaches every native block
     // alike. Free running's layout: every block has its guard, its one check.
-    static const bool all_guarded = std::getenv("XBOX360_JIT_ALL_GUARDED") != nullptr;
+    static const bool all_guarded = test_env("XBOX360_JIT_ALL_GUARDED") != nullptr;
     bool guarded = free_layout || all_guarded || !g_jit_guards.kick_budget;
     for (const trace_segment &ts : t.segments)
         for (u32 w : ts.words) guarded = guarded || maybe_fp_or_vec(w);
@@ -4994,7 +4995,7 @@ std::unique_ptr<native_block> compile_trace_direct(const layout &L, const trace 
     auto nb = compile_pass(L, t, sf, ends_at_op, keep, nullptr, guarded, free_layout);
     // XBOX360_JIT_DUMP_CODE=folder: with XBOX360_JIT_DUMP_SITE, the native code made for it too
     // (<first ea>_<n>.bin, for a disassembler).
-    if (static const char *folder = std::getenv("XBOX360_JIT_DUMP_CODE"); dump_hit && folder && nb) {
+    if (static const char *folder = test_env("XBOX360_JIT_DUMP_CODE"); dump_hit && folder && nb) {
         static std::atomic<u32> made{0};
         char path[512];
         std::snprintf(path, sizeof path, "%s/%08llx_%u.bin", folder, static_cast<unsigned long long>(t.segments[0].ea), made.fetch_add(1));
@@ -5013,7 +5014,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     c.keyed = t.keyed;
     c.guarded = guarded;
     c.free = free_layout;
-    static const bool entry_units = std::getenv("XBOX360_JIT_UNIT_GUARDS") && std::getenv("XBOX360_JIT_UNIT_GUARDS")[0] == '0';
+    static const bool entry_units = test_env("XBOX360_JIT_UNIT_GUARDS") && test_env("XBOX360_JIT_UNIT_GUARDS")[0] == '0';
     c.unit_guards = guarded && !entry_units;
     buffer &a = c.a;
     // The entry. Exact: the budget into its register (a link enters one instruction on, the budget
@@ -5028,7 +5029,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     // block has one, as before 2026-12-12.
     bool no_guard = false;
     if (free_layout && t.segments.size() == 1 && !t.segments[0].words.empty() && t.segments[0].words.size() <= 4) {
-        static const bool all_guards = std::getenv("XBOX360_JIT_ALL_GUARDS") != nullptr;
+        static const bool all_guards = test_env("XBOX360_JIT_ALL_GUARDS") != nullptr;
         const std::vector<u32> &w = t.segments[0].words;
         const op_entry *last = PPC::decode(w.back());
         // Unconditional (BO's "branch always": no fall-through, so no static exit that a cycle of
@@ -5150,7 +5151,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
         }
         // XBOX360_JIT_SEG_FORGET=1: each later segment starts with no FPR or VR cached, as a block's
         // entry does (to bisect: CoD2's screen-bounds loop, 0x8238BF34).
-        static const bool seg_forget = std::getenv("XBOX360_JIT_SEG_FORGET") != nullptr;
+        static const bool seg_forget = test_env("XBOX360_JIT_SEG_FORGET") != nullptr;
         if (s > 0 && seg_forget) {
             c.vclean();
             c.vforget();
@@ -5255,7 +5256,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
                 }
                 ++side_tails_compiled;
                 // XBOX360_JIT_TAIL_LOG=1: each tail as compiled, its block and instructions.
-                static const bool tail_log = std::getenv("XBOX360_JIT_TAIL_LOG") != nullptr;
+                static const bool tail_log = test_env("XBOX360_JIT_TAIL_LOG") != nullptr;
                 if (tail_log) {
                     std::string line;
                     for (u32 i = 0; i < tl.words.size(); ++i) {
@@ -5307,7 +5308,7 @@ std::unique_ptr<native_block> compile_pass(const layout &L, const trace &t, bool
     const bool inline_units = c.unit_guards && !(c.uses_fp && !c.fp_seen) && !(c.uses_vec && !c.vec_seen && !c.moves_seen);
     // XBOX360_JIT_UNIT_LOG=n (a debugging aid): the first n blocks whose units fell back to the entry's guard, and why.
     if (c.unit_guards && !inline_units) {
-        static const long log_n = std::getenv("XBOX360_JIT_UNIT_LOG") ? std::strtol(std::getenv("XBOX360_JIT_UNIT_LOG"), nullptr, 10) : 0;
+        static const long log_n = test_env("XBOX360_JIT_UNIT_LOG") ? std::strtol(test_env("XBOX360_JIT_UNIT_LOG"), nullptr, 10) : 0;
         static std::atomic<long> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < log_n) {
             std::string words;

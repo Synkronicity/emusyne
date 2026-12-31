@@ -52,6 +52,7 @@ extern "C" const char __executable_start, _end;
 #endif
 
 #if defined(X360_EL1_BOARD)
+#include "helpers/test_env.h"
 #include "helpers/window_segment.h"
 #include <array>
 #include <cerrno>
@@ -373,7 +374,7 @@ bool ensure_common() {
     const auto *simd = reinterpret_cast<const uint64_t *>(saved.fxsave.data() + 160);
 #endif
     // EL1_X360_FAULT_TRACE=1: each fault, and where the layer resumes it.
-    static const bool trace = std::getenv("EL1_X360_FAULT_TRACE") != nullptr;
+    static const bool trace = test_env("EL1_X360_FAULT_TRACE") != nullptr;
     const uint64_t faulted_pc = saved.pc;
     if (PPC::host_mmu::active() &&
         PPC::host_mmu::handle_resident_fault(fault.address, saved.gpr.data(), saved.pc, &saved.pc, direction, simd)) {
@@ -502,7 +503,7 @@ void host_thread_setup() {
     // XBOX360_GPU_IMPORTANCE=n (a test switch, 0 by default): this thread's precedence raised by n within its class, over the
     // Xenon cores' threads. Red Dead's town: the command processor, every picture's bottleneck, ran 56% of its time on the
     // efficiency cores, at the cores' priority (31: processes started from a shell are held to the default class).
-    if (const char *e = std::getenv("XBOX360_GPU_IMPORTANCE")) {
+    if (const char *e = test_env("XBOX360_GPU_IMPORTANCE")) {
         thread_precedence_policy_data_t precedence{static_cast<integer_t>(std::strtol(e, nullptr, 10))};
         const thread_act_t self = mach_thread_self();
         const kern_return_t rc = thread_policy_set(self, THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&precedence),
@@ -564,7 +565,7 @@ void place_worker(void *, int index, unsigned count) {
 // ms late where the guest and the renderer kept every core busy. XBOX360_CLOCK_RT=0: as the others.
 constexpr unsigned CLOCK_WORKER = 6;
 void clock_priority() {
-    const char *const asked = std::getenv("XBOX360_CLOCK_RT"), *const gpu = std::getenv("XBOX360_GPU_THREAD");
+    const char *const asked = test_env("XBOX360_CLOCK_RT"), *const gpu = test_env("XBOX360_GPU_THREAD");
     if ((asked && asked[0] == '0') || (gpu && gpu[0] == '0')) return;
 #if defined(EMUSYNE_HAS_KVM)
     // Real time where the system lets this process have it (RLIMIT_RTPRIO); as the others where not.
@@ -587,8 +588,8 @@ void prepare_workers() {
     // For the threads free running (real time, the default), the fixed clock's threaded mode, and
     // the JIT's async compiles (the workers take its queue): unless XBOX360_THREADED=0 with no
     // async compiles.
-    const bool jit_async = !std::getenv("XBOX360_NO_JIT") && !std::getenv("XBOX360_NO_CI") && !std::getenv("XBOX360_JIT_SYNC");
-    const char *threaded = std::getenv("XBOX360_THREADED");
+    const bool jit_async = !test_env("XBOX360_NO_JIT") && !test_env("XBOX360_NO_CI") && !test_env("XBOX360_JIT_SYNC");
+    const char *threaded = test_env("XBOX360_THREADED");
     const bool threads_off = threaded && !std::strcmp(threaded, "0");
     if ((threads_off && !jit_async) || !set_vcpu_count(WORKERS + 1)) return;
     // A machine before this one (the GUI runs one after another) left its workers' state behind.
@@ -634,7 +635,7 @@ void prepare_workers() {
             // thread each there) in the utility class, which macOS keeps on the efficiency cores: a Xenon core's second
             // thread on a core of its own without taking a performance core.
             bool efficiency = false;
-            if (const char *list = std::getenv("XBOX360_EFFICIENCY_THREADS"))
+            if (const char *list = test_env("XBOX360_EFFICIENCY_THREADS"))
                 for (const char *c = list; *c; ++c) efficiency |= *c >= '0' && *c <= '9' && static_cast<unsigned>(*c - '0') == k;
             guest_thread_class(efficiency);
             std::free(std::malloc(16));
@@ -652,7 +653,7 @@ void prepare_workers() {
             const int entered = enter([](void *) -> int {
                 workers.vcpu_of[index].store(current_vcpu(), std::memory_order_release);
                 workers.started.store(true, std::memory_order_release);
-                if (std::getenv("WHP_TRACE_VPS")) std::fprintf(stderr, "[el1-x360] worker %u runs on vCPU %u\n", index, current_vcpu());
+                if (test_env("WHP_TRACE_VPS")) std::fprintf(stderr, "[el1-x360] worker %u runs on vCPU %u\n", index, current_vcpu());
                 const int rc = workers.worker(workers.arg, index);
                 workers.left.fetch_add(1, std::memory_order_release);
                 return rc;
@@ -681,7 +682,7 @@ void prepare_workers() {
     // The guest's window as a segment's base (helpers/window_segment.h; XBOX360_WINDOW_SEGMENT=0, a test switch: by its register):
     // FS in WHP's VM, GS in KVM's (FS is the C library's thread there; CR4.FSGSBASE is on, and a VP's GS base stays its own over
     // an exit).
-    if (const char *v = std::getenv("XBOX360_WINDOW_SEGMENT"); !(v && v[0] == '0')) {
+    if (const char *v = test_env("XBOX360_WINDOW_SEGMENT"); !(v && v[0] == '0')) {
 #if defined(_WIN32)
         if (whp::fsgsbase()) g_window_segment = window_segment::fs;
 #else
@@ -707,7 +708,7 @@ void prepare_workers() {
     // WHP: the command processor stays on its vCPU (XBOX360_GPU_HOST's other way). On a host thread of its own the
     // boot's EDRAM training read its resolves stale (E74): the CPU's traps on kept resolves released nothing into RAM.
     // EL1_X360_GPU_HOST=1 (a test switch): on a host thread, to work on that.
-    if (std::getenv("EL1_X360_GPU_HOST")) g_cpu_workers.host_thread_setup = &host_thread_setup;
+    if (test_env("EL1_X360_GPU_HOST")) g_cpu_workers.host_thread_setup = &host_thread_setup;
 #endif
     g_guest_abandoned = &abandoned_reason;
     // The host CPU's watchpoints, for the machine's debugging switches (helpers/host_debug.h).
@@ -830,7 +831,7 @@ void print_pc_profile() {
     print_pc_profile_of(~0u);
     print_pc_profile_of(0);
     // EMUSYNE_PC_SAMPLE_VCPU=n: that vCPU's too; =each: every vCPU's past the first, one by one.
-    static const char *also = std::getenv("EMUSYNE_PC_SAMPLE_VCPU");
+    static const char *also = test_env("EMUSYNE_PC_SAMPLE_VCPU");
     if (also && !std::strcmp(also, "each"))
         for (unsigned v = 1; v <= WORKERS; ++v) print_pc_profile_of(v);
     else if (also && std::strtoul(also, nullptr, 10) != 0) print_pc_profile_of(static_cast<unsigned>(std::strtoul(also, nullptr, 10)));
@@ -913,7 +914,7 @@ void print_pc_profile_of(unsigned only) {
 // once, its kick printing where it was (stall_probe).
 std::atomic<int> stall_probe[MAX_VCPUS]{};
 void start_stall_watch() {
-    if (!std::getenv("EMUSYNE_STALL_WATCH")) return;
+    if (!test_env("EMUSYNE_STALL_WATCH")) return;
     g_jit_guards.count_turns = true;
     std::thread([] {
         uint64_t last[MAX_VCPUS]{};
@@ -940,7 +941,7 @@ void start_pc_sampler() {
     start_stall_watch();
     // EMUSYNE_IDENTITY_AUDIT_MS=n (a test switch): every n ms, the ranges the VM counts as its own checked against the host's
     // mappings (identity_memory::audit), so a range the host has taken back is named before anything faults on it.
-    if (const char *ms = std::getenv("EMUSYNE_IDENTITY_AUDIT_MS")) {
+    if (const char *ms = test_env("EMUSYNE_IDENTITY_AUDIT_MS")) {
         static std::atomic<bool> auditing{};
         if (!auditing.exchange(true)) {
             const long period = std::max(100l, std::strtol(ms, nullptr, 10));
@@ -952,7 +953,7 @@ void start_pc_sampler() {
             }).detach();
         }
     }
-    const char *us = std::getenv("EMUSYNE_PC_SAMPLE_US");
+    const char *us = test_env("EMUSYNE_PC_SAMPLE_US");
     if (!us || pc_sampling.exchange(true)) return;
     const unsigned period = static_cast<unsigned>(std::max(50l, std::strtol(us, nullptr, 10)));
     std::thread([period] {
@@ -1147,7 +1148,7 @@ bool install_x360_memory(jsm_system &machine) {
     // Real-time timing's clock and wait (as the Xbox board's el1_host_timer): the VM's counter, and a
     // wait that arms the service timer and sleeps in WFI until the counter passes.
     // EL1_X360_PROCESS_CLOCK=1 (a test switch): the machine's process clock (the host's steady clock) in place of the VM's.
-    static const bool process_clock = std::getenv("EL1_X360_PROCESS_CLOCK") != nullptr;
+    static const bool process_clock = test_env("EL1_X360_PROCESS_CLOCK") != nullptr;
     if (const uint64_t hz = process_clock ? 0 : guest_counter_frequency()) {
         DYNAMIC::host_timer timer;
         timer.counter = &guest_counter;
@@ -1168,7 +1169,7 @@ bool install_x360_memory(jsm_system &machine) {
     }
     // EL1_X360_PC_WATCH=ms (a test switch): from a host thread, each PowerPC thread's pc and the machine's cycles every
     // ms, read straight from the machine (the VM shares this process's memory), for a vCPU that never leaves its loop.
-    if (const char *ms = std::getenv("EL1_X360_PC_WATCH")) {
+    if (const char *ms = test_env("EL1_X360_PC_WATCH")) {
         const long period = std::max(100l, std::strtol(ms, nullptr, 10));
         std::thread([period, m = static_cast<XBOX360::core *>(&machine)] {
             for (;;) {

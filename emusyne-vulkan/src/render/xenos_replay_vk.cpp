@@ -250,7 +250,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     // and what the CPU wrote over them: the first pass, none kept, finds which pages are the CPU's (cpu_pages); the second
     // puts those alone over the GPU's copies.
     std::map<size_t, std::vector<u32>> cpu_pages;
-    const bool keep = !o.cpu_pages && !o.sync && std::getenv("XBOX360_REPLAY_KEEP") && std::getenv("XBOX360_REPLAY_KEEP")[0] == '1';
+    const bool keep = !o.cpu_pages && !o.sync && test_env("XBOX360_REPLAY_KEEP") && test_env("XBOX360_REPLAY_KEEP")[0] == '1';
     if (keep) {
         xenos_replay_options looks = o;
         looks.results = nullptr, looks.frame_done = nullptr, looks.resolve_done = nullptr, looks.resolve_bytes = nullptr;
@@ -324,11 +324,11 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     // machine most are. By the replay's own renderer it was chance whether a draw found a resolve in RAM, where the dumped run's
     // bytes lie over the replay's, or its GPU copy: one build drew two pictures of BioShock Infinite's title.
     const bool says_pending = std::any_of(dump.events.begin(), dump.events.end(), [](const X::dump_event &e) { return e.retired != ~0ull; });
-    const char *const held = std::getenv("XBOX360_REPLAY_HOLD_PENDING");
+    const char *const held = test_env("XBOX360_REPLAY_HOLD_PENDING");
     const u64 hold_pending = o.sync || keep ? 0 : held ? std::strtoull(held, nullptr, 10) : says_pending ? 0 : 64;
     if (hold_pending) std::fprintf(stderr, "xenos-replay: the last %llu resolves held pending (XBOX360_REPLAY_HOLD_PENDING)\n", static_cast<unsigned long long>(hold_pending));
     const bool live_pending = !hold_pending && !o.sync && !keep && [&] {
-        const char *v = std::getenv("XBOX360_REPLAY_LIVE_PENDING");
+        const char *v = test_env("XBOX360_REPLAY_LIVE_PENDING");
         return (!v || v[0] != '0') && says_pending;
     }();
     if (hold_pending) {
@@ -350,7 +350,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     // RAM as the dump began (DUMP_RAM), where it has it: the guest's bytes before the first event.
     // XBOX360_REPLAY_RAM_SEED=0: from zeros (each event's reads alone, as before 2026-12-14).
-    if (const char *v = std::getenv("XBOX360_REPLAY_RAM_SEED"); !v || v[0] != '0') {
+    if (const char *v = test_env("XBOX360_REPLAY_RAM_SEED"); !v || v[0] != '0') {
         size_t seeded_pages = 0;
         for (const auto &[address, blob] : dump.ram_pages) {
             const auto found = dump.blobs.find(blob);
@@ -363,7 +363,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     }
     // Every page it has not been given made unreadable (XBOX360_REPLAY_PROTECT=0: not).
     std::unique_ptr<protected_ram> guard;
-    if (const char *v = std::getenv("XBOX360_REPLAY_PROTECT"); !v || v[0] != '0') {
+    if (const char *v = test_env("XBOX360_REPLAY_PROTECT"); !v || v[0] != '0') {
         guard = std::make_unique<protected_ram>();
         guard->base = ram;
         guard->page = host_page_bytes();
@@ -452,11 +452,11 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
     char why[1024];
     int status = 0;
     // XBOX360_REPLAY_EVENTS=n: the first n events only (a quick look at a long dump's start).
-    static const size_t event_limit = std::getenv("XBOX360_REPLAY_EVENTS") ? std::strtoull(std::getenv("XBOX360_REPLAY_EVENTS"), nullptr, 10) : 0;
+    static const size_t event_limit = test_env("XBOX360_REPLAY_EVENTS") ? std::strtoull(test_env("XBOX360_REPLAY_EVENTS"), nullptr, 10) : 0;
     // XBOX360_REPLAY_REPEAT=n (a benchmark): the dump replayed n times over, the GPU kept warm, with
     // XBOX360_RENDER_TIMES's report once a pass (a single replay is a couple of seconds, its GPU clocks
     // still rising: its draws' times varied 4x run to run). Each event restores what it read as ever.
-    static const u32 repeat = std::max<u32>(1, std::getenv("XBOX360_REPLAY_REPEAT") ? static_cast<u32>(std::strtoul(std::getenv("XBOX360_REPLAY_REPEAT"), nullptr, 10)) : 1);
+    static const u32 repeat = std::max<u32>(1, test_env("XBOX360_REPLAY_REPEAT") ? static_cast<u32>(std::strtoul(test_env("XBOX360_REPLAY_REPEAT"), nullptr, 10)) : 1);
     if (repeat > 1) xenos_render_times_quiet();
     // The command processor's own time in each pass's draws (capture and hand-over, the machine's command thread's work
     // for them): its thread's CPU time, said once a pass.
@@ -657,7 +657,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
         {
             static const std::vector<std::pair<u32, std::array<float, 4>>> overrides = [] {
                 std::vector<std::pair<u32, std::array<float, 4>>> v;
-                const char *e = std::getenv("XBOX360_REPLAY_PSCONST");
+                const char *e = test_env("XBOX360_REPLAY_PSCONST");
                 for (const char *c = e; c && *c;) {
                     char *end{};
                     const u32 i = static_cast<u32>(std::strtoul(c, &end, 10));
@@ -673,7 +673,7 @@ int xenos_replay_run(const xenos_replay_options &o, xenos_replay_summary &summar
                 }
                 return v;
             }();
-            static const long only = std::getenv("XBOX360_REPLAY_PSCONST_AT") ? std::atol(std::getenv("XBOX360_REPLAY_PSCONST_AT")) : -1; // (that event alone)
+            static const long only = test_env("XBOX360_REPLAY_PSCONST_AT") ? std::atol(test_env("XBOX360_REPLAY_PSCONST_AT")) : -1; // (that event alone)
             if (only < 0 || static_cast<size_t>(only) == n)
             for (const auto &[i, f] : overrides)
                 for (u32 k = 0; k < 4; ++k) cp->file[X::render_command::ALU_BASE + 4 * (256 + i) + k] = std::bit_cast<u32>(f[k]);

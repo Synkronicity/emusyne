@@ -28,6 +28,7 @@
 #include "helpers/physical_io.h"
 #include "helpers/simplebuf.h"
 #include "helpers/sys_interface.h"
+#include "helpers/test_env.h"
 #include "xbox360_audio.h"
 #include "xbox360_disc_reader.h"
 #include "xbox360_wait_loop.h"
@@ -381,7 +382,7 @@ struct core final : jsm_system {
     std::array<u64, HOST_THREADS> jitter_pauses{};
     void jitter(u32 t);
     // XBOX360_IIC_MACHINE_LOCK=1: the interrupt controller's registers under the machine's lock too.
-    bool iic_machine_locked{std::getenv("XBOX360_IIC_MACHINE_LOCK") != nullptr};
+    bool iic_machine_locked{test_env("XBOX360_IIC_MACHINE_LOCK") != nullptr};
     bool arm_running{};
     std::atomic<u64> free_kicks{0};
     // Free running, the threads' writes of the interrupt controller's IPI register and their host time.
@@ -751,7 +752,7 @@ struct core final : jsm_system {
         u32 depth{};
         // XBOX360_LOCK_PROFILE=1: how long each place that takes the lock holds it (the counter's
         // ticks, by the code address where it was taken), printed when free running stops.
-        static inline bool profile = std::getenv("XBOX360_LOCK_PROFILE") != nullptr;
+        static inline bool profile = test_env("XBOX360_LOCK_PROFILE") != nullptr;
         u64 taken_at{}, taken_pc{};
         struct hold {
             u64 pc, ticks, count;

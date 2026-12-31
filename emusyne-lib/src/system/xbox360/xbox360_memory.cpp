@@ -1246,7 +1246,7 @@ bool core::spec_page_moved(u32 t, u64 ea) {
 
 bool core::native_register(PPC::core &c, u64 ea, u32 size, bool store, PPC::jit::io_spec &s) {
     // XBOX360_NO_IO_SPECS=1: none; =iic or =audio: that one's not.
-    static const char *off = std::getenv("XBOX360_NO_IO_SPECS");
+    static const char *off = test_env("XBOX360_NO_IO_SPECS");
     static const bool no_iic = off && (std::strcmp(off, "audio") != 0), no_audio = off && (std::strcmp(off, "iic") != 0);
     PPC::core *was = running;
     if (!tls_cpu) running = &c;
@@ -1836,7 +1836,7 @@ std::map<u64, u64> &io_hist();
 struct io_hist_timer {
     u64 key{}, t0{};
     io_hist_timer(u64 physical, bool write) {
-        static const bool on = std::getenv("XBOX360_IO_HIST") != nullptr;
+        static const bool on = test_env("XBOX360_IO_HIST") != nullptr;
         if (!on) return;
         key = (physical & ~0xfull) | (write ? 1 : 0) | 1ull << 61;
         t0 = emu_rdtsc();
@@ -1853,7 +1853,7 @@ struct io_hist_timer {
 // XBOX360_IO_HIST=1: the device accesses counted by physical address (16-byte granules), printed
 // when free running stops.
 void io_hist_note(u64 physical, bool write) {
-    static const bool on = std::getenv("XBOX360_IO_HIST") != nullptr;
+    static const bool on = test_env("XBOX360_IO_HIST") != nullptr;
     if (!on) return;
     static std::mutex m;
     const std::lock_guard held(m);
@@ -1867,7 +1867,7 @@ std::map<u64, std::map<std::string, u64>> &io_hist_eas() {
     return h;
 }
 void io_hist_where(u64 ea, u64 physical, u32 size, bool write, const PPC::core &c) {
-    static const bool on = std::getenv("XBOX360_IO_HIST") != nullptr;
+    static const bool on = test_env("XBOX360_IO_HIST") != nullptr;
     if (!on) return;
     char text[96];
     std::snprintf(text, sizeof text, "%s%u ea %llx t%u dr%d", write ? "w" : "r", size, static_cast<unsigned long long>(ea), c.regs.pir,

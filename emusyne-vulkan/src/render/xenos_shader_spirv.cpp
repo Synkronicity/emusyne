@@ -199,7 +199,7 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
     }
     // XBOX360_SHADER_SALT (a test's): the generated function named after it, so the driver and Metal see
     // every shader as new (a first run's pipeline builds, measured with their caches warm).
-    static const char *const salt = std::getenv("XBOX360_SHADER_SALT");
+    static const char *const salt = test_env("XBOX360_SHADER_SALT");
     if (salt && *salt && names_at && ids[generated]) {
         const std::string name = std::string("xenos_generated_") + salt;
         std::vector<u32> op(2 + (name.size() + 4) / 4, 0);
@@ -370,7 +370,7 @@ struct ps_probe {
 const ps_probe &probe_named() {
     static const ps_probe p = [] {
         ps_probe q;
-        const char *e = std::getenv("XBOX360_PS_PROBE");
+        const char *e = test_env("XBOX360_PS_PROBE");
         if (!e) return q;
         char *end{};
         q.hash = std::strtoull(e, &end, 16);
@@ -730,7 +730,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     // logarithm, an overflow) is made LARGEST there instead, which a zero makes zero as any other. (Not a vertex shader's: a
     // draw's positions come out to the bit as another program's that makes the same ones.) XBOX360_ZERO_RULE=1 (a test
     // switch): the rule on every product, and every read through its picks (below).
-    static const bool rule_everywhere = std::getenv("XBOX360_ZERO_RULE") && std::getenv("XBOX360_ZERO_RULE")[0] == '1';
+    static const bool rule_everywhere = test_env("XBOX360_ZERO_RULE") && test_env("XBOX360_ZERO_RULE")[0] == '1';
     const bool sparing = pixel && !rule_everywhere;
     std::array<u32, 16> masks{};
     const auto mask_of = [&](u32 mask) {
@@ -1556,7 +1556,7 @@ std::vector<u32> xenos_shader_generator::module(const UCODE::program &program, u
     made.insert(made.end(), skeleton.begin() + body_end, skeleton.end());
     made[3] = bound;
     // XBOX360_LEAN=0 (a test's): with the whole skeleton. (The salt is a name, which goes with the others.)
-    static const bool whole = (std::getenv("XBOX360_LEAN") && std::getenv("XBOX360_LEAN")[0] == '0') || (std::getenv("XBOX360_SHADER_SALT") && *std::getenv("XBOX360_SHADER_SALT"));
+    static const bool whole = (test_env("XBOX360_LEAN") && test_env("XBOX360_LEAN")[0] == '0') || (test_env("XBOX360_SHADER_SALT") && *test_env("XBOX360_SHADER_SALT"));
     if (whole) return made;
     std::vector<u32> less = lean(made);
     if (less.empty()) {

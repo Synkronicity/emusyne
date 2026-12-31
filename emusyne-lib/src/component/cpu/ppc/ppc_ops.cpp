@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "helpers/report_unmodelled.h"
+#include "helpers/test_env.h"
 #include "ppc.h"
 #include "ppc_fpu.h"
 #include "ppc_vmx.h"
@@ -1079,13 +1080,13 @@ bool run_host_call(core &c, u32 op, u64 cia, u64 &cycles) {
 }
 
 bool strong_order() {
-    static const bool on = std::getenv("XBOX360_STRONG_ORDER") && std::getenv("XBOX360_STRONG_ORDER")[0] == '1';
+    static const bool on = test_env("XBOX360_STRONG_ORDER") && test_env("XBOX360_STRONG_ORDER")[0] == '1';
     return on;
 }
 
 int reserve_check() {
     static const int mode = [] {
-        const char *v = std::getenv("XBOX360_RESERVE_CHECK");
+        const char *v = test_env("XBOX360_RESERVE_CHECK");
         return v && *v >= '1' && *v <= '2' ? *v - '0' : 0;
     }();
     return mode;
