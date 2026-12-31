@@ -373,11 +373,16 @@ private:
     static int general_mode();
     static bool is_long(const XBOX360::XENOS::shader &ps) { return ps.program.steps.size() >= GENERAL_STEPS; }
     bool has_general(const XBOX360::XENOS::shader &ps) const { return general_mode() && (general_first || is_long(ps)); }
-    // Where every pipeline is built whole, with the interpreter to draw meanwhile: every pair of programs draws with its general
-    // variant first, and its others are built behind, a thread at a time while pictures come. Of 320 s of compiling that Rise of the
-    // Tomb Raider's opening film asked for within its 50 s, 75 were for the first variant of each of its 418 pairs, the rest for
-    // others of the same; the six threads at it held a 15 W laptop's GPU at half its rate besides. XBOX360_GENERAL_FIRST=0: the long ones alone.
-    bool general_first{};
+    // Where every pipeline is built whole, with the interpreter to draw meanwhile: every pair of programs has a general variant,
+    // which draws for all its others while those are built. Of 320 s of compiling that Rise of the Tomb Raider's opening film
+    // asked for within its 50 s, 75 were for the first variant of each of its 418 pairs, the rest for others of the same. It is
+    // compiled in front for every pair (general_always), the draw's own behind it, before all that no draw asked for (pack_ahead):
+    // one compile draws for every state the pair is drawn in. XBOX360_GENERAL_ALWAYS=0 (a test's): in front only where its pixel
+    // program is compiled already, else the draw's own. (A 15 W laptop, that game's first start with nothing found on its disc,
+    // pictures in its menu's 20 s, its film's 40 s and its ridge's 35 s, and pauses of 250 ms and more: the general one in front
+    // 490, 794, 835 and 6.9 s; the draw's own 485, 745, 743 and 8.4 s; both with three threads for such work.)
+    // XBOX360_GENERAL_FIRST=0: the long ones alone.
+    bool general_first{}, general_always{};
     static recipe general_of(recipe r) {
         r.depth_export &= ~NAMED;
         r.fetches = {};
@@ -398,7 +403,8 @@ private:
     u64 interp_idle{}; // interpreted draws of pixels_idle
     u64 general_asked{}, general_draws{}, general_waits{}, general_waits_ns{};
     // That variant where the compile threads have built it; asked for, behind what draws wait for, where they do not know it.
-    VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false, u64 cost = 0);
+    VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false, u64 cost = 0,
+                            bool spare = false);
     // With fast_linking its halves alone, the pipeline linked of them at the draw.
     void general_halves(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps);
     // With fast_linking a general variant costs two halves, so every program may have one, not the long ones alone: its next
@@ -535,7 +541,7 @@ private:
     struct linked_one {
         VkPipeline p{};
         u64 seen{};   // batch_builds when its whole pipeline was last looked for
-        bool open{};  // its program's open one (open_of), under that one's key too
+        bool open{};  // its program's open one (open_of), under that one's key too; without fast_linking: its general variant
         bool stageless{}; // that one without a pixel stage
         needed_mark *mark{}; // its whole one's, not built yet
         u64 cost{};          // of one draw with it, for that

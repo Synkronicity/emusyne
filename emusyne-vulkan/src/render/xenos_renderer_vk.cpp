@@ -1466,6 +1466,7 @@ bool xenos_renderer::setup(vk_context *context) {
         interp_mode = 0;
     }
     general_first = interp_mode && !fast_linking && general_mode() == 1 && !(test_env("XBOX360_GENERAL_FIRST") && test_env("XBOX360_GENERAL_FIRST")[0] == '0');
+    general_always = general_first && !(test_env("XBOX360_GENERAL_ALWAYS") && test_env("XBOX360_GENERAL_ALWAYS")[0] == '0');
     open_mixed = open_states == 1 && interp_mode == 1 && interp_layout && interp_vs[xenos_interpreter::ANY] && [] {
         const char *e = test_env("XBOX360_MIXED");
         return !e || *e != '0';
@@ -4205,6 +4206,21 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
     // whose recipe the pack keeps now).
     const bool async = pipeline_async && async_pipelines && pack && !r.wire;
     bool not_ready = false;
+    // Where pipelines are built whole: a slower one draws for this one (found below), its own looked for when the threads have
+    // built some. Each such draw went through the pack's lock and its queues: 2.1 million in a first start of Rise of the Tomb Raider.
+    if (!fast_linking && async)
+        if (const auto at = linked.find(key); at != linked.end()) {
+            if (at->second.seen != batch_builds) {
+                if (const VkPipeline p = pack_built(key)) {
+                    linked.erase(at);
+                    return pipelines[key] = p;
+                }
+                at->second.seen = batch_builds;
+            }
+            general_draws += at->second.open;
+            open_drawn(at->second, key, c);
+            return at->second.p;
+        }
     if (fast_linking && async) {
         const auto at = linked.find(key);
         if (fast_linking == 1 && (at == linked.end() || at->second.seen != batch_builds)) {
@@ -4316,6 +4332,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         if (!r.wire) pack_note(r, *c.vs, *c.ps);
         if (plain_pipeline) {
             general_draws += general;
+            linked[key] = {plain_pipeline, batch_builds, general};
             return plain_pipeline;
         }
         if (r.depth_export & EARLY_TESTS) {
@@ -4324,8 +4341,10 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         }
         if (general && any_key != key) {
             const u64 likely = interp_mode && !fast_linking ? interp_estimate(c, !pixels_idle(r, c)) : 0;
-            if (const VkPipeline p = pack_general(any, *c.vs, *c.ps, false, likely)) {
+            // (Built among the spare jobs meanwhile, or asked for in front by pack_ahead: not asked for here.)
+            if (const VkPipeline p = general_always ? pack_general(any, *c.vs, *c.ps, false, likely) : pack_built(any_key)) {
                 ++general_draws;
+                linked[key] = {p, batch_builds, true};
                 return pipelines[any_key] = p;
             }
         }
