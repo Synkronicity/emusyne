@@ -7165,7 +7165,7 @@ void xenos_renderer::programs_found(std::vector<X::found_program> &&found, bool 
             if (each) {
                 char stamp[16];
                 wall_stamp(stamp);
-                std::fprintf(stderr, "[xenos found] %s ps %016llx, %zu steps\n", stamp, static_cast<unsigned long long>(hash), ps->program.steps.size());
+                std::fprintf(stderr, "[xenos found] %s ps %016llx, %zu steps, writes %x\n", stamp, static_cast<unsigned long long>(hash), ps->program.steps.size(), ps->program.colors);
             }
         }
 }

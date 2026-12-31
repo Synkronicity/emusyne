@@ -708,6 +708,16 @@ private:
     } long_states_of[2];
     // The same by the number of targets a program writes: AMD's Windows driver compiles one again for another number of them.
     std::array<long_states, 4> states_writing;
+    u32 targets_most{}; // the most colour targets a state noted so had
+    // Of the states noted for programs that write so many, the one with several targets used most.
+    static const recipe *several_of(const long_states &of) {
+        const recipe *best = nullptr;
+        u32 times = 0;
+        u64 at = 0;
+        for (const auto &[key, state] : of.seen)
+            if (state.second.color[1] && (state.first > times || (state.first == times && key > at))) best = &state.second, times = state.first, at = key;
+        return best;
+    }
     void note_long_state(const recipe &r, u32 outputs);
     // What targets the game draws into, by the number of colours its programs write: their formats and samples, and whether the
     // pixels' alpha goes to their coverage (recipe::mode's bit 3: 77 of the 254 pixel halves Red Dead Redemption's first town asked
