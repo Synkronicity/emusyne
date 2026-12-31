@@ -309,6 +309,8 @@ private:
     // A cube map with a border of its own (texture_layout::border): tex_info's size is the texture's, the image's the
     // stored one.
     static constexpr u32 stage_border = 1u << 21;
+    // Bits 23:22: the convolution filter's kernel (convolution_kernel), whose texels the shader weighs.
+    static constexpr u32 stage_kernel_shift = 22;
     // And the image it reads may have more texels than the console's texture: above 1x, bits 25-31 hold the scale the
     // image was drawn at, in sixths (one for a texture of the console's size). A target drawn at 13/6 is 1387 texels
     // for the console's 640 (whole pixels), but its picture lies at 13/6 of a texel per the console's: read by its
@@ -318,10 +320,24 @@ private:
     static void set_drawn_scale(std::array<u32, 4> &info, u32 sixths) {
         if (info[2] & stage_finer_mask) info[2] = (info[2] & ~stage_finer_mask) | sixths << stage_finer_shift;
     }
+    // The convolution filters (MAG 4, MIN 7), with their kernel in FILTER bits 15:13: 1 quincunx, 2 gaussian, or 0 for a
+    // stage that has none of the two. They weigh whole texels, at the spacing of the texture's own whatever its size on the
+    // screen (measured on a console: nvxx_stage.glsl kernel_texels). A linear texture takes its MAG filter at any
+    // footprint; a swizzled one switches between the two, so it has a kernel where both ask for it. Color textures of
+    // one level in 2D, of unsigned bytes, with no border color; read by PROJECT2D and PROJECT3D (nvxx_stage.glsl). Direct3D resolves a supersampled picture through it: the dashboard's 1280x1152 into 640x576.
+    static u32 convolution_kernel(const NVxx::graphics::tex_stage_t &tex) {
+        const u32 color = (tex.format >> 8) & 0xff, kernel = tex.filter >> 13 & 7;
+        if ((tex.filter >> 24 & 0xf) != 4 || kernel - 1 > 1 || (tex.format & 4u) || ((tex.format >> 4) & 0xf) == 3 ||
+            NVxx::depth_texture_bits(color) || NVxx::texture_words(color) || (tex.filter >> 28) || (tex.address & 0xf) == 4 ||
+            (tex.address >> 8 & 0xf) == 4)
+            return 0;
+        return NVxx::linear_format(color) || ((tex.filter >> 16 & 0x3f) == 7 && ((tex.format >> 16) & 0xf) <= 1) ? kernel : 0;
+    }
     // A stage that reads one texel through the nearest filter: a linear texture whose MAG filter is nearest (it filters
     // so at any footprint), or a 2D swizzled color texture of one level whose MAG and MIN filters are both nearest.
     // Cubes, volumes, depth textures and mipmaps keep the host sampler's choice.
     static bool nearest_reads(const NVxx::graphics::tex_stage_t &tex) {
+        if (convolution_kernel(tex)) return true; // the kernel's middle texel
         if ((tex.filter >> 24 & 0xf) != 1) return false;
         const u32 color = (tex.format >> 8) & 0xff, minify = tex.filter >> 16 & 0x3f;
         if (NVxx::linear_format(color)) return true;

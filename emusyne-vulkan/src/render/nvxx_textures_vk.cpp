@@ -769,7 +769,8 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
             (depth_bits && ((stage.filter >> 24) & 15) != 1 ? 128u : 0u) | // a shadow map's MAG filter is not nearest
             (layout.volume ? 16u | (stage.format >> 28) << 16 : 0u) | // a volume's log2 depth
             (nearest_reads(stage) ? stage_nearest : 0u) | (render_sixths != scale_one ? scale_one << stage_finer_shift : 0u) |
-            (((stage.filter >> 16) & 0x3f) >= 3 && ((stage.format >> 16) & 0xf) > 1 ? stage_mipmapped : 0u),
+            (((stage.filter >> 16) & 0x3f) >= 3 && ((stage.format >> 16) & 0xf) > 1 ? stage_mipmapped : 0u) |
+            convolution_kernel(stage) << stage_kernel_shift,
         color};
     if (layout.border) [[unlikely]] {
         state.tex_info[slot][0] = layout.inner_width;
@@ -991,9 +992,11 @@ VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &s
     const VkBorderColor border_color = custom_border(border) || border == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
                                        : border == 0xff000000u                                             ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
                                                                : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    // The shader weighs a convolution filter's texels, each read alone.
+    const u32 filter = convolution_kernel(stage) ? 0x01010000u : stage.filter;
     const u64 key = static_cast<u64>(stage.address & 0xf) | static_cast<u64>(stage.address >> 4 & 0xf0) | static_cast<u64>(stage.address >> 8 & 0xf00) |
-                    static_cast<u64>(bias_bits) << 12 | static_cast<u64>(stage.filter >> 16 & 0x3f) << 25 |
-                    static_cast<u64>(stage.filter >> 24 & 0xf) << 31 | static_cast<u64>(stage.control0 >> 6 & 0xffffff) << 35 |
+                    static_cast<u64>(bias_bits) << 12 | static_cast<u64>(filter >> 16 & 0x3f) << 25 |
+                    static_cast<u64>(filter >> 24 & 0xf) << 31 | static_cast<u64>(stage.control0 >> 6 & 0xffffff) << 35 |
                     static_cast<u64>(border_color) << 59 | static_cast<u64>(stage.control0 >> 4 & 3) << 62;
     if (auto found = samplers.find(key); found != samplers.end()) return found->second;
     const auto address = [](u32 mode) {
@@ -1004,7 +1007,7 @@ VkSampler NVxx_renderer::get_sampler_biased(const NVxx::graphics::tex_stage_t &s
             default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
         }
     };
-    const u32 minify = stage.filter >> 16 & 0x3f, magnify = stage.filter >> 24 & 0xf;
+    const u32 minify = filter >> 16 & 0x3f, magnify = filter >> 24 & 0xf;
     const bool mipmapped = minify >= 3 && minify <= 6;
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     info.magFilter = magnify == 1 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;

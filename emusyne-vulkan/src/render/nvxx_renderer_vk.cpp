@@ -1431,7 +1431,8 @@ constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u 
               border_bit = 1u << 15, // a stage reads a cube map with a border of its own (stage_border)
               step_bit = 1u << 16,   // while shrinking, a screen-shaped draw into a small target, which may be a console_step
               fog_shift = 17,        // bits 19:17, the fog's curve (nvxx.frag fog_here)
-              word_bit = 1u << 20;   // a stage reads a texture of 16-bit words (nvxx.frag word_texel)
+              word_bit = 1u << 20,   // a stage reads a texture of 16-bit words (nvxx.frag word_texel)
+              kernel_bit = 1u << 21; // a stage reads through a convolution filter (convolution_kernel)
 
 // What a draw's pixels take of its fog: the curve, and for linear_abs its bias less 1 and its multiplier's sign.
 struct pixel_fog {
@@ -1513,6 +1514,10 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // interpolation leaves a hair either side of a texel edge the card's 1/256 steps land on, and a host sampler's
         // own tie at an edge, would pick another (issue 22: NVIDIA's text and UI). get_texture marks the stage.
         if (nearest_reads(tex)) state.params[15] |= snap_bit;
+        if (convolution_kernel(tex)) [[unlikely]] state.params[15] |= kernel_bit;
+        else if ((tex.filter >> 24 & 0xf) == 4 || (tex.filter >> 16 & 0x3f) == 7) [[unlikely]]
+            report_unmodelled("NVxx renderer", "a convolution filter on a texture other than a plain 2D one of unsigned bytes, in "
+                                               "one of MIN and MAG alone, or with a kernel not known (FILTER): read bilinear", tex.filter);
         if (NVxx::texture_words(color)) state.params[15] |= word_bit;
         // Above 1x, a textured draw in the screen's own pixels reads as the card does (nvxx_stage.glsl screen_2d), in
         // pipelines of its own so no other draw carries the work; only where a stage could use it, a texture without
