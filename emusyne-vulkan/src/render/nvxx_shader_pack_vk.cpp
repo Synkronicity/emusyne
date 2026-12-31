@@ -1,7 +1,9 @@
 #include "render/nvxx_renderer_vk.h"
 #include "helpers/console_diagnostics.h"
+#include "helpers/work_pool.h"
 
 #ifdef JSM_VULKAN
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -134,16 +136,18 @@ void NVxx_renderer::open_shader_pack() {
         if (compiler->packed_transforms.insert(words).second && words.size() > 1 &&
             static_cast<i64>(words[0]) <= transform_words_most)
             compiler->preload[pipeline_compiler::transforms].push_back({{}, {}, {}, words});
+    compiler->preload_total = compiler->preload[pipeline_compiler::draws].size() + compiler->preload[pipeline_compiler::transforms].size();
     compiler->pack_entries[pipeline_compiler::draws] = draws.size();
     compiler->pack_entries[pipeline_compiler::transforms] = transforms.size();
     compiler->pack_draws = std::move(draws);
     compiler->pack_transforms = std::move(transforms);
 }
 
-// Once the generic pipelines are built: the machine waits for those, not for the pack.
+// Once the generic pipelines are built. The machine waits for the pack as for those (prebuild_progress): a game's
+// known pipelines are built before it runs, not beside its first seconds.
 void NVxx_renderer::queue_shader_pack() {
     std::lock_guard guard(compiler->lock);
-    if (compiler->preloading) return;
+    if (compiler->preloading || compiler->stopping) return;
     const size_t draws = compiler->preload[pipeline_compiler::draws].size(),
                  transforms = compiler->preload[pipeline_compiler::transforms].size();
     if (!draws && !transforms) return;
@@ -156,11 +160,21 @@ void NVxx_renderer::queue_shader_pack() {
             start_compiling(kind);
             compiler->wake[kind].notify_one();
         }
-}
-
-size_t NVxx_renderer::shader_pack_left() const {
-    std::lock_guard guard(compiler->lock);
-    return compiler->preloading ? compiler->preload_left : 0;
+    // On the cores the machine is not using yet (the generic ones are built so).
+    const size_t most = static_cast<size_t>(std::max(WorkPool::physical_cores() - 2, 0));
+    const size_t count = std::min({draws + transforms, most, size_t{6}});
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, static_cast<size_t>(16) << 20);
+    for (size_t n = 0; n < count; ++n) {
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, [](void *self) -> void * {
+                static_cast<NVxx_renderer *>(self)->help_shader_pack();
+                return nullptr;
+            }, this) == 0)
+            compiler->helpers.push_back(thread);
+    }
+    pthread_attr_destroy(&attributes);
 }
 
 // The caller holds compiler->lock. A job a draw queued, kept for the pack where its pipeline is new to it.
@@ -264,7 +278,7 @@ void NVxx_renderer::close_shader_pack() {
         compiler->asked_count[kind] = compiler->new_count[kind] = 0;
         compiler->preload_built[kind] = compiler->preload_dropped[kind] = 0;
     }
-    compiler->preload_left = 0;
+    compiler->preload_left = compiler->preload_total = 0;
     shader_pack_path.clear();
 }
 #endif

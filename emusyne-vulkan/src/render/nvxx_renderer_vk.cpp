@@ -1431,7 +1431,8 @@ constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10, color_space_bit = 1u 
               border_bit = 1u << 15, // a stage reads a cube map with a border of its own (stage_border)
               step_bit = 1u << 16,   // while shrinking, a screen-shaped draw into a small target, which may be a console_step
               fog_shift = 17,        // bits 19:17, the fog's curve (nvxx.frag fog_here)
-              word_bit = 1u << 20;   // a stage reads a texture of 16-bit words (nvxx.frag word_texel)
+              word_bit = 1u << 20,   // a stage reads a texture of 16-bit words (nvxx.frag word_texel)
+              kernel_bit = 1u << 21; // a stage reads through a convolution filter (convolution_kernel)
 
 // What a draw's pixels take of its fog: the curve, and for linear_abs its bias less 1 and its multiplier's sign.
 struct pixel_fog {
@@ -1513,6 +1514,10 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         // interpolation leaves a hair either side of a texel edge the card's 1/256 steps land on, and a host sampler's
         // own tie at an edge, would pick another (issue 22: NVIDIA's text and UI). get_texture marks the stage.
         if (nearest_reads(tex)) state.params[15] |= snap_bit;
+        if (convolution_kernel(tex)) [[unlikely]] state.params[15] |= kernel_bit;
+        else if ((tex.filter >> 24 & 0xf) == 4 || (tex.filter >> 16 & 0x3f) == 7) [[unlikely]]
+            report_unmodelled("NVxx renderer", "a convolution filter on a texture other than a plain 2D one of unsigned bytes, in "
+                                               "one of MIN and MAG alone, or with a kernel not known (FILTER): read bilinear", tex.filter);
         if (NVxx::texture_words(color)) state.params[15] |= word_bit;
         // Above 1x, a textured draw in the screen's own pixels reads as the card does (nvxx_stage.glsl screen_2d), in
         // pipelines of its own so no other draw carries the work; only where a stage could use it, a texture without
@@ -1842,6 +1847,7 @@ void NVxx_renderer::prebuild_generic() {
     }
     pthread_attr_destroy(&attributes);
     if (work.threads.empty()) worker(&work);
+    if (work.jobs.empty()) queue_shader_pack(); // (no last job to queue it: the machine waits for the pack)
 }
 
 u32 NVxx_renderer::prebuild_progress(u32 &total) const {
@@ -1854,6 +1860,13 @@ u32 NVxx_renderer::prebuild_progress(u32 &total) const {
     if (fixed) {
         total += fixed->counted;
         built += fixed->finished.load(std::memory_order_relaxed);
+    }
+    // The game's shader pack, queued when the last of those is built (queue_shader_pack).
+    std::lock_guard guard(compiler->lock);
+    if (compiler->preload_total && (compiler->preloading || prebuild || fixed)) {
+        total += static_cast<u32>(compiler->preload_total);
+        if (compiler->preloading)
+            built += static_cast<u32>(compiler->preload_total - std::min(compiler->preload_left, compiler->preload_total));
     }
     return built;
 }
@@ -2161,6 +2174,44 @@ void NVxx_renderer::enqueue_compile(pipeline_compiler::job &&job) {
 }
 
 // A draw's own job goes before the shader pack's.
+// One of the threads that build the shader pack's pipelines beside compile_specialized's two, before the machine starts.
+void NVxx_renderer::help_shader_pack() {
+#if defined(__APPLE__)
+    pthread_setname_np("nvxx-pack");
+#elif !defined(_WIN32)
+    pthread_setname_np(pthread_self(), "nvxx-pack");
+#endif
+    std::unique_lock lock(compiler->lock);
+    while (!compiler->stopping) {
+        const bool draws_left = !compiler->preload[pipeline_compiler::draws].empty();
+        if (!draws_left && compiler->preload[pipeline_compiler::transforms].empty()) break;
+        const auto kind = draws_left ? pipeline_compiler::draws : pipeline_compiler::transforms;
+        pipeline_compiler::job job = std::move(compiler->preload[kind].front());
+        compiler->preload[kind].pop_front();
+        if (!(job.program.empty() ? compiler->asked.insert(job.key).second
+                                  : compiler->asked_transforms.insert(job.program).second)) {
+            preload_finished(kind, false);
+            continue;
+        }
+        ++compiler->building;
+        lock.unlock();
+        const VkPipeline pipeline = job.program.empty() ? build_pipeline(job.state, job.assembly, &job.key.fragment, job.blend, job.blender)
+                                                        : build_program(job.program);
+        lock.lock();
+        if (job.program.empty()) compiler->built.emplace_back(job.key, pipeline);
+        else compiler->built_transforms.emplace_back(std::move(job.program), pipeline);
+        --compiler->building;
+        preload_finished(kind, true);
+#if !defined(__APPLE__) // (as compile_specialized)
+        if (!compiler->preload_left) {
+            lock.unlock();
+            save_pipeline_cache();
+            lock.lock();
+        }
+#endif
+    }
+}
+
 void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
 #if defined(__APPLE__)
     pthread_setname_np(kind == pipeline_compiler::draws ? "nvxx-pipelines" : "nvxx-transforms");
@@ -2275,7 +2326,12 @@ VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShade
 
 VkPipeline NVxx_renderer::build_program(const std::vector<u32> &words) {
     if (!generate_transforms) return build_transform(&words, transform_specialized_shaders[transform_slots_class(words[0])]);
-    const std::vector<u32> code = transform_generator->module(words);
+    std::vector<u32> code;
+    {
+        // (One module at a time: the shader pack's threads make them too.)
+        std::lock_guard guard(compiler->generating);
+        code = transform_generator->module(words);
+    }
     const VkShaderModule module = load_shader(code.data(), code.size() * sizeof(u32));
     if (!module) return {};
     const VkPipeline pipeline = build_transform(nullptr, module, compile_caches[pipeline_compiler::transforms]);
@@ -2295,10 +2351,13 @@ VkPipeline NVxx_renderer::specialized_transform(const std::vector<u32> &words) {
 }
 
 void NVxx_renderer::stop_compiler() {
+    std::vector<pthread_t> helpers;
     {
         std::lock_guard guard(compiler->lock);
         compiler->stopping = true;
+        helpers.swap(compiler->helpers);
     }
+    for (pthread_t helper : helpers) pthread_join(helper, nullptr);
     for (auto kind : {pipeline_compiler::draws, pipeline_compiler::transforms}) {
         compiler->wake[kind].notify_all();
         if (compiler->started[kind]) pthread_join(compiler->threads[kind], nullptr);
@@ -2307,6 +2366,7 @@ void NVxx_renderer::stop_compiler() {
         compiler->preload[kind].clear();
     }
     compiler->preloading = false;
+    compiler->preload_total = 0; // (nothing of the pack is left to wait for)
     for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
     for (auto &[done, pipeline] : compiler->built_transforms) specialized_transforms.emplace(done, pipeline);
     compiler->built.clear();
