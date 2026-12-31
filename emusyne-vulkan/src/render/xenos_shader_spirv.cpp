@@ -133,7 +133,9 @@ xenos_shader_generator::xenos_shader_generator(std::span<const u32> code, bool i
                 if (name.size() != plain.size()) {
                     for (u32 n = 0; n < std::size(base_names); ++n)
                         if (plain == base_names[n]) ids[n] = w[1];
-                    if (constexpr std::string_view fetch = "xenos_vertex_fetch_"; plain.starts_with(fetch))
+                    // (A format's own: its number behind the name, and nothing else there, as xenos_vertex_fetch_open is not one.)
+                    if (constexpr std::string_view fetch = "xenos_vertex_fetch_"; plain.starts_with(fetch) && plain.size() > fetch.size() &&
+                                                                                  plain.find_first_not_of("0123456789", fetch.size()) == plain.npos)
                         if (const u32 format = static_cast<u32>(std::atoi(std::string(plain.substr(fetch.size())).c_str())); format < 64) ids[vertex_fetch_first + format] = w[1];
                     for (u32 n = 0; n < UCODE::V_COUNT; ++n)
                         if (!vector_names[n].empty() && plain == vector_names[n]) ids[vector_first + n] = w[1];
