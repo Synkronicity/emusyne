@@ -138,7 +138,15 @@ void shader_scan::look_object(const u8 *ram, u64 ram_bytes, u64 flush_at, std::v
     if (const u64 page = object >> PAGE_LOG2; !warm[page]) warm[page] = true, ++warm_pages;
     read_at[static_cast<u32>(object)] = u64{pointer} << 32 | word(ram + object + FETCHES_AT + 4);
     ++objects;
-    if (!seen.insert(shader_hash(false, p.words)).second) return;
+    // Known by its words without the two that say which program it is: Red Dead Redemption has thousands of objects whose
+    // programs differ in those alone, one form all of them, and each handed over is parsed by the renderer.
+    u64 known = shader_hash(false, p.words);
+    if (const size_t n = p.words.size(); n >= 3 && p.words[n - 3] == TRAILER) {
+        std::vector<u32> plain = p.words;
+        plain[n - 2] = plain[n - 1] = 0;
+        known = shader_hash(false, plain);
+    }
+    if (!seen.insert(known).second) return;
     ++programs;
     out.push_back(std::move(p));
 }
