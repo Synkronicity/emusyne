@@ -3928,20 +3928,25 @@ bool core::device_timeline_step(u64 &until) {
             late_lock.note(got > real ? got - real : 0, frames);
             if (got > real + CLOCK_PERIOD) ++late_lock_owner[owner >= 0 && owner < static_cast<int>(THREADS) ? static_cast<u32>(owner) : THREADS];
         }
-        const u64 target = std::min(std::max(machine_cycles, rt_machine_at(host_clock.counter())), end);
         // Wakes an interrupt raised without the machine's lock deferred (interrupt_wakes).
         if (const u32 wakes = deferred_wakes.exchange(0, std::memory_order_acq_rel)) interrupt_wakes(wakes);
-        while (ok && machine_cycles < target) {
-            const u64 step = std::min(target - machine_cycles, std::max<u64>(next_event() - machine_cycles, 1));
-            const u64 ms = machine_cycles / CLOCK_PERIOD;
-            ok = advance_machine(step);
-            if (machine_cycles / CLOCK_PERIOD != ms) {
-                const u64 real = rt_machine_at(host_clock.counter()), at = machine_cycles / CLOCK_PERIOD * CLOCK_PERIOD;
-                late_ms.note(real > at ? real - at : 0, frames);
-            }
-            if (gpu_thread) {
-                xenos_gpu.clock = machine_cycles;
-                if (ok && machine_cycles >= xenos_gpu.display_due) ok = clock_display();
+        // To the host clock's time, and once more to where it has come meanwhile (a few times at most): what came due
+        // while a step ran long goes out now, not at this thread's next wake.
+        for (u32 pass = 0; ok && pass < 4; ++pass) {
+            const u64 target = std::min(std::max(machine_cycles, rt_machine_at(host_clock.counter())), end);
+            if (machine_cycles >= target) break;
+            while (ok && machine_cycles < target) {
+                const u64 step = std::min(target - machine_cycles, std::max<u64>(next_event() - machine_cycles, 1));
+                const u64 ms = machine_cycles / CLOCK_PERIOD;
+                ok = advance_machine(step);
+                if (machine_cycles / CLOCK_PERIOD != ms) {
+                    const u64 real = rt_machine_at(host_clock.counter()), at = machine_cycles / CLOCK_PERIOD * CLOCK_PERIOD;
+                    late_ms.note(real > at ? real - at : 0, frames);
+                }
+                if (gpu_thread) {
+                    xenos_gpu.clock = machine_cycles;
+                    if (ok && machine_cycles >= xenos_gpu.display_due) ok = clock_display();
+                }
             }
         }
         event = std::min(next_event(), end);
@@ -4118,12 +4123,23 @@ bool core::advance_machine(u64 step) {
     if (blank_trail_now.on) blank_trail_now.step_marks[0] = host_clock.counter();
     if (disc_came.load(std::memory_order_relaxed) && disc_came.exchange(false, std::memory_order_acquire)) disc_data_came();
     if (blank_trail_now.on) blank_trail_now.step_marks[1] = host_clock.counter();
-    // XBOX360_SATA_DELAY_US: a held transfer whose time has come moves now.
+    // XBOX360_SATA_DELAY_US: a held transfer whose time has come moves now. The hard disk's, free running with a helper
+    // thread, as that thread's job (under the machine's lock, as a guest thread's own move): its write is the host's file's
+    // too, and one that allocates is synced, 20 ms on a Steam Deck once after every power-on of a game whose row holds its
+    // disk's transfers (title_disk_us), in this step, on the thread that sends the vertical blanks (one 5 to 13 ms late in
+    // every such start). A guest thread at the port's registers before the job runs finds the hold released and moves it
+    // itself; the job then finds nothing to move. (The DVD's move is a copy out of memory: here, as it was.)
     for (u32 n = 0; n < 2; ++n)
         if (sata_delay &d = sata_delays[n]; d.due && !d.released && machine_cycles >= d.due) {
             d.released = true;
-            sata_move(n ? sata_hdd : sata_dvd);
+            if (n && helper_thread && device_timeline && free_running.load(std::memory_order_acquire))
+                submit_shared([this, n] {
+                    const machine_guard held(*this);
+                    sata_move(n ? sata_hdd : sata_dvd);
+                });
+            else sata_move(n ? sata_hdd : sata_dvd);
         }
+    if (blank_trail_now.on) blank_trail_now.step_marks[4] = host_clock.counter();
     for (u32 n = 0; n < 2; ++n)
         if (const u64 due = sata_lines[n].due; due && machine_cycles >= due) sata_answer(n);
     if (blank_trail_now.on) blank_trail_now.step_marks[2] = host_clock.counter();
@@ -4157,8 +4173,9 @@ bool core::advance_machine(u64 step) {
         const auto ms = [&](u64 a, u64 b) { return static_cast<double>(b - a) * 1e3 / static_cast<double>(host_clock.counter_hz); };
         const u64 *k = blank_trail_now.step_marks;
         if (now - k[0] > host_clock.counter_hz / 1000)
-            std::fprintf(stderr, "[long step] frame %llu: %.2f ms: the disc's data %.2f, the drives' transfers %.2f, the millisecond's work (clock, USB, audio queued, patches) %.2f\n",
-                         static_cast<unsigned long long>(frames), ms(k[0], now), ms(k[0], k[1]), ms(k[1], k[2]), ms(k[2], now));
+            std::fprintf(stderr, "[long step] frame %llu: %.2f ms: the disc's data %.2f, the drives' held transfers %.2f, their interrupts %.2f, the millisecond's work "
+                                 "(clock, USB, audio queued, patches) %.2f\n",
+                         static_cast<unsigned long long>(frames), ms(k[0], now), ms(k[0], k[1]), ms(k[1], k[4]), ms(k[4], k[2]), ms(k[2], now));
     }
     const bool poll_crossed = machine_cycles / GPU::core::WAIT_POLL != before / GPU::core::WAIT_POLL;
     const bool display_now = machine_cycles >= xenos_gpu.display_due;

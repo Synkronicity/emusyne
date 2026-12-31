@@ -988,8 +988,17 @@ bool core::sata_paced(SATA::port &port) {
 // in the VM: Red Dead Redemption copies its disc to the hard disk by ~3,500 commands a second as it plays, and its busiest
 // thread spent 6% of its time asking the time here).
 void core::sata_move(SATA::port &port, bool driver) {
+    const u64 t0 = blank_trail_now.on ? host_clock.counter() : 0;
     const bool moves = (port.dma.status & 1) && (port.dma.command & 1) && port.drive.dma_pending;
     if (moves) sata_transfer(port);
+    if (t0) {
+        // (XBOX360_VBLANK_LOG=2: a move of over a millisecond, for the timeline's long steps.)
+        const u64 t1 = host_clock.counter();
+        if (t1 - t0 > host_clock.counter_hz / 1000)
+            std::fprintf(stderr, "[long move] %s: %.2f ms in the transfer (moves %d, %u bytes staged, at %u)\n", port.name,
+                         static_cast<double>(t1 - t0) * 1e3 / static_cast<double>(host_clock.counter_hz), moves ? 1 : 0,
+                         static_cast<unsigned>(port.drive.dma_data.size()), static_cast<unsigned>(port.drive.dma_position));
+    }
     if (port.irq_rose()) {
         if (sata_trace) std::printf("[sata] %s interrupt (status %02x)\n", port.name, port.drive.status);
         const u32 n = &port == &sata_dvd ? 0 : 1;
@@ -1072,6 +1081,8 @@ void core::sata_transfer(SATA::port &port) {
         }};
     const u64 started = emu_rdtsc();
     port.run_dma(mem);
+    if (blank_trail_now.on && (emu_rdtsc() - started) * 1000 / emu_rdtsc_hz() >= 1)
+        std::fprintf(stderr, "[long move] %s: run_dma itself %.2f ms\n", port.name, static_cast<double>(emu_rdtsc() - started) * 1e3 / static_cast<double>(emu_rdtsc_hz()));
     {
         const u64 ns = (emu_rdtsc() - started) * 1'000'000'000 / emu_rdtsc_hz();
         sata_hold &h = sata_holds[&port == &sata_dvd ? 0 : 1];
