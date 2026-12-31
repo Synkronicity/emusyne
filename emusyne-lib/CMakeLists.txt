@@ -389,6 +389,8 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360_hdd.cpp"
         "src/system/xbox360/xbox360_settings.h"
         "src/system/xbox360/xbox360_settings.cpp"
+        "src/system/xbox360/xbox360_setup.h"
+        "src/system/xbox360/xbox360_setup.cpp"
         "src/system/xbox360/usb/xbox360_controller.h"
         "src/system/xbox360/usb/xbox360_controller.cpp"
         "src/system/xbox360/xbox360_firmware.cpp"

@@ -11,6 +11,7 @@
 #include "helpers/build_info.h"
 #include "qcow2_host.h"
 #include "sparse_container.h"
+#include "xbox360_console_setup.h"
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox_new_machine.h"
 #include "system/xbox/xbox_titles.h"
@@ -154,6 +155,29 @@ int main(int argc, char **argv)
         std::printf("imported %s -> %s\n", argv[2], argv[3]);
         return 0;
     }
+#if EMUSYNE_HAS_CORE(xbox360)
+    if (argc > 1 && !std::strcmp(argv[1], "--x360-setup")) {
+        // An Xbox 360 of this install's own: FOLDER is the firmware folder (--bios).
+        xbox360_console_setup::options wanted;
+        std::vector<const char *> paths;
+        for (i32 i = 2; i < argc; ++i) {
+            if (!std::strcmp(argv[i], "--any-version")) wanted.any_version = true;
+            else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) wanted.has_seed = true, wanted.seed = std::strtoull(argv[++i], nullptr, 0);
+            else paths.push_back(argv[i]);
+        }
+        std::string error;
+        if (paths.size() != 2) {
+            std::fprintf(stderr, "usage: %s --x360-setup J-Runner-with-Extras.zip FOLDER [--seed N] [--any-version]\n", argv[0]);
+            return 2;
+        }
+        if (!xbox360_console_setup::install(paths[0], paths[1], wanted, error)) {
+            std::fprintf(stderr, "%s\n", error.c_str());
+            return 1;
+        }
+        std::printf("an Xbox 360's nand.bin, fuses.bin and key_1bl.bin are in %s\n", paths[1]);
+        return 0;
+    }
+#endif
     if (argc > 2 && (!strncmp(argv[1], "--tu-", 5) || !strncmp(argv[1], "--x360-fatx-", 12))) {
         const i32 status = run_x360_tu_tool(argc, argv);
         if (status >= 0) return status;
