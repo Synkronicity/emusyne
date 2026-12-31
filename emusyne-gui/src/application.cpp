@@ -19297,6 +19297,9 @@ void imgui_emusyne_app::do_play()
             return;
         }
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        if (which == jsm::systems::XBOX360 && x360_updates_hold_launch()) return;
+#endif
         if (fsys->machine_bundle_id.empty() && fsys->construction_request.mode) {
             const hardware_catalog &catalog = get_hardware_catalog();
             for (const resource_reference_description &reference : fsys->construction_request.mode->launch_resources) {
@@ -21638,6 +21641,7 @@ void imgui_emusyne_app::end_frame_ui()
     render_update_ask();
     ask_xbox360();
     watch_disk_space();
+    poll_x360_update();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();

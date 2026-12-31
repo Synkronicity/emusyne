@@ -1123,6 +1123,19 @@ struct imgui_emusyne_app {
     bool show_xbox360_updates{};
     bool xbox360_updates_was_showing{};
     int xbox360_updates_power{-1};
+    // A 360 game's first launch looks for a title update for it (xbox360_update_ask.cpp), and waits for the answers.
+    enum class x360_update_steps { none, asking, looking, offering, downloading };
+    x360_update_steps x360_update_step{x360_update_steps::none};
+    bool x360_update_answered{};       // the launch that follows asks no more
+    bool x360_update_waiting_notice{}; // "Checking…" or "Downloading…" is up
+    u32 x360_update_title{};
+    u64 x360_update_until_ms{};
+    const full_system *x360_update_for{}; // the machine waiting
+    bool x360_updates_hold_launch();
+    void look_for_x360_update();
+    void poll_x360_update();           // each frame
+    void close_x360_update_wait();
+    void start_after_x360_updates(bool looked);
     void render_xbox_saves_page(xbox_saves_page &page);
     xbox_saves_page xbox_saves;
     // Its Game Content tab (xbox_content_page): the library's content and updates and what the disk holds.

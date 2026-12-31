@@ -9,7 +9,9 @@
 #include <map>
 #include <thread>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <csignal>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -623,10 +625,30 @@ bool fetch(const std::string &url, const std::string &path, const std::string &h
     if (!WIFEXITED(status) || WEXITSTATUS(status))
         return fail(error, "the download failed (curl " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")");
 #else
+    // With no console window, and ended as soon as it is cancelled.
     std::string command;
     for (const std::string &a : args) command += "\"" + a + "\" ";
-    if (std::system(command.c_str())) return fail(error, "the download failed (network error, or curl is missing)");
-    if (cancel && cancel->load()) return fail(error, "cancelled");
+    std::wstring wide(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, command.c_str(), -1, nullptr, 0)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, command.c_str(), -1, wide.data(), static_cast<int>(wide.size()));
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, wide.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
+        return fail(error, "curl could not be started");
+    CloseHandle(process.hThread);
+    bool stopped = false;
+    while (WaitForSingleObject(process.hProcess, 50) == WAIT_TIMEOUT)
+        if (cancel && cancel->load()) {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, INFINITE);
+            stopped = true;
+            break;
+        }
+    DWORD status = 1;
+    GetExitCodeProcess(process.hProcess, &status);
+    CloseHandle(process.hProcess);
+    if (stopped) return fail(error, "cancelled");
+    if (status) return fail(error, "the download failed (curl " + std::to_string(status) + ")");
 #endif
     return true;
 }
