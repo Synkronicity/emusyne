@@ -965,6 +965,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             if (p) built[j.key] = p, ++exports_built, fresh(end - start);
             export_ns += nanoseconds(end - start);
             opened_one(j);
+            if (j.spare) --spare_running;
             finished = end;
             changed.notify_all();
             continue;
@@ -2066,8 +2067,13 @@ void xenos_renderer::wait_disc() {
     while (!p.stopping && (disc_reading.load(std::memory_order_acquire) || !p.pending.empty() || !p.building.empty())) p.changed.wait_for(held, std::chrono::milliseconds(100));
     p.hurry = false;
     p.changed.notify_all();
-    std::fprintf(stderr, "[xenos] the game's disc read and what it holds built %.1f s after the wait began, before the machine starts: %llu programs on it, %llu compiled\n",
-                 std::chrono::duration<double>(clock_type::now() - start).count(), static_cast<unsigned long long>(disc_found), static_cast<unsigned long long>(p.warmed));
+    const double waited = std::chrono::duration<double>(clock_type::now() - start).count();
+    if (!disc_found && p.disc_marked)
+        std::fprintf(stderr, "[xenos] the game's disc was read at an earlier start (%llu programs compiled then): the pack built %.1f s after the wait began, before the machine starts\n",
+                     static_cast<unsigned long long>(p.disc_programs_before), waited);
+    else
+        std::fprintf(stderr, "[xenos] the game's disc read and what it holds built %.1f s after the wait began, before the machine starts: %llu programs on it, %llu compiled\n",
+                     waited, static_cast<unsigned long long>(disc_found), static_cast<unsigned long long>(p.warmed));
 }
 
 void xenos_renderer::note_form(const X::shader &vs) {
@@ -2227,8 +2233,11 @@ void xenos_renderer::build_open_ahead() {
     for (size_t k = 0; k < by_turn.size(); ++k) early.queued_in[k] += by_turn[k];
 }
 
-// The memory exports found in the game's memory, in front of what is not waited for: the first batch with one would build it itself,
-// as nothing stands in for it (0.85 and 0.28 s in Rise of the Tomb Raider without a pack, on a Steam Deck).
+// The memory exports found in the game's memory or on its disc: the first batch with one would build it itself, as nothing stands
+// in for it (0.85 and 0.28 s in Rise of the Tomb Raider without a pack, on a Steam Deck). No draw has asked for them: rank::OTHER,
+// put as the other programs found are. Put as what draws wait for, they held every thread in front of the draws that had nothing
+// to draw with: Far Cry 3's executables hold 137, 5.3 s each on AMD's Windows driver, and its logos and menu came at 8 pictures
+// a second for 65 s of a first start, the interpreter drawing them.
 void xenos_renderer::build_exports_ahead() {
     std::vector<std::shared_ptr<X::shader>> some;
     {
@@ -2246,9 +2255,9 @@ void xenos_renderer::build_exports_ahead() {
         p.ahead_shaders.try_emplace(vs->hash, shader_pack::packed_shader{false, vs->words});
         recipe r{};
         r.vs = vs->hash;
-        shader_pack::job j{r, key, VK_NULL_HANDLE, 0, true, false, false, false, EXPORT};
-        if (p.weighed) j.weight = ~u64{0};
-        shader_pack::put(p.queue_of(key, false), j, place::BEHIND);
+        shader_pack::job j{r, key, VK_NULL_HANDLE, 0, false, false, false, true, EXPORT};
+        auto &queue = p.queue_of(key, false);
+        queue.insert(std::ranges::find_if(queue, [](const shader_pack::job &other) { return shader_pack::rank_of(other) == shader_pack::rank::OTHER && !other.interp; }), j);
         ++queued;
     }
     if (!queued) return;
