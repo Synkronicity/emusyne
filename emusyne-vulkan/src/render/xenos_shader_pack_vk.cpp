@@ -2039,7 +2039,7 @@ VkPipeline xenos_renderer::general_waited(const X::render_command &c, u32 interp
     shader_pack &p = *pack;
     const recipe own = recipe_of(c, interpolators, param_gen, nullptr, rounds), any = general_of(own);
     const u64 own_key = own.key(), any_key = any.key();
-    if (own.wire || own_key == any_key) return VK_NULL_HANDLE;
+    if (own.wire || own_key == any_key || !general_for(own, c)) return VK_NULL_HANDLE;
     bool made = false;
     {
         const std::lock_guard held(p.lock);
@@ -2145,9 +2145,9 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
     const VkRenderPass pass = pass_for(color, r.msaa);
     if (!pass) return VK_NULL_HANDLE;
     const u32 unblended = unblended_of(r);
-    const u64 cost = p.weighed ? interp_estimate(c) : 0;
+    const u64 cost = p.weighed ? interp_estimate(c, !pixels_idle(r, c)) : 0;
     // Its program's general variant is asked for in front, and its own behind all others (general_first).
-    const bool behind = p.weighed && general_first && has_general(*c.ps) && general_of(r).key() != key;
+    const bool behind = p.weighed && general_first && general_for(r, c) && general_of(r).key() != key;
     if (behind && !pipelines.count(general_of(r).key()))
         if (const VkPipeline made = pack_general(general_of(r), *c.vs, *c.ps, false, cost)) pipelines[general_of(r).key()] = made;
     {

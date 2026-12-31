@@ -384,6 +384,18 @@ private:
         r.vs_guards = r.ps_guards = 0;
         return r;
     }
+    // A draw that shows nothing of its pixel program: it writes no colour (fixed_state_of's masks), drops no pixel and has no depth
+    // of its own (early_possible, and the alpha test off: what EARLY_TESTS stands for, also where no draw is given it). The shader
+    // interpreter runs none of the program's steps for it. (Far Cry 3 marks its lights' pixels in the stencil buffer with the
+    // lights' programs still bound, 170 to 290 steps: run for every pixel of the screen, four such draws took 0.4 to 0.9 s of a
+    // picture on a Radeon Vega 6 until their pipelines were built.)
+    static bool pixels_idle(const recipe &r, const XBOX360::XENOS::render_command &c);
+    // Its own pipeline has no pixel stage where the device takes one without (no_pixel_stage): no general variant for it, whose
+    // pixel stage is the whole program, compiled for nothing (0.3 to 0.5 s each on AMD's Windows driver).
+    bool general_for(const recipe &own, const XBOX360::XENOS::render_command &c) const {
+        return has_general(*c.ps) && !(no_pixel_stage && pixels_idle(own, c));
+    }
+    u64 interp_idle{}; // interpreted draws of pixels_idle
     u64 general_asked{}, general_draws{}, general_waits{}, general_waits_ns{};
     // That variant where the compile threads have built it; asked for, behind what draws wait for, where they do not know it.
     VkPipeline pack_general(const recipe &general, const XBOX360::XENOS::shader &vs, const XBOX360::XENOS::shader &ps, bool soon = false, u64 cost = 0);
@@ -850,7 +862,7 @@ private:
     std::array<u32, 2> interp_sizes(const XBOX360::XENOS::render_command &c);
     // What the interpreter will likely take over a draw, in those units: one that fills its scissor (a quad, a pass without depth
     // test) its every pixel, an object of a scene, as they go, a sixty-fourth of them.
-    u64 interp_estimate(const XBOX360::XENOS::render_command &c);
+    u64 interp_estimate(const XBOX360::XENOS::render_command &c, bool pixels = true); // (pixels false: pixels_idle)
     std::unordered_map<u64, u64> batch_interpreted; // this batch's, by the key of the pipeline the draws wait for (pack_weigh)
     void pack_weigh();
     std::vector<u8> was_interpreted; // each command of the batch (XBOX360_RENDER_TIMES=3)

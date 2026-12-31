@@ -4275,7 +4275,7 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
         if (const auto found = pipelines.find(plain_key); found != pipelines.end()) plain_pipeline = found->second;
     }
     // A long program's general variant: the same pixels too, whatever this draw's guards, conversions and constants.
-    const bool general = async && has_general(*c.ps);
+    const bool general = async && general_for(r, c);
     const recipe any = general ? general_of(r) : recipe{};
     const u64 any_key = general ? any.key() : 0;
     if (general && !plain_pipeline && any_key != key)
@@ -4310,11 +4310,13 @@ VkPipeline xenos_renderer::pipeline(const X::render_command &c, u32 interpolator
             bool plain_not_ready = false;
             if (const VkPipeline p = pack_take(plain_key, true, plain_not_ready)) return pipelines[plain_key] = p;
         }
-        if (general && any_key != key)
-            if (const VkPipeline p = pack_general(any, *c.vs, *c.ps, false, interp_mode && !fast_linking ? interp_estimate(c) : 0)) {
+        if (general && any_key != key) {
+            const u64 likely = interp_mode && !fast_linking ? interp_estimate(c, !pixels_idle(r, c)) : 0;
+            if (const VkPipeline p = pack_general(any, *c.vs, *c.ps, false, likely)) {
                 ++general_draws;
                 return pipelines[any_key] = p;
             }
+        }
         pipeline_not_ready = true;
         return VK_NULL_HANDLE;
     }
@@ -4469,6 +4471,9 @@ void xenos_renderer::interp_teardown() {
                      static_cast<unsigned long long>(interp_refused), interp_used, static_cast<unsigned long long>(interp_encodes),
                      interp_encode_ns / 1e6, interp_encodes ? interp_encode_ns / 1e3 / static_cast<double>(interp_encodes) : 0.0,
                      static_cast<unsigned long long>(interp_parts), static_cast<unsigned long long>(interp_costly));
+    if (interp_idle)
+        std::fprintf(stderr, "[xenos] %llu of its draws ran none of their pixel steps (nothing of them shows)\n",
+                     static_cast<unsigned long long>(interp_idle));
     for (auto &[key, p] : interp_pipelines)
         if (p) vkDestroyPipeline(device, p, nullptr);
     interp_pipelines.clear();
@@ -4537,7 +4542,14 @@ std::array<u32, 2> xenos_renderer::interp_sizes(const X::render_command &c) {
     return {interp_programs[c.vs->hash].shape.fits, interp_programs[c.ps->hash].shape.fits};
 }
 
-u64 xenos_renderer::interp_estimate(const X::render_command &c) {
+bool xenos_renderer::pixels_idle(const recipe &r, const X::render_command &c) {
+    u32 written = 0;
+    for (u32 i = 0; i < 4; ++i)
+        if (r.color[i]) written |= r.mask >> (4 * i) & 0xf;
+    return !written && early_possible(r.depth_export, r.mode, c.ps->kills) && !(c.reg(CTX::RB_COLORCONTROL) & 8);
+}
+
+u64 xenos_renderer::interp_estimate(const X::render_command &c, bool pixels) {
     u32 first, count, vertex, pixel;
     if (!c.vs || !c.ps || !interp_program(*c.vs, first, count, vertex) || !interp_program(*c.ps, first, count, pixel)) return 0;
     const auto sizes = interp_sizes(c);
@@ -4546,7 +4558,8 @@ u64 xenos_renderer::interp_estimate(const X::render_command &c) {
     const u64 down = ((br >> 16) & 0x7fff) > ((tl >> 16) & 0x7fff) ? ((br >> 16) & 0x7fff) - ((tl >> 16) & 0x7fff) : 0;
     const u32 vertices = c.initiator >> 16;
     const bool fills = (c.initiator & 0x3f) == 8 || vertices <= (!(depth_control & 2) ? INTERP_PASS_VERTICES : !(depth_control & 4) ? INTERP_VOLUME_VERTICES : INTERP_OBJECT_VERTICES);
-    return (std::min<u64>(across * down, 2621440) * pixel * INTERP_SHARE[1][sizes[1]] / (fills ? 1 : 64) + u64{vertices} * vertex * INTERP_SHARE[0][sizes[0]]) / 32;
+    return ((pixels ? std::min<u64>(across * down, 2621440) * pixel * INTERP_SHARE[1][sizes[1]] / (fills ? 1 : 64) : 0) +
+            u64{vertices} * vertex * INTERP_SHARE[0][sizes[0]]) / 32;
 }
 
 VkPipeline xenos_renderer::interp_pipeline(const X::render_command &c, bool &kills, std::string &error, const formats *in_pass,
@@ -10826,6 +10839,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (!own_pipeline && !interp_waiting) return fail(error.c_str());
             interpreted = own_pipeline != VK_NULL_HANDLE;
             if (interpreted) {
+                if (pixels_idle(interp_state, c)) interp_weights[1] = 0; // (none of its pixel steps run)
                 // Its cost at most (INTERP_BOUND): the window scissor no wider than the surface, nor more than the
                 // EDRAM's 2,621,440 samples.
                 const u32 tl = c.reg(CTX::PA_SC_WINDOW_SCISSOR_TL), br = c.reg(CTX::PA_SC_WINDOW_SCISSOR_BR);
@@ -10878,8 +10892,8 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     ++job_now.interpreted, job_now.cost += cost;
                     if (pack && !fast_linking) {
                         const recipe own = recipe_of(c, interpolators, param_gen, nullptr, rounds);
-                        const u64 likely = interp_estimate(c);
-                        batch_interpreted[(has_general(*c.ps) ? general_of(own) : own).key()] += likely;
+                        const u64 likely = interp_estimate(c, !pixels_idle(own, c));
+                        batch_interpreted[(general_for(own, c) ? general_of(own) : own).key()] += likely;
                     }
                     if (times.each) was_interpreted.resize(std::max(was_interpreted.size(), n + 1)), was_interpreted[n] = 1;
                     // Over the bound with those before it: they are submitted, and this draw is the first of a further part.
@@ -11479,7 +11493,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
                     p = interp_pipeline(c, kills_here, error, &current_formats, INTERP_BUILT_AHEAD ? &state_waits : nullptr, rounds);
                     if (p) {
                         interpreted = true, open_given = mixed_given = false;
-                        const u64 cost = interp_estimate(c);
+                        const u64 cost = interp_estimate(c, !pixels_idle(interp_state, c));
                         ++interp_draws, ++job_now.interpreted, job_now.cost += cost, interp_cost += cost, interp_cost_all += cost;
                     }
                 }
@@ -11590,6 +11604,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             interp_push_block ip{};
             ip.draw = push;
             for (u32 i = 0; i < 4; ++i) ip.program[i] = interp_steps_of[i];
+            if (pixels_idle(interp_state, c)) ip.program[3] = 0, ++interp_idle;
             // (No input past the registers the program has of its own.)
             const xenos_interpreter::shape &vs = interp_programs[c.vs->hash].shape, &ps = interp_programs[c.ps->hash].shape;
             ip.inputs[0] = std::min(interpolators, ps.registers);
