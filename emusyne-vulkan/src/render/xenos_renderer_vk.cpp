@@ -272,7 +272,10 @@ constexpr u32 ALU_BYTES = 512 * 16, FETCH_AT = ALU_BYTES, VERTEX_BASE_AT = FETCH
               TEXTURE_BINDING_AT = VERTEX_BASE_AT + 96 * 4, ALPHA_AT = TEXTURE_BINDING_AT + 32 * 4, GUARDS_AT = ALPHA_AT + 8,
               WINDOW_AT = ALPHA_AT + 16, PRIMITIVE_AT = ALPHA_AT + 24, COLOR_SCALE_AT = ALPHA_AT + 28, LOOPS_AT = ALPHA_AT + 44, CLAMP_AT = LOOPS_AT + 32 * 4, GUARDS_HI_AT = CLAMP_AT + 4, FETCH_FAST_AT = (GUARDS_HI_AT + 8 + 15) & ~15u,
               CONSTANT_BYTES = FETCH_FAST_AT + 32 * 16;
-constexpr u32 TEXTURE_BINDINGS = 16, MAX_COMMANDS = 1024;
+// As many textures as the console has fetch constants (32): Rise of the Tomb Raider draws a Syrian rock with 18, and with 16
+// here its light buffer, the last, was read from whichever texture had the first binding (black, or bright, by the frame).
+// (texture_bindings: how many of them the device takes.)
+constexpr u32 TEXTURE_BINDINGS = 32, MAX_COMMANDS = 1024;
 // Draws' constants blocks this far apart in a buffer of many: a multiple of any device's minStorageBufferOffsetAlignment
 // (at most 256 by Vulkan's limits), for their dynamic offsets.
 constexpr u32 BLOCK_STRIDE = (CONSTANT_BYTES + 255) & ~255u;
@@ -1405,12 +1408,15 @@ bool xenos_renderer::setup(vk_context *context) {
                                depth_skeleton = nudged_reads   ? std::span<const u32>(xenos_fs_depth_nudged_spv)
                                                 : fetch_pieces ? std::span<const u32>(xenos_fs_depth_pieces_spv) : std::span<const u32>(xenos_fs_depth_spv),
                                rounded_skeleton = nudged_reads ? std::span<const u32>(xenos_fs_rounded_nudged_spv) : std::span<const u32>(xenos_fs_rounded_spv);
-    vertex_generator.emplace(std::span<const u32>(xenos_vs_spv), false, false, helper_copies);
-    rectangle_generator.emplace(std::span<const u32>(xenos_vs_rectangles_spv), false, false, helper_copies);
-    pixel_generator.emplace(pixel_skeleton, true, false, helper_copies);
-    depth_pixel_generator.emplace(depth_skeleton, true, false, helper_copies);
-    rounded_pixel_generator.emplace(rounded_skeleton, true, false, helper_copies);
-    export_generator.emplace(std::span<const u32>(xenos_export_spv), false, true, helper_copies);
+    texture_bindings = std::min({TEXTURE_BINDINGS, vk->props.limits.maxPerStageDescriptorSamplers, vk->props.limits.maxPerStageDescriptorSampledImages});
+    // XBOX360_TEXTURE_BINDINGS=n (a test's): as on a device that takes n.
+    if (const char *n = test_env("XBOX360_TEXTURE_BINDINGS")) texture_bindings = std::clamp<u32>(static_cast<u32>(std::strtoul(n, nullptr, 0)), 1, texture_bindings);
+    vertex_generator.emplace(with_textures(xenos_vs_spv), false, false, helper_copies);
+    rectangle_generator.emplace(with_textures(xenos_vs_rectangles_spv), false, false, helper_copies);
+    pixel_generator.emplace(with_textures(pixel_skeleton), true, false, helper_copies);
+    depth_pixel_generator.emplace(with_textures(depth_skeleton), true, false, helper_copies);
+    rounded_pixel_generator.emplace(with_textures(rounded_skeleton), true, false, helper_copies);
+    export_generator.emplace(with_textures(xenos_export_spv), false, true, helper_copies);
     if (!export_generator->usable()) {
         std::fprintf(stderr, "xenos renderer: the memory export skeleton is not usable\n");
         return false;
@@ -1429,7 +1435,7 @@ bool xenos_renderer::setup(vk_context *context) {
     li.bindingCount = 2;
     li.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout) != VK_SUCCESS) return false;
-    const VkDescriptorSetLayoutBinding texture_binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS,
+    const VkDescriptorSetLayoutBinding texture_binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_bindings,
                                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     li.bindingCount = 1;
     li.pBindings = &texture_binding;
@@ -1493,7 +1499,7 @@ bool xenos_renderer::setup(vk_context *context) {
         sli.bindingCount = 4;
         sli.pBindings = b;
         const VkPushConstantRange r{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(export_push)};
-        const VkDescriptorSetLayoutBinding sampled{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        const VkDescriptorSetLayoutBinding sampled{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_bindings, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo tli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         tli.bindingCount = 1;
         tli.pBindings = &sampled;
@@ -1766,7 +1772,7 @@ bool xenos_renderer::setup(vk_context *context) {
 
     // (A memory export's set holds four buffers, a draw's two.)
     VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * MAX_COMMANDS + 3 * COMPUTE_SETS + COPY_SETS},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURE_BINDINGS * MAX_COMMANDS + 2 * COPY_SETS + 2 * MAX_COMMANDS},
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_bindings * MAX_COMMANDS + 2 * COPY_SETS + 2 * MAX_COMMANDS},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, COMPUTE_SETS},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, MAX_COMMANDS}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -3919,6 +3925,18 @@ std::array<u16, 32> xenos_renderer::slot_codes(const X::shader &s, const fetch_c
     return slots;
 }
 
+std::span<const u32> xenos_renderer::with_textures(std::span<const u32> code) {
+    if (texture_bindings == TEXTURE_BINDINGS) return code;
+    std::vector<u32> &fit = fitted.emplace_back(code.begin(), code.end());
+    u32 constant = 0;
+    for (size_t at = 5; at < fit.size() && fit[at] >> 16; at += fit[at] >> 16) {
+        u32 *w = &fit[at];
+        if (w[0] == (4u << 16 | 71) && w[2] == 1 && w[3] == 0) constant = w[1];         // OpDecorate SpecId 0: XENOS_TEXTURES
+        else if (constant && w[0] == (4u << 16 | 50) && w[2] == constant) w[3] = texture_bindings; // OpSpecConstant
+    }
+    return fit;
+}
+
 void xenos_renderer::early_tests(std::vector<u32> &code) {
     // OpExecutionMode <the fragment entry point> EarlyFragmentTests, after the entry point's own modes.
     u32 entry = 0;
@@ -4358,6 +4376,7 @@ bool xenos_renderer::interp_setup() {
     interp_stamp = 0xcbf29ce484222325ull;
     std::vector<u32> alone;
     const auto module = [&](std::span<const u32> code, VkShaderModule &out) {
+        code = with_textures(code);
         for (const u32 w : code) interp_stamp = (interp_stamp ^ w) * 0x100000001b3ull;
         if (!vote) {
             alone.assign(code.begin(), code.end());
@@ -8159,7 +8178,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             }
             if (c.textures[slot] < 0) continue;
             if (used == TEXTURE_BINDINGS) {
-                error = "xenos renderer: a draw reads more than 16 textures";
+                error = "xenos renderer: a draw reads more than 32 textures";
                 release();
                 vkEndCommandBuffer(cb);
                 return false;
@@ -8634,6 +8653,24 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             if (times.phases) phase(PHASE_OTHER);
             bound.images[used] = {sampler(f, !filterable(host)), img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             bound.binding[slot] = in_order(slot, used++);
+        }
+        if (used > texture_bindings) {
+            // More than the device binds: each texture (with its sampler) once, whichever slots name it.
+            std::array<u32, TEXTURE_BINDINGS> to{};
+            u32 kept = 0;
+            for (u32 i = 0; i < used; ++i) {
+                u32 at = 0;
+                while (at < kept && (bound.images[at].sampler != bound.images[i].sampler || bound.images[at].imageView != bound.images[i].imageView)) ++at;
+                if (at == kept) bound.images[kept++] = bound.images[i];
+                to[i] = at;
+            }
+            if (kept > texture_bindings) {
+                report_unmodelled("xenos renderer", "a draw reads more textures than the device's shaders do: those past its number black");
+                kept = texture_bindings;
+                bound.images[kept - 1] = {dummy_sampler, dummy_texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            }
+            for (u32 &at : bound.binding) at = std::min(to[at], kept - 1);
+            used = kept;
         }
         if (note.drops) drop(c);
     }
@@ -9718,7 +9755,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             dai.pSetLayouts = &export_texture_set_layout;
             if (vkAllocateDescriptorSets(device, &dai, &sets[1]) != VK_SUCCESS) return false;
             w.dstSet = sets[1];
-            w.descriptorCount = TEXTURE_BINDINGS;
+            w.descriptorCount = texture_bindings;
             w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             w.pImageInfo = sampled.images.data();
             vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
@@ -11114,7 +11151,7 @@ bool xenos_renderer::draw(X::command_list &commands, std::vector<X::ram_store> &
             texture_sets.push_back({images, images_used, sets[1]});
             writes[2].dstSet = sets[1];
             writes[2].dstBinding = 0;
-            writes[2].descriptorCount = TEXTURE_BINDINGS;
+            writes[2].descriptorCount = texture_bindings;
             writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[2].pImageInfo = images.data();
             write_count = 3;

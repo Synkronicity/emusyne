@@ -19,7 +19,9 @@ layout(std430, set = 0, binding = 1) readonly buffer xenos_constants_block {
     uvec4 fetch_fast[32];     // each texture slot's fetch worked out once a draw (xenos_fetch_result, xenos_lod)
 } xenos_constants;
 
-layout(set = 1, binding = 0) uniform sampler2D xenos_textures[16];
+// As many as the console has fetch constants, or as the device binds (xenos_renderer::with_textures writes its number here).
+layout(constant_id = 0) const uint XENOS_TEXTURES = 32u;
+layout(set = 1, binding = 0) uniform sampler2D xenos_textures[XENOS_TEXTURES];
 
 vec4 xenos_constant(const uint index) { return xenos_constants.alu[index]; }
 // A constant addressed by a0: its index (the pixel shader's from 256) plus a0, wrapped within the
