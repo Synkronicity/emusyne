@@ -12143,6 +12143,7 @@ void imgui_emusyne_app::render_bios_warning()
     // The console interface draws its own: a controller cannot work this modal.
     if (console.active) { console.render_bios_warning(*this); return; }
     console.poll_bios_scan(*this);
+    console.poll_xbox360_build(*this);
     if (show_bios_warning) ImGui::OpenPopup("Missing BIOS");
 
     bool resume = false;
@@ -12226,6 +12227,7 @@ void imgui_emusyne_app::render_bios_warning()
                 ImGui::TextUnformatted(found.c_str());
             ImGui::Spacing();
 
+            if (system == jsm::systems::XBOX360) console.xbox360_setup_section(*this);
             if (bios_download_available(bios_warning_system)) {
                 ImGui::Separator();
                 ImGui::Spacing();
@@ -18024,8 +18026,12 @@ int imgui_emusyne_app::do_setup_before_mainloop()
             return -1;
         }
         if (!machine_can_run(which)) return 0; // the GUI stays up to say why
-        if (!check_required_bios_or_warn(which))
+        if (!check_required_bios_or_warn(which)) {
+            // Once its BIOS is in place the launch goes on, as one from the games list or the menu does.
+            if (std::strcmp(startup_load_path, "-")) bios_resume = {bios_resume_kind::load_path, which, startup_load_path, startup_load_folder};
+            else bios_resume = {bios_resume_kind::boot, which};
             return 0;
+        }
         // SYSTEM:- powers the machine on with no media, as the menu's boot of its BIOS does (a
         // console to its dashboard).
         if (!std::strcmp(startup_load_path, "-")) {

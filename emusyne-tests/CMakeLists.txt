@@ -505,6 +505,17 @@ if(_tests_xbox360)
         add_test(NAME xbox360-audio COMMAND xbox360-audio-tests)
         set_tests_properties(xbox360-audio PROPERTIES LABELS "xbox360;offline" TIMEOUT 30)
     endif()
+    # An Xbox 360 built for an install from J-Runner with Extras' package: the keyvault always, the whole console
+    # where EMUSYNE_X360_PACKAGE names the zip.
+    add_executable(xbox360-setup-tests "src/system-tests/xbox360_setup_tests.cpp")
+    target_link_libraries(xbox360-setup-tests PRIVATE emusyne-frontend emusyne-lib)
+    target_include_directories(xbox360-setup-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/nanosha256)
+    set_property(TARGET xbox360-setup-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME xbox360-setup COMMAND xbox360-setup-tests)
+        set_tests_properties(xbox360-setup PROPERTIES LABELS "xbox360;offline" TIMEOUT 60)
+    endif()
     # The Xbox 360's settings written into its flash.
     add_executable(xbox360-disc-reader-tests "src/system-tests/xbox360_disc_reader_tests.cpp")
     target_include_directories(xbox360-disc-reader-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)

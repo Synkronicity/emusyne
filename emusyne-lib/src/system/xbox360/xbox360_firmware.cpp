@@ -7,6 +7,7 @@
 
 #include "helpers/lzx.h"
 #include "helpers/no_crash_dump.h"
+#include "helpers/rc4.h"
 #include "helpers/report_unmodelled.h"
 #include "helpers/sha1.h"
 #include "xbox360_bus.h"
@@ -19,21 +20,6 @@ namespace {
 u16 be16(const u8 *p) { return static_cast<u16>((p[0] << 8) | p[1]); }
 u32 be32(const u8 *p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]; }
 u64 be64(const u8 *p) { return (u64(be32(p)) << 32) | be32(p + 4); }
-
-void rc4(std::span<const u8> key, std::span<u8> data) {
-    std::array<u8, 256> s{};
-    for (u32 i = 0; i < 256; ++i) s[i] = static_cast<u8>(i);
-    for (u32 i = 0, j = 0; i < 256; ++i) {
-        j = (j + s[i] + key[i % key.size()]) & 0xff;
-        std::swap(s[i], s[j]);
-    }
-    for (u32 n = 0, i = 0, j = 0; n < data.size(); ++n) {
-        i = (i + 1) & 0xff;
-        j = (j + s[i]) & 0xff;
-        std::swap(s[i], s[j]);
-        data[n] ^= s[(s[i] + s[j]) & 0xff];
-    }
-}
 
 // The flash's page check (libxenon's sfcx_calcecc): 26 bits over the 512 data bytes, the first 12
 // spare bytes and the low six bits of the 13th, each byte inverted, least significant bit first.

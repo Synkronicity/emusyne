@@ -6,6 +6,7 @@
 // than to the system is under Other settings.
 
 #include <cstdio>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -71,6 +72,18 @@ struct console_ui {
     void choose_bios_file(imgui_emusyne_app &app, jsm::systems system, int index);
     void find_bios();
     void poll_bios_scan(imgui_emusyne_app &app);
+    // An Xbox 360 of this install's own, built from J-Runner with Extras' zip (xbox360_console_setup): the
+    // page the zip comes from (and a watch for it arriving in the Downloads folder), the zip chosen by hand,
+    // the console built in a thread into the system's BIOS folder, and how that went.
+    void open_xbox360_package_page();
+    void choose_xbox360_package(imgui_emusyne_app &app);
+    void build_xbox360(imgui_emusyne_app &app, const std::string &zip);
+    void poll_xbox360_build(imgui_emusyne_app &app);
+    [[nodiscard]] bool xbox360_building() const { return xbox360_build.valid(); }
+    [[nodiscard]] bool xbox360_awaited() const { return xbox360_watch; }
+    [[nodiscard]] const std::string &xbox360_build_error() const { return xbox360_error; }
+    // The missing-BIOS modal's part for it (the desktop's; the console's panel draws its own).
+    void xbox360_setup_section(imgui_emusyne_app &app);
     [[nodiscard]] bool take_bios_change() {
         const bool changed = bios_recheck;
         bios_recheck = false;
@@ -298,6 +311,11 @@ private:
     bool bios_panel_shown{};                  // the missing-BIOS panel was up last frame
     bool load_error_shown{};                  // the load-error panel was up last frame
     bool bios_recheck{};                      // a folder was chosen or a search applied: may the launch go on?
+    std::future<std::string> xbox360_build;   // an Xbox 360 being built: what went wrong, or nothing
+    std::string xbox360_error;                // the last build's
+    bool xbox360_watch{};                     // the download page was opened: the zip is awaited in Downloads
+    double xbox360_looked{};                  // when the Downloads folder was last looked in
+    std::uintmax_t xbox360_seen_bytes{};      // the zip's size there at that look
     bool advanced_options_open{};             // collapsible "Advanced" options section (collapsed by default)
     bool audio_advanced_open{};               // collapsible "Advanced" options on the Audio page (collapsed by default)
     u32 audio_route_sig_seen{};
