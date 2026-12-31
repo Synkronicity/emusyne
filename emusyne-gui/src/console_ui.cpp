@@ -668,10 +668,12 @@ const char *console_ui::hint_key(const char *button, bool games_keys) const {
     if (b == "Y") return games_keys ? "Cmd+O" : "F";
     if (b == "Menu") return "Cmd+D";
     if (b == "R3") return "Cmd+J";
+    if (b == "L3") return "Cmd+U";
 #else
     if (b == "Y") return games_keys ? "Ctrl+O" : "F";
     if (b == "Menu") return "Ctrl+D";
     if (b == "R3") return "Ctrl+J";
+    if (b == "L3") return "Ctrl+U";
 #endif
     if (b == "L1") return "PgUp";
     if (b == "R1") return "PgDn";
