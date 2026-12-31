@@ -1176,7 +1176,7 @@ private:
     // A draw's textures bound at once: the console's 32 fetch constants, or fewer where the device's shaders read fewer
     // (Metal's 16 samplers, bound directly); a draw with more has each texture bound once.
     u32 texture_bindings{32};
-    std::vector<std::vector<u32>> fitted; // the shaders whose texture array is that much shorter (with_textures)
+    std::vector<std::vector<u32>> fitted; // the shaders with their texture array's length written in (with_textures)
     [[nodiscard]] std::span<const u32> with_textures(std::span<const u32> code);
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
