@@ -177,7 +177,7 @@ CT_LAUNCH_RESOURCES(launch_resources,
     CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox360.console", "optical_disc"),
     CT_LAUNCH_RESOURCE("hard_disk", "Hard drive", "xbox360.console", "hard_disk"));
 MODES(CT_CORE_MODE("xbox360.lle", "Xbox 360", jsm::systems::XBOX360, "xbox360.console",
-    CT_MODE_IN_DEVELOPMENT, CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware),
+    CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware),
     CT_MODE_LAUNCH_RESOURCES(launch_resources)));
 FAMILY("xbox360", "Microsoft Xbox 360", "Microsoft");
 }
