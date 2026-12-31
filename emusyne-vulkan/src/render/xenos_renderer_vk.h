@@ -551,7 +551,7 @@ private:
     std::chrono::steady_clock::time_point link_said{};
     void say_links();
     VkPipeline make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
-                             VkPipelineCache cache, VkPipelineLayout with = VK_NULL_HANDLE) const;
+                             VkPipelineCache cache, VkPipelineLayout with = VK_NULL_HANDLE, bool only_held = false) const;
     // The targets of a recipe the device cannot blend into while it asks to blend (reported).
     u32 unblended_of(const recipe &r);
     // The game's shader pack (shader_pack_folder, set before setup): the pipelines the game drew with

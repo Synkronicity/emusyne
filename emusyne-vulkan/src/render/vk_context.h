@@ -63,6 +63,8 @@ struct vk_context {
     // VK_KHR_dynamic_rendering_local_read: a fragment reads the colour attachment's pixel it draws;
     // framebuffer fetch on Metal.
     bool local_read{};
+    // VK_EXT_pipeline_creation_cache_control: a pipeline may be asked for on the condition that the driver has it compiled.
+    bool pipeline_cache_control = false;
     // VK_EXT_graphics_pipeline_library where the driver links fast (graphicsPipelineLibraryFastLinking): the parts of a pipeline built
     // apart and joined in microseconds (xenos_renderer's halves).
     bool fast_link{};

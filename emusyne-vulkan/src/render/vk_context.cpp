@@ -561,6 +561,18 @@ bool vk_context::create_logical_device() {
         }
     }
 
+    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cache_control_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT};
+    if (device_ext_available(phys, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &cache_control_en};
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        pipeline_cache_control = cache_control_en.pipelineCreationCacheControl;
+        if (pipeline_cache_control) {
+            exts.push_back(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+            cache_control_en.pNext = dr.pNext;
+            dr.pNext = &cache_control_en;
+        }
+    }
+
     VkPhysicalDeviceMultiviewFeatures multiview_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
     multiview_en.multiview = VK_TRUE;
     if (want_multiview) {
