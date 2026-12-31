@@ -828,6 +828,33 @@ struct core final : jsm_system {
     }
     bool settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports,
                                 bool page_fault = false);
+    // A store to a page recorded draws only read, to bytes none of them reads: it goes by the bus, which looks at the
+    // store's own bytes, so the page stays the draws' and they stay recorded. (NASCAR Heat 2002 stores a few bytes within
+    // 64 of each texture as it binds it, fifty times a frame: each was a page fault and a hand-over, the page the CPU's
+    // until the texture's next draw took it back, and not one of 40,000 touched what a draw read.) The page's first
+    // store faults and is left to the bus; the CPU holds the page for reading alone meanwhile, so the code that stores
+    // there becomes a checked access and the following stores come by the bus too. beside_stores of them a page until
+    // the recording is handed over: a page stored to more often (a buffer filled beside a texture) is handed to the CPU
+    // as before, with the recording's hand-over, a store by the bus being a call where the CPU's own is an instruction.
+    // Where x86 code runs as it is (WHP, KVM) each such store is a fault and an instruction interpreted, not a call:
+    // none there until it is measured.
+#if defined(EMUSYNE_X64_PARA)
+    static constexpr u16 beside_stores = 0;
+#else
+    static constexpr u16 beside_stores = 256;
+#endif
+    static constexpr u32 beside_widest = 16;
+    // One such store a vblank still hands the recording over, where it holds this many commands (settle_pending_ram_now).
+    static constexpr size_t beside_feed = 96;
+    u64 beside_fed_at{~static_cast<u64>(0)}; // gpu_vblank_at as that hand-over was last made
+    struct beside_page {
+        u32 page{~0u};
+        u16 stores{};
+        u64 recording{};
+    };
+    std::array<beside_page, 64> beside_pages{};
+    // 1: such a store with stores left for its page; 2: such a store, and its page has had them all; 0: not such a store.
+    u32 store_beside_reads(u32 physical, bool faulted);
     [[nodiscard]] u8 ram_watchers(u32 physical, u32 bytes) const;
     void device_write(u32 physical, const void *data, u32 bytes);
     void device_read(u32 physical, void *data, u32 bytes);

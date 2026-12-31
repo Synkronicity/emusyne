@@ -380,13 +380,40 @@ bool core::recompute_pending_cpu() {
     return true;
 }
 
+u32 core::store_beside_reads(u32 physical, bool faulted) {
+    const u32 page = physical >> 12;
+    // (Pending for a read as well: something is drawn or stored there, and the page is settled as a whole.)
+    if (!beside_stores || pending_read(page << 12, 0x1000u)) return 0;
+    // A faulting store's own bytes are looked at here, its width not known: the widest one's. One that comes by the bus
+    // is looked at by hand_over_for with its own, and is counted whichever it is: if it reaches what a draw reads, the
+    // recording is handed over and the count begins again.
+    if (faulted && gpu.host.recorded_reads.touches(physical, static_cast<u64>(physical) + beside_widest)) return 0;
+    beside_page &b = beside_pages[page % beside_pages.size()];
+    if (b.page != page || b.recording != gpu.host.renderer.handed) b = {page, 0, gpu.host.renderer.handed};
+    if (b.stores == beside_stores) return 2;
+    ++b.stores;
+    return 1;
+}
+
 bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports,
                                   bool page_fault) {
     dsp_page_touched(physical, bytes);
     pull_job_wait(~3u);
     cpu.clear_wait_mark();
+    const u32 beside = write ? store_beside_reads(physical, page_fault) : 0;
+    if (beside == 1) {
+        // One such store a vblank gives the renderer what is recorded, where that is a fair amount, as every such store
+        // gave it before: it draws while the CPU goes on. (Spider-Man 2 has one or two a picture, with 128 to 255 commands
+        // recorded, and each of its hand-overs waits 0.3 ms longer without. NASCAR Heat 2002 has fifty a vblank.)
+        if (beside_fed_at != gpu_vblank_at && gpu.host.render_commands.size() + gpu.host.merged_draws >= beside_feed) {
+            beside_fed_at = gpu_vblank_at;
+            gpu.flush_render_commands();
+        } else if (page_fault)
+            return false; // (the bus access follows, with its own bytes)
+    }
     const jsm::stall::scope timed("GPU hand-over (settle, page)", physical >> 12);
-    gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write, page_fault);
+    // (A page that has had its stores by the bus: handed over as a whole, and the CPU's from then.)
+    gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write, page_fault || beside == 2);
     gpu.settle_memory(physical, physical + bytes);
     gpu.settle_reports(physical, static_cast<u64>(physical) + bytes, reports);
     return true;
