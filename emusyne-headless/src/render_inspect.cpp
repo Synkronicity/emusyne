@@ -170,6 +170,41 @@ i32 inspect_vertices(i32 argc, char **argv) {
     return 1;
 }
 
+// A draw's vertex program in words, from the instruction it starts at, and the constants it ran with (or the fixed
+// function's state), as the app's Vertex Program window shows them; then its pixel program. No GPU.
+i32 inspect_program(i32 argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s inspect-program <capture.nvxf> <command> [frame]\n", argv[0]);
+        return 2;
+    }
+    std::string error;
+    const auto frames = NVxx_inspector::load(argv[2], error);
+    if (frames.empty()) { fprintf(stderr, "inspect-program: %s\n", error.c_str()); return 1; }
+    const NVxx_inspect_frame *frame = frames.back().get();
+    if (argc > 4)
+        for (const auto &each : frames)
+            if (each->number == std::strtoull(argv[4], nullptr, 10)) frame = each.get();
+    const u64 wanted = std::strtoull(argv[3], nullptr, 10);
+    u64 number = 0;
+    for (const auto &batch : frame->batches)
+        for (u32 c = batch.first; c < batch.end; ++c, ++number) {
+            if (number != wanted) continue;
+            const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&batch.work->commands[c]);
+            if (!draw) { fprintf(stderr, "inspect-program: #%llu is not a draw\n", static_cast<unsigned long long>(wanted)); return 1; }
+            if (draw->execution_mode && draw->program) {
+                printf("vertex program from instruction %u\n%s\n", draw->prog_start,
+                       NVxx::inspect::disassemble(*draw->program, draw->prog_start).c_str());
+                if (draw->constants) printf("constants (c0 is Direct3D's c-96)\n%s\n", NVxx::inspect::constants(*draw->constants).c_str());
+            } else {
+                printf("fixed function\n%s\n", NVxx::inspect::fixed_function(*draw).c_str());
+            }
+            printf("pixel program\n%s\n", NVxx::inspect::fragment_program(*draw).c_str());
+            return 0;
+        }
+    fprintf(stderr, "inspect-program: no command #%llu\n", static_cast<unsigned long long>(wanted));
+    return 1;
+}
+
 // modelview 0 (c8-c11, rows)
 i32 inspect_geometry(i32 argc, char **argv) {
     if (argc < 3) {

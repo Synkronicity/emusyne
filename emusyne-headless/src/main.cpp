@@ -112,6 +112,7 @@ int main(int argc, char **argv)
     if (argc > 1 && std::strcmp(argv[1], "inspect-geometry") == 0) return inspect_geometry(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "inspect-list") == 0) return inspect_list(argc, argv);
     if (argc > 1 && std::strcmp(argv[1], "inspect-vertices") == 0) return inspect_vertices(argc, argv);
+    if (argc > 1 && std::strcmp(argv[1], "inspect-program") == 0) return inspect_program(argc, argv);
 #endif
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox360)
     if (argc > 1 && std::strcmp(argv[1], "xenos-replay") == 0) return xenos_replay(argc, argv);
