@@ -1031,6 +1031,11 @@ int core::compiler_loop() {
     const bool el1 = g_cpu_workers.start != nullptr;
     for (;;) {
         if (pool.quit) return 0;
+        // The dropped blocks the timeline's thread left to this one (free_collect): here alone, in front of the compiles.
+        if (ci.collect_waiting()) {
+            ci.collect_asked_now();
+            continue;
+        }
         if (ci.work_one()) continue;
         const u32 k = pool.kick.load(std::memory_order_acquire);
         if (pool.quit) return 0;
@@ -1038,9 +1043,9 @@ int core::compiler_loop() {
             // (Said before the queue is looked at once more, a full barrier between, as wake_compiler queues before it asks.)
             compiler_asleep.store(true, std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (!ci.work_waiting()) g_cpu_workers.sleep(g_cpu_workers.host);
+            if (!ci.work_waiting() && !ci.collect_waiting()) g_cpu_workers.sleep(g_cpu_workers.host);
             compiler_asleep.store(false, std::memory_order_relaxed);
-        } else if (!ci.work_waiting()) pool.kick.wait(k, std::memory_order_acquire);
+        } else if (!ci.work_waiting() && !ci.collect_waiting()) pool.kick.wait(k, std::memory_order_acquire);
     }
 }
 

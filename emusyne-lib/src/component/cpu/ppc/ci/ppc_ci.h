@@ -465,10 +465,13 @@ struct engine {
     size_t dropped();
     void collect_first(size_t n);
     // For a thread that must not wait (the machine's timeline): the dropped blocks' count where the lock is free at once
-    // (else 0: asked again at its next step), and collect_first(n) left to the compile thread (work_one), collect_asked
-    // the count until it is done.
+    // (else 0: asked again at its next step), and collect_first(n) left to the compile thread, collect_asked the count
+    // until it is done. The compile thread's own loop takes it (collect_waiting, collect_asked_now), not work_one: an idle
+    // core's turn at the compiles (three host cores) must not spend those milliseconds, its guest threads taking no
+    // interrupt meanwhile, nor stay awake for it.
     size_t dropped_soon();
     std::atomic<size_t> collect_asked{};
+    [[nodiscard]] bool collect_waiting() const { return collect_asked.load(std::memory_order_acquire) != 0; }
     void collect_asked_now();
 
     // The JIT (XBOX360_JIT=1 for now). Async (the default): a block's entries are counted, and at
@@ -497,7 +500,7 @@ struct engine {
     }();
     // One queued compile, on the calling thread: false where the queue is empty.
     bool work_one();
-    bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0 || collect_asked.load(std::memory_order_relaxed) != 0; }
+    bool work_waiting() const { return queued.load(std::memory_order_relaxed) != 0; }
     u32 queue_length() const { return queued.load(std::memory_order_relaxed); }
     // A CI link's first fill (a static branch's target in its own page): the target's P into the
     // link cell, the cell noted on the target block. From a cell, on the chain's thread.

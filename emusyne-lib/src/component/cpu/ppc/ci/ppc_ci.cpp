@@ -3252,11 +3252,6 @@ void engine::enqueue(core &c, block *b, u64 store_key, jit::region::found around
 }
 
 bool engine::work_one() {
-    // The dropped blocks the machine's timeline left to this thread (collect_asked).
-    if (collect_asked.load(std::memory_order_acquire)) {
-        collect_asked_now();
-        return true;
-    }
     compile_job job;
     {
         const std::lock_guard held(jobs_lock);
