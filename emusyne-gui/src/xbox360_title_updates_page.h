@@ -74,7 +74,8 @@ struct xbox360_title_updates_page {
 
 private:
     [[nodiscard]] bool machine_on(imgui_emusyne_app &app) const;
-    [[nodiscard]] std::unique_ptr<xbox360_game_content::opened_drive> open_drive(bool writable, std::string &error) const;
+    [[nodiscard]] std::unique_ptr<xbox360_game_content::opened_drive> open_drive(imgui_emusyne_app &app, bool writable,
+                                                                                 std::string &error) const;
     // The title's drive brought in line with its folder, when the 360 is off and a drive is chosen.
     void sync(imgui_emusyne_app &app, u32 title_id);
 };

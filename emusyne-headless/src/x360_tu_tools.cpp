@@ -63,8 +63,8 @@ i32 run_x360_tu_tool(i32 argc, char **argv) {
     const std::string tool = argv[1];
     std::string error;
     if (tool == "--x360-fatx-ls" || tool == "--x360-fatx-check") {
-        gc::raw_file_io io;
-        if (!io.open(argv[2], false, error)) {
+        const std::unique_ptr<gc::opened_drive> image = gc::open_image(argv[2], false, error);
+        if (!image) {
             std::fprintf(stderr, "%s: %s\n", argv[2], error.c_str());
             return 1;
         }
@@ -73,7 +73,7 @@ i32 run_x360_tu_tool(i32 argc, char **argv) {
             for (const fatx::xbox360_partition &p : fatx::xbox360_partitions) {
                 if (argc > 3 && !fatx::same_name(p.name, argv[3])) continue;
                 fatx::volume v;
-                if (!v.open_xbox360_partition(io, p.name)) {
+                if (!v.open_xbox360_partition(*image->io, p.name)) {
                     std::printf("%s: %s\n", p.name, v.error().c_str());
                     status = 1;
                     continue;
@@ -93,7 +93,7 @@ i32 run_x360_tu_tool(i32 argc, char **argv) {
         const std::string part = split_part(argc > 3 ? argv[3] : "data:", path);
         fatx::volume v;
         std::vector<fatx::entry> entries;
-        if (!v.open_xbox360_partition(io, part) || !v.list(path, entries)) {
+        if (!v.open_xbox360_partition(*image->io, part) || !v.list(path, entries)) {
             std::fprintf(stderr, "%s:%s: %s\n", part.c_str(), path.c_str(), v.error().c_str());
             return 1;
         }

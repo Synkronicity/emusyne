@@ -1,12 +1,15 @@
 #pragma once
 #include <atomic>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "helpers/disc_reader.h"
 #include "helpers/fatx/fatx.h"
 #include "helpers/fatx/xbox360_content.h"
+#include "helpers/qcow2/qcow2_image.h"
 
 // The Xbox 360's game content on the host's side (game_content.h is the library's plan): a drive image's
 // data partition opened from its file, a disc's title read from its image, the library's 360 packages (title
@@ -31,13 +34,24 @@ struct raw_file_io final : fatx::block_io {
     bool can_write{};
 };
 
-// A drive image's data partition (Partition1, where content and title updates live), open.
+// A drive's data partition (Partition1, where content and title updates live), open. The drive is an image file, a
+// QCOW2 or a raw one, or the disk a loaded machine holds, reached through that machine's own reader: its file is
+// locked, and its tables are in the reader's memory.
 struct opened_drive {
-    raw_file_io io;
+    std::shared_ptr<void> owner; // the machine's disk, kept open meanwhile
+    disc_reader reader;          // it, when the drive is the machine's
+    std::unique_ptr<qcow2::image> image;
+    std::unique_ptr<fatx::block_io> io;
+    raw_file_io *raw{};          // io, when the file is a raw image
     fatx::volume data;
 };
+// The drive's blocks alone, no partition opened.
+[[nodiscard]] std::unique_ptr<opened_drive> open_image(const std::string &path, bool writable, std::string &error,
+                                                     u64 offset = 0, u64 length = 0);
 [[nodiscard]] std::unique_ptr<opened_drive> open_drive(const std::string &path, bool writable, std::string &error,
                                                      u64 offset = 0, u64 length = 0);
+[[nodiscard]] std::unique_ptr<opened_drive> open_drive(const disc_reader &reader, std::shared_ptr<void> owner,
+                                                     std::string &error);
 // Its writes on the disk.
 [[nodiscard]] bool close_drive(opened_drive &drive, std::string &error);
 
@@ -86,6 +100,10 @@ struct wanted {
 [[nodiscard]] bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, const std::string &root,
                                  std::vector<std::string> &done, std::string &error, u64 drive_offset = 0,
                                  u64 drive_length = 0);
+// The same on a drive that `open` opens, asked only when the library has something of the disc's title.
+using drive_opener = std::function<std::unique_ptr<opened_drive>(std::string &error)>;
+[[nodiscard]] bool sync_for_disc(const drive_opener &open, const std::string &disc_path, const std::string &root,
+                                 std::vector<std::string> &done, std::string &error);
 [[nodiscard]] fatx::times now_stamps();
 
 // XboxUnity (xboxunity.net), the index the Aurora dashboard uses; no account or key is needed to list a

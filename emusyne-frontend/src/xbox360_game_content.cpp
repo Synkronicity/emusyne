@@ -18,6 +18,7 @@ extern char **environ;
 
 #include "disc_image.h"
 #include "game_content.h"
+#include "qcow2_host.h"
 #include "xbox360_game_content.h"
 
 namespace fs = std::filesystem;
@@ -272,19 +273,54 @@ bool raw_file_io::write(u64 offset, std::span<const u8> in) {
 
 bool raw_file_io::flush() { return file && !std::fflush(file); }
 
-std::unique_ptr<opened_drive> open_drive(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
+// Its data partition open, or null with why not.
+static std::unique_ptr<opened_drive> with_data(std::unique_ptr<opened_drive> drive, std::string &error) {
+    if (!drive || drive->data.open_xbox360_partition(*drive->io, "data")) return drive;
+    error = drive->data.error();
+    return nullptr;
+}
+
+std::unique_ptr<opened_drive> open_image(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
     auto drive = std::make_unique<opened_drive>();
-    if (!drive->io.open(path, writable, error, offset, length)) return nullptr;
-    if (!drive->data.open_xbox360_partition(drive->io, "data")) {
-        error = drive->data.error();
+    auto raw = std::make_unique<raw_file_io>();
+    if (!raw->open(path, writable, error, offset, length)) return nullptr;
+    u8 magic[4]{};
+    if (offset || length || !raw->read(0, magic) || std::memcmp(magic, "QFI\xfb", sizeof magic)) {
+        drive->raw = raw.get();
+        drive->io = std::move(raw);
+        return drive;
+    }
+    raw.reset();
+    std::string note;
+    bool in_use = false;
+    drive->image = qcow2_host::open_disk(path, writable, note, error, in_use);
+    if (!drive->image) return nullptr;
+    if (writable && !drive->image->writable()) {
+        error = "it cannot be written (" + note + ")";
         return nullptr;
     }
+    drive->io = std::make_unique<fatx::qcow2_io>(*drive->image);
     return drive;
 }
 
+std::unique_ptr<opened_drive> open_drive(const std::string &path, bool writable, std::string &error, u64 offset, u64 length) {
+    return with_data(open_image(path, writable, error, offset, length), error);
+}
+
+std::unique_ptr<opened_drive> open_drive(const disc_reader &reader, std::shared_ptr<void> owner, std::string &error) {
+    auto drive = std::make_unique<opened_drive>();
+    drive->owner = std::move(owner);
+    drive->reader = reader;
+    drive->io = std::make_unique<fatx::reader_io>(reader);
+    return with_data(std::move(drive), error);
+}
+
 bool close_drive(opened_drive &drive, std::string &error) {
-    if (!drive.io.writable()) return true;
-    if (!drive.data.flush() || !drive.io.flush()) return fail(error, drive.data.error().empty() ? "the image could not be written" : drive.data.error());
+    if (!drive.io->writable()) return true;
+    if (!drive.data.flush()) return fail(error, drive.data.error());
+    if (drive.raw && !drive.raw->flush()) return fail(error, "the image could not be written");
+    if (drive.image && !drive.image->flush()) return fail(error, drive.image->error());
+    if (drive.reader.flush && !drive.reader.flush(drive.reader.ctx)) return fail(error, "the drive could not be flushed");
     return true;
 }
 
@@ -485,7 +521,15 @@ bool sync_title(fatx::volume &data, const std::string &root, const std::vector<l
 bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, const std::string &root,
                    std::vector<std::string> &done, std::string &error, u64 drive_offset, u64 drive_length) {
     done.clear();
-    if (drive_path.empty() || disc_path.empty() || root.empty()) return true;
+    if (drive_path.empty()) return true;
+    return sync_for_disc([&](std::string &why) { return open_drive(drive_path, true, why, drive_offset, drive_length); },
+                         disc_path, root, done, error);
+}
+
+bool sync_for_disc(const drive_opener &open, const std::string &disc_path, const std::string &root,
+                   std::vector<std::string> &done, std::string &error) {
+    done.clear();
+    if (disc_path.empty() || root.empty()) return true;
     xbox360_content::execution title;
     std::string why;
     if (!disc_title(disc_path, title, why)) return true; // not a 360 game disc: nothing of a game to bring
@@ -494,7 +538,7 @@ bool sync_for_disc(const std::string &drive_path, const std::string &disc_path, 
     if (!list_library(root, items, skipped)) return true;
     if (std::none_of(items.begin(), items.end(), [&](const library_item &i) { return i.info.title_id == title.title_id; }))
         return true;
-    std::unique_ptr<opened_drive> drive = open_drive(drive_path, true, error, drive_offset, drive_length);
+    std::unique_ptr<opened_drive> drive = open(error);
     if (!drive) return false;
     return sync_title(drive->data, root, items, title.title_id, now_stamps(), done, error) && close_drive(*drive, error);
 }

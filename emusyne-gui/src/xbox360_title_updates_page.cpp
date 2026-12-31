@@ -8,6 +8,7 @@
 #include "application.h"
 #include "game_content.h"
 #include "imgui.h"
+#include "raw_disc_source.h"
 #include "tinyfiledialogs.h"
 #include "ui_script.h"
 #include "xbox360_title_updates_page.h"
@@ -119,8 +120,24 @@ bool xbox360_title_updates_page::machine_on(imgui_emusyne_app &app) const {
            fsys->machine->devices->power_state() == SPS_on;
 }
 
-std::unique_ptr<gc::opened_drive> xbox360_title_updates_page::open_drive(bool writable, std::string &error) const {
-    return gc::open_drive(drive, writable, error, drive_offset, drive_length);
+// The drive a loaded 360 holds, through that machine; else its file.
+static std::unique_ptr<gc::opened_drive> open_x360_drive(imgui_emusyne_app &app, const std::string &drive, bool writable,
+                                                         u64 offset, u64 length, std::string &error) {
+    const full_system *fsys = app.fsys;
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX360 && fsys->machine_disk_path == drive)
+        if (std::shared_ptr<void> owner = fsys->machine_disk_owner.lock()) {
+            if (writable && !qcow2_disk_in_place(fsys->machine_disk_reader)) {
+                error = "it was opened to be read only";
+                return nullptr;
+            }
+            return gc::open_drive(fsys->machine_disk_reader, std::move(owner), error);
+        }
+    return gc::open_drive(drive, writable, error, offset, length);
+}
+
+std::unique_ptr<gc::opened_drive> xbox360_title_updates_page::open_drive(imgui_emusyne_app &app, bool writable,
+                                                                         std::string &error) const {
+    return open_x360_drive(app, drive, writable, drive_offset, drive_length, error);
 }
 
 void xbox360_title_updates_page::refresh(imgui_emusyne_app &app) {
@@ -129,6 +146,11 @@ void xbox360_title_updates_page::refresh(imgui_emusyne_app &app) {
     skipped.clear();
     blocked.clear();
     if (drive.empty()) drive = app.settings.get_resource_binding_path(jsm::systems::XBOX360, "hard_disk");
+    // Else the one its games play on, or the one Emusyne made.
+    std::error_code ec;
+    if (drive.empty()) drive = app.settings.get_xbox360_hard_disk();
+    if (drive.empty() && std::filesystem::exists(imgui_emusyne_app::own_x360_drive_path(app.settings), ec))
+        drive = imgui_emusyne_app::own_x360_drive_path(app.settings);
     if (disc.empty()) disc = app.settings.get_resource_binding_path(jsm::systems::XBOX360, "disc");
     // A machine's drive is in its container's file.
     drive_offset = drive_length = 0;
@@ -149,7 +171,7 @@ void xbox360_title_updates_page::refresh(imgui_emusyne_app &app) {
         return;
     }
     std::string error;
-    std::unique_ptr<gc::opened_drive> opened = open_drive(false, error);
+    std::unique_ptr<gc::opened_drive> opened = open_drive(app, false, error);
     if (!opened) {
         blocked = file_name(drive) + ": " + error + ".";
         return;
@@ -195,7 +217,7 @@ void xbox360_title_updates_page::sync(imgui_emusyne_app &app, u32 title_id) {
     std::vector<std::string> passed_over;
     const std::string root = library_root(app);
     static_cast<void>(gc::list_library(root, items, passed_over));
-    std::unique_ptr<gc::opened_drive> opened = open_drive(true, error);
+    std::unique_ptr<gc::opened_drive> opened = open_drive(app, true, error);
     if (!opened || !gc::sync_title(opened->data, root, items, title_id, gc::now_stamps(), done, error) ||
         !gc::close_drive(*opened, error)) {
         say(message + " The drive was not changed: " + error + ".", true);
@@ -271,7 +293,7 @@ void xbox360_title_updates_page::take_off(imgui_emusyne_app &app, const xbox360_
         return;
     }
     std::string error;
-    std::unique_ptr<gc::opened_drive> opened = open_drive(true, error);
+    std::unique_ptr<gc::opened_drive> opened = open_drive(app, true, error);
     if (!opened || !xbox360_content::remove_content(opened->data, content.path, error) || !gc::close_drive(*opened, error))
         say("The drive was not changed: " + error + ".", true);
     else
@@ -407,7 +429,8 @@ void imgui_emusyne_app::sync_xbox360_game_content() {
     std::vector<std::string> done;
     std::string error;
     xbox360_title_updates_page &page = xbox360_updates;
-    if (!gc::sync_for_disc(drive, disc, page.library_root(*this), done, error, offset, length)) {
+    const auto open = [&](std::string &why) { return open_x360_drive(*this, drive, true, offset, length, why); };
+    if (!drive.empty() && !gc::sync_for_disc(open, disc, page.library_root(*this), done, error)) {
         // The game plays with what the drive holds.
         std::fprintf(stderr, "[game content] the drive was not brought in line with the game's folder: %s\n", error.c_str());
         page.say("When the game started, its drive was not brought in line with its folder: " + error + ".", true);
