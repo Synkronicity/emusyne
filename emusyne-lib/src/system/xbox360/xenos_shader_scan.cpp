@@ -12,6 +12,8 @@ namespace {
 // The magics as a host reads them (little-endian), the last byte's bits for the stage and for a memory export aside.
 constexpr u32 MAGIC = 0x00112a10, MAGIC_BITS = 0x11000000;
 constexpr u32 HEADER_BYTES = 0x24, MOST_VIRTUAL = 0x10000, MOST_PHYSICAL = 0x20000;
+// A Direct3D object's BaseFlush as a host reads it, and where a vertex shader's object has its type, pointer and fetches.
+constexpr u32 FLUSH = 0x0000ffff, FLUSH_AT = 0x14, OBJECT_VERTEX = 6, OBJECT_TYPE = 0xffef000f, TRAILER = 0x4e4a0000, POINTER_AT = 0x20, FETCHES_AT = 0x44, MOST_LITERALS = 96, MOST_STEPS = 1024;
 
 u32 word(const u8 *at) { return u32(at[0]) << 24 | u32(at[1]) << 16 | u32(at[2]) << 8 | at[3]; }
 } // namespace
@@ -67,6 +69,88 @@ void shader_scan::look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<f
     }
 }
 
+// A vertex shader object's program (look_object): false with why not.
+static bool object_program(const u8 *ram, u64 ram_bytes, u64 object, std::vector<u32> &words, u32 &pointer, u64 &mark, const char *&why) {
+    // (Its type in the low four bits; Red Dead Redemption's have a flag at bit 20 besides.)
+    if (object + FETCHES_AT + 12 > ram_bytes || (word(ram + object) & OBJECT_TYPE) != OBJECT_VERTEX) return why = "no vertex shader's object", false;
+    const u32 references = word(ram + object + 4);
+    pointer = word(ram + object + POINTER_AT);
+    const u32 fetch[3] = {word(ram + object + FETCHES_AT), word(ram + object + FETCHES_AT + 4), word(ram + object + FETCHES_AT + 8)};
+    if (!references || references > 0xffff) return why = "its references", false;
+    if (pointer < 0xa0000000u || (pointer & 3)) return why = "its pointer", false;
+    // (One without a fetch has nothing to be known by.)
+    if ((fetch[0] & 31) || !((fetch[0] >> 19) & 1)) return why = "no fetch in its table", false;
+    const u64 physical = (pointer & 0x1fffffffu) + (pointer >= 0xe0000000u ? 0x1000 : 0);
+    mark = 0xcbf29ce484222325ull ^ pointer;
+    for (const u32 w : fetch) mark = (mark ^ w) * 0x100000001b3ull;
+    why = "no program behind its literal constants";
+    for (u32 literals = 0; literals <= MOST_LITERALS; ++literals) {
+        const u64 start = physical + 16ull * literals;
+        if (start + 12 > ram_bytes) return false;
+        // The control flow: two instructions of 48 bits in three words, until the first block run's address; the code's end, the
+        // furthest a run reaches.
+        u32 flow = MOST_STEPS, end = 0;
+        for (u32 t = 0; t < flow && t < 64 && start + 12ull * (t + 1) <= ram_bytes; ++t) {
+            const u32 a = word(ram + start + 12ull * t), b = word(ram + start + 12ull * t + 4), c = word(ram + start + 12ull * t + 8);
+            for (const u64 cf : {a | u64{b & 0xffff} << 32, (b >> 16) | u64{c} << 16}) {
+                const u32 op = (cf >> 44) & 15;
+                if ((op >= 1 && op <= 6) || op == 13 || op == 14) flow = std::min<u32>(flow, cf & 0xfff), end = std::max<u32>(end, (cf & 0xfff) + ((cf >> 12) & 7));
+            }
+        }
+        if (!flow || flow >= 64 || end <= flow || end > MOST_STEPS || start + 12ull * (end + 1) > ram_bytes) continue;
+        // (The compiler ends a program with a step behind its last run, and the game loads it with that: zeros, or 4E4A0000 and
+        // two words that say which program it is.)
+        if (const u32 last = word(ram + start + 12ull * end); last == TRAILER || (!last && !word(ram + start + 12ull * end + 4) && !word(ram + start + 12ull * end + 8))) ++end;
+        bool holds = false;
+        for (u32 t = flow; t < end && !holds; ++t)
+            holds = word(ram + start + 12ull * t) == fetch[0] && word(ram + start + 12ull * t + 4) == fetch[1] && word(ram + start + 12ull * t + 8) == fetch[2];
+        if (!holds) {
+            why = "a control flow, but not the table's fetch in its code";
+            continue;
+        }
+        words.resize(3 * size_t{end});
+        for (size_t i = 0; i < words.size(); ++i) words[i] = word(ram + start + 4 * i);
+        UCODE::program parsed;
+        static char said[160];
+        if (!UCODE::parse(words, false, parsed, said, sizeof said)) {
+            why = said;
+            continue;
+        }
+        // Read again, as a container's is.
+        bool whole = word(ram + object + POINTER_AT) == pointer;
+        for (size_t i = 0; whole && i < words.size(); ++i) whole = words[i] == word(ram + start + 4 * i);
+        return whole ? true : (why = "it changed while it was read", false);
+    }
+    return false;
+}
+
+void shader_scan::look_object(const u8 *ram, u64 ram_bytes, u64 flush_at, std::vector<found_program> &out) {
+    if (flush_at < FLUSH_AT) return;
+    const u64 object = flush_at - FLUSH_AT;
+    if (object + 4 > ram_bytes || (word(ram + object) & OBJECT_TYPE) != OBJECT_VERTEX) return;
+    if (const auto r = read_at.find(static_cast<u32>(object)); r != read_at.end() && r->second == (u64{word(ram + object + POINTER_AT)} << 32 | word(ram + object + FETCHES_AT + 4))) return;
+    found_program p{};
+    u32 pointer = 0;
+    u64 mark = 0;
+    const char *why = nullptr;
+    if (!object_program(ram, ram_bytes, object, p.words, pointer, mark, why)) return;
+    if (warm.size() != (ram_bytes >> PAGE_LOG2) + 1) warm.assign((ram_bytes >> PAGE_LOG2) + 1, false), warm_pages = 0;
+    if (const u64 page = object >> PAGE_LOG2; !warm[page]) warm[page] = true, ++warm_pages;
+    read_at[static_cast<u32>(object)] = u64{pointer} << 32 | word(ram + object + FETCHES_AT + 4);
+    ++objects;
+    // Known by its words without the two that say which program it is: Red Dead Redemption has thousands of objects whose
+    // programs differ in those alone, one form all of them, and each handed over is parsed by the renderer.
+    u64 known = shader_hash(false, p.words);
+    if (const size_t n = p.words.size(); n >= 3 && p.words[n - 3] == TRAILER) {
+        std::vector<u32> plain = p.words;
+        plain[n - 2] = plain[n - 1] = 0;
+        known = shader_hash(false, plain);
+    }
+    if (!seen.insert(known).second) return;
+    ++programs;
+    out.push_back(std::move(p));
+}
+
 void shader_scan::look_at(const u8 *ram, u64 ram_bytes, u64 from, u64 end, std::vector<found_program> &out) {
     constexpr u32 RUN = 256; // words looked at together: nearly every run has none
     while (from < end) {
@@ -74,16 +158,18 @@ void shader_scan::look_at(const u8 *ram, u64 ram_bytes, u64 from, u64 end, std::
         u32 words[RUN];
         std::memcpy(words, ram + from, size_t{n} * 4);
         u32 any = 0;
-        for (u32 i = 0; i < n; ++i) any |= (words[i] & ~MAGIC_BITS) == MAGIC;
+        for (u32 i = 0; i < n; ++i) any |= (words[i] & ~MAGIC_BITS) == MAGIC || words[i] == FLUSH;
         if (any)
-            for (u32 i = 0; i < n; ++i)
+            for (u32 i = 0; i < n; ++i) {
                 if ((words[i] & ~MAGIC_BITS) == MAGIC) look(ram, ram_bytes, from + 4ull * i, out);
+                else if (words[i] == FLUSH) look_object(ram, ram_bytes, from + 4ull * i, out);
+            }
         from += 4ull * n;
     }
 }
 
 bool shader_scan::step(const u8 *ram, u64 ram_bytes, u64 bytes, std::vector<found_program> &out) {
-    if (!at) containers = programs = 0;
+    if (!at) containers = programs = objects = 0;
     const u64 end = std::min(ram_bytes & ~3ull, at + (bytes & ~3ull));
     if (at < end) look_at(ram, ram_bytes, at, end, out), at = end;
     if (at < (ram_bytes & ~3ull)) return false;

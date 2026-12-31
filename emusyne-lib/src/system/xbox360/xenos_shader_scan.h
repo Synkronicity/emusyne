@@ -19,6 +19,17 @@
 // Revolution at their loading screens: 89 and 93% of the pixel programs they went on to draw with came out word for word.
 // A vertex program is written over when it is bound, its fetches made for the vertices' layout, so it is not the one drawn with;
 // but Rise of the Tomb Raider's memory exports are.)
+//
+// Other games' Direct3D keeps no container with a vertex shader's object (Just Cause 2, Dragon's Dogma, Mirror's Edge): the
+// object is its resource header (+0 the type, 6; +4 the references; +14h FFFF0000), +20h a pointer to the physical part alone,
+// and from +44h the program's fetch instructions as loaded, three words each. The code stands behind the literal constants
+// there, four words each, their number nowhere near: it is where a program begins that holds the first of those fetches and
+// parses to its end, the end by its control flow's block runs and the step of zeros the compiler puts behind the last (the
+// game loads it with that step). Vertex programs known by their form before their first draw, a first start's first minutes:
+// Just Cause 2 10 of 81, with these 71 of 82; Dragon's Dogma 10 of 244, 123 of 199; Mirror's Edge 16 of 44, 90 of 99.
+// Red Dead Redemption's objects have a flag beside the type, and its programs end with 4E4A0000 and two words that Direct3D
+// writes anew for each bound one (UCODE::open_layout_of leaves them out of the form): 12 of 249, with both 181 of 189.
+// (Saints Row IV's and Unreal Engine 3's stay unknown: there a bound program differs from the stored one in more.)
 namespace XBOX360::XENOS {
 
 struct found_program {
@@ -44,7 +55,7 @@ struct shader_scan {
     u32 warm_pages{};
     u64 found_again{};
     // Containers met and programs read in this pass, for the report.
-    u32 containers{}, programs{};
+    u32 containers{}, programs{}, objects{}; // (objects: Direct3D vertex shader objects with no container)
 
 private:
     u64 at{};
@@ -55,6 +66,7 @@ private:
     std::unordered_map<u32, u64> read_at;
     void look_at(const u8 *ram, u64 ram_bytes, u64 from, u64 end, std::vector<found_program> &out);
     void look(const u8 *ram, u64 ram_bytes, u64 magic_at, std::vector<found_program> &out);
+    void look_object(const u8 *ram, u64 ram_bytes, u64 flush_at, std::vector<found_program> &out);
 };
 
 // Where a program a pass did not find is in RAM, and what stands round it: for a report (a test's).
