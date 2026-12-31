@@ -217,7 +217,9 @@ struct imgui_emusyne_app {
     void do_play();
     void start_machine_import(std::string source, std::string destination, std::string slot_id, u64 disk_size);
     bool tick_machine_import();
-    enum class xbox_disk_answer { new_or_keep, use_xemu, cancel };
+    // The 360 is asked which size too: new_or_keep is the recommended 80 GB.
+    enum class xbox_disk_answer { new_or_keep, new_40gb, new_20gb, use_xemu, cancel };
+    static std::vector<xbox_disk_answer> xbox_disk_answers(bool change, bool x360); // in the order they are listed
     void render_xbox_disk_choice();
     void answer_xbox_disk_choice(xbox_disk_answer answer);
     // x360: the Xbox 360's question (a hard drive for its profiles and saves), not the Xbox's.
@@ -264,6 +266,13 @@ struct imgui_emusyne_app {
     bool xbox360_ask = false;        // to be asked, once nothing else is up
     void look_for_xbox360_ask();     // before the first frame that lists the systems
     void ask_xbox360();
+    // The drive under the running machine's hard disk is almost full (disk_space_notice.cpp).
+    std::shared_ptr<struct disk_space_answer> disk_space_question; // in flight, else null
+    std::string disk_space_path; // the disk being watched
+    u64 disk_space_looked_ms = 0;
+    int disk_space_told = 0;     // the warnings given for it: 1 low, 2 nearly none
+    void watch_disk_space();     // each frame
+    [[nodiscard]] std::string running_disk_path() const; // the running machine's hard disk file, or none
     // What a quit tells now: a newer release (as important when its notes say "Urgent:"), or seven days without an
     // answer; its words and its answers, the first opening the release's page, and for a newer one the second
     // skipping it. Answered (answer_update_news) it is told for that release.

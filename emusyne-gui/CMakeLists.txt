@@ -105,6 +105,7 @@ target_sources(
         src/update_check.h
         src/update_notice.cpp
         src/xbox360_ask.cpp
+        src/disk_space_notice.cpp
         src/virtual_input.cpp
         src/steel_battalion_panel.cpp
         src/steel_battalion_panel.h
