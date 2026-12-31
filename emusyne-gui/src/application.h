@@ -259,6 +259,11 @@ struct imgui_emusyne_app {
     void poll_update_check();          // each frame: start the day's question, take its answer
     void render_update_ask();
     void tell_update_at_quit(struct SDL_Window *window);
+    // "Turn on the Xbox 360?" (xbox360_ask.cpp), once, of an install with only the Xbox on.
+    bool xbox360_ask_looked = false; // this launch looked whether to ask
+    bool xbox360_ask = false;        // to be asked, once nothing else is up
+    void look_for_xbox360_ask();     // before the first frame that lists the systems
+    void ask_xbox360();
     // What a quit tells now: a newer release (as important when its notes say "Urgent:"), or seven days without an
     // answer; its words and its answers, the first opening the release's page, and for a newer one the second
     // skipping it. Answered (answer_update_news) it is told for that release.

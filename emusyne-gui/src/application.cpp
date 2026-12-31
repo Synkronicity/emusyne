@@ -19858,7 +19858,12 @@ void imgui_emusyne_app::render_first_run_screen()
         // A portable profile keeps everything beside the program: its saves too.
         if (m == AppSettings::ProfileMode::Portable && settings.get_saves_dir().empty())
             settings.set_saves_dir(settings.portable_saves_dir().c_str());
-        if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
+        if (choosing_systems) {
+            auto chosen = choice_systems(first_run_system_choice);
+            // "Xbox only" leaves the 360 unsaid: it is asked about next (xbox360_ask.cpp).
+            if (first_run_system_choice == 1) std::erase_if(chosen, [](const auto &system) { return system.first == "xbox360"; });
+            settings.set_systems_enabled(chosen);
+        }
         settings.set<setting::notify_updates>(first_run_notify_updates);
         settings.set<setting::notify_updates_asked>(true);
         apply_compatibility_settings(settings);
@@ -20142,6 +20147,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     apply_ui_theme();
     if (el1_stop_ends_app()) return;
     if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
+    look_for_xbox360_ask();
     { u64 _rp0=SDL_GetTicksNS(); reap_fsys(); g_ml_reap_ns += SDL_GetTicksNS()-_rp0; } // free cores deferred from last frame's switch (GPU now idle) before any drawing
     hotkey_state.new_frame(settings);
     if (exit_by_hotkey(io)) return;
@@ -21613,6 +21619,7 @@ void imgui_emusyne_app::end_frame_ui()
     render_steel_battalion_notice();
     poll_update_check();
     render_update_ask();
+    ask_xbox360();
     render_insignia_notice();
     render_load_error();
     render_machine_stopped();
