@@ -1173,6 +1173,11 @@ private:
     bool fill_in_pass{};
     bool fetch_pieces{}, helper_copies{}; // the translator's, by driver (setup)
     bool nudged_reads{};                  // pixel shaders' point-sampled reads moved a hair (fetch_nudge), the same
+    // A draw's textures bound at once: the console's 32 fetch constants, or fewer where the device's shaders read fewer
+    // (Metal's 16 samplers, bound directly); a draw with more has each texture bound once.
+    u32 texture_bindings{32};
+    std::vector<std::vector<u32>> fitted; // the shaders whose texture array is that much shorter (with_textures)
+    [[nodiscard]] std::span<const u32> with_textures(std::span<const u32> code);
     u64 host_barriers_left{};
     size_t texture_cache_bytes{};
     u64 batch_number{};
