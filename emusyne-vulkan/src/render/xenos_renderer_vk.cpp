@@ -4798,7 +4798,7 @@ std::vector<VkDynamicState> xenos_renderer::dynamic_states(bool open, bool colou
 }
 
 VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkShaderModule ps, VkRenderPass pass, u32 unblended,
-                                         VkPipelineCache cache, VkPipelineLayout with) const {
+                                         VkPipelineCache cache, VkPipelineLayout with, bool only_held) const {
     const bool of_interpreter = with && with == interp_layout;
     const fixed_state fixed = fixed_state_of(r, unblended);
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -4839,6 +4839,8 @@ VkPipeline xenos_renderer::make_pipeline(const recipe &r, VkShaderModule vs, VkS
     gi.pDynamicState = &dynamic;
     gi.layout = with ? with : layout;
     gi.renderPass = pass;
+    // (`only_held`: none where the driver would have to compile, VK_PIPELINE_COMPILE_REQUIRED.)
+    if (only_held) gi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
     VkPipeline p{};
     if (vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &p) != VK_SUCCESS || !p) return VK_NULL_HANDLE;
     // XBOX360_SHADER_ISA=folder (with VK_AMD_shader_info): each pipeline's shaders' statistics and disassembly, by hash.

@@ -198,6 +198,8 @@ struct xenos_renderer::shader_pack {
         bool form{};  // the vertex half of a program found in memory, its layout open (build_forms_ahead)
         bool warms{}; // built for the driver's cache alone, a program of the game's memory no draw has had (build_ahead); then let go
         clock_type::time_point asked{clock_type::now()};
+        u64 pair{}; // (`owed` ones: pair_of)
+        u8 asks{};  // the driver asked for it so often (ASKS at most: each is the hashing of its two modules)
     };
     // Whole pipelines are built by their weight (else: the one drawn last first). Of a picture of Rise of the Tomb Raider drawn by the
     // interpreter alone ten programs took four fifths of the GPU's time, passes over the whole picture, 30 to 50 ms a draw; its
@@ -239,6 +241,35 @@ struct xenos_renderer::shader_pack {
     // looked at it, the GPU busy all the time: with their own it has a third to spare. A thread that takes a spare job takes from
     // here the one missed most (marks), beside spare_limit's: NEEDED_THREADS of its own, so the others lose nothing.
     size_t owed{~size_t{0}};
+    // Those of them the driver may have compiled: with the two programs of a pipeline built before, in other state, much of which
+    // no compiled shader depends on. It is asked for each as it is queued and as a pipeline of its pair is built, on the condition
+    // that nothing has to be compiled; what it has comes back in 0.1 ms, the rest stays where it was. In a first start of Rise of
+    // the Tomb Raider 1,000 of the 2,400 took no time to build, and had stood in the queue for 2 to 8 s (a tenth for over 30),
+    // open variants drawing for them at twice the GPU's time.
+    bool asks_driver{};
+    std::unordered_set<u64> pairs_built;
+    std::deque<u64> to_ask; // their keys
+    static constexpr u8 ASKS = 4;
+    u64 asked_driver{}, had{}, ask_ns{}, had_wait_ns{};
+    static u64 pair_of(const recipe &r) {
+        return module_key(r.vs, 0, xenos_shader_generator::NO_PARAM_GEN, (r.prim == 8 ? VERTEX_RECTANGLES : 0) | (r.depth_export & GUARDS_KNOWN), {}, r.vs_guards) * 31 ^
+               module_key(r.ps, r.interpolators, r.param_gen, r.depth_export, r.fetches, r.ps_guards);
+    }
+    void owed_one(job j) {
+        if (asks_driver) {
+            j.pair = pair_of(j.r);
+            if (pairs_built.contains(j.pair)) to_ask.push_back(j.key);
+        }
+        queues[owed].push_back(std::move(j));
+    }
+    // A whole pipeline is built: the owed ones of its pair are asked for (again).
+    void pair_built(const recipe &r) {
+        if (!asks_driver) return;
+        const u64 pair = pair_of(r);
+        pairs_built.insert(pair);
+        for (const job &j : queues[owed])
+            if (j.pair == pair && j.asks < ASKS) to_ask.push_back(j.key);
+    }
     std::unordered_map<u64, needed_mark> marks; // by key; kept, as linked_one points here
     std::atomic<u64> batch_now{};
     u32 needed_running{}, needed_limit{};
@@ -267,7 +298,7 @@ struct xenos_renderer::shader_pack {
             for (auto j = queues[k].begin(); j != queues[k].end(); ++j)
                 if (j->key == key && j->which == WHOLE && !j->interp && !j->ahead) {
                     opened_one(*j), j->opening = false;
-                    queues[owed].push_back(*j);
+                    owed_one(*j);
                     queues[k].erase(j);
                     return;
                 }
@@ -656,6 +687,52 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
                     held.lock();
                     continue;
                 }
+                if (!states_only && !to_ask.empty()) {
+                    const u64 key = to_ask.front();
+                    to_ask.pop_front();
+                    auto &q = queues[owed];
+                    const auto it = pending.count(key) ? std::find_if(q.begin(), q.end(), [&](const job &o) { return o.key == key; }) : q.end();
+                    if (it == q.end()) continue;
+                    job o = *it;
+                    ++o.asks;
+                    q.erase(it);
+                    pending.erase(key);
+                    building.insert(key);
+                    held.unlock();
+                    rank_thread(true);
+                    const auto from_then = clock_type::now();
+                    const VkShaderModule vs = module_for(renderer, o.r.vs, 0, xenos_shader_generator::NO_PARAM_GEN,
+                                                         (o.r.prim == 8 ? VERTEX_RECTANGLES : 0) | (o.r.depth_export & GUARDS_KNOWN), {}, o.r.vs_guards),
+                                         ps = vs ? module_for(renderer, o.r.ps, o.r.interpolators, o.r.param_gen, o.r.depth_export, o.r.fetches, o.r.ps_guards) : VK_NULL_HANDLE;
+                    const VkPipeline had_it = ps ? renderer.make_pipeline(o.r, vs, ps, o.pass, o.unblended, cache_for(which), VK_NULL_HANDLE, true) : VK_NULL_HANDLE;
+                    held.lock();
+                    building.erase(key);
+                    ++asked_driver;
+                    ask_ns += nanoseconds(clock_type::now() - from_then);
+                    if (had_it) {
+                        built[key] = had_it;
+                        ++had, had_wait_ns += nanoseconds(from_then - o.asked);
+                        ++thread_builds;
+                        builds.fetch_add(1, std::memory_order_release);
+                        opened_one(o);
+                        finished = clock_type::now();
+                        // (XBOX360_PIPELINE_TIMES=1)
+                        static const bool each_had = test_env("XBOX360_PIPELINE_TIMES") != nullptr;
+                        if (each_had) {
+                            char stamp[16];
+                            wall_stamp(stamp);
+                            const auto words = [&](u64 hash) { const auto found = shaders.find(hash); return found == shaders.end() ? size_t{0} : found->second.words.size(); };
+                            std::fprintf(stderr, "[xenos pipeline] %s %.1f ms thread %zu had vs %016llx (%zu words) ps %016llx (%zu words); asked for %.0f ms before, weight 0, "
+                                         "drawn in batch 0, %zu more wait\n", stamp, nanoseconds(finished - from_then) / 1e6, which, static_cast<unsigned long long>(o.r.vs),
+                                         words(o.r.vs), static_cast<unsigned long long>(o.r.ps), words(o.r.ps), nanoseconds(from_then - o.asked) / 1e6, pending.size());
+                        }
+                    } else {
+                        pending.insert(key);
+                        queues[owed].push_back(o);
+                    }
+                    changed.notify_all();
+                    continue;
+                }
                 if (states_only) {
                     if (next_state(from, at)) break;
                     changed.wait_for(held, std::chrono::seconds(5));
@@ -842,6 +919,7 @@ void xenos_renderer::shader_pack::run(const xenos_renderer &renderer, size_t whi
             ++thread_builds;
             builds.fetch_add(1, std::memory_order_release);
             if (!j.interp || !renderer.interp_cache) fresh(end - start);
+            if (!j.interp && j.which == WHOLE) pair_built(j.r);
         } else
             ++thread_failures;
         if (j.opening && j.interp && interp_waiting) opened = !--interp_waiting;
@@ -1107,6 +1185,8 @@ void xenos_renderer::open_pack() {
     if (const char *e = test_env("XBOX360_PIPELINE_NEEDED"); e && *e) p.needed_limit = static_cast<u32>(std::strtoul(e, nullptr, 10));
     if (const char *e = test_env("XBOX360_NEEDED_FIRST"); e && *e) p.needed_first = e[0] != '0';
     if (p.shared_cache && fast_linking == 1 && open_states == 1 && interp_mode && p.needed_limit) p.owed = p.queues.size(), p.queues.emplace_back();
+    // XBOX360_ASK_DRIVER=0 (a test's): each pipeline in its turn.
+    p.asks_driver = p.owed < p.queues.size() && vk->pipeline_cache_control && !(test_env("XBOX360_ASK_DRIVER") && test_env("XBOX360_ASK_DRIVER")[0] == '0');
     size_t queued = 0;
     // First, the shader interpreter's pipelines for every state the game drew with (few: a draw's
     // shaders are not in them), so a draw whose own pipeline is still being built is drawn by it
@@ -2227,7 +2307,7 @@ VkPipeline xenos_renderer::pack_ahead(const X::render_command &c, const formats 
             }
         } else if (fast_linking == 1 && open_states != 2) {
             p.pending.insert(key);
-            if (p.owed < p.queues.size()) p.marks.try_emplace(key), p.queues[p.owed].push_back({r, key, pass, unblended, false, false, false, true});
+            if (p.owed < p.queues.size()) p.marks.try_emplace(key), p.owed_one({r, key, pass, unblended, false, false, false, true});
             else p.queue_of(key, false).push_back({r, key, pass, unblended, false, false, false, true});
         }
         ++ahead_queued;
@@ -2393,6 +2473,10 @@ void xenos_renderer::close_pack() {
                      static_cast<unsigned long long>(p.thread_builds), static_cast<unsigned long long>(p.thread_failures),
                      ms(p.thread_ns), ms(nanoseconds(p.finished - p.began)) / 1000.0, static_cast<unsigned long long>(ahead_queued), static_cast<unsigned long long>(looked_further),
                      p.recipes.size(), p.shaders.size());
+        if (p.asked_driver)
+            std::fprintf(stderr, "[xenos] the driver was asked for %llu pipelines before their turn, had %llu of them (%.0f ms after a draw wanted one, on average); %.3f ms a question\n",
+                         static_cast<unsigned long long>(p.asked_driver), static_cast<unsigned long long>(p.had), p.had ? ms(p.had_wait_ns) / static_cast<double>(p.had) : 0.0,
+                         ms(p.ask_ns) / static_cast<double>(p.asked_driver));
         if (p.exports_built || !export_pipelines.empty())
             std::fprintf(stderr, "[xenos] memory exports: %zu pipelines used, %llu built ahead in %.1f ms of work; %llu of them found in the game's memory\n",
                          export_pipelines.size(), static_cast<unsigned long long>(p.exports_built), ms(p.export_ns), static_cast<unsigned long long>(early.exports_queued));
