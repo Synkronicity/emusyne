@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 #include "host_mmu.h"
+#include "helpers/ram_write_log.h"
 
 namespace X86::host_mmu {
 enum ram_watch : u8 {
@@ -23,6 +24,7 @@ template<class Board>
 void device_write(Board &board, u32 physical, const void *data, u32 bytes,
                   ram_writer writer = ram_writer::bus_master) {
     const auto *in = static_cast<const u8 *>(data);
+    const u32 first = physical, all = bytes;
     while (bytes) {
         const u32 run = std::min<u32>(bytes, 0x1000u - (physical & 0xfffu));
         u8 watchers = board.ram_watchers(physical, run);
@@ -40,5 +42,8 @@ void device_write(Board &board, u32 physical, const void *data, u32 bytes,
         in += run;
         bytes -= run;
     }
+    // The RAM write log is told where the host's protection would not see this store: with the machine inside a VM
+    // (HVF), a store made outside it (the GPU's pull job) reaches a page the log armed without the fault that marks it.
+    if (all) jsm::g_ram_write_log.note_host_store(board.ram_at(first), all);
 }
 }

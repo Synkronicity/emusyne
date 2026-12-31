@@ -328,6 +328,7 @@ struct adapter {
     std::array<uint16_t, alias_capacity> free_slots{};
     size_t free_count{};
 } state;
+bool ram_write_log_attached{};
 
 struct continuation {
     cpu_fault_handler handler{};
@@ -428,8 +429,11 @@ bool install_pc_memory() {
         !add_resident_memory_backing(state.alias_pool, alias_bytes * alias_capacity)) return false;
     x86_resident::free_every_alias_slot(state);
     if (!install_cpu_faults(&pc_fault, nullptr)) return false;
+    // No commit: the backing is a file mapping, committed as touched. settle: the RAM write log's arming made from the
+    // host's side of a service, or on the GPU's pull job, is in effect on the vCPU before the log trusts it.
     const X86::host_mmu::mapping_backend mappings{
-        &state, &mapper::backing, &mapper::window, &mapper::map, &mapper::protect, &mapper::unmap};
+        &state, &mapper::backing, &mapper::window, &mapper::map, &mapper::protect, &mapper::unmap, nullptr,
+        [](void *) { settle_resident_edits(); }};
     return X86::host_mmu::install_mapping_backend(mappings);
 }
 
@@ -542,6 +546,8 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
 #endif
 
 void remove_pc_memory() {
+    if (ram_write_log_attached) jsm::g_ram_write_log.detach();
+    ram_write_log_attached = false;
     set_timer_handler(nullptr, nullptr);
     set_in_place_service(nullptr, nullptr);
     set_checkpoint_page(nullptr, nullptr, nullptr);
