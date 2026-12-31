@@ -174,6 +174,7 @@ constexpr title_entry titles[] = {
     {0x5655001f, {.widescreen = true}}, // Crash Nitro Kart
     {0x56550041, {.pictures_a_vblank = 4}}, // Crash Tag Team Racing
     {0x45530004, {.pictures_a_vblank = 4}}, // Thief: Deadly Shadows
+    {0x4d57002d, {.pictures_a_vblank = 4}}, // Midway Arcade Treasures 3 (400 to 760 a vblank at three games' controls screens)
     {0x56550036, {.widescreen = true}}, // Crash Twinsanity
     {0x4b4e0019, {.widescreen = true}}, // Dance Dance Revolution Ultramix
     {0x4b4e0021, {.widescreen = true}}, // Dance Dance Revolution Ultramix 2
