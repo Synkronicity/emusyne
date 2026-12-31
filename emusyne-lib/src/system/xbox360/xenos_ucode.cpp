@@ -849,6 +849,20 @@ bool table_entry(const vertex_fetch &f, std::array<u32, 8> &out) {
 }
 } // namespace
 
+// The step behind the furthest block run of a program's control flow (two instructions of 48 bits in three words, up to the
+// first run's address): where its code ends. 0: no run.
+static size_t runs_end(std::span<const u32> words) {
+    size_t flow = words.size() / 3, end = 0;
+    for (size_t t = 0; t < flow; ++t) {
+        const u32 a = words[3 * t], b = words[3 * t + 1], c = words[3 * t + 2];
+        for (const u64 cf : {a | u64{b & 0xffff} << 32, (b >> 16) | u64{c} << 16}) {
+            const u32 op = (cf >> 44) & 15;
+            if ((op >= 1 && op <= 6) || op == 13 || op == 14) flow = std::min<size_t>(flow, cf & 0xfff), end = std::max<size_t>(end, (cf & 0xfff) + ((cf >> 12) & 7));
+        }
+    }
+    return end;
+}
+
 open_layout open_layout_of(std::span<const u32> words, const program &p) {
     open_layout out;
     if (p.pixel || p.memory_export) return out.why_not = "a pixel program, or one that writes memory", out;
@@ -910,9 +924,9 @@ open_layout open_layout_of(std::span<const u32> words, const program &p) {
             rest[at + 1] = (words[from + 1] >> 31) | (words[from + 2] >> 31) << 1, rest[at + 2] = 0;
         }
     }
-    // A last step that is no fetch and begins 4E4A0000 holds two words that say which program this is (Red Dead Redemption's):
-    // Direct3D writes others as it binds one, and no block run reaches it.
-    if (const size_t last = words.size() / 3; last && words[3 * (last - 1)] == 0x4e4a0000u && !fetches.contains(static_cast<u16>(last - 1)))
+    // A step behind the last block run that begins 4E4A0000 holds two words that say which program this is (Red Dead
+    // Redemption's): Direct3D writes others as it binds one. No run reaches it, so it is no part of what the program does.
+    if (const size_t last = words.size() / 3; last && words[3 * (last - 1)] == 0x4e4a0000u && runs_end(words) == last - 1)
         rest[3 * (last - 1) + 1] = rest[3 * (last - 1) + 2] = 0;
     u64 h = 0xcbf29ce484222325ull ^ 0x6f70656eu;
     for (const u32 w : rest) h = (h ^ w) * 0x100000001b3ull;
