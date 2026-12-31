@@ -1174,7 +1174,7 @@ void xenos_renderer::open_pack() {
     };
     for (const recipe &r : p.recipes)
         if (open_states) note_targets(r, outputs_in(r.ps));
-        else if (is_long(r.ps)) note_long_state(r);
+        else if (is_long(r.ps)) note_long_state(r, outputs_in(r.ps));
     if (general_mode() == 1 && !open_states) {
         std::unordered_map<u64, std::pair<recipe, u32>> variants;
         for (const recipe &r : p.recipes)
@@ -1570,7 +1570,7 @@ void xenos_renderer::pack_note(const recipe &r, const X::shader &vs, const X::sh
     const std::lock_guard held(p.lock);
     if (!p.known.insert(r.key()).second) return;
     if (open_states) note_targets(r, outputs_of(ps));
-    else if (is_long(ps) || general_first) note_long_state(r);
+    else if (is_long(ps) || general_first) note_long_state(r, outputs_of(ps));
     p.recipes.push_back(r);
     for (const X::shader *s : {&vs, &ps})
         if (p.shaders.emplace(s->hash, shader_pack::packed_shader{s->pixel, s->words}).second) p.shader_order.push_back(s->hash);
@@ -1687,15 +1687,16 @@ VkPipeline xenos_renderer::pack_general(const recipe &general, const X::shader &
     return VK_NULL_HANDLE;
 }
 
-void xenos_renderer::note_long_state(const recipe &r) {
+void xenos_renderer::note_long_state(const recipe &r, u32 outputs) {
     if (r.wire || !r.color[0]) return;
     recipe state = general_of(r);
     state.ps = state.vs = 0, state.interpolators = state.param_gen = 0, state.depth_export = 0;
-    long_states &of = long_states_of[r.color[1] != 0];
-    if (!of.best) early.fresh.store(true, std::memory_order_release); // (those that waited for one)
+    if (!long_states_of[r.color[1] != 0].best) early.fresh.store(true, std::memory_order_release); // (those that waited for one)
     const u64 key = state.key();
-    auto &[times, like] = of.seen.try_emplace(key, 0u, r).first->second;
-    if (++times >= (of.seen.count(of.best) ? of.seen[of.best].first : 0)) of.best = key;
+    for (long_states *of : {&long_states_of[r.color[1] != 0], &states_writing[std::clamp<u32>(outputs, 1, 4) - 1]}) {
+        auto &[times, like] = of->seen.try_emplace(key, 0u, r).first->second;
+        if (++times >= (of->seen.count(of->best) ? of->seen[of->best].first : 0)) of->best = key;
+    }
 }
 
 void xenos_renderer::note_targets(const recipe &r, u32 outputs) {
@@ -1901,8 +1902,16 @@ void xenos_renderer::warm_ahead() {
         if (early.to_build.empty()) early.fresh.store(false, std::memory_order_relaxed);
     }
     for (const auto &program : some) {
-        const long_states &of = long_states_of[program.several() && long_states_of[1].best ? 1 : long_states_of[0].best ? 0 : 1];
-        recipe r = general_of(of.seen.at(of.best).second);
+        // In the state programs that write as many targets are drawn in most; where none was yet, in that of the others with its own
+        // number of them. (Far Cry 3 draws into one target while it loads its world, whose programs write three: compiled for one, 62
+        // of the first 100 drawn were compiled again in full.)
+        const u32 outputs = std::clamp<u32>(program.outputs, 1, 4);
+        const long_states &same = states_writing[outputs - 1], &other = long_states_of[long_states_of[0].best ? 0 : 1];
+        recipe r = general_of(same.best ? same.seen.at(same.best).second : other.seen.at(other.best).second);
+        if (!same.best) {
+            for (u32 i = 0; i < 4; ++i) r.color[i] = i < outputs ? r.color[0] : 0;
+            r.mask = (1u << 4 * outputs) - 1;
+        }
         r.ps = program.ps->hash, r.interpolators = program.interpolators, r.param_gen = program.param_gen;
         r.depth_export = program.ps->program.exports_depth ? 1 : 0;
         formats color{};

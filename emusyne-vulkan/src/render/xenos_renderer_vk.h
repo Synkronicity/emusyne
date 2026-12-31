@@ -675,7 +675,9 @@ private:
         std::unordered_map<u64, std::pair<u32, recipe>> seen;
         u64 best{};
     } long_states_of[2];
-    void note_long_state(const recipe &r);
+    // The same by the number of targets a program writes: AMD's Windows driver compiles one again for another number of them.
+    std::array<long_states, 4> states_writing;
+    void note_long_state(const recipe &r, u32 outputs);
     // What targets the game draws into, by the number of colours its programs write: their formats and samples, and whether the
     // pixels' alpha goes to their coverage (recipe::mode's bit 3: 77 of the 254 pixel halves Red Dead Redemption's first town asked
     // for), the likeliest first. (Not by the number of targets: Far Cry 3's materials write four colours and it binds three.) A
