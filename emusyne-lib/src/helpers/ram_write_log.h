@@ -24,6 +24,10 @@ public:
         // thread outside it, the GPU's pull job or a disk's, reaches an armed page with no fault): the emulator's
         // own device stores are noted (note_host_store).
         bool host_stores_unseen{};
+        // Optional, with armed marks: rearm only takes the pages, and the host arms them when it cheaply can (HVF: on a
+        // CPU's own thread). The pages whose arming has come into effect since the last call: begin_session takes them, and
+        // none is trusted before.
+        bool (*armed_since)(void *context, uint64_t *bits, size_t pages){};
     };
     void attach(const uint8_t *base, size_t bytes, host_log log);
     void detach();
@@ -126,6 +130,7 @@ private:
     mutable std::vector<uint32_t> vouched;
     std::vector<uint8_t> idle_arms, cool_level;
     void arm();
+    void armed(const uint64_t *bits);
     uint64_t sessions{}, folded{}, cooled{}, armed_early{}, cooled_idle{};
 };
 extern ram_write_log &g_ram_write_log;

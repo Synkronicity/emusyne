@@ -179,8 +179,11 @@ bool register_xbox_media(XBOX::core &xbox) {
     jsm::g_ram_write_log.attach(ram, XBOX::core::ram_size,
         {nullptr,
          [](void *, uint64_t *bits, size_t pages, bool *) { return X86::host_mmu::write_log_fetch(bits, pages); },
-         [](void *, const uint64_t *bits, size_t pages) { return X86::host_mmu::write_log_reprotect(bits, pages); },
-         false, true}); // stores made outside the VM are not caught: the devices' are noted
+         // Armed by the CPU's own thread inside the VM (one page's translation dropped), not from here, the host's side of
+         // the hand-over's service or the pull job's thread (every translation dropped): the marks say when.
+         [](void *, const uint64_t *bits, size_t pages) { return X86::host_mmu::write_log_rearm_later(bits, pages); },
+         true, true, // stores made outside the VM are not caught: the devices' are noted
+         [](void *, uint64_t *bits, size_t pages) { return X86::host_mmu::write_log_armed_since(bits, pages); }});
     ram_write_log_attached = true;
     if (console_diagnostics) std::fprintf(stderr, "[el1] RAM write log on: %u MB\n", XBOX::core::ram_size >> 20);
     return true;

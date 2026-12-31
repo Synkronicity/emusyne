@@ -152,8 +152,7 @@ struct held_edits {
     ~held_edits() { if (edits) hold(false); }
 };
 
-bool write_log_reprotect(const u64 *bits, size_t pages) {
-    [[maybe_unused]] const layer_guard held_layer;
+static bool reprotect_for_write_log(const u64 *bits, size_t pages) {
     if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
 #if !defined(_WIN32)
     g_write_log.thread = this_thread_id();
@@ -195,6 +194,49 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
     // translation one still caches would reach an armed page unlogged.
     if (g_counters.write_log_protections != before || before == 0)
         if (g_backing.backend.settle) g_backing.backend.settle(g_backing.backend.opaque);
+    return true;
+}
+
+bool write_log_reprotect(const u64 *bits, size_t pages) {
+    [[maybe_unused]] const layer_guard held_layer;
+    return reprotect_for_write_log(bits, pages);
+}
+
+// The arming left to a CPU's own thread. Where the machine runs inside a VM whose CPUs take a table edit made from outside
+// guest code by dropping every translation they hold (HVF), an arming at a hand-over's end, made on the host's side of a
+// service or by the GPU's pull job, cost the whole working set its walks again. A CPU's own edit costs one page's: the
+// pages wait for the next map_pages (arm_wanted), and the log takes the ones armed since at its next session
+// (write_log_armed_since), trusting none before.
+bool write_log_rearm_later(const u64 *bits, size_t pages) {
+    [[maybe_unused]] const layer_guard held_layer;
+    if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
+    for (size_t w = 0; w < (pages + 63) / 64; ++w)
+        if (bits[w]) {
+            g_write_log.wanted[w] |= bits[w];
+            g_write_log.wanted_any = true;
+        }
+    return true;
+}
+
+// On a CPU's thread, in guest code, with the layer held (map_pages).
+static void arm_wanted() {
+    if (!g_write_log.wanted_any) return;
+    g_write_log.wanted_any = false;
+    g_write_log.arming.swap(g_write_log.wanted);
+    std::fill(g_write_log.wanted.begin(), g_write_log.wanted.end(), 0);
+    const size_t pages = g_write_log.protected_page.size();
+    const bool armed = reprotect_for_write_log(g_write_log.arming.data(), pages);
+    // One that could not be armed counts as written: the log unwatches it, and a later read asks again.
+    auto &to = armed ? g_write_log.in_effect : g_write_log.written;
+    for (size_t w = 0; w < g_write_log.arming.size(); ++w) to[w] |= g_write_log.arming[w];
+}
+
+bool write_log_armed_since(u64 *bits, size_t pages) {
+    [[maybe_unused]] const layer_guard held_layer;
+    if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
+    const size_t words = (pages + 63) / 64;
+    std::copy_n(g_write_log.in_effect.begin(), words, bits);
+    std::fill_n(g_write_log.in_effect.begin(), words, 0);
     return true;
 }
 
